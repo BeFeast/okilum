@@ -809,3 +809,46 @@ fn forty_older_vault_rows_do_not_hide_a_newer_archive_shortcut(cx: &mut TestAppC
         assert_eq!((note.at, note.age.as_deref()), (None, None));
     });
 }
+
+#[gpui::test]
+fn a_newer_standalone_open_lifts_its_current_vault_row(cx: &mut TestAppContext) {
+    // #3752: sub/note.md read in this vault at 100, another vault's note at
+    // 200, then sub/note.md opened on its own at 300.
+    let fixture = tempfile::tempdir().unwrap();
+    let (vault, other) = (fixture.path().join("vault"), fixture.path().join("other"));
+    for (dir, file) in [
+        (&vault, "note.md"),
+        (&vault, "sub/note.md"),
+        (&other, "far.md"),
+    ] {
+        std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(file), "# Title\n").unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    let root = reader.read_with(visual, |view, _| view.vault_root.clone());
+    let record = |root: &Path, path: &str, at: u64, single_file: bool| serde_json::json!({"root": root, "path": path, "at": at, "single_file": single_file});
+    let history = serde_json::json!({"schema": 1, "recent_documents": [
+        record(&root.join("sub"), "note.md", 300, true),
+        record(&other, "far.md", 200, false),
+        record(&root, "sub/note.md", 100, false),
+    ]});
+    let state = fixture.path().join("state/update-session.json");
+    std::fs::write(state, history.to_string()).unwrap();
+    reader.update_in(visual, |view, window, cx| {
+        view.sidebar.recent = vec![("sub/note.md".into(), 100)];
+        view.toggle_recent_gallery(window, cx);
+    });
+    visual.run_until_parked();
+    reader.read_with(visual, |view, _| {
+        let entries = view.recent_gallery_entries();
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|row| (row.path.as_str(), row.at))
+            .collect();
+        let far = other.join("far.md").to_string_lossy().into_owned();
+        assert_eq!(
+            rows,
+            [("sub/note.md", Some(300)), (far.as_str(), Some(200))]
+        );
+    });
+}

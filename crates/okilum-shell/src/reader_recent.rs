@@ -5,7 +5,8 @@ pub(super) mod gallery;
 mod thumb_code;
 mod thumb_markdown;
 
-use okilum_shell_kit::reader_recent_order::{merge, outside_history_rows};
+use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
+use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
 use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
@@ -52,6 +53,8 @@ pub(super) struct Switcher {
     /// drafts, files opened in other vaults, and files opened on their own.
     /// Absolute paths; read off the UI thread whenever the gallery opens.
     external: Vec<reader_title_nav::Entry>,
+    /// Newest recorded time of current-vault files, standalone opens included (#3752).
+    current_times: std::collections::HashMap<String, u64>,
     archived_drafts: Vec<reader_untitled::Listed>,
     external_generation: u64,
 }
@@ -446,7 +449,8 @@ impl Reader {
         }
         // Newest first across vaults, capped only after the merge; the current
         // vault leads equal times (#3752).
-        let vault = self.recent_vault_entries(vault_only).into_iter();
+        let times = &self.recent_switcher.current_times;
+        let vault = with_history_times(self.recent_vault_entries(vault_only), times);
         merge(&self.vault_root, vault.chain(entries), RECENT_GALLERY_LIMIT)
     }
 
@@ -504,19 +508,9 @@ impl Reader {
             self.recent_switcher.external_generation.wrapping_add(1);
         let generation = self.recent_switcher.external_generation;
         let read = cx.background_executor().spawn(async move {
-            let drafts = reader_untitled::list(&session);
+            let drafts = reader_untitled::list(&session).into_iter();
             let mut entries: Vec<_> = drafts
-                .iter()
-                .map(|draft| {
-                    external_entry(
-                        &draft.file.to_string_lossy(),
-                        Some(draft.modified),
-                        true,
-                        Some(draft.label.clone()),
-                        None,
-                        None,
-                    )
-                })
+                .map(|draft| draft_row(&draft.file.to_string_lossy(), draft.modified, draft.label))
                 .collect();
             // Keep the current draft accessible even when the bounded listing omits it.
             if let Some((root, file)) = current.and_then(|root| {
@@ -525,17 +519,9 @@ impl Reader {
             }) {
                 let path = file.to_string_lossy().into_owned();
                 if !entries.iter().any(|entry| entry.path == path) {
-                    entries.insert(
-                        0,
-                        external_entry(
-                            &path,
-                            Some(u64::MAX), // "now"; see the single-file row above.
-                            true,
-                            Some(reader_untitled::default_label(&root)),
-                            None,
-                            None,
-                        ),
-                    );
+                    // u64::MAX reads "now"; see the single-file row above.
+                    let label = reader_untitled::default_label(&root);
+                    entries.insert(0, draft_row(&path, u64::MAX, label));
                 }
             }
             let mut opened =
@@ -559,20 +545,24 @@ impl Reader {
                 reader_untitled::draft_folder(&session, file.parent().unwrap_or(file)).is_some()
             };
             let current = (!single_file).then_some(current_vault_root.as_path());
-            let outside = outside_history_rows(opened, current, draft, external_vault_location);
-            entries.extend(outside);
+            let location = external_vault_location;
+            let outside = outside_history_rows(opened, current, draft, note_title, location);
+            entries.extend(outside.rows);
             // Drafts first, then newest first; the gallery caps after its own merge.
             let entries = merge(&current_vault_root, entries, usize::MAX);
-            (entries, reader_untitled::archive::list_archived(&session))
+            let archived = reader_untitled::archive::list_archived(&session);
+            (entries, outside.current_times, archived)
         });
         cx.spawn(async move |this, cx| {
-            let (entries, archived_drafts) = read.await;
+            let (entries, times, archived_drafts) = read.await;
             let _ = this.update(cx, |this, cx| {
                 if this.recent_switcher.external_generation == generation
                     && (this.recent_switcher.external != entries
+                        || this.recent_switcher.current_times != times
                         || this.recent_switcher.archived_drafts != archived_drafts)
                 {
                     this.recent_switcher.external = entries;
+                    this.recent_switcher.current_times = times;
                     this.recent_switcher.archived_drafts = archived_drafts;
                     cx.notify();
                 }

@@ -76,20 +76,31 @@ pub fn outside_row(
     }
 }
 
+/// Outside Recent rows, plus the newest recorded time of current-vault files.
+#[derive(Debug, Default, PartialEq)]
+pub struct OutsideHistory {
+    pub rows: Vec<NavEntry>,
+    /// Vault-relative path to the newest time any record of the file has,
+    /// a standalone open included; read nothing (#3752).
+    pub current_times: HashMap<String, u64>,
+}
+
 /// Recent rows for files recorded outside the current inventory (#3434, #3752).
 ///
 /// Records of one file (by `root/path`) collapse before anything is read: a
 /// vault record owns the file over standalone ones and the newest time
-/// wins. Only then is the title read, once, under the owner's root, so a
+/// wins. Only then is `title` called, once, under the owner's root, so a
 /// standalone record never reads through a parent directory that the owning
 /// vault refuses (#3748). A file owned by `current_vault` (listed from its
-/// inventory instead) or rejected by `skip` (drafts) gets no row and no read.
+/// inventory instead) only reports its newest time; one rejected by `skip`
+/// (drafts) gets nothing. Neither is read. Production passes [`note_title`].
 pub fn outside_history_rows(
     records: impl IntoIterator<Item = RecentDocument>,
     current_vault: Option<&Path>,
     skip: impl Fn(&Path) -> bool,
+    title: impl Fn(&Path, &str) -> Option<String>,
     location: impl Fn(&Path, &str) -> String,
-) -> Vec<NavEntry> {
+) -> OutsideHistory {
     let mut owners: Vec<RecentDocument> = Vec::new();
     let mut index = HashMap::new();
     for record in records {
@@ -108,24 +119,48 @@ pub fn outside_history_rows(
             }
         }
     }
-    owners
-        .into_iter()
-        .filter_map(|doc| {
-            let file = doc.root.join(&doc.path);
-            let vault = !doc.single_file;
-            if skip(&file) || (vault && current_vault == Some(doc.root.as_path())) {
-                return None;
+    let mut history = OutsideHistory::default();
+    for doc in owners {
+        let file = doc.root.join(&doc.path);
+        let vault = !doc.single_file;
+        if skip(&file) {
+            continue;
+        }
+        if vault && current_vault == Some(doc.root.as_path()) {
+            if doc.at > 0 {
+                history.current_times.insert(doc.path, doc.at);
             }
-            Some(outside_row(
-                &file.to_string_lossy(),
-                Some(doc.at),
-                false,
-                note_title(&doc.root, &doc.path),
-                vault.then(|| location(&doc.root, &doc.path)),
-                vault.then_some(doc.root),
-            ))
-        })
-        .collect()
+            continue;
+        }
+        history.rows.push(outside_row(
+            &file.to_string_lossy(),
+            Some(doc.at),
+            false,
+            title(&doc.root, &doc.path),
+            vault.then(|| location(&doc.root, &doc.path)),
+            vault.then_some(doc.root),
+        ));
+    }
+    history
+}
+
+/// Current-vault rows with the newest time history recorded for each file,
+/// a standalone open of it included (#3752).
+pub fn with_history_times<'a>(
+    rows: impl IntoIterator<Item = NavEntry> + 'a,
+    times: &'a HashMap<String, u64>,
+) -> impl Iterator<Item = NavEntry> + 'a {
+    rows.into_iter().map(move |mut row| {
+        if let Some(&at) = times.get(&row.path).filter(|at| Some(**at) > row.at) {
+            (row.at, row.age) = (Some(at), Some(age_label(at, now())));
+        }
+        row
+    })
+}
+
+/// A Recent card for an unsaved draft, modified at `at`.
+pub fn draft_row(path: &str, at: u64, label: String) -> NavEntry {
+    outside_row(path, Some(at), true, Some(label), None, None)
 }
 
 /// Bounded first-heading title for a cross-vault Markdown note; falls back to stem.
@@ -342,25 +377,45 @@ mod tests {
             record(&standalone_root, "note.md", NOW, true),
             record(&vault, "sub/note.md", NOW - DAY, false),
         ];
-        let read = std::cell::Cell::new(0);
-        let location = |_: &Path, _: &str| {
-            read.set(read.get() + 1);
-            "Vault".to_owned()
+        let reads = std::cell::RefCell::new(Vec::new());
+        let title = |root: &Path, relative: &str| {
+            reads
+                .borrow_mut()
+                .push((root.to_owned(), relative.to_owned()));
+            note_title(root, relative)
         };
-        let rows = outside_history_rows(records, None, |_| false, location);
+        let location = |_: &Path, _: &str| "Vault".to_owned();
+        let history = outside_history_rows(records.clone(), None, |_| false, title, location);
+        assert_eq!(*reads.borrow(), [(vault.clone(), "sub/note.md".to_owned())]);
+        let rows = history.rows;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].vault_root.as_deref(), Some(vault.as_path()));
         assert_eq!((rows[0].label.as_str(), rows[0].at), ("note", Some(NOW)));
-        assert_eq!(read.get(), 1);
-        // A current-vault owner or a draft gets no row, so nothing is read.
-        let records = [
-            record(&standalone_root, "note.md", NOW, true),
-            record(&vault, "sub/note.md", NOW - DAY, false),
-        ];
-        assert!(
-            outside_history_rows(records.clone(), Some(&vault), |_| false, location).is_empty()
+        // A current-vault owner reports only its newest time; a draft nothing.
+        // Neither calls the title reader.
+        reads.borrow_mut().clear();
+        let current =
+            outside_history_rows(records.clone(), Some(&vault), |_| false, title, location);
+        assert!(current.rows.is_empty());
+        assert_eq!(
+            current.current_times,
+            HashMap::from([("sub/note.md".into(), NOW)])
         );
-        assert!(outside_history_rows(records, None, |_| true, location).is_empty());
-        assert_eq!(read.get(), 1);
+        let draft = outside_history_rows(records, None, |_| true, title, location);
+        assert_eq!(draft, OutsideHistory::default());
+        assert!(reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_newer_recorded_open_lifts_a_current_vault_row() {
+        let times = HashMap::from([("a.md".to_owned(), NOW), ("b.md".to_owned(), NOW - DAY)]);
+        let rows = [
+            row("a.md", Some(NOW - DAY)),
+            row("b.md", Some(NOW)),
+            row("c.md", None),
+        ];
+        let rows: Vec<_> = with_history_times(rows, &times).collect();
+        let times: Vec<_> = rows.iter().map(|row| row.at).collect();
+        assert_eq!(times, [Some(NOW), Some(NOW), None]);
     }
 }
