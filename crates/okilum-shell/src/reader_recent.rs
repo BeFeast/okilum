@@ -543,14 +543,14 @@ impl Reader {
             if single_file {
                 let files =
                     reader_history::ReadingHistory::quick_files(&session).unwrap_or_default();
-                opened.extend(files.into_iter().filter_map(|(file, at)| {
+                let files = files.into_iter().filter(|(file, _)| file.is_file());
+                opened.extend(files.filter_map(|(file, at)| {
                     Some(reader_history::RecentDocument {
                         root: file.parent()?.to_owned(),
                         path: file.file_name()?.to_string_lossy().into_owned(),
                         at,
                         single_file: true,
                     })
-                    .filter(|_| file.is_file())
                 }));
             }
             // Records of one file collapse onto their owning vault before any
