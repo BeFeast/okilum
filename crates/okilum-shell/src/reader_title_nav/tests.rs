@@ -144,6 +144,7 @@ fn same_name_in_one_folder_ends_in_the_file_name_and_one_note_never_collides() {
 #[test]
 fn disambiguating_entries_rewrites_only_colliding_locations() {
     let entry = |path: &str, label: &str| Entry {
+        vault_root: None,
         path: path.into(),
         label: label.into(),
         location: location(path, ""),

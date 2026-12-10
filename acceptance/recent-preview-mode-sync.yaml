@@ -1,0 +1,121 @@
+# Open Recent in the orchard window while Compact is selected, then choose
+# Previews in the harbor window. The orchard window must show cards across
+# scopes, including after restarting. An outside link cannot supply a preview.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: new
+  recent_previews: false
+open: orchard.md
+ready_text: Autumn Orchard
+region: [280, 65, 800, 650]
+wait_for_vault: 20
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Crisp apples and golden pears ripen beside the quiet meadow lantern path.
+  - path: Outside.md
+    kind: symlink
+    outside: true
+outside_note: |
+  # External Document
+
+  The secret word is outsidequartz.
+companion_vault:
+  dir: harbor-vault
+  generate:
+    - path: harbor.md
+      kind: text
+      text: |
+        # Harbor Beacon
+
+        Distant foghorn over calm silver water at dawn.
+steps:
+  - id: read-outside-link-explicitly
+    mark_window: orchard
+    click_word: Outside
+    click_region: [0, 120, 260, 240]
+    wait: 1
+    text: outsidequartz
+  - id: return-to-orchard-note
+    click_word: orchard
+    click_region: [0, 118, 205, 120]
+    wait: 1
+    text: Autumn Orchard
+  - id: open-harbor
+    open_args: ["--vault", "{companion}", "--note", "harbor.md"]
+    wait: 2
+    text: Harbor Beacon
+  - id: mark-harbor
+    mark_window: harbor
+  - id: warm-orchard-in-compact-mode
+    focus_window: orchard
+  - id: open-orchard-recent-compact
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1
+    text: all vaults
+    text_absent: lantern
+  - id: focus-harbor
+    focus_window: harbor
+  - id: open-harbor-recent
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1
+    text: all vaults
+  - id: choose-previews-in-harbor
+    click_word: Previews
+    click_region: [280, 65, 800, 45]
+    wait: 1.5
+    region: [275, 150, 770, 420]
+    text_order: [Distant, foghorn, silver, water]
+  - id: outside-card-refuses-content
+    region: [275, 150, 770, 420]
+    text: Linked from outside
+    text_absent: [External Document, outsidequartz]
+  - id: orchard-updates-while-recent-is-open
+    focus_window: orchard
+    wait: 1
+    region: [275, 150, 770, 420]
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]
+  - id: close-orchard-recent
+    keys: [Escape]
+    wait: 0.5
+  - id: reopen-orchard-in-previews
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1.5
+    region: [275, 150, 770, 420]
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]
+  - id: close-before-vault-scope
+    keys: [Escape]
+    wait: 0.5
+  - id: open-orchard-vault-menu
+    click: [105, 22]
+    wait: 0.5
+  - id: vault-only-previews
+    click_word: View
+    click_region: [32, 43, 460, 290]
+    wait: 1.5
+    text: files in OrchardVault
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]
+    text_absent: Harbor Beacon
+  - id: restart
+    restart: true
+    wait: 2
+    text: Autumn Orchard
+  - id: first-recent-after-restart
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1.5
+    region: [275, 150, 770, 420]
+    text_order: [Crisp, apples, golden, pears, meadow, lantern]
