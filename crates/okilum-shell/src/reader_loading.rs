@@ -863,6 +863,14 @@ fn prepare_rest_with_io_and_snapshot(
     parallel: bool,
 ) -> Result<Event> {
     cancel.check()?;
+    let outside_capture = if opts.publication_vault.is_some() {
+        if let Some(snapshot) = opts.outside_notes.as_deref().and_then(|notes| notes.get()) {
+            snapshot.revalidate(root);
+        }
+        None
+    } else {
+        opts.outside_notes.as_deref()
+    };
     send.send_blocking(Event::Progress("Watching for changes".into()))
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
     let base =
@@ -1013,7 +1021,7 @@ fn prepare_rest_with_io_and_snapshot(
                 &priority,
                 &mut report,
                 publish_metadata,
-                opts.outside_notes.as_deref(),
+                outside_capture,
             )
         } else {
             warm::reconcile_with_reader_and_inventory(
@@ -2865,7 +2873,11 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        opts.outside_notes = refresh.is_none().then(OutsideNoteSnapshot::default);
+        opts.outside_notes = if refresh.is_some() {
+            self.outside_notes.clone()
+        } else {
+            Some(OutsideNoteSnapshot::default())
+        };
         if self.read_only || opts.session_directory.is_none() {
             opts.session_directory = self.session_directory.clone();
         }
@@ -7217,6 +7229,82 @@ mod tests {
             prepared.unavailable_reason,
             Some(okilum_core::note_symlink::UnavailableNoteLink::OutsideVault)
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn outside_symlink_restore_and_full_refresh_respect_opening_snapshot(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let outside = fixture.path().join("outside.md");
+        std::fs::write(&outside, "# Original outside note").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+        });
+        let mut entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root.canonicalize().unwrap()),
+                        note: Some("Linked.md".into()),
+                        exact_restore: true,
+                        index_dir: Some(fixture.path().join("index")),
+                        session_directory: Some(fixture.path().join("state")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            entity = Some(reader.clone());
+            Root::new(reader, window, cx)
+        });
+        let reader = entity.unwrap();
+        let assert_refused = |r: &Reader| {
+            assert_eq!(r.pane.current_rel, "Linked.md");
+            assert!(r.pane.note_source.is_empty());
+            assert!(!r.pane.outside_link);
+            assert_eq!(
+                r.link_notice.as_deref(),
+                Some(okilum_core::note_symlink::OUTSIDE_UNAVAILABLE),
+            );
+        };
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
+            assert!(r.document_ready());
+            assert_refused(r);
+            r.open_selected_note("Linked.md", None, None, window, cx);
+        });
+        visual.run_until_parked();
+        let refresh = |r: &mut Reader, window: &mut Window, cx: &mut Context<Reader>| {
+            r.refresh_inventory_unshared(okilum_core::Changes::default(), true, window, cx);
+        };
+        let assert_original = |r: &Reader| {
+            assert!(r.pane.outside_link);
+            assert!(r.pane.note_source.contains("Original outside note"));
+        };
+        reader.update_in(visual, |r, window, cx| {
+            assert_original(r);
+            refresh(r, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
+            assert_original(r);
+            r.open_selected_note("Linked.md", None, None, window, cx);
+        });
+        visual.run_until_parked();
+        reader.update_in(visual, |r, window, cx| {
+            assert_original(r);
+            std::fs::rename(&outside, fixture.path().join("retired.md")).unwrap();
+            std::fs::write(&outside, "# Replacement outside note").unwrap();
+            refresh(r, window, cx);
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |r, _| assert_refused(r));
     }
 
     #[test]

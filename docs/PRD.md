@@ -357,13 +357,16 @@ A file symlink keeps its vault-relative link path in the file tree.
 An inside-vault target is readable and read-only. An outside-vault target
 can be read only by explicitly selecting its link in the tree or Quick Open,
 or following a document link to it. The opening metadata scan must have
-recorded the link and its target identity for the current vault session.
-Okilum verifies that the opened handle identifies that file before consuming
-bytes. A new link, redirected link, or replaced target is unavailable until
-the vault is reopened. The Reader displays an admitted note read-only with
-the reason “Linked from outside this vault”. Search, graph, backlinks, previews,
-exports, agent APIs and MCP continue to treat those links as unavailable and
-the warm cache carries no outside source or permissions. Ordinary notes open
+recorded the link's target spelling and the target's file identity, change time
+and size for the current vault session. Okilum checks the opened handle against
+that record and revalidates it after reading. A same-vault refresh keeps
+unchanged entries and revokes changed ones. A new link, redirected link, or
+changed target is unavailable until the vault is reopened. The Reader displays
+an admitted note read-only with the reason “Linked from outside this vault”.
+Quick Open lists unavailable note links by name. A user can copy visible
+selected text or use “Remind me” on a selection. Search, graph, backlinks,
+previews, exports, agent APIs and MCP continue to treat those links as
+unavailable and the warm cache carries no outside source or permissions. Ordinary notes open
 without following redirects below the vault root, and inside-vault symlink
 reads continue to verify the opened handle against their classified target.
 

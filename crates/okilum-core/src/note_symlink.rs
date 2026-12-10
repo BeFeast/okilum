@@ -218,7 +218,7 @@ pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8
     read_opened(open_note(vault_root, path)?)
 }
 
-fn read_opened(mut file: fs::File) -> std::io::Result<Vec<u8>> {
+fn read_opened(mut file: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
     Ok(bytes)
@@ -229,86 +229,113 @@ fn read_opened(mut file: fs::File) -> std::io::Result<Vec<u8>> {
 #[derive(Debug)]
 pub struct OutsideNoteLinks {
     root: PathBuf,
-    links: HashMap<String, OutsideNote>,
+    links: std::sync::Mutex<HashMap<String, OutsideNote>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OutsideNote {
     revision: LinkRevision,
+    link_target: PathBuf,
     target: PathBuf,
-    // Pin the identity so deleting a target cannot recycle its file number.
-    expected: fs::File,
+    target_revision: TargetRevision,
 }
 
 impl OutsideNoteLinks {
     pub(crate) fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            links: HashMap::new(),
+            links: Default::default(),
         }
     }
 
     pub(crate) fn record(&mut self, rel: &str, path: &Path) {
         if let Ok(note) = self.capture(path) {
-            self.links.insert(rel.to_owned(), note);
+            self.links.get_mut().unwrap().insert(rel.to_owned(), note);
         }
     }
 
     fn capture(&self, path: &Path) -> std::io::Result<OutsideNote> {
         let revision = link_revision(path)?;
+        let link_target = fs::read_link(path)?;
         let target = path.canonicalize()?;
         if target.starts_with(&self.root) {
             return Err(unavailable(UnavailableNoteLink::OutsideVault));
         }
         check_local_source(&target)?;
-        let target_root = target
-            .ancestors()
-            .last()
-            .expect("canonical target has a root");
-        let expected = open_leaf(target_root, note_relative(target_root, &target)?, false)?;
-        let opened = open_leaf(&self.root, note_relative(&self.root, path)?, true)?;
-        verify_link_identity(&expected, &opened)?;
-        if link_revision(path)? != revision {
-            return Err(unavailable(UnavailableNoteLink::Unavailable));
-        }
-        Ok(OutsideNote {
+        let note = OutsideNote {
             revision,
+            link_target,
+            target_revision: target_revision_at(&target)?,
             target,
-            expected,
-        })
+        };
+        note.check_link(path)?;
+        Ok(note)
+    }
+
+    fn get(&self, root: &Path, rel: &str) -> Option<OutsideNote> {
+        (self.root == root)
+            .then(|| self.links.lock().unwrap().get(rel).cloned())
+            .flatten()
     }
 
     pub fn contains(&self, vault_root: &Path, rel: &str) -> bool {
-        self.root == vault_root && self.links.contains_key(rel)
+        self.root == vault_root && self.links.lock().unwrap().contains_key(rel)
+    }
+
+    fn check<T>(&self, rel: &str, result: std::io::Result<T>) -> std::io::Result<T> {
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            )
+        }) {
+            self.links.lock().unwrap().remove(rel);
+        }
+        result
     }
 
     pub fn still_points_to_opening_target(&self, vault_root: &Path, rel: &str) -> bool {
-        self.open(vault_root, rel).is_ok()
+        let Some(note) = self.get(vault_root, rel) else {
+            return false;
+        };
+        let result = self.capture(&vault_root.join(rel)).and_then(|current| {
+            if current == note {
+                Ok(())
+            } else {
+                Err(unavailable(UnavailableNoteLink::OutsideVault))
+            }
+        });
+        self.check(rel, result).is_ok()
+    }
+
+    pub fn revalidate(&self, vault_root: &Path) {
+        if self.root == vault_root {
+            let paths: Vec<_> = self.links.lock().unwrap().keys().cloned().collect();
+            for rel in paths {
+                self.still_points_to_opening_target(vault_root, &rel);
+            }
+        }
     }
 
     fn open(&self, vault_root: &Path, rel: &str) -> std::io::Result<fs::File> {
         let refused = || unavailable(UnavailableNoteLink::OutsideVault);
-        let note = self
-            .links
-            .get(rel)
-            .filter(|_| self.root == vault_root)
-            .ok_or_else(refused)?;
+        let note = self.get(vault_root, rel).ok_or_else(refused)?;
         let path = vault_root.join(rel);
-        // Validate on both sides of the open. Neither a replacement symlink
-        // to the same file nor a regular leaf can inherit this capability.
-        let check = || {
-            if link_revision(&path).ok().as_ref() != Some(&note.revision)
-                || path.canonicalize().ok().as_ref() != Some(&note.target)
-            {
+        let result = (|| {
+            note.check_link(&path)?;
+            check_local_source(&note.target)?;
+            let opened = open_leaf(vault_root, note_relative(vault_root, &path)?, true)?;
+            if target_revision(&opened)? != note.target_revision {
                 return Err(refused());
             }
-            check_local_source(&note.target).map_err(|_| refused())
-        };
-        check()?;
-        let opened = open_leaf(vault_root, note_relative(vault_root, &path)?, true)
-            .map_err(|_| refused())?;
-        verify_link_identity(&note.expected, &opened).map_err(|_| refused())?;
-        check()?;
+            note.check_link(&path)?;
+            Ok(opened)
+        })();
+        let opened = self.check(rel, result).map_err(|_| refused())?;
+        // Another validation can revoke the entry while this handle is opening.
+        if !self.contains(vault_root, rel) {
+            return Err(refused());
+        }
         Ok(opened)
     }
 
@@ -319,9 +346,128 @@ impl OutsideNoteLinks {
         vault_root: &Path,
         rel: &str,
     ) -> Result<crate::vault::DisplayNote> {
+        let refused = || unavailable(UnavailableNoteLink::OutsideVault);
         let opened = self.open(vault_root, rel)?;
-        Ok(crate::vault::display_note_from_bytes(read_opened(opened)?)?)
+        let bytes = read_opened(&opened)?;
+        let note = self.get(vault_root, rel).ok_or_else(refused)?;
+        let result = target_revision(&opened).and_then(|revision| {
+            if revision != note.target_revision {
+                return Err(refused());
+            }
+            note.check_link(&vault_root.join(rel))
+        });
+        self.check(rel, result).map_err(|_| refused())?;
+        Ok(crate::vault::display_note_from_bytes(bytes)?)
     }
+}
+
+impl OutsideNote {
+    fn check_link(&self, path: &Path) -> std::io::Result<()> {
+        if link_revision(path)? != self.revision
+            || fs::read_link(path)? != self.link_target
+            || path.canonicalize()? != self.target
+        {
+            return Err(unavailable(UnavailableNoteLink::OutsideVault));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetRevision {
+    device: u64,
+    inode: u64,
+    change_time: (i64, i64),
+    size: u64,
+}
+
+#[cfg(unix)]
+impl TargetRevision {
+    fn from_metadata(meta: fs::Metadata) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(unavailable(UnavailableNoteLink::Unavailable));
+        }
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            change_time: (meta.ctime(), meta.ctime_nsec()),
+            size: meta.len(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn target_revision_at(path: &Path) -> std::io::Result<TargetRevision> {
+    TargetRevision::from_metadata(fs::symlink_metadata(path)?)
+}
+
+#[cfg(unix)]
+fn target_revision(file: &fs::File) -> std::io::Result<TargetRevision> {
+    TargetRevision::from_metadata(file.metadata()?)
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TargetRevision {
+    volume: u32,
+    index: (u32, u32),
+    change_time: i64,
+    last_write: i64,
+    size: u64,
+}
+
+#[cfg(windows)]
+fn target_revision_at(path: &Path) -> std::io::Result<TargetRevision> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    target_revision(&file)
+}
+
+#[cfg(windows)]
+fn target_revision(file: &fs::File) -> std::io::Result<TargetRevision> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    require_regular(file)?;
+    let info = crate::windows_files::legacy_information(file)?;
+    let index = (info.nFileIndexHigh, info.nFileIndexLow);
+    if info.nNumberOfLinks != 1 || index == (0, 0) {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
+    }
+    let mut basic = FILE_BASIC_INFO::default();
+    // The file owns the handle and basic has the Win32 output layout.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if basic.ChangeTime <= 0 && basic.LastWriteTime <= 0 {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
+    }
+    Ok(TargetRevision {
+        volume: info.dwVolumeSerialNumber,
+        index,
+        change_time: basic.ChangeTime,
+        last_write: basic.LastWriteTime,
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+    })
 }
 
 #[cfg(unix)]
@@ -846,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn outside_snapshot_is_explicit_session_only_and_pins_the_target_identity() {
+    fn outside_snapshot_is_explicit_session_only_and_checks_the_target_revision() {
         use crate::{render, vault::warm::reconcile_parallel_prioritized_with_inventory};
         let fixture = vault();
         let root = fixture.path().join("vault");
@@ -854,15 +1000,21 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let target = fixture.path().join("private.md");
         let replacement = fixture.path().join("replacement.md");
+        let modified = fixture.path().join("modified.md");
         let link = root.join("Outside.md");
         let old_link = root.join("Retarget.md");
         let rel = "Outside.md";
         let secret = "# Outsidequartz\n\n[[Start]]";
         fs::write(&target, secret).unwrap();
         fs::write(&replacement, "# Replacement").unwrap();
+        fs::write(&modified, "# Original").unwrap();
         fs::write(root.join("Start.md"), "# Public\n\n[[Outside]]").unwrap();
         symlink(&target, &link).unwrap();
         symlink(&target, &old_link).unwrap();
+        symlink(&modified, root.join("Modified.md")).unwrap();
+        fs::hard_link(&replacement, fixture.path().join("hardlink.md")).unwrap();
+        symlink(&replacement, root.join("Hardlinked.md")).unwrap();
+        fs::write(fixture.path().join("retarget.md"), "# Retarget").unwrap();
         let session = std::sync::OnceLock::new();
         let (vault, bank, _) = reconcile_parallel_prioritized_with_inventory(
             &root,
@@ -881,6 +1033,16 @@ mod tests {
         )
         .unwrap();
         let snapshot = session.get().unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&target)
+                .unwrap();
+        }
+        assert!(!snapshot.contains(&root, "Hardlinked.md"));
         assert_eq!(
             snapshot.read_explicitly_opened(&root, rel).unwrap().text,
             secret
@@ -952,8 +1114,12 @@ mod tests {
 
         symlink(&target, root.join("Late.md")).unwrap();
         fs::remove_file(&old_link).unwrap();
-        symlink(&replacement, &old_link).unwrap();
-        for path in ["Late.md", "Retarget.md"] {
+        symlink(fixture.path().join("retarget.md"), &old_link).unwrap();
+        fs::write(&modified, "# Edited in place with a different size").unwrap();
+        snapshot.revalidate(&root);
+        assert!(snapshot.contains(&root, rel));
+        for path in ["Late.md", "Retarget.md", "Modified.md"] {
+            assert!(!snapshot.contains(&root, path));
             assert!(
                 snapshot.read_explicitly_opened(&root, path).is_err(),
                 "{path}"

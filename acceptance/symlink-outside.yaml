@@ -1,6 +1,6 @@
-# The vault opens on a regular note. A deliberate selection opens the link.
+# Startup and session restore refuse the outside source. Explicit opens admit it.
 appearance: light
-open: scenario.md
+open: Outside.md
 note: |
   # Start page
 
@@ -12,7 +12,7 @@ outside_note: |
 
   The outside document contains the word outsidequartz.
 region: [280, 80, 1070, 650]
-ready_text: Start page
+ready_text: Linked from outside this vault
 wait_for_vault: 20
 rig:
   persistent_pointer: true
@@ -21,6 +21,13 @@ generate:
     kind: symlink
     outside: true
 steps:
+  - id: startup-refuses
+    text: Linked from outside this vault
+    text_absent: [External document, outsidequartz]
+  - id: select-start
+    click: [58, 166]
+    wait: 1
+    text: Open linked document
   - id: open-link-from-tree
     click_word: Outside
     click_region: [0, 120, 260, 80]
@@ -75,3 +82,8 @@ steps:
   - id: outside-query
     region: [374, 92, 612, 27]
     text: outsidequartz
+  - id: session-restore-refuses
+    restart: session
+    wait: 1
+    text: Linked from outside this vault
+    text_absent: [External document, outsidequartz]
