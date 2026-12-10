@@ -871,7 +871,7 @@ impl SyncSettings {
         let p = brand::palette(cx);
         let mut step = self.presentation.wizard.unwrap_or(Step::Start);
         if let Some(snapshot) = &self.snapshot {
-            if snapshot.pending.as_ref().is_some_and(|p| !p.incoming) {
+            if step != Step::Existing && snapshot.pending.as_ref().is_some_and(|p| !p.incoming) {
                 step = Step::Waiting;
             } else if snapshot.offer_url.is_some() && matches!(step, Step::Start | Step::Link) {
                 step = Step::Link;

@@ -676,9 +676,11 @@ pub(crate) fn configuration(
 /// Device addresses and runtime-wide network policy can restart connections to
 /// any configured folder. Retain admission for every affected vault; a closed
 /// vault refuses the shared effect without stopping the running daemon.
+/// A missing root or a read-only archive (#3764) has no write target, so its
+/// admission is held without one.
 pub(crate) struct RuntimeConfiguration {
     _operations: Vec<okilum_write_authority::OperationGuard>,
-    _missing: Vec<WriterLease>,
+    _without_root: Vec<WriterLease>,
     _gate: Option<Arc<LockFile>>,
 }
 pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeConfiguration> {
@@ -693,19 +695,29 @@ pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeCo
         );
         let config = daemon.connect()?.config()?;
         let mut operations = Vec::new();
+        let mut archives = Vec::new();
         for folder in config["folders"]
             .as_array()
             .context("folder inventory missing")?
         {
             let root = Path::new(folder["path"].as_str().context("folder root missing")?);
             // A missing root has no canonical publisher to admit (#2582).
-            if !missing_root(root)? {
+            if missing_root(root)? {
+                continue;
+            }
+            if crate::admission::read_only_archive(root) {
+                archives.push(
+                    Authority::for_root(root)?
+                        .durable_binding()?
+                        .admit_without_root()?,
+                );
+            } else {
                 operations.push(okilum_write_authority::operation(root)?);
             }
         }
         return Ok(RuntimeConfiguration {
             _operations: operations,
-            _missing: Vec::new(),
+            _without_root: archives,
             _gate: None,
         });
     }
@@ -724,7 +736,7 @@ pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeCo
     let api = daemon.connect()?;
     let config = api.config()?;
     let mut operations = Vec::new();
-    let mut missing = Vec::new();
+    let mut without_root = Vec::new();
     for folder in config["folders"]
         .as_array()
         .context("folder inventory missing")?
@@ -747,18 +759,22 @@ pub(crate) fn runtime_configuration(daemon: &DaemonIdentity) -> Result<RuntimeCo
                 same_missing_root(root, &saved.root),
                 "managed folder root changed"
             );
-            missing.push(saved.authority.admit_without_root()?);
+            without_root.push(saved.authority.admit_without_root()?);
             continue;
         }
         ensure!(
             root.canonicalize()? == saved.root && identity(root)? == saved.identity,
             "managed folder root changed"
         );
-        operations.push(saved.authority.open()?.operation()?);
+        if crate::admission::read_only_archive(root) {
+            without_root.push(saved.authority.admit_without_root()?);
+        } else {
+            operations.push(saved.authority.open()?.operation()?);
+        }
     }
     Ok(RuntimeConfiguration {
         _operations: operations,
-        _missing: missing,
+        _without_root: without_root,
         _gate: Some(gate),
     })
 }

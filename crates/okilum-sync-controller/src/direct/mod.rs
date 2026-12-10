@@ -1867,10 +1867,14 @@ impl Controller {
         self.check()?;
         let _guard = self.shared.transfer_lock.lock().unwrap();
         let mut warnings = Vec::new();
-        self.reconcile_source_ignores(&mut warnings);
-        self.reconcile_transfer_ignores(&mut warnings);
+        // #3764: a synced shared policy already carries the staging rule. Its
+        // include supersedes the narrow migration below, which then finds the
+        // recorded policy current instead of reporting it for review. A read-only
+        // archive is never migrated: Okilum stages nothing there.
         self.reconcile_source_shared_ignores(&mut warnings);
         self.reconcile_transfer_shared_ignores(&mut warnings);
+        self.reconcile_source_ignores(&mut warnings);
+        self.reconcile_transfer_ignores(&mut warnings);
         *self.shared.policy_warnings.lock().unwrap() = warnings;
         Ok(())
     }

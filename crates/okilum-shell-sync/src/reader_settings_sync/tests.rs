@@ -2618,3 +2618,231 @@ fn issue3533_waiting_title_names_the_link_creator_not_an_address() -> anyhow::Re
     );
     Ok(())
 }
+
+/// Loopback Syncthing REST double for read-only inventory routes.
+#[cfg(unix)]
+fn issue3764_rest(folders: serde_json::Value) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            let folder = path.strip_prefix("/rest/config/folders/");
+            let reply = match path {
+                "/rest/system/status" => Some(serde_json::json!({"myID":"local-device"})),
+                "/rest/system/version" => Some(serde_json::json!({"version":"v2.1.6"})),
+                "/rest/config" => Some(serde_json::json!({"folders": folders, "devices": []})),
+                _ => folder.and_then(|id| {
+                    folders
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|f| f["id"] == id)
+                        .cloned()
+                }),
+            };
+            let (status, body) = match reply {
+                Some(value) => ("200 OK", value.to_string()),
+                None => ("404 Not Found", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
+/// #3764: with a read-only archive in the same Syncthing connection and an
+/// unanswered pairing link, Share on a vault Syncthing already syncs opens
+/// «Use your existing Sync connection» without an error banner. A background
+/// refresh keeps that review open, and consent attaches the vault.
+#[cfg(unix)]
+#[gpui::test]
+fn issue3764_share_on_synced_vault_next_to_archive_opens_existing_review(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(sync_fixture_init);
+    let features = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        reader_features::install(features.path(), cx);
+        reader_features::set_enabled(reader_features::Feature::Sync, true, cx);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let archive = base.join("archive-vault");
+    let synced = base.join("synced-vault");
+    for vault in [&archive, &synced] {
+        std::fs::create_dir_all(vault.join(".stfolder")).unwrap();
+    }
+    std::fs::create_dir(archive.join(".okilum")).unwrap();
+    std::fs::write(
+        archive.join(".okilum/vault.json"),
+        br#"{"version":1,"lifecycle":{"state":"archive","read_only":true}}"#,
+    )
+    .unwrap();
+    let folder = |id: &str, path: &Path| {
+        serde_json::json!({"id":id,"label":id,"path":path,"type":"sendreceive","paused":false,
+            "devices":[{"deviceID":"local-device"}]})
+    };
+    let address = issue3764_rest(serde_json::json!([
+        folder("archive-vault", &archive),
+        folder("synced-vault", &synced),
+    ]));
+    let home = base.join("connection");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = home.join("config.xml");
+    std::fs::write(&config, format!(r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic-fixture-key</apikey></gui></configuration>"#)).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate").unwrap();
+    let controller = Controller::open(base.join("direct"), vec![config]).unwrap();
+    {
+        let access = okilum_t3::NetworkAccess::new(true);
+        let _scope = access.enter();
+        let link = controller
+            .begin_pairing_at(
+                "This Mac",
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .unwrap();
+        assert!(link.offer_url.is_some(), "an unanswered pairing link");
+    }
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+    let recorded = calls.clone();
+    let worker = controller.clone();
+    let vaults = vec![synced.clone()];
+    cx.update(|cx| {
+        cx.set_global(TestWorker(std::sync::Arc::new(move |operation| {
+            // The macOS/Windows order of perform_scoped: route, then the action.
+            let operation = super::route_existing_share(&worker, operation)?;
+            let mut inspected = None;
+            let mut connection_error = None;
+            let snapshot = match operation {
+                Operation::Read => {
+                    recorded.lock().unwrap().push("read");
+                    match worker.refresh() {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            connection_error = Some(user_error(&error));
+                            worker.snapshot()?
+                        }
+                    }
+                }
+                Operation::Inspect(path) => {
+                    recorded.lock().unwrap().push("inspect");
+                    inspected = Some(direct::inspect_existing(
+                        &worker.configuration_paths()?,
+                        &path,
+                    )?);
+                    worker.snapshot()?
+                }
+                Operation::Consent(vault) => {
+                    recorded.lock().unwrap().push("consent");
+                    worker.attach_existing(&vault, true)?;
+                    worker.snapshot()?
+                }
+                other => panic!("unexpected operation {}", other.action_name()),
+            };
+            Ok(Output {
+                runtime_health: Default::default(),
+                overview: Default::default(),
+                connection_error,
+                diagnostic: None,
+                controller: worker.clone(),
+                snapshot,
+                inspected,
+                selected_destination: None,
+                first_sync: Default::default(),
+                #[cfg(target_os = "linux")]
+                runtimes: vec![],
+                vaults: vaults.clone(),
+            })
+        })));
+    });
+    let (root, visual) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            let mut view = fixture(window, cx);
+            view.presentation = Default::default();
+            view
+        });
+        Root::new(view, window, cx)
+    });
+    let view = root.read_with(visual, |root, _| {
+        root.view().clone().downcast::<SyncSettings>().unwrap()
+    });
+    visual.simulate_resize(size(px(1000.), px(900.)));
+    view.update(visual, |view, cx| view.refresh_in_background(cx));
+    visual.run_until_parked();
+    assert_visible(visual, "sync-share-vault-0");
+    assert!(
+        visual.debug_bounds("sync-error").is_none(),
+        "no error banner"
+    );
+    let share = visual.debug_bounds("sync-share-vault-0").unwrap();
+    visual.simulate_click(share.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_visible(visual, "sync-consent-existing");
+    view.read_with(visual, |view, _| {
+        assert_eq!(
+            view.presentation.wizard,
+            Some(super::presentation::Step::Existing)
+        );
+        assert_eq!(view.inspected.as_ref().unwrap().path, synced);
+        assert!(view.error.is_none(), "{:?}", view.error);
+    });
+    // The periodic refresh sees the unanswered link; the review stays open.
+    view.update(visual, |view, cx| view.refresh_in_background(cx));
+    visual.run_until_parked();
+    assert_visible(visual, "sync-consent-existing");
+    view.read_with(visual, |view, _| {
+        assert_eq!(
+            view.presentation.wizard,
+            Some(super::presentation::Step::Existing)
+        );
+        assert!(view.snapshot.as_ref().unwrap().offer_url.is_some());
+    });
+    let consent = visual.debug_bounds("sync-consent-existing").unwrap();
+    visual.simulate_click(consent.center(), Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["read", "inspect", "read", "consent"]
+    );
+    draw_sync_fixture(visual);
+    assert!(visual.debug_bounds("sync-modal").is_none());
+    assert!(visual.debug_bounds("sync-error").is_none());
+    view.read_with(visual, |view, _| {
+        let attached = &view.snapshot.as_ref().unwrap().attached;
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].path, synced);
+    });
+    controller.shutdown();
+}
+
+#[test]
+fn issue3764_read_only_archive_error_names_the_archive() {
+    let message = user_error(
+        &anyhow::anyhow!("This vault is a read-only archive: /synthetic/archive-vault")
+            .context("share vault /synthetic/archive-vault"),
+    );
+    assert_eq!(
+        message,
+        "This vault is a read-only archive and cannot be modified by Sync."
+    );
+}

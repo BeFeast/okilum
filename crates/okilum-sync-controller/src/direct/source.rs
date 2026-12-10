@@ -490,7 +490,10 @@ impl Controller {
     }
     pub(super) fn reconcile_source_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for mut source in sources.into_iter().filter(|s| s.active) {
+        for mut source in sources
+            .into_iter()
+            .filter(|s| s.active && !crate::admission::read_only_archive(&s.path))
+        {
             if let Err(error) = self.apply_source_ignores(&mut source) {
                 warnings.push(PolicyWarning {
                     path: source.path.clone(),
@@ -519,7 +522,12 @@ impl Controller {
     }
     pub(super) fn reconcile_source_shared_ignores(&self, warnings: &mut Vec<PolicyWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for source in sources.into_iter().filter(|s| s.active) {
+        // An interrupted staging-rule migration replays first (#3764).
+        for source in sources.into_iter().filter(|s| {
+            s.active
+                && !s.create_ignores.has_pending()
+                && !crate::admission::read_only_archive(&s.path)
+        }) {
             let result = self.source_history_binding(&source).and_then(|_| {
                 self.reconcile_shared_ignore(&source.path, source.root_identity, &source.ignores)
             });

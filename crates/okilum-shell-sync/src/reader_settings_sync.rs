@@ -730,8 +730,11 @@ impl SyncSettings {
                 }
             }
         }
+        // A pairing journal change never replaces a review someone opened from
+        // this computer's own vault list (#3764).
         if self.presentation.wizard.is_some()
             && self.presentation.wizard != Some(presentation::Step::Computer)
+            && self.presentation.wizard != Some(presentation::Step::Existing)
         {
             if output.snapshot.offer_url.is_some() && output.snapshot.pending.is_none() {
                 self.presentation.wizard = Some(presentation::Step::Link);
@@ -1687,6 +1690,9 @@ fn user_error(error: &anyhow::Error) -> String {
     let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
         "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
+    } else if text.contains("read-only archive") {
+        // #3764: the vault's own lifecycle refuses the change, not the connection.
+        "This vault is a read-only archive and cannot be modified by Sync.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")
