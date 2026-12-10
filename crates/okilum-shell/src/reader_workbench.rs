@@ -300,6 +300,9 @@ impl Reader {
         } else {
             self.sidebar.select_left_mode(mode);
             self.ui_state.now_page = false;
+            if self.now_feed_focus.is_focused(window) {
+                self.focus_document(window, cx);
+            }
             self.save_sidebar(cx);
             cx.notify();
         }
