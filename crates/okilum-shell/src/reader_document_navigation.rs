@@ -116,7 +116,14 @@ impl Reader {
                 self.refresh_quick_viewer_vault(cx);
             }
         }
+        use okilum_core::note_symlink::{self, LinkKind};
+        let link = note_symlink::classify(&self.vault_root, &self.vault_root.join(&request.rel));
+        let document = document.or_else(|error| match note_symlink::unavailable_reason(&error) {
+            Some(reason) => Ok(prepared_links::PreparedDocument::unavailable(reason)),
+            None => Err(error),
+        });
         let prepared_links::PreparedDocument {
+            unavailable_reason,
             title,
             canonical_source,
             encoding_damaged,
@@ -127,6 +134,9 @@ impl Reader {
             frontmatter,
             outline: prepared_outline,
         } = match document {
+            _ if link == LinkKind::Outside => {
+                prepared_links::PreparedDocument::unavailable(note_symlink::OUTSIDE_UNAVAILABLE)
+            }
             Ok(document) => document,
             Err(error) => {
                 diagnostic_error!("Document unavailable: {error:#}");
@@ -136,16 +146,8 @@ impl Reader {
                     cx.notify();
                     return;
                 }
-                let linked = okilum_core::note_symlink::classify(
-                    &self.vault_root,
-                    &self.vault_root.join(&request.rel),
-                );
-                let notice = if matches!(
-                    linked,
-                    okilum_core::note_symlink::LinkKind::Unavailable
-                        | okilum_core::note_symlink::LinkKind::Directory
-                ) {
-                    okilum_core::note_symlink::UNAVAILABLE
+                let notice = if matches!(link, LinkKind::Unavailable | LinkKind::Directory) {
+                    note_symlink::UNAVAILABLE
                 } else {
                     "This note couldn’t be opened. Check that it is available and you have permission to read it."
                 };
@@ -154,9 +156,13 @@ impl Reader {
                 return;
             }
         };
+        let prepared_content = prepared_content.filter(|_| unavailable_reason.is_none());
         let rel = request.rel.as_str();
         let jump_term = request.jump.as_deref();
-        let heading = request.heading.as_deref();
+        let heading = request
+            .heading
+            .as_deref()
+            .filter(|_| unavailable_reason.is_none());
         let heading_ix = if let Some(target) = heading {
             let result = if self.pane.use_html {
                 Err("Heading navigation is unavailable in HTML mode.")
@@ -174,23 +180,11 @@ impl Reader {
         } else {
             None
         };
-        let link_path = self.vault_root.join(rel);
-        self.link_notice = if std::fs::symlink_metadata(&link_path)
-            .ok()
-            .is_some_and(|meta| meta.file_type().is_symlink())
-        {
-            match okilum_core::note_symlink::classify(&self.vault_root, &link_path) {
-                okilum_core::note_symlink::LinkKind::Outside => {
-                    Some(okilum_core::note_symlink::OUTSIDE_READ_ONLY.into())
-                }
-                okilum_core::note_symlink::LinkKind::Inside(_) => {
-                    Some(okilum_core::note_symlink::INSIDE_READ_ONLY.into())
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        self.link_notice = unavailable_reason
+            .or_else(|| {
+                matches!(link, LinkKind::Inside(_)).then_some(note_symlink::INSIDE_READ_ONLY)
+            })
+            .map(Into::into);
         self.pane.link_choices.clear();
         // A root publication clears history before replacing its old document;
         // do not attribute that old viewport to the newly published root.

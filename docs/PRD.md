@@ -353,6 +353,12 @@ legacy `_`, including index precedence, typed defaults and Markdown asset conten
 
 **Decision (2026-09-02): identity is the path from the vault root.**
 
+A file symlink keeps its vault-relative link path in the file tree.
+An inside-vault target is readable and read-only. An outside-vault target is
+unavailable and cannot resolve as a link destination. Opening its tree row
+shows the containment reason and an empty document. Before consuming bytes,
+Okilum verifies the location of the opened file against the canonical vault root.
+
 Resolution follows Obsidian's shortest-unique-path rule so existing vaults keep
 working. Where Okilum departs from Obsidian: **an ambiguous link is surfaced as
 ambiguous.** It is not silently resolved to an arbitrary winner.

@@ -23,6 +23,11 @@ pub(crate) fn resolve_explicit_path(
     path: &Path,
     explicit_root: Option<&Path>,
 ) -> Result<(PathBuf, bool)> {
+    if let Some(link) =
+        explicit_root.and_then(|root| okilum_core::note_symlink::vault_link_path(root, path))
+    {
+        return Ok((link, false));
+    }
     // A logical iCloud note can already exist as a placeholder. Hydrate that
     // identity before deciding it is missing; never replace it with an empty file.
     #[cfg(target_os = "macos")]
@@ -91,7 +96,10 @@ pub(crate) fn resolve_explicit_path(
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error).context("The new Markdown file could not be created"),
     };
-    Ok((okilum_core::vault::canonical_root(&destination)?, created))
+    Ok((
+        super::resolve_requested_path(&destination, explicit_root)?,
+        created,
+    ))
 }
 
 #[cfg(test)]

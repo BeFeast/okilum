@@ -47,6 +47,29 @@ use windows_sys::Win32::{
 #[path = "windows_files/tests.rs"]
 mod tests;
 
+/// The normalized DOS path of the object referenced by the open handle.
+pub(crate) fn final_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = vec![0u16; 32768];
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if length >= buffer.len() {
+        return Err(std::io::Error::other(
+            "Opened path exceeds the Windows path limit",
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&buffer[..length]).into())
+}
+
 /// Undo only an untouched creation, through the checked DELETE handle itself.
 /// No path-based unlink can delete a racing replacement. A nonempty folder is refused.
 pub fn undo_created(path: &Path, expected: Identity, source: Option<&[u8]>) -> Result<()> {

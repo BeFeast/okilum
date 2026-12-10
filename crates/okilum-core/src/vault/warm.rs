@@ -19,7 +19,8 @@ const LEGACY_SNAPSHOT_FILE: &str = "reader-snapshot.json";
 // v5 resolves links to non-Markdown files (#2905); old derived graphs must be rebuilt.
 // v7 rebuilds graphs whose fallback edges were suppressed by unavailable symlinks.
 // v8 adds persisted display titles and moves the source bank to reader-snapshot.bin.
-const SCHEMA: u32 = 8;
+// v9 discards sources, graph and index references made under the outside-link read policy.
+const SCHEMA: u32 = 9;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,9 +73,23 @@ impl SourceRevision {
     }
 
     pub fn read(path: &Path) -> std::io::Result<Self> {
+        Self::read_with(path, |size| crate::change_detection::hash_file(path, size))
+    }
+
+    fn read_in_vault(root: &Path, path: &Path) -> std::io::Result<Self> {
+        Self::read_with(path, |size| {
+            let file = crate::note_symlink::open_note(root, path)?;
+            crate::change_detection::hash_reader(file, size)
+        })
+    }
+
+    fn read_with(
+        path: &Path,
+        hash: impl FnOnce(u64) -> std::io::Result<[u8; 32]>,
+    ) -> std::io::Result<Self> {
         let mut revision = Self::metadata(path)?;
         if revision.needs_content_check(path) {
-            let hash = crate::change_detection::hash_file(path, revision.size)?;
+            let hash = hash(revision.size)?;
             if Self::metadata(path)? != revision {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -457,21 +472,17 @@ pub fn remember_primary(base: &Path, root: &Path, path: &str) -> Result<()> {
     ensure!(relative(path), "Invalid cached primary path");
     let root = super::canonical_root(root)?;
     let file_path = root.join(path);
-    ensure!(
-        file_path.canonicalize()?.starts_with(&root),
-        "Primary escaped its vault"
-    );
-    let before = SourceRevision::read(&file_path)?;
+    let before = SourceRevision::read_in_vault(&root, &file_path)?;
     ensure!(before.size <= MAX_BYTES, "Primary exceeds cache size limit");
     let mut bytes = Vec::new();
-    std::fs::File::open(&file_path)?
+    crate::note_symlink::open_note(&root, &file_path)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "Primary exceeds cache size limit"
     );
-    let stamp = SourceRevision::read(&file_path)?
+    let stamp = SourceRevision::read_in_vault(&root, &file_path)?
         .verified_after_read(&before, &bytes)
         .context("Primary changed during cache read")?;
     let snapshot = PrimarySnapshot {
@@ -762,6 +773,11 @@ impl StartupSnapshot {
     }
 
     pub fn source(&self, path: &str) -> Option<String> {
+        // A link may have changed targets since the primary was cached.
+        // Its bytes must be read again through the rooted note reader.
+        if crate::note_symlink::is_vault_symlink_note(&self.root, Path::new(path)) {
+            return None;
+        }
         self.latest
             .as_ref()
             .filter(|(p, _)| p == path)
@@ -1414,7 +1430,7 @@ fn check_source(
         result.cloud_placeholder = Some(path);
         return result;
     }
-    let before = SourceRevision::read(&path).ok();
+    let before = SourceRevision::read_in_vault(root, &path).ok();
     let old = previous.and_then(|p| p.sources.get(relative));
     if !stats.reuse.needs_read(before.as_ref(), old, force_read) {
         result.source = Some(old.unwrap().clone());
@@ -1443,7 +1459,7 @@ fn check_source(
                     error: error.to_string(),
                 });
             }
-            let after = SourceRevision::read(&path).ok();
+            let after = SourceRevision::read_in_vault(root, &path).ok();
             let stamp = before
                 .zip(after)
                 .and_then(|(before, after)| after.verified_after_read(&before, &bytes));

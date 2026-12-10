@@ -343,13 +343,12 @@ fn prepare_first_with_last_document(
     cancel.check()?;
     let mut opts = opts.clone();
     if let Some(path) = opts.open_path.as_deref() {
+        let link_vault = reader_open::enclosing_link_vault(path, &opts.reusable_roots);
+        let root = opts.vault.as_deref().or(link_vault.as_deref());
         let (path, created) = if opts.existing_path_only {
-            (
-                reader_open::resolve_requested_path(path, opts.vault.as_deref())?,
-                false,
-            )
+            (reader_open::resolve_requested_path(path, root)?, false)
         } else {
-            reader_open::resolve_explicit_path(path, opts.vault.as_deref())?
+            reader_open::resolve_explicit_path(path, root)?
         };
         if let Some(session) = opts.session_directory.as_deref() {
             if path
@@ -396,6 +395,8 @@ fn prepare_first_existing_document(
         .diagnostics
         .as_ref()
         .map(|trace| trace.phase("requested_path_resolve"));
+    let link_vault = reader_open::enclosing_link_vault(&path, &opts.reusable_roots);
+    let root = root.or(link_vault.as_deref());
     let canonical_path = reader_open::resolve_requested_path(&path, root).with_context(|| {
         format!(
             "Resolve requested path {}",
@@ -426,7 +427,11 @@ fn prepare_first_existing_document(
         .find(|root| canonical_path.starts_with(root));
     // Direct file delivery uses quick mode. An explicit vault-mode switch
     // prepares the vault and mounts the same typed preview after publication.
-    let quick_file = single_file || root.is_none();
+    let outside_link = root.is_some_and(|root| {
+        okilum_core::note_symlink::classify(root, &canonical_path)
+            == okilum_core::note_symlink::LinkKind::Outside
+    });
+    let quick_file = (single_file || root.is_none()) && !outside_link;
     if quick_file && canonical_path.is_file() && okilum_core::log::is_log_path(&canonical_path) {
         return prepare_log(&canonical_path, root, cancel);
     }
@@ -440,7 +445,9 @@ fn prepare_first_existing_document(
     if single_file && canonical_path.is_dir() {
         return prepare_folder_view(&canonical_path, cancel);
     }
-    if single_file || (canonical_path.is_file() && root.is_none() && reusable.is_none()) {
+    if !outside_link
+        && (single_file || (canonical_path.is_file() && root.is_none() && reusable.is_none()))
+    {
         let mut intent = reader_open::OpenIntent::validate_cached(&canonical_path, root, None)?;
         intent.single_file = true;
         let rel = intent
@@ -631,7 +638,18 @@ fn prepare_first_existing_document(
                         text,
                         encoding_damaged: vault.note_encoding_damaged(&rel),
                     },
-                    None => vault.read_note_display(&rel)?,
+                    None => match vault.read_note_display(&rel) {
+                        Ok(display) => display,
+                        Err(error) => match okilum_core::note_symlink::unavailable_reason(&error) {
+                            Some(reason) => {
+                                return Ok((
+                                    rel,
+                                    prepared_links::PreparedDocument::unavailable(reason),
+                                ))
+                            }
+                            None => return Err(error),
+                        },
+                    },
                 })
             };
             let damaged = display
@@ -2306,17 +2324,6 @@ impl Reader {
                                 vault.root.canonicalize()? == vault.root,
                                 "The opened folder has been redirected"
                             );
-                            // An outside file symlink is readable. Other paths
-                            // still have to resolve inside the vault.
-                            if !matches!(
-                                okilum_core::note_symlink::classify(
-                                    &vault.root,
-                                    &vault.root.join(&target)
-                                ),
-                                okilum_core::note_symlink::LinkKind::Outside
-                            ) {
-                                reader_files::checked_path(&vault.root, &target)?;
-                            }
                             let display = vault.read_note_display(&target)?;
                             (Arc::<str>::from(display.text), display.encoding_damaged)
                         }
@@ -7142,7 +7149,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_note_startup_keeps_the_vault_identity_of_an_outside_file() {
+    fn outside_symlink_startup_preserves_link_identity_with_an_empty_pane() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("vault");
         std::fs::create_dir(&root).unwrap();
@@ -7169,7 +7176,12 @@ mod tests {
         assert_eq!(intent.note.as_deref(), Some("Linked.md"));
         let (rel, prepared) = document.unwrap();
         assert_eq!(rel, "Linked.md");
-        assert!(prepared.source.contains("Outside target body."));
+        assert!(prepared.source.is_empty());
+        assert!(prepared.canonical_source.is_none());
+        assert_eq!(
+            prepared.unavailable_reason,
+            Some(okilum_core::note_symlink::OUTSIDE_UNAVAILABLE)
+        );
     }
 
     #[test]

@@ -466,12 +466,6 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    if cloud_placeholder(path) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            CloudPlaceholder,
-        ));
-    }
     crate::note_symlink::read_note_bytes(vault_root, path)
 }
 
@@ -1008,10 +1002,10 @@ impl Vault {
             if entry.file_type().is_symlink() {
                 use crate::note_symlink::LinkKind;
                 match crate::note_symlink::classify(root, path) {
-                    LinkKind::Unavailable => {
+                    LinkKind::Outside | LinkKind::Unavailable => {
                         unavailable_links.insert(rel.clone());
                     }
-                    LinkKind::Inside(_) | LinkKind::Outside => {}
+                    LinkKind::Inside(_) => {}
                     LinkKind::Plain | LinkKind::Directory => continue,
                 }
                 // Keep file links under their own path, including unavailable rows.

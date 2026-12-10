@@ -478,11 +478,10 @@ mod windows_rooted {
         path::Prefix,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-        FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, VOLUME_NAME_DOS,
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_OPEN_NO_RECALL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
     const _: () = assert!(
         windows_policy::DENIED_ATTRIBUTES
@@ -595,21 +594,7 @@ mod windows_rooted {
             .map_err(io_failure)
     }
     fn final_path(file: &File) -> Result<PathBuf, Failure> {
-        use std::os::windows::ffi::OsStringExt;
-        // A local extended-length Windows path is bounded at 32K UTF-16 units.
-        let mut buffer = vec![0u16; 32768];
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        } as usize;
-        if length == 0 || length >= buffer.len() {
-            return Err(Failure::Unreadable);
-        }
-        let path = PathBuf::from(OsString::from_wide(&buffer[..length]));
+        let path = windows_files::final_path(file).map_err(io_failure)?;
         local(&path)?;
         Ok(path)
     }

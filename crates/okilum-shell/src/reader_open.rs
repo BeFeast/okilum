@@ -16,6 +16,20 @@ pub(super) fn resolve_requested_path(path: &Path, root: Option<&Path>) -> std::i
     okilum_core::vault::canonical_root(path)
 }
 
+pub(super) fn enclosing_link_vault(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if !okilum_core::note_symlink::is_vault_symlink_note_path(path) {
+        return None;
+    }
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .cloned()
+        .or_else(|| okilum_core::vault_descriptor::find_enclosing_marked_vault(parent, roots))
+        .filter(|root| okilum_core::note_symlink::vault_link_path(root, path).is_some())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenIntent {
     pub root: PathBuf,
@@ -85,15 +99,22 @@ impl OpenIntent {
         // Inside an explicitly chosen vault any file opens as it would from the file
         // tree (PDF, image, archive…); a lone file still has to be a document kind.
         let in_vault = explicit_root.is_some();
-        if !path.is_file() || !(log || plain || markdown || in_vault) {
+        let linked = okilum_core::note_symlink::is_vault_symlink_note_path(&path);
+        if !(linked || path.is_file()) || !(log || plain || markdown || in_vault) {
             bail!("Choose a local Markdown, CSV, TSV, text, code or log file, or a folder");
         }
         // Fail before constructing a Reader rather than falling back to its first note.
         // Damaged Markdown is displayable read-only; encoding is not an admission gate.
-        if read_primary && (log || plain || !markdown) {
+        if read_primary && !linked && (log || plain || !markdown) {
             std::fs::File::open(&path).context("The file cannot be read")?;
-        } else if read_primary {
-            okilum_core::vault::read_display_source(&path)
+        } else if read_primary && !linked {
+            let root = explicit_root
+                .as_deref()
+                .or(reusable_root)
+                .filter(|root| path.starts_with(root))
+                .or_else(|| path.parent())
+                .context("The document has no containing directory")?;
+            okilum_core::vault::read_note_source_bytes(root, &path)
                 .context("The Markdown file cannot be read")?;
         }
         let parent = path
@@ -1398,13 +1419,14 @@ pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Res
         })
         .context("No file or vault was requested")?;
     let plain_open = opts.open_path.is_some() && opts.vault.is_none();
+    let link_vault = enclosing_link_vault(&path, &opts.reusable_roots);
+    let root = opts.vault.as_deref().or(link_vault.as_deref());
     let path = if opts.open_path.is_some() && !opts.existing_path_only {
-        let (path, created) = resolve_explicit_path(&path, opts.vault.as_deref())?;
+        let (path, created) = resolve_explicit_path(&path, root)?;
         opts.created_note |= created;
         path
     } else {
-        resolve_requested_path(&path, opts.vault.as_deref())
-            .context("This file or folder couldn’t be opened.")?
+        resolve_requested_path(&path, root).context("This file or folder couldn’t be opened.")?
     };
     let explicit_single_file = opts.single_file;
     if explicit_single_file && opts.open_path.is_some() && path.is_dir() {
@@ -1429,11 +1451,7 @@ pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Res
         && okilum_core::vault_descriptor::find_enclosing_marked_vault(&path, &[]).is_some();
     let intent = OpenIntent::validate_cached(
         &path,
-        if folder_view {
-            None
-        } else {
-            opts.vault.as_deref()
-        },
+        if folder_view { None } else { root },
         if explicit_single_file || marked_quick_viewer {
             None
         } else {
