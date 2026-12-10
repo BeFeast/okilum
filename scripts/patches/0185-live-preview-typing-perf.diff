@@ -1,0 +1,415 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 1d365f72..a367d53e 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4743,9 +4743,20 @@ fn visible_buffer_lines_for_runs(
+     if rows.is_empty() {
+         return runs;
+     }
+-    // Visible logical rows arrive in source order. Share the same style sweep
+-    // as wrapping, preserving provider override order and absolute IME offsets.
+-    let mut styles = super::projection_layout::StyleCursor::new(projection.styles());
++    // Visible logical rows arrive in source order. Index only styles
++    // intersecting the visible byte range, preserving provider override order.
++    let mut vis_start = usize::MAX;
++    let mut vis_end = 0;
++    for &row in rows {
++        let start = text.line_start_offset(row);
++        let end = (start + text.slice_line(row).len() + 1).min(text.len());
++        vis_start = vis_start.min(start);
++        vis_end = vis_end.max(end);
++    }
++    let mut styles = super::projection_layout::StyleCursor::for_range(
++        projection.styles(),
++        vis_start..vis_end,
++    );
+     for &row in rows {
+         let start = text.line_start_offset(row);
+         // layout_lines advances by the logical line bytes plus its LF separator,
+diff --git a/crates/base/src/input/base/marker_paint.rs b/crates/base/src/input/base/marker_paint.rs
+index b0a4c119..6c1b3260 100644
+--- a/crates/base/src/input/base/marker_paint.rs
++++ b/crates/base/src/input/base/marker_paint.rs
+@@ -125,9 +125,26 @@ pub(super) fn prepare(
+     let Some(pin) = &layout.projection else {
+         return vec![];
+     };
+-    if layout.text_align != TextAlign::Left || pin.projection.markers().is_empty() {
++    if layout.text_align != TextAlign::Left
++        || layout.lines.is_empty()
++        || pin.projection.markers().is_empty()
++    {
+         return vec![];
+     }
++    let vis_proj_start = layout.visible_line_byte_offsets[0];
++    let last_li = layout.lines.len() - 1;
++    let vis_proj_end = layout.visible_line_byte_offsets[last_li] + layout.lines[last_li].len();
++    let vis_src = pin
++        .projection
++        .to_source(
++            crate::input::projection::ProjectedByte(vis_proj_start),
++            ConcealBias::Left,
++        )
++        .zip(pin.projection.to_source(
++            crate::input::projection::ProjectedByte(vis_proj_end),
++            ConcealBias::Right,
++        ))
++        .map(|(s, e)| s.0..e.0);
+     let stamp = LayoutStamp {
+         source: layout.source_stamp,
+         presentation: layout.presentation_epoch,
+@@ -142,14 +159,22 @@ pub(super) fn prepare(
+         if marker.range.start.0 >= marker.range.end.0
+             || marker.scope.start.0 > marker.range.start.0
+             || marker.range.end.0 > marker.scope.end.0
+-            || [
+-                marker.range.start.0,
+-                marker.range.end.0,
+-                marker.scope.start.0,
+-                marker.scope.end.0,
+-            ]
+-            .iter()
+-            .any(|i| !validated.is_boundary(pin, *i))
++        {
++            return vec![];
++        }
++        if let Some(ref vis) = vis_src {
++            if marker.range.end.0 <= vis.start || marker.range.start.0 >= vis.end {
++                continue;
++            }
++        }
++        if [
++            marker.range.start.0,
++            marker.range.end.0,
++            marker.scope.start.0,
++            marker.scope.end.0,
++        ]
++        .iter()
++        .any(|i| !validated.is_boundary(pin, *i))
+         {
+             return vec![];
+         }
+@@ -189,6 +214,8 @@ pub(super) fn prepare(
+             marker.range.start.0..marker.range.end.0,
+         ));
+     }
++    markers.sort_by_key(|(range, _, _)| range.start);
++    let disjoint_markers = markers.windows(2).all(|w| w[0].0.end <= w[1].0.start);
+     let checked_tasks = pin.projection.decorations().and_then(|d| {
+         d.slots.task_box.map(|slot| (slot.checked_text, d.checked_tasks.as_slice()))
+     });
+@@ -220,8 +247,16 @@ pub(super) fn prepare(
+                     let mut spans = Vec::new();
+                     let mut shapes = Vec::new();
+                     let mut formatting_glyphs = Vec::new();
+-                    for (range, kind, source) in &markers {
+-                        if range.end <= start || range.start >= offset {
++                    let first_marker = if disjoint_markers {
++                        markers.partition_point(|(range, _, _)| range.end <= start)
++                    } else {
++                        0
++                    };
++                    for (range, kind, source) in &markers[first_marker..] {
++                        if range.start >= offset {
++                            break;
++                        }
++                        if range.end <= start {
+                             continue;
+                         }
+                         // A marker spanning visual rows cannot be replaced partially.
+@@ -327,6 +362,23 @@ pub(super) fn code_rows(layout: &LastLayout, validated: &MarkerSource) -> Vec<Ve
+     let Some(pin) = &layout.projection else {
+         return vec![];
+     };
++    if layout.lines.is_empty() {
++        return vec![];
++    }
++    let vis_proj_start = layout.visible_line_byte_offsets[0];
++    let last_li = layout.lines.len() - 1;
++    let vis_proj_end = layout.visible_line_byte_offsets[last_li] + layout.lines[last_li].len();
++    let vis_src = pin
++        .projection
++        .to_source(
++            crate::input::projection::ProjectedByte(vis_proj_start),
++            ConcealBias::Left,
++        )
++        .zip(pin.projection.to_source(
++            crate::input::projection::ProjectedByte(vis_proj_end),
++            ConcealBias::Right,
++        ))
++        .map(|(s, e)| s.0..e.0);
+     let blocks: Vec<_> = pin
+         .projection
+         .markers()
+@@ -334,10 +386,15 @@ pub(super) fn code_rows(layout: &LastLayout, validated: &MarkerSource) -> Vec<Ve
+         .filter(|marker| matches!(marker.kind, MarkerKind::CodeBlock))
+         .filter_map(|marker| {
+             let (start, end) = (marker.range.start, marker.range.end);
+-            if start.0 >= end.0
+-                || !validated.is_boundary(pin, start.0)
+-                || !validated.is_boundary(pin, end.0)
+-            {
++            if start.0 >= end.0 {
++                return None;
++            }
++            if let Some(ref vis) = vis_src {
++                if end.0 <= vis.start || start.0 >= vis.end {
++                    return None;
++                }
++            }
++            if !validated.is_boundary(pin, start.0) || !validated.is_boundary(pin, end.0) {
+                 return None;
+             }
+             let projected = pin.projection.to_projected(start, ConcealBias::Left)?.0
+diff --git a/crates/base/src/input/editor/display_map/projected_cache.rs b/crates/base/src/input/editor/display_map/projected_cache.rs
+index 99b1c322..73cf1cb4 100644
+--- a/crates/base/src/input/editor/display_map/projected_cache.rs
++++ b/crates/base/src/input/editor/display_map/projected_cache.rs
+@@ -430,8 +430,104 @@ fn discover_dirty_rows(old: &dyn SourceProjection, old_rows: usize,
+             && map_byte(a.range.end.0, false) == Some(b.range.end.0)
+             && a.font_family == b.font_family && a.bold == b.bold && a.italic == b.italic
+     });
+-    dirty.include(style_rows(old, old_index, a, text_dirty.old.clone()),
+-        style_rows(new, new_index, b, text_dirty.new.clone()), old_rows, new_rows);
++    // Providers may append multiple sorted passes (base Markdown styles, code
++    // syntax, overlay runs). An edit touching the start of pass 1 and pass 3
++    // spans unchanged styles in between. When no two `font_family` styles
++    // overlap within `a` or `b`, layout metrics (`bold` OR, `italic` OR, and
++    // disjoint `font_family`) are order-independent within the middle slice, so
++    // a sorted multiset diff isolates only actually changed rows.
++    let mut refined = false;
++    if a.len() + b.len() > 16 {
++        let has_family_overlap = |styles: &[ProjectionStyle]| {
++            let mut fams: Vec<(usize, usize)> = styles
++                .iter()
++                .filter(|s| s.font_family.is_some() && s.range.start.0 < s.range.end.0)
++                .map(|s| (s.range.start.0, s.range.end.0))
++                .collect();
++            if fams.len() < 2 {
++                return false;
++            }
++            fams.sort_unstable();
++            let mut max_end = fams[0].1;
++            for &(s, e) in &fams[1..] {
++                if s < max_end {
++                    return true;
++                }
++                max_end = max_end.max(e);
++            }
++            false
++        };
++        if !has_family_overlap(a) && !has_family_overlap(b) {
++            type StyleKey<'a> = (usize, usize, bool, bool, Option<&'a str>);
++            let mut old_mapped: Vec<(StyleKey<'_>, &ProjectionStyle)> = Vec::with_capacity(a.len());
++            let mut old_unmatched: Vec<ProjectionStyle> = Vec::new();
++            for s in a {
++                if let (Some(ms), Some(me)) =
++                    (map_byte(s.range.start.0, true), map_byte(s.range.end.0, false))
++                {
++                    old_mapped.push(((ms, me, s.bold, s.italic, s.font_family.as_deref()), s));
++                } else {
++                    old_unmatched.push(s.clone());
++                }
++            }
++            let mut new_mapped: Vec<(StyleKey<'_>, &ProjectionStyle)> = b
++                .iter()
++                .map(|s| {
++                    (
++                        (
++                            s.range.start.0,
++                            s.range.end.0,
++                            s.bold,
++                            s.italic,
++                            s.font_family.as_deref(),
++                        ),
++                        s,
++                    )
++                })
++                .collect();
++            old_mapped.sort_unstable_by_key(|(k, _)| *k);
++            new_mapped.sort_unstable_by_key(|(k, _)| *k);
++            let mut new_unmatched: Vec<ProjectionStyle> = Vec::new();
++            let (mut i, mut j) = (0, 0);
++            while i < old_mapped.len() && j < new_mapped.len() {
++                match old_mapped[i].0.cmp(&new_mapped[j].0) {
++                    std::cmp::Ordering::Equal => {
++                        i += 1;
++                        j += 1;
++                    }
++                    std::cmp::Ordering::Less => {
++                        old_unmatched.push(old_mapped[i].1.clone());
++                        i += 1;
++                    }
++                    std::cmp::Ordering::Greater => {
++                        new_unmatched.push(new_mapped[j].1.clone());
++                        j += 1;
++                    }
++                }
++            }
++            for &(_, s) in &old_mapped[i..] {
++                old_unmatched.push(s.clone());
++            }
++            for &(_, s) in &new_mapped[j..] {
++                new_unmatched.push(s.clone());
++            }
++            dirty.include(
++                style_rows(old, old_index, &old_unmatched, text_dirty.old.clone()),
++                style_rows(new, new_index, &new_unmatched, text_dirty.new.clone()),
++                old_rows,
++                new_rows,
++            );
++            refined = true;
++        }
++    }
++    if !refined {
++        dirty.include(
++            style_rows(old, old_index, a, text_dirty.old.clone()),
++            style_rows(new, new_index, b, text_dirty.new.clone()),
++            old_rows,
++            new_rows,
++        );
++    }
+     let (a, b) = changed_middle(old.line_scales(), new.line_scales(), |a, b|
+         text_dirty.map_row(a.line) == Some(b.line) && a.scale == b.scale && a.hang == b.hang);
+     for item in a { dirty.include(item.line..item.line + 1, text_dirty.new.clone(), old_rows, new_rows); }
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 408c2858..89135d69 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -916,6 +916,7 @@ impl TextWrapper {
+         let scales = projection.line_scales();
+         let indents = projection.line_indents();
+         let mut styles = None;
++        let mut ascii_widths: Option<(gpui::FontId, u32, [Option<Pixels>; 128])> = None;
+         // The shared cache driver invokes this closure only for dirty rows.
+         // No-op publications do not even build the style cursor.
+         let lines = cache.update_projection(projection.as_ref(), text.lines_len(), layout, |row, cache, dirty| {
+@@ -934,19 +935,69 @@ impl TextWrapper {
+             let full_runs = if crate::font_presentation::has_emoji(&line) {
+                 crate::font_presentation::font_runs(&line, &full_runs).into_owned()
+             } else { full_runs };
++            let raw_hang = crate::input::projection::line_hang(scales, row);
++            let prefix = crate::input::projection::line_indent(indents, row);
+             let key = super::projected_cache::LineKey::new(
+                 &line, &full_runs, font_size, self.wrap_width, window.scale_factor(),
+-                crate::input::projection::line_hang(scales, row), hang_room)
+-                .with_indent(crate::input::projection::line_indent(indents, row));
++                raw_hang, hang_room)
++                .with_indent(prefix);
+             if let Some(item) = cache.get(&key) {
+                 cache.retain(key, item.clone());
+                 return item;
+             }
++            // Fast path: a line without hang/prefix that is empty, unwrapped,
++            // or a single-run printable ASCII line whose conservative character
++            // advance sum fits strictly inside `wrap_width` cannot wrap and
++            // does not need HarfBuzz shaping here.
++            if raw_hang == 0 && prefix == 0 {
++                let provably_unwrapped = match self.wrap_width {
++                    None => true,
++                    Some(_) if line.is_empty() => true,
++                    Some(wrap_width)
++                        if full_runs.len() == 1
++                            && line.bytes().all(|b| (b' '..=b'~').contains(&b)) =>
++                    {
++                        let text_system = window.text_system();
++                        let font_id = text_system.resolve_font(&full_runs[0].font);
++                        let size_bits = f32::from(font_size).to_bits();
++                        let table = match &mut ascii_widths {
++                            Some((cached_id, cached_size, table))
++                                if *cached_id == font_id && *cached_size == size_bits =>
++                            {
++                                table
++                            }
++                            slot => {
++                                *slot = Some((font_id, size_bits, [None; 128]));
++                                &mut slot.as_mut().unwrap().2
++                            }
++                        };
++                        let mut sum = px(0.);
++                        for b in line.bytes() {
++                            let w = *table[b as usize].get_or_insert_with(|| {
++                                text_system.layout_width(font_id, font_size, b as char)
++                            });
++                            sum += w;
++                        }
++                        sum > px(0.) && sum * 1.15 < wrap_width
++                    }
++                    _ => false,
++                };
++                if provably_unwrapped {
++                    let item = LineItem {
++                        len: line.len(),
++                        indent: 0,
++                        prefix_hang: px(0.),
++                        wrapped_lines: smallvec::smallvec![0..line.len()],
++                    };
++                    cache.retain(key, item.clone());
++                    return item;
++                }
++            }
+             reshaped += 1;
+             // A hanging prefix (a revealed heading marker) that fits the room
+             // left of the text is drawn in the margin, so the line wraps as if
+             // it were not there: revealing it never changes the rows (#1034).
+-            let hang = crate::input::projection::line_hang(scales, row);
++            let hang = raw_hang;
+             let hang = if hang > 0 && hang < line.len() && line.is_char_boundary(hang) && !has_rtl(&line) {
+                 let runs = styles.runs(start..start + hang, &self.font, gpui::black());
+                 let marker = window
+@@ -996,7 +1047,6 @@ impl TextWrapper {
+             // viewport. Excess nesting hangs to the left; at least half the
+             // editor remains available for text (#1641). This depends only on
+             // prefix bytes and width, never on the caret/reveal state.
+-            let prefix = crate::input::projection::line_indent(indents, row);
+             let (ranges, indent, prefix_hang) = match (shaped.first(), self.wrap_width) {
+                 (Some(first), Some(width))
+                     if hang == 0 && prefix > 0 && prefix < line.len()
+diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
+index 11d62736..a6f7173c 100644
+--- a/crates/base/src/input/projection.rs
++++ b/crates/base/src/input/projection.rs
+@@ -476,6 +476,7 @@ impl PinnedProjection {
+ pub(crate) struct ProjectionSession {
+     pub(crate) source_text: Option<SourceText>,
+     pub(crate) enabled: bool,
++    pub(crate) active_projection: bool,
+     pub(crate) stamp: LayoutStamp,
+     pub(crate) active: ActiveSource,
+     pub(crate) provider: Option<Arc<dyn ProjectionProvider>>,
+@@ -487,6 +488,7 @@ impl Default for ProjectionSession {
+         Self {
+             source_text: Some(SourceText::from_rope(ropey::Rope::new())),
+             enabled: false,
++            active_projection: false,
+             stamp: LayoutStamp {
+                 source: SourceStamp {
+                     document: NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed),
+@@ -540,6 +542,7 @@ impl ProjectionSession {
+         let mut trace = TraceSpan::new("provider_compose", TraceIdentity::new(self.stamp.source, self.stamp.presentation, self.current.is_some()));
+         trace.counts([self.active.anchor.0 as u64, self.active.head.0 as u64, self.active.composition.is_some() as u64, self.active.replacement.is_some() as u64]);
+         self.current = None;
++        self.active_projection = false;
+         let Some(provider) = &self.provider else {
+             trace.outcome("no_provider");
+             return;
+@@ -560,6 +563,7 @@ impl ProjectionSession {
+         }
+         trace.outcome("accepted");
+         self.current = Some(projection);
++        self.active_projection = true;
+         trace.current(TraceIdentity::new(self.stamp.source, self.stamp.presentation, true));
+     }
+     pub(crate) fn pin(&self) -> Option<PinnedProjection> {
+diff --git a/crates/base/src/input/projection_layout.rs b/crates/base/src/input/projection_layout.rs
+index 9302ea4a..224a60a7 100644
+--- a/crates/base/src/input/projection_layout.rs
++++ b/crates/base/src/input/projection_layout.rs
+@@ -85,6 +85,7 @@ pub(super) struct StyleCursor<'a> {
+ }
+ 
+ impl<'a> StyleCursor<'a> {
++    #[cfg(test)]
+     pub(super) fn new(styles: &'a [ProjectionStyle]) -> Self {
+         let mut starts: Vec<_> = styles.iter().enumerate().collect();
+         starts.sort_by_key(|(_, style)| style.range.start.0);

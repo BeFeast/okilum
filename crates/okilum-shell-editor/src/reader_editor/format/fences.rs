@@ -106,6 +106,52 @@ pub fn enter(text: &str, selection: Range<usize>) -> Option<ListEdit> {
     })
 }
 
+/// Rope quick-reject wrapper around [`typed`]: avoids flattening the rope on
+/// ordinary keystrokes, and delegates every 3rd+ fence character to [`typed`]
+/// verbatim so CommonMark/frontmatter/container semantics remain identical.
+pub fn typed_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+    ch: char,
+) -> Option<TypedEdit> {
+    use crate::reader_editor::rope_text;
+    if !selection.is_empty()
+        || !matches!(ch, '`' | '~')
+        || rope_text::run_before(text, selection.start, ch as u8) < 2
+    {
+        return None;
+    }
+    typed(text, selection, ch)
+}
+
+/// Rope quick-reject wrapper around [`enter`]: avoids flattening the rope on
+/// non-fence lines, and delegates adjacent fence-line Enter to [`enter`] verbatim.
+pub fn enter_text(
+    text: &okilum_core::source_projection::revision::Text,
+    selection: Range<usize>,
+) -> Option<ListEdit> {
+    use crate::reader_editor::rope_text;
+    if !selection.is_empty() {
+        return None;
+    }
+    let at = selection.start;
+    let lstart = rope_text::line_start(text, at);
+    let end = rope_text::line_end(text, lstart);
+    if at != end {
+        return None;
+    }
+    let line = text.slice(lstart..end);
+    if !line.contains("```") && !line.contains("~~~") {
+        return None;
+    }
+    let next = rope_text::next_line(text, end)?;
+    let next_slice = text.slice(next);
+    if !next_slice.contains("```") && !next_slice.contains("~~~") {
+        return None;
+    }
+    enter(text, selection)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

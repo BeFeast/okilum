@@ -611,10 +611,9 @@ struct MathOverlay {
 
 #[derive(Clone)]
 struct MathSegment {
-    rendered: String,
+    rendered: Arc<tex::Linear>,
     core: Range<usize>,
     shown: Range<usize>,
-    runs: Vec<tex::Run>,
 }
 
 impl MathOverlay {
@@ -642,8 +641,7 @@ impl MathOverlay {
             segments.push(MathSegment {
                 core,
                 shown,
-                rendered: rendered.text.clone(),
-                runs: rendered.runs.clone(),
+                rendered,
             });
         }
         let text = if let Some((old, edit)) =
@@ -661,39 +659,58 @@ impl MathOverlay {
                     None
                 }
             };
-            for item in &old.segments {
-                if !segments.iter().any(|next| {
-                    moved(&item.core).as_ref() == Some(&next.core) && item.rendered == next.rendered
-                }) {
-                    if dirty {
-                        start = start.min(item.core.start);
-                        end = end.max(item.core.end);
-                    } else {
-                        start = item.core.start;
-                        end = item.core.end;
-                        dirty = true;
+            let mut include = |range: Range<usize>| {
+                if dirty {
+                    start = start.min(range.start);
+                    end = end.max(range.end);
+                } else {
+                    start = range.start;
+                    end = range.end;
+                    dirty = true;
+                }
+            };
+            // Both segment slices are strictly sorted and disjoint by `core`,
+            // and `moved` preserves strict ordering on surviving segments.
+            let (mut old_ix, mut new_ix) = (0, 0);
+            while old_ix < old.segments.len() && new_ix < segments.len() {
+                let old_item = &old.segments[old_ix];
+                let Some(mapped) = moved(&old_item.core) else {
+                    include(old_item.core.clone());
+                    old_ix += 1;
+                    continue;
+                };
+                let new_item = &segments[new_ix];
+                if mapped == new_item.core {
+                    if old_item.rendered.text != new_item.rendered.text {
+                        include(old_item.core.clone());
+                        include(
+                            edit.backward(new_item.core.start)..edit.backward(new_item.core.end),
+                        );
                     }
+                    old_ix += 1;
+                    new_ix += 1;
+                } else if (mapped.start, mapped.end) < (new_item.core.start, new_item.core.end) {
+                    include(old_item.core.clone());
+                    old_ix += 1;
+                } else {
+                    include(edit.backward(new_item.core.start)..edit.backward(new_item.core.end));
+                    new_ix += 1;
                 }
             }
-            for item in &segments {
-                if !old.segments.iter().any(|old| {
-                    moved(&old.core).as_ref() == Some(&item.core) && old.rendered == item.rendered
-                }) {
-                    let range = edit.backward(item.core.start)..edit.backward(item.core.end);
-                    if dirty {
-                        start = start.min(range.start);
-                        end = end.max(range.end);
-                    } else {
-                        start = range.start;
-                        end = range.end;
-                        dirty = true;
-                    }
-                }
+            for old_item in &old.segments[old_ix..] {
+                include(old_item.core.clone());
             }
-            for item in &old.segments {
+            for new_item in &segments[new_ix..] {
+                include(edit.backward(new_item.core.start)..edit.backward(new_item.core.end));
+            }
+            let seam_start = old.segments.partition_point(|s| s.core.end <= start);
+            if let Some(item) = old.segments.get(seam_start) {
                 if item.core.start < start && start < item.core.end {
                     start = item.core.start;
                 }
+            }
+            let seam_end = old.segments.partition_point(|s| s.core.end <= end);
+            if let Some(item) = old.segments.get(seam_end) {
                 if item.core.start < end && end < item.core.end {
                     end = item.core.end;
                 }
@@ -701,13 +718,16 @@ impl MathOverlay {
             let new_end = edit.forward(end);
             let mut fragment = String::new();
             let mut at = start;
-            for item in segments
-                .iter()
-                .filter(|s| start <= s.core.start && s.core.end <= new_end)
-            {
-                fragment.push_str(&display.slice(at..item.core.start));
-                fragment.push_str(&item.rendered);
-                at = item.core.end;
+            let first = segments.partition_point(|s| s.core.start < start);
+            for item in &segments[first..] {
+                if item.core.start > new_end {
+                    break;
+                }
+                if item.core.end <= new_end {
+                    fragment.push_str(&display.slice(at..item.core.start));
+                    fragment.push_str(&item.rendered.text);
+                    at = item.core.end;
+                }
             }
             fragment.push_str(&display.slice(at..new_end));
             let range = old.forward(start, ConcealBias::Left)..old.forward(end, ConcealBias::Right);
@@ -716,18 +736,21 @@ impl MathOverlay {
             } else {
                 old.text.replace(range, &fragment)
             }
+        } else if segments.is_empty() {
+            display.clone()
         } else {
-            let mut text = display.clone();
+            let mut rope = display.rope().clone();
             for item in segments.iter().rev() {
-                text = text.replace(item.core.clone(), &item.rendered);
+                rope.remove(item.core.clone());
+                rope.insert(item.core.start, &item.rendered.text);
             }
-            text
+            okilum_core::source_projection::revision::Text::from_rope(rope)
         };
         let mut drawn = 0;
         let breaks = segments
             .iter()
             .filter_map(|segment| {
-                let count = segment.rendered.matches('\n').count();
+                let count = segment.rendered.text.matches('\n').count();
                 drawn += count;
                 (count > 0).then(|| (display.line_at(segment.core.start), drawn))
             })
@@ -777,6 +800,9 @@ impl MathOverlay {
     /// Move core-display style runs onto the drawn text and give each drawn
     /// formula its own runs: letters italic, the surrounding style kept.
     fn restyle(&self, runs: Vec<ProjectionStyle>) -> Vec<ProjectionStyle> {
+        if self.segments.is_empty() {
+            return runs;
+        }
         let mut out = Vec::with_capacity(runs.len() + self.segments.len());
         let mut covering: Vec<Option<ProjectionStyle>> = vec![None; self.segments.len()];
         for mut run in runs {
@@ -829,7 +855,7 @@ impl MathOverlay {
                     ..base.clone()
                 });
             };
-            for run in &segment.runs {
+            for run in &segment.rendered.runs {
                 piece(at..offset + run.range.start, false, false, &mut out);
                 piece(
                     offset + run.range.start..offset + run.range.end,
@@ -1554,7 +1580,7 @@ fn projected_styles(
     colors: Option<ProjectionColors>,
     code_font: &str,
 ) -> Option<Vec<ProjectionStyle>> {
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(styles.len() * 2);
     for style in styles {
         // Headings never nest, so the level of the open heading is enough.
         let mut level = 0;
@@ -1582,7 +1608,7 @@ fn projected_styles(
     events.sort_unstable();
     let mut counts = [0i32; 8];
     let mut heading_level = 1;
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(styles.len());
     let mut index = 0;
     while index < events.len() {
         let start = events[index].0;
