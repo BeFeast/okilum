@@ -269,6 +269,8 @@ struct Saved {
     tree_auto_reveal: bool,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
+    /// Show a transient toast naming each executed keyboard shortcut (#3750); off by default.
+    shortcut_toast: bool,
     #[serde(deserialize_with = "lenient_draft_archive_days")]
     draft_archive_days: Option<u32>,
     /// How a note opens in a new window (#2817): "edit" opens notes in the
@@ -370,6 +372,7 @@ impl Default for Saved {
             tree_note_titles: false,
             tree_auto_reveal: false,
             recent_previews: true,
+            shortcut_toast: false,
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
             note_open_mode: String::new(),
             code_soft_wrap: false,
@@ -427,6 +430,7 @@ struct Store {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     recent_previews_changed: bool,
+    shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
@@ -583,6 +587,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
         recent_previews_changed: false,
+        shortcut_toast_changed: false,
         draft_archive_days_changed: false,
         note_open_mode_changed: false,
         code_soft_wrap_changed: false,
@@ -837,6 +842,7 @@ struct WriteJob {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     recent_previews_changed: bool,
+    shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
     note_open_mode_changed: bool,
     code_soft_wrap_changed: bool,
@@ -974,6 +980,9 @@ impl WriteJob {
         }
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
+        }
+        if self.shortcut_toast_changed {
+            latest.shortcut_toast = self.saved.shortcut_toast;
         }
         if self.draft_archive_days_changed {
             latest.draft_archive_days = self.saved.draft_archive_days;
@@ -1153,6 +1162,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
             && !state.recent_previews_changed
+            && !state.shortcut_toast_changed
             && !state.draft_archive_days_changed
             && !state.note_open_mode_changed
             && !state.vault_open_changed
@@ -1204,6 +1214,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
         recent_previews_changed: state.recent_previews_changed,
+        shortcut_toast_changed: state.shortcut_toast_changed,
         draft_archive_days_changed: state.draft_archive_days_changed,
         note_open_mode_changed: state.note_open_mode_changed,
         code_soft_wrap_changed: state.code_soft_wrap_changed,
@@ -1486,6 +1497,22 @@ pub fn set_toolbar_labels(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.toolbar_labels = value;
     state.toolbar_labels_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub fn shortcut_toast(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.shortcut_toast)
+}
+
+pub fn set_shortcut_toast(value: bool, cx: &mut App) {
+    if !installed(cx) || shortcut_toast(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.shortcut_toast = value;
+    state.shortcut_toast_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2370,6 +2397,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
         state.recent_previews_changed = false;
+        state.shortcut_toast_changed = false;
         state.draft_archive_days_changed = false;
         state.note_open_mode_changed = false;
         state.code_soft_wrap_changed = false;
@@ -3533,6 +3561,7 @@ mod tests {
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
                 recent_previews_changed: false,
+                shortcut_toast_changed: false,
                 draft_archive_days_changed: false,
                 note_open_mode_changed: false,
                 code_soft_wrap_changed: false,
@@ -3784,6 +3813,7 @@ mod tests {
                     tree_note_titles_changed: false,
                     tree_auto_reveal_changed: false,
                     recent_previews_changed: false,
+                    shortcut_toast_changed: false,
                     draft_archive_days_changed: false,
                     note_open_mode_changed: false,
                     code_soft_wrap_changed: false,
