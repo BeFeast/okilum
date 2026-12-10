@@ -1386,6 +1386,7 @@ pub fn run() {
         let components_phase = diagnostics.phase("components_init");
         gpui_component::init(cx);
         reader_toast::init(cx);
+        okilum_shell_platform::shortcut_toast::install(reader_shortcuts::action_label, cx);
         okilum_shell_platform::hooks::install(
             env!("OKILUM_RELEASE_VERSION"),
             reader_toast::error,

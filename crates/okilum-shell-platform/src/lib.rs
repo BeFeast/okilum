@@ -44,6 +44,7 @@ pub mod reader_trash_fs;
 #[cfg(windows)]
 #[path = "reader_trash_fs_windows.rs"]
 pub mod reader_trash_fs;
+pub mod shortcut_toast;
 #[cfg(windows)]
 pub mod url_protocol;
 #[cfg(any(windows, test))]
