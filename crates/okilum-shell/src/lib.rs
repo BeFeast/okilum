@@ -483,10 +483,14 @@ type IndexBuildHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 type FirstDocumentRead = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
+type OutsideNoteSnapshot = Arc<std::sync::OnceLock<okilum_core::note_symlink::OutsideNoteLinks>>;
+
 #[derive(Default, Clone)]
 struct Opts {
     /// Worker-only inventory reuse during a full refresh of the current root.
     publication_vault: Option<Arc<Vault>>,
+    outside_notes: Option<OutsideNoteSnapshot>,
+    explicit_duplicate_selection: bool,
     /// Opt-in backend client; the ordinary reader remains unchanged.
     brain_endpoint: Option<std::net::SocketAddr>,
     /// Open the managed workspace chooser only by explicit request.
@@ -682,6 +686,7 @@ struct Reader {
     index_dir: Option<PathBuf>,
     cache_lease: Option<Arc<reader_cache::Lease>>,
     vault: Arc<Vault>,
+    outside_notes: Option<OutsideNoteSnapshot>,
     vault_publication_revision: (u64, u64),
     source_publication_epoch: u64,
     searcher: Option<Arc<Searcher>>,

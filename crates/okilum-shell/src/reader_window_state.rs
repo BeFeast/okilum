@@ -135,6 +135,7 @@ impl Reader {
             index_dir,
             cache_lease: None,
             vault,
+            outside_notes: None,
             searcher,
             vault_root: vault_root.clone(),
             watcher: None,

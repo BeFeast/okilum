@@ -1,21 +1,89 @@
-# Open the vault link by its own identity and verify the pane stays empty.
+# Startup and session restore refuse the outside source. Explicit opens admit it.
 appearance: light
 open: Outside.md
-outside_note: |
-  # External secret
+note: |
+  # Start page
 
-  The outside fox stays outside the vault.
-region: [280, 90, 1070, 650]
-# Verify the transient reason in the first ready frame.
+  The control sentence contains the word insidequartz.
+
+  [[Outside|Open linked document]]
+outside_note: |
+  # External document
+
+  The outside document contains the word outsidequartz.
+region: [280, 80, 1070, 650]
+# Check the startup explanation in the first ready frame.
 ready_text: Linked from outside this vault
+wait_for_vault: 20
+rig:
+  persistent_pointer: true
 generate:
   - path: Outside.md
     kind: symlink
     outside: true
 steps:
-  - id: listed-link
-    region: [0, 80, 260, 520]
-    text: Outside
-  - id: no-outside-content
-    region: [300, 90, 780, 540]
-    text_absent: [External secret, outside fox]
+  - id: startup-refuses
+    text_absent: [External document, outsidequartz]
+  - id: select-start
+    click: [58, 166]
+    wait: 1
+    text: Open linked document
+  - id: open-link-from-tree
+    click_word: Outside
+    click_region: [0, 120, 260, 80]
+    wait: 1
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: return-to-start
+    click: [58, 166]
+    wait: 1
+    text: Open linked document
+  - id: follow-document-link
+    click_word: linked
+    click_region: [300, 225, 740, 85]
+    wait: 1
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: open-name-search
+    keys: [k]
+    mods: [ctrl]
+    region: [350, 50, 666, 470]
+    text: Quick open
+  - id: find-link-by-name
+    type: Outside
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: 1 file
+  - id: open-link
+    keys: [Return]
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: read-only
+    keys: [e]
+    mods: [ctrl]
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: open-full-text-search
+    keys: [f]
+    mods: [ctrl, shift]
+    region: [350, 50, 666, 470]
+    text: Search contents
+  - id: search-positive-control
+    type: insidequartz
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: insidequartz
+  - id: replace-query
+    keys: [Escape]
+    region: [350, 50, 666, 470]
+    text: Type to search note contents
+  - id: search-for-outside-content
+    type: outsidequartz
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: No matches
+    text_absent: [External document, Outside.md]
+  - id: outside-query
+    region: [374, 92, 612, 27]
+    text: outsidequartz
+  - id: session-restore-refuses
+    restart: session
+    wait: 1
+    text: Linked from outside this vault
+    text_absent: [External document, outsidequartz]

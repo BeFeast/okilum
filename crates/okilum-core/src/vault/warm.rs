@@ -1240,7 +1240,7 @@ pub fn reconcile_with_reader_and_inventory(
     read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
     inventory: impl FnOnce(&Vault) -> Result<()>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
-    let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint)?;
+    let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint, None)?;
     inventory(&vault)?;
     let mut bank = CheckedSources::default();
     for (count, note) in vault
@@ -1298,7 +1298,7 @@ pub fn reconcile_parallel_with_reader(
         &[],
         checkpoint,
         read,
-        |_| Ok(()),
+        (|_: &Vault| Ok(()), None),
     )
 }
 
@@ -1316,10 +1316,12 @@ pub fn reconcile_parallel_prioritized(
         priority,
         checkpoint,
         |_| Ok(()),
+        None,
     )
 }
 
 /// Parallel source reconciliation with an early metadata-only publication.
+/// The Reader can capture outside-link identities during its initial scan.
 pub fn reconcile_parallel_prioritized_with_inventory(
     root: &Path,
     previous: Option<&Snapshot>,
@@ -1327,6 +1329,7 @@ pub fn reconcile_parallel_prioritized_with_inventory(
     priority: &[String],
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     inventory: impl FnOnce(&Vault) -> Result<()>,
+    outside: Option<&std::sync::OnceLock<crate::note_symlink::OutsideNoteLinks>>,
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
     let vault_root = super::canonical_root(root)?;
     reconcile_parallel_prioritized_with_reader(
@@ -1336,7 +1339,7 @@ pub fn reconcile_parallel_prioritized_with_inventory(
         priority,
         checkpoint,
         &|path| super::read_note_source_bytes(&vault_root, path),
-        inventory,
+        (inventory, outside),
     )
 }
 
@@ -1347,13 +1350,16 @@ fn reconcile_parallel_prioritized_with_reader(
     priority: &[String],
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     read: &(impl Fn(&Path) -> std::io::Result<Vec<u8>> + Sync),
-    inventory: impl FnOnce(&Vault) -> Result<()>,
+    (inventory, outside): (
+        impl FnOnce(&Vault) -> Result<()>,
+        Option<&std::sync::OnceLock<crate::note_symlink::OutsideNoteLinks>>,
+    ),
 ) -> Result<(Vault, Snapshot, ReconcileStats)> {
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
-    let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint)?;
+    let (canonical, previous, mut vault) = begin_reconcile(root, previous, checkpoint, outside)?;
     inventory(&vault)?;
     let mut work: Vec<_> = vault
         .entries
@@ -1442,12 +1448,18 @@ fn begin_reconcile<'a>(
     root: &Path,
     previous: Option<&'a Snapshot>,
     checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    outside: Option<&std::sync::OnceLock<crate::note_symlink::OutsideNoteLinks>>,
 ) -> Result<(PathBuf, Option<&'a Snapshot>, Vault)> {
     // Use one identity for scan paths, source diagnostics, and cache validation.
     let canonical = super::canonical_root(root)
         .with_context(|| format!("Resolve vault directory {}", display_path(root)))?;
     let previous = previous.filter(|p| p.root == canonical && p.schema == SCHEMA);
-    let vault = Vault::scan_metadata_with(&canonical, checkpoint)?;
+    let pending = outside.filter(|snapshot| snapshot.get().is_none());
+    let mut links = pending.map(|_| crate::note_symlink::OutsideNoteLinks::new(&canonical));
+    let vault = Vault::scan_metadata_capturing(&canonical, checkpoint, links.as_mut())?;
+    if let (Some(pending), Some(links)) = (pending, links) {
+        let _ = pending.set(links);
+    }
     Ok((canonical, previous, vault))
 }
 
@@ -3819,7 +3831,7 @@ mod tests {
                     }
                     std::fs::read(path)
                 },
-                |_| Ok(()),
+                (|_: &Vault| Ok(()), None),
             )
         });
         started.recv().expect("priority source workers started");

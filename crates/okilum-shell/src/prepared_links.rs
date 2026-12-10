@@ -53,7 +53,17 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_document_target(rel, (jump, heading), None, window, cx);
+        self.prepare_document_target(rel, (jump, heading), None, false, window, cx);
+    }
+
+    pub(super) fn prepare_selected_document(
+        &mut self,
+        rel: &str,
+        location: (Option<&str>, Option<&str>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_document_target(rel, location, None, true, window, cx);
     }
 
     pub(crate) fn prepare_task_document(
@@ -66,6 +76,7 @@ impl Reader {
             &task.path,
             (None, None),
             Some(Landing::Task(Box::new(task.clone()))),
+            false,
             window,
             cx,
         );
@@ -80,7 +91,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_document_target(rel, (None, heading), Some(landing), window, cx);
+        self.prepare_document_target(rel, (None, heading), Some(landing), false, window, cx);
     }
 
     /// The note back in the Reader at the editor's place (#1296).
@@ -91,7 +102,14 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.prepare_document_target(rel, (None, None), line.map(Landing::Place), window, cx);
+        self.prepare_document_target(
+            rel,
+            (None, None),
+            line.map(Landing::Place),
+            false,
+            window,
+            cx,
+        );
     }
 
     fn prepare_document_target(
@@ -99,6 +117,7 @@ impl Reader {
         rel: &str,
         location: (Option<&str>, Option<&str>),
         landing: Option<Landing>,
+        explicit_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -115,6 +134,7 @@ impl Reader {
                         &retry,
                         (jump.as_deref(), heading.as_deref()),
                         landing,
+                        explicit_selection,
                         window,
                         cx,
                     );
@@ -166,6 +186,9 @@ impl Reader {
                 }),
         };
         let vault = self.vault.clone();
+        let outside_notes = explicit_selection
+            .then(|| self.outside_notes.clone())
+            .flatten();
         let rel = rel.to_owned();
         let html = self.pane.use_html;
         let landing_line = match &landing {
@@ -215,6 +238,13 @@ impl Reader {
                 .spawn(async move {
                     let worker_started = std::time::Instant::now();
                     let prepare = || {
+                        if let Some(snapshot) = outside_notes.as_ref().and_then(|snapshot| snapshot.get())
+                            .filter(|snapshot| snapshot.contains(&vault.root, &rel))
+                        {
+                            let display = snapshot.read_explicitly_opened(&vault.root, &rel)?;
+                            let document = PreparedDocument::outside(&vault, &rel, display, html)?;
+                            return Ok((document, None));
+                        }
                         // Generated from @views/out/digests.json unless the vault
                         // has its own note at this path (#3354).
                         if rel == okilum_core::ai_digest::VIEW_PATH {
@@ -446,6 +476,7 @@ impl Reader {
         let ticket = self.pane.navigation_ticket();
         let from = self.pane.current_rel.clone();
         let vault = self.vault.clone();
+        let outside_notes = self.outside_notes.clone();
         let source_stamp = match &source {
             LinkSource::Editing(_, stamp) => Some(*stamp),
             _ => None,
@@ -473,8 +504,10 @@ impl Reader {
                         } else if !vault.paths_complete() && !vault.single_file {
                             return Err("Link unavailable while the vault is loading.".into());
                         } else {
-                            let raw = std::fs::read_to_string(vault.root.join(target))
-                                .map_err(|_| "Document source is unavailable.".to_owned())?;
+                            let raw = okilum_shell_text::prepared_links::read_heading_source(
+                                &vault, target,
+                            )
+                            .map_err(|_| "Document source is unavailable.".to_owned())?;
                             let heading_source =
                                 okilum_core::render::reader_heading_source(&vault, target, &raw);
                             (raw, heading_source)
@@ -488,8 +521,16 @@ impl Reader {
                         })
                     })
                     .with_local_files();
-                    let states = Arc::new(preparation.identities(&identities));
-                    (states, identities)
+                    let mut states = preparation.identities(&identities);
+                    if let Some(snapshot) = outside_notes.as_ref().and_then(|notes| notes.get()) {
+                        okilum_shell_text::prepared_links::offer_outside_note_actions(
+                            &mut states,
+                            &vault,
+                            snapshot,
+                            &identities,
+                        );
+                    }
+                    (Arc::new(states), identities)
                 })
                 .await;
             let _ = this.update(cx, move |this, cx| {

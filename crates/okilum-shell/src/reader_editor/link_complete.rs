@@ -656,40 +656,19 @@ fn apply_metadata(
     true
 }
 
-const MAX_METADATA_BYTES: u64 = 64 * 1024;
+const MAX_METADATA_BYTES: usize = 64 * 1024;
 
-/// A derived badge must not hydrate an evicted file. This bounded prefix reader
-/// uses the same macOS placeholder flag as Vault's ordinary source reader.
-fn metadata_prefix(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let metadata = std::fs::symlink_metadata(path)?;
-    #[allow(unused_mut)]
-    let mut unavailable = !metadata.is_file()
-        || path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("icloud"));
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt as _;
-        unavailable |= metadata.st_flags() & 0x4000_0000 != 0;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        // OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
-        unavailable |= metadata.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0;
-    }
-    if unavailable {
+/// Match the badge inventory's regular-file policy and use the vault's
+/// bounded reader so a concurrent redirect cannot substitute outside bytes.
+fn metadata_prefix(root: &std::path::Path, path: &std::path::Path) -> std::io::Result<String> {
+    if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::other(
             "Completion metadata source is unavailable",
         ));
     }
     #[cfg(test)]
     METADATA_READS.with(|reads| reads.set(reads.get() + 1));
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_METADATA_BYTES)
-        .read_to_end(&mut bytes)?;
+    let bytes = okilum_core::vault::read_note_source_prefix(root, path, MAX_METADATA_BYTES)?;
     // A prefix can end mid-codepoint after a complete frontmatter block.
     let end = std::str::from_utf8(&bytes).map_or_else(|error| error.valid_up_to(), |_| bytes.len());
     Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
@@ -737,7 +716,7 @@ fn cached_type_badge(
     if let Some(badge) = cache.lock().ok()?.get(root, path, &before).cloned() {
         return badge;
     }
-    let prefix = metadata_prefix(&full_path).ok()?;
+    let prefix = metadata_prefix(root, &full_path).ok()?;
     let badge = type_badge(&prefix);
     if MetadataRevision::read(&full_path).ok()? != before {
         return None;
@@ -1736,11 +1715,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("large.md");
         let mut source = "---\ntype: project\n---\n".to_owned();
-        source.push_str(&"x".repeat(MAX_METADATA_BYTES as usize - source.len() - 1));
+        source.push_str(&"x".repeat(MAX_METADATA_BYTES - source.len() - 1));
         source.push_str("🙂tail");
         std::fs::write(&path, source).unwrap();
-        let prefix = metadata_prefix(&path).unwrap();
-        assert!(prefix.len() <= MAX_METADATA_BYTES as usize);
+        let prefix = metadata_prefix(directory.path(), &path).unwrap();
+        assert!(prefix.len() <= MAX_METADATA_BYTES);
         assert_eq!(type_badge(&prefix).as_deref(), Some("project"));
     }
 

@@ -28,6 +28,7 @@ struct Published {
 
 pub(crate) struct Session {
     published: Published,
+    outside_notes: Option<OutsideNoteSnapshot>,
     state: Option<Baseline>,
     watcher: Option<VaultWatcher>,
     network_poll_unavailable: bool,
@@ -108,6 +109,7 @@ impl Reader {
                     .unwrap_or_default(),
             },
             state: Some(state),
+            outside_notes: self.outside_notes.clone(),
             watcher: self.watcher.take(),
             network_poll_unavailable: self
                 .loading
@@ -132,6 +134,7 @@ impl Reader {
         &mut self,
         session: Shared,
         note: String,
+        explicit_selection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -140,6 +143,7 @@ impl Reader {
             self.vault_root = shared.published.vault.root.clone();
             self.index_dir = shared.index.clone();
             self.cache_lease = shared.lease.clone();
+            self.outside_notes = shared.outside_notes.clone();
         }
         self.shared_session = Some(session);
         self.sync_shared_session(window, cx);
@@ -148,7 +152,11 @@ impl Reader {
             load.opts.note = Some(note.clone());
         }
         reader_open::register(cx.entity().downgrade(), self.vault_root.clone(), cx);
-        self.open_note(&note, None, window, cx);
+        if explicit_selection {
+            self.open_selected_note(&note, None, None, window, cx);
+        } else {
+            self.open_note(&note, None, window, cx);
+        }
         // Markdown restores after asynchronous publication; previews/empty views
         // are ready synchronously. The store restore is idempotent per root.
         if note.is_empty() || self.pane.file_preview.is_some() {

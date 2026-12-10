@@ -154,7 +154,11 @@ pub(super) fn snapshot(state: &Reader, cx: &App) -> Option<Snapshot> {
     Some(Snapshot {
         plain: content.selected_text_as(SelectionFormat::Plain),
         markdown: content.selected_text_as(SelectionFormat::Source),
-        document: content.document_source(),
+        document: if state.pane.outside_link {
+            None
+        } else {
+            content.document_source()
+        },
         generation: state.pane.navigation.preparation_generation,
         rich_markdown: !state.pane.use_html,
     })

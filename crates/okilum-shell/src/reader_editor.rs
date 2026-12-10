@@ -869,7 +869,7 @@ impl Reader {
     }
 
     pub(super) fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || (self.pane.outside_link && self.pane.file_preview.is_none()) {
             return;
         }
         if self.move_applying {
@@ -7503,7 +7503,7 @@ mod autosave_tests {
                     let (_, other_visual) = sibling_cx.add_window_view(|window, cx| {
                         let view = cx.new(|cx| Reader::new(opts, window, cx));
                         view.update(cx, |r, cx| {
-                            r.attach_session(session, "note.md".into(), window, cx)
+                            r.attach_session(session, "note.md".into(), false, window, cx)
                         });
                         sibling = Some(view.clone());
                         Root::new(view, window, cx)

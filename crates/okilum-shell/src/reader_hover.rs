@@ -392,8 +392,10 @@ impl Reader {
                         &vault,
                         &target.path,
                         |path| {
-                            let raw = std::fs::read_to_string(vault.root.join(path))
-                                .map_err(|e| e.to_string())?;
+                            let raw = okilum_shell_text::prepared_links::read_heading_source(
+                                &vault, path,
+                            )
+                            .map_err(|e| e.to_string())?;
                             let rendered =
                                 okilum_core::render::reader_heading_source(&vault, path, &raw);
                             use sha2::{Digest, Sha256};

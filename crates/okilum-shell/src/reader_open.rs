@@ -2059,6 +2059,7 @@ pub(crate) fn open_reader_window(
             let _ = token;
         }
         let selected = opts.note.clone().unwrap_or_default();
+        let explicit_selection = opts.explicit_duplicate_selection;
         let root_path = opts.vault.clone();
         let full_vault = !opts.single_file;
         let reader = cx.new(|cx| super::Reader::new(opts, window, cx));
@@ -2069,7 +2070,7 @@ pub(crate) fn open_reader_window(
         }
         if let Some(session) = shared {
             reader.update(cx, |reader, cx| {
-                reader.attach_session(session, selected, window, cx)
+                reader.attach_session(session, selected, explicit_selection, window, cx)
             });
         }
         // The draw below is the window's first frame: let it show the note.
@@ -2163,6 +2164,20 @@ pub(crate) fn duplicate_window(
     duplicate_window_behind(source, note, None, None, cx)
 }
 
+pub(super) fn duplicate_selected_window(
+    source: WeakEntity<super::Reader>,
+    note: String,
+    cx: &mut App,
+) -> Task<bool> {
+    let Some(root) = source
+        .upgrade()
+        .map(|reader| reader.read(cx).vault_root.clone())
+    else {
+        return Task::ready(false);
+    };
+    duplicate_window_with_selection(source, (Some(note), Some(root)), None, None, cx)
+}
+
 /// `duplicate_window` for a restored window opened behind `behind`
 /// (`open_reader_window`). The source shares its session only once its vault
 /// is prepared and its incremental baseline is built (`share_session`), which
@@ -2174,8 +2189,24 @@ pub(crate) fn duplicate_window_behind(
     frame_slot: Option<usize>,
     cx: &mut App,
 ) -> Task<bool> {
+    duplicate_window_with_selection(source, (note, None), behind, frame_slot, cx)
+}
+
+fn duplicate_window_with_selection(
+    source: WeakEntity<super::Reader>,
+    (note, selected_root): (Option<String>, Option<PathBuf>),
+    behind: Option<AnyWindowHandle>,
+    frame_slot: Option<usize>,
+    cx: &mut App,
+) -> Task<bool> {
     cx.spawn(async move |cx| loop {
         let outcome = source.update(cx, |reader, cx| {
+            if selected_root
+                .as_ref()
+                .is_some_and(|root| root != &reader.vault_root)
+            {
+                return None;
+            }
             reader.record_ui_state(true, cx);
             let opts = super::Opts {
                 vault: Some(reader.vault_root.clone()),
@@ -2186,6 +2217,7 @@ pub(crate) fn duplicate_window_behind(
                 session_directory: reader.session_directory.clone(),
                 use_html: reader.pane.use_html,
                 defer_loading: true,
+                explicit_duplicate_selection: selected_root.is_some(),
                 frame_slot,
                 ..Default::default()
             };
@@ -2195,13 +2227,13 @@ pub(crate) fn duplicate_window_behind(
                 && !reader.incremental_active
                 && !reader.incremental_initializing
                 && !reader.watcher_poll_active;
-            (
+            Some((
                 session.map(|session| (opts, session, reader.reader_window)),
                 failed,
-            )
+            ))
         });
         match outcome {
-            Ok((Some((opts, session, source_window)), _)) => {
+            Ok(Some((Some((opts, session, source_window)), _))) => {
                 break cx.update(|cx| {
                     let options = source_window.update(cx, |_, window, cx| {
                         super::window_state::duplicate_options(window_options(cx), window, cx)
@@ -2216,8 +2248,8 @@ pub(crate) fn duplicate_window_behind(
                     }
                 });
             }
-            Err(_) => break false,
-            Ok((None, true)) => {
+            Err(_) | Ok(None) => break false,
+            Ok(Some((None, true))) => {
                 cx.update(|cx| {
                     show_error(
                         anyhow::anyhow!(
@@ -2228,7 +2260,7 @@ pub(crate) fn duplicate_window_behind(
                 });
                 break false;
             }
-            Ok((None, false)) => {
+            Ok(Some((None, false))) => {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await

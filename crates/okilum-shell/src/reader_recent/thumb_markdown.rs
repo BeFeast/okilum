@@ -193,7 +193,9 @@ pub(crate) fn load(root: &Path, relative: &str) -> anyhow::Result<Prepared> {
     let before = std::fs::metadata(&resolved)?;
     anyhow::ensure!(before.is_file(), "Not a regular file");
     let before_stamp = stamp(&before)?;
-    let source::Preview::Content { text, partial } = source::load(&resolved)? else {
+    let source::Preview::Content { text, partial } =
+        source::load_note(&root, &root.join(relative))?
+    else {
         anyhow::bail!("Markdown source is not valid UTF-8 text");
     };
     let after_path = reader_files::checked_path(&root, relative)?;
