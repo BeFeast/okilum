@@ -120,7 +120,9 @@ impl Policy {
             return Ok(true);
         }
         let old: Vec<_> = OLD.iter().map(|s| s.to_string()).collect();
-        if expected == lines() && bytes == generated(expected) {
+        // #3764: a received shared policy can already carry the staging rule
+        // next to custom rules. Its exact recorded bytes need no migration.
+        if lines().iter().all(|rule| expected.contains(rule)) && bytes == generated(expected) {
             self.complete = true;
             return Ok(false);
         }
@@ -221,6 +223,33 @@ mod tests {
         assert_eq!(restored.pending.unwrap().before, bytes);
         policy.finish();
         assert!(!policy.prepare(&folder, &generated(&lines()), &lines())?);
+        Ok(())
+    }
+    #[test]
+    fn issue3764_received_policy_with_staging_and_custom_rules_is_already_current() -> Result<()> {
+        let folder = json!({"id":"fixture","paused":false});
+        let mut expected = lines();
+        expected.extend([".git", "/.obsidian", "/private-a", "*.tmp"].map(str::to_owned));
+        let mut policy = Policy::default();
+        assert!(!policy.prepare(&folder, &generated(&expected), &expected)?);
+        assert!(policy.complete && !policy.has_pending());
+        // Still exact bytes only: CRLF or a different file stays for review.
+        let crlf = String::from_utf8(generated(&expected))?.replace('\n', "\r\n");
+        assert!(Policy::default()
+            .prepare(&folder, crlf.as_bytes(), &expected)
+            .is_err());
+        assert!(Policy::default()
+            .prepare(&folder, &generated(&lines()), &expected)
+            .is_err());
+        // Without the staging rule the migration still needs review.
+        let custom: Vec<_> = expected
+            .iter()
+            .filter(|rule| rule.as_str() != STAGING)
+            .cloned()
+            .collect();
+        assert!(Policy::default()
+            .prepare(&folder, &generated(&custom), &custom)
+            .is_err());
         Ok(())
     }
 }
