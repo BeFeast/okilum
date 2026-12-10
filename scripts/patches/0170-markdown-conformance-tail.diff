@@ -279,7 +279,7 @@ index 7de699e8..ec14a129 100644
 +            .find_map(first_table)
 +            .expect("table");
 +        let cell = &table.children[0].children[0].children;
-+        assert_eq!(cell.text().as_ref(), "italic and bold");
++        assert_eq!(cell.text(), "italic and bold");
 +        assert!(mark_at(cell, "italic").italic);
 +        assert!(mark_at(cell, "bold").bold);
 +    }
