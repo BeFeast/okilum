@@ -61,6 +61,7 @@ pub(super) struct Surface {
     /// the find bar can re-mark it on every keystroke and restore it on Esc.
     pub note_source: String,
     pub note_canonical_source: Option<Arc<str>>,
+    pub outside_link: bool,
     pub built_in_document: bool,
 
     // Find.
@@ -165,6 +166,7 @@ impl Surface {
             draft_title: None,
             note_source: String::new(),
             note_canonical_source: None,
+            outside_link: false,
             built_in_document: false,
             find_input,
             find_open: false,
@@ -680,6 +682,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_or_create_other_pane(window, cx);
+        if !rel.is_empty() {
+            self.open_note_at(rel, None, heading, window, cx);
+        }
+    }
+
+    pub(super) fn open_selected_beside(
+        &mut self,
+        rel: &str,
+        heading: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_or_create_other_pane(window, cx);
+        self.open_selected_note(rel, None, heading, window, cx);
+    }
+
+    fn focus_or_create_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.split.is_none() {
             let other = self.new_surface(window, cx);
             self.split = Some(Split {
@@ -689,9 +709,6 @@ impl Reader {
             });
         }
         self.focus_other_pane(window, cx);
-        if !rel.is_empty() {
-            self.open_note_at(rel, None, heading, window, cx);
-        }
     }
 
     /// The inactive pane: its note title and its rendered document, read-only.

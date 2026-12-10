@@ -821,7 +821,7 @@ impl Reader {
                 .map(|(_, fragment)| fragment.to_owned())
         };
         self.close_quick_open(window, cx);
-        self.open_note_at(&hit.path, jump.as_deref(), fragment.as_deref(), window, cx);
+        self.open_selected_note(&hit.path, jump.as_deref(), fragment.as_deref(), window, cx);
     }
 
     /// The Agent files chip (#1589): a toggle in the palette's title line, so

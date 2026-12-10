@@ -83,9 +83,20 @@ impl Reader {
         let banner = self.render_sync_conflict_banner(cx);
         #[cfg(not(target_os = "linux"))]
         let banner = None;
-        let notice = self
-            .note_encoding_damaged
-            .then(|| self.note_encoding_notice(cx));
+        let notice = if self.pane.outside_link {
+            Some(
+                div()
+                    .px_4()
+                    .py_1()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(okilum_core::note_symlink::OUTSIDE_READ_ONLY)
+                    .into_any_element(),
+            )
+        } else {
+            self.note_encoding_damaged
+                .then(|| self.note_encoding_notice(cx))
+        };
         let archive_notice = self.render_archive_lookup_banner(cx);
         #[cfg(any(unix, windows))]
         let missed_reminders = self.render_missed_reminders_banner(cx);
@@ -338,7 +349,13 @@ impl Reader {
             );
         }
         #[cfg(any(unix, windows))]
-        if !self.read_only && (!is_file || file_editable) {
+        if !self.read_only
+            && (if is_file {
+                file_editable
+            } else {
+                !self.pane.outside_link
+            })
+        {
             // Only the action that leaves the current mode is offered (#992):
             // Reader shows Edit (pencil, #871), the editor shows Read.
             let (id, label, icon): (&'static str, &'static str, Icon) = if editing {
@@ -685,6 +702,7 @@ impl Reader {
         self.pane.draft_title = None;
         self.pane.note_source.clear();
         self.pane.note_canonical_source = None;
+        self.pane.outside_link = false;
         self.pane.built_in_document = false;
         self.note_encoding_damaged = false;
         self.pane.file_preview = None;

@@ -1078,7 +1078,7 @@ impl Reader {
                 // The index row itself: that row, not its folder, stays
                 // selected for this open (#1512).
                 self.tree_index_entry = row.index.then(|| row.path.clone());
-                self.open_note(&row.path, None, window, cx);
+                self.open_selected_note(&row.path, None, None, window, cx);
             }
             EntryKind::Attachment => {
                 self.preview_file(&row.path, window, cx);

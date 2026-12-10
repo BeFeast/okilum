@@ -1565,6 +1565,14 @@ def run_app(args, scenario, output, result):
                                     stream.write(t3.with_operation_id(spec['line'], spec['command']))
                             if 'vault_create' in step:
                                 create_vault_text(vault, step['vault_create'])
+                            if 'vault_create_outside_symlink' in step:
+                                rel = Path(step['vault_create_outside_symlink'])
+                                require(not rel.is_absolute() and '..' not in rel.parts
+                                        and (vault / rel).parent.resolve().is_relative_to(vault),
+                                        'Symlink must be created inside the fixture vault')
+                                require(outside_file is not None and outside_file.is_file(),
+                                        'An outside symlink needs an outside fixture file')
+                                (vault / rel).symlink_to(outside_file)
                             if 'outside_create' in step:
                                 create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
@@ -1618,7 +1626,7 @@ def run_app(args, scenario, output, result):
                             else:
                                 time.sleep(step.get('wait', .4))
                                 rig.shot(shot)
-                                if set(step) & {'vault_replace', 'vault_create', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
+                                if set(step) & {'vault_replace', 'vault_create', 'vault_create_outside_symlink', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
                                     deadline = time.monotonic() + 10
                                     while time.monotonic() < deadline and not condition(shot, step, scenario['region'])[0]:
                                         require(proc.poll() is None, f'App exited: {proc.returncode}')

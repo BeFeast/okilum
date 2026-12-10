@@ -488,7 +488,7 @@ pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
     display_note_from_bytes(bytes)
 }
 
-fn display_note_from_bytes(bytes: Vec<u8>) -> std::io::Result<DisplayNote> {
+pub(crate) fn display_note_from_bytes(bytes: Vec<u8>) -> std::io::Result<DisplayNote> {
     Ok(DisplayNote {
         encoding_damaged: std::str::from_utf8(&bytes).is_err(),
         text: String::from_utf8_lossy(&bytes).into_owned(),
@@ -722,6 +722,20 @@ pub struct Vault {
     attachment_index: attachment_index::Slot,
 }
 
+fn available_link_candidates(
+    mut candidates: Vec<String>,
+    admits: &impl Fn(&str) -> bool,
+) -> Resolution {
+    candidates.retain(|path| admits(path));
+    match candidates.len() {
+        0 => Resolution::Unresolved,
+        1 => Resolution::Resolved {
+            path: candidates.remove(0),
+        },
+        _ => Resolution::Ambiguous { candidates },
+    }
+}
+
 impl Vault {
     pub fn folders(&self) -> &std::sync::Arc<crate::vault_conventions::Folders> {
         &self.folders
@@ -867,6 +881,14 @@ impl Vault {
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<Vault> {
+        Self::scan_metadata_capturing(root, checkpoint, None)
+    }
+
+    pub(crate) fn scan_metadata_capturing(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
+    ) -> Result<Vault> {
         checkpoint("Discovering notes", 0)?;
         // Register the vault scope before a nested editor/publisher resolves it.
         // Surface scope/identity failures instead of silently leaving sibling
@@ -906,6 +928,7 @@ impl Vault {
         let mut vault = Self::scan_metadata_entries(
             root,
             checkpoint,
+            outside,
             std::iter::from_fn(|| loop {
                 let item = walk.next()?;
                 let Ok(entry) = &item else { return Some(item) };
@@ -952,6 +975,7 @@ impl Vault {
     fn scan_metadata_entries(
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        mut outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
         walker: impl IntoIterator<Item = walkdir::Result<walkdir::DirEntry>>,
     ) -> Result<Vault> {
         let folders = crate::vault_conventions::Folders::load(root);
@@ -1016,7 +1040,18 @@ impl Vault {
             if entry.file_type().is_symlink() {
                 use crate::note_symlink::LinkKind;
                 match crate::note_symlink::classify(root, path) {
-                    LinkKind::Outside | LinkKind::Unavailable => {
+                    LinkKind::Outside => {
+                        if let Some(snapshot) = outside.as_deref_mut() {
+                            if path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                            {
+                                snapshot.record(&rel, path);
+                            }
+                        }
+                        unavailable_links.insert(rel.clone());
+                    }
+                    LinkKind::Unavailable => {
                         unavailable_links.insert(rel.clone());
                     }
                     LinkKind::Inside(_) => {}
@@ -1588,6 +1623,15 @@ impl Vault {
     /// by suffix instead would answer with whichever unrelated note happened to
     /// end in `ops/signoff`.
     pub fn resolve_from(&self, target: &str, from_note: &str) -> Resolution {
+        self.resolve_from_admitting(target, from_note, &|path| self.link_target_available(path))
+    }
+
+    pub(crate) fn resolve_from_admitting(
+        &self,
+        target: &str,
+        from_note: &str,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
         if self.nested_boundary(from_note).is_some() {
             return Resolution::Unresolved;
         }
@@ -1609,22 +1653,24 @@ impl Vault {
                 .collect();
             match candidates.as_slice() {
                 [] => {}
-                _ => return self.available_link_candidates(candidates),
+                _ => return available_link_candidates(candidates, admits),
             }
         }
         if let Some(graph) = self.published_graph() {
-            return self.distinct_identity(self.resolve_published(
-                target,
-                from_note,
-                &graph.alias_map,
-            ));
+            return self.distinct_identity(
+                self.resolve_published(target, from_note, &graph.alias_map),
+                admits,
+            );
         }
         match self.resolve_from_ref(target, from_note) {
-            ResolutionRef::Resolved(path) => self.distinct_identity(Resolution::Resolved {
-                path: path.to_owned(),
-            }),
+            ResolutionRef::Resolved(path) => self.distinct_identity(
+                Resolution::Resolved {
+                    path: path.to_owned(),
+                },
+                admits,
+            ),
             ResolutionRef::Ambiguous(candidates) => {
-                self.available_link_candidates(candidates.to_vec())
+                available_link_candidates(candidates.to_vec(), admits)
             }
             ResolutionRef::Unresolved => Resolution::Unresolved,
         }
@@ -1633,11 +1679,15 @@ impl Vault {
     /// A resolved note whose key is shared by another file is ambiguous. On a
     /// filesystem that stores both an NFC and an NFD spelling (or two cases) of
     /// one name, the key cannot tell them apart and neither may win silently.
-    fn distinct_identity(&self, resolution: Resolution) -> Resolution {
+    fn distinct_identity(
+        &self,
+        resolution: Resolution,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
         let path = match resolution {
             Resolution::Resolved { path } => path,
             Resolution::Ambiguous { candidates } => {
-                return self.available_link_candidates(candidates);
+                return available_link_candidates(candidates, admits);
             }
             Resolution::Unresolved => return Resolution::Unresolved,
         };
@@ -1652,25 +1702,20 @@ impl Vault {
             .cloned()
             .collect();
         if same.is_empty() {
-            self.available_link_candidates(vec![path])
+            available_link_candidates(vec![path], admits)
         } else {
-            self.available_link_candidates(same)
+            available_link_candidates(same, admits)
         }
     }
 
     pub(crate) fn link_target_available(&self, path: &str) -> bool {
-        !self.unavailable_links.contains(path)
+        !self.note_link_is_unavailable(path)
     }
 
-    fn available_link_candidates(&self, mut candidates: Vec<String>) -> Resolution {
-        candidates.retain(|path| self.link_target_available(path));
-        match candidates.len() {
-            0 => Resolution::Unresolved,
-            1 => Resolution::Resolved {
-                path: candidates.remove(0),
-            },
-            _ => Resolution::Ambiguous { candidates },
-        }
+    /// Name-only navigation can list unavailable notes without resolving them
+    /// as document-link destinations or claiming that they have indexed text.
+    pub fn note_link_is_unavailable(&self, path: &str) -> bool {
+        self.unavailable_links.contains(path)
     }
 
     /// Same identity rules as `resolve_from`, with borrowed candidate storage.
@@ -1749,17 +1794,25 @@ impl Vault {
         let Some(path) = crate::document_links::markdown_path(self, path) else {
             return Resolution::Unresolved;
         };
-        self.resolve_markdown_path(path.as_ref(), from, false)
+        self.resolve_markdown_admitting(path.as_ref(), from, false, &|path| {
+            self.link_target_available(path)
+        })
     }
 
     /// Render-time identity lookup over the captured inventory. Never probes a
     /// filesystem path; local-file verification remains a separate operation.
     pub(crate) fn resolve_markdown_indexed(&self, path: &str, from: &str) -> Resolution {
         let _phase = crate::open_diagnostics::phase("markdown_index_lookup");
-        self.resolve_markdown_path(path, from, true)
+        self.resolve_markdown_admitting(path, from, true, &|path| self.link_target_available(path))
     }
 
-    fn resolve_markdown_path(&self, path: &str, from: &str, indexed: bool) -> Resolution {
+    pub(crate) fn resolve_markdown_admitting(
+        &self,
+        path: &str,
+        from: &str,
+        indexed: bool,
+        admits: &impl Fn(&str) -> bool,
+    ) -> Resolution {
         if self.nested_boundary(from).is_some() {
             return Resolution::Unresolved;
         }
@@ -1777,7 +1830,7 @@ impl Vault {
                 .cloned()
                 .collect();
             candidates.sort();
-            self.available_link_candidates(candidates)
+            available_link_candidates(candidates, admits)
         };
         if self.single_file && !indexed {
             let candidate = if path.starts_with('/') {
@@ -1868,7 +1921,7 @@ impl Vault {
             })
             .cloned()
             .collect();
-        self.available_link_candidates(candidates)
+        available_link_candidates(candidates, admits)
     }
 
     pub(crate) fn graph_alias_path(&self, path: &Path) -> bool {
@@ -2581,7 +2634,7 @@ mod browser_inventory_tests {
             "The error-injection positive control must fire"
         );
         let entries = std::iter::once(failure).chain(WalkDir::new(&root));
-        let vault = Vault::scan_metadata_entries(&root, &mut |_, _| Ok(()), entries).unwrap();
+        let vault = Vault::scan_metadata_entries(&root, &mut |_, _| Ok(()), None, entries).unwrap();
         assert!(vault.inventory_scanned);
         assert!(!vault.inventory_complete);
         assert_eq!(vault.notes.len(), 1);

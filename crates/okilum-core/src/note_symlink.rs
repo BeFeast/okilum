@@ -1,20 +1,21 @@
 //! File symlinks inside a vault.
 //!
 //! A file symlink is a note. Its identity is the link path. Symlinked notes
-//! are read-only when the target is inside the vault. Outside targets are
-//! unavailable. Directory symlinks and
+//! are read-only. Outside targets are available only through the desktop
+//! Reader's explicit-open snapshot. Directory symlinks and
 //! Windows junctions are not followed. A `.lnk` file is an ordinary file, not a
 //! symlink, and is not opened as its target.
 
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
 };
 
 /// Shown when a note is a link to a file outside the vault.
-pub const OUTSIDE_UNAVAILABLE: &str = "Linked from outside this vault — not shown in this version";
+pub const OUTSIDE_UNAVAILABLE: &str = "Linked from outside this vault — unavailable";
+pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault";
 /// Shown when an inside-vault link is opened for reading (#3732).
 pub const INSIDE_READ_ONLY: &str = "Linked note — read-only in this version";
 /// Shown when a link is dangling, looping, or not a file.
@@ -214,10 +215,154 @@ pub fn refuse_automated_write(vault_root: &Path, relative: &str) -> Result<()> {
 
 /// Read only from the handle admitted by the vault-relative open.
 pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = open_note(vault_root, path)?;
+    read_opened(open_note(vault_root, path)?)
+}
+
+fn read_opened(mut file: fs::File) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
     Ok(bytes)
+}
+
+/// Capability issued by the initial metadata scan of a desktop vault session.
+/// It carries no source bytes and is never part of a Vault or its source bank.
+#[derive(Debug)]
+pub struct OutsideNoteLinks {
+    root: PathBuf,
+    links: HashMap<String, OutsideNote>,
+}
+
+#[derive(Debug)]
+struct OutsideNote {
+    revision: LinkRevision,
+    target: PathBuf,
+    // Pin the identity so deleting a target cannot recycle its file number.
+    expected: fs::File,
+}
+
+impl OutsideNoteLinks {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            links: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, rel: &str, path: &Path) {
+        if let Ok(note) = self.capture(path) {
+            self.links.insert(rel.to_owned(), note);
+        }
+    }
+
+    fn capture(&self, path: &Path) -> std::io::Result<OutsideNote> {
+        let revision = link_revision(path)?;
+        let target = path.canonicalize()?;
+        if target.starts_with(&self.root) {
+            return Err(unavailable(UnavailableNoteLink::OutsideVault));
+        }
+        check_local_source(&target)?;
+        let target_root = target
+            .ancestors()
+            .last()
+            .expect("canonical target has a root");
+        let expected = open_leaf(target_root, note_relative(target_root, &target)?, false)?;
+        let opened = open_leaf(&self.root, note_relative(&self.root, path)?, true)?;
+        verify_link_identity(&expected, &opened)?;
+        if link_revision(path)? != revision {
+            return Err(unavailable(UnavailableNoteLink::Unavailable));
+        }
+        Ok(OutsideNote {
+            revision,
+            target,
+            expected,
+        })
+    }
+
+    pub fn contains(&self, vault_root: &Path, rel: &str) -> bool {
+        self.root == vault_root && self.links.contains_key(rel)
+    }
+
+    pub fn still_points_to_opening_target(&self, vault_root: &Path, rel: &str) -> bool {
+        self.open(vault_root, rel).is_ok()
+    }
+
+    fn open(&self, vault_root: &Path, rel: &str) -> std::io::Result<fs::File> {
+        let refused = || unavailable(UnavailableNoteLink::OutsideVault);
+        let note = self
+            .links
+            .get(rel)
+            .filter(|_| self.root == vault_root)
+            .ok_or_else(refused)?;
+        let path = vault_root.join(rel);
+        // Validate on both sides of the open. Neither a replacement symlink
+        // to the same file nor a regular leaf can inherit this capability.
+        let check = || {
+            if link_revision(&path).ok().as_ref() != Some(&note.revision)
+                || path.canonicalize().ok().as_ref() != Some(&note.target)
+            {
+                return Err(refused());
+            }
+            check_local_source(&note.target).map_err(|_| refused())
+        };
+        check()?;
+        let opened = open_leaf(vault_root, note_relative(vault_root, &path)?, true)
+            .map_err(|_| refused())?;
+        verify_link_identity(&note.expected, &opened).map_err(|_| refused())?;
+        check()?;
+        Ok(opened)
+    }
+
+    /// The only content read which can use the outside-link capability.
+    /// Call from an explicit desktop note selection, never a refresh or preview.
+    pub fn read_explicitly_opened(
+        &self,
+        vault_root: &Path,
+        rel: &str,
+    ) -> Result<crate::vault::DisplayNote> {
+        let opened = self.open(vault_root, rel)?;
+        Ok(crate::vault::display_note_from_bytes(read_opened(opened)?)?)
+    }
+}
+
+#[cfg(unix)]
+type LinkRevision = (u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn link_revision(path: &Path) -> std::io::Result<LinkRevision> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_symlink() {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
+    }
+    Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(windows)]
+type LinkRevision = (u32, u32, u32, u64);
+
+#[cfg(windows)]
+fn link_revision(path: &Path) -> std::io::Result<LinkRevision> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let link = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = link.metadata()?;
+    let info = crate::windows_files::legacy_information(&link)?;
+    if !meta.file_type().is_symlink() || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
+        return Err(unavailable(UnavailableNoteLink::Unavailable));
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        meta.creation_time(),
+    ))
 }
 
 pub(crate) fn open_note(vault_root: &Path, path: &Path) -> std::io::Result<fs::File> {
@@ -698,6 +843,146 @@ mod tests {
         assert_eq!(after_vault.resolve("Linked").path(), None);
         assert_eq!(after_vault.resolve("Inside alias").path(), Some("Real.md"));
         assert!(after.source("Linked.md").is_none());
+    }
+
+    #[test]
+    fn outside_snapshot_is_explicit_session_only_and_pins_the_target_identity() {
+        use crate::{render, vault::warm::reconcile_parallel_prioritized_with_inventory};
+        let fixture = vault();
+        let root = fixture.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let target = fixture.path().join("private.md");
+        let replacement = fixture.path().join("replacement.md");
+        let link = root.join("Outside.md");
+        let old_link = root.join("Retarget.md");
+        let rel = "Outside.md";
+        let secret = "# Outsidequartz\n\n[[Start]]";
+        fs::write(&target, secret).unwrap();
+        fs::write(&replacement, "# Replacement").unwrap();
+        fs::write(root.join("Start.md"), "# Public\n\n[[Outside]]").unwrap();
+        symlink(&target, &link).unwrap();
+        symlink(&target, &old_link).unwrap();
+        let session = std::sync::OnceLock::new();
+        let (vault, bank, _) = reconcile_parallel_prioritized_with_inventory(
+            &root,
+            None,
+            false,
+            &[],
+            &mut |_, _| Ok(()),
+            |_| {
+                assert!(
+                    session.get().is_some(),
+                    "capability precedes metadata publication"
+                );
+                Ok(())
+            },
+            Some(&session),
+        )
+        .unwrap();
+        let snapshot = session.get().unwrap();
+        assert_eq!(
+            snapshot.read_explicitly_opened(&root, rel).unwrap().text,
+            secret
+        );
+        assert!(vault.read_note("Start.md").unwrap().contains("Public"));
+
+        for (entry, refused) in [
+            ("vault read", vault.read_note(rel).is_err()),
+            ("vault display", vault.read_note_display(rel).is_err()),
+            (
+                "raw source bytes",
+                crate::vault::read_note_source_bytes(&root, &link).is_err(),
+            ),
+            (
+                "title prefix",
+                crate::vault::read_note_source_prefix(&root, &link, 16).is_err(),
+            ),
+            (
+                "MCP/agent source",
+                render::note_source(&vault, rel).is_err(),
+            ),
+            (
+                "Reader preview",
+                render::reader_document(&vault, rel).is_err(),
+            ),
+            ("Reader source", render::reader_source(&vault, rel).is_err()),
+            (
+                "HTML export",
+                render::render_html(&vault, rel, "InspiredGitHub").is_err(),
+            ),
+            (
+                "profile export",
+                crate::html_profile::render_note(&vault, rel).is_err(),
+            ),
+            ("source bank", bank.source(rel).is_none()),
+            ("backlinks", vault.backlinks("Start.md").is_empty()),
+            ("wiki resolution", vault.resolve("Outside").path().is_none()),
+            (
+                "Markdown resolution",
+                vault
+                    .resolve_markdown("Outside.md", "Start.md")
+                    .path()
+                    .is_none(),
+            ),
+        ] {
+            assert!(refused, "{entry} exposed the outside note");
+        }
+        for (target, wiki) in [("Outside", true), ("Outside.md", false)] {
+            let authored = crate::document_links::prepared::LinkIdentity {
+                from: "Start.md".into(),
+                target: target.into(),
+                wiki,
+                url: String::new(),
+            };
+            assert!(
+                crate::document_links::outside_note_action(&vault, snapshot, &authored).is_some()
+            );
+        }
+        let searcher =
+            crate::search::Searcher::build(&vault, &fixture.path().join("index")).unwrap();
+        assert!(!searcher.search("Public", 10).unwrap().is_empty());
+        assert!(searcher.search("Outsidequartz", 10).unwrap().is_empty());
+        let cache = fixture.path().join("cache");
+        bank.save(&cache).unwrap();
+        let loaded = crate::vault::warm::Snapshot::load(&cache, &root).unwrap();
+        assert!(loaded.source(rel).is_none());
+        assert!(crate::vault::warm::remember_primary(&cache, &root, rel).is_err());
+        assert!(loaded.vault().read_note(rel).is_err());
+
+        symlink(&target, root.join("Late.md")).unwrap();
+        fs::remove_file(&old_link).unwrap();
+        symlink(&replacement, &old_link).unwrap();
+        for path in ["Late.md", "Retarget.md"] {
+            assert!(
+                snapshot.read_explicitly_opened(&root, path).is_err(),
+                "{path}"
+            );
+        }
+        // Leave the original symlink intact while replacing the file behind it.
+        fs::rename(&target, fixture.path().join("retired.md")).unwrap();
+        fs::write(&target, "# Different file at the opening path").unwrap();
+        assert!(snapshot.read_explicitly_opened(&root, rel).is_err());
+        let reopened = std::sync::OnceLock::new();
+        reconcile_parallel_prioritized_with_inventory(
+            &root,
+            Some(&bank),
+            false,
+            &[],
+            &mut |_, _| Ok(()),
+            |_| Ok(()),
+            Some(&reopened),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened
+                .get()
+                .unwrap()
+                .read_explicitly_opened(&root, rel)
+                .unwrap()
+                .text,
+            "# Different file at the opening path"
+        );
     }
 
     #[cfg(unix)]

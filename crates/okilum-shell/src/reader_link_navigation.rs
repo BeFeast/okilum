@@ -142,13 +142,13 @@ pub(super) fn handle_link_to(
                 };
                 match destination {
                     reader_pane::Destination::Here => {
-                        this.open_note_at(&rel, None, heading.as_deref(), window, cx)
+                        this.open_selected_note(&rel, None, heading.as_deref(), window, cx)
                     }
                     reader_pane::Destination::Beside => {
-                        this.open_beside(&rel, heading.as_deref(), window, cx)
+                        this.open_selected_beside(&rel, heading.as_deref(), window, cx)
                     }
                     reader_pane::Destination::NewWindow => {
-                        reader_open::duplicate_window(cx.entity().downgrade(), Some(rel), cx)
+                        reader_open::duplicate_selected_window(cx.entity().downgrade(), rel, cx)
                             .detach();
                     }
                 }

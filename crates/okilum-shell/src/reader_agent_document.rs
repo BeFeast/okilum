@@ -15,9 +15,7 @@ impl Reader {
     /// Event-driven from normal Reader/editor notifications and reconciled vault
     /// publications. No timer, extra watcher, remote gateway or source writes.
     pub(super) fn sync_agent_document(&mut self, cx: &mut Context<Self>) {
-        let enabled = reader_features::enabled(reader_features::Feature::Agents, cx)
-            && !self.single_file
-            && okilum_core::agent_imports::is_agent_document(&self.pane.current_rel);
+        let enabled = self.agent_document_enabled(cx);
         let source = enabled
             .then(|| {
                 self.source_text(cx)

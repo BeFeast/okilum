@@ -37,6 +37,29 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_note(rel, (jump_term, heading), landing, false, window, cx);
+    }
+
+    pub(super) fn open_selected_note(
+        &mut self,
+        rel: &str,
+        jump: Option<&str>,
+        heading: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_note(rel, (jump, heading), None, true, window, cx);
+    }
+
+    fn navigate_note(
+        &mut self,
+        rel: &str,
+        location: (Option<&str>, Option<&str>),
+        landing: Option<prepared_links::Landing>,
+        explicit_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_workspace_restore();
         self.ui_state.now_page = false;
         #[cfg(target_os = "macos")]
@@ -58,10 +81,12 @@ impl Reader {
         }
         self.clear_hover(cx);
         self.pane.file_preview = None;
-        if let Some(landing) = landing {
-            self.prepare_link_document(rel, landing, heading, window, cx);
+        if explicit_selection {
+            self.prepare_selected_document(rel, location, window, cx);
+        } else if let Some(landing) = landing {
+            self.prepare_link_document(rel, landing, location.1, window, cx);
         } else {
-            self.prepare_document(rel, jump_term, heading, window, cx);
+            self.prepare_document(rel, location.0, location.1, window, cx);
         }
     }
 
@@ -124,6 +149,7 @@ impl Reader {
         });
         let prepared_links::PreparedDocument {
             unavailable_reason,
+            outside_link,
             title,
             canonical_source,
             encoding_damaged,
@@ -134,7 +160,12 @@ impl Reader {
             frontmatter,
             outline: prepared_outline,
         } = match document {
-            _ if link == LinkKind::Outside => {
+            Ok(document) if document.outside_link && link != LinkKind::Outside => {
+                prepared_links::PreparedDocument::unavailable(UnavailableNoteLink::OutsideVault)
+            }
+            _ if link == LinkKind::Outside
+                && !document.as_ref().is_ok_and(|doc| doc.outside_link) =>
+            {
                 prepared_links::PreparedDocument::unavailable(UnavailableNoteLink::OutsideVault)
             }
             Ok(document) => document,
@@ -262,6 +293,7 @@ impl Reader {
         self.pane.link_original_source = original_body.as_deref().map(Arc::from);
         self.pane.link_rendered_source = Some(Arc::from(source.as_str()));
         self.pane.link_identities = Arc::new(identities);
+        self.pane.outside_link = outside_link;
         let configured = reader_plugins(
             self.vault_root.clone(),
             TextView::new(&self.pane.content),

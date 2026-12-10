@@ -869,7 +869,7 @@ impl Reader {
     }
 
     pub(super) fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.read_only || (self.pane.outside_link && self.pane.file_preview.is_none()) {
             return;
         }
         if self.move_applying {

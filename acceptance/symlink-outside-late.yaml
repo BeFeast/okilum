@@ -1,0 +1,32 @@
+# Finish the opening metadata scan, then add a link and select it by name.
+appearance: light
+note: |
+  # Start page
+
+  A regular note is visible before the link is created.
+outside_note: |
+  # External document
+
+  The late link must not reveal outsidequartz.
+region: [280, 80, 1070, 650]
+ready_text: Start page
+wait_for_vault: 20
+steps:
+  - id: create-link-after-vault-open
+    vault_create_outside_symlink: Late.md
+    vault_symlink: {Late.md: true}
+    wait: 2
+  - id: open-name-search
+    keys: [k]
+    mods: [ctrl]
+    region: [350, 50, 666, 470]
+    text: Quick open
+  - id: find-new-link-by-name
+    type: Late
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: 1 file
+  - id: refuse-new-link
+    keys: [Return]
+    text: Linked from outside this vault
+    text_absent: [Start page, External document, outsidequartz]

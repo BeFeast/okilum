@@ -205,6 +205,27 @@ fn read_note_rewrites_links_and_backlinks_mark_ambiguity() {
     assert_eq!(from_demo[0]["ambiguous"], false);
 }
 
+#[cfg(unix)]
+#[test]
+fn outside_symlink_source_is_absent_from_mcp_read_and_search() {
+    let fixture = tempfile::tempdir().unwrap();
+    let v = fixture.path().join("vault");
+    fs::create_dir(&v).unwrap();
+    fs::write(v.join("inside.md"), "# Inside\n\npublicquartz").unwrap();
+    let outside = fixture.path().join("private.md");
+    fs::write(&outside, "# Private\n\noutsidequartz").unwrap();
+    std::os::unix::fs::symlink(outside, v.join("linked.md")).unwrap();
+
+    let mut c = Client::spawn(&v);
+    let public = c.tool("read_note", json!({"path": "inside.md"}));
+    assert!(public.to_string().contains("publicquartz"));
+    let linked = c.tool("read_note", json!({"path": "linked.md"}));
+    assert_eq!(linked["isError"], true, "{linked}");
+    assert!(!linked.to_string().contains("outsidequartz"));
+    let hits = c.tool_json("search", json!({"query": "outsidequartz"}));
+    assert_eq!(hits.as_array().map(Vec::len), Some(0), "{hits}");
+}
+
 #[test]
 fn a_bad_query_is_a_tool_error_not_a_crash_and_not_nonsense() {
     let v = fixture();

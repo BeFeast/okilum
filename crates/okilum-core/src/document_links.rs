@@ -569,6 +569,34 @@ pub fn resolve(target: &str, wiki: bool, vault: &Vault, from: &str) -> ResolvedL
     resolved_note(resolution, target, wiki, heading)
 }
 
+/// Reader-only click destination. The ordinary resolver and preview
+/// preparation continue to exclude unavailable links.
+pub fn outside_note_action(
+    vault: &Vault,
+    snapshot: &crate::note_symlink::OutsideNoteLinks,
+    link: &prepared::LinkIdentity,
+) -> Option<String> {
+    let Destination::Note { path, heading } = destination(&link.target, link.wiki) else {
+        return None;
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let admits = |path: &str| snapshot.contains(&vault.root, path);
+    let resolved = if link.wiki {
+        vault.resolve_from_admitting(&path, &link.from, &admits)
+    } else {
+        let path = markdown_path(vault, &path)?;
+        vault.resolve_markdown_admitting(path.as_ref(), &link.from, false, &admits)
+    };
+    match resolved {
+        Resolution::Resolved { .. } => {
+            Some(resolved_note(resolved, &link.target, link.wiki, heading).url)
+        }
+        _ => None,
+    }
+}
+
 fn resolved_note(
     resolution: Resolution,
     target: &str,

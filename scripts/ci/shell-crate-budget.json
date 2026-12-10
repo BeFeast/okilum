@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241470,
+      "max_lines": 241641,
       "measured": {
         "lines": 241452,
         "commit": "Preserve Markdown output while optimizing note preparation (#3739)",
@@ -108,6 +108,13 @@
           "pr": "#3736",
           "date": "2026-12-10",
           "reason": "The vault-switch durability recheck and Reader regressions for an outgoing note change and an unavailable store live in reader_open.rs. After rebasing on main a3200ccf1 (#3742 and #3741), the shell measures 241,498 lines, 78 above the previous budget, with zero headroom."
+        },
+        {
+          "to": 241641,
+          "from": 241470,
+          "pr": "Issue #3747",
+          "date": "2026-12-10",
+          "reason": "Main ed641ed04 (after #3746) measures 241,467 lines. Explicit selection routing, pane read-only state and vault-session ownership for outside note links add 174 lines in okilum-shell; identity capture, read admission and document preparation live in okilum-core and okilum-shell-text. The limit matches the measured merged tree."
         }
       ]
     }

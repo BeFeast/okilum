@@ -1,21 +1,69 @@
-# Open the vault link by its own identity and verify the pane stays empty.
+# The vault opens on a regular note. A deliberate selection opens the link.
 appearance: light
-open: Outside.md
-outside_note: |
-  # External secret
+open: scenario.md
+note: |
+  # Start page
 
-  The outside fox stays outside the vault.
-region: [280, 90, 1070, 650]
-# Verify the transient reason in the first ready frame.
-ready_text: Linked from outside this vault
+  The control sentence contains the word insidequartz.
+
+  [[Outside|Open linked document]]
+outside_note: |
+  # External document
+
+  The outside document contains the word outsidequartz.
+region: [280, 80, 1070, 650]
+ready_text: Start page
+wait_for_vault: 20
 generate:
   - path: Outside.md
     kind: symlink
     outside: true
 steps:
-  - id: listed-link
-    region: [0, 80, 260, 520]
-    text: Outside
-  - id: no-outside-content
-    region: [300, 90, 780, 540]
-    text_absent: [External secret, outside fox]
+  - id: open-link-from-tree
+    click: [74, 138]
+    wait: 0.5
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: return-to-start
+    click: [74, 166]
+    wait: 0.5
+    text: Open linked document
+  - id: follow-document-link
+    click: [427, 248]
+    wait: 0.5
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: open-name-search
+    keys: [k]
+    mods: [ctrl]
+    region: [350, 50, 666, 470]
+    text: Quick open
+  - id: find-link-by-name
+    type: Outside
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: 1 file
+  - id: open-link
+    keys: [Return]
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: read-only
+    keys: [e]
+    mods: [ctrl]
+    text_order: [Linked from outside this vault, External document, outsidequartz]
+  - id: open-full-text-search
+    keys: [f]
+    mods: [ctrl, shift]
+    region: [350, 50, 666, 470]
+    text: Search contents
+  - id: search-positive-control
+    type: insidequartz
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: insidequartz
+  - id: replace-query
+    keys: [a]
+    mods: [ctrl]
+  - id: search-for-outside-content
+    type: outsidequartz
+    wait: 1
+    region: [350, 50, 666, 470]
+    text: No matches
+    text_absent: [External document, Outside.md]

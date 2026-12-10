@@ -1013,6 +1013,7 @@ fn prepare_rest_with_io_and_snapshot(
                 &priority,
                 &mut report,
                 publish_metadata,
+                opts.outside_notes.as_deref(),
             )
         } else {
             warm::reconcile_with_reader_and_inventory(
@@ -1050,16 +1051,18 @@ fn prepare_rest_with_io_and_snapshot(
             None => Arc::new(vault),
         };
         let vault = &*published;
-        let readable = vault
+        let names = vault
             .notes
             .iter()
-            .filter(|note| snapshot.has_source(&note.path))
+            .filter(|note| {
+                snapshot.has_source(&note.path) || vault.note_link_is_unavailable(&note.path)
+            })
             .cloned();
         // The Ready inventory and its incremental baseline share this index, so
         // note opens and Live Preview blocks never build it on the UI (#2803).
         published.warm_attachment_index();
         send.send_blocking(Event::Inventory {
-            reconciled_names: Some(okilum_core::quick_open::inventory(readable, &vault.entries)),
+            reconciled_names: Some(okilum_core::quick_open::inventory(names, &vault.entries)),
             vault: published.clone(),
         })
         .map_err(|_| anyhow::anyhow!("Reader closed"))?;
@@ -1985,6 +1988,10 @@ impl Reader {
         self.panel_preferences_ready = false;
         self.resizing_panel = None;
         self.vault = Arc::new(pending.vault);
+        self.outside_notes = self
+            .loading
+            .as_ref()
+            .and_then(|load| load.opts.outside_notes.clone());
         if !self.single_file {
             self.apply_startup_moves(&pending.path_moves, cx);
         }
@@ -2159,6 +2166,10 @@ impl Reader {
         if self.pane.current_rel.is_empty() {
             return;
         }
+        if self.pane.outside_link {
+            self.reconcile_document_source(None, window, cx);
+            return;
+        }
         if self.current_document_is_cloud_pending() {
             // A previously queued refresh must not publish a late read failure
             // after metadata has identified the document as merely pending.
@@ -2311,61 +2322,72 @@ impl Reader {
         let previous_rendered = self.pane.link_rendered_source.clone();
         let previous_original = self.pane.link_original_source.clone();
         let previous_damaged = self.note_encoding_damaged;
+        let outside_notes = self.pane.outside_link.then(|| self.outside_notes.clone());
         cx.spawn_in(window, async move |this, cx| {
             let target = rel.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // A live source owner reads once, then shares the same
-                    // immutable bytes with equality checks and rendering. A
-                    // graph-only publication must keep authored-link identity,
-                    // document selection and history when source is unchanged.
-                    let generated = (target == okilum_core::ai_digest::VIEW_PATH)
-                        .then(|| okilum_core::ai_digest::view_source(&vault.root))
-                        .flatten();
-                    let (raw, encoding_damaged) = match (raw, generated.as_ref()) {
-                        (_, Some(source)) => (Arc::<str>::from(source.as_str()), false),
-                        (Some(raw), None) => (raw, vault.note_encoding_damaged(&target)),
-                        (None, None) => {
-                            anyhow::ensure!(
-                                vault.root.canonicalize()? == vault.root,
-                                "The opened folder has been redirected"
-                            );
-                            let display = vault.read_note_display(&target)?;
-                            (Arc::<str>::from(display.text), display.encoding_damaged)
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(snapshot) = outside_notes {
+                            if snapshot.as_ref().and_then(|notes| notes.get()).is_some_and(
+                                |notes| notes.still_points_to_opening_target(&vault.root, &target),
+                            ) {
+                                return Ok(None);
+                            }
+                            return Ok(Some(prepared_links::PreparedDocument::unavailable(
+                                okilum_core::note_symlink::UnavailableNoteLink::OutsideVault,
+                            )));
                         }
-                    };
-                    if previous_canonical.as_ref() == Some(&raw)
-                        && previous_damaged == encoding_damaged
-                        && previous_rendered
-                            .as_deref()
-                            .is_some_and(|source| !render_depends_on_inventory(source))
-                    {
-                        return Ok(None);
-                    }
-                    let mut document: prepared_links::PreparedDocument = if html {
-                        prepared_links::PreparedDocument::html(
-                            &vault,
-                            &target,
-                            Some(raw.to_string()),
-                        )?
-                    } else {
-                        okilum_core::render::reader_document_from_source(&vault, &target, &raw)
-                            .into()
-                    };
-                    document.encoding_damaged = encoding_damaged;
-                    document.built_in = generated.is_some();
-                    if document.canonical_source == previous_canonical
-                        && document.encoding_damaged == previous_damaged
-                        && Some(document.source.as_str()) == previous_rendered.as_deref()
-                        && document.original.as_deref() == previous_original.as_deref()
-                    {
-                        Ok(None)
-                    } else {
-                        Ok(Some(document))
-                    }
-                })
-                .await;
+                        // A live source owner reads once, then shares the same
+                        // immutable bytes with equality checks and rendering. A
+                        // graph-only publication must keep authored-link identity,
+                        // document selection and history when source is unchanged.
+                        let generated = (target == okilum_core::ai_digest::VIEW_PATH)
+                            .then(|| okilum_core::ai_digest::view_source(&vault.root))
+                            .flatten();
+                        let (raw, encoding_damaged) = match (raw, generated.as_ref()) {
+                            (_, Some(source)) => (Arc::<str>::from(source.as_str()), false),
+                            (Some(raw), None) => (raw, vault.note_encoding_damaged(&target)),
+                            (None, None) => {
+                                anyhow::ensure!(
+                                    vault.root.canonicalize()? == vault.root,
+                                    "The opened folder has been redirected"
+                                );
+                                let display = vault.read_note_display(&target)?;
+                                (Arc::<str>::from(display.text), display.encoding_damaged)
+                            }
+                        };
+                        if previous_canonical.as_ref() == Some(&raw)
+                            && previous_damaged == encoding_damaged
+                            && previous_rendered
+                                .as_deref()
+                                .is_some_and(|source| !render_depends_on_inventory(source))
+                        {
+                            return Ok(None);
+                        }
+                        let mut document: prepared_links::PreparedDocument = if html {
+                            prepared_links::PreparedDocument::html(
+                                &vault,
+                                &target,
+                                Some(raw.to_string()),
+                            )?
+                        } else {
+                            okilum_core::render::reader_document_from_source(&vault, &target, &raw)
+                                .into()
+                        };
+                        document.encoding_damaged = encoding_damaged;
+                        document.built_in = generated.is_some();
+                        if document.canonical_source == previous_canonical
+                            && document.encoding_damaged == previous_damaged
+                            && Some(document.source.as_str()) == previous_rendered.as_deref()
+                            && document.original.as_deref() == previous_original.as_deref()
+                        {
+                            Ok(None)
+                        } else {
+                            Ok(Some(document))
+                        }
+                    })
+                    .await;
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
                 this.run_for_pane(navigation.pane(), window, cx, move |this, window, cx| {
                     if this.vault_root != root
@@ -2843,6 +2865,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        opts.outside_notes = refresh.is_none().then(OutsideNoteSnapshot::default);
         if self.read_only || opts.session_directory.is_none() {
             opts.session_directory = self.session_directory.clone();
         }
