@@ -984,9 +984,9 @@ impl Reader {
             let drafts = state.join("editor-drafts");
             // An automatic Edit (#2817) takes no ownership until the first edit.
             let store = if self.ui_state.opening_by_default {
-                FileEditor::open_deferred(&path, &drafts)?
+                FileEditor::open_deferred_in_vault(&self.vault_root, &path, &drafts)?
             } else {
-                FileEditor::open(&path, &drafts)?
+                FileEditor::open_in_vault(&self.vault_root, &path, &drafts)?
             };
             if self
                 .pane
@@ -7062,6 +7062,8 @@ mod tests {
                 reader.pane.editing.is_none(),
                 "failed canonical save can exit with durable recovery"
             );
+            assert!(reader.pane.note_source.contains("Second"));
+            assert!(!reader.pane.note_source.contains("recover me"));
         });
         assert!(std::fs::read_dir(directory.join("state/editor-drafts"))
             .unwrap()

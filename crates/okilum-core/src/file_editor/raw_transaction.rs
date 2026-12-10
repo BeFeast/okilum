@@ -104,6 +104,7 @@ impl FileEditor {
             writes: Arc::default(),
             generation: 0,
             base_generation: 0,
+            vault_symlink_read_only: false,
             raw_transaction: Some(transaction),
         };
         editor.persist()?;

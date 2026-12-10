@@ -1,11 +1,11 @@
+use crate::obsidian::chain_cow;
 use crate::vault::{Resolution, Vault};
 use comrak::nodes::{AstNode, NodeValue};
 use comrak::options::Plugins;
 use comrak::plugins::syntect::SyntectAdapter;
 use comrak::{format_html_with_plugins, parse_document, Arena, Options};
 use regex::Regex;
-use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 pub mod block_embed;
 pub mod clipboard;
@@ -70,7 +70,7 @@ pub fn unavailable_target(url: &str) -> Option<String> {
 /// Code spans and blocks are left alone: an embed written inside one is an
 /// example, not an embed (#20).
 pub fn preprocess(text: &str) -> String {
-    preprocess_with_files_cow(text, |_| false).into_owned()
+    preprocess_with_files(text, |_| false)
 }
 
 fn preprocess_with_files(text: &str, is_file: impl Fn(&str) -> bool) -> String {
@@ -335,10 +335,27 @@ fn rewrite_source_links_indexed(
     from_note: &str,
     identities: &mut Vec<crate::document_links::prepared::LinkIdentity>,
 ) -> String {
+    rewrite_parsed_links(
+        text,
+        resolver.parse(text, from_note),
+        resolver,
+        from_note,
+        identities,
+    )
+    .into_owned()
+}
+
+fn rewrite_parsed_links<'a>(
+    text: &'a str,
+    links: Vec<crate::document_links::ParsedLink>,
+    resolver: &crate::document_links::IndexedResolver<'_>,
+    from_note: &str,
+    identities: &mut Vec<crate::document_links::prepared::LinkIdentity>,
+) -> Cow<'a, str> {
     let mut edits = Vec::new();
     let mut resolutions = std::collections::BTreeMap::new();
     let mut known: std::collections::HashSet<_> = identities.iter().cloned().collect();
-    for link in resolver.parse(text, from_note).into_iter().rev() {
+    for link in links.into_iter().rev() {
         let resolved = resolutions
             .entry((link.wiki, link.target.clone()))
             .or_insert_with(|| resolver.resolve(&link.target, link.wiki, from_note));
@@ -373,7 +390,7 @@ fn rewrite_source_links_indexed(
     }
     // Collected last link first, the order the identities record.
     edits.reverse();
-    splice(text, edits)
+    splice_cow(text, edits)
 }
 
 /// `text` with each `(range, replacement)` applied, ranges in `text`'s own
@@ -386,10 +403,7 @@ pub(crate) fn splice(text: &str, edits: Vec<(std::ops::Range<usize>, String)>) -
     splice_cow(text, edits).into_owned()
 }
 
-pub(crate) fn splice_cow<'a>(
-    text: &'a str,
-    edits: Vec<(std::ops::Range<usize>, String)>,
-) -> Cow<'a, str> {
+fn splice_cow<'a>(text: &'a str, edits: Vec<(std::ops::Range<usize>, String)>) -> Cow<'a, str> {
     if edits.is_empty() {
         return Cow::Borrowed(text);
     }
@@ -422,6 +436,17 @@ pub(crate) fn splice_cow<'a>(
 pub fn rewrite_source_images(text: &str, vault: &Vault, note_rel: &str) -> String {
     let resolver = crate::document_links::IndexedResolver::new(vault);
     rewrite_source_images_indexed(text, vault, &resolver, note_rel)
+}
+
+fn rewrite_source_images_indexed(
+    text: &str,
+    vault: &Vault,
+    resolver: &crate::document_links::IndexedResolver<'_>,
+    note_rel: &str,
+) -> String {
+    rewrite_source_images_with(text, |url| {
+        resolve_source_image_url(url, vault, resolver, note_rel)
+    })
 }
 
 fn resolve_source_image_url(
@@ -476,125 +501,65 @@ fn resolve_source_image_url(
     Some(image_file_url(url, vault, resolver, note_rel).unwrap_or_else(|| unavailable_file(url)))
 }
 
-fn format_image_replacement(label: &str, url: String, title: &str) -> String {
-    let title = if title.is_empty() {
-        String::new()
-    } else {
-        format!(" \"{}\"", title.replace('\\', "\\\\").replace('"', "\\\""))
-    };
-    let destination = if url.contains(['(', ')', ' ', '\t', '\n']) {
-        format!("<{url}>")
-    } else {
-        url
-    };
-    format!("![{}]({}{})", label, destination, title)
-}
-
-fn rewrite_source_images_indexed(
-    text: &str,
-    vault: &Vault,
-    resolver: &crate::document_links::IndexedResolver<'_>,
-    note_rel: &str,
-) -> String {
-    rewrite_source_images_with(text, |url| {
-        resolve_source_image_url(url, vault, resolver, note_rel)
-    })
-}
-
-/// Fused image + link rewrite in a single Comrak parse (chunk-parallel for long notes).
-/// Produces byte-identical output and link identity order to running
-/// `rewrite_source_images_indexed` followed by `rewrite_source_links_indexed`.
+/// Share the whole-document parse when both passes see the same bytes. The
+/// image pass can change link syntax (including references and nested labels),
+/// so any actual image edit still feeds its output back through the link parser.
 fn rewrite_source_images_and_links_indexed<'a>(
     text: &'a str,
     vault: &Vault,
     resolver: &crate::document_links::IndexedResolver<'_>,
-    from_note: &str,
+    from: &str,
     identities: &mut Vec<crate::document_links::prepared::LinkIdentity>,
 ) -> Cow<'a, str> {
-    let include_images = text.contains("![");
-    let (parsed_images, parsed_links) = crate::document_links::parse_images_and_links_with(
-        text,
-        include_images,
-        |target| resolver.resolve(target, false, from_note),
-        false,
-    );
-    let mut image_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    for img in parsed_images {
-        if let Some(url) = resolve_source_image_url(&img.url, vault, resolver, from_note) {
-            let replacement = format_image_replacement(&img.label, url, &img.title);
-            image_edits.push((img.range, replacement));
-        }
-    }
-    let mut consumed_images = vec![false; image_edits.len()];
-    let mut link_edits = Vec::new();
-    let mut resolutions = std::collections::BTreeMap::new();
-    let mut known: std::collections::HashSet<_> = identities.iter().cloned().collect();
-    for (link, label_range) in parsed_links.into_iter().rev() {
-        let resolved = resolutions
-            .entry((link.wiki, link.target.clone()))
-            .or_insert_with(|| resolver.resolve(&link.target, link.wiki, from_note));
-        let identity = crate::document_links::prepared::LinkIdentity {
-            from: from_note.into(),
-            target: link.target.clone(),
-            wiki: link.wiki,
-            url: resolved.url.clone(),
+    let masked = crate::document_links::wiki_parse_source_cow(text);
+    let images_possible = text.contains("![");
+    let mut edits = Vec::new();
+    if images_possible && matches!(masked, Cow::Owned(_)) {
+        // Wiki alias masking can change GFM table cell boundaries. Discover
+        // images in the original source, before looking at the masked AST.
+        edits = {
+            let _phase = crate::open_diagnostics::phase("images");
+            let arena = Arena::new();
+            let root = parse_for_rewrite(&arena, text);
+            let lines = markdown_line_offsets(text);
+            image_edits(root, text, &lines, |url| {
+                resolve_source_image_url(url, vault, resolver, from)
+            })
         };
-        if known.insert(identity.clone()) {
-            identities.push(identity);
-        }
-        if resolved.status == "external" || !link.exact_range {
-            continue;
-        }
-        let mut label = if link.wiki {
-            link.label.replace("\\|", "|").replace('|', "\\|")
-        } else {
-            link.label
-        };
-        // If this link's label contains any rewritten image, splice those inner
-        // image edits into the link's label instead of emitting overlapping edits.
-        if let Some(lr) = label_range {
-            if !image_edits.is_empty() {
-                let first = image_edits.partition_point(|(r, _)| r.start < lr.start);
-                let mut inner = Vec::new();
-                for (ix, (r, rep)) in image_edits.iter().enumerate().skip(first) {
-                    if r.start >= lr.end {
-                        break;
-                    }
-                    if r.end <= lr.end {
-                        consumed_images[ix] = true;
-                        inner.push(((r.start - lr.start)..(r.end - lr.start), rep.clone()));
-                    }
-                }
-                if !inner.is_empty() {
-                    label = splice(&label, inner);
-                }
-            }
-        }
-        let title = if link.title.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " \"{}\"",
-                link.title.replace('\\', "\\\\").replace('"', "\\\"")
-            )
-        };
-        link_edits.push((link.range, format!("[{label}]({}{title})", resolved.url)));
     }
-    link_edits.reverse();
-    let mut all_edits: Vec<(std::ops::Range<usize>, String)> = image_edits
-        .into_iter()
-        .zip(consumed_images)
-        .filter_map(|(edit, consumed)| (!consumed).then_some(edit))
-        .collect();
-    if all_edits.is_empty() {
-        return splice_cow(text, link_edits);
+    if edits.is_empty() {
+        let arena = Arena::new();
+        let _phase = crate::open_diagnostics::phase("links");
+        let root = parse_for_rewrite(&arena, &masked);
+        let lines = markdown_line_offsets(text);
+        if images_possible && matches!(masked, Cow::Borrowed(_)) {
+            edits = image_edits(root, text, &lines, |url| {
+                resolve_source_image_url(url, vault, resolver, from)
+            });
+        }
+        if edits.is_empty() {
+            crate::open_diagnostics::count("link_parse_bytes", text.len());
+            let strict = crate::document_links::links_from_ast(root, text, &masked, &lines);
+            let links = resolver.finish_parse(text, from, strict);
+            return rewrite_parsed_links(text, links, resolver, from, identities);
+        }
     }
-    if link_edits.is_empty() {
-        return splice_cow(text, all_edits);
-    }
-    all_edits.extend(link_edits);
-    all_edits.sort_by_key(|(range, _)| range.start);
-    splice_cow(text, all_edits)
+    let images = splice_cow(text, edits);
+    let _phase = crate::open_diagnostics::phase("links");
+    chain_cow(images, |rewritten| {
+        rewrite_parsed_links(
+            rewritten,
+            resolver.parse(rewritten, from),
+            resolver,
+            from,
+            identities,
+        )
+    })
+}
+
+fn parse_for_rewrite<'a>(arena: &'a Arena<AstNode<'a>>, text: &str) -> &'a AstNode<'a> {
+    let _phase = crate::open_diagnostics::phase("parse");
+    parse_document(arena, text, &comrak_options())
 }
 
 fn image_file_url(
@@ -624,17 +589,20 @@ fn image_file_url(
 /// references after reading bytes through their own bounded source store.
 pub fn rewrite_source_images_with(
     text: &str,
-    mut resolve: impl FnMut(&str) -> Option<String>,
+    resolve: impl FnMut(&str) -> Option<String>,
 ) -> String {
-    if !text.contains("![") {
-        return text.to_owned();
-    }
     let arena = Arena::new();
-    let root = {
-        let _phase = crate::open_diagnostics::phase("parse");
-        parse_document(&arena, text, &comrak_options())
-    };
+    let root = parse_for_rewrite(&arena, text);
     let lines = markdown_line_offsets(text);
+    splice(text, image_edits(root, text, &lines, resolve))
+}
+
+fn image_edits<'a>(
+    root: &'a AstNode<'a>,
+    text: &str,
+    lines: &[usize],
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
     let mut replacements = Vec::new();
     for node in root.descendants() {
         // Image labels are alt text. Avoid overlapping replacement ranges for
@@ -650,7 +618,7 @@ pub fn rewrite_source_images_with(
         let NodeValue::Image(image) = &data.value else {
             continue;
         };
-        let Some(range) = html_source_range(&lines, data.sourcepos) else {
+        let Some(range) = html_source_range(lines, data.sourcepos) else {
             continue;
         };
         if text.get(range.clone()).is_none() {
@@ -667,14 +635,27 @@ pub fn rewrite_source_images_with(
                 let a = first.data.borrow().sourcepos.start;
                 let b = last.data.borrow().sourcepos.end;
                 text.get(html_source_range(
-                    &lines,
+                    lines,
                     comrak::nodes::Sourcepos { start: a, end: b },
                 )?)
             })
             .unwrap_or("");
-        replacements.push((range, format_image_replacement(label, url, &image.title)));
+        let title = if image.title.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " \"{}\"",
+                image.title.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        };
+        let destination = if url.contains(['(', ')', ' ', '\t', '\n']) {
+            format!("<{url}>")
+        } else {
+            url
+        };
+        replacements.push((range, format!("![{}]({}{})", label, destination, title)));
     }
-    splice(text, replacements)
+    replacements
 }
 
 /// Rewrite Obsidian `==highlight==` spans in Markdown *source* into inline
@@ -690,7 +671,7 @@ pub fn rewrite_highlights(text: &str) -> String {
     rewrite_highlights_cow(text).into_owned()
 }
 
-pub(crate) fn rewrite_highlights_cow(text: &str) -> Cow<'_, str> {
+fn rewrite_highlights_cow(text: &str) -> Cow<'_, str> {
     if !text.contains("==") {
         return Cow::Borrowed(text);
     }
@@ -840,77 +821,6 @@ pub fn reader_document(vault: &Vault, rel: &str) -> anyhow::Result<ReaderDocumen
     let mut document = reader_document_from_source(vault, from, &raw);
     document.encoding_damaged = encoding_damaged;
     Ok(document)
-}
-
-/// Fast display title matching [`crate::note_title::from_bytes`], avoiding a
-/// full-document Comrak parse on multi-megabyte notes when the first non-blank
-/// body line is an unambiguous ATX H1 or when the body contains no H1 markers.
-pub fn display_title(raw: &str) -> Option<String> {
-    let body = without_frontmatter(raw);
-    let body_bytes = body.as_bytes();
-    // Comrak handles UTF-8 BOM at the start of body and bare CR line breaks,
-    // which `str::lines()` does not split; defer those rare inputs to the
-    // canonical whole-document title parser.
-    let has_bare_cr = body_bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'\r' && body_bytes.get(i + 1) != Some(&b'\n'));
-    if has_bare_cr || body.starts_with('\u{feff}') {
-        return crate::note_title::from_bytes(raw.as_bytes());
-    }
-    if let Some(first_line) = body
-        .lines()
-        .find(|line| !line.trim_matches([' ', '\t', '\r']).is_empty())
-    {
-        let stripped = first_line.trim_end_matches('\r');
-        let indent = stripped.bytes().take(4).take_while(|&b| b == b' ').count();
-        let rest = &stripped[indent..];
-        if indent <= 3
-            && rest.starts_with('#')
-            && matches!(rest.as_bytes().get(1), Some(b' ' | b'\t'))
-            && !rest.contains(['[', '<'])
-        {
-            let arena = Arena::new();
-            let doc = parse_document(&arena, stripped, &Options::default());
-            if let Some(node) = doc.first_child() {
-                if matches!(&node.data.borrow().value, NodeValue::Heading(h) if h.level == 1) {
-                    let mut title = String::new();
-                    for part in node.descendants() {
-                        match &part.data.borrow().value {
-                            NodeValue::Text(text) => title.push_str(text),
-                            NodeValue::Code(code) => title.push_str(&code.literal),
-                            NodeValue::SoftBreak | NodeValue::LineBreak => title.push(' '),
-                            _ => {}
-                        }
-                    }
-                    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !title.is_empty() {
-                        return Some(title);
-                    }
-                }
-            }
-        }
-    }
-    if body.len() > 16 * 1024 {
-        let maybe_h1 = body.lines().any(|line| {
-            let line = line.trim_end_matches('\r');
-            let indent = line.bytes().take(4).take_while(|&b| b == b' ').count();
-            if indent > 3 {
-                return false;
-            }
-            let rest = &line[indent..];
-            (rest.starts_with('#') && matches!(rest.as_bytes().get(1), None | Some(b' ' | b'\t')))
-                || (rest.starts_with('=') && rest.trim_start_matches('=').trim().is_empty())
-        });
-        if !maybe_h1 {
-            let yaml = crate::properties::frontmatter_block(raw)?;
-            let metadata: serde_yaml::Value = serde_yaml::from_str(yaml).ok()?;
-            let title = metadata.get("title")?.as_str()?;
-            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-            return (!title.is_empty()).then_some(title);
-        }
-    }
-    crate::note_title::from_bytes(raw.as_bytes())
 }
 
 /// Derive Reader input from a captured source. A provisional vault keeps embeds
@@ -1189,19 +1099,6 @@ fn process_source(body: &str, vault: &Vault, from: &str, expand: bool) -> String
     process_source_collect(body, vault, from, expand, false, &mut Vec::new())
 }
 
-fn chain_cow<'a>(current: Cow<'a, str>, next: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
-    match current {
-        Cow::Borrowed(s) => match next(s) {
-            Cow::Borrowed(_) => Cow::Borrowed(s),
-            Cow::Owned(out) => Cow::Owned(out),
-        },
-        Cow::Owned(s) => match next(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(out) => Cow::Owned(out),
-        },
-    }
-}
-
 /// `reader` adds the Obsidian presentation passes (#651): comments hidden,
 /// math tagged for native rendering, footnotes numbered, block IDs marked. The MCP source keeps
 /// the note as written.
@@ -1270,7 +1167,6 @@ fn process_source_collect(
         chain_cow(s, |text| preprocess_with_files_cow(text, |_| false))
     };
     let s = {
-        let _phase = crate::open_diagnostics::phase("links");
         chain_cow(s, |text| {
             rewrite_source_images_and_links_indexed(text, vault, &resolver, from, identities)
         })
@@ -2168,376 +2064,4 @@ mod splice_tests {
 }
 
 #[cfg(test)]
-mod perf_differential_tests {
-    use super::*;
-
-    fn sequential_images_then_links(
-        text: &str,
-        vault: &Vault,
-        from: &str,
-    ) -> (String, Vec<crate::document_links::prepared::LinkIdentity>) {
-        let resolver = crate::document_links::IndexedResolver::new(vault);
-        let after_images = rewrite_source_images_indexed(text, vault, &resolver, from);
-        let mut identities = Vec::new();
-        let after_links =
-            rewrite_source_links_indexed(&after_images, &resolver, from, &mut identities);
-        (after_links, identities)
-    }
-
-    fn fused_images_and_links(
-        text: &str,
-        vault: &Vault,
-        from: &str,
-    ) -> (String, Vec<crate::document_links::prepared::LinkIdentity>) {
-        let resolver = crate::document_links::IndexedResolver::new(vault);
-        let mut identities = Vec::new();
-        let out =
-            rewrite_source_images_and_links_indexed(text, vault, &resolver, from, &mut identities)
-                .into_owned();
-        (out, identities)
-    }
-
-    #[test]
-    fn fused_images_and_links_matches_sequential_on_edge_cases() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        std::fs::create_dir_all(root.join("attachments")).unwrap();
-        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
-        std::fs::write(root.join("target.md"), "# Target\n").unwrap();
-        std::fs::write(root.join("Space Note.md"), "# Space\n").unwrap();
-        std::fs::write(root.join("attachments/pic.png"), b"png").unwrap();
-        std::fs::write(root.join("attachments/other.png"), b"png").unwrap();
-        std::fs::write(root.join("diagram.excalidraw"), b"{}").unwrap();
-        let vault = Vault::scan(root).unwrap();
-
-        let cases = [
-            "Plain prose with no links or images.\n",
-            "![pic](attachments/pic.png \"A \\\"quoted\\\" title\") and [[target|alias]].\n",
-            "[![linked img](attachments/pic.png)](target.md \"Link title\")\n",
-            "[![external linked img](attachments/pic.png)](https://example.com/x)\n",
-            "[![two](attachments/pic.png) and ![second](attachments/other.png)](target.md)\n",
-            "![outer ![inner](attachments/other.png)](attachments/pic.png)\n",
-            "![missing](missing.png) and [[missing]] and [space](Space Note.md)\n",
-            "[![img in space link](attachments/pic.png)](Space Note.md)\n",
-            "| col | link |\n| --- | --- |\n| a | [[target\\|pipe alias]] |\n| b | ![t](attachments/pic.png) |\n",
-            "| col |\n| --- |\n| ![p](attachments/pic.png \"[[A|B]]\") |\n",
-            "| col |\n| --- |\n| ![alt [[A|B]]](attachments/pic.png) |\n",
-            "[ok](target.md) [unfinished\\",
-            "[ok](target.md) [label](target.md\\",
-            "![alt [[a|b]]](attachments/pic.png) and `![code](attachments/pic.png)` and `[[target]]`\n",
-            "```md\n![fenced](attachments/pic.png)\n[[target]]\n```\n\n![real](attachments/pic.png)\n",
-            "![](diagram.excalidraw \"okilum-drawing-size:300\")\n",
-        ];
-        for source in cases {
-            let (expected_out, expected_ids) =
-                sequential_images_then_links(source, &vault, "note.md");
-            let (actual_out, actual_ids) = fused_images_and_links(source, &vault, "note.md");
-            assert_eq!(actual_out, expected_out, "output mismatch for {source:?}");
-            assert_eq!(
-                actual_ids, expected_ids,
-                "identities mismatch for {source:?}"
-            );
-        }
-    }
-
-    /// Main (`1696c79c9`) reference fallback scanner copied verbatim as an independent oracle.
-    fn main_oracle_fallback_links(
-        source: &str,
-        strict: &[crate::document_links::ParsedLink],
-        mut resolve_target: impl FnMut(&str) -> crate::document_links::ResolvedLink,
-        allow_verified_outside: bool,
-    ) -> Vec<(crate::document_links::ParsedLink, std::ops::Range<usize>)> {
-        if !source.contains("](") || !source.contains(' ') {
-            return Vec::new();
-        }
-        let prose = crate::prose::prose_spans(source);
-        let bytes = source.as_bytes();
-        let mut candidates = Vec::new();
-        let mut masked = bytes.to_vec();
-        let mut at = 0;
-        while at < bytes.len() {
-            if bytes[at] != b'[' || (at > 0 && matches!(bytes[at - 1], b'!' | b'[')) {
-                at += 1;
-                continue;
-            }
-            let start = at;
-            at += 1;
-            let mut depth = 1usize;
-            while at < bytes.len() && depth > 0 && !matches!(bytes[at], b'\n' | b'\r') {
-                match bytes[at] {
-                    b'\\' => {
-                        at = (at + 2).min(bytes.len());
-                        continue;
-                    }
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                at += 1;
-            }
-            if depth != 0 || bytes.get(at) != Some(&b'(') {
-                continue;
-            }
-            at += 1;
-            let target_start = at;
-            let mut parens = 0usize;
-            while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
-                match bytes[at] {
-                    b'\\' => {
-                        at = (at + 2).min(bytes.len());
-                        continue;
-                    }
-                    b'(' => parens += 1,
-                    b')' if parens == 0 => break,
-                    b')' => parens -= 1,
-                    _ => {}
-                }
-                at += 1;
-            }
-            if bytes.get(at) != Some(&b')') {
-                continue;
-            }
-            let end = at + 1;
-            let range = target_start..at;
-            at = end;
-            if !prose
-                .iter()
-                .any(|span| span.start <= start && end <= span.end)
-            {
-                continue;
-            }
-            if strict
-                .iter()
-                .any(|link| link.range.start < end && link.range.end > start)
-            {
-                continue;
-            }
-            let target = &source[range.clone()];
-            if !target.contains(' ') || target.trim() != target || target.starts_with('<') {
-                continue;
-            }
-            let resolved = resolve_target(target);
-            if !matches!(resolved.status, "resolved" | "attachment")
-                && !(allow_verified_outside && resolved.status == "outside_file")
-            {
-                continue;
-            }
-            masked[range.clone()].fill(b'x');
-            candidates.push((start..end, range));
-        }
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let masked = String::from_utf8(masked).expect("whole destinations replaced with ASCII");
-        crate::document_links::parse(&masked)
-            .into_iter()
-            .filter_map(|mut link| {
-                let (_, range) = candidates.iter().find(|(whole, _)| *whole == link.range)?;
-                link.target = source[range.clone()].into();
-                Some((link, range.clone()))
-            })
-            .collect()
-    }
-
-    /// Main (`1696c79c9`) reference two-pass `rewrite_source_images` + `rewrite_source_links`
-    /// using separate unmasked image Comrak parse and original non-lazy fallback scanner.
-    fn main_oracle_images_then_links(
-        text: &str,
-        vault: &Vault,
-        from: &str,
-    ) -> (String, Vec<crate::document_links::prepared::LinkIdentity>) {
-        let resolver = crate::document_links::IndexedResolver::new(vault);
-        let after_images = rewrite_source_images_indexed(text, vault, &resolver, from);
-        let strict = crate::document_links::parse(&after_images);
-        let fallback = main_oracle_fallback_links(
-            &after_images,
-            &strict,
-            |t| resolver.resolve(t, false, from),
-            true,
-        );
-        let mut all: Vec<crate::document_links::ParsedLink> = strict;
-        all.extend(fallback.into_iter().map(|(l, _)| l));
-        all.sort_by_key(|l| l.range.start);
-        let mut ids = Vec::new();
-        let mut edits = Vec::new();
-        let mut resolutions = std::collections::BTreeMap::new();
-        let mut known = std::collections::HashSet::new();
-        for link in all.into_iter().rev() {
-            let resolved = resolutions
-                .entry((link.wiki, link.target.clone()))
-                .or_insert_with(|| resolver.resolve(&link.target, link.wiki, from));
-            let identity = crate::document_links::prepared::LinkIdentity {
-                from: from.into(),
-                target: link.target.clone(),
-                wiki: link.wiki,
-                url: resolved.url.clone(),
-            };
-            if known.insert(identity.clone()) {
-                ids.push(identity);
-            }
-            if resolved.status == "external" || !link.exact_range {
-                continue;
-            }
-            let label = if link.wiki {
-                link.label.replace("\\|", "|").replace('|', "\\|")
-            } else {
-                link.label
-            };
-            let title = if link.title.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " \"{}\"",
-                    link.title.replace('\\', "\\\\").replace('"', "\\\"")
-                )
-            };
-            edits.push((link.range, format!("[{label}]({}{title})", resolved.url)));
-        }
-        edits.reverse();
-        (splice(&after_images, edits), ids)
-    }
-
-    #[test]
-    fn narrowed_fused_pipeline_matches_main_oracle_across_large_and_reviewer_inputs() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        std::fs::create_dir_all(root.join("attachments")).unwrap();
-        std::fs::create_dir_all(root.join("Targets")).unwrap();
-        for i in 0..5 {
-            std::fs::write(root.join(format!("attachments/fig-{i}.png")), b"png").unwrap();
-            std::fs::write(
-                root.join(format!("Targets/Target {i:03}.md")),
-                format!("# Target {i:03}\n\n## Part\n"),
-            )
-            .unwrap();
-        }
-        std::fs::write(root.join("Large.md"), "# Large\n").unwrap();
-        let vault = Vault::scan(root).unwrap();
-
-        let mut doc = String::new();
-        for h in 0..1200 {
-            let level = 1 + (h % 4);
-            doc.push_str(&format!(
-                "{} Section {h:04} heading with *emphasis*\n\n",
-                "#".repeat(level)
-            ));
-            doc.push_str(&format!(
-                "Paragraph {h} with **bold**, `code`, and Unicode текст. See [[Target {:03}#Part]], [t](Targets/Target%20{:03}.md), and [u](Targets/Target {:03}.md).\n\n",
-                h % 5,
-                h % 5,
-                h % 5
-            ));
-            if h % 12 == 0 {
-                doc.push_str(&format!("![Figure {h}](attachments/fig-{}.png)\n\n", h % 5));
-            }
-            if h == 300 || h == 700 {
-                doc.push_str("| C0 | C1 | C2 | C3 |\n|---|---|---|---|\n");
-                for r in 0..120 {
-                    doc.push_str(&format!("| r{r}c0 | r{r}c1 | r{r}c2 | r{r}c3 |\n"));
-                }
-                doc.push('\n');
-            }
-        }
-        assert!(
-            doc.len() > 200 * 1024,
-            "large fixture exceeds all thresholds"
-        );
-
-        let pad_before = "Code line inside unclosed tilde fence.\n".repeat(1200);
-        let pad_after = "More fenced code lines after candidate.\n".repeat(1000);
-        let html_then_fence = format!(
-            "<div>\n~~~\n\n~~~\n{pad_before}\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
-        );
-        let bom_then_fence = format!(
-            "\u{feff}~~~\n{pad_before}\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
-        );
-        let nbsp_false_close = format!(
-            "~~~\n{pad_before}~~~\u{00a0}\n\n# Still code\n\n[target](Targets/Target%20000.md)\n\n{pad_after}"
-        );
-        let bom_frontmatter = format!(
-            "\u{feff}---\ntitle: BOM\n---\n\n{pad_before}\n# Heading After BOM\n\n[[Target 000]]\n\n{pad_after}"
-        );
-        let table_wiki_image =
-            "| ![p](attachments/fig-0.png \"[[Target 000|Alias]]\") | [[Target 001|B]] |\n| --- | --- |\n| [space](Targets/Target 000.md) | ok |\n";
-        let eof_escapes = ["[label\\", "[label](dest\\", "[label](a b\\", "[unclosed\\"];
-
-        for (name, input) in [
-            ("large_md_shape", doc.as_str()),
-            ("html_then_fence", html_then_fence.as_str()),
-            ("bom_then_fence", bom_then_fence.as_str()),
-            ("nbsp_false_close", nbsp_false_close.as_str()),
-            ("bom_frontmatter", bom_frontmatter.as_str()),
-            ("table_wiki_image", table_wiki_image),
-        ]
-        .into_iter()
-        .chain(eof_escapes.into_iter().map(|s| ("eof_escape", s)))
-        {
-            let (expected_out, expected_ids) =
-                main_oracle_images_then_links(input, &vault, "Large.md");
-            let (actual_out, actual_ids) = fused_images_and_links(input, &vault, "Large.md");
-            assert_eq!(actual_out, expected_out, "{name}: rendered mismatch");
-            assert_eq!(actual_ids, expected_ids, "{name}: identities mismatch");
-            // Also verify HeadingInventory keeps fenced headings excluded.
-            if matches!(
-                name,
-                "html_then_fence" | "bom_then_fence" | "nbsp_false_close"
-            ) {
-                assert!(
-                    crate::document_links::HeadingInventory::new(input)
-                        .entries
-                        .is_empty(),
-                    "{name}: heading inside fenced code must not be indexed"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn display_title_matches_note_title_across_edge_cases() {
-        let long_no_h1 = format!(
-            "---\ntitle: Frontmatter Winner\n---\n\n{}",
-            "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
-        );
-        let long_late_h1 = format!(
-            "---\ntitle: Frontmatter Fallback\n---\n\n{}# Late H1 Title\n",
-            "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
-        );
-        let long_setext = format!(
-            "{}Setext H1 Title\n=========\n",
-            "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
-        );
-        let long_bom_h1 = format!(
-            "\u{feff}# Real BOM Title\n\n{}",
-            "Ordinary prose paragraph.\n\n".repeat(800)
-        );
-        let long_bare_cr_h1 = format!(
-            "{}\r# Late Bare CR Title\r",
-            "## Subheading\n\nOrdinary paragraph line.\n\n".repeat(600)
-        );
-        let cases: &[&str] = &[
-            "# Simple Title\n\nBody.\n",
-            "---\ntitle: Ignored\n---\n\n# Section 0000 with *emphasis* and `code` &amp; text\n",
-            "   # Indented 3 spaces\n",
-            "    # Indented 4 spaces code\n",
-            "# [Link][ref]\n\n[ref]: https://example.com\n",
-            "#    \n\n# Second Real H1\n",
-            "---\ntitle: Frontmatter Only\n---\n\n## Just H2\n",
-            "---\ntitle: 'Quoted: title'\n---\n~~~md\n# Fenced\n~~~\n> # Quoted\n",
-            "\u{feff}---\r\ntitle: CRLF Front\r\n---\r\n\r\n# CRLF Heading\r\n",
-            "Setext Title\n===\n",
-            &long_no_h1,
-            &long_late_h1,
-            &long_setext,
-            &long_bom_h1,
-            &long_bare_cr_h1,
-        ];
-        for raw in cases {
-            assert_eq!(
-                display_title(raw),
-                crate::note_title::from_bytes(raw.as_bytes()),
-                "mismatch for prefix {:?}",
-                &raw[..raw.len().min(80)]
-            );
-        }
-    }
-}
+mod output_parity_tests;

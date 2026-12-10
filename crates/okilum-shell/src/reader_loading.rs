@@ -345,7 +345,10 @@ fn prepare_first_with_last_document(
     let mut opts = opts.clone();
     if let Some(path) = opts.open_path.as_deref() {
         let (path, created) = if opts.existing_path_only {
-            (okilum_core::vault::canonical_root(path)?, false)
+            (
+                reader_open::resolve_requested_path(path, opts.vault.as_deref())?,
+                false,
+            )
         } else {
             reader_open::resolve_explicit_path(path, opts.vault.as_deref())?
         };
@@ -394,7 +397,7 @@ fn prepare_first_existing_document(
         .diagnostics
         .as_ref()
         .map(|trace| trace.phase("requested_path_resolve"));
-    let canonical_path = okilum_core::vault::canonical_root(&path).with_context(|| {
+    let canonical_path = reader_open::resolve_requested_path(&path, root).with_context(|| {
         format!(
             "Resolve requested path {}",
             okilum_core::vault::display_path(&path)
@@ -766,12 +769,13 @@ fn prepare_rest_with_snapshot(
         network || okilum_core::watch::is_remote_fuse_root(root),
     ))
     .map_err(|_| anyhow::anyhow!("Reader closed"))?;
+    let vault_root = root.to_path_buf();
     prepare_rest_with_io_and_snapshot(
         root,
         opts,
         cancel,
         send,
-        &mut |path| std::fs::read(path),
+        &mut |path| okilum_core::vault::read_note_source_bytes(&vault_root, path),
         |root| {
             // Native events miss other clients' writes on a share (#516):
             // walk metadata periodically instead, shown in the header.
@@ -2320,7 +2324,17 @@ impl Reader {
                                 vault.root.canonicalize()? == vault.root,
                                 "The opened folder has been redirected"
                             );
-                            reader_files::checked_path(&vault.root, &target)?;
+                            // An outside file symlink is readable. Other paths
+                            // still have to resolve inside the vault.
+                            if !matches!(
+                                okilum_core::note_symlink::classify(
+                                    &vault.root,
+                                    &vault.root.join(&target)
+                                ),
+                                okilum_core::note_symlink::LinkKind::Outside
+                            ) {
+                                reader_files::checked_path(&vault.root, &target)?;
+                            }
                             let display = vault.read_note_display(&target)?;
                             (Arc::<str>::from(display.text), display.encoding_damaged)
                         }
@@ -7131,6 +7145,38 @@ mod tests {
         assert!(vault.notes.iter().any(|note| note.path == "note.md"));
         assert_eq!(std::fs::read(root.join("note.md")).unwrap(), b"this");
         assert_eq!(std::fs::read(root.join(copy)).unwrap(), b"that");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_note_startup_keeps_the_vault_identity_of_an_outside_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let outside = fixture.path().join("outside.md");
+        std::fs::write(&outside, "# External\n\nOutside target body.").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Linked.md")).unwrap();
+
+        let Event::First {
+            intent, document, ..
+        } = prepare_first(
+            &Opts {
+                vault: Some(root.clone()),
+                note: Some("Linked.md".into()),
+                index_dir: Some(fixture.path().join("index")),
+                ..Default::default()
+            },
+            &Cancellation::default(),
+        )
+        .unwrap()
+        else {
+            panic!("expected a first document");
+        };
+        assert_eq!(intent.root, root.canonicalize().unwrap());
+        assert_eq!(intent.note.as_deref(), Some("Linked.md"));
+        let (rel, prepared) = document.unwrap();
+        assert_eq!(rel, "Linked.md");
+        assert!(prepared.source.contains("Outside target body."));
     }
 
     #[test]

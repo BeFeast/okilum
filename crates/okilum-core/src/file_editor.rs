@@ -9,7 +9,7 @@ mod directory;
 mod raw_transaction;
 #[cfg(unix)]
 use crate::unix_publish::flagged_rename as renameat_with;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 #[cfg(unix)]
 pub(crate) use directory::open_regular_at;
 use directory::Directory;
@@ -234,6 +234,8 @@ pub struct FileEditor {
     writes: Arc<JournalWrites>,
     generation: u64,
     base_generation: u64,
+    /// A vault note path that is a symlink leaf: read-only until #3738.
+    vault_symlink_read_only: bool,
 }
 
 #[derive(Default)]
@@ -698,7 +700,77 @@ impl FileEditor {
     }
 
     pub fn open(path: &Path, state: &Path) -> Result<Self> {
-        Self::open_with(path, state, true)
+        Self::open_with(path, state, true, None)
+    }
+
+    /// Open a vault note for editing. Symlinked note paths refuse (#3732).
+    pub fn open_in_vault(vault_root: &Path, path: &Path, state: &Path) -> Result<Self> {
+        Self::open_in_vault_with(vault_root, path, state, true)
+    }
+
+    /// [`open_deferred`] for a vault note. Symlink leaves open read-only.
+    pub fn open_deferred_in_vault(vault_root: &Path, path: &Path, state: &Path) -> Result<Self> {
+        Self::open_in_vault_with(vault_root, path, state, false)
+    }
+
+    pub fn vault_symlink_read_only(&self) -> bool {
+        self.vault_symlink_read_only
+    }
+
+    fn open_in_vault_with(
+        vault_root: &Path,
+        path: &Path,
+        state: &Path,
+        owned: bool,
+    ) -> Result<Self> {
+        let root = crate::vault::canonical_root(vault_root)?;
+        let parent = crate::vault::canonical_root(path.parent().context("Missing note folder")?)?;
+        ensure!(parent.starts_with(&root), "The note is outside the vault");
+        let note = parent.join(path.file_name().context("Missing note filename")?);
+        if crate::note_symlink::is_vault_symlink_note_path(&note) {
+            if owned {
+                match crate::note_symlink::classify(&root, &note) {
+                    crate::note_symlink::LinkKind::Outside => {
+                        bail!(crate::note_symlink::OUTSIDE_READ_ONLY)
+                    }
+                    _ => bail!(crate::note_symlink::INSIDE_READ_ONLY),
+                }
+            }
+            return Self::open_vault_symlink_read_only(&root, &note, state);
+        }
+        Self::open_with(&note, state, owned, Some(&root))
+    }
+
+    fn open_vault_symlink_read_only(vault_root: &Path, link: &Path, state: &Path) -> Result<Self> {
+        let bytes = crate::note_symlink::read_note_bytes(vault_root, link)?;
+        let text = std::str::from_utf8(&bytes).context("Notes must be valid UTF-8")?;
+        let parent = link.parent().context("Missing note folder")?;
+        let directory = Directory::open(parent)?;
+        let authority = okilum_write_authority::Authority::for_root(vault_root)?;
+        let key = format!("{:x}", Sha256::digest(link.as_os_str().as_encoded_bytes()));
+        let lock_path = state.join(format!("{key}.lock"));
+        let journal = state.join(format!("{key}.json"));
+        let text = Text::from(text);
+        let draft = Draft {
+            path: link.to_path_buf(),
+            text: text.clone(),
+            base: text.clone(),
+            pending_input: false,
+        };
+        Ok(Self {
+            authority,
+            directory,
+            draft,
+            on_disk: None,
+            journal,
+            lock: None,
+            lock_path,
+            writes: Arc::default(),
+            generation: 0,
+            base_generation: 0,
+            raw_transaction: None,
+            vault_symlink_read_only: true,
+        })
     }
 
     /// Open a note for an automatic Edit (Settings → Open notes in → Edit,
@@ -709,7 +781,7 @@ impl FileEditor {
     /// user cannot save in place (read-only file, folder or filesystem) and
     /// one with an unsaved recovery draft, which only an explicit Edit adopts.
     pub fn open_deferred(path: &Path, state: &Path) -> Result<Self> {
-        Self::open_with(path, state, false)
+        Self::open_with(path, state, false, None)
     }
 
     /// Whether this editor holds the note's editor lock.
@@ -724,6 +796,9 @@ impl FileEditor {
         if self.lock.is_some() {
             return Ok(());
         }
+        if self.vault_symlink_read_only {
+            bail!(crate::note_symlink::LINK_WRITE_REFUSED);
+        }
         let state = self.journal.parent().context("Missing recovery folder")?;
         fs::create_dir_all(state).context(RECOVERY_UNAVAILABLE)?;
         let lock = EditorLock::acquire_or(&self.lock_path, BEING_EDITED)?;
@@ -735,7 +810,7 @@ impl FileEditor {
         Ok(())
     }
 
-    fn open_with(path: &Path, state: &Path, owned: bool) -> Result<Self> {
+    fn open_with(path: &Path, state: &Path, owned: bool, root: Option<&Path>) -> Result<Self> {
         #[cfg(unix)]
         let meta = fs::symlink_metadata(path)?;
         #[cfg(unix)]
@@ -749,6 +824,10 @@ impl FileEditor {
         #[cfg(windows)]
         let (_, original) = directory.read(path.file_name().context("Missing source filename")?)?;
         let path = path.canonicalize()?;
+        anyhow::ensure!(
+            root.is_none_or(|root| path.starts_with(root)),
+            "The note is outside the vault"
+        );
         let authority = okilum_write_authority::Authority::for_path(&path)?;
         #[cfg(unix)]
         let directory = Directory::open(path.parent().context("Missing source folder")?)?;
@@ -830,6 +909,7 @@ impl FileEditor {
             generation: 0,
             base_generation: 0,
             raw_transaction: None,
+            vault_symlink_read_only: false,
         })
     }
     /// Canonical identity held by this editor, for root-bound mutation callers.
@@ -1182,6 +1262,7 @@ impl FileEditor {
             generation: self.generation,
             base_generation: self.base_generation,
             raw_transaction: self.raw_transaction.clone(),
+            vault_symlink_read_only: self.vault_symlink_read_only,
         })
     }
     /// A copy saved `text`: that is the file now, so it becomes the base.
@@ -1272,9 +1353,17 @@ impl FileEditor {
         }
         result
     }
+    fn refuse_symlink_publication(&self) -> Result<()> {
+        if self.vault_symlink_read_only {
+            bail!(crate::note_symlink::LINK_WRITE_REFUSED);
+        }
+        crate::note_symlink::refuse_vault_symlink_write_path(&self.draft.path)
+    }
+
     #[cfg(unix)]
     fn save_before_exchange_locked(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
         self.refuse_unresolved_link_recovery()?;
+        self.refuse_symlink_publication()?;
         if !self.dirty() && !self.draft.pending_input {
             self.directory.validate(self.draft.path.parent().unwrap())?;
             // Undo or a clean explicit Save can have equal bytes in distinct
@@ -1721,6 +1810,7 @@ impl FileEditor {
     }
     #[cfg(windows)]
     fn save_before_exchange_locked(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
+        self.refuse_symlink_publication()?;
         if !self.dirty() && !self.draft.pending_input {
             self.directory.validate(self.draft.path.parent().unwrap())?;
             // Undo or a clean explicit Save can have equal bytes in distinct

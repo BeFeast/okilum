@@ -421,11 +421,19 @@ pub(crate) fn cloud_read_error(error: &std::io::Error) -> bool {
 /// [`DECODE_NOTE`], so a cold scan and an incremental one describe the same file the same way
 /// (and the Reader can say "text encoding", not "could not be read").
 fn read_failure_operation(error: &std::io::Error) -> &'static str {
-    if error.kind() == std::io::ErrorKind::InvalidData {
+    if unavailable_link_read_error(error) {
+        UNAVAILABLE_NOTE_LINK
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
         DECODE_NOTE
     } else {
         "read note"
     }
+}
+
+fn unavailable_link_read_error(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<crate::note_symlink::UnavailableNoteLink>())
 }
 
 pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
@@ -457,12 +465,30 @@ pub(crate) fn read_source_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+pub fn read_note_source_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    if cloud_placeholder(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            CloudPlaceholder,
+        ));
+    }
+    crate::note_symlink::read_note_bytes(vault_root, path)
+}
+
 pub fn read_display_source(path: &Path) -> std::io::Result<DisplayNote> {
     let bytes = read_source_bytes(path)?;
+    display_note_from_bytes(bytes)
+}
+
+fn display_note_from_bytes(bytes: Vec<u8>) -> std::io::Result<DisplayNote> {
     Ok(DisplayNote {
         encoding_damaged: std::str::from_utf8(&bytes).is_err(),
         text: String::from_utf8_lossy(&bytes).into_owned(),
     })
+}
+
+fn read_display_in_vault(root: &Path, path: &Path) -> std::io::Result<DisplayNote> {
+    display_note_from_bytes(crate::note_symlink::read_note_bytes(root, path)?)
 }
 
 /// Scan-admitted browser metadata. Identity is the complete root-relative path.
@@ -492,6 +518,7 @@ impl VaultEntry {
 /// The `operation` of an [`UnreadableEntry`] for a note that exists under its real name
 /// but whose bytes are not valid UTF-8.
 pub const DECODE_NOTE: &str = "decode note";
+const UNAVAILABLE_NOTE_LINK: &str = "read unavailable linked note";
 
 /// Cache tag for an unavailable cloud source, not an I/O failure.
 pub const CLOUD_PLACEHOLDER: &str = "cloud placeholder";
@@ -731,7 +758,7 @@ impl Vault {
         let mut cloud_placeholders = Vec::new();
         vault.build_backlinks_from(checkpoint, |path| {
             let path = root.join(path);
-            match read_display_source(&path) {
+            match read_display_in_vault(root, &path) {
                 Ok(source) => {
                     if source.encoding_damaged {
                         unreadable.push(UnreadableEntry {
@@ -768,7 +795,9 @@ impl Vault {
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
-        Self::scan_snapshot_read_with(root, checkpoint, &mut read_source_bytes)
+        Self::scan_snapshot_read_with(root, checkpoint, &mut |path| {
+            read_note_source_bytes(root, path)
+        })
     }
 
     fn scan_snapshot_read_with(
@@ -871,6 +900,11 @@ impl Vault {
                 let item = walk.next()?;
                 let Ok(entry) = &item else { return Some(item) };
                 if entry.depth() > 0 {
+                    if entry.file_type().is_dir()
+                        && crate::note_symlink::unfollowed_directory(entry.path())
+                    {
+                        walk.skip_current_dir();
+                    }
                     let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
                     if service_path(relative) {
                         if entry.file_type().is_dir() {
@@ -958,13 +992,22 @@ impl Vault {
                 continue;
             }
             if entry.file_type().is_dir() && !rel.is_empty() {
+                if crate::note_symlink::unfollowed_directory(path) {
+                    symlink_paths.insert(rel.link_key());
+                    continue;
+                }
                 entries.push(VaultEntry {
                     path: rel,
                     kind: EntryKind::Directory,
                 });
                 continue;
             }
-            if !entry.file_type().is_file() {
+            // A file symlink is a note. A directory symlink stays out of the
+            // tree and is not descended. Drop the file link from `symlink_paths`
+            // so its identity stays the link path.
+            if entry.file_type().is_symlink() && crate::note_symlink::lists_as_file(root, path) {
+                symlink_paths.remove(&rel.link_key());
+            } else if !entry.file_type().is_file() {
                 continue;
             }
             let ext = path
@@ -1064,11 +1107,9 @@ impl Vault {
     /// Every note path in the vault is known, so a link can be resolved, and a missing target
     /// reported as missing, even though the inventory is not [`complete`](Self::inventory_complete).
     ///
-    /// A note that exists but is not valid UTF-8 is listed under its real name; only its
-    /// content is unusable, and it takes part in resolution and ambiguity like any other. That
-    /// is the only skipped entry that leaves the paths intact: a failed directory listing, a
-    /// cloud placeholder or an inventory still being scanned may hide paths, and an
-    /// incomplete inventory with no recorded reason is never trusted.
+    /// A note with invalid UTF-8 or an unavailable symlink target still has a known
+    /// identity. A failed directory listing, a cloud placeholder or an inventory still
+    /// being scanned may hide paths.
     pub fn paths_complete(&self) -> bool {
         self.inventory_complete
             || (self.inventory_scanned
@@ -1077,7 +1118,7 @@ impl Vault {
                 && self
                     .unreadable
                     .iter()
-                    .all(|entry| entry.operation == DECODE_NOTE))
+                    .all(|entry| matches!(entry.operation, DECODE_NOTE | UNAVAILABLE_NOTE_LINK)))
     }
 
     fn finish_scan_report(&mut self) {
@@ -1356,6 +1397,12 @@ impl Vault {
         let mut cloud_pending = false;
         let boundaries = vault_descriptor::declared_boundaries(root);
         for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+            if e.depth() > 0
+                && e.file_type().is_dir()
+                && crate::note_symlink::unfollowed_directory(e.path())
+            {
+                return false;
+            }
             let relative = e.path().strip_prefix(root).unwrap_or(e.path());
             e.depth() == 0
                 || (!service_path(relative)
@@ -1377,13 +1424,16 @@ impl Vault {
                 cloud_pending = true;
                 continue;
             }
-            if entry.file_type().is_file()
+            let note_file = entry.file_type().is_file()
+                || (entry.file_type().is_symlink()
+                    && crate::note_symlink::lists_as_file(root, entry.path()));
+            if note_file
                 && entry
                     .path()
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("md"))
             {
-                if read_display_source(entry.path()).is_ok() {
+                if read_display_in_vault(root, entry.path()).is_ok() {
                     return Ok(Discovery::Found(note_path(
                         entry.path().strip_prefix(root)?,
                     )));
@@ -1472,8 +1522,11 @@ impl Vault {
 
     pub fn read_note_display(&self, rel: &str) -> Result<DisplayNote> {
         anyhow::ensure!(!service_path(Path::new(rel)), "Service files are not notes");
-        crate::open_diagnostics::fs(|| read_display_source(&self.root.join(rel)))
-            .with_context(|| format!("read {rel}"))
+        let path = self.root.join(rel);
+        crate::open_diagnostics::fs(|| {
+            display_note_from_bytes(crate::note_symlink::read_note_bytes(&self.root, &path)?)
+        })
+        .with_context(|| format!("read {rel}"))
     }
 
     /// Encoding information captured with a cached display source.

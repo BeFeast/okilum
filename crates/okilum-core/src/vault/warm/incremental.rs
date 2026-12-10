@@ -186,7 +186,14 @@ impl State {
                     .is_none_or(|kind| *kind != EntryKind::Directory)
             {
                 match std::fs::symlink_metadata(&absolute) {
-                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    Ok(meta)
+                        if (meta.is_file() && !meta.file_type().is_symlink())
+                            || (meta.file_type().is_symlink()
+                                && crate::note_symlink::lists_as_file(
+                                    &self.vault.root,
+                                    &absolute,
+                                )) =>
+                    {
                         if !known.contains_key(&path) {
                             pending.insert(note_path(
                                 Path::new(&path).parent().unwrap_or(Path::new("")),
@@ -206,7 +213,7 @@ impl State {
             while let Some(p) = ancestor.filter(|p| !p.as_os_str().is_empty()) {
                 match std::fs::symlink_metadata(self.vault.root.join(p)) {
                     Ok(meta) => ensure!(
-                        meta.is_dir() && !meta.file_type().is_symlink(),
+                        crate::note_symlink::is_real_dir(&self.vault.root.join(p), &meta),
                         "Unsafe directory hint requires reconciliation"
                     ),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
@@ -262,10 +269,26 @@ impl State {
                 }
                 found.insert(child.clone());
                 let kind = entry.file_type()?;
-                ensure!(
-                    !kind.is_symlink(),
-                    "Symlink topology requires reconciliation"
-                );
+                // A file symlink is the note. A directory symlink or junction
+                // is not walked. A dangling link is reconciled in full so the
+                // inventory can show it as unavailable.
+                let mut as_file = kind.is_file();
+                if kind.is_symlink() {
+                    match std::fs::metadata(entry.path()) {
+                        Ok(meta) if meta.is_file() => as_file = true,
+                        Ok(meta) if meta.is_dir() => {
+                            bail!("Directory symlink requires reconciliation");
+                        }
+                        Ok(_) => bail!("Symlink topology requires reconciliation"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            bail!("Dangling symlink requires reconciliation");
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else if kind.is_dir() && crate::note_symlink::unfollowed_directory(&entry.path())
+                {
+                    bail!("Directory symlink requires reconciliation");
+                }
                 // Scanned placeholders have no inventory identity or cached bytes.
                 // Preserve their warning without turning every parent event into
                 // another full reconcile or admitting a dataless note.
@@ -296,7 +319,7 @@ impl State {
                     if !known.contains_key(&child) {
                         pending.insert(child);
                     }
-                } else if kind.is_file()
+                } else if as_file
                     && entry
                         .path()
                         .extension()
@@ -315,7 +338,7 @@ impl State {
                         );
                         changes.changed.insert(child);
                     }
-                } else if kind.is_file() {
+                } else if as_file {
                     match known.get(&child) {
                         Some(EntryKind::Attachment) => {}
                         None => {
@@ -548,6 +571,11 @@ impl State {
                 self.vault.set_note_identity(&path, present);
             }
             if present {
+                let aliases = crate::note_symlink::link_notes_for_target(
+                    &self.vault.root,
+                    self.vault.notes.iter().map(|note| note.path.as_str()),
+                    &self.vault.root.join(&path),
+                );
                 // An explicit filesystem/save event is stronger than equal stamps.
                 let checked = check_source(&self.vault.root, &path, None, true, read);
                 reads += checked.stats.read;
@@ -575,6 +603,9 @@ impl State {
                         .get(&path)
                         .is_none_or(|previous| previous.stamp != source.stamp);
                     self.snapshot.sources.insert(path.clone(), source.clone());
+                    for alias in &aliases {
+                        self.snapshot.sources.insert(alias.clone(), source.clone());
+                    }
                     if unchanged && !topology_changed && available_before {
                         // Read and verify the bytes, never trust watcher timing or
                         // a timestamp. Own-save echoes need no search/graph work.
@@ -589,8 +620,19 @@ impl State {
                         &raw,
                         source.stamp.clone(),
                     );
+                    for alias in &aliases {
+                        std::sync::Arc::make_mut(&mut self.candidates).update(
+                            alias,
+                            &raw,
+                            source.stamp.clone(),
+                        );
+                    }
                 }
-                changed.insert(path);
+                changed.insert(path.clone());
+                for alias in aliases {
+                    affected.insert(alias.clone());
+                    changed.insert(alias);
+                }
             } else {
                 std::sync::Arc::make_mut(&mut self.candidates).remove(&path);
                 self.snapshot.sources.remove(&path);
@@ -1078,6 +1120,32 @@ mod tests {
             serde_json::to_value(&loaded.links).unwrap(),
             serde_json::to_value(&state.snapshot.links).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_only_change_refreshes_symlink_alias_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        let real = root.join("Real.md");
+        std::fs::write(&real, "version one\n").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("Linked.md")).unwrap();
+        let (vault, snapshot, _) = reconcile(&root, None, true, &mut |_, _| Ok(())).unwrap();
+        let mut state = State::new(vault, snapshot);
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version one\n");
+        std::fs::write(&real, "version two\n").unwrap();
+        let batch = state
+            .apply(
+                &crate::Changes {
+                    changed: BTreeSet::from(["Real.md".into()]),
+                    ..Default::default()
+                },
+                &mut |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(batch.changed.contains("Linked.md"));
+        assert_eq!(state.snapshot.source("Linked.md").unwrap(), "version two\n");
     }
 
     #[cfg(unix)]

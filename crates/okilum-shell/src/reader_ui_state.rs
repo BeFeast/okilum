@@ -427,22 +427,22 @@ impl Reader {
                     self.scroll_to_position(position, cx);
                 }
             }
-            let needs_scroll = offset[0] < 0. || offset[1] < 0.;
-            let needs_pending =
-                self.pane.editing.is_some() && (needs_scroll || self.pending_link_edit.is_some());
+            // A fresh Source editor starts at the origin. Keep the frame gate
+            // when a restored offset or a deep link still needs to be applied.
+            let at_origin = offset == [0.; 2] && self.pending_link_edit.is_none();
+            self.ui_state.source_position_pending = self.pane.editing.is_some() && !at_origin;
             if self.pane.editing.is_some() {
                 self.ui_state.source_highlight_pending = self.source_highlighting_pending(cx);
             }
+            if !at_origin {
+                self.restore_source_position(offset, window, cx);
+            }
             self.land_restored_source(window, cx);
-            self.ui_state.source_position_pending = needs_pending;
-            if needs_pending {
-                if needs_scroll {
-                    self.restore_source_position(offset, window, cx);
-                }
+            if self.ui_state.source_position_pending {
                 let reader = cx.entity().downgrade();
                 window.on_next_frame(move |_, cx| {
-                    let _ = reader.update(cx, |r, cx| {
-                        r.ui_state.source_position_pending = false;
+                    let _ = reader.update(cx, |reader, cx| {
+                        reader.ui_state.source_position_pending = false;
                         cx.notify();
                     });
                 });

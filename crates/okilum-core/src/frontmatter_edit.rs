@@ -1227,8 +1227,8 @@ pub mod write {
     use super::{Plan, Target};
     use crate::file_editor::{FileEditor, Save};
     use crate::records::FieldSchema;
-    use anyhow::{bail, ensure, Context, Result};
-    use std::path::{Component, Path, PathBuf};
+    use anyhow::{bail, ensure, Result};
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     /// An in-process Undo capability issued only after a successful save.
@@ -1320,22 +1320,13 @@ pub mod write {
 
     fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
         okilum_write_authority::Authority::for_root(root)?;
-        let rel = Path::new(relative);
-        ensure!(
-            !relative.is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
-            "Invalid note path"
-        );
-        let mut path = root.to_owned();
-        for component in rel.components() {
-            path.push(component);
-            let metadata = std::fs::symlink_metadata(&path).context("The note is unavailable")?;
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "Notes cannot traverse symlinks"
-            );
-        }
-        ensure!(path.canonicalize()? == path, "The note location changed");
-        Ok(path)
+        crate::note_symlink::refuse_automated_write(root, relative)?;
+        crate::note_symlink::editable_leaf(
+            root,
+            relative,
+            "The note is unavailable",
+            "Notes cannot traverse symlinks",
+        )
     }
 }
 

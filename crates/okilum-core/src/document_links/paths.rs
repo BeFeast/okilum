@@ -76,7 +76,7 @@ pub(crate) fn fallback_links(
     )
 }
 
-pub(super) fn fallback_after_strict(
+fn fallback_after_strict(
     source: &str,
     strict: &[ParsedLink],
     mut resolve_target: impl FnMut(&str) -> ResolvedLink,
@@ -85,17 +85,13 @@ pub(super) fn fallback_after_strict(
     if !source.contains("](") || !source.contains(' ') {
         return Vec::new();
     }
-    let mut prose: Option<Vec<Range<usize>>> = None;
+    let prose = crate::prose::prose_spans(source);
     let bytes = source.as_bytes();
     let mut candidates = Vec::new();
-    let mut masked: Option<Vec<u8>> = None;
+    let mut masked = bytes.to_vec();
     let mut at = 0;
-    while let Some(rel) = bytes
-        .get(at..)
-        .and_then(|rest| rest.iter().position(|&b| b == b'['))
-    {
-        at += rel;
-        if at > 0 && matches!(bytes[at - 1], b'!' | b'[') {
+    while at < bytes.len() {
+        if bytes[at] != b'[' || (at > 0 && matches!(bytes[at - 1], b'!' | b'[')) {
             at += 1;
             continue;
         }
@@ -105,7 +101,7 @@ pub(super) fn fallback_after_strict(
         while at < bytes.len() && depth > 0 && !matches!(bytes[at], b'\n' | b'\r') {
             match bytes[at] {
                 b'\\' => {
-                    at = (at + 2).min(bytes.len());
+                    at += 2;
                     continue;
                 }
                 b'[' => depth += 1,
@@ -123,7 +119,7 @@ pub(super) fn fallback_after_strict(
         while at < bytes.len() && !matches!(bytes[at], b'\n' | b'\r') {
             match bytes[at] {
                 b'\\' => {
-                    at = (at + 2).min(bytes.len());
+                    at += 2;
                     continue;
                 }
                 b'(' => depth += 1,
@@ -139,24 +135,20 @@ pub(super) fn fallback_after_strict(
         let end = at + 1;
         let range = target_start..at;
         at = end;
+        if !prose
+            .iter()
+            .any(|span| span.start <= start && end <= span.end)
+        {
+            continue;
+        }
+        if strict
+            .iter()
+            .any(|link| link.range.start < end && link.range.end > start)
+        {
+            continue;
+        }
         let target = &source[range.clone()];
         if !target.contains(' ') || target.trim() != target || target.starts_with('<') {
-            continue;
-        }
-        let prose_ref = prose.get_or_insert_with(|| crate::prose::prose_spans(source));
-        let prose_ix = prose_ref.partition_point(|span| span.end < end);
-        if !prose_ref
-            .get(prose_ix)
-            .is_some_and(|span| span.start <= start && end <= span.end)
-        {
-            continue;
-        }
-        let strict_ix = strict.partition_point(|link| link.range.end <= start);
-        if strict[strict_ix..]
-            .iter()
-            .take_while(|link| link.range.start < end)
-            .any(|link| link.range.end > start)
-        {
             continue;
         }
         let resolved = resolve_target(target);
@@ -167,12 +159,12 @@ pub(super) fn fallback_after_strict(
         }
         // A second strict parse proves the candidate is a link in this context:
         // fenced/inline code, HTML, escapes and image labels remain excluded.
-        masked.get_or_insert_with(|| bytes.to_vec())[range.clone()].fill(b'x');
+        masked[range.clone()].fill(b'x');
         candidates.push((start..end, range));
     }
-    let Some(masked) = masked else {
+    if candidates.is_empty() {
         return Vec::new();
-    };
+    }
     let masked = String::from_utf8(masked).expect("whole destinations replaced with ASCII");
     parse(&masked)
         .into_iter()
@@ -193,7 +185,20 @@ pub(super) fn parse_with(
     resolve_target: impl FnMut(&str) -> ResolvedLink,
     allow_verified_outside: bool,
 ) -> Vec<ParsedLink> {
-    let mut links = parse(source);
+    finish_parse(
+        source,
+        parse(source),
+        resolve_target,
+        allow_verified_outside,
+    )
+}
+
+pub(super) fn finish_parse(
+    source: &str,
+    mut links: Vec<ParsedLink>,
+    resolve_target: impl FnMut(&str) -> ResolvedLink,
+    allow_verified_outside: bool,
+) -> Vec<ParsedLink> {
     let fallback = fallback_after_strict(source, &links, resolve_target, allow_verified_outside);
     links.extend(fallback.into_iter().map(|(link, _)| link));
     crate::open_diagnostics::count("parsed_links", links.len());

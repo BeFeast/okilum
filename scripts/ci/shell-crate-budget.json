@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241200,
+      "max_lines": 241276,
       "measured": {
         "lines": 239695,
         "commit": "Extract the Markdown table model into okilum-shell-editor (#3677)",
@@ -80,6 +80,26 @@
           "pr": "#3726",
           "date": "2026-12-09",
           "reason": "Linux cold start (#3563): the GPU pipeline warm-up helper gpu_warmup.rs (+1,057 lines incl. tests) hooks into okilum-shell's run() before GPUI starts and uses Reader diagnostics and the Reader cache base. Main f51552e83 measures 239,992; with #3726 (+1,057) and #3728 (red-main fix, +79) it measures about 241,128. Moving gpu_warmup into okilum-shell-platform is follow-up work for epic #3241."
+        },
+        {
+          "to": 241250,
+          "from": 241200,
+          "pr": "#3732",
+          "date": "2026-12-09",
+          "reason": "Vault symlink notes (#3729) rebased on origin/main 1696c79c9 (okilum-shell measures 241,155; budget 241,200): symlink Reader paths, refusal before MovePlan, and tests add +85 net (rebased branch measures 241,240). Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 241270,
+          "from": 241250,
+          "pr": "#3732",
+          "date": "2026-12-09",
+          "reason": "Read-only symlink notes (#3732) on main 1696c79c9 (241,155): inside/outside read-only notices, trash refusal, and non-blocking reconcile hooks add +102 net (branch 241,257); write-through binding removed in core. Reader move has no okilum-shell-<area> crate yet; follow-up for epic #3241."
+        },
+        {
+          "to": 241276,
+          "from": 241270,
+          "pr": "#3739",
+          "reason": "Main a3200ccf1 measures 241,257 lines. The merged tree measures 241,266 after skipping the redundant restored Source frame at the origin and asserting that parking a deleted note retains its canonical Reader body. Ten lines cover headroom."
         }
       ]
     }

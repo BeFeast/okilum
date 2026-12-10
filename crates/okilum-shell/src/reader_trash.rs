@@ -210,6 +210,11 @@ impl Reader {
         self.trace_trash("trash_requested", &relative, None, cx);
         let blocked = if relative.is_empty() {
             Some("Select a file or folder first")
+        } else if okilum_core::note_symlink::is_vault_symlink_note(
+            &self.vault_root,
+            Path::new(&relative),
+        ) {
+            Some(okilum_core::note_symlink::LINK_TRASH_REFUSED)
         } else if self.trash_pending
             || self.note_move_pending
             || (self.batch.running && !self.batch.dispatching)

@@ -54,13 +54,7 @@ pub fn before_links(text: &str) -> String {
 }
 
 pub(crate) fn before_links_cow(text: &str) -> Cow<'_, str> {
-    match strip_comments_cow(text) {
-        Cow::Borrowed(s) => rewrite_math_cow(s),
-        Cow::Owned(s) => match rewrite_math_cow(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(out) => Cow::Owned(out),
-        },
-    }
+    chain_cow(strip_comments_cow(text), rewrite_math_cow)
 }
 
 /// The second half of [`before_links`]'s pipeline.
@@ -69,48 +63,42 @@ pub fn after_links(text: &str) -> String {
 }
 
 pub(crate) fn after_links_cow(text: &str) -> Cow<'_, str> {
-    match rewrite_footnotes_cow(text) {
-        Cow::Borrowed(s) => rewrite_block_ids_cow(s),
-        Cow::Owned(s) => match rewrite_block_ids_cow(&s) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(out) => Cow::Owned(out),
-        },
+    chain_cow(rewrite_footnotes_cow(text), rewrite_block_ids_cow)
+}
+
+/// Apply a rewrite that borrows its input on a no-op.
+pub(crate) fn chain_cow<'a>(
+    current: Cow<'a, str>,
+    next: impl FnOnce(&str) -> Cow<'_, str>,
+) -> Cow<'a, str> {
+    match next(&current) {
+        Cow::Borrowed(_) => current,
+        Cow::Owned(output) => Cow::Owned(output),
     }
 }
 
+/// Apply prose edits, preserving the original buffer until the first edit.
+/// A borrowed result from `f` means the span was left untouched.
 pub(crate) fn replace_in_prose_cow<'a>(
     text: &'a str,
     mut f: impl FnMut(&'a str) -> Cow<'a, str>,
 ) -> Cow<'a, str> {
-    let mut out: Option<String> = None;
-    let mut pos = 0;
+    let mut output = None;
+    let mut copied = 0;
     for span in prose_spans(text) {
-        let seg = &text[span.clone()];
-        match f(seg) {
-            Cow::Borrowed(_) => {
-                if let Some(buf) = &mut out {
-                    buf.push_str(&text[pos..span.end]);
-                    pos = span.end;
-                }
-            }
-            Cow::Owned(replaced) => {
-                let buf = out.get_or_insert_with(|| {
-                    let mut s = String::with_capacity(text.len());
-                    s.push_str(&text[..pos]);
-                    s
-                });
-                buf.push_str(&text[pos..span.start]);
-                buf.push_str(&replaced);
-                pos = span.end;
-            }
+        if let Cow::Owned(replacement) = f(&text[span.clone()]) {
+            let buffer = output.get_or_insert_with(|| String::with_capacity(text.len()));
+            buffer.push_str(&text[copied..span.start]);
+            buffer.push_str(&replacement);
+            copied = span.end;
         }
     }
-    match out {
-        None => Cow::Borrowed(text),
-        Some(mut buf) => {
-            buf.push_str(&text[pos..]);
-            Cow::Owned(buf)
+    match output {
+        Some(mut buffer) => {
+            buffer.push_str(&text[copied..]);
+            Cow::Owned(buffer)
         }
+        None => Cow::Borrowed(text),
     }
 }
 
@@ -339,13 +327,9 @@ pub(crate) fn rewrite_math_cow(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(text)
     };
-    match after_display {
-        Cow::Borrowed(s) => replace_in_prose_cow(s, inline_math_cow),
-        Cow::Owned(s) => match replace_in_prose_cow(&s, inline_math_cow) {
-            Cow::Borrowed(_) => Cow::Owned(s),
-            Cow::Owned(out) => Cow::Owned(out),
-        },
-    }
+    chain_cow(after_display, |text| {
+        replace_in_prose_cow(text, inline_math_cow)
+    })
 }
 
 fn write_math_fence(out: &mut String, source: &str, prefix: &str) {
@@ -1073,3 +1057,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod main_oracle;

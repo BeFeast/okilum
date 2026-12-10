@@ -13,8 +13,7 @@ use comrak::{
     nodes::{AstNode, NodeValue},
     parse_document, Arena,
 };
-use std::borrow::Cow;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedLink {
@@ -156,349 +155,145 @@ pub(crate) fn wiki_parts(inner: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Parsed image span from Comrak, used by the fused image+link source rewriter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedImage {
-    pub range: Range<usize>,
-    pub url: String,
-    pub label: String,
-    pub title: String,
-}
-
-fn has_wiki_pipe_candidate(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut at = 0;
-    while let Some(found) = source[at..].find("[[") {
-        let start = at + found + 2;
-        let mut i = start;
-        let mut saw_pipe = false;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'|' => saw_pipe = true,
-                b'[' | b'\r' | b'\n' => break,
-                b']' => {
-                    if saw_pipe && bytes.get(i + 1) == Some(&b']') && i > start {
-                        return true;
-                    }
-                    break;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        at = if bytes.get(i) == Some(&b'[') {
-            if i == start {
-                at + found + 1
-            } else {
-                i
-            }
-        } else {
-            (i + 1).min(bytes.len())
-        };
-    }
-    false
-}
-
 /// Comrak splits table cells before parsing wiki links. Hide alias delimiters
 /// from that pass without moving a single byte offset: link ranges still refer
 /// to canonical source, including Unicode and escaped delimiters. The original
 /// target/label are recovered from the authored span below, never from the mask.
+pub(crate) fn wiki_parse_source(source: &str) -> String {
+    wiki_parse_source_cow(source).into_owned()
+}
+
 pub(crate) fn wiki_parse_source_cow(source: &str) -> Cow<'_, str> {
-    if !source.contains('|') || !has_wiki_pipe_candidate(source) {
+    if !source.contains("[[") || !source.contains('|') {
         return Cow::Borrowed(source);
     }
+    let mut masked = None;
     static WIKI: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\[\[([^\[\]\r\n]+)\]\]").unwrap());
-    let mut bytes: Option<Vec<u8>> = None;
     for prose in crate::prose::prose_spans(source) {
         for found in WIKI.find_iter(&source[prose.clone()]) {
             let start = prose.start + found.start();
             let end = prose.start + found.end();
-            if !source.as_bytes()[start..end].contains(&b'|') {
-                continue;
-            }
-            let buf = bytes.get_or_insert_with(|| source.as_bytes().to_vec());
             for at in start..end {
-                if buf[at] == b'|' {
-                    buf[at] = b'_';
-                    if at > start && buf[at - 1] == b'\\' {
-                        buf[at - 1] = b'_';
+                if source.as_bytes()[at] == b'|' {
+                    let bytes = masked.get_or_insert_with(|| source.as_bytes().to_vec());
+                    bytes[at] = b'_';
+                    if at > start && bytes[at - 1] == b'\\' {
+                        bytes[at - 1] = b'_';
                     }
                 }
             }
         }
     }
-    match bytes {
+    match masked {
+        Some(bytes) => {
+            Cow::Owned(String::from_utf8(bytes).expect("only ASCII separators replaced"))
+        }
         None => Cow::Borrowed(source),
-        Some(buf) => Cow::Owned(String::from_utf8(buf).expect("only ASCII separators replaced")),
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn wiki_parse_source(source: &str) -> String {
-    wiki_parse_source_cow(source).into_owned()
-}
-
-pub(crate) type ParsedLinkWithLabel = (ParsedLink, Option<Range<usize>>);
-pub(crate) type ParsedImagesAndLinks = (Vec<ParsedImage>, Vec<ParsedLinkWithLabel>);
-
-/// Parse strict images (when `include_images`) and links from one chunk in a
-/// single Comrak pass. Byte ranges in the returned items are shifted by `base`.
-fn parse_chunk_images_and_links(
-    chunk_orig: &str,
-    chunk_parse: &str,
-    wiki_masked: bool,
-    base: usize,
-    include_images: bool,
-) -> ParsedImagesAndLinks {
-    let arena = Arena::new();
-    let opts = render::comrak_options();
-    let root = parse_document(&arena, chunk_parse, &opts);
-    let lines = render::markdown_line_offsets(chunk_orig);
-    let mut images = Vec::new();
-    let mut links = Vec::new();
-    for node in root.descendants() {
-        let data = node.data.borrow();
-        match &data.value {
-            NodeValue::Image(image) if include_images => {
-                if node
-                    .ancestors()
-                    .skip(1)
-                    .any(|parent| matches!(parent.data.borrow().value, NodeValue::Image(_)))
-                {
-                    continue;
-                }
-                let Some(range) = render::html_source_range(&lines, data.sourcepos) else {
-                    continue;
-                };
-                let Some(authored) = chunk_orig.get(range.clone()) else {
-                    continue;
-                };
-                let (url, title) =
-                    if wiki_masked && authored.contains("[[") && authored.contains('|') {
-                        let img_arena = Arena::new();
-                        let original = parse_document(&img_arena, authored, &opts);
-                        original
-                            .descendants()
-                            .find_map(|n| match &n.data.borrow().value {
-                                NodeValue::Image(img) => Some((img.url.clone(), img.title.clone())),
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| (image.url.clone(), image.title.clone()))
-                    } else {
-                        (image.url.clone(), image.title.clone())
-                    };
-                let label = node
-                    .first_child()
-                    .zip(node.last_child())
-                    .and_then(|(first, last)| {
-                        let a = first.data.borrow().sourcepos.start;
-                        let b = last.data.borrow().sourcepos.end;
-                        chunk_orig.get(render::html_source_range(
-                            &lines,
-                            comrak::nodes::Sourcepos { start: a, end: b },
-                        )?)
-                    })
-                    .unwrap_or("")
-                    .to_owned();
-                images.push(ParsedImage {
-                    range: (base + range.start)..(base + range.end),
-                    url,
-                    label,
-                    title,
-                });
-            }
-            NodeValue::Link(link) => {
-                if node
-                    .ancestors()
-                    .skip(1)
-                    .any(|n| matches!(n.data.borrow().value, NodeValue::Image(_)))
-                {
-                    continue;
-                }
-                if let Some(parsed) = extract_parsed_link(
-                    node,
-                    data.sourcepos,
-                    chunk_orig,
-                    chunk_parse,
-                    &lines,
-                    base,
-                    link.url.clone(),
-                    link.title.clone(),
-                    false,
-                    &opts,
-                ) {
-                    links.push(parsed);
-                }
-            }
-            NodeValue::WikiLink(link) => {
-                if node
-                    .ancestors()
-                    .skip(1)
-                    .any(|n| matches!(n.data.borrow().value, NodeValue::Image(_)))
-                {
-                    continue;
-                }
-                if let Some(parsed) = extract_parsed_link(
-                    node,
-                    data.sourcepos,
-                    chunk_orig,
-                    chunk_parse,
-                    &lines,
-                    base,
-                    link.url.clone(),
-                    String::new(),
-                    true,
-                    &opts,
-                ) {
-                    links.push(parsed);
-                }
-            }
-            _ => {}
-        }
-    }
-    (images, links)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_parsed_link<'a>(
-    node: &'a AstNode<'a>,
-    pos: comrak::nodes::Sourcepos,
-    source: &str,
-    parse_source: &str,
-    lines: &[usize],
-    base: usize,
-    target: String,
-    title: String,
-    wiki: bool,
-    opts: &comrak::Options<'_>,
-) -> Option<(ParsedLink, Option<Range<usize>>)> {
-    let start = lines
-        .get(pos.start.line.checked_sub(1)?)?
-        .checked_add(pos.start.column.checked_sub(1)?)?;
-    let end = lines
-        .get(pos.end.line.checked_sub(1)?)?
-        .checked_add(pos.end.column)?;
-    let checked = checked_link_end(node, parse_source, lines, start..end, wiki, &target, &title);
-    let exact_range = checked.is_some();
-    let end = checked.unwrap_or(end);
-    let authored = source.get(start..end)?;
-    // A normal Markdown URL/title can itself contain wiki-looking bytes.
-    // Parse that isolated link without table splitting to retain its exact
-    // normal Markdown semantics rather than leaking the mask into a URL.
-    let (target, title) = if !wiki && authored.contains("[[") && authored.contains('|') {
-        let link_arena = Arena::new();
-        let original = {
-            let _phase = crate::open_diagnostics::phase("parse");
-            parse_document(&link_arena, authored, opts)
-        };
-        let original_link =
-            original
-                .descendants()
-                .find_map(|node| match &node.data.borrow().value {
-                    NodeValue::Link(link) => Some((link.url.clone(), link.title.clone())),
-                    _ => None,
-                });
-        original_link.unwrap_or((target, title))
-    } else {
-        (target, title)
-    };
-    // Wiki paths are literal authored bytes (the existing vault grammar),
-    // unlike CommonMark destinations which decode entities/escapes.
-    let wiki_inner = if wiki {
-        Some(authored.strip_prefix("[[")?.strip_suffix("]]")?)
-    } else {
-        None
-    };
-    let target = wiki_inner.map_or(target, |inner| wiki_parts(inner).0.to_owned());
-    // Preserve inline formatting in labels. Wiki aliases come from the
-    // authored span because table parsing uses a length-preserving mask.
-    let (label, label_range) = if let Some(inner) = wiki_inner {
-        (wiki_parts(inner).1.unwrap_or(&target).to_owned(), None)
-    } else if authored.starts_with("[]") {
-        (String::new(), None)
-    } else if authored.starts_with('[') {
-        let first = node.first_child()?;
-        let last = node.last_child()?;
-        let a = first.data.borrow().sourcepos.start;
-        let b = last.data.borrow().sourcepos.end;
-        let a = lines
-            .get(a.line.checked_sub(1)?)?
-            .checked_add(a.column.checked_sub(1)?)?;
-        let b = lines.get(b.line.checked_sub(1)?)?.checked_add(b.column)?;
-        (source.get(a..b)?.to_owned(), Some((base + a)..(base + b)))
-    } else {
-        (target.clone(), None)
-    };
-    Some((
-        ParsedLink {
-            range: (base + start)..(base + end),
-            exact_range,
-            label,
-            title,
-            target,
-            wiki,
-        },
-        label_range,
-    ))
-}
-
-/// Fused single-Comrak-parse extraction of images and links (strict + fallback).
-pub(crate) fn parse_images_and_links_with(
-    source: &str,
-    include_images: bool,
-    resolve_target: impl FnMut(&str) -> ResolvedLink,
-    allow_verified_outside: bool,
-) -> ParsedImagesAndLinks {
-    crate::open_diagnostics::count("link_parse_bytes", source.len());
-    let parse_source = wiki_parse_source_cow(source);
-    let wiki_masked = matches!(parse_source, Cow::Owned(_));
-    // When wiki pipe masking modified the parse source, table cell boundaries
-    // can differ from unmasked CommonMark/GFM (e.g. `| ![p](pic.png "[[A|B]]") |`).
-    // Parse images against the untouched source in that case so image discovery
-    // matches the original unmasked pass exactly.
-    let separate_unmasked_images = include_images && wiki_masked && source.contains("![");
-    let fused_images = include_images && !separate_unmasked_images;
-    let (mut images, mut links) = {
-        let _phase = crate::open_diagnostics::phase("parse");
-        parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, fused_images)
-    };
-    if separate_unmasked_images {
-        let _phase = crate::open_diagnostics::phase("parse");
-        images = parse_chunk_images_and_links(source, source, false, 0, true).0;
-    }
-    let strict_links: Vec<ParsedLink> = links.iter().map(|(l, _)| l.clone()).collect();
-    let fallback = paths::fallback_after_strict(
-        source,
-        &strict_links,
-        resolve_target,
-        allow_verified_outside,
-    );
-    if !fallback.is_empty() {
-        for (link, dest_range) in fallback {
-            // For fallback links `[label](dest)`, label sits between `[` and `](`.
-            let label_start = link.range.start + 1;
-            let label_end = dest_range.start.saturating_sub(2);
-            let label_range = (label_start <= label_end
-                && source.get(label_start..label_end).is_some())
-            .then_some(label_start..label_end);
-            links.push((link, label_range));
-        }
-        links.sort_by_key(|(link, _)| link.range.start);
-    }
-    crate::open_diagnostics::count("parsed_links", links.len());
-    (images, links)
 }
 
 pub fn parse(source: &str) -> Vec<ParsedLink> {
     crate::open_diagnostics::count("link_parse_bytes", source.len());
+    let arena = Arena::new();
     let parse_source = wiki_parse_source_cow(source);
-    let wiki_masked = matches!(parse_source, Cow::Owned(_));
-    let _phase = crate::open_diagnostics::phase("parse");
-    parse_chunk_images_and_links(source, &parse_source, wiki_masked, 0, false)
-        .1
-        .into_iter()
-        .map(|(link, _)| link)
+    let root = {
+        let _phase = crate::open_diagnostics::phase("parse");
+        parse_document(&arena, &parse_source, &render::comrak_options())
+    };
+    let lines = render::markdown_line_offsets(source);
+    links_from_ast(root, source, &parse_source, &lines)
+}
+
+pub(crate) fn links_from_ast<'a>(
+    root: &'a AstNode<'a>,
+    source: &str,
+    parse_source: &str,
+    lines: &[usize],
+) -> Vec<ParsedLink> {
+    root.descendants()
+        .filter_map(|node| {
+            let data = node.data.borrow();
+            let (target, title, wiki) = match &data.value {
+                NodeValue::Link(link) => (link.url.clone(), link.title.clone(), false),
+                NodeValue::WikiLink(link) => (link.url.clone(), String::new(), true),
+                _ => return None,
+            };
+            if node
+                .ancestors()
+                .skip(1)
+                .any(|n| matches!(n.data.borrow().value, NodeValue::Image(_)))
+            {
+                return None;
+            }
+            let pos = data.sourcepos;
+            let start = lines
+                .get(pos.start.line.checked_sub(1)?)?
+                .checked_add(pos.start.column.checked_sub(1)?)?;
+            let end = lines
+                .get(pos.end.line.checked_sub(1)?)?
+                .checked_add(pos.end.column)?;
+            let checked =
+                checked_link_end(node, parse_source, lines, start..end, wiki, &target, &title);
+            let exact_range = checked.is_some();
+            let end = checked.unwrap_or(end);
+            let authored = source.get(start..end)?;
+            // A normal Markdown URL/title can itself contain wiki-looking bytes.
+            // Parse that isolated link without table splitting to retain its exact
+            // normal Markdown semantics rather than leaking the mask into a URL.
+            let (target, title) = if !wiki && authored.contains("[[") && authored.contains('|') {
+                let link_arena = Arena::new();
+                let original = {
+                    let _phase = crate::open_diagnostics::phase("parse");
+                    parse_document(&link_arena, authored, &render::comrak_options())
+                };
+                let original_link =
+                    original
+                        .descendants()
+                        .find_map(|node| match &node.data.borrow().value {
+                            NodeValue::Link(link) => Some((link.url.clone(), link.title.clone())),
+                            _ => None,
+                        });
+                original_link.unwrap_or((target, title))
+            } else {
+                (target, title)
+            };
+            // Wiki paths are literal authored bytes (the existing vault grammar),
+            // unlike CommonMark destinations which decode entities/escapes.
+            let wiki_inner = if wiki {
+                Some(authored.strip_prefix("[[")?.strip_suffix("]]")?)
+            } else {
+                None
+            };
+            let target = wiki_inner.map_or(target, |inner| wiki_parts(inner).0.to_owned());
+            // Preserve inline formatting in labels. Wiki aliases come from the
+            // authored span because table parsing uses a length-preserving mask.
+            let label = if let Some(inner) = wiki_inner {
+                wiki_parts(inner).1.unwrap_or(&target).to_owned()
+            } else if authored.starts_with("[]") {
+                String::new()
+            } else if authored.starts_with('[') {
+                let first = node.first_child()?;
+                let last = node.last_child()?;
+                let a = first.data.borrow().sourcepos.start;
+                let b = last.data.borrow().sourcepos.end;
+                let a = lines
+                    .get(a.line.checked_sub(1)?)?
+                    .checked_add(a.column.checked_sub(1)?)?;
+                let b = lines.get(b.line.checked_sub(1)?)?.checked_add(b.column)?;
+                source.get(a..b)?.to_owned()
+            } else {
+                target.clone()
+            };
+            Some(ParsedLink {
+                range: start..end,
+                exact_range,
+                label,
+                title,
+                target,
+                wiki,
+            })
+        })
         .collect()
 }
 
@@ -873,17 +668,19 @@ impl HeadingFailure {
 }
 
 impl HeadingInventory {
-    fn from_chunk(source: &str, base_offset: usize) -> (usize, Vec<HeadingEntry>, Vec<BlockEntry>) {
+    /// Parse once per target revision, then reuse for links and the TOC.
+    pub fn new(source: &str) -> Self {
         let arena = Arena::new();
-        let root = parse_document(&arena, source, &render::comrak_options());
+        let root = {
+            let _phase = crate::open_diagnostics::phase("parse");
+            parse_document(&arena, source, &render::comrak_options())
+        };
         let offsets = render::markdown_line_offsets(source);
         let line_offset = |line: usize| offsets.get(line.checked_sub(1)?).copied();
         let mut entries = Vec::new();
         let mut blocks = Vec::new();
         let mut previous_offset = None;
-        let mut block_count = 0usize;
         for (block, top) in root.children().enumerate() {
-            block_count = block + 1;
             let top_offset = line_offset(top.data.borrow().sourcepos.start.line);
             for node in top.descendants() {
                 let data = node.data.borrow();
@@ -902,7 +699,7 @@ impl HeadingInventory {
                         id: id.to_owned(),
                         target: HeadingTarget {
                             block: if alone { block - 1 } else { block },
-                            offset: base_offset + offset,
+                            offset,
                             setext: false,
                         },
                     });
@@ -919,7 +716,7 @@ impl HeadingInventory {
                     level: h.level,
                     target: HeadingTarget {
                         block,
-                        offset: base_offset + offset,
+                        offset,
                         setext: h.setext,
                     },
                     supported_container: std::ptr::eq(node, top),
@@ -927,13 +724,6 @@ impl HeadingInventory {
             }
             previous_offset = top_offset;
         }
-        (block_count, entries, blocks)
-    }
-
-    /// Parse once per target revision, then reuse for links and the TOC.
-    pub fn new(source: &str) -> Self {
-        let _phase = crate::open_diagnostics::phase("parse");
-        let (_, entries, blocks) = Self::from_chunk(source, 0);
         Self { entries, blocks }
     }
 
@@ -1051,3 +841,6 @@ mod attachment_tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod main_oracle;
