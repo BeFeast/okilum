@@ -1257,7 +1257,7 @@ fn open_remote_logs(
         Err(error) => return show_error(error, cx),
     };
     if reusable_roots(cx).contains(&root) || super::reader_ui_state::link_trusted(&root, cx) {
-        super::reader_log::remote::show_link(root, link, crate::linux_sprint::app_id(), cx);
+        show_or_offer_remote_logs(root, link, cx);
     } else {
         let opts = super::Opts {
             vault: Some(root.clone()),
@@ -1266,6 +1266,48 @@ fn open_remote_logs(
         };
         confirm_link_vault(root, opts, cx);
     }
+}
+
+/// Open an `okilum://logs` link when Logs is on, or show an inline "Logs is
+/// off" offer (#3599) in an open Reader window (or a small prompt window if no
+/// Reader window is open).
+fn show_or_offer_remote_logs(
+    root: PathBuf,
+    link: okilum_core::remote_log::link::RemoteLink,
+    cx: &mut App,
+) {
+    if super::reader_features::enabled(super::reader_features::Feature::Logs, cx) {
+        super::reader_log::remote::show_link(root, link, crate::linux_sprint::app_id(), cx);
+        return;
+    }
+    let open_readers = readers(cx);
+    let target = open_readers
+        .iter()
+        .rev()
+        .find(|reader| {
+            let reader = reader.read(cx);
+            !reader.single_file
+                && reader.vault_root == root
+                && cx.windows().contains(&reader.reader_window)
+        })
+        .or_else(|| {
+            open_readers
+                .iter()
+                .rev()
+                .find(|reader| cx.windows().contains(&reader.read(cx).reader_window))
+        })
+        .cloned();
+    if let Some(reader) = target {
+        let handle = reader.read(cx).reader_window;
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            reader.update(cx, |reader, cx| {
+                reader.offer_logs_link(root, link, cx);
+            });
+        });
+        return;
+    }
+    offer_logs_link_window(root, link, cx);
 }
 
 /// A file or folder the user opened (picker, Finder/Explorer, drop, command
@@ -2360,13 +2402,8 @@ fn answer_link_vault(root: &Path, open: bool, window: &mut Window, cx: &mut App)
 fn open_from_prompt(root: &Path, mut opts: super::Opts, window: &mut Window, cx: &mut App) {
     super::reader_ui_state::trust_for_links(root, cx);
     if let Some(link) = opts.remote_logs.take() {
-        // The Kibana window opens synchronously, so the prompt can go now.
-        super::reader_log::remote::show_link(
-            root.to_owned(),
-            link,
-            crate::linux_sprint::app_id(),
-            cx,
-        );
+        // The Kibana window or Logs offer opens synchronously, so the prompt can go now.
+        show_or_offer_remote_logs(root.to_owned(), link, cx);
         window.remove_window();
         return;
     }
@@ -2565,6 +2602,125 @@ impl Render for LinkConfirm {
                             .on_click(move |_, window, cx| {
                                 answer_link_vault(&open_root, true, window, cx)
                             }),
+                    ),
+            )
+    }
+}
+
+/// Single fallback offer window for an `okilum://logs` link when Logs is off
+/// and no Reader window is open (#3599).
+#[derive(Default)]
+struct LogsLinkOfferPrompt(
+    Option<(
+        AnyWindowHandle,
+        PathBuf,
+        okilum_core::remote_log::link::RemoteLink,
+    )>,
+);
+impl Global for LogsLinkOfferPrompt {}
+
+fn offer_logs_link_window(
+    root: PathBuf,
+    link: okilum_core::remote_log::link::RemoteLink,
+    cx: &mut App,
+) {
+    let existing = cx
+        .default_global::<LogsLinkOfferPrompt>()
+        .0
+        .as_ref()
+        .map(|(handle, _, _)| *handle)
+        .filter(|handle| cx.windows().contains(handle));
+    if let Some(handle) = existing {
+        cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle, root, link));
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    cx.global_mut::<LogsLinkOfferPrompt>().0 = None;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(super::window_state::default_bounds(
+            size(px(520.), px(200.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(400.), px(180.))),
+        ..window_options(cx)
+    };
+    let result = cx.open_window(options, |window, cx| {
+        window.set_window_title("Okilum \u{2014} Logs is off");
+        let view = cx.new(|cx| LogsLinkOfferView {
+            focus: cx.focus_handle(),
+        });
+        view.read(cx).focus.clone().focus(window, cx);
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    match result {
+        Ok(handle) => {
+            cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle.into(), root, link));
+        }
+        Err(error) => show_error(error, cx),
+    }
+}
+
+fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
+    if !enable {
+        cx.default_global::<LogsLinkOfferPrompt>().0 = None;
+        window.remove_window();
+        return;
+    }
+    super::reader_features::set_enabled(super::reader_features::Feature::Logs, true, cx);
+    if !super::reader_features::enabled(super::reader_features::Feature::Logs, cx) {
+        super::reader_toast::error(
+            "Could not enable Logs. Check Settings \u{2192} Features.",
+            window,
+            cx,
+        );
+        return;
+    }
+    let pending = cx.default_global::<LogsLinkOfferPrompt>().0.take();
+    if let Some((_, root, link)) = pending {
+        super::reader_log::remote::show_link(root, link, crate::linux_sprint::app_id(), cx);
+    }
+    window.remove_window();
+}
+
+struct LogsLinkOfferView {
+    focus: FocusHandle,
+}
+impl Render for LogsLinkOfferView {
+    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("logs-link-offer-window")
+            .debug_selector(|| "logs-link-offer-window".into())
+            .track_focus(&self.focus)
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let enable = match event.keystroke.key.as_str() {
+                    "enter" => true,
+                    "escape" => false,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                answer_logs_link_offer(enable, window, cx);
+            })
+            .p_4()
+            .gap_3()
+            .child(TitleBar::new().child("Logs is off"))
+            .child("Logs is off. Turn on Logs to open this link.")
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("logs-link-offer-window-dismiss")
+                            .debug_selector(|| "logs-link-offer-window-dismiss".into())
+                            .ghost()
+                            .label("Not now")
+                            .on_click(|_, window, cx| answer_logs_link_offer(false, window, cx)),
+                    )
+                    .child(
+                        Button::new("logs-link-offer-window-enable")
+                            .debug_selector(|| "logs-link-offer-window-enable".into())
+                            .primary()
+                            .label("Turn on Logs")
+                            .on_click(|_, window, cx| answer_logs_link_offer(true, window, cx)),
                     ),
             )
     }
@@ -6134,6 +6290,154 @@ mod entry_tests {
                 "the open Kibana window is reused"
             );
         });
+        cx.quit();
+    }
+
+    /// #3599: with Logs off, opening an `okilum://logs` link (saved source or
+    /// Discover link) shows an inline "Logs is off" offer in the open Reader
+    /// window without opening Logs silently or failing. "Not now" leaves the
+    /// current note as it was; "Turn on Logs" saves Logs on and opens the
+    /// linked source.
+    #[gpui::test]
+    fn issue3599_logs_link_with_logs_off_offers_turn_on_logs_inline(cx: &mut TestAppContext) {
+        use super::super::reader_features::{self, Feature};
+        use okilum_core::{
+            remote_log::{self, discover::TimeRange, link::RemoteLink, Source},
+            Vault,
+        };
+        use std::sync::Arc;
+
+        cx.executor().allow_parking();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("Work");
+        std::fs::create_dir_all(&root).unwrap();
+        let note_bytes = b"# Harbour schedule\n\nFerries leave at nine.\n";
+        std::fs::write(root.join("schedule.md"), note_bytes).unwrap();
+        let root = root.canonicalize().unwrap();
+        let state = fixture.path().join("ui-state");
+        cx.update(|cx| {
+            crate::test_init(cx);
+            super::super::bind_keys(cx);
+            install(cx);
+            super::super::reader_ui_state::install(&state, cx);
+            reader_features::install(&state, cx);
+        });
+        assert!(!cx.update(|cx| reader_features::enabled(Feature::Logs, cx)));
+        let state_dir = cx
+            .update(|cx| super::super::reader_ui_state::state_directory(cx))
+            .unwrap();
+        let discover_url = "https://logs.example/app/discover#/?_a=(index:events,query:(language:kuery,query:'service:checkout'),columns:!(description),sort:!(!('@timestamp',desc)))&_g=(time:(from:now-15m,to:now),refreshInterval:(pause:!f,value:5000))";
+        let source = Source::import("Work", discover_url).unwrap();
+        remote_log::save_source(&state_dir, &root, &source).unwrap();
+        let range = TimeRange {
+            from: "2026-11-13T10:00:00Z".into(),
+            to: "2026-11-13T10:15:00Z".into(),
+        };
+        let id = okilum_core::vault_link_identity::for_copy(&root).unwrap();
+        let saved_link = RemoteLink::for_view(id.parse().unwrap(), &source, &range)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let mut discover_link = url::Url::parse("okilum://logs?v=1").unwrap();
+        discover_link
+            .query_pairs_mut()
+            .append_pair("vault", &id)
+            .append_pair("discover", discover_url);
+        let discover_link = discover_link.to_string();
+
+        let mut reader_entity = None;
+        let handle = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                super::super::Reader::new(
+                    super::super::Opts {
+                        defer_loading: true,
+                        vault: Some(root.clone()),
+                        session_directory: Some(state.clone()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            view.update(cx, |view, cx| {
+                view.loading = None;
+                view.vault_root = root.clone();
+                view.vault = Arc::new(Vault::scan(&root).unwrap());
+                view.open_note("schedule.md", None, window, cx);
+                cx.notify();
+            });
+            register(view.downgrade(), root.clone(), cx);
+            reader_entity = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let reader = reader_entity.unwrap();
+        let known = [root.clone()];
+
+        // 1. Saved-source link with Logs off: inline offer shown, no Kibana window.
+        cx.update(|cx| open_deep_link_among(&saved_link, &known, cx));
+        cx.run_until_parked();
+        {
+            let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("logs-link-offer").is_some());
+            assert!(visual.update(|_, cx| {
+                super::super::reader_log::remote::test_window_state(&root, source.id, cx).is_none()
+            }));
+            assert!(!visual.update(|_, cx| reader_features::enabled(Feature::Logs, cx)));
+
+            // 2. "Not now" hides the offer, leaves Logs off and the current note intact.
+            let dismiss = visual.debug_bounds("logs-link-offer-dismiss").unwrap();
+            visual.simulate_click(dismiss.center(), Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("logs-link-offer").is_none());
+            assert!(!visual.update(|_, cx| reader_features::enabled(Feature::Logs, cx)));
+            assert_eq!(
+                reader.read_with(&visual, |r, _| r.pane.current_rel.clone()),
+                "schedule.md"
+            );
+            assert_eq!(std::fs::read(root.join("schedule.md")).unwrap(), note_bytes);
+            assert!(visual.update(|_, cx| {
+                super::super::reader_log::remote::test_window_state(&root, source.id, cx).is_none()
+            }));
+        }
+
+        // 3. Discover link also shows the inline offer while Logs is off.
+        cx.update(|cx| open_deep_link_among(&discover_link, &known, cx));
+        cx.run_until_parked();
+        {
+            let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("logs-link-offer").is_some());
+            assert!(!visual.update(|_, cx| reader_features::enabled(Feature::Logs, cx)));
+        }
+
+        // 4. Replace with the saved-source link and click "Turn on Logs".
+        cx.update(|cx| open_deep_link_among(&saved_link, &known, cx));
+        cx.run_until_parked();
+        {
+            let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+            visual.run_until_parked();
+            let enable = visual.debug_bounds("logs-link-offer-enable").unwrap();
+            visual.simulate_click(enable.center(), Modifiers::default());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("logs-link-offer").is_none());
+            assert!(visual.update(|_, cx| reader_features::enabled(Feature::Logs, cx)));
+            let (pending, message) = visual
+                .update(|_, cx| {
+                    super::super::reader_log::remote::test_window_state(&root, source.id, cx)
+                })
+                .expect("Turn on Logs opens the linked Kibana window");
+            assert!(
+                pending.is_none() && message.contains("Linked query and fixed time range"),
+                "unexpected Kibana state: {pending:?} / {message}"
+            );
+            // Persisted to features.json.
+            visual.update(|_, cx| {
+                reader_features::install(&state, cx);
+                assert!(reader_features::enabled(Feature::Logs, cx));
+            });
+        }
         cx.quit();
     }
 

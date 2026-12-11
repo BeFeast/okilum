@@ -60,3 +60,11 @@ int lstat64(const char *path, struct stat64 *info) {
     delay_metadata(path);
     return real_lstat64(path, info);
 }
+
+char *realpath(const char *path, char *resolved) {
+    char *(*real)(const char *, char *) = dlsym(RTLD_NEXT, "realpath");
+    const char *target = getenv("OKILUM_VERIFY_SLOW_HISTORY_ROOT");
+    if (target && path && strcmp(path, target) == 0)
+        delay_once(getenv("OKILUM_VERIFY_SLOW_HISTORY_MARKER"), 4);
+    return real(path, resolved);
+}

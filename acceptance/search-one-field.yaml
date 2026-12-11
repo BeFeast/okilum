@@ -1,0 +1,71 @@
+# Both shortcuts open the same layout-vault search. A Russian query finds
+# a bilingual heading match and Enter opens it.
+vault: tests/fixtures/lifecycle-vault
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+open: search-anchor.md
+region: [0, 0, 1366, 768]
+ready_text: Search Start Screen
+generate:
+  - path: search-anchor.md
+    kind: text
+    text: |
+      # Search Start Screen
+  - path: state/dev/field-guide.md
+    kind: text
+    text: |
+      ---
+      title: Field Guide
+      ---
+
+      # Field Guide
+
+      ## Network
+
+      Signal routing reference.
+steps:
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 2
+    region: [360, 55, 645, 100]
+    text: notes and files
+    text_absent: [Quick open, Agent files]
+  - id: rank-heading-match
+    type: сетями
+    region: [280, 55, 806, 460]
+    text: [Field Guide, Network]
+  - id: open-top-hit
+    keys: [Return]
+    text: Signal routing reference
+  - id: reopen-palette
+    keys: [f]
+    mods: [ctrl, shift]
+    region: [360, 55, 645, 100]
+    text: notes and files
+    text_absent: Search contents
+  - id: warm-ranked-hit
+    keys: [n, e, t, w, o, r, k, s]
+    region: [365, 120, 634, 350]
+    text: Field Guide
+    max_ms: 2000
+  - id: clear-warm-query
+    keys: [Escape]
+    region: [360, 55, 645, 100]
+    text: notes and files
+  - id: abstain
+    type: quasar xylophone
+    type_delay_ms: 35
+    region: [280, 55, 806, 530]
+    text: No confident match
+  - id: close-palette
+    keys: [Escape, Escape]
+  - id: open-toolbar-search
+    click: [418, 22]
+    wait: 0.8
+    region: [360, 55, 645, 100]
+    text: notes and files
+    text_absent: [Search contents, Agent files]

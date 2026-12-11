@@ -455,7 +455,7 @@ impl Reader {
             .file_preview
             .as_ref()
             .filter(|_| self.pane.editing.is_none())
-            .and_then(|p| p.code.as_ref())
+            .and_then(reader_files::FilePreview::visible_code)
         {
             return code
                 .read(cx)
@@ -474,7 +474,7 @@ impl Reader {
             .file_preview
             .as_ref()
             .filter(|_| self.pane.editing.is_none())
-            .and_then(|p| p.code.as_ref())
+            .and_then(reader_files::FilePreview::visible_code)
         {
             let chrome = code.read(cx).header_chrome(code.clone(), cx);
             return self.with_har_views(chrome, cx);
@@ -500,7 +500,7 @@ impl Reader {
         if let Some(log) = &preview.log {
             return reader_log::chrome::describe(log, cx);
         }
-        if let Some(code) = &preview.code {
+        if let Some(code) = preview.visible_code() {
             return if self.pane.editing.is_none() {
                 self.with_har_views(code.read(cx).chrome(code.clone(), cx), cx)
             } else {

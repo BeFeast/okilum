@@ -370,7 +370,7 @@ impl Reader {
         // and opens it. The rows below are places inside it: indented
         // under a rule, muted, this note's name bold on a light mark,
         // never link-blue. Each place opens the source there.
-        let hover_rel = head.path.clone();
+        let entry = self.list_preview_entry(&head.path, title.clone());
         let header = h_flex()
             .id(SharedString::from(format!("bl-source-{gx}")))
             .group(group.clone())
@@ -384,62 +384,43 @@ impl Reader {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_panel_note(reader_layout::Panel::Backlinks, &card_rel, None, window, cx)
             }))
-            // Only the icon and title preview the note (#1101): the
-            // rest of the card and its places scroll and read freely.
             .child(
-                h_flex()
-                    .id(SharedString::from(format!("bl-title-{gx}")))
-                    .debug_selector(move || format!("backlink-title-{gx}"))
-                    .flex_none()
-                    .max_w(relative(0.6))
-                    .min_w_0()
-                    .gap_1p5()
-                    .on_hover(cx.listener(move |this, active, window, cx| {
-                        let key = format!("backlink:{hover_rel}");
-                        if *active {
-                            let body = this.body_bounds;
-                            let widths = this
-                                .workspace_panels()
-                                .widths(&this.panel_widths, f32::from(body.size.width));
-                            this.hover_note_beside(
-                                key,
-                                reader_hover::Target {
-                                    path: hover_rel.clone(),
-                                    heading: None,
-                                },
-                                window.mouse_position(),
-                                body.right() - px(widths.backlinks),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.leave_hover(&key, cx);
-                        }
-                    }))
-                    .child(
-                        Icon::new(if any_ambiguous {
-                            IconName::TriangleAlert
-                        } else {
-                            IconName::FileText
-                        })
-                        .small()
-                        .text_color(if any_ambiguous {
-                            cx.theme().warning
-                        } else {
-                            p.text_muted
-                        }),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(title),
-                    ),
+                reader_recent::list_hover(
+                    h_flex()
+                        .id(SharedString::from(format!("bl-title-{gx}")))
+                        .debug_selector(move || format!("backlink-title-{gx}"))
+                        .flex_none()
+                        .max_w(relative(0.6))
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(if any_ambiguous {
+                                IconName::TriangleAlert
+                            } else {
+                                IconName::FileText
+                            })
+                            .small()
+                            .text_color(if any_ambiguous {
+                                cx.theme().warning
+                            } else {
+                                p.text_muted
+                            }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(title),
+                        ),
+                    &self.vault_root,
+                    entry.clone(),
+                )
+                .escape_dismissible(&self.preview_escape),
             )
             .child(
                 div()
@@ -527,7 +508,6 @@ impl Reader {
                 }));
                 highlights.sort_by_key(|(range, _)| range.start);
                 let ranges = external.iter().map(|(range, _)| range.clone()).collect();
-                let tooltip_links = external.clone();
                 let text = InteractiveText::new(
                     ("bl-context", lx),
                     StyledText::new(context).with_highlights(highlights),
@@ -535,17 +515,8 @@ impl Reader {
                 .on_click(ranges, move |ix, _, cx| {
                     cx.stop_propagation();
                     cx.open_url(&external[ix].1);
-                })
-                .tooltip(move |ix, window, cx| {
-                    let (_, url) = tooltip_links.iter().find(|(r, _)| r.contains(&ix))?;
-                    Some(
-                        gpui_component::tooltip::Tooltip::new(prepared_links::external_tooltip(
-                            url,
-                        )?)
-                        .build(window, cx),
-                    )
                 });
-                div()
+                let row = div()
                     .id(SharedString::from(format!("bl-{gx}-{lx}")))
                     .debug_selector(move || format!("backlink-place-{gx}-{lx}"))
                     .px_2()
@@ -565,7 +536,8 @@ impl Reader {
                             cx,
                         )
                     }))
-                    .child(text)
+                    .child(text);
+                reader_recent::list_hover(row, &self.vault_root, entry.clone()).segment(lx + 1)
             })
             .collect::<Vec<_>>();
         let card = v_flex().child(header).child(

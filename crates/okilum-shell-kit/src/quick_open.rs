@@ -42,6 +42,14 @@ pub struct NavEntry {
 }
 
 impl NavEntry {
+    pub fn file(path: &str, label: String) -> Self {
+        Self {
+            path: path.into(),
+            label,
+            ..Self::default()
+        }
+    }
+
     pub fn external_vault_target(&self) -> Option<(&Path, &str)> {
         let root = self.vault_root.as_deref()?;
         Some((
@@ -146,6 +154,7 @@ pub struct PaletteCommandContext<'a> {
 /// State needed to build section headers and hints around palette items.
 pub struct LineState<'a> {
     pub full_text: bool,
+    pub files_first: bool,
     pub scope: &'a str,
     pub filter: FileFilter,
     pub query: &'a str,
@@ -179,21 +188,26 @@ pub fn palette_key(
     (*section, key)
 }
 
-/// Every selectable row in display order. Files leaves out what Pinned
-/// and Recent already show.
+/// Every selectable row in display order. The earlier section owns any
+/// duplicate between Files and Pinned or Recent.
 pub fn assemble_items(
     full_text: bool,
+    files_first: bool,
     raw_query: &str,
     sections: &Sections,
     rows: &[SearchHit],
     commands: &PaletteCommandContext<'_>,
 ) -> Vec<(PaletteSection, PaletteItem)> {
+    let file_items = || (0..rows.len()).map(|ix| (PaletteSection::Files, PaletteItem::File(ix)));
     if full_text {
-        return (0..rows.len())
-            .map(|ix| (PaletteSection::Files, PaletteItem::File(ix)))
-            .collect();
+        return file_items().collect();
     }
     let mut items = Vec::new();
+    let mut shown_files = HashSet::new();
+    if files_first {
+        items.extend(file_items());
+        shown_files.extend(rows.iter().map(|hit| hit.path.as_str()));
+    }
     let trimmed = raw_query.trim();
     let query = trimmed.to_lowercase();
     if commands.read_copy_available && !query.is_empty() {
@@ -251,6 +265,7 @@ pub fn assemble_items(
         items.extend(
             entries
                 .iter()
+                .filter(|entry| !shown_files.contains(entry.path.as_str()))
                 .map(|entry| (section, PaletteItem::Note(entry.clone()))),
         );
     }
@@ -263,18 +278,20 @@ pub fn assemble_items(
     if sections.any_project {
         items.push((PaletteSection::Projects, PaletteItem::AllProjects));
     }
-    let shown: HashSet<&str> = sections
-        .pinned
-        .iter()
-        .chain(&sections.recent)
-        .map(|entry| entry.path.as_str())
-        .collect();
-    items.extend(
-        rows.iter()
-            .enumerate()
-            .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
-            .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
-    );
+    if !files_first {
+        let shown: HashSet<_> = sections
+            .pinned
+            .iter()
+            .chain(&sections.recent)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        items.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
+                .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
+        );
+    }
     items
 }
 
@@ -311,7 +328,11 @@ pub fn palette_lines(items: &[(PaletteSection, PaletteItem)], state: &LineState<
         return (0..items.len()).map(Line::Item).collect();
     }
     let mut lines = Vec::new();
-    for section in PaletteSection::ALL {
+    let mut sections = PaletteSection::ALL;
+    if state.files_first {
+        sections.rotate_right(1);
+    }
+    for section in sections {
         let first = lines.len();
         for (ix, _) in items.iter().enumerate().filter(|(_, (s, _))| *s == section) {
             lines.push(Line::Item(ix));
@@ -846,7 +867,7 @@ pub fn render_hint_line(text: String, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> AnyElement {
+pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> Stateful<Div> {
     row.child(
         Icon::new(if entry.folder {
             IconName::Folder
@@ -881,7 +902,6 @@ pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> Any
     .when_some(entry.age.clone(), |row, age| {
         row.child(quiet_label(age, muted))
     })
-    .into_any_element()
 }
 
 /// The Projects list's row (#1520): icon slot, name, muted domain; no kind text
@@ -954,9 +974,177 @@ pub fn render_all_projects_row(row: Stateful<Div>, muted: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// The folders between `folder` and a note, outermost first. Empty for a note
+/// at the root of what the list shows.
+fn parent_parts<'a>(path: &'a str, folder: &str) -> Vec<&'a str> {
+    let inside = if folder.is_empty() {
+        path
+    } else {
+        path.strip_prefix(folder)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(path)
+    };
+    let mut parts: Vec<&str> = inside.split('/').collect();
+    parts.pop();
+    parts
+}
+
+/// The context label of every `(display name, path)` row of one list, in
+/// order. A name that is unique keeps what [`location`] gives: the parent
+/// folder's name. When rows share a display name, each of them gets the
+/// shortest folder-path suffix no other row of that name shares, like the
+/// tab titles of an editor: `assistant/state.md` in three projects reads
+/// «karaoke/assistant», «ok-player/assistant», «x/assistant». Two rows
+/// that no folder tells apart, the same name in one folder, end in their file
+/// names. Rows listing the same path are one note, never a collision.
+pub fn contexts(rows: &[(&str, &str)], folder: &str) -> Vec<Option<String>> {
+    let parts: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|(_, path)| parent_parts(path, folder))
+        .collect();
+    let suffix = |row: usize, depth: usize| {
+        let parts = &parts[row];
+        parts[parts.len().saturating_sub(depth)..].join("/")
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(row, (name, path))| {
+            let rivals: Vec<usize> = (0..rows.len())
+                .filter(|&other| rows[other].0 == *name && rows[other].1 != *path)
+                .collect();
+            let Some(nearest) = parts[row].last() else {
+                // At the scope's root: no label, unless another root note
+                // has the same name.
+                let twin = rivals.iter().any(|&other| parts[other].is_empty());
+                return twin.then(|| file_name(path).to_owned());
+            };
+            if rivals.is_empty() {
+                return Some((*nearest).to_owned());
+            }
+            let told_apart = (1..=parts[row].len()).find(|&depth| {
+                rivals
+                    .iter()
+                    .all(|&other| suffix(other, depth) != suffix(row, depth))
+            });
+            let whole = suffix(row, parts[row].len());
+            Some(match told_apart {
+                Some(depth) => suffix(row, depth),
+                // Every folder of this row is also the tail of a longer
+                // rival's: the shorter path reads as itself. Only a note in
+                // the very same folder needs its file name.
+                None if rivals.iter().any(|&other| parts[other] == parts[row]) => {
+                    format!("{whole}/{}", file_name(path))
+                }
+                None => whole,
+            })
+        })
+        .collect()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `path` is `folder` or lies inside it; an empty folder is the whole vault.
+pub fn in_folder(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The parent folder's name, shown under the title; nothing for a note at
+/// the root of what the menu lists.
+pub fn location(path: &str, folder: &str) -> Option<String> {
+    let (parent, _) = path.rsplit_once('/')?;
+    if parent == folder {
+        return None;
+    }
+    parent.rsplit('/').next().map(str::to_owned)
+}
+
+pub fn disambiguate(entries: &mut [NavEntry], folder: &str) {
+    let rows: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|entry| (entry.label.as_str(), entry.path.as_str()))
+        .collect();
+    let locations = contexts(&rows, folder);
+    for (entry, location) in entries.iter_mut().zip(locations) {
+        entry.location = location;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_search_lists_ranked_hits_before_recent_and_keeps_commands() {
+        let sections = Sections {
+            recent: vec![
+                NavEntry {
+                    path: "recent.md".into(),
+                    ..Default::default()
+                },
+                NavEntry {
+                    path: "other.md".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = ["ranked.md", "recent.md"].map(|path| SearchHit {
+            path: path.into(),
+            title: path.into(),
+            score: 0.,
+            snippet_html: String::new(),
+            display_snippet: None,
+        });
+        let commands = PaletteCommandContext {
+            read_copy_available: false,
+            use_html: false,
+            markdown_editing: false,
+            read_only: true,
+            single_file: false,
+            has_selected_file: true,
+            window_mode_label: "",
+            has_active_project: false,
+            clear_recent_available: true,
+        };
+        let items = assemble_items(false, true, "clear recent", &sections, &rows, &commands);
+        assert!(matches!(
+            items.as_slice(),
+            [
+                (PaletteSection::Files, PaletteItem::File(0)),
+                (PaletteSection::Files, PaletteItem::File(1)),
+                (PaletteSection::Files, PaletteItem::ClearRecent),
+                (PaletteSection::Recent, PaletteItem::Note(entry)),
+            ] if entry.path == "other.md"
+        ));
+        let lines = palette_lines(
+            &items,
+            &LineState {
+                full_text: false,
+                files_first: true,
+                scope: "vault",
+                filter: FileFilter::Default,
+                query: "clear recent",
+                idle: true,
+                rows_empty: false,
+            },
+        );
+        assert_eq!(
+            lines,
+            [
+                Line::Header(PaletteSection::Files),
+                Line::Item(0),
+                Line::Item(1),
+                Line::Item(2),
+                Line::Header(PaletteSection::Recent),
+                Line::Item(3),
+            ]
+        );
+    }
 
     #[test]
     fn query_cap_survives_a_duplicate_in_recent() {

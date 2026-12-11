@@ -787,7 +787,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         directory.dashboard.checkout_root.as_ref(),
         directory.dashboard.checkout_rules.as_ref(),
     ) {
-        Some(checkout_rules_card::<H>(checkout, rules, cx))
+        Some(checkout_rules_card(host, checkout, rules, cx))
     } else {
         None
     };
@@ -795,7 +795,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .vault_folder
         .as_ref()
         .and(blocks.skills.as_ref())
-        .map(|skills| skills_card::<H>(skills, cx));
+        .map(|skills| skills_card(host, skills, cx));
     div()
         .id("t3-project-overview")
         .size_full()
@@ -811,8 +811,16 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
                 .when(is_grove, |view| {
-                    view.child(life_today::render(&directory.dashboard.life_today, cx))
-                        .child(ai_news::render(&directory.dashboard.ai_news, cx))
+                    view.child(life_today::render(
+                        host,
+                        &directory.dashboard.life_today,
+                        cx,
+                    ))
+                    .child(ai_news::render(
+                        host,
+                        &directory.dashboard.ai_news,
+                        cx,
+                    ))
                 })
                 .children(folder::render_folder_offer(host, cx))
                 .when_some(directory.thread_error(entry), |view, error| {
@@ -950,7 +958,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .reviews
                 .iter()
                 .enumerate()
-                .map(|(index, note)| review_row::<H>(index, &note.title, &note.path, cx)),
+                .map(|(index, note)| review_row(host, index, &note.title, &note.path, cx)),
         )
         .when(!has_waiting, |card| {
             card.child(empty(
@@ -1125,7 +1133,8 @@ fn recent_notes_card<H: Host>(
                         date.format("%d.%m").to_string()
                     }
                 });
-                t3_dashboard_note_row::<H>(
+                t3_dashboard_note_row(
+                    host,
                     format!("t3-recent-{index}"),
                     &note.title,
                     &note.path,
@@ -1283,7 +1292,7 @@ fn rules_card<H: Host>(
             } else {
                 "unreadable".to_owned()
             };
-            t3_dashboard_note_row::<H>(format!("t3-rules-{index}"), &path, &path, Some(size), cx)
+            t3_dashboard_note_row(host, format!("t3-rules-{index}"), &path, &path, Some(size), cx)
         }))
         .children(offer)
         .when(layers.is_empty(), |card| {
@@ -1311,6 +1320,7 @@ fn checkout_rule_label(layer: &okilum_core::agent_rules::Layer) -> String {
 }
 
 fn checkout_rules_card<H: Host>(
+    host: &H,
     checkout: &Path,
     rules: &okilum_core::agent_rules::RuleStack,
     cx: &mut Context<H>,
@@ -1346,14 +1356,16 @@ fn checkout_rules_card<H: Host>(
             };
             let checkout = checkout.to_path_buf();
             let relative = layer.path.clone();
-            h_flex()
+            let preview = checkout.join(&relative);
+            let preview_path = preview.strip_prefix(host.vault_root()).unwrap_or(&preview);
+            let row = h_flex()
                 .id(SharedString::from(format!("t3-checkout-rules-{index}")))
                 .w_full()
                 .gap_2()
                 .py(px(5.))
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.link))
-                .child(div().flex_1().min_w_0().text_ellipsis().child(label))
+                .child(div().flex_1().min_w_0().text_ellipsis().child(label.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -1369,7 +1381,8 @@ fn checkout_rules_card<H: Host>(
                             cx.notify();
                         }
                     }
-                }))
+                }));
+            host.dashboard_note_preview(row, &okilum_core::vault::note_path(preview_path), label)
         }))
         .when(layers.is_empty() && rules.diagnostics.is_empty(), |card| {
             card.child(empty(
@@ -1416,7 +1429,7 @@ fn linked_rules_card<H: Host>(machine: &str, cx: &mut Context<H>) -> gpui::Div {
         )
 }
 
-fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
+fn skills_card<H: Host>(host: &H, snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     card("Skills", "", cx)
         .children(snapshot.diagnostics.iter().map(|diagnostic| {
@@ -1429,7 +1442,7 @@ fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
             let source = skill.source.clone();
             let tag = pill(skill.provider.folder(), Tone::Neutral, cx);
             let description = skill.description.lines().next().map(str::to_owned);
-            item_row(Some(tag), skill.name.clone(), description, cx)
+            let row = item_row(Some(tag), skill.name.clone(), description, cx)
                 .id(("t3-skill", index))
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.link))
@@ -1447,7 +1460,12 @@ fn skills_card<H: Host>(snapshot: &Snapshot, cx: &mut Context<H>) -> gpui::Div {
                             cx.notify();
                         }
                     }
-                }))
+                }));
+            host.dashboard_note_preview(
+                row,
+                &okilum_core::vault::note_path(&skill.source),
+                skill.name.clone(),
+            )
         }))
         .when(
             snapshot.skills.is_empty() && snapshot.diagnostics.is_empty(),
@@ -1576,34 +1594,35 @@ fn builds_row<H: Host>(host: &H, blocks: &Blocks, cx: &mut Context<H>) -> impl I
             let label = chrono::NaiveDate::parse_from_str(&daily.title, "%Y-%m-%d")
                 .map(|date| format!("daily {} ↗", date.format("%d.%m")))
                 .unwrap_or_else(|_| "daily ↗".into());
-            let _ = host;
-            row.child(
-                chip()
-                    .id("t3-project-daily")
-                    .text_color(palette.text_muted)
-                    .cursor_pointer()
-                    .hover(|chip| chip.text_color(palette.text))
-                    .child(label)
-                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                        this.open_dashboard_note(&path, window, cx);
-                    })),
-            )
+            let daily_row = chip()
+                .id("t3-project-daily")
+                .text_color(palette.text_muted)
+                .cursor_pointer()
+                .hover(|chip| chip.text_color(palette.text))
+                .child(label)
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    this.open_dashboard_note(&path, window, cx);
+                }));
+            row.child(host.dashboard_note_preview(daily_row, &daily.path, daily.title.clone()))
         })
 }
 
 fn review_row<H: Host>(
+    host: &H,
     index: usize,
     title: &str,
     path: &str,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let path = path.to_owned();
-    item_row(
+    let preview_path = path.clone();
+    let row = item_row(
         Some(pill("try", Tone::Success, cx)),
         title.to_owned(),
         Some("ready to review".into()),
         cx,
     )
+    .id(("t3-review-row", index))
     .child(
         Button::new(SharedString::from(format!("t3-review-open-{index}")))
             .small()
@@ -1612,7 +1631,8 @@ fn review_row<H: Host>(
             .on_click(cx.listener(move |this: &mut H, _, window, cx| {
                 this.open_dashboard_note(&path, window, cx);
             })),
-    )
+    );
+    host.dashboard_note_preview(row, &preview_path, title.into())
 }
 
 /// tag · title over a muted meta line · trailing action.
@@ -1648,6 +1668,7 @@ pub(super) fn item_row<H: Host>(
 }
 
 fn t3_dashboard_note_row<H: Host>(
+    host: &H,
     id: String,
     title: &str,
     path: &str,
@@ -1656,7 +1677,8 @@ fn t3_dashboard_note_row<H: Host>(
 ) -> impl IntoElement {
     let path = path.to_owned();
     let palette = okilum_shell_kit::brand::palette(cx);
-    h_flex()
+    let preview_path = path.clone();
+    let row = h_flex()
         .id(SharedString::from(id))
         .w_full()
         .gap_2()
@@ -1679,7 +1701,8 @@ fn t3_dashboard_note_row<H: Host>(
         }))
         .on_click(cx.listener(move |this: &mut H, _, window, cx| {
             this.open_dashboard_note(&path, window, cx);
-        }))
+        }));
+    host.dashboard_note_preview(row, &preview_path, title.into())
 }
 
 fn t3_dashboard_files<H: Host>(
