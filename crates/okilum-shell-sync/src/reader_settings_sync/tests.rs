@@ -2936,6 +2936,23 @@ fn issue3764_lifecycle_error_ignores_folder_names_in_the_path() -> anyhow::Resul
         .unwrap_err()
         .context("refresh Sync");
     assert_eq!(user_error(&error), archive, "{error:#}");
+    // Round 4: no whole-chain substring check outranks a lifecycle refusal.
+    let disabled = user_error(&anyhow::anyhow!("Sync is disabled"));
+    let named_disabled = directory.path().join("sync is disabled");
+    for (marker, expected) in [(false, &unverifiable), (true, &archive)] {
+        let vault = named_disabled.join(if marker { "archive" } else { "malformed" });
+        std::fs::create_dir_all(vault.join(DIRECTORY))?;
+        if marker {
+            std::fs::write(vault.join(ARCHIVE_MARKER), b"")?;
+        } else {
+            std::fs::write(vault.join(DIRECTORY).join(FILE), b"{not json")?;
+        }
+        let error = Lifecycle::check_ancestors(&vault)
+            .unwrap_err()
+            .context("refresh Sync");
+        assert_ne!(user_error(&error), disabled, "{error:#}");
+        assert_eq!(&user_error(&error), expected, "{error:#}");
+    }
     Ok(())
 }
 

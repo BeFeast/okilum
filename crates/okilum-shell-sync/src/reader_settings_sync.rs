@@ -1705,21 +1705,24 @@ fn user_error(error: &anyhow::Error) -> String {
     if error.is::<linux_runtime::UnreachableManaged>() {
         return linux_runtime::UNREACHABLE_MANAGED.into();
     }
-    let text = format!("{error:#}").to_lowercase();
     // #3764: the vault's own lifecycle refuses the change, not the connection.
-    // One error in the chain must start with the refusal, so a folder name in
-    // the reported path cannot select the other message.
+    // One error in the chain must start with the refusal. These exact checks
+    // come before every whole-chain substring check below, so a folder name in
+    // the reported path cannot select another message.
     let refused = |prefix: &str| {
         error
             .chain()
             .any(|cause| cause.to_string().starts_with(prefix))
     };
+    if refused(UNVERIFIABLE_REFUSAL) {
+        return "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into();
+    }
+    if refused(ARCHIVE_REFUSAL) {
+        return "This vault is a read-only archive and cannot be modified by Sync.".into();
+    }
+    let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
         "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
-    } else if refused(UNVERIFIABLE_REFUSAL) {
-        "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into()
-    } else if refused(ARCHIVE_REFUSAL) {
-        "This vault is a read-only archive and cannot be modified by Sync.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")
