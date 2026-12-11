@@ -146,13 +146,20 @@ impl Portfolio {
             // of the folder (or its nearest existing ancestor) up to the vault
             // root, along the declared path and, when it resolves through a
             // symlink, along the real folder inside the vault as well.
+            // The real folder's own vault-relative path counts as well, so a
+            // symlink cannot hide a scratch folder behind a plain name.
             goal.scratch = relative.is_some_and(|relative| {
                 scratch_path(&relative.to_string_lossy())
                     || normal
                         .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
-            }) || real
-                .as_deref()
-                .is_some_and(|folder| archived_in_vault(folder, root));
+            }) || real.as_deref().is_some_and(|folder| {
+                scratch_path(
+                    &folder
+                        .strip_prefix(root)
+                        .unwrap_or(folder)
+                        .to_string_lossy(),
+                ) || archived_in_vault(folder, root)
+            });
             goal.vault = real
                 .as_deref()
                 .map(|folder| vault.join(folder.strip_prefix(root).expect("checked above")));
@@ -264,9 +271,10 @@ impl Portfolio {
     /// Rule A4: the goals without a `t3` list whose canonical folder contains
     /// the canonical workspace of a row from this machine, with no scratch or
     /// archived folder in between. `local_workspace` is set only for such
-    /// rows; a linked row never matches here.
+    /// rows; a linked row never matches here. This reads no file: the
+    /// evidence was gathered with the snapshot, off the UI thread.
     fn containing(&self, entry: &T3Entry, local_environment: Option<&str>) -> Vec<&str> {
-        let Some(workspace) = entry.local_workspace.as_deref() else {
+        let Some(workspace) = entry.local_workspace.as_ref() else {
             return Vec::new();
         };
         if entry.archived || entry.peer.is_some() {
@@ -283,10 +291,11 @@ impl Portfolio {
                         .as_deref()
                         .is_none_or(|env| Some(env) == local_environment)
                     && goal.real.as_deref().is_some_and(|folder| {
-                        workspace.strip_prefix(folder).is_ok_and(|inner| {
-                            !scratch_path(&inner.to_string_lossy())
-                                && !archived_in_vault(workspace, folder)
-                        })
+                        workspace.path.starts_with(folder)
+                            && !workspace
+                                .excluded
+                                .iter()
+                                .any(|excluded| excluded.starts_with(folder))
                     })
             })
             .map(|(key, _)| key.as_str())
@@ -383,6 +392,52 @@ pub fn archived_workspace(root: &str, vault: Option<&catalog::ProjectVault>) -> 
             .is_some_and(|vault| archived_in_vault(&vault.folder, &vault.root))
 }
 
+/// Rule A4 evidence for a workspace on this machine, read off the UI thread
+/// with the picker snapshot and shared by the picker and Manager resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalWorkspace {
+    /// The canonical workspace directory, inside the canonical vault.
+    pub path: PathBuf,
+    /// `path` and its ancestors inside the vault that are scratch, archived
+    /// or read-only. A goal folder at or above one of them does not contain
+    /// the workspace.
+    pub excluded: Vec<PathBuf>,
+}
+
+impl LocalWorkspace {
+    /// The evidence for `workspace_root` now. `previous` is the evidence of
+    /// an earlier snapshot of the same row: kept only while the workspace
+    /// still resolves to the same directory, so a removed workspace or a
+    /// symlink retargeted elsewhere drops its binding on the next snapshot.
+    /// `None` for a relative, missing or out-of-vault workspace.
+    pub fn read(workspace_root: &str, vault: &Path, previous: Option<Self>) -> Option<Self> {
+        let path = Path::new(workspace_root)
+            .is_absolute()
+            .then(|| Path::new(workspace_root).canonicalize().ok())
+            .flatten()
+            .filter(|path| path.is_dir())?;
+        if let Some(previous) = previous.filter(|previous| previous.path == path) {
+            return Some(previous);
+        }
+        let root = vault.canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        let excluded = path
+            .ancestors()
+            .take_while(|parent| parent.starts_with(&root))
+            .filter(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| scratch_path(&name.to_string_lossy()))
+                    || archived_folder(parent)
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        Some(Self { path, excluded })
+    }
+}
+
 fn scratch_path(path: &str) -> bool {
     path.split(['/', '\\'])
         .any(|part| part == "qa-evidence" || part.starts_with("fixture-"))
@@ -394,12 +449,15 @@ fn archived_in_vault(folder: &Path, root: &Path) -> bool {
     folder
         .ancestors()
         .take_while(|parent| parent.starts_with(root))
-        .any(|parent| {
-            Lifecycle::load(parent) == Lifecycle::Archive
-                || vault_descriptor::read(parent).is_some_and(|value| {
-                    value["read_only"].as_bool() == Some(true)
-                        || value["lifecycle"]["state"].as_str() == Some("read_only")
-                })
+        .any(archived_folder)
+}
+
+/// Whether `folder` itself is archived or read-only.
+fn archived_folder(folder: &Path) -> bool {
+    Lifecycle::load(folder) == Lifecycle::Archive
+        || vault_descriptor::read(folder).is_some_and(|value| {
+            value["read_only"].as_bool() == Some(true)
+                || value["lifecycle"]["state"].as_str() == Some("read_only")
         })
 }
 

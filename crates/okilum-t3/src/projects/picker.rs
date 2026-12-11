@@ -205,11 +205,11 @@ pub struct T3Entry {
     pub vault_name: Option<String>,
     pub linked_vault_issue: Option<catalog::LinkedVaultIssue>,
     pub workspace_root: Option<String>,
-    /// The canonical workspace directory, only for a row from a T3 server on
-    /// this machine (a loopback primary connection) whose workspace exists
-    /// here. Direct remote and linked rows leave it empty. Only automatic
+    /// The canonical workspace directory and its lifecycle evidence, only
+    /// for a row from a T3 server on this machine (a loopback primary
+    /// connection) whose workspace exists inside this vault. Direct remote and linked rows leave it empty. Only automatic
     /// portfolio matching reads it (rule A4, #3593).
-    pub local_workspace: Option<PathBuf>,
+    pub local_workspace: Option<super::portfolio::LocalWorkspace>,
     /// The portfolio cadence; `None` when the open vault has no portfolio.
     pub cadence: Option<Cadence>,
     /// A scratch workspace or one in an archived or read-only vault.

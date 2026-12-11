@@ -1000,12 +1000,14 @@ async fn make_snapshot_cached(
             let works = projects
                 .into_iter()
                 .map(|row| {
-                    let work = match cache.rows.remove(&row.id) {
-                        Some((cached, work)) if cached == row => work,
-                        _ => {
-                            path_work(&vault, &cache.known_vaults, alias.as_deref(), &origin, &row)
-                        }
-                    };
+                    let work = reuse_or_redo(
+                        cache.rows.remove(&row.id),
+                        &vault,
+                        &cache.known_vaults,
+                        alias.as_deref(),
+                        &origin,
+                        &row,
+                    );
                     rows.insert(row.id.clone(), (row, work.clone()));
                     work
                 })
@@ -1045,6 +1047,40 @@ async fn make_snapshot_cached(
     }
 }
 
+/// The path work for `row`: the cached work while the row is unchanged, with
+/// its rule A4 workspace evidence checked against the file system again, so
+/// a workspace removed or retargeted since stops matching at once.
+fn reuse_or_redo(
+    cached: Option<(okilum_t3::Project, PathWork)>,
+    vault: &Path,
+    known_vaults: &[PathBuf],
+    alias: Option<&str>,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+) -> PathWork {
+    match cached {
+        Some((cached, mut work)) if &cached == row => {
+            work.entry.local_workspace =
+                local_workspace(vault, origin, row, work.entry.local_workspace.take());
+            work
+        }
+        _ => path_work(vault, known_vaults, alias, origin, row),
+    }
+}
+
+/// Rule A4 evidence: only a workspace on this machine, canonical, so a
+/// symlink counts where its files live (`docs/projects-picker-fallback.md`).
+fn local_workspace(
+    vault: &Path,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+    previous: Option<portfolio::LocalWorkspace>,
+) -> Option<portfolio::LocalWorkspace> {
+    matches!(origin, RowOrigin::Primary { this_machine: true })
+        .then(|| portfolio::LocalWorkspace::read(&row.workspace_root, vault, previous))
+        .flatten()
+}
+
 /// The file-system work for one T3 project row; see [`PathCache`].
 fn path_work(
     vault: &Path,
@@ -1063,16 +1099,8 @@ fn path_work(
         }
     };
     let archived = portfolio::archived_workspace(&row.workspace_root, resolved.as_ref());
-    // Rule A4 evidence: only a workspace on this machine, canonical, so a
-    // symlink counts where its files live. Display above and below stays the
-    // same for every origin.
-    let local_workspace = match origin {
-        RowOrigin::Primary { this_machine: true } => Some(Path::new(&row.workspace_root))
-            .filter(|path| path.is_absolute())
-            .and_then(|path| path.canonicalize().ok())
-            .filter(|path| path.is_dir()),
-        _ => None,
-    };
+    // Display above and below stays the same for every origin.
+    let local_workspace = local_workspace(vault, origin, row, None);
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());

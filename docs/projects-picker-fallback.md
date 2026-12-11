@@ -48,7 +48,9 @@ A workspace `W` (canonical) binds to goal `G` when all of these hold:
    other workspaces.
 3. `G` is not scratch or archived (C1), its folder exists inside the vault
    (C4), and its `env:` (if set) is the primary connection's environment
-   (C3).
+   (C3). Scratch names are checked on the declared `vault:` path and on the
+   canonical folder's path inside the vault, so a plain-named symlink to a
+   `qa-evidence` folder is still scratch.
 4. `W` equals `G`'s canonical folder or lies inside it, compared by whole
    path components. The goal folder is the one its `vault:` resolves to,
    through symlinks.
@@ -56,6 +58,21 @@ A workspace `W` (canonical) binds to goal `G` when all of these hold:
    `fixture-*`, and no folder is archived or read-only.
 6. No other goal satisfies 2–5 for `W`. Nested goal folders therefore leave
    the workspace unbound.
+
+## When the evidence is read
+
+The picker reads the workspace evidence in its background snapshot work,
+never on the UI thread: the canonical workspace path and, for every folder
+from the workspace up to the vault root, whether it is scratch, archived or
+read-only. Projection and Manager resolution compare that evidence with the
+goal folders resolved when the portfolio was loaded (also in the background)
+and read no file. Both therefore see the same binding.
+
+An unchanged T3 row reuses its cached path work for up to 30 seconds, but
+the workspace path is resolved again on every snapshot. When the directory
+is gone, or it now resolves elsewhere (a retargeted symlink), the cached
+evidence is dropped or rebuilt before matching. A lifecycle change on an
+unchanged path is seen when the cache expires, as for the `archived` flag.
 
 Several workspaces can bind to one goal, as several explicit IDs can (A1).
 A bound workspace keeps its own vault folder (B1); it always has one, since
@@ -68,7 +85,9 @@ it lies inside the vault.
 | Two goal folders contain the workspace (nested goals) | Tie (6) |
 | The workspace is a symlink inside a goal folder pointing outside the vault | The canonical path is outside every goal (4) |
 | The workspace lies under `qa-evidence`, `fixture-*` or an archived folder inside the goal | Scratch or archived (5, C2) |
-| The workspace directory is missing on this machine | No canonical path |
+| The workspace directory is missing on this machine, also when it was removed after an earlier snapshot | No canonical path |
+| The workspace symlink was retargeted outside the vault after an earlier snapshot | Resolved again on every snapshot (4) |
+| The goal's `vault:` is a symlink to a `qa-evidence` or `fixture-*` folder | Scratch by its canonical path (C1) |
 | The goal folder is missing, unsynced, scratch or archived | C1, C4 |
 | The goal lists other T3 IDs | Explicit goal (2) |
 | The goal's `env:` names another environment | C3 |
