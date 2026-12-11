@@ -368,6 +368,12 @@ pub trait Host: Sized + 'static {
         window: &mut Window,
         cx: &mut Context<Self>,
     );
+    fn dashboard_note_preview(
+        &self,
+        row: gpui::Stateful<gpui::Div>,
+        path: &str,
+        label: String,
+    ) -> gpui::AnyElement;
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>);
     fn open_dashboard_note_at_top(
         &mut self,

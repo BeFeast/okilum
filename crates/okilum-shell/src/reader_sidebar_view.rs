@@ -1928,7 +1928,18 @@ impl Reader {
                             if !directory {
                                 let file_entity = entity.clone();
                                 let file_rel = row.path.clone();
-                                return d
+                                let preview = reader_title_nav::Entry {
+                                    path: file_rel.clone(),
+                                    label: row.label.clone(),
+                                    ..Default::default()
+                                };
+                                return div()
+                                    .id(("tree-file-hover", ix))
+                                    .w_full()
+                                    .child(
+                                        reader_recent::list_hover(d, &rules_root, preview)
+                                            .segment(ix),
+                                    )
                                     .context_menu(move |menu, window, cx| {
                                         let Some(view) = file_entity.upgrade() else {
                                             return menu;

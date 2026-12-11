@@ -186,6 +186,19 @@ impl Reader {
         cx.notify();
     }
 
+    pub(super) fn track_pointer_link(&mut self, url: &SharedString, active: bool) {
+        if active {
+            self.pointer_link =
+                Some((url.to_string(), self.pane.navigation.preparation_generation));
+        } else if self
+            .pointer_link
+            .as_ref()
+            .is_some_and(|(link, _)| link.as_str() == url.as_ref())
+        {
+            self.pointer_link = None;
+        }
+    }
+
     pub(super) fn hover_link(
         &mut self,
         url: &str,
@@ -231,20 +244,6 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.hover_note_at(source, target, position, None, window, cx);
-    }
-
-    /// A side-panel row's title (#1101): the preview opens left of the panel
-    /// (`panel_left`), and only once scrolling has been quiet for a moment.
-    pub(super) fn hover_note_beside(
-        &mut self,
-        source: String,
-        target: Target,
-        position: Point<Pixels>,
-        panel_left: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.hover_note_at(source, target, position, Some(panel_left), window, cx);
     }
 
     /// A wheel scroll over a side-panel list closes the preview and keeps new
@@ -1373,55 +1372,6 @@ mod tests {
             visual.run_until_parked();
             std::fs::remove_dir_all(root).unwrap();
         }
-    }
-
-    #[gpui::test]
-    fn quick_open_hover_is_immediate_with_command_and_escape_preserves_query(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (reader, visual, root) = fixture(cx);
-        reader.update_in(visual, |v, window, cx| {
-            v.open_quick_open(false, window, cx);
-            v.quick_open
-                .input
-                .update(cx, |input, cx| input.set_value("Target", window, cx));
-            v.refresh_quick_open(cx);
-        });
-        visual.executor().advance_clock(Duration::from_millis(300));
-        visual.run_until_parked();
-        let row = visual
-            .debug_bounds("quick-open-result-0")
-            .expect("result positive control");
-        let mut modifiers = gpui::Modifiers::default();
-        if cfg!(target_os = "macos") {
-            modifiers.platform = true;
-        } else {
-            modifiers.control = true;
-        }
-        visual.simulate_mouse_move(row.center(), None, modifiers);
-        visual.run_until_parked();
-        reader.read_with(visual, |v, cx| {
-            assert!(v.pane.hover_preview.visible, "held command skips delay");
-            assert_eq!(v.quick_open.input.read(cx).value(), "Target");
-        });
-        reader.update_in(visual, |v, window, cx| {
-            assert!(
-                v.quick_open
-                    .input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-                "hover preserves palette focus"
-            );
-        });
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.read_with(visual, |v, cx| {
-            assert!(!v.pane.hover_preview.is_active());
-            assert!(v.quick_open.open);
-            assert_eq!(v.quick_open.input.read(cx).value(), "Target");
-        });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui::test]

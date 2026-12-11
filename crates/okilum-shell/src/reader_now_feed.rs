@@ -628,6 +628,16 @@ impl Reader {
                 this.activate_feed_item(&open, window, cx);
             }),
             cx,
+            |row| match &item.open {
+                FeedOpen::Note(path) => reader_recent::list_hover(
+                    row,
+                    &self.vault_root,
+                    self.list_preview_entry(path, self.note_label(path)),
+                )
+                .segment(child_index)
+                .into_any_element(),
+                FeedOpen::Live(_) => row.into_any_element(),
+            },
         )
     }
 

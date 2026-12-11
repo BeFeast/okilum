@@ -511,7 +511,8 @@ impl Reader {
                 format!(" · {status}")
             }
         );
-        h_flex()
+        let preview = self.list_preview_entry(&open, activity.unit.title.clone());
+        let row = h_flex()
             .id(SharedString::from(format!(
                 "now-project-{}",
                 activity.unit.path
@@ -581,8 +582,8 @@ impl Reader {
                         this.open_note(&open, None, window, cx);
                     }
                 });
-            })
-            .into_any_element()
+            });
+        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
     }
 
     fn now_note_row(
@@ -598,7 +599,9 @@ impl Reader {
         let selected = path == self.pane.current_rel;
         let tooltip = location(path);
         let path = path.to_owned();
-        v_flex()
+        let mut preview = self.list_preview_entry(&path, title.clone());
+        preview.folder = self.tree.is_directory(&path);
+        let row = v_flex()
             .id(SharedString::from(format!("now-note-{path}")))
             .w_full()
             .min_w_0()
@@ -655,8 +658,8 @@ impl Reader {
                         this.open_note(&path, None, window, cx);
                     }
                 });
-            })
-            .into_any_element()
+            });
+        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
     }
 
     pub(super) fn now_tree_footer(
