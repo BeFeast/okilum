@@ -169,6 +169,7 @@ pub(super) fn link_presentation(
         || okilum_shell_text::reader_link_card::wants_card(url, states)
     {
         presentation.tooltip = None;
+        presentation.suppress_tooltip = true;
     }
     presentation
 }
