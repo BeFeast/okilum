@@ -440,7 +440,8 @@ impl FileEditor {
         if !Self::has_unsaved_draft(path, state)? {
             return Ok(None);
         }
-        let key = Self::journal_key(path)?;
+        let path = Self::recovery_path(path)?;
+        let key = Self::resolved_journal_key(&path);
         let draft: Draft = serde_json::from_slice(&fs::read(state.join(format!("{key}.json")))?)?;
         Ok(Some(draft.text.to_string()))
     }
@@ -758,6 +759,7 @@ impl FileEditor {
                 crate::note_symlink::LinkKind::Outside if owned => {
                     bail!(crate::note_symlink::OUTSIDE_UNAVAILABLE)
                 }
+                _ if owned => bail!(crate::note_symlink::UNAVAILABLE),
                 _ => return Self::open_vault_symlink_read_only(&root, &note, state),
             }
         }
@@ -1064,7 +1066,7 @@ impl FileEditor {
     fn publish_name(&self) -> &std::ffi::OsStr {
         self.publish_path
             .file_name()
-            .unwrap_or_else(|| self.publish_name())
+            .unwrap_or_else(|| self.draft.path.file_name().unwrap())
     }
     fn publish_parent(&self) -> &Path {
         self.publish_path
@@ -4232,6 +4234,84 @@ mod link_publication_tests {
                 .unwrap()
                 .file_type()
                 .is_symlink()
+        );
+    }
+
+    #[test]
+    fn publish_name_falls_back_to_draft_path_without_recursing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("Real.md");
+        fs::write(&real, "original\n").unwrap();
+        let state = temp.path().join("state");
+        let mut editor = FileEditor::open_in_vault(&root, &real, &state).unwrap();
+        editor.publish_path = PathBuf::new();
+        assert_eq!(editor.publish_name(), std::ffi::OsStr::new("Real.md"));
+    }
+
+    #[test]
+    fn alias_unsaved_draft_text_matches_has_unsaved_draft() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("Real.md");
+        fs::write(&real, "original\n").unwrap();
+        let link = root.join("Linked.md");
+        symlink(&real, &link).unwrap();
+        let state = temp.path().join("state");
+        let mut editor = FileEditor::open_in_vault(&root, &link, &state).unwrap();
+        editor.set_text("unsaved alias edit\n".into()).unwrap();
+        drop(editor);
+
+        assert!(FileEditor::has_unsaved_draft(&link, &state).unwrap());
+        assert_eq!(
+            FileEditor::unsaved_draft_text(&link, &state)
+                .unwrap()
+                .as_deref(),
+            Some("unsaved alias edit\n")
+        );
+        assert!(!FileEditor::has_unsaved_draft(&real, &state).unwrap());
+        assert_eq!(FileEditor::unsaved_draft_text(&real, &state).unwrap(), None);
+    }
+
+    #[test]
+    fn owned_open_refuses_unavailable_and_directory_symlinks_explicitly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = temp.path().join("state");
+
+        let dangling = root.join("Dangling.md");
+        symlink(root.join("Missing.md"), &dangling).unwrap();
+        let Err(error) = FileEditor::open_in_vault(&root, &dangling, &state) else {
+            panic!("owned open must refuse a dangling symlink");
+        };
+        assert_eq!(
+            crate::note_symlink::unavailable_reason(&error),
+            None,
+            "owned open must bail directly instead of falling through to read-only open: {error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::UNAVAILABLE),
+            "{error:#}"
+        );
+
+        let folder = root.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let dir_link = root.join("DirLink.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &dir_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&folder, &dir_link).unwrap();
+        let Err(error) = FileEditor::open_in_vault(&root, &dir_link, &state) else {
+            panic!("owned open must refuse a directory symlink");
+        };
+        assert_eq!(
+            crate::note_symlink::unavailable_reason(&error),
+            None,
+            "owned open must bail directly instead of falling through to read-only open: {error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::UNAVAILABLE),
+            "{error:#}"
         );
     }
 }
