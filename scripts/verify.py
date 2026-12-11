@@ -1361,7 +1361,8 @@ def run_app(args, scenario, output, result):
             create_vault_text(config_home, {**spec, 'source': source})
         for key, value in scenario.get('env', {}).items():
             require(isinstance(value, str) and key.isidentifier(), f'Invalid env entry: {key}')
-            rig.env[key] = value
+            rig.env[key] = (value.replace('{scratch}', str(root))
+                            .replace('{companion}', str(companion or '')))
         proc = None
         t3 = None
         t3_opened_url = None
@@ -1618,7 +1619,9 @@ def run_app(args, scenario, output, result):
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
                             if 'type' in step:
-                                typed = step['type']
+                                typed = (step['type'].replace('{vault}', str(vault))
+                                         .replace('{companion}', str(companion or ''))
+                                         .replace('{scratch}', str(root)))
                                 if '{kibana_endpoint}' in typed:
                                     require('kibana_endpoint' in result, '{kibana_endpoint} needs a kibana fixture')
                                     typed = typed.replace('{kibana_endpoint}', result['kibana_endpoint'])

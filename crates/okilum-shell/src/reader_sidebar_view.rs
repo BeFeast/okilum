@@ -1473,6 +1473,10 @@ impl Reader {
                                     reader_settings::show_sync(window, cx);
                                 })),
                         )
+                        .child(okilum_shell_kit::local_copy_dialog::offer_button(
+                            self.vault_root.clone(),
+                            crate::reader_untitled::home(),
+                        ))
                         .child(
                             Button::new("network-sync-dismiss")
                                 .small()

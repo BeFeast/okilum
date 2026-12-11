@@ -22,6 +22,7 @@ pub mod draft_types;
 pub mod file_glyph;
 pub mod font_role;
 pub mod layout_search;
+pub mod local_copy_dialog;
 pub mod lucide;
 #[cfg(target_os = "macos")]
 pub mod macos_cli;

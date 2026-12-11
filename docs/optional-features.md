@@ -111,3 +111,23 @@ mount detection. Either response is saved for that vault in application sidebar 
 “Set up Sync” opens the existing Sync settings entry and gives it the same
 first-use consent as choosing Sync from the Settings sidebar. The user still
 chooses whether to pair and which vaults to share in the existing setup.
+
+### Local destination for the copy (#3551)
+
+“Choose folder…” in the same offer opens “Local copy of this vault”. The
+person names a folder on this computer (default `~/Okilum/<vault folder>`;
+`~` is expanded). Okilum checks it off the UI thread as it is typed, with the
+rules in `okilum_core::local_copy`, and refuses:
+
+- a path that is not absolute, or `..` below its existing part;
+- the vault itself, a folder inside it (also through a symlink), or a folder
+  that contains it;
+- a folder on a network share or remote FUSE mount (the same detection the
+  Reader uses for network vaults);
+- a file, or an existing folder holding anything other than `.DS_Store`,
+  `Thumbs.db` or `desktop.ini`, since it may contain the person's files.
+
+An accepted folder enables Review, which shows “Copy from” and “Copy to”.
+This step is read-only: it never creates the folder or copies a note, and
+the offer stays until it is answered. The copy itself (#3552) must run the
+same check again right before writing.
