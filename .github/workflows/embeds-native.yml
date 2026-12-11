@@ -116,7 +116,7 @@ jobs:
           name: embeds-native-${{ runner.os }}
           path: ${{ runner.temp }}/embed-native-app.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:

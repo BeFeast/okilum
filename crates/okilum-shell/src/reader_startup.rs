@@ -101,12 +101,14 @@ pub(crate) struct Preloaded {
     directory: Option<PathBuf>,
     restorable: Vec<(super::reader_open_windows::Window, bool)>,
     first_resolved: Option<anyhow::Result<Opts>>,
-    names: Vec<(PathBuf, String)>,
     sync_names: Vec<(PathBuf, String)>,
     fallback: Option<FallbackData>,
 }
 
 fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
+    if let Ok(directory) = &directory {
+        reader_recent_vaults::prune_user_history(directory);
+    }
     let history = history(directory);
     let listing = history
         .as_ref()
@@ -172,22 +174,19 @@ fn load_startup_data(
     let directory = directory
         .map(Ok)
         .unwrap_or_else(reader_history::state_directory);
-    // #3208: the user's own history drops folders nobody chose as a vault.
-    if let Ok(dir) = &directory {
-        if reader_recent_vaults::users_history(dir) {
-            if let Err(error) =
-                reader_recent_vaults::prune(dir, reader_recent_vaults::Places::current())
-            {
-                diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
-            }
-        }
-    }
+    let selection_phase = diagnostics
+        .as_ref()
+        .map(|trace| trace.phase("startup_saved_window_selection"));
     let restorable = directory
         .as_deref()
         .map(|dir| restorable_windows(dir, super::reader_open_windows::load_session_windows(dir)))
         .unwrap_or_default();
+    drop(selection_phase);
     let first_resolved = resolve_base.and_then(|mut base| {
         let ((root, note), single_file) = restorable.last()?.clone();
+        let _phase = diagnostics
+            .as_ref()
+            .map(|trace| trace.phase("startup_saved_front_validation"));
         if let Ok(dir) = &directory {
             base.session_directory = Some(dir.clone());
         }
@@ -209,17 +208,10 @@ fn load_startup_data(
             directory: None,
             restorable,
             first_resolved,
-            names: Vec::new(),
             sync_names: Vec::new(),
             fallback: Some(load_fallback_data(directory)),
         };
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let names = restorable
-        .iter()
-        .filter(|((r, _), _)| seen.insert(r.clone()))
-        .filter_map(|((r, _), _)| super::vault_name::read(r).map(|n| (r.clone(), n)))
-        .collect();
     let sync_names = directory
         .as_deref()
         .map(super::vault_name::read_sync_names)
@@ -228,7 +220,6 @@ fn load_startup_data(
         directory: directory.ok(),
         restorable,
         first_resolved,
-        names,
         sync_names,
         fallback: None,
     }
@@ -284,10 +275,9 @@ pub(crate) fn launch_with_preloaded(
             }
         };
         if !preloaded.restorable.is_empty() {
-            let (names, sync_names) = (preloaded.names, preloaded.sync_names);
+            let sync_names = preloaded.sync_names;
             let (restorable, first_resolved) = (preloaded.restorable, preloaded.first_resolved);
             let restored = cx.update(|cx| {
-                super::vault_name::remember(names, cx);
                 super::vault_name::remember_sync(sync_names, cx);
                 if cx.global::<Startup>().superseded {
                     return None;
@@ -306,6 +296,11 @@ pub(crate) fn launch_with_preloaded(
                 return;
             };
             if restoring.await {
+                if let Some(directory) = preloaded.directory {
+                    cx.background_executor()
+                        .spawn(async move { reader_recent_vaults::prune_user_history(&directory) })
+                        .detach();
+                }
                 return;
             }
             // No saved window could be opened: try the default, then the
@@ -504,7 +499,7 @@ fn restorable_windows(
             paths.entry(root.clone()).or_default().push(note.clone());
         }
     }
-    let roots = reader_path_moves::known_roots(Some(directory));
+    let roots = reader_path_moves::known_roots(Some(directory), true);
     let cutovers: std::collections::BTreeMap<_, _> = paths
         .keys()
         .filter_map(|root| {
@@ -517,7 +512,9 @@ fn restorable_windows(
     let plans: std::collections::BTreeMap<_, _> = paths
         .into_iter()
         .map(|(root, saved)| {
-            let plan = reader_path_moves::resolve(&root, Some(directory), saved, None);
+            let plan = okilum_shell_kit::reader_sidebar::moves::resolve_startup_selection(
+                &root, directory, saved,
+            );
             (root, plan)
         })
         .collect();
@@ -2236,6 +2233,9 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir(&vault).unwrap();
         std::fs::write(vault.join("a.md"), "# Hello\n").unwrap();
+        let descriptor = okilum_core::vault_descriptor::path(&vault);
+        std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        std::fs::write(descriptor, r#"{"name":"Saved vault"}"#).unwrap();
         std::fs::write(
             state.join("open-windows.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -2271,6 +2271,7 @@ mod tests {
         });
         cx.run_until_parked();
         let opened: Vec<_> = cx.update(|cx| {
+            assert_eq!(super::super::vault_name::shown(&vault, cx), "Saved vault");
             reader_open::readers(cx)
                 .into_iter()
                 .map(|r| r.read(cx).vault_root.clone())

@@ -23,6 +23,9 @@ immediately, with a shared five-minute automatic-check throttle. Off disables
 both native scheduling and the shared automatic gate; explicit checks still
 work. No checks create Sparkle windows. See [update modes](update-modes.md).
 
+At launch, Okilum starts Sparkle on the main queue after the first window
+frame. Focus and activation after that point obey the usual update mode and
+throttle. Explicit Restart still restores windows from the saved handoff.
 
 ## How a build is released
 

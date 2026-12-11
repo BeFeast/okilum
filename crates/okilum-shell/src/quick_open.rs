@@ -939,35 +939,9 @@ impl Reader {
             };
             let entity = entity.clone();
             let root = root.clone();
-            let hover_entity = entity.clone();
-            let hover_path = hit.path.clone();
-            let hover_root = root.clone();
-            v_flex()
+            let entry = self.list_preview_entry(&hit.path, hit.title.clone());
+            let row = v_flex()
                 .id(("quick-open-result", row))
-                .on_hover(move |active, window, cx| {
-                    let _ = hover_entity.update(cx, |this, cx| {
-                        let key = format!("quick:{generation}:{hover_path}");
-                        if *active
-                            && this.quick_open.open
-                            && this.quick_open.generation == generation
-                            && this.vault_root == hover_root
-                            && this.watcher_generation == inventory
-                        {
-                            this.hover_note(
-                                key,
-                                reader_hover::Target {
-                                    path: hover_path.clone(),
-                                    heading: None,
-                                },
-                                window.mouse_position(),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.leave_hover(&key, cx);
-                        }
-                    });
-                })
                 .debug_selector(move || format!("quick-open-result-{row}"))
                 .cursor_pointer()
                 .hover(|row| row.bg(selected_bg))
@@ -1065,7 +1039,9 @@ impl Reader {
                         }
                         row_el
                     },
-                )
+                );
+            reader_recent::list_hover(row, &self.vault_root, entry)
+                .escape_dismissible(&self.preview_escape)
                 .into_any_element()
         };
         // A Pinned, Recent or Projects row: opens through `open_palette_item`.
@@ -1105,7 +1081,12 @@ impl Reader {
                 Line::Hint(text) => render_hint_line(text.clone(), muted),
                 Line::Item(ix) => match &items[*ix].1 {
                     PaletteItem::File(row) => file_row(*ix, *row),
-                    PaletteItem::Note(entry) => render_note_row(section_row(*ix), entry, muted),
+                    PaletteItem::Note(entry) => reader_recent::list_hover(
+                        render_note_row(section_row(*ix), entry, muted),
+                        &self.vault_root,
+                        entry.clone(),
+                    )
+                    .into_any_element(),
                     PaletteItem::Project(project) => {
                         let active =
                             active_project.is_some() && active_project == project.key.t3_id;

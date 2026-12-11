@@ -6583,6 +6583,7 @@ dependencies = [
  "okilum-safe-write",
  "okilum-shell-brain",
  "okilum-shell-editor",
+ "okilum-shell-feedback",
  "okilum-shell-kit",
  "okilum-shell-logs",
  "okilum-shell-platform",
@@ -6670,6 +6671,17 @@ version = "0.1.0"
 dependencies = [
  "okilum-core",
  "unicode-width",
+]
+
+[[package]]
+name = "okilum-shell-feedback"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

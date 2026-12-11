@@ -200,7 +200,7 @@ fn with_startup_window(cx: &App, confirm: impl FnOnce()) {
     }
 }
 
-/// Start Sparkle before the menus are built, so they reflect its availability.
+/// Attach updater actions and observers before opening any windows.
 pub(crate) fn install(_cx: &mut App, _attempt: Option<String>) {
     restart_feedback::install(_cx);
     crate::reader_settings::install(_cx);
@@ -271,7 +271,19 @@ pub(crate) fn install(_cx: &mut App, _attempt: Option<String>) {
     .detach();
     #[cfg(target_os = "macos")]
     {
-        macos::start();
+        start_macos_after_first_frame(_cx, |cx| {
+            let phase = crate::reader_diagnostics::trace(cx)
+                .map(|trace| trace.phase("macos_updater_start"));
+            macos::start();
+            drop(phase);
+            crate::set_startup_menus(cx);
+            // Activation may already have happened while Sparkle was unavailable.
+            // Keep the initial discovery on the same policy and throttle as focus.
+            if cx.active_window().is_some() {
+                run_check(Trigger::Focus);
+            }
+            cx.refresh_windows();
+        });
         #[cfg(not(test))]
         macos::refresh_sync_helper(crate::reader_features::access(
             crate::reader_features::Feature::Sync,
@@ -287,6 +299,28 @@ pub(crate) fn install(_cx: &mut App, _attempt: Option<String>) {
             set_beta(!macos::beta(), cx);
         });
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn start_macos_after_first_frame(cx: &App, start: impl FnOnce(&mut App) + 'static) {
+    let (frame_ready, first_frame) = async_channel::bounded(1);
+    let windows = cx.observe_new::<gpui_component::Root>(move |_, window, _| {
+        if let Some(window) = window {
+            let frame_ready = frame_ready.clone();
+            window.on_next_frame(move |_, _| {
+                let _ = frame_ready.try_send(());
+            });
+        }
+    });
+    // GPUI runs on_next_frame callbacks before presenting the frame. Start on
+    // the main executor after the frame callback has returned to the run loop.
+    cx.spawn(async move |cx| {
+        if first_frame.recv().await.is_ok() {
+            drop(windows);
+            cx.update(start);
+        }
+    })
+    .detach();
 }
 
 /// Availability reflects the packaged updater, not merely the operating system.
@@ -612,6 +646,45 @@ mod tests {
                 .size_full()
                 .children(Root::render_notification_layer(window, cx))
         }
+    }
+
+    #[gpui::test]
+    fn macos_updater_waits_for_a_window_frame_and_starts_once(cx: &mut TestAppContext) {
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            crate::test_init(cx);
+            let starts = starts.clone();
+            start_macos_after_first_frame(cx, move |_| starts.set(starts.get() + 1));
+        });
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(starts.get(), 0, "launch without a window started Sparkle");
+
+        let (_, first) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        let mut first = first.clone();
+        let (_, second) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        first.run_until_parked();
+        assert_eq!(starts.get(), 0, "window construction started Sparkle");
+
+        first.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            assert_eq!(starts.get(), 0, "Sparkle ran inside the frame callback");
+        });
+        second.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        first.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            1,
+            "first frame must start Sparkle exactly once"
+        );
     }
 
     #[gpui::test]

@@ -207,7 +207,7 @@ pub(super) fn cards<H: Host>(
         group
             .waiting
             .extend(blocks.reviews.iter().enumerate().map(|(index, note)| {
-                review_row::<H>(index, &note.title, &note.path, cx).into_any_element()
+                review_row(host, index, &note.title, &note.path, cx).into_any_element()
             }));
     }
     let mut groups: Vec<_> = groups.into_iter().collect();

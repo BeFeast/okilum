@@ -13,7 +13,12 @@ use model::{Kind, Metadata, Receipt, Report};
 
 gpui::actions!(
     okilum_feedback,
-    [SendFeedback, CloseFeedback, SendSprintReport]
+    [
+        SendFeedback,
+        CloseFeedback,
+        SendSprintReport,
+        ExportFeedbackReport
+    ]
 );
 #[derive(Default)]
 struct Drafts(std::collections::HashMap<WindowId, Draft>);
@@ -26,6 +31,12 @@ impl Global for Drafts {}
 pub(crate) fn install(cx: &mut App) {
     cx.set_global(Drafts::default());
     cx.bind_keys([
+        #[cfg(debug_assertions)]
+        KeyBinding::new(
+            "secondary-shift-e",
+            ExportFeedbackReport,
+            Some("OkilumFeedback"),
+        ),
         KeyBinding::new("secondary-v", Paste, Some("OkilumFeedback")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("shift-insert", Paste, Some("OkilumFeedback")),
@@ -51,6 +62,30 @@ pub(crate) fn install(cx: &mut App) {
             let _ = handle.update(cx, |_, window, cx| show(window, cx));
         });
     });
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OKILUM_VERIFY_OPEN_FEEDBACK").is_some() {
+        cx.spawn(async move |cx| {
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let opened = cx.update(|cx| {
+                    let Some(handle) = cx.active_window() else {
+                        return false;
+                    };
+                    handle
+                        .update(cx, |_, window, cx| {
+                            show(window, cx);
+                        })
+                        .is_ok()
+                });
+                if opened {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }
 pub(crate) fn button(cx: &App) -> impl IntoElement {
     reader_icon_button(
@@ -221,6 +256,11 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         } else {
             cx.new(|cx| FeedbackView::new(meta, window, cx))
         };
+        if let Some(path) = okilum_shell_feedback::verify_attachment_path() {
+            if path.is_file() {
+                view.update(cx, |view, cx| view.attach_paths(std::slice::from_ref(&path), cx));
+            }
+        }
         view.update(cx, |view, _| {
             view.visible = true;
             view.capture_target = owner_window;
@@ -458,6 +498,8 @@ struct FeedbackView {
     limits_error: Option<String>,
     limit_inputs: Option<[Entity<InputState>; 6]>,
     preflight_error: Option<String>,
+    export_error: Option<String>,
+    export_note: Option<String>,
     sender_limits: Arc<std::sync::Mutex<model::Limits>>,
     _text: Subscription,
     _draft_checkpoint: Option<Task<()>>,
@@ -603,6 +645,8 @@ impl FeedbackView {
             limits_error,
             limit_inputs: None,
             preflight_error: None,
+            export_error: None,
+            export_note: None,
             sender_limits,
             _text: subscription,
             _draft_checkpoint: None,
@@ -1063,6 +1107,93 @@ impl FeedbackView {
         // Send cannot race an old upload or consume its completion.
         cx.notify();
     }
+    fn open_feedback_folder(&self, window: &mut Window, cx: &mut App) {
+        let root = match reader_layout::config_base()
+            .ok_or_else(|| anyhow::anyhow!("Feedback folder unavailable"))
+            .and_then(|base| okilum_shell_feedback::ensure_feedback_root(&base))
+        {
+            Ok(root) => root,
+            Err(error) => {
+                reader_toast::error(format!("{error:#}"), window, cx);
+                return;
+            }
+        };
+        reader_files::reveal(&root, window, cx);
+    }
+    fn export_report(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.export_error = None;
+        self.export_note = None;
+        let base = match reader_layout::config_base() {
+            Some(base) => base,
+            None => {
+                self.export_error =
+                    Some("Feedback export is unavailable. Check the app data directory.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let mut report = match self.report(cx) {
+            Ok(report) => report,
+            Err(error) => {
+                self.export_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if report.log.is_some() {
+            report = match sprint::enrich(report, self.log_path.as_deref()) {
+                Ok(report) => report,
+                Err(error) => {
+                    self.export_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+        }
+        let input = okilum_shell_feedback::BundleInput {
+            description: report.text,
+            kind: report.kind.wire(),
+            metadata: match serde_json::to_value(&report.meta) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.export_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            },
+            screenshot: report
+                .screenshot
+                .as_ref()
+                .map(|bytes| bytes.as_ref().clone()),
+            video_source: report.video.as_ref().map(|video| video.path.clone()),
+            video_name: report.video.as_ref().map(|video| video.name.clone()),
+            diagnostics_text: report.log,
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    okilum_shell_feedback::write_bundle(&base, &input).and_then(|result| {
+                        okilum_shell_feedback::write_verify_manifest(&result).map(|()| result)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(result) => this.export_note = Some(okilum_shell_feedback::export_note(&result)),
+                    Err(error) => {
+                        this.export_error =
+                            Some(format!("Couldn't export the report: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn copy(&mut self, cx: &mut Context<Self>) {
         match self.report(cx) {
             Ok(report) => cx.write_to_clipboard(ClipboardItem::new_string(report.copy_text())),
@@ -1372,6 +1503,9 @@ impl Render for FeedbackView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .capture_action(cx.listener(|this, _: &ExportFeedbackReport, _, cx| {
+                this.export_report(cx);
+            }))
             .capture_action(cx.listener(|this, _: &Paste, _, cx| {
                 if !this.paste_image(cx) {
                     cx.propagate();
@@ -1750,6 +1884,24 @@ impl Render for FeedbackView {
                     .child(error.clone()),
             );
         }
+        if let Some(error) = &self.export_error {
+            body = body.child(
+                div()
+                    .debug_selector(|| "feedback-export-error".into())
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child(error.clone()),
+            );
+        }
+        if let Some(note) = &self.export_note {
+            body = body.child(
+                div()
+                    .debug_selector(|| "feedback-export-note".into())
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child(note.clone()),
+            );
+        }
         let label = match self.state {
             SendState::Sending if self.video.is_some() => "Uploading video…",
             SendState::Sending => "Sending…",
@@ -1763,53 +1915,79 @@ impl Render for FeedbackView {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .justify_end()
+                    .justify_between()
                     .gap_2()
                     .child(
-                        Button::new("feedback-copy")
-                            .debug_selector(|| "feedback-copy".into())
-                            .ghost()
-                            .disabled(busy)
-                            .label("Copy report")
-                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("feedback-export-report")
+                                    .debug_selector(|| "feedback-export-report".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Export report…")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_report(cx))),
+                            )
+                            .child(
+                                Button::new("feedback-open-folder")
+                                    .debug_selector(|| "feedback-open-folder".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Open Feedback Folder")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_feedback_folder(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new("feedback-cancel")
-                            .debug_selector(|| "feedback-cancel".into())
-                            .ghost()
-                            .disabled(
-                                self.send_abort
-                                    .as_ref()
-                                    .is_some_and(|abort| abort.is_aborted()),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("feedback-copy")
+                                    .debug_selector(|| "feedback-copy".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Copy report")
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                             )
-                            .label(
-                                if self
-                                    .send_abort
-                                    .as_ref()
-                                    .is_some_and(|abort| abort.is_aborted())
-                                {
-                                    "Cancelling…"
-                                } else if matches!(self.state, SendState::Sending) {
-                                    "Cancel sending"
-                                } else {
-                                    "Cancel"
-                                },
+                            .child(
+                                Button::new("feedback-cancel")
+                                    .debug_selector(|| "feedback-cancel".into())
+                                    .ghost()
+                                    .disabled(
+                                        self.send_abort
+                                            .as_ref()
+                                            .is_some_and(|abort| abort.is_aborted()),
+                                    )
+                                    .label(
+                                        if self
+                                            .send_abort
+                                            .as_ref()
+                                            .is_some_and(|abort| abort.is_aborted())
+                                        {
+                                            "Cancelling…"
+                                        } else if matches!(self.state, SendState::Sending) {
+                                            "Cancel sending"
+                                        } else {
+                                            "Cancel"
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if matches!(this.state, SendState::Sending) {
+                                            this.cancel_send(cx);
+                                        } else {
+                                            window.dispatch_action(Box::new(CloseFeedback), cx);
+                                        }
+                                    })),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if matches!(this.state, SendState::Sending) {
-                                    this.cancel_send(cx);
-                                } else {
-                                    window.dispatch_action(Box::new(CloseFeedback), cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("feedback-send")
-                            .debug_selector(|| "feedback-send".into())
-                            .primary()
-                            .disabled(self.busy() || self.attaching)
-                            .label(label)
-                            .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                            .child(
+                                Button::new("feedback-send")
+                                    .debug_selector(|| "feedback-send".into())
+                                    .primary()
+                                    .disabled(self.busy() || self.attaching)
+                                    .label(label)
+                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                            ),
                     ),
             )
             .into_any_element()

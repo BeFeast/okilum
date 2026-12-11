@@ -104,6 +104,7 @@ pub(super) struct Surface {
     pub typed_navigation: reader_typed_view::Navigation,
     pub query_navigation: reader_view_query::Navigation,
     pub hover_preview: reader_hover::HoverPreview,
+    pub link_card: okilum_shell_text::reader_link_card::Hover,
 
     // Editor and recovery for this document. The handle is pane-owned; which
     // pane may edit a note is decided window-wide (stage 3, #773).
@@ -191,6 +192,7 @@ impl Surface {
             typed_navigation: Default::default(),
             query_navigation: Default::default(),
             hover_preview: Default::default(),
+            link_card: Default::default(),
             editing: None,
             recovery_offer: false,
             recovery_checked: false,
