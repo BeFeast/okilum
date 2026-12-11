@@ -27,7 +27,7 @@ def parse_build_info(stdout: str) -> Dict[str, str]:
     return info
 
 
-def parse_diagnostic_tail(lines: Iterable[str]) -> Dict[str, Any]:
+def parse_diagnostic_tail(lines: Iterable[str], *, fallback_to_reader: bool = True) -> Dict[str, Any]:
     """Extract startup timing metrics for the newest launch UUID in diagnostic JSONL.
 
     Reuses Okilum's native `reader-diagnostic.log` trace instrumentation:
@@ -101,7 +101,7 @@ def parse_diagnostic_tail(lines: Iterable[str]) -> Dict[str, Any]:
         if phase and elapsed_f is not None and phase not in phases:
             phases[phase] = round(elapsed_f, 2)
 
-    if first_frame_ms is None and reader_first_paint_ms is not None:
+    if first_frame_ms is None and fallback_to_reader:
         first_frame_ms = reader_first_paint_ms
 
     note_visible_ms = document_first_paint_ms
