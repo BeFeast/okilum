@@ -13,7 +13,7 @@ use std::{
 const GOALS: &str = "state/dev/portfolio/goals.yaml";
 const FOLDER_PREFIX: &str = "portfolio-folder/";
 mod binding;
-pub use binding::ManagerBindingEdit;
+pub use binding::{ManagerBindingEdit, RetainedCreationScopeChanged, RetainedManagerCreation};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
