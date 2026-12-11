@@ -152,6 +152,48 @@ class TestDraftsOcrValidation(unittest.TestCase):
         self.assertIn("0 entries", verdict["reason"])
 
 
+class TestTreeSidebarVaultTops(unittest.TestCase):
+    # Recorded Apple Vision OCR (2026-12-11 M4 smoke 02-open-grove-files.png, x < 0.18).
+    GROVE_STEP2_OCR_LEFT = [
+        {"text": "m Projects v", "x": 0.15407, "y": 0.015, "w": 0.063953, "h": 0.016},
+        {"text": "Now / Tree", "x": 0.095921, "y": 0.02607, "w": 0.045077, "h": 0.01322},
+        {"text": "= Tree O Now", "x": 0.101744, "y": 0.061, "w": 0.072674, "h": 0.015253},
+        {"text": "• Open / Drafts", "x": 0.0625, "y": 0.095861, "w": 0.0625, "h": 0.013139},
+        {"text": "• Temporary draft deleted before r... now X", "x": 0.002907, "y": 0.122, "w": 0.177326, "h": 0.015255},
+        {"text": "• Untitled 2", "x": 0.002907, "y": 0.148, "w": 0.047965, "h": 0.015399},
+        {"text": "now X", "x": 0.149709, "y": 0.15, "w": 0.030523, "h": 0.01122},
+        {"text": "• Smoke draft note", "x": 0.002907, "y": 0.176, "w": 0.077035, "h": 0.014},
+        {"text": "now X", "x": 0.149709, "y": 0.178649, "w": 0.030523, "h": 0.011351},
+        {"text": "= Vault Index @", "x": 0.008721, "y": 0.209, "w": 0.071221, "h": 0.011044},
+        {"text": "› inbox", "x": 0.008721, "y": 0.237, "w": 0.034884, "h": 0.014},
+        {"text": "› knowledge", "x": 0.008721, "y": 0.265795, "w": 0.05814, "h": 0.015251},
+        {"text": "› log", "x": 0.007778, "y": 0.290643, "w": 0.026791, "h": 0.020433},
+        {"text": "› sources", "x": 0.008554, "y": 0.32341, "w": 0.043844, "h": 0.012821},
+        {"text": "› state", "x": 0.008721, "y": 0.350763, "w": 0.031977, "h": 0.011237},
+    ]
+    GROVE_TOP_LOW = frozenset({"inbox", "knowledge", "log", "sources", "state"})
+
+    def test_legacy_exact_match_fails_on_chevron_prefixed_rows(self) -> None:
+        legacy = any(
+            line.get("text", "").strip().lower() in self.GROVE_TOP_LOW
+            for line in self.GROVE_STEP2_OCR_LEFT
+            if float(line.get("x", 1.0)) < 0.18
+        )
+        self.assertFalse(legacy)
+
+    def test_tree_sidebar_has_vault_tops_accepts_vision_ocr_chevrons(self) -> None:
+        self.assertTrue(lib.tree_sidebar_has_vault_tops(self.GROVE_STEP2_OCR_LEFT, self.GROVE_TOP_LOW))
+        self.assertEqual(lib.normalize_sidebar_tree_label("› inbox"), "inbox")
+        self.assertEqual(lib.normalize_sidebar_tree_label("• Smoke draft note"), "smoke draft note")
+
+    def test_tree_sidebar_ignores_header_rows_without_vault_names(self) -> None:
+        header_only = [
+            {"text": "m Projects v", "x": 0.15407, "y": 0.015, "w": 0.06, "h": 0.016},
+            {"text": "= Vault Index @", "x": 0.008721, "y": 0.209, "w": 0.07, "h": 0.011},
+        ]
+        self.assertFalse(lib.tree_sidebar_has_vault_tops(header_only, self.GROVE_TOP_LOW))
+
+
 class TestRestoreEvaluation(unittest.TestCase):
     def test_restore_passes_for_files_vault_and_note(self) -> None:
         verdict = lib.evaluate_restore_state(

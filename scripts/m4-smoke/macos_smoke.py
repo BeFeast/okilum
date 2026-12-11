@@ -812,11 +812,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             text2 = ocr_text_joined(ocr2)
             in_proj2 = lib.find_header_files_button(ocr2) is not None
             sidebar_visible2 = lib.find_sidebar_tree_tab(ocr2) is not None
-            tree_populated = any(
-                line.get("text", "").strip().lower() in vault_top_low
-                for line in ocr2
-                if float(line.get("x", 1.0)) < 0.18
-            )
+            tree_populated = lib.tree_sidebar_has_vault_tops(ocr2, vault_top_low)
 
             ow2 = read_json_file(profile_dir / "open-windows.json") or {}
             roots2 = [lib.normalize_path(str(r)) for r in (ow2.get("roots") or [])]

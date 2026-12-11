@@ -333,6 +333,31 @@ def find_sidebar_tree_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple
     return None
 
 
+def normalize_sidebar_tree_label(raw: str) -> str:
+    """Strip Vision OCR bullets/chevrons from a Tree sidebar row label."""
+    text = raw.strip()
+    text = re.sub(r"^\s*[•·›>»⌄▾▸v=\-*+]+\s*", "", text)
+    text = re.split(r"\s*[›>»]\s*", text, maxsplit=1)[0]
+    return text.strip().lower()
+
+
+def tree_sidebar_has_vault_tops(
+    ocr_lines: Sequence[Dict[str, Any]],
+    vault_top_low: Iterable[str],
+    *,
+    max_x: float = 0.18,
+) -> bool:
+    """True when a left-sidebar OCR row names a vault top-level folder."""
+    tops = {str(n).strip().lower() for n in vault_top_low if str(n).strip()}
+    for line in ocr_lines:
+        if float(line.get("x", 1.0)) >= max_x:
+            continue
+        token = normalize_sidebar_tree_label(_extract_line_text(line))
+        if token in tops:
+            return True
+    return False
+
+
 def normalize_header_text(raw: str) -> str:
     """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
 
