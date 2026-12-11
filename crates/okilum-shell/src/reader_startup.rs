@@ -517,7 +517,9 @@ fn restorable_windows(
     let plans: std::collections::BTreeMap<_, _> = paths
         .into_iter()
         .map(|(root, saved)| {
-            let plan = reader_path_moves::resolve(&root, Some(directory), saved, None);
+            let plan = okilum_shell_kit::reader_sidebar::moves::resolve_startup_selection(
+                &root, directory, saved,
+            );
             (root, plan)
         })
         .collect();

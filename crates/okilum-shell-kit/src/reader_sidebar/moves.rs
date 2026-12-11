@@ -90,6 +90,32 @@ impl Plan {
     }
 }
 
+/// Resolve the selections needed to open saved windows. Other saved paths
+/// are reconciled by the Reader once its inventory is available.
+pub fn resolve_startup_selection(root: &Path, directory: &Path, notes: Vec<String>) -> Plan {
+    resolve_startup_selection_with(root, notes, |notes| {
+        resolve(root, Some(directory), notes, None)
+    })
+}
+
+fn resolve_startup_selection_with(
+    root: &Path,
+    notes: Vec<String>,
+    reconcile: impl FnOnce(Vec<String>) -> Plan,
+) -> Plan {
+    if notes.iter().any(|note| {
+        valid_path(note)
+            && fs::symlink_metadata(root.join(note))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }) {
+        // Keep the full plan for a missing selection: sidebar paths can
+        // compete with it for the same destination.
+        reconcile(notes)
+    } else {
+        Plan::default()
+    }
+}
+
 pub fn resolve(
     root: &Path,
     directory: Option<&Path>,
@@ -258,6 +284,32 @@ mod tests {
         let path = root.join(relative);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn existing_startup_selection_does_not_wait_for_move_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "selected.md", "Selected note");
+
+        let (allow_validation, wait_for_validation) = std::sync::mpsc::channel::<()>();
+        let selected = "selected.md".to_owned();
+        let plan = resolve_startup_selection_with(root, vec![selected.clone()], |_| {
+            wait_for_validation
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("startup waited for unrelated move validation");
+            Plan::default()
+        });
+        assert_eq!(plan.target(&selected), None);
+        drop(allow_validation);
+
+        let reconciled = std::cell::Cell::new(false);
+        resolve_startup_selection_with(root, vec!["missing.md".into()], |notes| {
+            reconciled.set(true);
+            assert_eq!(notes, ["missing.md"]);
+            Plan::default()
+        });
+        assert!(reconciled.get());
     }
 
     #[test]
