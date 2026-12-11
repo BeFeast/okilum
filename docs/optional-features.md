@@ -97,6 +97,12 @@ on a worker without making network requests.
 “Turn on” saves the feature choice and reveals ⋯ → Logs. “Not now” is remembered
 in sidebar state for that vault. Vaults without saved sources have no Logs offer.
 
+Opening an `okilum://logs` link (saved Kibana source or Discover link) while Logs is
+off does not open the Logs view silently or fail (#3599): the window shows an inline
+“Logs is off” offer with “Turn on Logs” and “Not now”. “Turn on Logs” saves Logs on
+and opens the link's source with no other setup; “Not now” leaves the current note as
+it was.
+
 ## Contextual Sync offer (#3550)
 
 When Sync is off, a desktop Reader for a network or remote FUSE vault shows

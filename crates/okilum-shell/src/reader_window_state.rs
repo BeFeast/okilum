@@ -278,6 +278,7 @@ impl Reader {
             sidebar_path: None,
             agents_offer: reader_agents_offer::Offer::default(),
             logs_offer: reader_agents_offer::LogsOffer::default(),
+            logs_link_offer: None,
             agent_document: None,
             agent_language: None,
             _agent_language_events: None,

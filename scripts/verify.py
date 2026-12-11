@@ -1313,8 +1313,11 @@ def run_app(args, scenario, output, result):
             'version': 1, 'appearance': scenario.get('appearance', 'light'),
             **scenario.get('preferences', {}),
         }))
-        if 'features' in scenario:
-            (state / 'features.json').write_text(json.dumps(scenario['features']))
+        features = dict(scenario.get('features', {}))
+        if 'kibana' in scenario and 'logs' not in features:
+            features['logs'] = True
+        if features:
+            (state / 'features.json').write_text(json.dumps(features))
         for spec in scenario.get('state_files', ()):
             rel = spec['path']
             if '{vault_scope}' in rel:

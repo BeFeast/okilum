@@ -19,6 +19,13 @@ pub(super) struct LogsOffer {
     _check: Option<Task<()>>,
 }
 
+/// Pending `okilum://logs` link awaiting inline user confirmation while Logs is
+/// off (#3599).
+pub(super) struct LogsLinkOffer {
+    pub(super) root: PathBuf,
+    pub(super) link: okilum_core::remote_log::link::RemoteLink,
+}
+
 struct RulesUi {
     // A returning worker belongs to this mounted offer, not a later reopen of
     // the same vault/project that happens to reuse its ProjectView entity.
@@ -510,6 +517,98 @@ impl Reader {
         }
         self.save_sidebar(cx);
         cx.notify();
+    }
+
+    pub(super) fn offer_logs_link(
+        &mut self,
+        root: PathBuf,
+        link: okilum_core::remote_log::link::RemoteLink,
+        cx: &mut Context<Self>,
+    ) {
+        self.logs_link_offer = Some(LogsLinkOffer { root, link });
+        cx.notify();
+    }
+
+    pub(super) fn show_logs_link_offer(&self, cx: &App) -> bool {
+        !reader_features::enabled(Feature::Logs, cx) && self.logs_link_offer.is_some()
+    }
+
+    pub(super) fn render_logs_link_offer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.show_logs_link_offer(cx) {
+            return None;
+        }
+        Some(
+            h_flex()
+                .id("logs-link-offer")
+                .debug_selector(|| "logs-link-offer".into())
+                .w_full()
+                .flex_none()
+                .px_4()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(brand::palette(cx).border_subtle)
+                .bg(cx.theme().secondary)
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(
+                    div()
+                        .id("logs-link-offer-label")
+                        .debug_selector(|| "logs-link-offer-label".into())
+                        .flex_1()
+                        .min_w_0()
+                        .child("Logs is off. Turn on Logs to open this link."),
+                )
+                .child(
+                    Button::new("logs-link-offer-enable")
+                        .debug_selector(|| "logs-link-offer-enable".into())
+                        .primary()
+                        .small()
+                        .label("Turn on Logs")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.accept_logs_link_offer(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("logs-link-offer-dismiss")
+                        .debug_selector(|| "logs-link-offer-dismiss".into())
+                        .ghost()
+                        .small()
+                        .label("Not now")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_logs_link_offer(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn accept_logs_link_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logs_link_offer.is_none() {
+            return;
+        }
+        reader_features::set_enabled(Feature::Logs, true, cx);
+        if !reader_features::enabled(Feature::Logs, cx) {
+            reader_toast::error(
+                "Could not enable Logs. Check Settings \u{2192} Features.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(offer) = self.logs_link_offer.take() else {
+            return;
+        };
+        self.logs_offer = LogsOffer::default();
+        cx.notify();
+        reader_log::remote::show_link(offer.root, offer.link, crate::linux_sprint::app_id(), cx);
+    }
+
+    fn dismiss_logs_link_offer(&mut self, cx: &mut Context<Self>) {
+        if self.logs_link_offer.take().is_some() {
+            cx.notify();
+        }
     }
 }
 

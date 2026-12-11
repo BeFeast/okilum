@@ -309,9 +309,9 @@ impl Reader {
                 self.project_navigation.section = reader_project_navigation::Section::Reader;
             }
         }
-        if !enabled(Feature::Logs, cx)
-            && self.project_navigation.section == reader_project_navigation::Section::Logs
-        {
+        if enabled(Feature::Logs, cx) {
+            self.logs_link_offer = None;
+        } else if self.project_navigation.section == reader_project_navigation::Section::Logs {
             self.project_navigation.section = reader_project_navigation::Section::Reader;
         }
         self.refresh_palette_sections(cx);
@@ -550,7 +550,7 @@ pub(crate) fn enable_test_modules(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[gpui::test]
     fn missing_application_preferences_never_grant_a_module(cx: &mut TestAppContext) {

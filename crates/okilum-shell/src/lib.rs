@@ -794,6 +794,7 @@ struct Reader {
     sidebar_path: Option<PathBuf>,
     agents_offer: reader_agents_offer::Offer,
     logs_offer: reader_agents_offer::LogsOffer,
+    logs_link_offer: Option<reader_agents_offer::LogsLinkOffer>,
     agent_document: Option<AgentDocument>,
     agent_language: Option<reader_agent_language::Controller>,
     _agent_language_events: Option<Task<()>>,

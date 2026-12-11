@@ -1301,6 +1301,7 @@ impl Reader {
         panel_widths: &reader_layout::Widths,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let has_logs_link_offer = self.show_logs_link_offer(cx);
         v_flex()
             .id("reader-document")
             .map(|view| reader_text_zoom::document(view, cx))
@@ -1312,16 +1313,20 @@ impl Reader {
             .min_w(px(0.))
             .overflow_hidden()
             .relative()
+            .children(self.render_logs_link_offer(cx))
             .child(
                 div()
-                    .size_full()
+                    .w_full()
+                    .when(!has_logs_link_offer, |view| view.h_full())
                     // Reveal only a positioned document. Source needs one
                     // layout; a prepared reader is positioned before layout.
                     .when(self.restoring_source() || self.restoring_reader(), |view| {
                         view.opacity(0.)
                     })
                     .when(
-                        self.agent_document.is_some() && !self.project_navigation.dashboard_visible,
+                        has_logs_link_offer
+                            || (self.agent_document.is_some()
+                                && !self.project_navigation.dashboard_visible),
                         |view| view.flex_1().min_h_0(),
                     )
                     .child(center),
