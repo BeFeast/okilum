@@ -99,106 +99,8 @@ impl State {
 /// One row of the Recent or Pinned menu.
 pub(super) use okilum_shell_kit::quick_open::NavEntry as Entry;
 
-/// `path` is `folder` or lies inside it; an empty folder is the whole vault.
-pub(super) fn in_folder(path: &str, folder: &str) -> bool {
-    folder.is_empty()
-        || path
-            .strip_prefix(folder)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// The parent folder's name, shown under the title; nothing for a note at
-/// the root of what the menu lists.
-pub(super) fn location(path: &str, folder: &str) -> Option<String> {
-    let (parent, _) = path.rsplit_once('/')?;
-    if parent == folder {
-        return None;
-    }
-    parent.rsplit('/').next().map(str::to_owned)
-}
-
-/// The folders between `folder` and a note, outermost first. Empty for a note
-/// at the root of what the list shows.
-fn parent_parts<'a>(path: &'a str, folder: &str) -> Vec<&'a str> {
-    let inside = if folder.is_empty() {
-        path
-    } else {
-        path.strip_prefix(folder)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(path)
-    };
-    let mut parts: Vec<&str> = inside.split('/').collect();
-    parts.pop();
-    parts
-}
-
-/// The context label of every `(display name, path)` row of one list, in
-/// order. A name that is unique keeps what [`location`] gives: the parent
-/// folder's name. When rows share a display name, each of them gets the
-/// shortest folder-path suffix no other row of that name shares, like the
-/// tab titles of an editor: `assistant/state.md` in three projects reads
-/// «karaoke/assistant», «ok-player/assistant», «x/assistant». Two rows
-/// that no folder tells apart, the same name in one folder, end in their file
-/// names. Rows listing the same path are one note, never a collision.
-pub(super) fn contexts(rows: &[(&str, &str)], folder: &str) -> Vec<Option<String>> {
-    let parts: Vec<Vec<&str>> = rows
-        .iter()
-        .map(|(_, path)| parent_parts(path, folder))
-        .collect();
-    let suffix = |row: usize, depth: usize| {
-        let parts = &parts[row];
-        parts[parts.len().saturating_sub(depth)..].join("/")
-    };
-    rows.iter()
-        .enumerate()
-        .map(|(row, (name, path))| {
-            let rivals: Vec<usize> = (0..rows.len())
-                .filter(|&other| rows[other].0 == *name && rows[other].1 != *path)
-                .collect();
-            let Some(nearest) = parts[row].last() else {
-                // At the scope's root: no label, unless another root note
-                // has the same name.
-                let twin = rivals.iter().any(|&other| parts[other].is_empty());
-                return twin.then(|| file_name(path).to_owned());
-            };
-            if rivals.is_empty() {
-                return Some((*nearest).to_owned());
-            }
-            let told_apart = (1..=parts[row].len()).find(|&depth| {
-                rivals
-                    .iter()
-                    .all(|&other| suffix(other, depth) != suffix(row, depth))
-            });
-            let whole = suffix(row, parts[row].len());
-            Some(match told_apart {
-                Some(depth) => suffix(row, depth),
-                // Every folder of this row is also the tail of a longer
-                // rival's: the shorter path reads as itself. Only a note in
-                // the very same folder needs its file name.
-                None if rivals.iter().any(|&other| parts[other] == parts[row]) => {
-                    format!("{whole}/{}", file_name(path))
-                }
-                None => whole,
-            })
-        })
-        .collect()
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-/// [`contexts`] applied to a menu's entries.
-fn disambiguate(entries: &mut [Entry], folder: &str) {
-    let rows: Vec<(&str, &str)> = entries
-        .iter()
-        .map(|entry| (entry.label.as_str(), entry.path.as_str()))
-        .collect();
-    let locations = contexts(&rows, folder);
-    for (entry, location) in entries.iter_mut().zip(locations) {
-        entry.location = location;
-    }
-}
+use okilum_shell_kit::quick_open::disambiguate;
+pub(super) use okilum_shell_kit::quick_open::{contexts, in_folder, location};
 
 /// The switcher's label, icon and tooltip. Inside a project the picture is
 /// the project's avatar (#1627), drawn by the caller; no icon here.
@@ -775,7 +677,8 @@ impl Reader {
                 })
                 .children(entries.into_iter().enumerate().map(|(index, entry)| {
                     let current = index == selected;
-                    h_flex()
+                    let preview = entry.clone();
+                    let row = h_flex()
                         .id(("title-nav-entry", index))
                         .debug_selector(move || format!("title-nav-entry-{index}"))
                         .w_full()
@@ -829,7 +732,8 @@ impl Reader {
                         }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_nav_entry(index, window, cx)
-                        }))
+                        }));
+                    reader_recent::list_hover(row, &self.vault_root, preview)
                 })),
         );
         if menu == Menu::Recent {

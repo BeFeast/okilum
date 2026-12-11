@@ -1,9 +1,9 @@
 //! Drawing helpers for Now feed items and warnings.
 use crate::brand;
 use gpui::{
-    div, prelude::FluentBuilder as _, px, AnyElement, App, ClickEvent, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, AnyElement, App, ClickEvent, Div,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
 use okilum_core::now_feed::PresentedItem;
@@ -15,6 +15,7 @@ pub fn item(
     control: Option<AnyElement>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
+    decorate: impl FnOnce(Stateful<Div>) -> AnyElement,
 ) -> AnyElement {
     let tokens = brand::palette(cx);
     let palette = brand::reader_palette(cx);
@@ -57,7 +58,7 @@ pub fn item(
         });
     let control_id = SharedString::from(format!("now-feed-control-{}", item.id));
     v_flex()
-        .child(row)
+        .child(decorate(row))
         .children(control.map(|form| div().id(control_id).px_3().pb_1().child(form)))
         .into_any_element()
 }

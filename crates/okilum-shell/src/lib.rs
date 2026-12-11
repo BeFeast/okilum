@@ -718,6 +718,7 @@ struct Reader {
     sidebar_search_focus: FocusHandle,
     recent_switcher: reader_recent::Switcher,
     quick_open: quick_open::Palette,
+    preview_escape: okilum_shell_kit::recent_hover::EscapePreview<reader_recent::gallery::Preview>,
     shortcut_sheet: reader_shortcuts::Sheet,
     /// Transient "− 110% + Reset" overlay after a note text zoom (#1652).
     zoom_hud: reader_text_zoom::Hud,
