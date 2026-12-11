@@ -1,0 +1,13 @@
+[package]
+name = "okilum-shell-feedback"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"

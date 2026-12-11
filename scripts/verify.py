@@ -808,6 +808,41 @@ def check_file_text(root, expected):
     return sorted(checked)
 
 
+def check_feedback_export(path, rule):
+    """Local Feedback report bundle (#3803): manifest lists report.md, diagnostics.json,
+    and any attachments written beside them in the per-report folder."""
+    require(set(rule) <= {'files', 'report_contains', 'diagnostics_log',
+                          'diagnostics_log_contains', 'wait'},
+            f'Unknown feedback_export keys: {rule}')
+    deadline = time.monotonic() + float(rule.get('wait', 10))
+    while not path.is_file():
+        require(time.monotonic() < deadline, f'No feedback export manifest at {path}')
+        time.sleep(.2)
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    report_dir = Path(manifest['report_dir'])
+    files = manifest.get('files', {})
+    check = {'manifest': str(path), 'report_dir': str(report_dir), 'files': sorted(files)}
+    for name in rule.get('files', ()):
+        require(name in files, {**check, 'missing_file': name})
+    if 'report_contains' in rule:
+        body = (report_dir / 'report.md').read_text(encoding='utf-8')
+        needle = rule['report_contains']
+        check['report_contains'] = needle in body
+        require(needle in body, check)
+    if 'diagnostics_log' in rule:
+        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
+        expected = rule['diagnostics_log']
+        check['diagnostics_log'] = diagnostics.get('log')
+        require(diagnostics.get('log') == expected, check)
+    if 'diagnostics_log_contains' in rule:
+        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
+        needle = rule['diagnostics_log_contains']
+        body = diagnostics.get('log', '')
+        check['diagnostics_log_contains'] = needle in body
+        require(needle in body, {**check, 'missing': needle})
+    return check
+
+
 def check_kibana_export(path, rule):
     """The `Export loaded JSONL` file (#3540): one line per loaded row, each a
     complete Elasticsearch hit identity plus its `_source`, nothing more."""
@@ -1549,6 +1584,14 @@ def run_app(args, scenario, output, result):
                 # asking through a file portal the rig does not have.
                 kibana_export = output / 'kibana-export.jsonl'
                 rig.env['OKILUM_VERIFY_SAVE_PATH'] = str(kibana_export)
+            if 'feedback_export' in scenario:
+                feedback_manifest = output / 'feedback-export.json'
+                feedback_attach = output / 'feedback-attach.png'
+                feedback_attach.write_bytes(base64.b64decode(
+                    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))
+                rig.env['OKILUM_VERIFY_FEEDBACK_ATTACH'] = str(feedback_attach)
+                rig.env['OKILUM_VERIFY_FEEDBACK_MANIFEST'] = str(feedback_manifest)
+                rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -2011,6 +2054,12 @@ def run_app(args, scenario, output, result):
                         if 'kibana_export' in step:
                             require('kibana' in scenario, 'kibana_export needs a kibana fixture')
                             check['kibana_export'] = check_kibana_export(kibana_export, step['kibana_export'])
+                        if 'feedback_export' in step:
+                            require('feedback_export' in scenario,
+                                      'feedback_export step needs a feedback_export scenario')
+                            manifest = output / 'feedback-export.json'
+                            check['feedback_export'] = check_feedback_export(
+                                manifest, step['feedback_export'])
                         if 'vault_text' in step:
                             expected = step['vault_text']
                             if any('{t3_created_manager}' in source for source in expected.values()):

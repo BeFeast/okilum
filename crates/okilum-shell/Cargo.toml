@@ -64,6 +64,7 @@ okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
+okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 okilum-shell-viewers = { path = "../okilum-shell-viewers" }
