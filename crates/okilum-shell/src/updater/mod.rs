@@ -664,6 +664,7 @@ mod tests {
             let view = cx.new(|_| Empty);
             Root::new(view, window, cx)
         });
+        let mut first = first.clone();
         let (_, second) = cx.add_window_view(|window, cx| {
             let view = cx.new(|_| Empty);
             Root::new(view, window, cx)
