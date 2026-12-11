@@ -142,6 +142,7 @@ mod reader_window_view;
 // One module for Linux and macOS: an `include!` wrapper made every name in
 // it macro-expanded on macOS only, so `use super::*` plus an explicit
 // `use ::core::prelude::v1::test` was E0659-ambiguous there (#2589).
+mod headless_probe;
 mod reader_keymap;
 mod reader_now_feed;
 mod reader_now_waiting;
@@ -960,6 +961,7 @@ USAGE:
     okilum --single-file <FILE.md> [OPTIONS]
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
+    okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -1002,6 +1004,11 @@ pub fn run() {
     // (#1610): forward the prompt to the running app and exit before any
     // app, updater or GUI initialization.
     if let Some(code) = okilum_core::ssh_askpass::helper_entry() {
+        std::process::exit(code);
+    }
+    // `okilum probe vault|search …` (#3771): read-only headless checks that exit
+    // before any state, updater, single-instance or GPUI initialization.
+    if let Some(code) = headless_probe::entry() {
         std::process::exit(code);
     }
     #[cfg(feature = "data-view-native-harness")]

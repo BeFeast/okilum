@@ -71,7 +71,7 @@ pub(crate) fn display(bytes: &[u8]) -> (Cow<'_, str>, TextEncoding) {
 
 /// Keep the Markdown recovery projection for damaged UTF-8. BOM-marked
 /// UTF-16 and inputs containing NULs must pass strict decoding.
-pub(crate) fn decode_note(bytes: &[u8]) -> Result<(Cow<'_, str>, TextEncoding), DecodeError> {
+pub fn decode_note(bytes: &[u8]) -> Result<(Cow<'_, str>, TextEncoding), DecodeError> {
     match decode(bytes) {
         Err(DecodeError::Unsupported)
             if !has_utf16_bom(bytes) && memchr::memchr(0, bytes).is_none() =>

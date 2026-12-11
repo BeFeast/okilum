@@ -834,12 +834,37 @@ impl Vault {
         })
     }
 
+    /// [`Self::scan_snapshot_with`] for a process that never writes, such as
+    /// the headless `okilum probe` checks (#3771): it does not register the
+    /// vault's local writer scope in account state, so the scan leaves no file
+    /// behind. Never mutate the vault on the strength of this scan.
+    pub fn scan_snapshot_read_only_with(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+    ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
+        Self::scan_snapshot_scoped(
+            root,
+            checkpoint,
+            &mut |path| read_note_source_bytes(root, path),
+            false,
+        )
+    }
+
     fn scan_snapshot_read_with(
         root: &Path,
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
         read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
-        let mut vault = Self::scan_metadata_with(root, checkpoint)?;
+        Self::scan_snapshot_scoped(root, checkpoint, read, true)
+    }
+
+    fn scan_snapshot_scoped(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        read: &mut impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+        writer_scope: bool,
+    ) -> Result<(Vault, HashMap<String, Vec<u8>>)> {
+        let mut vault = Self::scan_metadata_scoped(root, checkpoint, None, writer_scope)?;
         let mut sources = HashMap::with_capacity(vault.notes.len());
         for count in 0..vault.notes.len() {
             checkpoint("Reading notes", count)?;
@@ -892,6 +917,17 @@ impl Vault {
         checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
         outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
     ) -> Result<Vault> {
+        Self::scan_metadata_scoped(root, checkpoint, outside, true)
+    }
+
+    /// `writer_scope: false` skips registering the local writer scope, the only
+    /// account-state write of a scan; see [`Self::scan_snapshot_read_only_with`].
+    fn scan_metadata_scoped(
+        root: &Path,
+        checkpoint: &mut impl FnMut(&str, usize) -> Result<()>,
+        outside: Option<&mut crate::note_symlink::OutsideNoteLinks>,
+        writer_scope: bool,
+    ) -> Result<Vault> {
         checkpoint("Discovering notes", 0)?;
         // Register the vault scope before a nested editor/publisher resolves it.
         // Surface scope/identity failures instead of silently leaving sibling
@@ -916,7 +952,7 @@ impl Vault {
         };
         #[cfg(not(windows))]
         let register_writer = true;
-        if register_writer {
+        if writer_scope && register_writer {
             okilum_write_authority::Authority::for_root(root).with_context(|| {
                 format!("Cannot establish local writer scope for {}", root.display())
             })?;

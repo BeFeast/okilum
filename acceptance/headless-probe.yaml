@@ -1,0 +1,61 @@
+# #3771: read-only headless probes for the showstopper lane.
+# State: an isolated synthetic vault (fixture copy + scenario.md), empty app state.
+# Action: `okilum probe vault|search` before any app is running.
+# Visible result: stable exit code and JSON status, no window, no file created
+# or changed in the isolated home (state, recent history, caches) or the vault.
+# Then the ordinary GUI launch with `--vault … --query` still opens the Reader
+# with full-text search showing the known hit.
+appearance: light
+vault: tests/fixtures/headless-probe-vault
+note: |
+  # Probe Reader
+
+  The reader opened after the headless probes.
+launch_args: [--query, golden pears]
+region: [0, 0, 1366, 768]
+ready_text: ready for harvest
+cli_before_launch:
+  - id: vault-ok
+    args: [probe, vault, '{vault}']
+    exit: 0
+    json: {probe: vault, status: ok, notes: 3, unreadable: 0}
+    max_seconds: 30
+  - id: search-hit
+    args: [probe, search, '{vault}', golden pears, --expect, Projects/Pears.md]
+    exit: 0
+    json: {probe: search, status: ok, hits: 1}
+    max_seconds: 30
+  - id: search-stemmed-hit
+    args: [probe, search, '{vault}', guarding, --expect, Lantern.md]
+    exit: 0
+    json: {status: ok}
+    max_seconds: 30
+  - id: search-miss
+    args: [probe, search, '{vault}', zeppelin]
+    exit: 4
+    json: {probe: search, status: search_miss, hits: 0}
+    max_seconds: 30
+  - id: vault-missing
+    args: [probe, vault, '{scratch}/no-such-vault']
+    exit: 3
+    json: {probe: vault, status: missing_vault}
+    max_seconds: 30
+  - id: search-missing-vault
+    args: [probe, search, '{scratch}/no-such-vault', golden]
+    exit: 3
+    json: {status: missing_vault}
+    max_seconds: 30
+  - id: search-bad-query
+    args: [probe, search, '{vault}', 'nosuchfield:x']
+    exit: 1
+    json: {status: error, reason: query}
+    max_seconds: 30
+  - id: timeout-bounded
+    args: [probe, vault, '{vault}', --timeout, '0.000001']
+    exit: 1
+    json: {status: error, reason: timeout}
+    max_seconds: 30
+steps:
+  - id: gui-query-search
+    wait: .5
+    text: ready for harvest

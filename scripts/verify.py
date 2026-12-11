@@ -130,6 +130,75 @@ def check_gate(step, check, result):
 
 
 
+def file_tree(*roots):
+    """Path -> (kind, sha256, mtime_ns) for every entry under the roots."""
+    tree = {}
+    for top in roots:
+        top = Path(top)
+        if not top.exists():
+            continue
+        for directory, dirs, files in os.walk(top):
+            for name in dirs + files:
+                path = Path(directory) / name
+                info = path.lstat()
+                digest = ''
+                if path.is_file() and not path.is_symlink():
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                tree[str(path)] = ('dir' if name in dirs else 'file', digest, info.st_mtime_ns)
+    return tree
+
+
+def run_cli_probes(rig, binary, specs, vault, root, output, result):
+    """Headless CLI checks before the app starts (#3771): exit code, the JSON
+    line on stdout, no window, and no file created or changed in the isolated
+    home (state, recent history, caches) or in the vault."""
+    result['cli'] = []
+    for spec in specs:
+        unknown = set(spec) - {'id', 'args', 'exit', 'json', 'max_seconds'}
+        require(not unknown, f'Unknown cli keys: {unknown}')
+        argv = [str(a).replace('{vault}', str(vault)).replace('{scratch}', str(root))
+                for a in spec['args']]
+        before = file_tree(root / 'home', vault)
+        start = time.monotonic()
+        try:
+            completed = subprocess.run([binary, *argv], env=rig.env, capture_output=True,
+                                       text=True, timeout=spec.get('max_seconds', 60))
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f'{spec["id"]}: no exit within {spec.get("max_seconds", 60)} s')
+        seconds = round(time.monotonic() - start, 3)
+        (output / f'cli-{spec["id"]}.out').write_text(completed.stdout)
+        (output / f'cli-{spec["id"]}.err').write_text(completed.stderr)
+        lines = completed.stdout.strip().splitlines()
+        try:
+            report = json.loads(lines[-1]) if lines else None
+        except json.JSONDecodeError:
+            report = None
+        after = file_tree(root / 'home', vault)
+        changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+        for attempt in range(10):
+            # A just-started headless sway can refuse its first IPC request.
+            try:
+                window = rig.window()
+                break
+            except subprocess.CalledProcessError:
+                require(attempt < 9, f'{spec["id"]}: sway IPC is unavailable')
+                time.sleep(.5)
+        result['cli'].append({'id': spec['id'], 'args': argv, 'exit': completed.returncode,
+                              'seconds': seconds, 'report': report, 'changed': changed,
+                              'window': window})
+        print(f'verify: cli {spec["id"]} exit={completed.returncode} seconds={seconds} '
+              f'report={json.dumps(report)}', flush=True)
+        require(completed.returncode == spec['exit'],
+                f'{spec["id"]}: exit {completed.returncode}, expected {spec["exit"]}; '
+                f'stdout={completed.stdout[-400:]!r} stderr={completed.stderr[-400:]!r}')
+        for key, expected in spec.get('json', {}).items():
+            require(isinstance(report, dict) and report.get(key) == expected,
+                    f'{spec["id"]}: JSON {key}={None if report is None else report.get(key)!r}, '
+                    f'expected {expected!r}')
+        require(window is None, f'{spec["id"]}: a window appeared: {window}')
+        require(not changed, f'{spec["id"]}: files changed: {changed[:10]}')
+
+
 def trace_events(root):
     events = []
     for path in (root / 'home').rglob('reader-diagnostic.log'):
@@ -1359,6 +1428,8 @@ def run_app(args, scenario, output, result):
                 if any('t3_opened_url' in step for step in scenario['steps']):
                     t3_opened_url = capture_open_url(rig, root)
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
+            if 'cli_before_launch' in scenario:
+                run_cli_probes(rig, binary, scenario['cli_before_launch'], vault, root, output, result)
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
                     if app == 'okilum-pdf':
@@ -1379,6 +1450,9 @@ def run_app(args, scenario, output, result):
                         argv.extend(['--vault', str(vault)])
                     if note is not None and not scenario.get('start_screen'):
                         argv.extend(['--note', note])
+                    if not restore:
+                        # Extra launch flags, e.g. `--query` (#3771).
+                        argv.extend(str(a) for a in scenario.get('launch_args', ()))
                     launch_env = {**rig.env, **appimage_env}
                     if scenario.get('network_vault'):
                         launch_env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
