@@ -2,12 +2,12 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241740,
+      "max_lines": 243150,
       "measured": {
-        "lines": 241740,
-        "commit": "Allow explicit Reader opens of snapshotted outside-vault symlinks (#3748)",
-        "date": "2026-12-10",
-        "reason": "Main ed641ed04 measures 241,467 lines. PR #3748 adds 273 net lines for explicit outside-note navigation, session ownership, read-only pane state and the restore/refresh regression. Identity checks and document preparation live in okilum-core and okilum-shell-text."
+        "lines": 243103,
+        "commit": "Restore the Linux gate on main (#3679)",
+        "date": "2026-12-11",
+        "reason": "Red main (#3679): direct pushes after #3748 added +1,359 lines to okilum-shell without the pre-merge gate (1dfd788be headless vault and search probes +603, 7c4ad2e94 Turn on Logs from okilum://logs +410, 36327f0f3 GPU warm-up helper off the startup thread +223, 6484f15f9 layout-vault cold-start probe +73, 22326b0f5 unified search entry points +43, c6460d10d probe subcommands in the Windows console launcher +12, merges #3751-#3767 -5), putting main 36327f0f3 at 243,099 over 241,740; the #3679 test fixes add +4 (243,103). Moving the headless probes and the Logs entry into okilum-shell-* crates is follow-up work for epic #3241."
       },
       "raised": [
         {
@@ -114,6 +114,13 @@
           "pr": "#3748",
           "date": "2026-12-10",
           "reason": "Main ed641ed04 measures 241,467 lines. PR #3748 adds 273 net lines for explicit outside-note navigation, session ownership, read-only pane state and the restore/refresh regression. Identity checks and document preparation live in okilum-core and okilum-shell-text."
+        },
+        {
+          "to": 243150,
+          "from": 241740,
+          "pr": "#3679",
+          "date": "2026-12-11",
+          "reason": "Red main (#3679): direct pushes after #3748 added +1,359 lines to okilum-shell without the pre-merge gate (1dfd788be headless vault and search probes +603, 7c4ad2e94 Turn on Logs from okilum://logs +410, 36327f0f3 GPU warm-up helper off the startup thread +223, 6484f15f9 layout-vault cold-start probe +73, 22326b0f5 unified search entry points +43, c6460d10d probe subcommands in the Windows console launcher +12, merges #3751-#3767 -5), putting main 36327f0f3 at 243,099 over 241,740; the #3679 test fixes add +4 (243,103). Moving the headless probes and the Logs entry into okilum-shell-* crates is follow-up work for epic #3241."
         }
       ]
     }
