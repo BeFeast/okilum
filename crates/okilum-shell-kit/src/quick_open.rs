@@ -146,6 +146,7 @@ pub struct PaletteCommandContext<'a> {
 /// State needed to build section headers and hints around palette items.
 pub struct LineState<'a> {
     pub full_text: bool,
+    pub files_first: bool,
     pub scope: &'a str,
     pub filter: FileFilter,
     pub query: &'a str,
@@ -179,21 +180,26 @@ pub fn palette_key(
     (*section, key)
 }
 
-/// Every selectable row in display order. Files leaves out what Pinned
-/// and Recent already show.
+/// Every selectable row in display order. The earlier section owns any
+/// duplicate between Files and Pinned or Recent.
 pub fn assemble_items(
     full_text: bool,
+    files_first: bool,
     raw_query: &str,
     sections: &Sections,
     rows: &[SearchHit],
     commands: &PaletteCommandContext<'_>,
 ) -> Vec<(PaletteSection, PaletteItem)> {
+    let file_items = || (0..rows.len()).map(|ix| (PaletteSection::Files, PaletteItem::File(ix)));
     if full_text {
-        return (0..rows.len())
-            .map(|ix| (PaletteSection::Files, PaletteItem::File(ix)))
-            .collect();
+        return file_items().collect();
     }
     let mut items = Vec::new();
+    let mut shown_files = HashSet::new();
+    if files_first {
+        items.extend(file_items());
+        shown_files.extend(rows.iter().map(|hit| hit.path.as_str()));
+    }
     let trimmed = raw_query.trim();
     let query = trimmed.to_lowercase();
     if commands.read_copy_available && !query.is_empty() {
@@ -251,6 +257,7 @@ pub fn assemble_items(
         items.extend(
             entries
                 .iter()
+                .filter(|entry| !shown_files.contains(entry.path.as_str()))
                 .map(|entry| (section, PaletteItem::Note(entry.clone()))),
         );
     }
@@ -263,18 +270,20 @@ pub fn assemble_items(
     if sections.any_project {
         items.push((PaletteSection::Projects, PaletteItem::AllProjects));
     }
-    let shown: HashSet<&str> = sections
-        .pinned
-        .iter()
-        .chain(&sections.recent)
-        .map(|entry| entry.path.as_str())
-        .collect();
-    items.extend(
-        rows.iter()
-            .enumerate()
-            .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
-            .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
-    );
+    if !files_first {
+        let shown: HashSet<_> = sections
+            .pinned
+            .iter()
+            .chain(&sections.recent)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        items.extend(
+            rows.iter()
+                .enumerate()
+                .filter(|(_, hit)| !shown.contains(hit.path.as_str()))
+                .map(|(ix, _)| (PaletteSection::Files, PaletteItem::File(ix))),
+        );
+    }
     items
 }
 
@@ -311,7 +320,11 @@ pub fn palette_lines(items: &[(PaletteSection, PaletteItem)], state: &LineState<
         return (0..items.len()).map(Line::Item).collect();
     }
     let mut lines = Vec::new();
-    for section in PaletteSection::ALL {
+    let mut sections = PaletteSection::ALL;
+    if state.files_first {
+        sections.rotate_right(1);
+    }
+    for section in sections {
         let first = lines.len();
         for (ix, _) in items.iter().enumerate().filter(|(_, (s, _))| *s == section) {
             lines.push(Line::Item(ix));
@@ -957,6 +970,74 @@ pub fn render_all_projects_row(row: Stateful<Div>, muted: Hsla) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_search_lists_ranked_hits_before_recent_and_keeps_commands() {
+        let sections = Sections {
+            recent: vec![
+                NavEntry {
+                    path: "recent.md".into(),
+                    ..Default::default()
+                },
+                NavEntry {
+                    path: "other.md".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = ["ranked.md", "recent.md"].map(|path| SearchHit {
+            path: path.into(),
+            title: path.into(),
+            score: 0.,
+            snippet_html: String::new(),
+            display_snippet: None,
+        });
+        let commands = PaletteCommandContext {
+            read_copy_available: false,
+            use_html: false,
+            markdown_editing: false,
+            read_only: true,
+            single_file: false,
+            has_selected_file: true,
+            window_mode_label: "",
+            has_active_project: false,
+            clear_recent_available: true,
+        };
+        let items = assemble_items(false, true, "clear recent", &sections, &rows, &commands);
+        assert!(matches!(
+            items.as_slice(),
+            [
+                (PaletteSection::Files, PaletteItem::File(0)),
+                (PaletteSection::Files, PaletteItem::File(1)),
+                (PaletteSection::Files, PaletteItem::ClearRecent),
+                (PaletteSection::Recent, PaletteItem::Note(entry)),
+            ] if entry.path == "other.md"
+        ));
+        let lines = palette_lines(
+            &items,
+            &LineState {
+                full_text: false,
+                files_first: true,
+                scope: "vault",
+                filter: FileFilter::Default,
+                query: "clear recent",
+                idle: true,
+                rows_empty: false,
+            },
+        );
+        assert_eq!(
+            lines,
+            [
+                Line::Header(PaletteSection::Files),
+                Line::Item(0),
+                Line::Item(1),
+                Line::Item(2),
+                Line::Header(PaletteSection::Recent),
+                Line::Item(3),
+            ]
+        );
+    }
 
     #[test]
     fn query_cap_survives_a_duplicate_in_recent() {

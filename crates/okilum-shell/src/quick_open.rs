@@ -36,6 +36,7 @@ gpui::actions!(
 
 const PALETTE_KEYS: &str = "QuickOpen > Input";
 const NAMES_PLACEHOLDER: &str = "Go to note, project or file";
+const LAYOUT_SEARCH_PLACEHOLDER: &str = "Search notes and files…";
 
 pub(super) fn bind_palette_keys(cx: &mut App) {
     cx.bind_keys([
@@ -172,6 +173,16 @@ impl Palette {
 }
 
 impl Reader {
+    fn uses_layout_search(&self) -> bool {
+        LayoutSearch::enabled(self.single_file, &self.vault)
+    }
+
+    fn layout_results_first(&self) -> bool {
+        self.uses_layout_search()
+            && !self.quick_open.query.is_empty()
+            && !self.quick_open.rows.is_empty()
+    }
+
     pub(super) fn open_quick_open(
         &mut self,
         full_text: bool,
@@ -192,11 +203,15 @@ impl Reader {
             .then(|| reader_read_menu::snapshot(self, cx))
             .flatten();
         self.quick_open.open = true;
+        let layout = self.uses_layout_search();
+        let full_text = full_text && !layout;
         self.quick_open.full_text = full_text;
         self.quick_open.scope.open();
         self.quick_open.input.update(cx, |input, cx| {
             input.set_placeholder(
-                if full_text {
+                if layout {
+                    LAYOUT_SEARCH_PLACEHOLDER
+                } else if full_text {
                     "Search note contents…"
                 } else {
                     NAMES_PLACEHOLDER
@@ -267,7 +282,10 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.quick_open.open || self.quick_open.scope.filter() == filter {
+        if !self.quick_open.open
+            || self.uses_layout_search()
+            || self.quick_open.scope.filter() == filter
+        {
             return;
         }
         self.quick_open.scope.set_filter(filter);
@@ -364,8 +382,7 @@ impl Reader {
         }
     }
 
-    /// Every selectable row in display order. Files leaves out what Pinned
-    /// and Recent already show.
+    /// Selectable palette rows in keyboard order.
     pub(super) fn palette_items(&self) -> Vec<(PaletteSection, PaletteItem)> {
         let palette = &self.quick_open;
         let commands = PaletteCommandContext {
@@ -382,6 +399,7 @@ impl Reader {
         };
         assemble_items(
             palette.full_text,
+            self.layout_results_first(),
             &palette.query,
             &palette.sections,
             &palette.rows,
@@ -424,6 +442,7 @@ impl Reader {
             items,
             &LineState {
                 full_text: palette.full_text,
+                files_first: self.layout_results_first(),
                 scope: &scope,
                 filter: palette.scope.filter(),
                 query: &palette.query,
@@ -434,7 +453,23 @@ impl Reader {
     }
 
     pub(super) fn sync_layout_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.index_dir.is_none() || !LayoutSearch::enabled(self.single_file, &self.vault) {
+        if !self.uses_layout_search() {
+            self.quick_open.layout_search = LayoutSearch::default();
+            return;
+        }
+        if self.quick_open.open {
+            // A startup query can open the palette before the vault layout is published.
+            if self.quick_open.full_text || self.quick_open.scope.filter() != FileFilter::Default {
+                self.quick_open.full_text = false;
+                self.quick_open.scope.open();
+                self.quick_open.invalidate();
+                self.ensure_palette_projects(cx);
+            }
+            self.quick_open.input.update(cx, |input, cx| {
+                input.set_placeholder(LAYOUT_SEARCH_PLACEHOLDER, window, cx)
+            });
+        }
+        if self.index_dir.is_none() {
             self.quick_open.layout_search = LayoutSearch::default();
             return;
         }
@@ -470,7 +505,7 @@ impl Reader {
         let vault = self.vault.clone();
         let names = self.quick_open.inventory.clone();
         let searcher = self.searcher.clone();
-        let layout = LayoutSearch::enabled(self.single_file, &vault);
+        let layout = self.uses_layout_search();
         let layout_index = self.quick_open.layout_search.index(&root);
         let prepared = self
             .loading
@@ -862,6 +897,7 @@ impl Reader {
         let snippets = self.quick_open.snippets.clone();
         let selected = self.quick_open.selected;
         let full_text = self.quick_open.full_text;
+        let layout = self.uses_layout_search();
         let selected_bg = palette.selected;
         let muted = palette.text_muted;
         let mark = palette.accent.opacity(0.18);
@@ -871,11 +907,14 @@ impl Reader {
         let inventory = self.watcher_generation;
         let vault_name = super::vault_name::shown(&self.vault_root, cx);
         let active_project = self.project_navigation.t3.active_id.clone();
-        let scope = self
-            .project_navigation
-            .active
-            .as_ref()
-            .map_or_else(|| vault_name.clone(), |project| project.name.clone());
+        let scope = if layout {
+            vault_name.clone()
+        } else {
+            self.project_navigation
+                .active
+                .as_ref()
+                .map_or_else(|| vault_name.clone(), |project| project.name.clone())
+        };
         let items = self.palette_items();
         let lines = self.palette_lines(&items, scope);
         // Results are capped at 100. Content-sized rows avoid reserving blank
@@ -1227,12 +1266,16 @@ impl Reader {
                             .py_2()
                             .gap_2()
                             .text_sm()
-                            .child(div().flex_1().min_w_0().child(if full_text {
+                            .child(div().flex_1().min_w_0().child(if layout {
+                                reader_shortcuts::hint("Search", &QuickOpen, cx)
+                            } else if full_text {
                                 reader_shortcuts::hint("Search contents", &FullTextSearch, cx)
                             } else {
                                 reader_shortcuts::hint("Quick open", &QuickOpen, cx)
                             }))
-                            .child(self.render_agent_files_chip(cx)),
+                            .when(!layout, |header| {
+                                header.child(self.render_agent_files_chip(cx))
+                            }),
                     )
                     .child(
                         div()
