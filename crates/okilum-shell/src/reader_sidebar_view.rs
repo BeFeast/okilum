@@ -1791,7 +1791,7 @@ impl Reader {
                         })
                         .group(group.clone())
                         .pl(px(4. + row.depth as f32 * 14.))
-                        .tooltip({
+                        .when(directory, |d| {
                             let path = if let Some(name) = vault_name {
                                 format!("Separate vault “{name}”\n{}", row.path)
                             } else if row.agent_shim {
@@ -1799,10 +1799,10 @@ impl Reader {
                             } else {
                                 row.path.clone()
                             };
-                            move |window, cx| {
+                            d.tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(path.clone())
                                     .build(window, cx)
-                            }
+                            })
                         })
                         .cursor_pointer()
                         .when(is_current, |d| {

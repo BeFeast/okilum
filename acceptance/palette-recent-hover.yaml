@@ -34,8 +34,8 @@ steps:
     hover_word: Quarterly
     hover_region: [360, 55, 646, 350]
     wait: 1.5
-    region: [1006, 145, 350, 260]
-    text_order: [Quarterly harvest planning, orchard maintenance schedule, irrigation, notes, Prune the pear rows]
+    region: [425, 174, 350, 260]
+    text_order: [Prune the pear rows, Quarterly harvest planning, maintenance schedule, irrigation notes, Lifecycle fixture, opened]
   - id: leave-recent
     hover: [200, 600]
     wait: 0.5
@@ -57,7 +57,7 @@ steps:
     hover_word: Quarterly
     hover_region: [360, 146, 646, 27]
     wait: 1.5
-    region: [1006, 120, 350, 350]
+    region: [425, 174, 350, 350]
     text: Prune the pear rows
   - id: escape-file-preview
     keys: [Escape]
@@ -65,5 +65,5 @@ steps:
     region: [373, 91, 610, 30]
     text: terraces
   - id: file-preview-dismissed
-    region: [1006, 120, 350, 350]
+    region: [425, 174, 350, 350]
     text_absent: [Prune the pear rows]

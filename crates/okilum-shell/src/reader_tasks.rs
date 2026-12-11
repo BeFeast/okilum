@@ -898,7 +898,6 @@ impl RenderOnce for TasksList {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .tooltip(format!("Open {} at line {} — {text}", task.path, task.line))
                             .on_click({
                                 let target = target.clone();
                                 let root = root.clone();

@@ -579,7 +579,6 @@ impl RowRenderer<'_> {
             anchor: row.anchor.clone(),
             task: row.open_task.clone(),
         };
-        let open_tooltip = format!("Open {} — {}", row_source(&row.path, row.line), row.primary);
         let mut line = h_flex()
             .id(SharedString::from(format!(
                 "view-action-row-{nonce}-{block_ix}-{row_ix}"
@@ -659,7 +658,6 @@ impl RowRenderer<'_> {
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .tooltip(open_tooltip)
                 .accessibility_label(row.primary.clone())
                 .debug_selector(move || format!("view-action-open-{block_ix}-{row_ix}"))
                 .on_click(move |_, window, cx| {

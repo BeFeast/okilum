@@ -63,7 +63,7 @@ jobs:
           name: native-sparkle-restart-evidence
           path: ${{ runner.temp }}/sparkle-freshness-evidence/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
   icon:
     runs-on: ubuntu-24.04
     steps:
@@ -154,7 +154,7 @@ jobs:
           name: native-updater-ready-controls
           path: ${{ runner.temp }}/updater-ready-controls/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:
