@@ -482,17 +482,20 @@ impl ExactClipboardProvider for NotePaste {
         }
     }
 
-    fn read_text_now(&self, _: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
+    fn read_text_now(&self, cx: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
         let started = std::time::Instant::now();
         let offer = self.clipboard.read_offer();
         let (path, bytes) = describe(&offer);
         let types = self.clipboard.types();
-        let result = paste_now(
+        let attachment_folder =
+            okilum_shell_kit::reader_ui_state::attachment_folder(&self.vault_root, cx);
+        let result = paste_now_with_folder(
             offer,
             &self.vault_root,
             self.note_rel.as_deref(),
             &self.notice,
             &attachments::stamp_now(),
+            attachment_folder.as_deref(),
         );
         // One line per paste: type names, the path taken, sizes, time. Never contents.
         let outcome = match &result {
@@ -523,6 +526,8 @@ impl ExactClipboardProvider for NotePaste {
             *outbox = Outbox::default();
         }
         let stamp = attachments::stamp_now();
+        let attachment_folder =
+            okilum_shell_kit::reader_ui_state::attachment_folder(&self.vault_root, cx);
         let route_context = RouteContext {
             mode: router_mode(context.mode),
             source: &context.source,
@@ -532,6 +537,7 @@ impl ExactClipboardProvider for NotePaste {
             stamp: &stamp,
             image_options: okilum_shell_kit::reader_ui_state::image_import_options(cx),
             ask_above: ask_above_bytes(cx),
+            attachment_folder: attachment_folder.as_deref(),
         };
         let routed = self.clipboard.route_in_command(&route_context, cx);
         let elapsed = started.elapsed();
@@ -602,12 +608,24 @@ fn describe(offer: &Result<PasteOffer, OfferError>) -> (&'static str, u64) {
 
 /// The text the editor inserts at the caret for one clipboard offer. An image
 /// is saved first; its embed is returned only once the file is on disk.
+#[cfg(test)]
 fn paste_now(
     offer: Result<PasteOffer, OfferError>,
     vault_root: &std::path::Path,
     note_rel: Option<&str>,
     notice: &PasteNotice,
     stamp: &str,
+) -> Result<Option<String>, ClipboardReadError> {
+    paste_now_with_folder(offer, vault_root, note_rel, notice, stamp, None)
+}
+
+fn paste_now_with_folder(
+    offer: Result<PasteOffer, OfferError>,
+    vault_root: &std::path::Path,
+    note_rel: Option<&str>,
+    notice: &PasteNotice,
+    stamp: &str,
+    attachment_folder: Option<&str>,
 ) -> Result<Option<String>, ClipboardReadError> {
     let tell = |text: String| {
         if let Ok(mut slot) = notice.lock() {
@@ -625,7 +643,14 @@ fn paste_now(
                 tell("Images can be pasted into notes, not into this file.".into());
                 return Ok(None);
             };
-            match attachments::save_pasted_image(vault_root, note_rel, &image, stamp) {
+            match attachments::save_pasted_image_with_folder(
+                vault_root,
+                note_rel,
+                &image,
+                stamp,
+                image_import::Options::disabled(),
+                attachment_folder,
+            ) {
                 Ok(saved) => {
                     diagnostic_error!(
                         "Paste: saved image {:?} ({:?}, {} bytes)",
@@ -651,7 +676,14 @@ fn paste_now(
                     .collect();
                 return Ok(Some(paths.join("\n")));
             };
-            match attachments::save_pasted_files(vault_root, note_rel, &files, stamp) {
+            match attachments::save_pasted_files_with_folder(
+                vault_root,
+                note_rel,
+                &files,
+                stamp,
+                &attachments::is_clipboard_cache,
+                attachment_folder,
+            ) {
                 Ok(saved) => {
                     diagnostic_error!(
                         "Paste: files={} copied={} ({} bytes) in_vault={} linked_outside={}",

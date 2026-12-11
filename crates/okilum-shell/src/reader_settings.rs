@@ -701,6 +701,7 @@ fn navigation_width(window: &Window) -> Pixels {
 struct Settings {
     caption: caption::Caption,
     vaults: Option<Entity<reader_settings_vaults::Vaults>>,
+    attachments: Option<Entity<okilum_shell_kit::attachment_settings::AttachmentFolderControl>>,
     _vaults_changes: Option<Subscription>,
     content_scroll: ScrollHandle,
     t3: Option<Entity<reader_t3_settings::T3Settings>>,
@@ -862,6 +863,7 @@ impl Settings {
                 cx.notify();
             }),
             vaults: None,
+            attachments: None,
             _vaults_changes: None,
             content_scroll: ScrollHandle::new(),
 
@@ -1976,6 +1978,7 @@ impl Settings {
                             },
                         )
                         .child(self.template_controls(cx))
+                        .children(self.attachments.clone())
                         .children(self.vault(cx).map(|reader| {
                             #[cfg(any(unix, windows))]
                             {
@@ -2419,6 +2422,15 @@ impl Render for Settings {
                 .and_then(|r| r.read(cx).session_directory.clone());
             self.t3 =
                 Some(cx.new(|cx| reader_t3_settings::T3Settings::new(project, state, window, cx)));
+        }
+        if self.section == Section::Vaults {
+            let root = self.vault(cx).map(|r| r.read(cx).vault_root.clone());
+            okilum_shell_kit::attachment_settings::AttachmentFolderControl::sync_slot(
+                &mut self.attachments,
+                root,
+                window,
+                cx,
+            );
         }
         if self.section == Section::Vaults && self.vaults.is_none() {
             let directory = self
