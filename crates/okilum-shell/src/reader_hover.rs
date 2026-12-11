@@ -164,7 +164,10 @@ pub(super) fn link_presentation(
         return gpui_component::text::LinkPresentation::default();
     }
     let mut presentation = prepared_links::presentation(url, states);
-    if resolved_target(url, states, "").is_some() || missing_cards.contains(url) {
+    if resolved_target(url, states, "").is_some()
+        || missing_cards.contains(url)
+        || okilum_shell_text::reader_link_card::wants_card(url, states)
+    {
         presentation.tooltip = None;
     }
     presentation
@@ -183,6 +186,7 @@ impl Reader {
             scrolled_at: self.pane.hover_preview.scrolled_at,
             ..Default::default()
         };
+        self.pane.link_card.clear();
         cx.notify();
     }
 
@@ -209,6 +213,7 @@ impl Reader {
     ) {
         if !active {
             self.leave_hover(url, cx);
+            self.hover_link_card(url, false, position, window, cx);
             return;
         }
         if self.quick_open.open || self.pane.editing.is_some() || self.file_menu.is_some() {
@@ -232,7 +237,56 @@ impl Reader {
                 cx,
             );
             self.pane.hover_preview.missing = true;
+            return;
         }
+        self.hover_link_card(url, active, position, window, cx);
+    }
+
+    fn hover_link_card(
+        &mut self,
+        url: &str,
+        active: bool,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let states = &*self.pane.prepared_links;
+        if !okilum_shell_text::reader_link_card::wants_card(url, states) {
+            if !active {
+                self.pane.link_card.track(url, position, false);
+            }
+            return;
+        }
+        if !active {
+            self.pane.link_card.track(url, position, false);
+            cx.notify();
+            return;
+        }
+        if self.pane.link_card.url.as_deref() == Some(url) && self.pane.link_card.over {
+            self.pane.link_card.position = position;
+            return;
+        }
+        self.pane.link_card.generation = self.pane.link_card.generation.wrapping_add(1);
+        let generation = self.pane.link_card.generation;
+        self.pane.link_card.track(url, position, true);
+        self.pane.link_card.visible = false;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(okilum_shell_text::reader_link_card::SHOW_DELAY)
+                .await;
+            let _ = this.update_in_own_window(cx, |this, _, cx| {
+                if this.pane.link_card.generation == generation && this.pane.link_card.over {
+                    this.pane.link_card.visible = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn render_link_card(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        self.pane.link_card.overlay(&self.pane.prepared_links, window, cx)
     }
 
     pub(super) fn hover_note(
@@ -795,6 +849,7 @@ mod tests {
             reason: String::new(),
             action_url: None,
             target_revision: None,
+            file_bytes: None,
         };
         let states: prepared_links::States = Arc::new(
             [
@@ -849,6 +904,7 @@ mod tests {
                     reason: String::new(),
                     action_url: None,
                     target_revision: None,
+                    file_bytes: None,
                 },
             );
         }
@@ -958,7 +1014,8 @@ mod tests {
             assert!(
                 link_presentation("https://example.org", &r.pane.prepared_links, &cards)
                     .tooltip
-                    .is_some()
+                    .is_none(),
+                "external links use the custom hover card"
             );
         });
         let origin = reader.read_with(visual, |r, cx| {

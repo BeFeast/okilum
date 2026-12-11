@@ -148,6 +148,7 @@ pub(super) fn prepare(
                 let rel = crate::vault::note_path(relative);
                 let url = format!("okilum://attachment/{}", encode(&rel));
                 let mut found = result("attachment", LinkStatus::Resolved, "Preview file", url);
+                found.1.file_bytes = std::fs::metadata(&real).ok().map(|m| m.len());
                 found.0.candidates.push(rel);
                 Some(found)
             }

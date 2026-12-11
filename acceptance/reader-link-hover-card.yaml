@@ -1,0 +1,44 @@
+# #3806: Reader link hovers use a custom card with file/external detail,
+# offset from the pointer (not the stock tooltip under the cursor).
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [260, 50, 1106, 680]
+note: |
+  # Link hover cards
+
+  | Kind | Link |
+  | ---- | ---- |
+  | Audio | [Chime](assets/chime.wav) |
+  | Missing | [Gone](assets/missing.wav) |
+  | Web | [Docs](https://example.invalid/okilum/docs) |
+ready_text: Link hover cards
+wait_for_vault: 20
+generate:
+  - path: assets/chime.wav
+    kind: wav
+steps:
+  - id: hover-wav
+    hover_word: Chime
+    hover_region: [260, 50, 1106, 680]
+    wait: 1
+    text: [chime, WAV, assets, Click to preview]
+  - id: leave-wav
+    hover: [1200, 650]
+    hover_region: [0, 0, 1366, 768]
+    wait: 0.4
+  - id: hover-missing
+    hover_word: Gone
+    hover_region: [260, 50, 1106, 680]
+    wait: 1.5
+    text: File not found
+  - id: leave-missing
+    hover: [1200, 650]
+    hover_region: [0, 0, 1366, 768]
+    wait: 0.4
+  - id: hover-external
+    hover: [740, 308]
+    wait: 1.5
+    text: [example.invalid, Click to open]

@@ -2174,6 +2174,7 @@ impl Reader {
                 }
             }))
             .children(self.render_hover_preview(window, cx))
+            .children(self.render_link_card(window, cx))
             .map(|view| {
                 #[cfg(any(unix, windows))]
                 let view = view.children(self.render_move_picker());

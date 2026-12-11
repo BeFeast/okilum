@@ -183,6 +183,18 @@ fn attach(row: Stateful<Div>, entry: NavEntry, vault: SharedString, body: Body) 
         })
 }
 
+/// Place a cursor-anchored card beside the pointer and flip at viewport edges.
+/// Shared by note lists (#3800) and Reader link cards (#3806).
+pub fn place_cursor_card(
+    pointer: Point<Pixels>,
+    anchor: Bounds<Pixels>,
+    card: Size<Pixels>,
+    viewport: Size<Pixels>,
+    margin: Pixels,
+) -> Point<Pixels> {
+    origin(pointer, anchor, card, viewport, margin)
+}
+
 /// Place the card below the row, or above when it would pass the bottom edge.
 /// Using both row edges lets the pointer move anywhere within the row without
 /// either obscuring it or making vertical placement jitter.
