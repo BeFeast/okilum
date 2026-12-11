@@ -1,17 +1,17 @@
-//! `Recent in <vault>` rows of the vault menu and their hover card (#3763).
-//!
-//! A row truncates its title to fit the menu (#3758); hovering any row shows
-//! a card beside the menu with the full title, its folder and age, and a
-//! native preview of the note. The card is drawn in its own deferred layer
-//! like a submenu, so the menu's scroll area never clips it, and it lives in
-//! the row's render tree, so it goes away with the hover or the menu. The
-//! preview body comes from the caller, which reads it off the UI thread;
-//! painting never touches the disk.
+//! Cursor-anchored preview shared by note and file lists. The caller supplies
+//! prepared content; neither placement nor painting reads from disk.
 use crate::{prelude::*, quick_open::NavEntry};
+use gpui_base::ElementExt as _;
 use gpui_component::{menu::PopupMenuItem, IconName, ThemeStyled as _};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use unicode_segmentation::UnicodeSegmentation as _;
 
-pub const CARD_WIDTH: f32 = 340.;
+const CARD_WIDTH: f32 = 340.;
+const MARGIN: f32 = 8.;
+const GAP: f32 = 10.;
+const PADDING: f32 = 12.;
+const CAPTION_SIZE: f32 = 11.;
+const SHOW_DELAY: Duration = Duration::from_millis(150);
 /// Size of the preview body inside the card's bordered frame, in pixels.
 pub const BODY_SIZE: (u32, u32) = (314, 132);
 const LOADING: &str = "Loading preview…";
@@ -22,7 +22,7 @@ pub enum Preview {
     /// Unreadable, outside the vault, or a type without a preview: the card
     /// shows the reason and only what the row already shows.
     Unavailable(SharedString),
-    Ready(AnyElement),
+    Ready(AnyElement, Option<SharedString>),
 }
 
 /// Renders the body for a vault-relative path; called only while its card shows.
@@ -30,25 +30,28 @@ pub type Body = Rc<dyn Fn(&str, &mut Window, &mut App) -> Preview>;
 
 /// The Recent row under the pointer, one per open menu.
 #[derive(Default)]
-pub struct Hovered(Option<String>);
+pub struct Hovered {
+    path: Option<String>,
+    delay: Option<Task<()>>,
+    ready: bool,
+}
 
 impl Hovered {
-    pub fn path(&self) -> Option<&str> {
-        self.0.as_deref()
-    }
-
     pub fn clear(&mut self) {
-        self.0 = None;
+        *self = Self::default();
     }
 }
 
-/// The folder (or the vault, at its root) and when the note was opened.
+/// Vault, optional nested folder, and the time of the last open.
 pub fn meta(path: &str, vault: &str, age: Option<&str>) -> String {
-    let folder = path.rsplit_once('/').map_or(vault, |(folder, _)| folder);
+    let location = path.rsplit_once('/').map_or_else(
+        || vault.to_owned(),
+        |(folder, _)| format!("{vault} · {folder}"),
+    );
     match age {
-        Some(age @ ("now" | "yesterday")) => format!("{folder} · opened {age}"),
-        Some(age) => format!("{folder} · opened {age} ago"),
-        None => folder.to_owned(),
+        Some(age @ ("now" | "yesterday")) => format!("{location} · opened {age}"),
+        Some(age) => format!("{location} · opened {age} ago"),
+        None => location,
     }
 }
 
@@ -65,69 +68,77 @@ pub fn file_entry(path: &str, label: String, history: &[(String, u64)]) -> NavEn
     }
 }
 
-enum CardSide {
-    /// Vault-menu rows: the card sits just past the row's right edge.
-    BeyondRightEdge,
-    /// Recent gallery compact rows: keep the card inside the dialog by growing it leftward.
-    WithinRowRight,
-    FileRow,
-    FileRowLeft,
-    At(Point<Pixels>),
+/// The URL captured from the note's frontmatter during background preparation.
+pub fn source_url(frontmatter: &str) -> Option<SharedString> {
+    use okilum_core::properties::{parse, PropertyValue};
+    let properties = parse(frontmatter).ok()?;
+    ["source", "source_url", "url"].iter().find_map(|key| {
+        properties
+            .iter()
+            .find_map(|property| match &property.value {
+                PropertyValue::Url(value) if property.key == *key => {
+                    let url = url::Url::parse(value).ok()?;
+                    matches!(url.scheme(), "http" | "https").then(|| url.to_string().into())
+                }
+                _ => None,
+            })
+    })
 }
 
-/// The hover card beside a row; same drawing as vault-menu Recent (#3763, #3794).
-pub fn hover_card(
-    entry: &NavEntry,
-    vault: &str,
-    body: &Body,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    card(entry, vault, body, CardSide::BeyondRightEdge, window, cx)
-}
-
-pub fn hover_card_within_row(
-    entry: &NavEntry,
-    vault: &str,
-    body: &Body,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    card(entry, vault, body, CardSide::WithinRowRight, window, cx)
-}
-
-/// Hover tracking shared by menu rows and the Recent gallery compact list.
-pub fn hover_pointer(
+/// A gallery/menu row whose bounded preview is already being prepared in a batch.
+pub fn cached_row(
+    row: Stateful<Div>,
+    entry: NavEntry,
+    vault: SharedString,
     hovered: Entity<Hovered>,
-    path: String,
-) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-    move |over, window, cx| {
+    body: Body,
+    cx: &App,
+) -> Stateful<Div> {
+    let path = entry.path.clone();
+    let state = hovered.read(cx);
+    let shown = state.ready && state.path.as_ref() == Some(&path);
+    let scroll = hovered.clone();
+    let click = hovered.clone();
+    row.on_hover(move |over, window, cx| {
         hovered.update(cx, |hovered, cx| {
             if *over {
-                hovered.0 = Some(path.clone());
-            } else if hovered.0.as_deref() == Some(path.as_str()) {
-                hovered.0 = None;
+                let timer = cx.background_executor().timer(SHOW_DELAY);
+                hovered.path = Some(path.clone());
+                hovered.ready = false;
+                hovered.delay = Some(cx.spawn_in(window, async move |state, cx| {
+                    timer.await;
+                    let _ = state.update_in(cx, |state, window, _| {
+                        state.ready = true;
+                        window.refresh();
+                    });
+                }));
+            } else if hovered.path.as_ref() == Some(&path) {
+                hovered.clear();
             }
-            cx.notify();
+            window.refresh();
         });
+    })
+    .on_scroll_wheel(move |_, window, cx| {
+        scroll.update(cx, |hovered, _| hovered.clear());
         window.refresh();
-    }
+    })
+    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        click.update(cx, |hovered, _| hovered.clear());
+        window.refresh();
+    })
+    .when(shown, |row| attach(row, entry, vault, body))
 }
 
-/// One Recent row. The caller adds the click that opens the note.
+/// One vault-menu Recent row. The caller adds the click that opens the note.
 pub fn item(
     entry: NavEntry,
     vault: SharedString,
     hovered: Entity<Hovered>,
     body: Body,
 ) -> PopupMenuItem {
-    PopupMenuItem::element(move |window, cx| {
-        let path = entry.path.clone();
-        let shown = hovered.read(cx).path() == Some(path.as_str());
-        let card =
-            shown.then(|| card(&entry, &vault, &body, CardSide::BeyondRightEdge, window, cx));
-        let hovered = hovered.clone();
-        h_flex()
+    PopupMenuItem::element(move |_, cx| {
+        let path = &entry.path;
+        let row = h_flex()
             .id(SharedString::from(format!("recent-row-{path}")))
             .debug_selector(|| format!("recent-row-{}", entry.path))
             .flex_1()
@@ -141,98 +152,232 @@ pub fn item(
                     .child(entry.label.clone()),
             )
             .children(entry.location.as_ref().map(|location| {
-                let muted = cx.theme().muted_foreground;
-                let label = div().max_w(px(146.)).truncate().text_xs();
-                label.text_color(muted).child(location.clone())
-            }))
-            .on_hover(hover_pointer(hovered, path))
-            .children(card)
+                div()
+                    .max_w(px(146.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(location.clone())
+            }));
+        cached_row(
+            row,
+            entry.clone(),
+            vault.clone(),
+            hovered.clone(),
+            body.clone(),
+            cx,
+        )
     })
     .icon(IconName::FileText)
+}
+
+fn attach(row: Stateful<Div>, entry: NavEntry, vault: SharedString, body: Body) -> Stateful<Div> {
+    row.on_mouse_move(|_, window, _| window.refresh())
+        .on_prepaint(move |bounds, window, cx| {
+            if bounds
+                .intersect(&window.content_mask().bounds)
+                .contains(&window.mouse_position())
+            {
+                card(&entry, &vault, &body, bounds, window, cx);
+            }
+        })
+}
+
+/// Place the card below the row, or above when it would pass the bottom edge.
+/// Using both row edges lets the pointer move anywhere within the row without
+/// either obscuring it or making vertical placement jitter.
+fn origin(
+    pointer: Point<Pixels>,
+    row: Bounds<Pixels>,
+    card: Size<Pixels>,
+    viewport: Size<Pixels>,
+    margin: Pixels,
+) -> Point<Pixels> {
+    let right = pointer.x + px(GAP);
+    let left = pointer.x - px(GAP) - card.width;
+    let x = if right + card.width <= viewport.width - margin {
+        right
+    } else {
+        left
+    };
+    let below = row.bottom() + px(GAP);
+    let y = if below + card.height <= viewport.height - margin {
+        below
+    } else {
+        row.top() - px(GAP) - card.height
+    };
+    point(
+        x.clamp(margin, (viewport.width - margin - card.width).max(margin))
+            .round(),
+        y.round(),
+    )
 }
 
 fn card(
     entry: &NavEntry,
     vault: &str,
     body: &Body,
-    side: CardSide,
+    row: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
-) -> impl IntoElement {
-    let muted = cx.theme().muted_foreground;
-    let placeholder = |text: SharedString, selector: &'static str| {
-        let note = div().debug_selector(|| selector.into()).p_2().text_xs();
-        note.text_color(muted).child(text).into_any_element()
+) {
+    let viewport = window.viewport_size();
+    let margin = window.client_inset().unwrap_or_default() + px(MARGIN);
+    let width = px(CARD_WIDTH).min(viewport.width - margin * 2.);
+    let height = (viewport.height - margin - row.bottom()).max(row.top() - margin) - px(GAP);
+    if width <= px(PADDING * 2.) || height < px(64.) {
+        return;
+    }
+    let (preview, url) = match body(&entry.path, window, cx) {
+        Preview::Ready(element, url) => (element, url),
+        Preview::Loading => (
+            placeholder(entry, LOADING.into(), "recent-hover-loading", cx),
+            None,
+        ),
+        Preview::Unavailable(reason) => (
+            placeholder(entry, reason, "recent-hover-unavailable", cx),
+            None,
+        ),
     };
-    let preview = match body(&entry.path, window, cx) {
-        Preview::Ready(element) => element,
-        Preview::Loading => placeholder(LOADING.into(), "recent-hover-loading"),
-        Preview::Unavailable(reason) => placeholder(reason, "recent-hover-unavailable"),
-    };
-    let frame = v_flex()
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let url = url.map(|url| middle_ellipsis(&url, width - px(PADDING * 2.), window));
+    let mut frame = v_flex()
         .id("recent-hover-card")
         .debug_selector(|| "recent-hover-card".into())
-        .when(
-            !matches!(
-                side,
-                CardSide::FileRow | CardSide::FileRowLeft | CardSide::At(_)
-            ),
-            |frame| frame.occlude(),
-        )
-        .w(px(CARD_WIDTH))
-        .p_3()
-        .gap_1()
+        .w(width)
+        .max_h(height)
+        .overflow_hidden()
+        .p(px(PADDING))
+        .gap_2()
         .whitespace_normal()
         .popover_style(cx)
         .child(
             div()
-                .debug_selector(|| "recent-hover-title".into())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(entry.label.clone()),
+                .debug_selector(|| "recent-hover-preview".into())
+                .w_full()
+                .h(px(BODY_SIZE.1 as f32 + 2.).min((height - px(76.)).max(px(0.))))
+                .overflow_hidden()
+                .rounded(theme.radius)
+                .bg(theme.muted)
+                .border_1()
+                .border_color(theme.border)
+                .child(preview),
         )
-        .child(div().text_xs().text_color(muted).child(meta(
-            &entry.path,
-            vault,
-            entry.age.as_deref(),
-        )))
+        .child(
+            v_flex()
+                .w_full()
+                .gap_0p5()
+                .child(
+                    div()
+                        .debug_selector(|| "recent-hover-title".into())
+                        .w_full()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(entry.label.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_xs()
+                        .truncate()
+                        .text_color(muted)
+                        .child(meta(
+                            entry
+                                .external_vault_target()
+                                .map_or(entry.path.as_str(), |(_, relative)| relative),
+                            vault,
+                            entry.age.as_deref(),
+                        )),
+                )
+                .children(url.map(|url| {
+                    div()
+                        .w_full()
+                        .text_size(px(CAPTION_SIZE))
+                        .whitespace_nowrap()
+                        .text_color(muted)
+                        .child(url)
+                })),
+        )
+        .into_any_element();
+    let measured = frame.layout_as_root(
+        size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+        window,
+        cx,
+    );
+    let at = origin(window.mouse_position(), row, measured, viewport, margin);
+    window.defer_draw(frame, at, gpui_base::POPUP_PRIORITY + 1, None);
+}
+
+fn placeholder(
+    entry: &NavEntry,
+    reason: SharedString,
+    selector: &'static str,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let kind = Path::new(&entry.path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty() && ext.len() <= 12)
+        .map_or_else(|| "FILE".to_owned(), str::to_uppercase);
+    v_flex()
+        .debug_selector(|| selector.into())
+        .size_full()
+        .justify_center()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(theme.muted_foreground)
         .child(
             div()
-                .debug_selector(|| "recent-hover-preview".into())
-                .mt_1()
-                .w(px(BODY_SIZE.0 as f32 + 2.))
-                .h(px(BODY_SIZE.1 as f32 + 2.))
-                .overflow_hidden()
-                .rounded(cx.theme().radius)
+                .px_2()
+                .py_0p5()
+                .rounded(theme.radius)
+                .bg(theme.popover)
                 .border_1()
-                .border_color(cx.theme().border)
-                .child(preview),
-        );
-    let card = match side {
-        CardSide::BeyondRightEdge => frame.ml(px(16.)),
-        CardSide::WithinRowRight => frame.mr(px(16.)),
-        CardSide::FileRow | CardSide::At(_) => frame.ml(px(8.)),
-        CardSide::FileRowLeft => frame.mr(px(8.)),
+                .border_color(theme.border)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(kind),
+        )
+        .child(div().max_w_full().px_2().truncate().child(reason))
+        .into_any_element()
+}
+
+fn middle_ellipsis(url: &str, width: Pixels, window: &Window) -> String {
+    let style = window.text_style();
+    let measure = |text: &str| {
+        window
+            .text_system()
+            .shape_line(
+                text.to_owned().into(),
+                px(CAPTION_SIZE),
+                &[style.to_run(text.len())],
+                None,
+            )
+            .width()
     };
-    let anchor = anchored()
-        .anchor(if matches!(side, CardSide::FileRowLeft) {
-            Anchor::TopRight
-        } else {
-            Anchor::TopLeft
-        })
-        .snap_to_window_with_margin(Edges::all(px(8.)))
-        .child(card);
-    let layer = deferred(match side {
-        CardSide::At(point) => anchor.position(point),
-        _ => anchor,
-    })
-    .with_priority(gpui_base::POPUP_PRIORITY + 1);
-    match side {
-        CardSide::BeyondRightEdge | CardSide::FileRow => {
-            div().absolute().top_0().left(relative(1.)).child(layer)
-        }
-        CardSide::WithinRowRight => div().absolute().top_0().right_0().child(layer),
-        CardSide::FileRowLeft | CardSide::At(_) => div().absolute().top_0().left_0().child(layer),
+    if measure(url) <= width {
+        return url.to_owned();
     }
+    let mut boundaries: Vec<_> = url.grapheme_indices(true).map(|(at, _)| at).collect();
+    let count = boundaries.len();
+    boundaries.push(url.len());
+    let shorten = |keep: usize| {
+        let left = boundaries[keep.div_ceil(2)];
+        let right = boundaries[count - keep / 2];
+        format!("{}…{}", &url[..left], &url[right..])
+    };
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        if measure(&shorten(middle)) <= width {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    shorten(low)
 }
 
 /// A list row's preview is loaded only after the pointer rests on the row.
@@ -241,16 +386,15 @@ pub struct FileRow<T: Send + Sync + 'static> {
     row: Stateful<Div>,
     entry: NavEntry,
     root: PathBuf,
-    vault: SharedString,
+    vault_name: fn(&Path, &App) -> String,
     id: SharedString,
-    side: CardSide,
     load: Load<T>,
     preview: Draw<T>,
     escape: Option<EscapePreview<T>>,
 }
 
 type Load<T> = fn(&Path, &str) -> Result<T, SharedString>;
-type Draw<T> = fn(&T, u64, &mut App) -> AnyElement;
+type Draw<T> = fn(&T, u64, &mut App) -> Preview;
 
 struct FileHover<T> {
     task: Option<Task<()>>,
@@ -308,7 +452,7 @@ impl<T: Send + Sync + 'static> FileHover<T> {
         cx: &mut Context<Self>,
     ) {
         self.clear(window);
-        let delay = cx.background_executor().timer(Duration::from_millis(150));
+        let delay = cx.background_executor().timer(SHOW_DELAY);
         self.task = Some(cx.spawn_in(window, async move |state, cx| {
             delay.await;
             let result = cx
@@ -330,7 +474,7 @@ fn body<T: Send + Sync + 'static>(state: Entity<FileHover<T>>, draw: Draw<T>) ->
     Rc::new(move |_, _, cx| match state.read(cx).result.clone() {
         None => Preview::Loading,
         Some(Err(reason)) => Preview::Unavailable(reason),
-        Some(Ok(value)) => Preview::Ready(draw(&value, key, cx)),
+        Some(Ok(value)) => draw(&value, key, cx),
     })
 }
 
@@ -358,14 +502,19 @@ impl<T: Send + Sync + 'static> LinkedRow<T> {
         cx: &mut Context<Self>,
     ) {
         if let Some(entry) = entry {
+            if let Some((_, _, position)) = self
+                .target
+                .as_mut()
+                .filter(|(url, old, _)| *url == source && old.path == entry.path)
+            {
+                *position = window.mouse_position();
+                window.refresh();
+                return;
+            }
             self.state.update(cx, |state, cx| {
                 state.start(root.into(), entry.path.clone(), load, window, cx)
             });
-            self.target = Some((
-                source,
-                entry,
-                window.mouse_position() + point(px(8.), px(14.)),
-            ));
+            self.target = Some((source, entry, window.mouse_position()));
         } else if self
             .target
             .as_ref()
@@ -378,25 +527,27 @@ impl<T: Send + Sync + 'static> LinkedRow<T> {
 
     pub fn render(
         hover: &Entity<Self>,
-        vault: &str,
+        vault: SharedString,
         draw: Draw<T>,
-        window: &mut Window,
-        cx: &mut App,
+        cx: &App,
     ) -> Option<AnyElement> {
         let (state, (_, entry, at)) = {
             let hover = hover.read(cx);
             (hover.state.clone(), hover.target.clone()?)
         };
         state.read(cx).result.as_ref()?;
+        let body = body(state, draw);
         Some(
-            card(
-                &entry,
-                vault,
-                &body(state, draw),
-                CardSide::At(at),
-                window,
-                cx,
+            canvas(
+                move |_, window, cx| {
+                    // The rich-text event supplies a point rather than row bounds.
+                    let line = window.text_style().line_height_in_pixels(window.rem_size());
+                    let row = Bounds::new(at - point(px(0.), line), size(px(0.), line * 2.));
+                    card(&entry, &vault, &body, row, window, cx);
+                },
+                |_, _, _, _| {},
             )
+            .absolute()
             .into_any_element(),
         )
     }
@@ -408,6 +559,7 @@ impl<T: Send + Sync + 'static> FileRow<T> {
         row: Stateful<Div>,
         entry: NavEntry,
         root: &Path,
+        vault_name: fn(&Path, &App) -> String,
         load: Load<T>,
         preview: Draw<T>,
     ) -> Self {
@@ -418,19 +570,12 @@ impl<T: Send + Sync + 'static> FileRow<T> {
             entry.path
         )
         .into();
-        let vault = root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-            .into();
         Self {
             row,
             entry,
             root: root.into(),
-            vault,
+            vault_name,
             id,
-            side: CardSide::FileRow,
             load,
             preview,
             escape: None,
@@ -438,11 +583,6 @@ impl<T: Send + Sync + 'static> FileRow<T> {
     }
     pub fn escape_dismissible(mut self, handle: &EscapePreview<T>) -> Self {
         self.escape = Some(EscapePreview(handle.0.clone()));
-        self
-    }
-
-    pub fn beside_left(mut self) -> Self {
-        self.side = CardSide::FileRowLeft;
         self
     }
 
@@ -458,9 +598,8 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
             row,
             mut entry,
             root,
-            vault,
+            vault_name,
             id,
-            side,
             load,
             preview,
             escape,
@@ -475,29 +614,18 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
         }
         let vault = if entry.unsaved {
             "Unsaved draft".into()
-        } else if entry.vault_root.is_some() {
-            root.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-                .into()
         } else {
-            vault
+            vault_name(&root, cx).into()
         };
         entry.path = path.clone();
         let state = window.use_keyed_state(id, cx, |_, _| FileHover::default());
         let scroll = state.clone();
         let click = state.clone();
-        let card = state.read(cx).result.is_some().then(|| {
-            card(
-                &entry,
-                &vault,
-                &body(state.clone(), preview),
-                side,
-                window,
-                cx,
-            )
-        });
+        let display = state
+            .read(cx)
+            .result
+            .is_some()
+            .then(|| body(state.clone(), preview));
         row.on_hover(move |over, window, cx| {
             if *over {
                 if let Some(handle) = &escape {
@@ -518,7 +646,7 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             click.update(cx, |state, _| state.clear(window));
         })
-        .children(card)
+        .when_some(display, |row, body| attach(row, entry, vault, body))
     }
 }
 

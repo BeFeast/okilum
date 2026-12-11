@@ -29,8 +29,8 @@ steps:
     hover_word: Almanac
     hover_region: [0, 30, 1366, 180]
     wait: 1.5
-    region: [474, 48, 345, 205]
-    text_order: [Observatory Almanac, Saturn rises]
+    region: [395, 74, 435, 255]
+    text_order: [Saturn rises, Observatory Almanac]
   - id: leave-pin
     hover: [1000, 600]
     wait: 0.5

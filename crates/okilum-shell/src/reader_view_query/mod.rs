@@ -391,9 +391,8 @@ pub(super) fn render(
     let vault = vault_name::shown(&reader.vault_root, cx);
     let card = okilum_shell_kit::recent_hover::LinkedRow::render(
         &hover,
-        &vault,
-        reader_recent::hover_thumbnail,
-        window,
+        vault.into(),
+        reader_recent::gallery::hover_preview,
         cx,
     );
     let home = content.home_links.is_some();

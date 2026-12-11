@@ -6,7 +6,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window,
 };
 use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
-use okilum_core::now_feed::PresentedItem;
+use okilum_core::now_feed::{FeedOpen, PresentedItem};
 
 pub fn item(
     item: &PresentedItem,
@@ -33,7 +33,9 @@ pub fn item(
         .when(!selected, |row| {
             row.hover(move |style| style.bg(palette.hover))
         })
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .when(matches!(item.open, FeedOpen::Live(_)), |row| {
+            row.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        })
         .on_click(on_click)
         .child(
             div()

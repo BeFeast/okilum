@@ -501,16 +501,6 @@ impl Reader {
             "planned" | "planning" => tokens.text_muted,
             _ => tokens.accent,
         };
-        let tooltip = format!(
-            "{}\n{} files changed this week{}",
-            location(&activity.unit.path),
-            activity.count,
-            if status.is_empty() {
-                String::new()
-            } else {
-                format!(" · {status}")
-            }
-        );
         let preview = self.list_preview_entry(&open, activity.unit.title.clone());
         let row = h_flex()
             .id(SharedString::from(format!(
@@ -532,9 +522,6 @@ impl Reader {
                 } else {
                     brand::reader_palette(cx).hover
                 })
-            })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
             .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
             .child(
@@ -617,8 +604,10 @@ impl Reader {
                     "now-note".into()
                 }
             })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            .when(preview.folder, |row| {
+                row.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
             })
             .hover(|style| {
                 style.bg(if selected {

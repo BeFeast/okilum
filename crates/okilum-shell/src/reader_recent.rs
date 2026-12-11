@@ -17,15 +17,18 @@ pub(super) fn list_hover(
     root: &Path,
     entry: reader_title_nav::Entry,
 ) -> okilum_shell_kit::recent_hover::FileRow<gallery::Preview> {
-    okilum_shell_kit::recent_hover::FileRow::new(row, entry, root, hover_load, hover_thumbnail)
+    okilum_shell_kit::recent_hover::FileRow::new(
+        row,
+        entry,
+        root,
+        vault_name::shown,
+        hover_load,
+        gallery::hover_preview,
+    )
 }
 
 pub(super) fn hover_load(root: &Path, path: &str) -> Result<gallery::Preview, SharedString> {
     gallery::load(root, path).map_err(|error| format!("Preview unavailable: {error}").into())
-}
-
-pub(super) fn hover_thumbnail(preview: &gallery::Preview, key: u64, cx: &mut App) -> AnyElement {
-    gallery::thumbnail(preview, key, okilum_shell_kit::recent_hover::BODY_SIZE, cx)
 }
 
 impl Reader {

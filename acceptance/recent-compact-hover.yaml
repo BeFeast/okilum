@@ -1,4 +1,4 @@
-# #3794: Recent dialog Compact rows show the same hover card as vault-menu Recent.
+# Compact rows in the vault-scoped Recent dialog use the shared card.
 appearance: light
 preferences:
   note_open_mode: read
@@ -47,8 +47,8 @@ steps:
     hover_word: "3w"
     hover_region: [260, 60, 840, 640]
     wait: 2
-    region: [0, 0, 1366, 768]
-    text_order: [Quarterly harvest, irrigation notes, reference, Prune, pear, rows]
+    region: [680, 196, 380, 320]
+    text_order: [Prune, pear, rows, Quarterly harvest, irrigation notes, OrchardVault, reference]
   - id: leave-compact-row
     hover: [900, 600]
     wait: 0.6

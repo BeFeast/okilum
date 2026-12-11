@@ -420,7 +420,6 @@ impl Reader {
                     &self.vault_root,
                     entry.clone(),
                 )
-                .beside_left()
                 .escape_dismissible(&self.preview_escape),
             )
             .child(
@@ -509,7 +508,6 @@ impl Reader {
                 }));
                 highlights.sort_by_key(|(range, _)| range.start);
                 let ranges = external.iter().map(|(range, _)| range.clone()).collect();
-                let tooltip_links = external.clone();
                 let text = InteractiveText::new(
                     ("bl-context", lx),
                     StyledText::new(context).with_highlights(highlights),
@@ -517,15 +515,6 @@ impl Reader {
                 .on_click(ranges, move |ix, _, cx| {
                     cx.stop_propagation();
                     cx.open_url(&external[ix].1);
-                })
-                .tooltip(move |ix, window, cx| {
-                    let (_, url) = tooltip_links.iter().find(|(r, _)| r.contains(&ix))?;
-                    Some(
-                        gpui_component::tooltip::Tooltip::new(prepared_links::external_tooltip(
-                            url,
-                        )?)
-                        .build(window, cx),
-                    )
                 });
                 let row = div()
                     .id(SharedString::from(format!("bl-{gx}-{lx}")))
@@ -548,9 +537,7 @@ impl Reader {
                         )
                     }))
                     .child(text);
-                reader_recent::list_hover(row, &self.vault_root, entry.clone())
-                    .beside_left()
-                    .segment(lx + 1)
+                reader_recent::list_hover(row, &self.vault_root, entry.clone()).segment(lx + 1)
             })
             .collect::<Vec<_>>();
         let card = v_flex().child(header).child(
