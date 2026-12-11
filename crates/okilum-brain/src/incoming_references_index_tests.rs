@@ -178,7 +178,15 @@ fn markdown_missing_source_and_occupied_fallback_refresh() {
         let before = okilum_core::Vault::scan_metadata(&index.root).unwrap();
         std::os::unix::fs::symlink("../target.md", index.root.join("notes/target.md")).unwrap();
         let after = okilum_core::Vault::scan_metadata(&index.root).unwrap();
-        assert_eq!(before.entries, after.entries);
+        // A file symlink keeps its vault-relative path in the tree (PRD, identity
+        // is the path from the vault root), so it occupies the fallback as a note.
+        let alias = okilum_core::vault::VaultEntry {
+            path: "notes/target.md".into(),
+            kind: okilum_core::vault::EntryKind::Markdown,
+        };
+        assert!(!before.entries.contains(&alias));
+        assert!(after.entries.contains(&alias));
+        assert_eq!(after.entries.len(), before.entries.len() + 1);
         assert_ne!(
             before.link_inventory_revision(),
             after.link_inventory_revision()
