@@ -27,9 +27,13 @@ steps:
     keys: [e]
     mods: [ctrl]
     wait: 0.4
-  - id: type-and-save
+  - id: type-edit
     keys: [End, Return, e, d, i, t, e, d]
-    wait: 2.5
+    wait: 0.4
+  - id: type-and-save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
     vault_text_contains:
       Real.md: edited
     vault_symlink:
