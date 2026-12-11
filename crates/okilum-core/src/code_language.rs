@@ -125,6 +125,34 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("zig", "zig"),
 ];
 
+/// A known extension for a canonical language name, if the inventory has one.
+fn known_file_extension(language: &str) -> Option<&'static str> {
+    EXTENSIONS
+        .iter()
+        .find_map(|&(name, extension)| (name == language).then_some(extension))
+}
+
+/// Name and extension shown on a fence glyph's card (#3690).
+///
+/// A known language, including one named by its extension (`md`, `py`), gets
+/// its display name and extension. An unknown label is shown as written and
+/// has no extension line. This is separate from [`file_extension`], which
+/// still invents a temporary-file suffix for the external editor.
+pub fn fence_display(language: &str) -> (&str, Option<&'static str>) {
+    let canonical = canonical(language);
+    EXTENSIONS
+        .iter()
+        .find(|(name, _)| *name == canonical)
+        .or_else(|| {
+            EXTENSIONS
+                .iter()
+                .find(|(_, extension)| *extension == canonical)
+        })
+        .map_or((language, None), |&(name, extension)| {
+            (display_name(name), Some(extension))
+        })
+}
+
 /// The file extension for a code block's language, for a temporary file an
 /// external editor opens (#1993). A known language (by any alias) gets its
 /// usual extension; an unknown one that is a short plain word is used as
@@ -133,8 +161,8 @@ pub fn file_extension(language: Option<&str>) -> String {
     let Some(language) = language.map(canonical).filter(|l| !l.is_empty()) else {
         return "txt".into();
     };
-    if let Some((_, extension)) = EXTENSIONS.iter().find(|(name, _)| *name == language) {
-        return (*extension).into();
+    if let Some(extension) = known_file_extension(&language) {
+        return extension.into();
     }
     if language.len() <= 16 && language.bytes().all(|b| b.is_ascii_alphanumeric()) {
         language
@@ -178,6 +206,24 @@ mod tests {
                 file_extension(Some(canonical_name)),
                 "{alias}"
             );
+        }
+    }
+
+    #[test]
+    fn fence_cards_name_known_languages_and_omit_unknown_extensions() {
+        for (language, expected) in [
+            ("cpp", ("C++", Some("cpp"))),
+            ("c++", ("C++", Some("cpp"))),
+            ("py", ("Python", Some("py"))),
+            ("python", ("Python", Some("py"))),
+            ("rs", ("Rust", Some("rs"))),
+            ("md", ("Markdown", Some("md"))),
+            ("sh", ("Shell (bash)", Some("sh"))),
+            ("quuxlang", ("quuxlang", None)),
+            ("Quuxlang", ("Quuxlang", None)),
+            ("custom-language", ("custom-language", None)),
+        ] {
+            assert_eq!(fence_display(language), expected, "{language}");
         }
     }
 

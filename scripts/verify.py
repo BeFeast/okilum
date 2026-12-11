@@ -759,7 +759,10 @@ def condition(path, rule, default_region):
     details, ok = {}, True
     if 'text' in rule:
         details['text'] = text(path, rule.get('region', default_region))
-        ok = ok and rule['text'] in details['text']
+        needles = rule['text']
+        if isinstance(needles, str):
+            needles = [needles]
+        ok = ok and all(needle in details['text'] for needle in needles)
     if 'pixels' in rule:
         spec = rule['pixels']
         details['pixels'] = pixels(path, spec['region'], spec['expression'])
@@ -777,6 +780,10 @@ def act(rig, spec):
         time.sleep(.3)
         started = time.monotonic()
         wlr('click', 'left')
+        return started
+    if 'hover' in spec:
+        started = time.monotonic()
+        rig.move_pointer(*spec['hover'])
         return started
     args = []
     for m in spec.get('mods', ()):
@@ -910,9 +917,12 @@ def timed_step(rig, step, scenario, output, scratch, check, *, first_frame=None)
         check['text'] = reads(frames[-1], step)[1]
         raise AssertionError({**check, 'error': f'condition not seen within {round(window * 1000)} ms'})
     check.update(details)
+    check['frame'] = frames.index(frame) + 1
     check['ms'] = round((frame[1] - t0) * 1000)
     check['ms_lower'] = round((frame[0] - t0) * 1000)
     require(check['ms'] <= step['max_ms'], check)
+    if step.get('first_frame'):
+        require(check['frame'] == 1, check)
     if probe:
         pframe, pdetails = first(probe, t1)
         check['probe'] = {'after_ms': probe.get('after_ms', 0), 'max_ms': probe['max_ms'],
@@ -1636,7 +1646,10 @@ def run_app(args, scenario, output, result):
                                 or set(step) & {'text_absent', 'text_order', 'declared_tree_roots'}):
                             check['text'] = text(shot, step.get('region', scenario['region']))
                             if 'max_ms' not in step and 'text' in step:
-                                require(step['text'] in check['text'], check)
+                                needles = step['text']
+                                if isinstance(needles, str):
+                                    needles = [needles]
+                                require(all(needle in check['text'] for needle in needles), check)
                             if 'text_absent' in step:
                                 forbidden = step['text_absent']
                                 if isinstance(forbidden, str):

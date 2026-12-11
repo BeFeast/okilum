@@ -936,10 +936,16 @@ Copy action. This does not change the document's selection-copy format.
 
 Fenced code has equal top and bottom padding. The language glyph and Copy sit
 beside the first line, and long lines wrap within the width left by the controls
-(#3657). Hovering the language glyph shows the language name. Explicit fence
+(#3657). Hovering the language glyph opens a card at once, with no system
+tooltip delay, and the card hides as soon as the pointer leaves. The card
+shows that language's glyph larger, the language name, and its usual file
+extension on the next line (C++ and .cpp). It uses the reader palette in
+light and dark, sits above the glyph and Copy control, and moves below them
+— clear of the code — when the top of the window is too close. Explicit fence
 languages win, with aliases normalised (cs/c# → csharp, sh/shell → bash,
 yml → yaml, js → javascript, ts → typescript, py → python, rs → rust).
-Unknown explicit languages retain their tooltip and the highlighter's plain fallback.
+An unknown explicit language keeps the generic glyph and the fence's own
+text, with no extension line, and the highlighter's plain fallback.
 
 Unlabelled fences use conservative signatures: supported shebangs, nonempty valid
 JSON objects/arrays, typed multi-key YAML mappings, a narrow TOML table shape,

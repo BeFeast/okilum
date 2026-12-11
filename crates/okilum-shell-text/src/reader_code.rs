@@ -1,12 +1,61 @@
 //! Code-block actions. Copy is distinct from Markdown selection/copy.
 use crate::prelude::*;
-use gpui_base::text::CodeBlock;
-use gpui_component::tooltip::Tooltip;
+use gpui_base::{text::CodeBlock, ElementExt as _, POPUP_PRIORITY};
+use okilum_core::code_language;
+use okilum_shell_kit::file_glyph;
+use std::cell::Cell;
 
 struct CopyState {
     value: SharedString,
     copied: bool,
     generation: u64,
+    language_hovered: bool,
+    /// Window bounds of the language glyph, filled during prepaint.
+    language_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// Where the language card sits so it stays off the code and the Copy control.
+struct TooltipPlace {
+    anchor: Anchor,
+    position: Point<Pixels>,
+}
+
+/// Above the glyph when the card fits; otherwise below and to the right of
+/// the Copy control. `None` when neither side has room.
+fn place_language_tooltip(
+    trigger: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    margin: Pixels,
+    gap: Pixels,
+    height: Pixels,
+    rem: Pixels,
+) -> Option<TooltipPlace> {
+    let above = trigger.top() - gap;
+    if above - height >= margin {
+        return Some(TooltipPlace {
+            anchor: Anchor::BottomRight,
+            // Just past the glyph, so the card's right edge stays left of Copy.
+            position: point(trigger.right() + px(8.), above),
+        });
+    }
+    // gap_2, the xsmall Copy button, and the block's right inset.
+    let right = trigger.right() + rem * 2.25 + px(4.);
+    let right_space = viewport.width - right - margin;
+    let below = trigger.bottom() + px(4.);
+    if right_space >= px(96.) && below + height <= viewport.height - margin {
+        return Some(TooltipPlace {
+            anchor: Anchor::TopLeft,
+            position: point(right, below),
+        });
+    }
+    let left = trigger.left() - px(8.);
+    if left - margin >= px(96.) {
+        return Some(TooltipPlace {
+            anchor: Anchor::TopRight,
+            position: point(left, below),
+        });
+    }
+    None
 }
 
 pub fn actions(block: &CodeBlock, _: &mut Window, _: &mut App) -> AnyElement {
@@ -41,6 +90,8 @@ impl RenderOnce for CodeActions {
             value: value.clone(),
             copied: false,
             generation: 0,
+            language_hovered: false,
+            language_bounds: Rc::new(Cell::new(None)),
         });
         if state.read(cx).value != value {
             state.update(cx, |s, _| {
@@ -56,7 +107,7 @@ impl RenderOnce for CodeActions {
             .gap_2()
             .ml_2()
             .when_some(language, |el, language| {
-                el.child(language_glyph(language, offset, cx))
+                el.child(language_glyph(language, offset, &state, window, cx))
             })
             .tab_group()
             .child(
@@ -108,26 +159,150 @@ impl RenderOnce for CodeActions {
     }
 }
 
-fn language_glyph(language: SharedString, offset: usize, cx: &App) -> impl IntoElement {
+fn language_glyph(
+    language: SharedString,
+    offset: usize,
+    state: &Entity<CopyState>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
     let color = badge.map_or_else(|| cx.theme().muted_foreground, |badge| badge.color);
+    let (name, extension) = code_language::fence_display(&language);
+    let label: SharedString = name.to_owned().into();
+    let extension = extension.map(ToOwned::to_owned);
+    let icon = file_glyph::for_fence_language(&language);
+    let bounds = state.read(cx).language_bounds.clone();
+    let hovered = state.read(cx).language_hovered;
+    let trigger = bounds.get();
+    // The pointer is already updated on the frame that handles the move, so
+    // the card is in that frame instead of waiting for the next hover refresh.
+    let pointer_inside = trigger.is_some_and(|trigger| {
+        let pointer = window.mouse_position();
+        pointer.x >= trigger.left()
+            && pointer.x < trigger.right()
+            && pointer.y >= trigger.top()
+            && pointer.y < trigger.bottom()
+    });
+    let place = (hovered || pointer_inside)
+        .then_some(trigger)
+        .flatten()
+        .and_then(|trigger| {
+            let margin = px(4.) + window.client_inset().unwrap_or(px(0.));
+            place_language_tooltip(
+                trigger,
+                window.viewport_size(),
+                margin,
+                window.rem_size() * 0.5 + px(4.),
+                px(48.),
+                window.rem_size(),
+            )
+        });
+    let hover_state = state.clone();
+    let record = bounds.clone();
     h_flex()
         .id("reader-code-language")
         .role(accesskit::Role::Image)
-        .aria_label(language.clone())
+        .aria_label(label.clone())
+        .relative()
         .size_4()
         .justify_center()
         .when_some(badge.and_then(|badge| badge.background), |glyph, bg| {
             glyph.rounded(px(4.)).bg(bg)
         })
-        .child(
-            Icon::default()
-                .path("icons/code-xml.svg")
-                .xsmall()
-                .text_color(color),
-        )
-        .tooltip(move |window, cx| Tooltip::new(language.clone()).build(window, cx))
+        .child(icon.clone().with_size(px(14.)).text_color(color))
+        .on_hover(move |hovered, _, cx| {
+            hover_state.update(cx, |state, cx| {
+                if state.language_hovered != *hovered {
+                    state.language_hovered = *hovered;
+                    cx.notify();
+                }
+            });
+        })
+        .on_prepaint(move |glyph_bounds, _, _| {
+            record.set(Some(glyph_bounds));
+        })
+        .when_some(place, |glyph, place| {
+            glyph.child(language_tooltip(
+                offset, icon, color, label, extension, place, cx,
+            ))
+        })
         .debug_selector(move || format!("reader-code-language-{offset}"))
+}
+
+fn language_tooltip(
+    offset: usize,
+    icon: Icon,
+    color: Hsla,
+    label: SharedString,
+    extension: Option<String>,
+    place: TooltipPlace,
+    cx: &App,
+) -> impl IntoElement {
+    let palette = brand::palette(cx);
+    let badge = brand::reader_palette(cx).code_language;
+    let chip = badge
+        .and_then(|badge| badge.background)
+        .unwrap_or(palette.surface_raised);
+    let name = label.clone();
+    let card = h_flex()
+        .id(SharedString::from(format!(
+            "reader-code-language-tooltip-{offset}"
+        )))
+        .debug_selector(move || format!("reader-code-language-tooltip-{offset}"))
+        .items_center()
+        .gap_2()
+        .h(px(48.))
+        .max_w(px(192.))
+        .px_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface)
+        .shadow_md()
+        .child(
+            h_flex()
+                .flex_none()
+                .justify_center()
+                .size(px(32.))
+                .rounded(px(5.))
+                .bg(chip)
+                .child(icon.with_size(px(24.)).text_color(color)),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(move || format!("reader-code-language-name-{name}"))
+                        .truncate()
+                        .text_size(px(15.))
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child(label),
+                )
+                .when_some(extension, |column, extension| {
+                    let shown = extension.clone();
+                    column.child(
+                        div()
+                            .debug_selector(move || format!("reader-code-language-ext-{shown}"))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(14.))
+                            .line_height(px(16.))
+                            .text_color(palette.text)
+                            .child(format!(".{extension}")),
+                    )
+                }),
+        );
+    deferred(
+        anchored()
+            .anchor(place.anchor)
+            .position(place.position)
+            .snap_to_window_with_margin(px(4.))
+            .child(card),
+    )
+    .with_priority(POPUP_PRIORITY + 1)
 }
 
 #[cfg(test)]
@@ -414,5 +589,95 @@ mod tests {
         visual.run_until_parked();
         assert!(visual.debug_bounds("reader-code-copy-0").is_none());
         assert!(visual.debug_bounds("reader-code-copied-0").is_none());
+    }
+
+    #[test]
+    fn language_tooltip_stays_off_the_glyph_and_the_copy_control() {
+        let viewport = size(px(1366.), px(768.));
+        let trigger = Bounds::new(point(px(940.), px(200.)), size(px(16.), px(16.)));
+        let place =
+            place_language_tooltip(trigger, viewport, px(4.), px(6.), px(48.), px(16.)).unwrap();
+        assert_eq!(place.anchor, Anchor::BottomRight);
+        assert!(place.position.y <= trigger.top());
+        assert!(place.position.x <= trigger.right() + px(8.));
+
+        let near_top = Bounds::new(point(px(940.), px(8.)), size(px(16.), px(16.)));
+        let place =
+            place_language_tooltip(near_top, viewport, px(4.), px(6.), px(48.), px(16.)).unwrap();
+        assert_eq!(place.anchor, Anchor::TopLeft);
+        assert!(place.position.x >= near_top.right() + px(16.) * 2.);
+        assert!(place.position.y >= near_top.bottom());
+    }
+
+    #[gpui::test]
+    fn language_card_appears_on_hover_and_hides_on_leave(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let text = cx.new(|cx| TextViewState::markdown("```cpp\nAmber\n```", cx));
+            let view = cx.new(|_| Fixture {
+                text,
+                copies: Default::default(),
+            });
+            Root::new(view, window, cx)
+        });
+        visual.run_until_parked();
+        let glyph = visual.debug_bounds("reader-code-language-0").unwrap();
+        visual.simulate_mouse_move(glyph.center(), MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        let card = visual
+            .debug_bounds("reader-code-language-tooltip-0")
+            .expect("card on the first hover frame");
+        assert!(visual
+            .debug_bounds("reader-code-language-name-C++")
+            .is_some());
+        assert!(visual
+            .debug_bounds("reader-code-language-ext-cpp")
+            .is_some());
+        let copy = visual.debug_bounds("reader-code-copy-0").unwrap();
+        assert!(
+            card.bottom() <= glyph.top() || card.left() >= copy.right(),
+            "card covers the code row: card={card:?} glyph={glyph:?} copy={copy:?}"
+        );
+        assert!(
+            card.right() <= copy.left()
+                || card.bottom() <= copy.top()
+                || card.left() >= copy.right(),
+            "card covers Copy: card={card:?} copy={copy:?}"
+        );
+        visual.simulate_mouse_move(
+            point(px(20.), px(20.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("reader-code-language-tooltip-0")
+            .is_none());
+    }
+
+    #[gpui::test]
+    fn unknown_language_card_has_the_fence_text_and_no_extension(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let text = cx.new(|cx| TextViewState::markdown("```quuxlang\nBirch\n```", cx));
+            let view = cx.new(|_| Fixture {
+                text,
+                copies: Default::default(),
+            });
+            Root::new(view, window, cx)
+        });
+        visual.run_until_parked();
+        let glyph = visual.debug_bounds("reader-code-language-0").unwrap();
+        visual.simulate_mouse_move(glyph.center(), MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual
+            .debug_bounds("reader-code-language-name-quuxlang")
+            .is_some());
+        assert!(visual
+            .debug_bounds("reader-code-language-ext-quuxlang")
+            .is_none());
+        assert!(visual
+            .debug_bounds("reader-code-language-ext-txt")
+            .is_none());
     }
 }

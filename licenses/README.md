@@ -40,6 +40,9 @@ components; this is a conservative superset of any individual release.
 - Shell icons: Lucide ISC, plus Feather MIT for inherited icons (including
   arrow-up-right, clock, link and list). Lucide.txt retains both notices.
   Source: https://github.com/lucide-icons/lucide/blob/main/LICENSE
+- Fenced-language glyphs use that Lucide bundle and original Okilum MIT
+  letterforms in crates/okilum-shell-kit/src/file_glyph.rs. The drawings
+  contain no brand marks.
 - Project icon picker: the complete Lucide set from lucide-static 0.564.0 (ISC,
   with the same Feather MIT portions; Lucide.txt), the release T3 Code ships,
   bundled as crates/okilum-shell/assets/lucide/lucide.tsv.gz by
