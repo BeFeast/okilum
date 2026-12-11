@@ -129,11 +129,6 @@ impl Reader {
             let close_selector = format!("reader-unpin-{}", pin.path);
             let (open_path, close_path, menu_path) =
                 (pin.path.clone(), pin.path.clone(), pin.path.clone());
-            let tooltip: SharedString = if pin.missing {
-                format!("{} — not found: moved or deleted outside Okilum", pin.path).into()
-            } else {
-                pin.path.clone().into()
-            };
             let menu_reader = entity.clone();
             let missing = pin.missing;
             let close = div()
@@ -162,6 +157,7 @@ impl Reader {
                     })
                     .build(window, cx)
                 });
+            let entry = self.list_preview_entry(&pin.path, pin.label.clone());
             let label = div()
                 .min_w_0()
                 .overflow_hidden()
@@ -169,7 +165,7 @@ impl Reader {
                 .whitespace_nowrap()
                 .child(pin.label)
                 .when(missing, |label| label.line_through());
-            list = list.child(
+            let chip =
                 h_flex()
                     .id(SharedString::from(format!("reader-pin-{index}")))
                     .debug_selector(move || selector.clone())
@@ -206,10 +202,12 @@ impl Reader {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_pinned(&open_path, window, cx)
-                    }))
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                    })
+                    }));
+            list = list.child(
+                div()
+                    .id(("pin-menu", index))
+                    .flex_none()
+                    .child(reader_recent::list_hover(chip, &self.vault_root, entry))
                     .context_menu(move |menu, window, cx| {
                         pin_row_menu(menu, &menu_reader, &menu_path, missing, window, cx)
                     }),

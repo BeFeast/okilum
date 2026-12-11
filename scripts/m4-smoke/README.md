@@ -54,6 +54,24 @@ Every step saves a window-only PNG (`screencapture -x -l <window_id>` via local
 temp file before copying to `--output-dir`) plus `result.json` (build info from
 `--build-info`, permissions, per-step PASS/FAIL, timings, OCR findings).
 
+## Waiting for the UI
+
+No check that waits for a UI change reads the screen or a state file once after
+a fixed sleep. After each action the driver re-captures until the step's
+condition holds or a bounded timeout (3–10 s) passes, and judges the last frame,
+so a slow repaint costs time instead of a false RED:
+
+- The current note comes from the isolated `reader-ui.json` (`vaults.<root>.note`,
+  rewritten ~250 ms after every note change). `open-windows.json` changes only
+  when a window opens, closes, switches vault, gains focus or the app quits, so
+  it is not a signal for a note switch inside a running window.
+- Step 05 first returns to the startup note when the search target is already
+  open (it is, after step 03), so opening the result has to change the note.
+  `details.search_proof` records what proved it (`state`, `header`, or the old
+  `breadcrumb-unchanged-note` fallback when switching away failed).
+- Steps 08, 08b and 08c judge one capture together, re-taken for up to 10 s
+  until all three hold (tree reveal and header can land after the first frame).
+
 ## Usage
 
 ### Locally on macOS

@@ -98,4 +98,4 @@ jobs:
           name: kubernetes-native-${{ runner.os }}
           path: ${{ runner.temp }}/kubernetes-screens/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3

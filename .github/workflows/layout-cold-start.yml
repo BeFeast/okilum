@@ -1,0 +1,118 @@
+# #3667: layout-vault cold start, parent vs head release binaries on one runner.
+# Report-only: launch -> first painted Now feed frame of a 5,000-note layout vault,
+# six interleaved rounds (scripts/perf/layout-cold-start/README.md).
+name: layout-cold-start
+on:
+  push:
+    # Agent runs of a branch head against its parent; nothing else listens here.
+    branches: ['layout-cold-start/**']
+  workflow_dispatch:
+    inputs:
+      head:
+        description: 'Head SHA (empty = the dispatched ref)'
+        required: false
+        type: string
+        default: ''
+      parent:
+        description: 'Parent SHA (empty = the first parent of head)'
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: layout-cold-start-${{ github.ref }}-${{ inputs.head || github.sha }}
+  cancel-in-progress: false
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '4'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=mold'
+      DIAGNOSTIC_FILES: crates/okilum-shell/src/reader_now_feed.rs crates/okilum-shell/src/reader_now_feed/frame_probe.rs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve sources
+        id: source
+        env:
+          PARENT: ${{ inputs.parent }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          parent=$(git rev-parse "${PARENT:-HEAD^}^{commit}")
+          test -f scripts/perf/layout-cold-start/probe.py || { echo "head predates the #3667 probe" >&2; exit 2; }
+          cp -r scripts/perf/layout-cold-start "$RUNNER_TEMP/probe"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "parent=$parent" >> "$GITHUB_OUTPUT"
+      - name: Install build and runtime dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake pkg-config curl git mold zstd \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev libvulkan1 mesa-vulkan-drivers \
+            xvfb xdotool x11-apps dbus
+      - name: Validate the probe
+        run: python3 -m unittest discover -s "$RUNNER_TEMP/probe" -p 'test_*.py'
+      - name: Build head
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          scripts/vendor-setup.sh && scripts/vendor-setup.sh --verify
+          cargo build --release --locked -p okilum-shell --bin okilum
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/okilum "$RUNNER_TEMP/bin/head"
+      - name: Build parent
+        id: parent
+        env:
+          HEAD_SHA: ${{ steps.source.outputs.head }}
+          PARENT_SHA: ${{ steps.source.outputs.parent }}
+        run: |
+          set -euo pipefail
+          git checkout --quiet --detach "$PARENT_SHA"
+          note="parent unpatched"
+          if [ ! -f crates/okilum-shell/src/reader_now_feed/frame_probe.rs ]; then
+            # Only the commit that introduced the diagnostic may lend it to its parent.
+            if [ "$(git rev-parse "$HEAD_SHA^")" != "$PARENT_SHA" ]; then
+              echo "parent predates the now_feed_frame diagnostic; pick a newer parent" >&2; exit 2
+            fi
+            git checkout "$HEAD_SHA" -- $DIAGNOSTIC_FILES
+            note="parent + head's now_feed_frame diagnostic ($DIAGNOSTIC_FILES)"
+          fi
+          echo "note=$note" >> "$GITHUB_OUTPUT"
+          scripts/vendor-setup.sh && scripts/vendor-setup.sh --verify
+          cargo build --release --locked -p okilum-shell --bin okilum
+          cp target/release/okilum "$RUNNER_TEMP/bin/parent"
+      - name: Start the software display
+        run: |
+          Xvfb :99 -screen 0 1366x768x24 >/dev/null 2>&1 &
+          sleep 2
+      - name: Measure parent vs head
+        env:
+          HEAD_SHA: ${{ steps.source.outputs.head }}
+          PARENT_SHA: ${{ steps.source.outputs.parent }}
+          NOTE: ${{ steps.parent.outputs.note }}
+        run: |
+          set -euo pipefail
+          export DISPLAY=:99
+          timeout --signal=TERM --kill-after=5s 1200s dbus-run-session -- \
+            python3 "$RUNNER_TEMP/probe/probe.py" "$RUNNER_TEMP/bin/parent" "$RUNNER_TEMP/bin/head" \
+            "$RUNNER_TEMP/out" --parent-source "$PARENT_SHA" --head-source "$HEAD_SHA" \
+            --note "$NOTE" --markdown "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: layout-cold-start-${{ steps.source.outputs.head || github.sha }}
+          path: |
+            ${{ runner.temp }}/out/summary.json
+            ${{ runner.temp }}/out/**/sample.json
+            ${{ runner.temp }}/out/**/app.log
+            ${{ runner.temp }}/out/**/home/okilum/reader-diagnostic.log
+          retention-days: 3
+          if-no-files-found: warn

@@ -40,6 +40,7 @@
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,7 +80,10 @@ const ANV: &str = "Intel open-source Mesa driver";
 
 struct Pending {
     done: mpsc::Receiver<()>,
-    child: Arc<Mutex<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
+    aborted: Arc<AtomicBool>,
+    #[cfg(test)]
+    settled: Arc<AtomicBool>,
     started: Instant,
 }
 
@@ -100,6 +104,12 @@ pub(crate) fn child_entry() -> Option<i32> {
         .and_then(|pid| pid.parse::<i32>().ok());
     if args.next().is_some() || announced != Some(parent) {
         return Some(2);
+    }
+    // After `exec`, not in `pre_exec`: helpers are spawned from a worker
+    // thread; parent-death must track the process, not that thread exiting.
+    // SAFETY: `prctl` on the calling process.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
     }
     // No core dump: writing one for this binary keeps a crashed helper (and
     // the waiting window) alive until the limit. `execve` resets this flag,
@@ -149,81 +159,189 @@ pub(crate) fn start(trace: &Trace) {
     command
         .arg(CHILD_FLAG)
         .env(PARENT_ENV, std::process::id().to_string());
-    match supervise(command, trace.clone()) {
-        Ok(pending) => {
-            *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
-        }
-        Err(error) => trace.event(
-            "gpu_pipeline_warmup",
-            serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
-        ),
-    }
+    let pending = supervise(command, trace.clone(), Duration::ZERO);
+    *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
 }
 
-/// Run `command` as the helper: its one stdout line (or its end) releases
-/// the waiter; a supervisor thread reaps it and logs the result.
-fn supervise(mut command: Command, trace: Trace) -> std::io::Result<Pending> {
+/// Start the helper on a background thread so `Command::spawn()` (which waits
+/// for the child's `exec` on Linux) cannot stall startup. Its one stdout line
+/// (or its end) releases the waiter; a supervisor thread reaps it and logs.
+/// `exec_delay` runs in the child's `pre_exec` hook (tests only: simulates a
+/// slow executable load).
+fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pending {
     use std::os::unix::process::CommandExt;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // SAFETY: `prctl` is async-signal-safe; the helper dies with the app.
-    unsafe {
-        command.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
+    let delay_secs = exec_delay.as_secs() as libc::c_uint;
+    if delay_secs > 0 {
+        // SAFETY: `sleep` is async-signal-safe in the child's `pre_exec` hook.
+        unsafe {
+            command.pre_exec(move || {
+                libc::sleep(delay_secs);
+                Ok(())
+            });
+        }
     }
     let started = Instant::now();
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take();
-    let child = Arc::new(Mutex::new(child));
-    let (send, done) = mpsc::channel();
-    let reaped = Arc::clone(&child);
-    let killer = Arc::clone(&child);
-    let spawned = std::thread::Builder::new()
-        .name("gpu-warmup".into())
-        .spawn(move || {
-            let mut line = String::new();
-            if let Some(stdout) = stdout {
-                let _ = std::io::BufReader::new(stdout).read_line(&mut line);
-            }
+    let child = Arc::new(Mutex::new(None));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let settled = Arc::new(AtomicBool::new(false));
+    let (send, done) = mpsc::sync_channel(0);
+    let release = Arc::new(Mutex::new(Some(send)));
+    let spawn_child = Arc::clone(&child);
+    let spawn_aborted = Arc::clone(&aborted);
+    let spawn_settled = Arc::clone(&settled);
+    let spawn_started = started;
+
+    fn release_waiter(release: &Arc<Mutex<Option<mpsc::SyncSender<()>>>>) {
+        if let Some(send) = release
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
             let _ = send.send(());
-            // Poll, so a kill from `finish` never waits on this lock.
-            let status = loop {
-                let polled = reaped
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .try_wait();
-                match polled {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                    Err(error) => break Err(error),
-                }
-            };
-            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
-                |_| serde_json::json!({ "outcome": "failed", "error": "no helper report" }),
-            );
-            details["duration_ms"] = (started.elapsed().as_secs_f64() * 1000.).into();
-            details["exit"] = status
-                .map(|status| format!("{status}"))
-                .unwrap_or_else(|error| error.to_string())
-                .into();
-            trace.event("gpu_pipeline_warmup", details);
-        });
-    if let Err(error) = spawned {
-        // No supervisor: kill and reap here so no helper or zombie outlives this.
-        let mut child = killer.lock().unwrap_or_else(|error| error.into_inner());
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+        }
     }
-    Ok(Pending {
+
+    std::thread::Builder::new()
+        .name("gpu-warmup-spawn".into())
+        .spawn(move || {
+            match command.spawn() {
+                Ok(mut spawned) => {
+                    if spawn_aborted.load(Ordering::Acquire) {
+                        let _ = spawned.kill();
+                        let _ = spawned.wait();
+                        // Do not release the waiter: `finish` may already have
+                        // dropped the receiver; a belated send could rendezvous
+                        // with a later helper's channel if memory is reused.
+                        spawn_settled.store(true, Ordering::Release);
+                        return;
+                    }
+                    let stdout = spawned
+                        .stdout
+                        .take()
+                        .expect("helper stdout was not piped");
+                    *spawn_child
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(spawned);
+                    let reaped = Arc::clone(&spawn_child);
+                    let killer = Arc::clone(&spawn_child);
+                    let supervise_aborted = Arc::clone(&spawn_aborted);
+                    let supervise_trace = trace.clone();
+                    let supervise_settled = Arc::clone(&spawn_settled);
+                    let supervise_release = Arc::clone(&release);
+                    let supervise = std::thread::Builder::new()
+                        .name("gpu-warmup".into())
+                        .spawn(move || {
+                            struct Settle<'a>(&'a AtomicBool);
+                            impl Drop for Settle<'_> {
+                                fn drop(&mut self) {
+                                    self.0.store(true, Ordering::Release);
+                                }
+                            }
+                            let _settle = Settle(&supervise_settled);
+                            let mut line = String::new();
+                            let mut reader = std::io::BufReader::new(stdout);
+                            let helper_exited = || {
+                                reaped
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .as_mut()
+                                    .and_then(|child| child.try_wait().ok().flatten())
+                                    .is_some()
+                            };
+                            let _ = reader.read_line(&mut line);
+                            if line.trim().is_empty() && !helper_exited() {
+                                while !supervise_aborted.load(Ordering::Acquire)
+                                    && !helper_exited()
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                            release_waiter(&supervise_release);
+                            if supervise_aborted.load(Ordering::Acquire) {
+                                if let Some(child) = reaped
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .as_mut()
+                                {
+                                    let _ = child.kill();
+                                }
+                            }
+                            let status = loop {
+                                let polled = {
+                                    let mut guard = reaped
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    let Some(child) = guard.as_mut() else {
+                                        break Ok(None);
+                                    };
+                                    child.try_wait()
+                                };
+                                match polled {
+                                    Ok(Some(status)) => break Ok(Some(status)),
+                                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                                    Err(error) => break Err(error),
+                                }
+                            };
+                            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
+                                |_| {
+                                    serde_json::json!({ "outcome": "failed", "error": "no helper report" })
+                                },
+                            );
+                            details["duration_ms"] =
+                                (spawn_started.elapsed().as_secs_f64() * 1000.).into();
+                            details["exit"] = match status {
+                                Ok(Some(status)) => format!("{status}").into(),
+                                Ok(None) => serde_json::Value::Null,
+                                Err(error) => error.to_string().into(),
+                            };
+                            supervise_trace.event("gpu_pipeline_warmup", details);
+                        });
+                    match supervise {
+                        Ok(handle) => {
+                            let _ = handle.join();
+                        }
+                        Err(error) => {
+                            if let Some(child) = killer
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .as_mut()
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                            spawn_settled.store(true, Ordering::Release);
+                            trace.event(
+                                "gpu_pipeline_warmup",
+                                serde_json::json!({
+                                    "outcome": "failed",
+                                    "error": error.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    spawn_settled.store(true, Ordering::Release);
+                    trace.event(
+                        "gpu_pipeline_warmup",
+                        serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
+                    );
+                }
+            }
+        })
+        .expect("gpu-warmup-spawn thread");
+    Pending {
         done,
         child,
+        aborted,
+        #[cfg(test)]
+        settled,
         started,
-    })
+    }
 }
 
 /// Before the first window's renderer exists: let a running helper finish,
@@ -250,19 +368,31 @@ pub(crate) fn wait(trace: Option<&Trace>) {
 }
 
 fn finish(pending: Pending, limit: Duration) -> &'static str {
-    let limit = limit.saturating_sub(pending.started.elapsed());
-    match pending.done.recv_timeout(limit) {
-        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => "ready",
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Reaped only under this lock, so the pid is still ours.
-            let _ = pending
-                .child
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .kill();
-            "timeout"
+    let deadline = pending.started + limit;
+    loop {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(20));
+        match pending.done.recv_timeout(slice) {
+            Ok(()) => return "ready",
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
     }
+    pending.aborted.store(true, Ordering::Release);
+    // Reaped only under this lock, so the pid is still ours.
+    if let Some(child) = pending
+        .child
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_mut()
+    {
+        let _ = child.kill();
+    }
+    "timeout"
 }
 
 fn disabled_reason(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<&'static str> {
@@ -823,7 +953,24 @@ fn create_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::MutexGuard;
+
     use super::*;
+
+    /// `supervise` tests share process state; hold this for the whole test.
+    struct SuperviseSession {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl SuperviseSession {
+        fn start() -> Self {
+            Self {
+                _guard: SUPERVISE.lock().unwrap_or_else(|error| error.into_inner()),
+            }
+        }
+    }
+
+    static SUPERVISE: Mutex<()> = Mutex::new(());
 
     /// Every crates.io registry copy of the locked gpui-pre-wgpu (sparse and
     /// git index caches can both hold it; all are checked). Read from Cargo.lock
@@ -984,25 +1131,54 @@ mod tests {
     }
 
     /// The helper plus the directory its diagnostics go to.
-    fn pending(script: &str) -> (Pending, tempfile::TempDir) {
+    fn pending(_session: &SuperviseSession, script: &str) -> (Pending, tempfile::TempDir) {
+        pending_with_exec_delay(_session, script, Duration::ZERO)
+    }
+
+    /// Like [`pending`], but stalls the spawning thread in the child's `pre_exec`
+    /// hook (simulates a slow `exec`, for example a FUSE-backed image).
+    fn pending_with_exec_delay(
+        _session: &SuperviseSession,
+        script: &str,
+        delay: Duration,
+    ) -> (Pending, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         let trace = Trace::new(Some(state.path().to_owned()), None);
-        (supervise(command, trace).expect("spawn helper"), state)
+        (supervise(command, trace, delay), state)
+    }
+
+    fn wait_for_helper_slot(child: &Arc<Mutex<Option<Child>>>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.lock().unwrap().is_none() {
+            assert!(Instant::now() <= deadline, "helper spawn did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn child_reaped(child: &Arc<Mutex<Option<Child>>>) -> bool {
+        child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+            .is_some()
     }
 
     /// A helper that hangs is killed at the limit; the window goes on.
     #[test]
     fn stalled_helper_is_killed_at_the_limit() {
+        let session = SuperviseSession::start();
         let started = Instant::now();
-        let (pending, _state) = pending("sleep 30");
+        let (pending, _state) = pending(&session, "sleep 30");
         let child = Arc::clone(&pending.child);
+        wait_for_helper_slot(&child);
         assert_eq!(finish(pending, Duration::from_millis(150)), "timeout");
         assert!(started.elapsed() < Duration::from_secs(2));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let reaped = child.lock().unwrap().try_wait().ok().flatten().is_some();
+            let reaped = child_reaped(&child);
             if reaped || Instant::now() > deadline {
                 // Killed: either reaped here or by the supervisor thread.
                 break;
@@ -1015,12 +1191,60 @@ mod tests {
         );
     }
 
+    /// `Command::spawn` waits for `exec` on Linux; that wait must not run on
+    /// the thread that calls `start`.
+    #[test]
+    fn helper_spawn_does_not_block_startup() {
+        let session = SuperviseSession::start();
+        let started = Instant::now();
+        let (pending, _state) = pending_with_exec_delay(
+            &session,
+            "echo '{\"outcome\":\"built\"}'",
+            Duration::from_secs(2),
+        );
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
+    }
+
+    /// A helper whose `exec` finishes after the first-window limit is killed.
+    #[test]
+    fn late_spawn_is_killed_after_the_limit() {
+        let session = SuperviseSession::start();
+        let started = Instant::now();
+        let (pending, _state) =
+            pending_with_exec_delay(&session, "sleep 30", Duration::from_secs(2));
+        let settled = Arc::clone(&pending.settled);
+        let child = Arc::clone(&pending.child);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(finish(pending, Duration::from_millis(150)), "timeout");
+        let spawn_deadline = Instant::now() + Duration::from_secs(6);
+        while !settled.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() <= spawn_deadline,
+                "spawn thread did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child_reaped(&child) {
+            if child.lock().unwrap().is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() <= deadline,
+                "helper still running after late spawn"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A helper that dies natively releases the window at once.
     #[test]
     fn crashed_helper_releases_the_window() {
+        let session = SuperviseSession::start();
         let started = Instant::now();
         assert_eq!(
-            finish(pending("kill -SEGV $$").0, Duration::from_secs(5)),
+            finish(pending(&session, "kill -SEGV $$").0, Duration::from_secs(5)),
             "ready"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1028,7 +1252,8 @@ mod tests {
 
     #[test]
     fn finished_helper_releases_the_window() {
-        let (pending, _state) = pending("echo '{\"outcome\":\"built\"}'; sleep 30");
+        let session = SuperviseSession::start();
+        let (pending, _state) = pending(&session, "echo '{\"outcome\":\"built\"}'; sleep 30");
         assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
     }
 

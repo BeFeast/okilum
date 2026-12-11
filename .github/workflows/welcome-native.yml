@@ -100,4 +100,4 @@ jobs:
           name: welcome-native-${{ runner.os }}
           path: ${{ runner.temp }}/welcome-screens/
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 3

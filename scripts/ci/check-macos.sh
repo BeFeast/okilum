@@ -198,6 +198,7 @@ export OKILUM_THUMBNAIL_EVIDENCE_DIR="${RUNNER_TEMP}/thumbnail-evidence"
 run_tests okilum-shell --lib reader_thumbnail::native_tests
 # #1307: a build that never chose a channel follows stable; a Beta choice stays.
 run_tests okilum-shell --lib updater::macos::tests::channel_defaults_to_stable_and_keeps_an_explicit_choice --exact
+run_tests okilum-shell --lib updater::tests::macos_updater_waits_for_a_window_frame_and_starts_once --exact
 
 release_cache_stats
 

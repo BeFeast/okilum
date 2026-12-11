@@ -113,7 +113,7 @@ jobs:
         with:
           name: feedback-corporate-network-${{ github.sha }}
           path: feedback-network-receipt/
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: error
       - name: Upload exact-source network regression companion
         if: inputs.package == 'okilum-http'
@@ -145,7 +145,7 @@ jobs:
         with:
           name: updater-network-${{ github.sha }}
           path: updater-network-receipt/
-          retention-days: 7
+          retention-days: 3
 
   health:
     if: inputs.package == 'okilum-http-health'
@@ -178,4 +178,4 @@ jobs:
         with:
           name: feedback-network-${{ matrix.os }}-${{ github.sha }}
           path: network-receipt/
-          retention-days: 7
+          retention-days: 3

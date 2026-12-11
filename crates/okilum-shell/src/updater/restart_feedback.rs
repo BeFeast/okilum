@@ -127,6 +127,14 @@ pub(super) fn refused(reason: impl Into<String>) {
 
 #[cfg(target_os = "macos")]
 pub(super) fn report(kind: i32, reason: &str) {
+    if matches!(kind, 0 | 1) {
+        if let Some(trace) = TRACE.lock().unwrap().as_ref() {
+            trace.event(
+                "macos_update_discovery",
+                serde_json::json!({ "available": kind == 1 }),
+            );
+        }
+    }
     if kind == 2 {
         record("Sparkle error", reason);
     }

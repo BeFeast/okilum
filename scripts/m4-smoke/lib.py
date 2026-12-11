@@ -27,7 +27,7 @@ def parse_build_info(stdout: str) -> Dict[str, str]:
     return info
 
 
-def parse_diagnostic_tail(lines: Iterable[str]) -> Dict[str, Any]:
+def parse_diagnostic_tail(lines: Iterable[str], *, fallback_to_reader: bool = True) -> Dict[str, Any]:
     """Extract startup timing metrics for the newest launch UUID in diagnostic JSONL.
 
     Reuses Okilum's native `reader-diagnostic.log` trace instrumentation:
@@ -101,7 +101,7 @@ def parse_diagnostic_tail(lines: Iterable[str]) -> Dict[str, Any]:
         if phase and elapsed_f is not None and phase not in phases:
             phases[phase] = round(elapsed_f, 2)
 
-    if first_frame_ms is None and reader_first_paint_ms is not None:
+    if first_frame_ms is None and fallback_to_reader:
         first_frame_ms = reader_first_paint_ms
 
     note_visible_ms = document_first_paint_ms
@@ -125,7 +125,7 @@ _DRAFT_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _NEXT_SECTION_RE = re.compile(
-    r"^\s*(?:[•·›>»⌄▾▸v=]+\s*)?(?:vault\s+index\b.*|feed\s*[•·].*|(?:recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)(?:\s*(?:\(\d+\)|\d+))?)\s*$",
+    r"^\s*(?:[•·›>»⌄▾▸v=]+\s*)?(?:vault\s*index\b.*|feed\s*[•·].*|(?:recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)(?:\s*(?:\(\d+\)|\d+))?)\s*$",
     re.IGNORECASE,
 )
 _AGE_ONLY_RE = re.compile(
@@ -261,14 +261,50 @@ def normalize_path(path: str) -> str:
 def find_vault_layout(reader_ui: Dict[str, Any], vault_path: str) -> Optional[Dict[str, Any]]:
     """Find the per-vault layout entry in `reader-ui.json`."""
     target = normalize_path(vault_path)
-    layouts = reader_ui.get("layouts")
-    if isinstance(layouts, dict):
-        for key, value in layouts.items():
-            if normalize_path(str(key)) == target and isinstance(value, dict):
-                return value
+    # The app writes per-vault layouts under `vaults`; `layouts` is the legacy name.
+    for field in ("vaults", "layouts"):
+        layouts = reader_ui.get(field)
+        if isinstance(layouts, dict):
+            for key, value in layouts.items():
+                if normalize_path(str(key)) == target and isinstance(value, dict):
+                    return value
     last_layout = reader_ui.get("last_layout")
     if isinstance(last_layout, dict):
         return last_layout
+    return None
+
+
+def layout_note(reader_ui: Optional[Dict[str, Any]], vault_path: str) -> str:
+    """Vault-relative note the vault's window shows, from `reader-ui.json`.
+
+    The app rewrites this ~250 ms after every note change, unlike
+    `open-windows.json`, which only changes when a window opens, closes,
+    switches vault, gains focus or the app quits.
+    """
+    layout = find_vault_layout(reader_ui or {}, vault_path) or {}
+    return str(layout.get("note") or "").lstrip("/").replace("\\", "/")
+
+
+def search_opened_note(*, before_note: str, after_note: str, expected_stem: str) -> bool:
+    """True when the current note changed to one whose stem is `expected_stem`.
+
+    A note that was already open before the search proves nothing, so an
+    unchanged note never counts.
+    """
+    if not after_note or after_note == before_note:
+        return False
+    return Path(after_note).stem.casefold() == expected_stem.casefold()
+
+
+def restart_tree_cursor_down(layout: Optional[Dict[str, Any]], note_rel: str) -> Optional[bool]:
+    """After Reveal in Tree of an index note: True when the cursor is on its folder
+    (press Down to reach the note row), False when it is on the note, None while
+    the recorded cursor is neither yet."""
+    cursor = str((layout or {}).get("tree_cursor") or "")
+    if cursor == str(Path(note_rel).parent):
+        return True
+    if cursor == note_rel:
+        return False
     return None
 
 
@@ -333,6 +369,151 @@ def find_sidebar_tree_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple
     return None
 
 
+def normalize_sidebar_tree_label(raw: str) -> str:
+    """Strip Vision OCR bullets/chevrons from a Tree sidebar row label."""
+    text = raw.strip()
+    text = re.sub(r"^\s*[•·›>»⌄▾▸v=\-*+]+\s*", "", text)
+    text = re.split(r"\s*[›>»]\s*", text, maxsplit=1)[0]
+    return text.strip().lower()
+
+
+def tree_sidebar_has_vault_tops(
+    ocr_lines: Sequence[Dict[str, Any]],
+    vault_top_low: Iterable[str],
+    *,
+    max_x: float = 0.18,
+) -> bool:
+    """True when a left-sidebar OCR row names a vault top-level folder."""
+    tops = {str(n).strip().lower() for n in vault_top_low if str(n).strip()}
+    for line in ocr_lines:
+        if float(line.get("x", 1.0)) >= max_x:
+            continue
+        token = normalize_sidebar_tree_label(_extract_line_text(line))
+        if token in tops:
+            return True
+    return False
+
+
+_SEARCH_PALETTE_TITLE_RE = re.compile(
+    r"^\s*(?:search\b.*(?:notes\s+and\s+files|⌘|cmd|9k|\bk\b)|quick\s+open\b)",
+    re.IGNORECASE,
+)
+_SEARCH_PALETTE_BODY_RE = re.compile(
+    r"search\s+notes\s+and\s+files",
+    re.IGNORECASE,
+)
+
+
+def is_search_palette_ocr_line(raw: str) -> bool:
+    """True when an OCR line is the Quick Switcher / search palette, not a note breadcrumb."""
+    text = raw.strip()
+    if not text:
+        return False
+    if _SEARCH_PALETTE_TITLE_RE.match(text):
+        return True
+    if _SEARCH_PALETTE_BODY_RE.search(text):
+        return True
+    low = text.casefold()
+    if "quick open" in low:
+        return True
+    if re.search(r"\bsearch\b", low) and (
+        "⌘" in text or "cmd" in low or re.search(r"search\s*[89]k\b", low)
+    ):
+        return True
+    return False
+
+
+def quick_switcher_palette_visible(ocr_text: str) -> bool:
+    """Detect the Cmd+K search palette (current UI title or legacy 'Quick Open')."""
+    for line in ocr_text.splitlines():
+        if is_search_palette_ocr_line(line):
+            return True
+    return False
+
+
+def quick_switcher_query_visible(ocr_text: str, query: str) -> bool:
+    """Return True when the typed search query appears anywhere in palette OCR."""
+    q = query.strip().casefold()
+    if not q:
+        return True
+    return q in ocr_text.casefold()
+
+
+def note_path_in_open_windows(open_windows: Optional[Dict[str, Any]], note_rel: str) -> bool:
+    exp = note_rel.lstrip("/").replace("\\", "/")
+    if not isinstance(open_windows, dict):
+        return False
+    notes = [
+        str(n).lstrip("/").replace("\\", "/") for n in (open_windows.get("notes") or [])
+    ]
+    return exp in notes
+
+
+def ocr_confirms_note_breadcrumb(ocr_text: str, note_rel: str) -> bool:
+    """True when OCR shows the vault-relative parent path as a breadcrumb (not just open-windows.json)."""
+    exp = note_rel.lstrip("/").replace("\\", "/")
+    parent_parts = [p for p in Path(exp).parent.parts if p and p != "."]
+    stem = Path(exp).stem.casefold()
+    name = Path(exp).name.casefold()
+    joined = ocr_text.casefold()
+    if stem and stem in joined:
+        return True
+    if name and name in joined:
+        return True
+    if not parent_parts:
+        return False
+    for raw_line in ocr_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.casefold()
+        if not all(part.casefold() in low for part in parent_parts):
+            continue
+        if re.search(r"[›>»]", line) or " > " in normalize_header_text(line):
+            return True
+    return False
+
+
+def note_open_confirmed(
+    *,
+    open_windows: Optional[Dict[str, Any]],
+    ocr_text: str,
+    note_rel: str,
+    note_marker: str,
+) -> bool:
+    """Confirm the target note is open via open-windows.json and/or breadcrumb OCR."""
+    if note_path_in_open_windows(open_windows, note_rel):
+        return True
+    if ocr_confirms_note_breadcrumb(ocr_text, note_rel):
+        return True
+    marker = note_marker.strip()
+    if marker and marker.casefold() in ocr_text.casefold():
+        return True
+    leaf = Path(note_rel).name
+    if leaf and leaf.casefold() in ocr_text.casefold():
+        return True
+    return False
+
+
+def search_result_open_confirmed(
+    *,
+    ocr_text_after: str,
+    expected_stem: str,
+    note_rel: str,
+) -> bool:
+    """Confirm a search result was opened when open-windows.json did not change.
+
+    The palette must be closed (Enter opened a result) and the breadcrumb must name
+    the expected note. Only applies when the expected note is the smoke's target note,
+    whose breadcrumb path is known.
+    """
+    if quick_switcher_palette_visible(ocr_text_after):
+        return False
+    if Path(note_rel).stem.casefold() != expected_stem.casefold():
+        return False
+    return ocr_confirms_note_breadcrumb(ocr_text_after, note_rel)
+
+
 def normalize_header_text(raw: str) -> str:
     """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
 
@@ -351,12 +532,27 @@ def normalize_header_text(raw: str) -> str:
 
 def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
     """Extract the note header/breadcrumb line from OCR of the note header bar."""
-    candidates = [normalize_header_text(_extract_line_text(item)) for item in header_ocr_lines]
-    candidates = [c for c in candidates if c]
+    candidates: List[str] = []
+    for item in header_ocr_lines:
+        raw = _extract_line_text(item)
+        if is_search_palette_ocr_line(raw):
+            continue
+        norm = normalize_header_text(raw)
+        if norm:
+            candidates.append(norm)
     if not candidates:
         return ""
     # Prefer the longest non-empty line in the header strip (the breadcrumb + title).
     return max(candidates, key=len)
+
+
+def header_names_note(header_ocr_lines: Sequence[Any], note_rel: str) -> bool:
+    """True when the note header strip (not an open search palette) names `note_rel`."""
+    texts = [_extract_line_text(item) for item in header_ocr_lines]
+    if quick_switcher_palette_visible("\n".join(texts)):
+        return False
+    header = extract_note_header(header_ocr_lines)
+    return bool(header) and ocr_confirms_note_breadcrumb(header, note_rel)
 
 
 def evaluate_restored_header(before_header: str, after_header: str) -> Dict[str, Any]:
