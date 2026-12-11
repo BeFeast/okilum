@@ -267,6 +267,7 @@ struct Saved {
     /// (#1762); off by default, Reveal beside the breadcrumb does it on
     /// request.
     tree_auto_reveal: bool,
+    notes_auto_hide: bool,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
     /// Show a transient toast naming each executed keyboard shortcut (#3750); off by default.
@@ -374,6 +375,7 @@ impl Default for Saved {
             toolbar_labels: false,
             tree_note_titles: false,
             tree_auto_reveal: false,
+            notes_auto_hide: false,
             recent_previews: true,
             shortcut_toast: false,
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
@@ -433,6 +435,7 @@ struct Store {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -591,6 +594,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         toolbar_labels_changed: false,
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
+        notes_auto_hide_changed: false,
         recent_previews_changed: false,
         shortcut_toast_changed: false,
         draft_archive_days_changed: false,
@@ -885,6 +889,7 @@ struct WriteJob {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -1026,6 +1031,9 @@ impl WriteJob {
         }
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
+        }
+        if self.notes_auto_hide_changed {
+            latest.notes_auto_hide = self.saved.notes_auto_hide;
         }
         if self.shortcut_toast_changed {
             latest.shortcut_toast = self.saved.shortcut_toast;
@@ -1219,6 +1227,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.toolbar_labels_changed
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
+            && !state.notes_auto_hide_changed
             && !state.recent_previews_changed
             && !state.shortcut_toast_changed
             && !state.draft_archive_days_changed
@@ -1272,6 +1281,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         toolbar_labels_changed: state.toolbar_labels_changed,
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
+        notes_auto_hide_changed: state.notes_auto_hide_changed,
         recent_previews_changed: state.recent_previews_changed,
         shortcut_toast_changed: state.shortcut_toast_changed,
         draft_archive_days_changed: state.draft_archive_days_changed,
@@ -1605,6 +1615,22 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.tree_auto_reveal = value;
     state.tree_auto_reveal_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub fn notes_auto_hide(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.notes_auto_hide)
+}
+
+pub fn set_notes_auto_hide(value: bool, cx: &mut App) {
+    if !installed(cx) || notes_auto_hide(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.notes_auto_hide = value;
+    state.notes_auto_hide_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2456,6 +2482,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.toolbar_labels_changed = false;
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
+        state.notes_auto_hide_changed = false;
         state.recent_previews_changed = false;
         state.shortcut_toast_changed = false;
         state.draft_archive_days_changed = false;
@@ -3663,6 +3690,7 @@ mod tests {
                 toolbar_labels_changed: false,
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
+                notes_auto_hide_changed: false,
                 recent_previews_changed: false,
                 shortcut_toast_changed: false,
                 draft_archive_days_changed: false,
@@ -3916,6 +3944,7 @@ mod tests {
                     toolbar_labels_changed: false,
                     tree_note_titles_changed: false,
                     tree_auto_reveal_changed: false,
+                    notes_auto_hide_changed: false,
                     recent_previews_changed: false,
                     shortcut_toast_changed: false,
                     draft_archive_days_changed: false,

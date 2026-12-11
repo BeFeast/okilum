@@ -1,0 +1,78 @@
+# Right-click Notes to enable auto-hide. The left edge and shortcut reveal it
+# until the pointer leaves. Restart keeps the setting; disabling it restores
+# manual show/hide.
+appearance: light
+note: |
+  # Sidebar exercise
+
+  The quick brown fox is ready to read.
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [245, 90, 900, 540]
+ready_text: quick brown fox
+rig:
+  persistent_pointer: true
+steps:
+  - id: manual-open-by-default
+    region: &sidebar [0, 65, 245, 175]
+    text: scenario
+  - id: notes-menu
+    right_click: [26, 22]
+    region: [0, 25, 315, 180]
+    text: hide Notes
+  - id: enable-auto-hide
+    click: [85, 39]
+    region: *sidebar
+    text_absent: scenario
+  - id: edge-reveals
+    hover_direct: [3, 174]
+    region: *sidebar
+    text: scenario
+  - id: inside-stays-open
+    hover_direct: [145, 174]
+    region: *sidebar
+    text: scenario
+  - id: leave-collapses
+    hover_direct: [520, 174]
+    region: *sidebar
+    text_absent: scenario
+  - id: shortcut-reveals
+    keys: [bar]
+    mods: [ctrl, shift]
+    region: *sidebar
+    text: scenario
+  - id: move-after-shortcut-collapses
+    hover_direct: [525, 174]
+    region: *sidebar
+    text_absent: scenario
+  - id: restart-collapsed
+    restart: true
+    region: [0, 110, 1000, 170]
+    text: quick brown fox
+    text_absent: scenario
+  - id: edge-still-reveals
+    hover_direct: [3, 174]
+    region: *sidebar
+    text: scenario
+  - id: disable-menu
+    right_click: [26, 22]
+    region: [0, 25, 315, 180]
+    text: hide Notes
+  - id: disable-auto-hide
+    click: [85, 39]
+    region: *sidebar
+    text: scenario
+  - id: manual-stays-open
+    hover_direct: [525, 174]
+    region: *sidebar
+    text: scenario
+  - id: manual-shortcut-hides
+    keys: [bar]
+    mods: [ctrl, shift]
+    region: *sidebar
+    text_absent: scenario
+  - id: manual-edge-stays-closed
+    hover_direct: [3, 174]
+    region: *sidebar
+    text_absent: scenario

@@ -1666,6 +1666,8 @@ def run_app(args, scenario, output, result):
                                 rig.right_click(*step['right_click'])
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
+                            if 'hover_direct' in step:
+                                rig.move_pointer_direct(*step['hover_direct'])
                             if 'type' in step:
                                 typed = step['type']
                                 if '{kibana_endpoint}' in typed:
