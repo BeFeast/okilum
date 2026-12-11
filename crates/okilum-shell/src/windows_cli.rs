@@ -1,6 +1,6 @@
 //! Console entry point packaged as current/cli/okilum.exe on Windows.
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::{ffi::OsString, path::Path};
 
 #[cfg(windows)]
@@ -50,31 +50,36 @@ fn launch() -> std::io::Result<i32> {
     Ok(0)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn is_headless(args: &[OsString]) -> bool {
     // Keep this list aligned with the Windows early commands and
     // standalone CLI options in okilum_shell::run. Sync and SSH askpass
     // enter through Unix-only handlers.
-    matches!(
-        args.first().and_then(|arg| arg.to_str()),
+    match args.first().and_then(|arg| arg.to_str()) {
         Some(
-            "-h" | "--help"
-                | "--build-info"
-                | "--uninstall-data"
-                | "service-path"
-                | "t3-sign-in"
-                | "--internal-windows-exact-clipboard-read"
-                | "--internal-windows-note-clipboard-read"
-                | "--internal-windows-note-flavor-read"
-                | "--veloapp-install"
-                | "--veloapp-updated"
-                | "--veloapp-obsolete"
-                | "--veloapp-uninstall"
-        )
-    )
+            "-h"
+            | "--help"
+            | "--build-info"
+            | "--uninstall-data"
+            | "service-path"
+            | "t3-sign-in"
+            | "--internal-windows-exact-clipboard-read"
+            | "--internal-windows-note-clipboard-read"
+            | "--internal-windows-note-flavor-read"
+            | "--veloapp-install"
+            | "--veloapp-updated"
+            | "--veloapp-obsolete"
+            | "--veloapp-uninstall",
+        ) => true,
+        Some("probe") => matches!(
+            args.get(1).and_then(|arg| arg.to_str()),
+            Some("vault" | "search" | "-h" | "--help")
+        ),
+        _ => false,
+    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn vault_arguments(mut args: Vec<OsString>) -> Vec<OsString> {
     if let [path] = args.as_slice() {
         if !path.to_string_lossy().starts_with('-') && Path::new(path).is_dir() {
@@ -89,7 +94,7 @@ fn vault_arguments(mut args: Vec<OsString>) -> Vec<OsString> {
 #[cfg(not(windows))]
 fn main() {}
 
-#[cfg(all(windows, test))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -100,6 +105,10 @@ mod tests {
             &["-h"],
             &["--build-info"],
             &["--uninstall-data", "--yes"],
+            &["probe", "vault", "."],
+            &["probe", "search", ".", "golden pears"],
+            &["probe", "-h"],
+            &["probe", "--help"],
             &["service-path", ".", "project"],
             &["t3-sign-in", "--help"],
             &["--internal-windows-exact-clipboard-read"],
@@ -118,6 +127,9 @@ mod tests {
         for args in [
             &[][..],
             &["."],
+            &["probe"],
+            &["probe", "."],
+            &["--", "probe", "vault", "."],
             &["--vault", "."],
             &["--vault", "--help"],
             &["--", "service-path"],
