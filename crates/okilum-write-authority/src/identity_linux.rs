@@ -33,7 +33,14 @@ impl Identity {
             && self.2.is_some()
             && self.2 == current.2
     }
+    /// A mount-source identity from a volume whose `f_fsid` is zero (e.g. Linux NFSv4).
+    pub(super) fn is_mount_source(&self) -> bool {
+        self.3.is_some_and(|uuid| uuid[..4] == MOUNT_SOURCE_MARKER)
+    }
 }
+
+/// First four bytes of a mount-source volume digest (matches macOS #3202).
+const MOUNT_SOURCE_MARKER: [u8; 4] = *b"OKmt";
 
 // Schema 1 did not store a filesystem UUID. Besides the inode/birthtime proof,
 // retain its same-filesystem relationships across all five independent objects.
@@ -64,16 +71,19 @@ pub fn from_file(handle: &File) -> Result<Identity> {
     }
     // Linux fsid_t is two native 32-bit words. Encode explicitly for durable JSON.
     let fsid: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
-    ensure!(
-        fsid != [0; 2],
-        "Stable writer filesystem identity is unavailable"
-    );
-    let mut filesystem = [0; 16];
-    #[allow(clippy::unnecessary_cast)] // f_type is 32-bit on 32-bit Linux.
-    let filesystem_type = stat.f_type as i64;
-    filesystem[..8].copy_from_slice(&filesystem_type.to_le_bytes());
-    filesystem[8..12].copy_from_slice(&fsid[0].to_le_bytes());
-    filesystem[12..].copy_from_slice(&fsid[1].to_le_bytes());
+    let mut filesystem = if fsid != [0; 2] {
+        let mut filesystem = [0; 16];
+        #[allow(clippy::unnecessary_cast)] // f_type is 32-bit on 32-bit Linux.
+        let filesystem_type = stat.f_type as i64;
+        filesystem[..8].copy_from_slice(&filesystem_type.to_le_bytes());
+        filesystem[8..12].copy_from_slice(&fsid[0].to_le_bytes());
+        filesystem[12..].copy_from_slice(&fsid[1].to_le_bytes());
+        filesystem
+    } else {
+        // Linux kernel NFS/NFSv4 mounts report a zero `f_fsid`. Identify them by
+        // their fd-scoped mountinfo `(fstype, mount_source)`, matching macOS (#3202).
+        mount_source_identity(handle)?
+    };
     let subvolume = if stat.f_type == 0x9123683e {
         // Full btrfs filesystem UUID and subvolume ID: snapshots can share inode
         // numbers AND birthtimes. Both queries are unprivileged and fd-scoped.
@@ -122,4 +132,92 @@ pub fn from_file(handle: &File) -> Result<Identity> {
         Some(filesystem),
         subvolume,
     ))
+}
+
+fn mount_source_identity(handle: &File) -> Result<[u8; 16]> {
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.as_raw_fd()))
+        .context("Stable writer filesystem identity is unavailable")?;
+    let mnt_id =
+        parse_fdinfo_mnt_id(&fdinfo).context("Stable writer filesystem identity is unavailable")?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .context("Stable writer filesystem identity is unavailable")?;
+    let (fstype, source) = parse_mountinfo_source(&mountinfo, mnt_id)
+        .context("Stable writer filesystem identity is unavailable")?;
+    mount_source_digest(fstype.as_bytes(), source.as_bytes())
+}
+
+fn parse_fdinfo_mnt_id(fdinfo: &str) -> Option<u64> {
+    fdinfo.lines().find_map(|line| {
+        line.strip_prefix("mnt_id:")
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+    })
+}
+
+fn parse_mountinfo_source(mountinfo: &str, target_mnt_id: u64) -> Option<(&str, &str)> {
+    mountinfo.lines().find_map(|line| {
+        let mut head = line.split_whitespace();
+        let mnt_id: u64 = head.next()?.parse().ok()?;
+        if mnt_id != target_mnt_id {
+            return None;
+        }
+        let (_, after_sep) = line.split_once(" - ")?;
+        let mut tail = after_sep.split_whitespace();
+        let fstype = tail.next()?;
+        let source = tail.next()?;
+        Some((fstype, source))
+    })
+}
+
+fn mount_source_digest(filesystem: &[u8], source: &[u8]) -> Result<[u8; 16]> {
+    ensure!(
+        !filesystem.is_empty() && !source.is_empty(),
+        "Stable writer filesystem identity is unavailable"
+    );
+    let digest = |parts: &[&[u8]]| {
+        let mut digest = Sha256::new();
+        digest.update(b"okilum-writer-mount-source-v1\0");
+        for part in parts {
+            digest.update(part);
+            digest.update(b"\0");
+        }
+        digest.finalize()
+    };
+    let mut volume = [0; 16];
+    volume[..4].copy_from_slice(&MOUNT_SOURCE_MARKER);
+    volume[4..8].copy_from_slice(&digest(&[filesystem])[..4]);
+    volume[8..].copy_from_slice(&digest(&[filesystem, source])[..8]);
+    Ok(volume)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fdinfo_mnt_id_and_mountinfo_nfs4_source() {
+        let fdinfo = "pos:\t0\nflags:\t02100000\nmnt_id:\t412\nino:\t1\n";
+        let mnt_id = parse_fdinfo_mnt_id(fdinfo).unwrap();
+        assert_eq!(mnt_id, 412);
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+412 22 0:61 / /home/god/work/mnt-nfs rw,relatime shared:240 - nfs4 127.0.0.1:/export rw,vers=4.2
+";
+        assert_eq!(
+            parse_mountinfo_source(mountinfo, mnt_id),
+            Some(("nfs4", "127.0.0.1:/export"))
+        );
+        assert_eq!(parse_mountinfo_source(mountinfo, 999), None);
+    }
+
+    #[test]
+    fn mount_source_digest_marks_identity_and_distinguishes_exports() {
+        let a = mount_source_digest(b"nfs4", b"127.0.0.1:/export").unwrap();
+        let b = mount_source_digest(b"nfs4", b"127.0.0.1:/other").unwrap();
+        let c = mount_source_digest(b"cifs", b"127.0.0.1:/export").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(Identity(1, 2, None, Some(a), None).is_mount_source());
+        assert!(!Identity(1, 2, None, Some([1; 16]), None).is_mount_source());
+        assert!(mount_source_digest(b"nfs4", b"").is_err());
+    }
 }
