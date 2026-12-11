@@ -35,6 +35,10 @@ impl Hovered {
     pub fn path(&self) -> Option<&str> {
         self.0.as_deref()
     }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
 }
 
 /// The folder (or the vault, at its root) and when the note was opened.
@@ -44,6 +48,52 @@ pub fn meta(path: &str, vault: &str, age: Option<&str>) -> String {
         Some(age @ ("now" | "yesterday")) => format!("{folder} · opened {age}"),
         Some(age) => format!("{folder} · opened {age} ago"),
         None => folder.to_owned(),
+    }
+}
+
+enum CardSide {
+    /// Vault-menu rows: the card sits just past the row's right edge.
+    BeyondRightEdge,
+    /// Recent gallery compact rows: keep the card inside the dialog by growing it leftward.
+    WithinRowRight,
+}
+
+/// The hover card beside a row; same drawing as vault-menu Recent (#3763, #3794).
+pub fn hover_card(
+    entry: &NavEntry,
+    vault: &str,
+    body: &Body,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    card(entry, vault, body, CardSide::BeyondRightEdge, window, cx)
+}
+
+pub fn hover_card_within_row(
+    entry: &NavEntry,
+    vault: &str,
+    body: &Body,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    card(entry, vault, body, CardSide::WithinRowRight, window, cx)
+}
+
+/// Hover tracking shared by menu rows and the Recent gallery compact list.
+pub fn hover_pointer(
+    hovered: Entity<Hovered>,
+    path: String,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    move |over, window, cx| {
+        hovered.update(cx, |hovered, cx| {
+            if *over {
+                hovered.0 = Some(path.clone());
+            } else if hovered.0.as_deref() == Some(path.as_str()) {
+                hovered.0 = None;
+            }
+            cx.notify();
+        });
+        window.refresh();
     }
 }
 
@@ -57,7 +107,8 @@ pub fn item(
     PopupMenuItem::element(move |window, cx| {
         let path = entry.path.clone();
         let shown = hovered.read(cx).path() == Some(path.as_str());
-        let card = shown.then(|| card(&entry, &vault, &body, window, cx));
+        let card =
+            shown.then(|| card(&entry, &vault, &body, CardSide::BeyondRightEdge, window, cx));
         let hovered = hovered.clone();
         h_flex()
             .id(SharedString::from(format!("recent-row-{path}")))
@@ -77,17 +128,7 @@ pub fn item(
                 let label = div().max_w(px(146.)).truncate().text_xs();
                 label.text_color(muted).child(location.clone())
             }))
-            .on_hover(move |over, window, cx| {
-                hovered.update(cx, |hovered, cx| {
-                    if *over {
-                        hovered.0 = Some(path.clone());
-                    } else if hovered.0.as_deref() == Some(path.as_str()) {
-                        hovered.0 = None;
-                    }
-                    cx.notify();
-                });
-                window.refresh();
-            })
+            .on_hover(hover_pointer(hovered, path))
             .children(card)
     })
     .icon(IconName::FileText)
@@ -97,6 +138,7 @@ fn card(
     entry: &NavEntry,
     vault: &str,
     body: &Body,
+    side: CardSide,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -110,11 +152,10 @@ fn card(
         Preview::Loading => placeholder(LOADING.into(), "recent-hover-loading"),
         Preview::Unavailable(reason) => placeholder(reason, "recent-hover-unavailable"),
     };
-    let card = v_flex()
+    let frame = v_flex()
         .id("recent-hover-card")
         .debug_selector(|| "recent-hover-card".into())
         .occlude()
-        .ml(px(16.))
         .w(px(CARD_WIDTH))
         .p_3()
         .gap_1()
@@ -143,16 +184,20 @@ fn card(
                 .border_color(cx.theme().border)
                 .child(preview),
         );
-    // Anchored at the row's right edge, past the menu's padding; snapping
-    // keeps the whole card inside the window.
-    div().absolute().top_0().left(relative(1.)).child(
-        deferred(
-            anchored()
-                .snap_to_window_with_margin(Edges::all(px(8.)))
-                .child(card),
-        )
-        .with_priority(gpui_base::POPUP_PRIORITY + 1),
+    let card = match side {
+        CardSide::BeyondRightEdge => frame.ml(px(16.)),
+        CardSide::WithinRowRight => frame.mr(px(16.)),
+    };
+    let layer = deferred(
+        anchored()
+            .snap_to_window_with_margin(Edges::all(px(8.)))
+            .child(card),
     )
+    .with_priority(gpui_base::POPUP_PRIORITY + 1);
+    match side {
+        CardSide::BeyondRightEdge => div().absolute().top_0().left(relative(1.)).child(layer),
+        CardSide::WithinRowRight => div().absolute().top_0().right_0().child(layer),
+    }
 }
 
 #[cfg(test)]

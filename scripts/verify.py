@@ -1706,6 +1706,25 @@ def run_app(args, scenario, output, result):
                                 rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
+                            if 'hover_word' in step:
+                                probe = output / f'{name}-hover.png'
+                                rig.shot(probe)
+                                found = words(
+                                    probe,
+                                    step.get('hover_region', step.get('region', scenario['region'])),
+                                )
+                                matches = [
+                                    word for word in found if word['text'] == step['hover_word']
+                                ]
+                                require(
+                                    len(matches) == 1,
+                                    {'hover_word': step['hover_word'], 'words': found},
+                                )
+                                word = matches[0]
+                                rig.move_pointer(
+                                    (word['left'] + word['right']) // 2,
+                                    (word['top'] + word['bottom']) // 2,
+                                )
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
                             if 'hover_direct' in step:
