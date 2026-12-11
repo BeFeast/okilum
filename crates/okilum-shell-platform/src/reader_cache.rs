@@ -1,7 +1,7 @@
 //! Vault-scoped derived caches. Leases keep live Readers and workers out of LRU
 //! eviction; the tiny registry contains no note contents or durable session state.
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -418,10 +418,103 @@ fn persisted_references(base: &Path) -> Result<Option<References>> {
     Ok(Some((names, revisions)))
 }
 
-fn generation_families(base: &Path) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
+/// Resolve GC paths against the cache root captured before enumeration.
+struct CacheDirectory {
+    path: PathBuf,
+    device: u64,
+}
+
+impl CacheDirectory {
+    fn open(path: &Path) -> io::Result<Option<Self>> {
+        let Some(device) = directory_device(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path: path.canonicalize()?,
+            device,
+        }))
+    }
+
+    fn directory(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+        if directory_device(path)? != Some(self.device) {
+            return Ok(None);
+        }
+        let resolved = path.canonicalize()?;
+        Ok((resolved != self.path && resolved.starts_with(&self.path)).then_some(resolved))
+    }
+
+    fn require_directory(&self, path: &Path) -> io::Result<PathBuf> {
+        self.directory(path)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Expected a real directory inside the search cache on the same filesystem",
+            )
+        })
+    }
+
+    fn member(&self, path: &Path) -> io::Result<PathBuf> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing cache member name",
+            ));
+        };
+        let parent = self.require_directory(parent)?;
+        self.require_directory(&parent.join(name))
+    }
+}
+
+fn directory_device(path: &Path) -> io::Result<Option<u64>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(Some(metadata.dev()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+            io::AsRawHandle as _,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        let directory = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The directory owns the handle and info has the Win32 output layout.
+        if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let plain_directory = info.dwFileAttributes
+            & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            == FILE_ATTRIBUTE_DIRECTORY;
+        Ok(plain_directory.then_some(u64::from(info.dwVolumeSerialNumber)))
+    }
+}
+
+fn generation_families(
+    base: &CacheDirectory,
+) -> Result<std::collections::BTreeMap<String, Vec<PathBuf>>> {
     let mut families = std::collections::BTreeMap::<String, Vec<PathBuf>>::new();
     for (directory, separator) in [("generations", ".repairs"), ("attempts", ".")] {
-        let entries = match fs::read_dir(base.join(directory)) {
+        let Some(namespace) = base.directory(&base.path.join(directory))? else {
+            continue;
+        };
+        let entries = match fs::read_dir(namespace) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -480,22 +573,19 @@ fn collect_generations_with(
     cleanup: &mut impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<GenerationReport> {
     let mut report = GenerationReport::default();
-    if !fs::symlink_metadata(base).is_ok_and(|meta| meta.is_dir()) {
+    let Some(base) = CacheDirectory::open(base)? else {
         return Ok(report);
-    }
-    let pins = pin_directory(base)?;
+    };
+    let pins = pin_directory(&base.path)?;
     // One collector at a time; another run already covers this cache.
     let collector = lock_file(&pins.join("collector"))?;
     if collector.try_lock().is_err() {
         report.skipped = Some("another collection is running");
         return Ok(report);
     }
-    let retired = base.join(RETIRED);
+    let retired = base.path.join(RETIRED);
     fs::create_dir_all(&retired)?;
-    ensure!(
-        fs::symlink_metadata(&retired)?.is_dir(),
-        "Invalid retired search generation directory"
-    );
+    let retired = base.require_directory(&retired)?;
     // Finish cleanup interrupted after an atomic retirement. Retired names are
     // unreachable from any Reader, so this needs no pin or gate.
     let mut discarded = Vec::new();
@@ -511,7 +601,7 @@ fn collect_generations_with(
         }
     }
     let result = retire_unused(
-        base,
+        &base,
         &pins,
         &retired,
         &mut report,
@@ -533,7 +623,7 @@ fn collect_generations_with(
         result => result?,
     }
     for path in discarded {
-        if let Err(error) = cleanup(&path) {
+        if let Err(error) = base.member(&path).and_then(|path| cleanup(&path)) {
             report.cleanup_errors.push(format!(
                 "Remove retired search generation {}: {error}",
                 okilum_core::vault::display_path(&path)
@@ -546,7 +636,7 @@ fn collect_generations_with(
 /// Atomically retire unreferenced, unpinned families into `retired`. Leaves
 /// `report.skipped` set when this run cannot prove a family unused.
 fn retire_unused(
-    base: &Path,
+    base: &CacheDirectory,
     pins: &Path,
     retired: &Path,
     report: &mut GenerationReport,
@@ -557,7 +647,7 @@ fn retire_unused(
     const HINTS_CHANGED: &str = "persisted search hints changed";
     let families = generation_families(base)?;
     report.retained = families.len();
-    let Some((referenced, revisions)) = persisted_references(base)? else {
+    let Some((referenced, revisions)) = persisted_references(&base.path)? else {
         report.skipped = Some(HINTS_CHANGED);
         return Ok(());
     };
@@ -578,7 +668,7 @@ fn retire_unused(
     let pinned = live_pins(pins)?;
     let current = REFERENCES
         .iter()
-        .map(|file| hint_revision(&base.join(file)))
+        .map(|file| hint_revision(&base.path.join(file)))
         .collect::<Result<Vec<_>>>()?;
     if current != revisions {
         // A checkpoint persisted after the scan; its hint may name a family
@@ -592,11 +682,18 @@ fn retire_unused(
         }
         let mut complete = true;
         for member in members {
-            let target = retired.join(uuid::Uuid::new_v4().to_string());
             // Each member is retired atomically. An open handle (e.g. Windows
             // antivirus or a Reader without pins) keeps it in place.
-            match retire(member, &target) {
-                Ok(()) => discarded.push(target),
+            let result = (|| {
+                let member = base.member(member)?;
+                let target = base
+                    .require_directory(retired)?
+                    .join(uuid::Uuid::new_v4().to_string());
+                retire(&member, &target)?;
+                Ok::<_, io::Error>(target)
+            })();
+            match result {
+                Ok(target) => discarded.push(target),
                 Err(error) => {
                     complete = false;
                     report.cleanup_errors.push(format!(
@@ -926,7 +1023,8 @@ mod tests {
     }
 
     fn families(base: &Path) -> std::collections::BTreeSet<String> {
-        generation_families(base).unwrap().into_keys().collect()
+        let base = CacheDirectory::open(base).unwrap().unwrap();
+        generation_families(&base).unwrap().into_keys().collect()
     }
 
     fn set(numbers: &[usize]) -> std::collections::BTreeSet<String> {
@@ -1239,6 +1337,72 @@ mod tests {
         #[cfg(unix)]
         assert!(temp.path().exists() && base.join("generations").join(name(8)).exists());
         assert!(base.join("reader-primary.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_generation_namespaces_leave_external_directories_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&base).unwrap();
+        let generation = publish_renamed(&outside, 1);
+        let attempt =
+            outside
+                .join("attempts")
+                .join(format!("{}.{}", name(2), uuid::Uuid::new_v4()));
+        fs::create_dir_all(&attempt).unwrap();
+        fs::write(attempt.join("note.md"), b"external data").unwrap();
+        for namespace in ["generations", "attempts"] {
+            std::os::unix::fs::symlink(outside.join(namespace), base.join(namespace)).unwrap();
+        }
+
+        let report = collect_generations(&base).unwrap();
+        assert_eq!(
+            (
+                fs::read(generation.join("complete")).ok(),
+                fs::read(attempt.join("note.md")).ok(),
+            ),
+            (Some(b"1".to_vec()), Some(b"external data".to_vec())),
+            "{report:?}"
+        );
+        assert!(report.retired.is_empty(), "{report:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_collection_rechecks_namespaces_before_retirement_and_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("cache");
+        let outside = temp.path().join("outside");
+        let generation = publish_renamed(&base, 1);
+        let attempt_name = format!("{}.{}", name(2), uuid::Uuid::new_v4());
+        let retired_name = uuid::Uuid::new_v4().to_string();
+        for (namespace, child) in [("attempts", &attempt_name), (RETIRED, &retired_name)] {
+            fs::create_dir_all(base.join(namespace).join(child)).unwrap();
+            fs::create_dir_all(outside.join(namespace).join(child)).unwrap();
+        }
+
+        let report = collect_generations_with(
+            &base,
+            &mut || {
+                for namespace in ["attempts", RETIRED] {
+                    let path = base.join(namespace);
+                    fs::rename(&path, path.with_extension("old")).unwrap();
+                    std::os::unix::fs::symlink(outside.join(namespace), path).unwrap();
+                }
+            },
+            &mut |from, to| fs::rename(from, to),
+            &mut |path| fs::remove_dir_all(path),
+        )
+        .unwrap();
+
+        assert!(generation.is_dir());
+        assert!(outside.join("attempts").join(&attempt_name).is_dir());
+        assert!(outside.join(RETIRED).join(&retired_name).is_dir());
+        assert_eq!(fs::read_dir(outside.join(RETIRED)).unwrap().count(), 1);
+        assert!(report.retired.is_empty(), "{report:?}");
+        assert_eq!(report.cleanup_errors.len(), 3, "{report:?}");
     }
 
     #[test]
