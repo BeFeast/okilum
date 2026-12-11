@@ -125,7 +125,7 @@ _DRAFT_HEADING_RE = re.compile(
     re.IGNORECASE,
 )
 _NEXT_SECTION_RE = re.compile(
-    r"^\s*(?:[•·›>»⌄▾▸v=]+\s*)?(?:vault\s+index\b.*|feed\s*[•·].*|(?:recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)(?:\s*(?:\(\d+\)|\d+))?)\s*$",
+    r"^\s*(?:[•·›>»⌄▾▸v=]+\s*)?(?:vault\s*index\b.*|feed\s*[•·].*|(?:recent|pinned|folders|files|tags|backlinks|outline|tree|now|inbox|projects)(?:\s*(?:\(\d+\)|\d+))?)\s*$",
     re.IGNORECASE,
 )
 _AGE_ONLY_RE = re.compile(
@@ -261,14 +261,50 @@ def normalize_path(path: str) -> str:
 def find_vault_layout(reader_ui: Dict[str, Any], vault_path: str) -> Optional[Dict[str, Any]]:
     """Find the per-vault layout entry in `reader-ui.json`."""
     target = normalize_path(vault_path)
-    layouts = reader_ui.get("layouts")
-    if isinstance(layouts, dict):
-        for key, value in layouts.items():
-            if normalize_path(str(key)) == target and isinstance(value, dict):
-                return value
+    # The app writes per-vault layouts under `vaults`; `layouts` is the legacy name.
+    for field in ("vaults", "layouts"):
+        layouts = reader_ui.get(field)
+        if isinstance(layouts, dict):
+            for key, value in layouts.items():
+                if normalize_path(str(key)) == target and isinstance(value, dict):
+                    return value
     last_layout = reader_ui.get("last_layout")
     if isinstance(last_layout, dict):
         return last_layout
+    return None
+
+
+def layout_note(reader_ui: Optional[Dict[str, Any]], vault_path: str) -> str:
+    """Vault-relative note the vault's window shows, from `reader-ui.json`.
+
+    The app rewrites this ~250 ms after every note change, unlike
+    `open-windows.json`, which only changes when a window opens, closes,
+    switches vault, gains focus or the app quits.
+    """
+    layout = find_vault_layout(reader_ui or {}, vault_path) or {}
+    return str(layout.get("note") or "").lstrip("/").replace("\\", "/")
+
+
+def search_opened_note(*, before_note: str, after_note: str, expected_stem: str) -> bool:
+    """True when the current note changed to one whose stem is `expected_stem`.
+
+    A note that was already open before the search proves nothing, so an
+    unchanged note never counts.
+    """
+    if not after_note or after_note == before_note:
+        return False
+    return Path(after_note).stem.casefold() == expected_stem.casefold()
+
+
+def restart_tree_cursor_down(layout: Optional[Dict[str, Any]], note_rel: str) -> Optional[bool]:
+    """After Reveal in Tree of an index note: True when the cursor is on its folder
+    (press Down to reach the note row), False when it is on the note, None while
+    the recorded cursor is neither yet."""
+    cursor = str((layout or {}).get("tree_cursor") or "")
+    if cursor == str(Path(note_rel).parent):
+        return True
+    if cursor == note_rel:
+        return False
     return None
 
 
@@ -508,6 +544,15 @@ def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
         return ""
     # Prefer the longest non-empty line in the header strip (the breadcrumb + title).
     return max(candidates, key=len)
+
+
+def header_names_note(header_ocr_lines: Sequence[Any], note_rel: str) -> bool:
+    """True when the note header strip (not an open search palette) names `note_rel`."""
+    texts = [_extract_line_text(item) for item in header_ocr_lines]
+    if quick_switcher_palette_visible("\n".join(texts)):
+        return False
+    header = extract_note_header(header_ocr_lines)
+    return bool(header) and ocr_confirms_note_breadcrumb(header, note_rel)
 
 
 def evaluate_restored_header(before_header: str, after_header: str) -> Dict[str, Any]:
