@@ -2167,13 +2167,15 @@ impl Reader {
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                if this.pane.hover_preview.is_active()
-                    && !this.pane.hover_preview.contains(event.position)
+                if this.pane.link_card.is_active()
+                    || this.pane.hover_preview.is_active()
+                        && !this.pane.hover_preview.contains(event.position)
                 {
                     this.clear_hover(cx);
                 }
             }))
             .children(self.render_hover_preview(window, cx))
+            .children(self.render_link_card(window, cx))
             .map(|view| {
                 #[cfg(any(unix, windows))]
                 let view = view.children(self.render_move_picker());

@@ -837,12 +837,15 @@ impl RenderOnce for TasksList {
             let displayed_task = task.clone();
             let action_root = root.clone();
             let date_root = root.clone();
+            let preview_root = root.clone();
             let action_reader = self.reader.clone();
             let date_reader = self.reader.clone();
             let date_index = results.index.clone();
             let date_task = task.clone();
+            let preview = reader_title_nav::Entry::file(&task.path, Vault::title_of(&task.path));
             list = list.child(
                 h_flex()
+                    .id(("task-preview", ix))
                     .w_full()
                     .min_h(px(
                         if self.layout.density
@@ -895,7 +898,6 @@ impl RenderOnce for TasksList {
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .tooltip(format!("Open {} at line {} — {text}", task.path, task.line))
                             .on_click({
                                 let target = target.clone();
                                 let root = root.clone();
@@ -1152,7 +1154,8 @@ impl RenderOnce for TasksList {
                                     .unwrap_or_default()
                                 }),
                         )
-                    }),
+                    })
+                    .map(|row| reader_recent::list_hover(row, &preview_root, preview).segment(ix)),
             );
         }
         if rows.len() > results.shown {

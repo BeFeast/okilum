@@ -12,6 +12,7 @@ started=$SECONDS
 stage=preflight
 stage_started=$SECONDS
 lock_owned=0
+heavy_build_active=0
 restore_on_failure=0
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
@@ -615,8 +616,7 @@ stop_installed_app() {
     return "$SPRINT_DEFERRED"
 }
 # Closes Okilum for the replacement. Recheck foreground app/activity right
-# before replacing the bundle. If blocked, reopen it only if Sprint closed it.
-# (Closed by the user before any Quit was sent: nothing to reopen.)
+# before replacing the bundle.
 close_for_replacement() {
     local status=0
     CLOSED_BY_SPRINT=0
@@ -625,8 +625,7 @@ close_for_replacement() {
     if ! app_is_idle; then
         defer_for_user "$APP_IDLE" replacement || true
         if ((CLOSED_BY_SPRINT)); then
-            echo 'Blocked right before the replacement; reopening the installed Okilum unchanged.'
-            open "$app" || true
+            echo 'Blocked right before the replacement; the previous Okilum is still installed.'
         fi
         return "$SPRINT_DEFERRED"
     fi
@@ -677,9 +676,17 @@ restart_old_sync_helper() {
     fi
     rm -f "$output"
 }
+finish_heavy_build() {
+    if ((heavy_build_active)); then
+        heavy_build_active=0
+        python3 "$heavy_build" --project okilum --label "$build_label" end ||
+            echo 'WARNING: could not write the build end event.' >&2
+    fi
+}
 sprint_exit() {
     result=$?
     trap - EXIT INT TERM
+    finish_heavy_build
     if (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
@@ -778,6 +785,11 @@ if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
 fi
 git checkout --detach "refs/remotes/origin/$branch"
 sha=$(git rev-parse HEAD)
+# The delivery tools come from main, even when Sprint builds an older branch.
+git archive refs/remotes/origin/main scripts/dev/mac-heavy-build.py scripts/m4-smoke/lib.py \
+    scripts/m4-smoke/sprint_start.py | tar -x -C "$bootstrap"
+heavy_build="$bootstrap/scripts/dev/mac-heavy-build.py"
+start_probe="$bootstrap/scripts/m4-smoke/sprint_start.py"
 export CC=/usr/bin/clang CXX=/usr/bin/clang++
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
@@ -826,6 +838,13 @@ SPRINT_IDENTITY="${OKILUM_SIGNING_IDENTITY:-Developer ID Application: Oleg Kosso
 source scripts/ci/supervisor-bundle.sh
 SPRINT_TEAM_ID=$(supervisor_team_id "$SPRINT_IDENTITY")
 export OKILUM_SIGNING_TEAM_ID="$SPRINT_TEAM_ID" OKILUM_BUNDLE_ID="$SPRINT_BUNDLE_ID"
+set_stage wait-heavy-build
+activity_dir="$HOME/Library/Application Support/oklabs"
+mkdir -p "$activity_dir"
+exec 9>>"$activity_dir/mac-heavy-build.lock"
+build_label="Okilum Sprint $build"
+python3 "$heavy_build" --project okilum --label "$build_label" acquire 9
+heavy_build_active=1
 set_stage vendor
 python3 "$reporter" --repair-cache "$root"
 bash scripts/vendor-setup.sh
@@ -913,6 +932,7 @@ codesign --verify --deep --strict "$bundle_stage"
 # Cargo is finished and every executable is staged. Keep the completed build
 # under the same cap too, without deleting a binary still needed for assembly.
 python3 "$reporter" --trim-target "$root"
+finish_heavy_build
 unregister "$bundle_stage"
 # Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
 if [[ -d $app ]]; then
@@ -947,7 +967,7 @@ if [[ -e $app ]]; then mv "$app" "$backup"; unregister "$backup"; fi
 restore_on_failure=1
 mkdir -p "${app%/*}"
 ditto "$bundle_stage" "$app"
-printf 'Launching installed Sprint app: %s (source %s)\n' "$app" "$sha"
+printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict -v "$app"
 unregister "$bundle_stage" "$backup"
@@ -960,24 +980,26 @@ if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
 fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
-set_stage launch
-open "$app"
 restore_on_failure=0
-# A few seconds after it starts the app moves Sync from the old location.
-# Report what launchd runs; a missing helper is a warning, not a failure.
-if [[ $app != "$legacy_app" && -f "$HOME/Library/Application Support/Okilum/Sync/sidecar.json" ]]; then
-    helper_now=
-    for ((attempt=0; attempt<45; attempt++)); do
-        helper_now=$(bundle_processes "$SYNC_HELPER")
-        [[ -z $helper_now ]] || break
-        sleep 1
-    done
-    if [[ -n $helper_now ]]; then
-        printf 'Sync helper runs from %s (pid %s).\n' "$app" "$(identity_pids "$helper_now")"
-    else
-        printf 'WARNING: no Sync helper runs from %s 45 s after launch; open Settings → Sync and press Fix.\n' "$app"
-    fi
+set_stage startup-check
+threshold=${OKILUM_SPRINT_MAX_START_MS:-300}
+python3 "$start_probe" assess "$app" || true
+python3 "$start_probe" warm "$app" "$build" || true
+start_result="start NA/NA ms · START BLOCKED"
+if ! python3 "$start_probe" idle "$app"; then
+    echo 'Sprint startup: HID idle below 600 s or unknown; isolated launches skipped.'
+elif ! command -v machine-lease >/dev/null; then
+    echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
+elif machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
+        --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" |
+        tee "$bootstrap/start-result"; then
+    measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
+    if [[ -n $measured ]]; then start_result=$measured; fi
+else
+    echo 'Sprint startup: lease or probe failed.'
 fi
+exec 9>&-
 write_context
 cp "$context" "$root/sprint-context.json"
-printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s\n' "$branch" "$sha" "$build" "$build" "$((SECONDS - started))" "$app"
+printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s · %s\n' \
+    "$branch" "$sha" "$build" "$build" "$((SECONDS - started))" "$start_result" "$app"

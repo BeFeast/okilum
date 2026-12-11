@@ -32,7 +32,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -523,6 +523,20 @@ def ocr_text_joined(lines: List[Dict[str, Any]]) -> str:
     return "\n".join(str(item.get("text") or "") for item in lines)
 
 
+def wait_until(
+    check: Callable[[], Tuple[bool, Any]],
+    timeout_s: float,
+    interval_s: float = 0.25,
+) -> Tuple[bool, Any]:
+    """Call `check` until it reports True or `timeout_s` passes; return its last result."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        ok, value = check()
+        if ok or time.monotonic() >= deadline:
+            return ok, value
+        time.sleep(interval_s)
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Daily macOS isolated-profile smoke test of the installed Okilum app.")
     ap.add_argument("--app", help="Path to Okilum.app (default: ~/Applications/Okilum.app or /Applications/Okilum.app)")
@@ -710,17 +724,60 @@ def main(argv: Optional[List[str]] = None) -> int:
         pre_quit_header = ""
         pre_quit_selection_px = 0
 
+        def read_layout() -> Dict[str, Any]:
+            return lib.find_vault_layout(
+                read_json_file(profile_dir / "reader-ui.json") or {}, str(vault_path)
+            ) or {}
+
+        def current_note() -> str:
+            """The note the window shows, from reader-ui.json (rewritten on every note change)."""
+            return lib.layout_note(read_json_file(profile_dir / "reader-ui.json"), str(vault_path))
+
+        def open_windows_note() -> str:
+            notes = (read_json_file(profile_dir / "open-windows.json") or {}).get("notes") or []
+            return str(notes[-1]).lstrip("/") if notes else ""
+
+        def snap_ocr(
+            dest: Path, crop: Optional[Tuple[float, float, float, float]] = None
+        ) -> Tuple[bool, Dict[str, Any], str, List[Dict[str, Any]]]:
+            cap_ok, win, err = snap(dest)
+            return cap_ok, win, err, (helper.ocr(dest, crop=crop) if cap_ok else [])
+
+        def snap_until(
+            dest: Path,
+            cond: Callable[[List[Dict[str, Any]]], bool],
+            timeout_s: float,
+            *,
+            crop: Optional[Tuple[float, float, float, float]] = None,
+            settle_s: float = 0.3,
+        ) -> Tuple[bool, bool, Dict[str, Any], str, List[Dict[str, Any]]]:
+            """Re-capture until `cond(ocr)` holds or the timeout passes (last frame kept)."""
+            time.sleep(settle_s)
+
+            def check() -> Tuple[bool, Any]:
+                frame = snap_ocr(dest, crop)
+                return frame[0] and cond(frame[3]), frame
+
+            met, (cap_ok, win, err, ocr) = wait_until(check, timeout_s)
+            return met, cap_ok, win, err, ocr
+
         def focus_restart_note() -> None:
             send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
             time.sleep(1.0)
-            layout = lib.find_vault_layout(
-                read_json_file(profile_dir / "reader-ui.json") or {}, str(vault_path)
-            ) or {}
-            if Path(note_rel).stem == "@index" and layout.get("tree_cursor") == str(Path(note_rel).parent):
-                # Reveal selects the folder for an index note. Focus its visible
-                # index row without invoking Return, which starts a rename.
-                send_key_code_pid(active_proc.pid, 125)  # Down
-                time.sleep(0.3)
+            if Path(note_rel).stem == "@index":
+                # reader-ui.json lags the reveal by its write debounce: wait for the
+                # cursor to land on the folder or the note before deciding.
+                _, need_down = wait_until(
+                    lambda: (lambda d: (d is not None, d))(
+                        lib.restart_tree_cursor_down(read_layout(), note_rel)
+                    ),
+                    3.0,
+                )
+                if need_down:
+                    # Reveal selects the folder for an index note. Focus its visible
+                    # index row without invoking Return, which starts a rename.
+                    send_key_code_pid(active_proc.pid, 125)  # Down
+                    time.sleep(0.3)
 
         try:
             # ------------------------------------------------------------------
@@ -787,39 +844,42 @@ def main(argv: Optional[List[str]] = None) -> int:
             t2 = time.monotonic()
             activate_pid(active_proc.pid)
             png2 = out_dir / "02-open-grove-files.png"
-            cap2_ok, win2, cap2_err = snap(png2)
-            ocr2 = helper.ocr(png2) if cap2_ok else []
+            cap2_ok, win2, cap2_err, ocr2 = snap_ocr(png2)
             if ax_ok:
                 files_btn = lib.find_header_files_button(ocr2)
                 if files_btn is not None:
                     helper.click_window_norm(win2, *files_btn)
-                    time.sleep(0.4)
-                    cap2_ok, win2, cap2_err = snap(png2)
-                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                    # Wait for Files mode before judging the sidebar: a stale frame
+                    # without the Tree tab would toggle an open sidebar closed.
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2, lambda o: lib.find_header_files_button(o) is None, 5.0
+                    )
                 tree_tab = lib.find_sidebar_tree_tab(ocr2)
                 if tree_tab is None:
                     send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
-                    time.sleep(0.4)
-                    cap2_ok, win2, cap2_err = snap(png2)
-                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2, lambda o: lib.find_sidebar_tree_tab(o) is not None, 5.0
+                    )
                     tree_tab = lib.find_sidebar_tree_tab(ocr2)
                 if tree_tab is not None:
                     helper.click_window_norm(win2, *tree_tab)
-                    time.sleep(1.2)
-                    cap2_ok, win2, cap2_err = snap(png2)
-                    ocr2 = helper.ocr(png2) if cap2_ok else []
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2,
+                        lambda o: lib.tree_sidebar_has_vault_tops(o, vault_top_low),
+                        6.0,
+                        settle_s=0.6,
+                    )
 
             text2 = ocr_text_joined(ocr2)
             in_proj2 = lib.find_header_files_button(ocr2) is not None
             sidebar_visible2 = lib.find_sidebar_tree_tab(ocr2) is not None
-            tree_populated = any(
-                line.get("text", "").strip().lower() in vault_top_low
-                for line in ocr2
-                if float(line.get("x", 1.0)) < 0.18
-            )
+            tree_populated = lib.tree_sidebar_has_vault_tops(ocr2, vault_top_low)
 
             ow2 = read_json_file(profile_dir / "open-windows.json") or {}
             roots2 = [lib.normalize_path(str(r)) for r in (ow2.get("roots") or [])]
+            # The note shown before step 03; step 05 returns to it when the search
+            # target is already open, so opening the result must change the note.
+            startup_note = current_note() or open_windows_note()
             vault_open = (
                 lib.normalize_path(str(vault_path)) in roots2
                 or vault_path.name.lower() in text2.lower()
@@ -837,6 +897,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 timings_ms={"step_ms": round((time.monotonic() - t2) * 1000.0, 1)},
                 details={
                     "open_windows_roots": roots2,
+                    "startup_note": startup_note,
                     "in_project_mode": in_proj2,
                     "tree_populated": tree_populated,
                     "sidebar_visible": sidebar_visible2,
@@ -849,19 +910,40 @@ def main(argv: Optional[List[str]] = None) -> int:
             # ------------------------------------------------------------------
             t3 = time.monotonic()
             open_note_proc = forward_isolated([note_url])
-            time.sleep(2.0)
             activate_pid(active_proc.pid)
+            # open-windows.json does not change on a note switch inside a window;
+            # reader-ui.json records the shown note ~250 ms after every change.
+            def note_state3() -> Tuple[bool, Any]:
+                ow = read_json_file(profile_dir / "open-windows.json") or {}
+                return (
+                    lib.note_path_in_open_windows(ow, note_rel) or current_note() == note_rel,
+                    ow,
+                )
+
+            note_visible, ow3 = wait_until(note_state3, 8.0)
             png3 = out_dir / "03-open-note.png"
-            cap3_ok, _win3, cap3_err = snap(png3)
-            ocr3 = helper.ocr(png3) if cap3_ok else []
-            text3 = ocr_text_joined(ocr3)
-            ow3 = read_json_file(profile_dir / "open-windows.json") or {}
-            notes3 = [str(n).lstrip("/") for n in (ow3.get("notes") or [])]
-            note_visible = (
-                note_rel in notes3
-                or note_marker.lower() in text3.lower()
-                or Path(note_rel).name.lower() in text3.lower()
+            _, cap3_ok, _win3, cap3_err, ocr3 = snap_until(
+                png3,
+                lambda o: lib.note_open_confirmed(
+                    open_windows=ow3,
+                    ocr_text=ocr_text_joined(o),
+                    note_rel=note_rel,
+                    note_marker=note_marker,
+                ),
+                5.0,
+                settle_s=0.0,
             )
+            text3 = ocr_text_joined(ocr3)
+            notes3 = [
+                str(n).lstrip("/").replace("\\", "/") for n in (ow3.get("notes") or [])
+            ]
+            if not note_visible:
+                note_visible = lib.note_open_confirmed(
+                    open_windows=ow3,
+                    ocr_text=text3,
+                    note_rel=note_rel,
+                    note_marker=note_marker,
+                )
             step3_ok = cap3_ok and open_note_proc.returncode == 0 and note_visible
             add_step(
                 "03-open-note",
@@ -873,7 +955,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ),
                 screenshot=png3,
                 timings_ms={"step_ms": round((time.monotonic() - t3) * 1000.0, 1)},
-                details={"url": note_url, "open_windows_notes": notes3, "marker": note_marker},
+                details={
+                    "url": note_url,
+                    "open_windows_notes": notes3,
+                    "layout_note": current_note(),
+                    "marker": note_marker,
+                },
             )
 
             # ------------------------------------------------------------------
@@ -884,15 +971,27 @@ def main(argv: Optional[List[str]] = None) -> int:
             png4_crop = out_dir / "04-drafts-section.png"
             cap4_ok, win4, cap4_err = snap(png4)
             drafts_ocr_lines: List[Dict[str, Any]] = []
+
+            def drafts_heading(o: List[Dict[str, Any]]) -> bool:
+                return lib.validate_drafts_ocr(
+                    o, expected_drafts_min=1, stop_labels=vault_top_names
+                )["heading_found"]
+
             if cap4_ok:
                 ocr4_full = helper.ocr(png4)
                 files_btn4 = lib.find_header_files_button(ocr4_full)
                 if ax_ok and files_btn4 is not None:
                     helper.click_window_norm(win4, files_btn4[0], files_btn4[1])
-                    time.sleep(1.2)
-                    cap4_ok, win4, cap4_err = snap(png4)
+                    snap_until(png4, lambda o: lib.find_header_files_button(o) is None, 5.0)
+                # Give a late sidebar repaint a chance before toggling anything below.
+                _, cap4_ok, win4, cap4_err, drafts_ocr_lines = snap_until(
+                    png4,
+                    drafts_heading if seeded_drafts > 0 else (lambda o: True),
+                    3.0,
+                    crop=SIDEBAR_CROP,
+                    settle_s=0.0,
+                )
                 helper.crop_save(png4, png4_crop, SIDEBAR_CROP)
-                drafts_ocr_lines = helper.ocr(png4, crop=SIDEBAR_CROP)
                 check4 = lib.validate_drafts_ocr(
                     drafts_ocr_lines,
                     expected_drafts_min=1 if seeded_drafts > 0 else 0,
@@ -907,14 +1006,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     if not sidebar_looks_open4:
                         send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
-                        time.sleep(0.9)
                     else:
                         click_menu_item_pid(active_proc.pid, "View", "Now / Tree")
-                        time.sleep(0.9)
-                    cap4_ok, win4, cap4_err = snap(png4)
+                    _, cap4_ok, win4, cap4_err, drafts_ocr_lines = snap_until(
+                        png4, drafts_heading, 5.0, crop=SIDEBAR_CROP, settle_s=0.6
+                    )
                     if cap4_ok:
                         helper.crop_save(png4, png4_crop, SIDEBAR_CROP)
-                        drafts_ocr_lines = helper.ocr(png4, crop=SIDEBAR_CROP)
                         check4 = lib.validate_drafts_ocr(
                             drafts_ocr_lines,
                             expected_drafts_min=1,
@@ -951,6 +1049,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             t5 = time.monotonic()
             png5a = out_dir / "05a-quick-switcher.png"
             png5b = out_dir / "05b-tree-navigation.png"
+            (out_dir / "05a-after-open.png").unlink(missing_ok=True)  # stale from an earlier run
             if not ax_ok:
                 add_step(
                     "05-find-note-search-and-tree",
@@ -960,33 +1059,167 @@ def main(argv: Optional[List[str]] = None) -> int:
                     details={"remediation": perms.get("remediation")},
                 )
             else:
-                ok_k, err_k = send_keystroke_pid(active_proc.pid, "k", ["command"])
-                time.sleep(0.7)
-                cap5a_ok, _, cap5a_err = snap(png5a)
-                ocr5a = helper.ocr(png5a) if cap5a_ok else []
-                palette_visible = "quick open" in ocr_text_joined(ocr5a).casefold()
-                ok_type, err_type = True, ""
-                if palette_visible:
-                    ok_type, err_type = send_keystroke_pid(active_proc.pid, search_query)
-                    time.sleep(0.9)
-                    cap5a_ok, _, cap5a_err = snap(png5a)
-                    ocr5a = helper.ocr(png5a) if cap5a_ok else []
+                def dismiss_search_palette() -> None:
+                    send_key_code_pid(active_proc.pid, 53)  # Escape
+                    time.sleep(0.35)
+
+                def palette_shown(o: List[Dict[str, Any]]) -> bool:
+                    return lib.quick_switcher_palette_visible(ocr_text_joined(o))
+
+                def query_shown(o: List[Dict[str, Any]]) -> bool:
+                    return palette_shown(o) and lib.quick_switcher_query_visible(
+                        ocr_text_joined(o), search_query
+                    )
+
+                def palette_attempt() -> Tuple[
+                    bool, str, bool, str, List[Dict[str, Any]], bool, bool, str, bool
+                ]:
+                    ok_k_local, err_k_local = send_keystroke_pid(active_proc.pid, "k", ["command"])
+                    _, cap_ok, _, cap_err, ocr_local = snap_until(png5a, palette_shown, 5.0)
+                    palette = cap_ok and palette_shown(ocr_local)
+                    if not palette:
+                        return ok_k_local, err_k_local, True, "", ocr_local, False, cap_ok, cap_err, False
+                    ok_type_local, err_type_local = send_keystroke_pid(active_proc.pid, search_query)
+                    _, cap_ok, _, cap_err, ocr_local = snap_until(png5a, query_shown, 5.0)
+                    palette = cap_ok and palette_shown(ocr_local)
+                    typed = cap_ok and query_shown(ocr_local)
+                    return (
+                        ok_k_local, err_k_local, ok_type_local, err_type_local,
+                        ocr_local, palette, cap_ok, cap_err, typed,
+                    )
+
+                def open_quick_switcher_and_type() -> Tuple[
+                    bool, str, bool, str, List[Dict[str, Any]], bool, bool, str
+                ]:
+                    (
+                        ok_k_local, err_k_local, ok_type_local, err_type_local,
+                        ocr_local, palette, cap_ok, cap_err, typed_ok,
+                    ) = palette_attempt()
+                    if palette and not typed_ok:
+                        dismiss_search_palette()
+                        (
+                            ok_k_retry, err_k_retry, ok_type_retry, err_type_retry,
+                            ocr_local, palette, cap_ok, cap_err, typed_ok,
+                        ) = palette_attempt()
+                        ok_k_local = ok_k_local and ok_k_retry
+                        err_k_local = err_k_local or err_k_retry
+                        if not palette:
+                            ok_type_local, err_type_local = False, "palette missing on retry"
+                        else:
+                            ok_type_local = ok_type_retry
+                            err_type_local = err_type_retry or err_type_local
+                            if not typed_ok:
+                                ok_type_local = False
+                                err_type_local = (
+                                    err_type_local
+                                    or f"search query {search_query!r} not visible in palette OCR after retry"
+                                )
+                    return (
+                        ok_k_local,
+                        err_k_local,
+                        ok_type_local,
+                        err_type_local,
+                        ocr_local,
+                        palette,
+                        cap_ok,
+                        cap_err,
+                    )
+
+                expected_stem = Path(search_query).stem.casefold()
+                # Opening a result proves nothing when that note is already shown (it
+                # is, after step 03): first return to the startup note.
+                switched_away = False
+                if (
+                    Path(current_note()).stem.casefold() == expected_stem
+                    and startup_note
+                    and Path(startup_note).stem.casefold() != expected_stem
+                ):
+                    forward_isolated([deep_link_for_note(vault_path, startup_note)])
+                    activate_pid(active_proc.pid)
+                    switched_away, _ = wait_until(
+                        lambda: (current_note() == startup_note, None), 8.0
+                    )
+                before_note5 = current_note()
+                before_ow_note5 = open_windows_note()
+                # Also read the header, in case reader-ui.json lags the real note.
+                cap_hdr5, _, _, header_ocr5 = snap_ocr(png5a, HEADER_CROP)
+                header_before_target5 = cap_hdr5 and lib.header_names_note(header_ocr5, note_rel)
+
+                (
+                    ok_k,
+                    err_k,
+                    ok_type,
+                    err_type,
+                    ocr5a,
+                    palette_visible,
+                    cap5a_ok,
+                    cap5a_err,
+                ) = open_quick_switcher_and_type()
                 text5a = ocr_text_joined(ocr5a).casefold()
-                palette_visible = palette_visible and "quick open" in text5a
                 if palette_visible and ok_type:
                     send_keystroke_pid(active_proc.pid, "4", ["command"])  # Files section
                     send_key_code_pid(active_proc.pid, 36)  # Open selected result
-                    time.sleep(1.0)
-                opened = read_json_file(profile_dir / "open-windows.json") or {}
-                expected_stem = Path(search_query).stem.casefold()
-                search_found = palette_visible and (any(
-                    Path(str(note)).stem.casefold() == expected_stem
-                    for note in (opened.get("notes") or [])
-                ) or (
-                    args.search_marker is not None
-                    and search_marker.casefold() in text5a
-                ))
+                search_found = False
+                search_proof = ""
+                after_note5 = ""
+                if palette_visible and ok_type:
+                    # Neither state file is rewritten instantly; poll for a change to
+                    # a note with the expected stem.
+                    def opened5() -> Tuple[bool, Any]:
+                        after = current_note()
+                        return (
+                            lib.search_opened_note(
+                                before_note=before_note5, after_note=after, expected_stem=expected_stem
+                            )
+                            or lib.search_opened_note(
+                                before_note=before_ow_note5,
+                                after_note=open_windows_note(),
+                                expected_stem=expected_stem,
+                            ),
+                            after,
+                        )
 
+                    search_found, after_note5 = wait_until(opened5, 8.0)
+                    if search_found:
+                        search_proof = "state"
+                    else:
+                        png5a_after = out_dir / "05a-after-open.png"
+                        target_is_query = Path(note_rel).stem.casefold() == expected_stem
+                        before_is_target = (
+                            Path(before_note5).stem.casefold() == expected_stem
+                            or header_before_target5
+                        )
+                        if target_is_query and not before_is_target:
+                            # A different note was shown before the search: the header
+                            # must now name the target and the palette must be closed.
+                            search_found, _, _, _, _ = snap_until(
+                                png5a_after,
+                                lambda o: lib.header_names_note(o, note_rel),
+                                5.0,
+                                crop=HEADER_CROP,
+                                settle_s=0.0,
+                            )
+                            search_proof = "header" if search_found else ""
+                        elif target_is_query:
+                            # Could not switch away: the palette must be closed (a result
+                            # was opened) and the breadcrumb must name the expected note.
+                            search_found, _, _, _, _ = snap_until(
+                                png5a_after,
+                                lambda o: lib.search_result_open_confirmed(
+                                    ocr_text_after=ocr_text_joined(o),
+                                    expected_stem=expected_stem,
+                                    note_rel=note_rel,
+                                ),
+                                5.0,
+                                settle_s=0.0,
+                            )
+                            search_proof = "breadcrumb-unchanged-note" if search_found else ""
+                if not search_found:
+                    search_found = palette_visible and (
+                        args.search_marker is not None
+                        and search_marker.casefold() in text5a
+                    )
+                    search_proof = "palette-marker" if search_found else search_proof
                 ok_tree, err_tree = send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
                 time.sleep(0.9)
                 cap5b_ok, _, cap5b_err = snap(png5b)
@@ -1011,6 +1244,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 elif len(tree_lines) < 2:
                     step5_fails.append("Tree sidebar OCR showed fewer than 2 items")
 
+                # The palette sits over the header strip, outside the sidebar crop.
+                if cap5b_ok and lib.quick_switcher_palette_visible(
+                    ocr_text_joined(helper.ocr(png5b, crop=HEADER_CROP))
+                ):
+                    dismiss_search_palette()
+                    time.sleep(0.4)
+
                 add_step(
                     "05-find-note-search-and-tree",
                     "PASS" if not step5_fails else "FAIL",
@@ -1020,12 +1260,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         else "; ".join(step5_fails)
                     ),
                     screenshot=png5a,
-                    extra_screenshots=[png5b],
+                    extra_screenshots=[png5b, out_dir / "05a-after-open.png"],
                     timings_ms={"step_ms": round((time.monotonic() - t5) * 1000.0, 1)},
                     details={
                         "search_query": search_query,
                         "palette_visible": palette_visible,
                         "search_found": search_found,
+                        "search_proof": search_proof,
+                        "switched_away_to": startup_note if switched_away else None,
+                        "note_before_search": before_note5,
+                        "header_named_target_before_search": header_before_target5,
+                        "note_after_search": after_note5,
                         "tree_items_count": len(tree_lines),
                         "tree_items_sample": tree_lines[:12],
                     },
@@ -1062,42 +1307,56 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
 
                 # Switch back to Files mode and open + reveal target note in Tree before quit.
+                def back_in_files6(o: List[Dict[str, Any]]) -> bool:
+                    text = ocr_text_joined(o).lower()
+                    return not lib.is_project_mode_ocr(o)[0] and (
+                        note_marker.lower() in text or Path(note_rel).name.lower() in text
+                    )
+
+                def open_target_and_reveal() -> Tuple[bool, Dict[str, Any], str, List[Dict[str, Any]]]:
+                    forward_isolated([note_url])
+                    wait_until(lambda: (current_note() == note_rel, None), 8.0)
+                    activate_pid(active_proc.pid)
+                    # Reveal in Tree (Cmd+Shift+L) so the note is selected in Tree before quit (#3656).
+                    focus_restart_note()
+                    _, cap_ok, win, err, ocr = snap_until(png6b, back_in_files6, 6.0, settle_s=0.0)
+                    return cap_ok, win, err, ocr
+
                 files_btn6 = lib.find_header_files_button(ocr6a)
                 if files_btn6 is not None:
                     helper.click_window_norm(win6a, files_btn6[0], files_btn6[1])
                 else:
                     send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
-                time.sleep(1.2)
-                forward_isolated([note_url])
-                time.sleep(1.5)
-                activate_pid(active_proc.pid)
-                # Reveal in Tree (Cmd+Shift+L) so the note is selected in Tree before quit (#3656).
-                focus_restart_note()
-                cap6b_ok, win6b, cap6b_err = snap(png6b)
-                ocr6b = helper.ocr(png6b) if cap6b_ok else []
+                snap_until(png6b, lambda o: lib.find_header_files_button(o) is None, 5.0, settle_s=0.6)
+                cap6b_ok, win6b, cap6b_err, ocr6b = open_target_and_reveal()
                 files_btn6b = lib.find_header_files_button(ocr6b)
                 if files_btn6b is not None:
                     helper.click_window_norm(win6b, files_btn6b[0], files_btn6b[1])
-                    time.sleep(1.2)
-                    forward_isolated([note_url])
-                    time.sleep(1.2)
-                    focus_restart_note()
-                    cap6b_ok, win6b, cap6b_err = snap(png6b)
-                    ocr6b = helper.ocr(png6b) if cap6b_ok else []
+                    snap_until(png6b, lambda o: lib.find_header_files_button(o) is None, 5.0, settle_s=0.6)
+                    cap6b_ok, win6b, cap6b_err, ocr6b = open_target_and_reveal()
 
-                text6b = ocr_text_joined(ocr6b)
                 in_proj6b, proj_markers6b = lib.is_project_mode_ocr(ocr6b)
-                back_in_files = (
-                    not in_proj6b
-                    and (
-                        note_marker.lower() in text6b.lower()
-                        or Path(note_rel).name.lower() in text6b.lower()
-                    )
-                )
+                back_in_files = cap6b_ok and back_in_files6(ocr6b)
 
                 if cap6b_ok:
-                    pre_quit_header = lib.extract_note_header(helper.ocr(png6b, crop=HEADER_CROP))
-                    pre_quit_selection_px = helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP)
+                    header_probe6 = helper.ocr(png6b, crop=HEADER_CROP)
+                    if lib.quick_switcher_palette_visible(ocr_text_joined(header_probe6)):
+                        send_key_code_pid(active_proc.pid, 53)  # Escape
+                    # The reference header for 08b: wait until the strip names the target
+                    # note with no palette over it (last frame kept on timeout).
+                    _, cap6b_ok, win6b, cap6b_err, header_ocr6 = snap_until(
+                        png6b,
+                        lambda o: lib.header_names_note(o, note_rel),
+                        5.0,
+                        crop=HEADER_CROP,
+                        settle_s=0.0,
+                    )
+                    pre_quit_header = lib.extract_note_header(
+                        header_ocr6 if cap6b_ok else header_probe6
+                    )
+                    pre_quit_selection_px = (
+                        helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP) if cap6b_ok else 0
+                    )
 
                 step6_fails: List[str] = []
                 if not ok_proj:
@@ -1196,21 +1455,52 @@ def main(argv: Optional[List[str]] = None) -> int:
             # ------------------------------------------------------------------
             t8 = time.monotonic()
             png8 = out_dir / "08-view-restored.png"
-            cap8_ok, win8, cap8_err = snap(png8)
-            ocr8 = helper.ocr(png8) if cap8_ok else []
-            text8 = ocr_text_joined(ocr8)
-            post_open_windows = read_json_file(profile_dir / "open-windows.json")
-            post_reader_ui = read_json_file(profile_dir / "reader-ui.json")
-
-            verdict8 = lib.evaluate_restore_state(
-                expected_vault=str(vault_path),
-                expected_note=note_rel,
-                open_windows=post_open_windows,
-                reader_ui=post_reader_ui,
-                ocr_text=text8,
-                ocr_lines=ocr8,
-                note_marker=note_marker,
+            # Derive display title from pre_quit_header's final breadcrumb segment if available.
+            note_display_title = (
+                pre_quit_header.split(">")[-1].strip() if pre_quit_header else note_marker
             )
+
+            def restored_frame() -> Tuple[bool, Dict[str, Any]]:
+                """One capture judged by 08, 08b and 08c alike."""
+                cap_ok, win, err, ocr = snap_ocr(png8)
+                f: Dict[str, Any] = {"cap_ok": cap_ok, "win": win, "err": err, "ocr": ocr}
+                f["open_windows"] = read_json_file(profile_dir / "open-windows.json")
+                f["reader_ui"] = read_json_file(profile_dir / "reader-ui.json")
+                f["verdict8"] = lib.evaluate_restore_state(
+                    expected_vault=str(vault_path),
+                    expected_note=note_rel,
+                    open_windows=f["open_windows"],
+                    reader_ui=f["reader_ui"],
+                    ocr_text=ocr_text_joined(ocr),
+                    ocr_lines=ocr,
+                    note_marker=note_marker,
+                )
+                f["header_ocr"] = helper.ocr(png8, crop=HEADER_CROP) if cap_ok else []
+                f["verdict8b"] = lib.evaluate_restored_header(
+                    pre_quit_header, lib.extract_note_header(f["header_ocr"])
+                )
+                f["tree_ocr"] = helper.ocr(png8, crop=SIDEBAR_CROP) if cap_ok else []
+                f["selection_px"] = (
+                    helper.tree_selection_pixels(png8, crop=TREE_SELECT_CROP) if cap_ok else 0
+                )
+                f["verdict8c"] = lib.evaluate_restored_tree_selection(
+                    before_selection_px=pre_quit_selection_px,
+                    after_selection_px=f["selection_px"],
+                    tree_ocr_lines=f["tree_ocr"],
+                    expected_note=note_rel,
+                    note_title=note_display_title,
+                )
+                settled = cap_ok and all(f[k]["ok"] for k in ("verdict8", "verdict8b", "verdict8c"))
+                return settled, f
+
+            # Restore finishes asynchronously (tree reveal, header, indexing):
+            # judge the first frame where everything holds, else the last one.
+            _, frame8 = wait_until(restored_frame, 10.0, interval_s=0.5)
+            cap8_ok, win8, cap8_err, ocr8 = (
+                frame8["cap_ok"], frame8["win"], frame8["err"], frame8["ocr"]
+            )
+            post_open_windows = frame8["open_windows"]
+            verdict8 = frame8["verdict8"]
             add_step(
                 "08-check-view-restored",
                 "PASS" if (cap8_ok and verdict8["ok"]) else "FAIL",
@@ -1236,9 +1526,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Step 8b (#3655): Note header after restart equals header before quit
             # ------------------------------------------------------------------
             t8b = time.monotonic()
-            post_header_ocr = helper.ocr(png8, crop=HEADER_CROP) if cap8_ok else []
-            post_header = lib.extract_note_header(post_header_ocr)
-            verdict8b = lib.evaluate_restored_header(pre_quit_header, post_header)
+            post_header_ocr = frame8["header_ocr"]
+            verdict8b = frame8["verdict8b"]
             add_step(
                 "08b-restored-note-header",
                 "PASS" if (cap8_ok and verdict8b["ok"]) else "FAIL",
@@ -1256,21 +1545,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Step 8c (#3656): Restored note remains selected in the Tree
             # ------------------------------------------------------------------
             t8c = time.monotonic()
-            post_tree_ocr = helper.ocr(png8, crop=SIDEBAR_CROP) if cap8_ok else []
-            post_selection_px = (
-                helper.tree_selection_pixels(png8, crop=TREE_SELECT_CROP) if cap8_ok else 0
-            )
-            # Derive display title from pre_quit_header's final breadcrumb segment if available.
-            note_display_title = (
-                pre_quit_header.split(">")[-1].strip() if pre_quit_header else note_marker
-            )
-            verdict8c = lib.evaluate_restored_tree_selection(
-                before_selection_px=pre_quit_selection_px,
-                after_selection_px=post_selection_px,
-                tree_ocr_lines=post_tree_ocr,
-                expected_note=note_rel,
-                note_title=note_display_title,
-            )
+            post_tree_ocr = frame8["tree_ocr"]
+            verdict8c = frame8["verdict8c"]
             add_step(
                 "08c-restored-tree-selection",
                 "PASS" if (cap8_ok and verdict8c["ok"]) else "FAIL",

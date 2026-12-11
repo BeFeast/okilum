@@ -27,7 +27,8 @@ What it does:
 2. **Build number:** one above the newest of the appcast, installed bundle,
    and last local reservation. Without the feed, set `OKILUM_SPRINT_BUILD`
    to a number above them. Sprint records the reservation under its build lock.
-3. Builds the `sprint` profile, adds the Sync helper and the pinned Syncthing
+3. Waits for the shared Mac heavy-build lock, then builds the `sprint` profile
+   at normal priority, adds the Sync helper and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).
    It does not notarize.
 4. Closes Okilum and replaces `~/Applications/Okilum.app` (Oleg 15.11),
@@ -40,9 +41,7 @@ What it does:
    unregistered from LaunchServices; a few seconds after launch the app moves
    Sync to its new location by itself once the old helper file is gone and no
    helper runs (same signing identity; device identity, peers and vaults
-   kept). A copy whose helper still exists keeps Sync, with a warning. When a
-   Sync journal exists, the Sprint reports whether launchd runs the helper
-   from the new location within 45 s (a warning, never a failure).
+   kept). A copy whose helper still exists keeps Sync, with a warning.
    Activity in T3 Code or another foreground app does not block this path.
    When Okilum is frontmost, keyboard/mouse input must have been idle for at
    least 60 s (waits up to 2 min). The guard reads only foreground app identity
@@ -60,10 +59,10 @@ What it does:
    open 30 s after SIGTERM, it keeps running. If frontmost Okilum is active,
    a probe is unknown, or Okilum stays open, the build is kept and the Sprint
    exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
-   guard blocks replacement after Sprint closed Okilum, the installed app is
-   reopened unchanged. The previous app is
-   kept in `…/sprint/staging.noindex/previous-Okilum.app`. If the new app fails
-   before launch, the previous one is put back. The old bundle's Sync helper
+   guard blocks replacement after Sprint closed Okilum, the previous app stays
+   installed. Sprint leaves opening the live profile to the user. The previous app is
+   kept in `…/sprint/staging.noindex/previous-Okilum.app`. If bundle replacement
+   or verification fails, the previous one is put back. The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
    SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
    starts it from the new bundle; a failed kickstart is logged as a warning
@@ -78,6 +77,46 @@ What it does:
    is gone (crash, closed Terminal, reboot), the next run removes the lock. A
    lock without an owner, left by an older version of the script, is removed
    once it is 2 hours old. The same check applies to the old clone's lock.
+7. **Startup gate.** Sprint assesses the installed bundle with
+   `spctl --assess --type execute`, then executes the installed binary with
+   `--build-info` from temporary state. Both are headless, and Sprint logs
+   their outcomes and durations. It
+   then checks for at least 600 s of HID idle and acquires a focus
+   `machine-lease`. It rechecks HID idle before each of two launches.
+   Each uses a fresh temporary home, `OKILUM_STATE_DIR`, and a synthetic
+   saved Reader session. Sprint launches the installed executable directly
+   and terminates only the process it started. It reports
+   `reader_first_paint`, the `ui_scale` first frame, and wall time to observing
+   both diagnostics. The receipt uses the later in-process timing per launch
+   (`start <first>/<repeat> ms`). If either launch exceeds the limit
+   (including observed wall time), the receipt says `START SLOW`. The limit
+   defaults to 300 ms and can be set with `OKILUM_SPRINT_MAX_START_MS`.
+   Missing evidence or a denied lease produces `START BLOCKED` unless a
+   measured launch was already slow. The install receipt carries the result
+   into m4tick's decisions log. Only `START OK` qualifies for a try notice.
+   Gatekeeper cache reuse on a normal LaunchServices launch requires separate
+   unified-log verification.
+
+### Shared slot for local Mac builds
+
+On the same Mac account, wrap every other project's heavy build (including
+local OK Player builds) with the same helper from an up-to-date Okilum
+checkout. For example, from the OK Player repository:
+
+```bash
+python3 "$OKILUM_CHECKOUT/scripts/dev/mac-heavy-build.py" \
+  --project ok-player --label "OK Player macOS preview" run -- \
+  bash scripts/build-macos-preview.sh
+```
+
+Set `OKILUM_CHECKOUT` to the local Okilum checkout. This wraps only local Mac
+builds. Use the same wrapper for direct `swift build`, `swift test`, and
+`xcodebuild` commands on that Mac. It waits on the exclusive
+`~/Library/Application Support/oklabs/mac-heavy-build.lock` file held by Sprint.
+Keep that file in place. The kernel releases the lock when its holders exit.
+Unwrapped commands are outside this serialization. Start and end events append
+to `~/Library/Application Support/oklabs/machine-activity.jsonl`. Each row has
+`ts` (UTC), `project`, `kind: "build"`, `state: "start" | "end"`, and `label`.
 
 Output goes to `…/sprint/stages.log`, compiler output to `build.log`. On failure
 the existing report flow runs: diagnostics are filed through the feedback
