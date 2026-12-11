@@ -161,7 +161,7 @@ fn prepare_first_with_ui_notes(
     let directory = opts.session_directory.as_deref();
     let resolve_moves = |root: &Path, paths: Vec<String>| {
         let mut plan = reader_path_moves::resolve(root, directory, paths, None);
-        let mut known = reader_path_moves::known_roots(directory);
+        let mut known = reader_path_moves::known_roots(directory, opts.restore_workspace);
         known.extend(notes.keys().cloned());
         if let (Some(cutover), Some(directory)) = (
             reader_path_moves::Cutover::into_grove(root, &known),

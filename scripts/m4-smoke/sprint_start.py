@@ -95,6 +95,11 @@ def measure(executable, root, build):
     (profile / "open-windows.json").write_text(json.dumps({
         "version": 1, "roots": [str(vault)], "notes": ["Startup.md"], "single_file": [False],
     }), encoding="utf-8")
+    (profile / "reader-ui.json").write_text(json.dumps({
+        "version": 1, "vaults": {str(vault): {
+            "note": "Startup.md", "workspace_view": {"files": {"sidebar_tab": "tree"}},
+        }},
+    }), encoding="utf-8")
     (profile / "features.json").write_text('{"sync": false}', encoding="utf-8")
     if not idle():
         print("Sprint startup: HID idle below 600 s or unknown", file=sys.stderr)
@@ -110,7 +115,15 @@ def measure(executable, root, build):
                 if (trace["phases"].get("process_start") is not None
                         and all(value is not None and math.isfinite(value) and value >= 0
                                 for value in (reader, frame))):
-                    return reader, frame, (time.monotonic() - started) * 1000
+                    wall = (time.monotonic() - started) * 1000
+                    phases = trace["phases"]
+                    fields = ("platform_application", "app_run_enter", "app_run_callback",
+                              "startup_saved_window_selection", "startup_saved_front_validation",
+                              "startup_history_and_root_validation")
+                    print("Sprint startup phases (elapsed ms): " + ", ".join(
+                        f"{phase}={phases[phase]:.2f}" for phase in fields if phase in phases),
+                        flush=True)
+                    return reader, frame, wall
             if process.poll() is not None:
                 print(f"Sprint startup: build {build} exited {process.returncode} before first frame",
                       file=sys.stderr)

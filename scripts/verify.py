@@ -1422,6 +1422,7 @@ def run_app(args, scenario, output, result):
         slow_io_env = {}
         if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
             require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
+        if {'slow_metadata', 'slow_pdf_output', 'slow_recent_validation'} & scenario.keys():
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
@@ -1506,10 +1507,25 @@ def run_app(args, scenario, output, result):
             sidebar = state / 'sidebar'
             sidebar.mkdir()
             (sidebar / f'{key}.json').write_text(json.dumps(scenario['sidebar_state']))
-        (state / 'reader-ui.json').write_text(json.dumps({
+        reader_ui = {
             'version': 1, 'appearance': scenario.get('appearance', 'light'),
             **scenario.get('preferences', {}),
-        }))
+        }
+        if 'slow_recent_validation' in scenario:
+            slow_root = str((root / scenario['slow_recent_validation']).resolve())
+            require(app == 'okilum' and scenario.get('start_screen') and
+                    'known_vaults' in scenario and slow_root in documents,
+                    'Slow recent validation requires an unrelated known vault and saved startup')
+            (state / 'open-windows.json').write_text(json.dumps({
+                'version': 1, 'roots': [str(vault)], 'notes': ['scenario.md'],
+                'single_file': [False],
+            }))
+            reader_ui['vaults'] = {str(vault): {
+                'note': 'scenario.md', 'workspace_view': {'files': {'sidebar_tab': 'tree'}},
+            }}
+            slow_io_env.update(OKILUM_VERIFY_SLOW_HISTORY_ROOT=slow_root,
+                               OKILUM_VERIFY_SLOW_HISTORY_MARKER=str(root / 'slow-history-started'))
+        (state / 'reader-ui.json').write_text(json.dumps(reader_ui))
         features = dict(scenario.get('features', {}))
         if 'kibana' in scenario and 'logs' not in features:
             features['logs'] = True
@@ -1533,6 +1549,10 @@ def run_app(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if 'slow_recent_validation' in scenario:
+            # The rig still owns HOME and XDG_STATE_HOME. The explicit override
+            # would exempt this otherwise isolated history from pruning.
+            rig.env.pop('OKILUM_STATE_DIR')
         reader_perf = output / 'reader-perf.json'
         if any(step.get('reader_perf_open_layout') for step in scenario['steps']):
             reader_perf.unlink(missing_ok=True)
@@ -1661,7 +1681,7 @@ def run_app(args, scenario, output, result):
                     if not restore:
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
-                    launch_env = {**rig.env, **appimage_env}
+                    launch_env = {**rig.env, **appimage_env, **slow_io_env}
                     if scenario.get('network_vault'):
                         launch_env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
                     if appimage:
@@ -1678,6 +1698,12 @@ def run_app(args, scenario, output, result):
                 first_frame, event = wait_first_frame(root, proc)
                 result['launch_to_first_frame_seconds'] = round(first_frame - start, 3)
                 result['first_frame_event'] = event
+                if 'slow_recent_validation' in scenario:
+                    phases = [e for e in trace_events(root) if e.get('launch') == event['launch']]
+                    validation = next(e for e in phases if e['phase'] == 'startup_history_and_root_validation')
+                    duration = validation['details']['duration_ms']
+                    result['startup_history_validation_ms'] = duration
+                    require(duration < 4000, f'Saved startup waited for slow recent validation ({duration:.0f} ms)')
                 # Ready means fixture content is actually readable in the note pane.
                 shot = output / 'ready.png'
                 deadline = time.monotonic() + 20
@@ -1695,6 +1721,13 @@ def run_app(args, scenario, output, result):
                         require(proc.poll() is None, f'App exited while indexing: {proc.returncode}')
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
+                if 'slow_recent_validation' in scenario:
+                    marker = Path(slow_io_env['OKILUM_VERIFY_SLOW_HISTORY_MARKER'])
+                    deadline = time.monotonic() + 12
+                    while not marker.is_file() and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    result['slow_recent_validation_observed'] = marker.is_file()
+                    require(marker.is_file(), 'The injected recent validation did not run')
                 layout_words = {}
                 step_ctx = type('StepCtx', (), {})()
                 step_ctx.key_sequence = None

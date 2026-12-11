@@ -1321,6 +1321,7 @@ pub fn run() {
         let _ = open_tx.try_send(urls);
     });
     app.on_reopen(reader_startup::reopen);
+    diagnostics.event("app_run_enter", serde_json::json!({}));
     app.run(move |cx| {
         struct CallbackEnd(reader_diagnostics::Trace);
         impl Drop for CallbackEnd {
