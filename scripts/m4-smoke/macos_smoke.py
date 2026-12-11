@@ -845,19 +845,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             # ------------------------------------------------------------------
             t3 = time.monotonic()
             open_note_proc = forward_isolated([note_url])
-            time.sleep(2.0)
             activate_pid(active_proc.pid)
+            deadline3 = time.monotonic() + 5.0
+            ow3: Dict[str, Any] = {}
+            note_visible = False
+            while time.monotonic() < deadline3:
+                ow3 = read_json_file(profile_dir / "open-windows.json") or {}
+                if lib.note_path_in_open_windows(ow3, note_rel):
+                    note_visible = True
+                    break
+                time.sleep(0.25)
             png3 = out_dir / "03-open-note.png"
             cap3_ok, _win3, cap3_err = snap(png3)
             ocr3 = helper.ocr(png3) if cap3_ok else []
             text3 = ocr_text_joined(ocr3)
-            ow3 = read_json_file(profile_dir / "open-windows.json") or {}
-            notes3 = [str(n).lstrip("/") for n in (ow3.get("notes") or [])]
-            note_visible = (
-                note_rel in notes3
-                or note_marker.lower() in text3.lower()
-                or Path(note_rel).name.lower() in text3.lower()
-            )
+            notes3 = [
+                str(n).lstrip("/").replace("\\", "/") for n in (ow3.get("notes") or [])
+            ]
+            if not note_visible:
+                note_visible = lib.note_open_confirmed(
+                    open_windows=ow3,
+                    ocr_text=text3,
+                    note_rel=note_rel,
+                    note_marker=note_marker,
+                )
             step3_ok = cap3_ok and open_note_proc.returncode == 0 and note_visible
             add_step(
                 "03-open-note",
@@ -956,19 +967,85 @@ def main(argv: Optional[List[str]] = None) -> int:
                     details={"remediation": perms.get("remediation")},
                 )
             else:
-                ok_k, err_k = send_keystroke_pid(active_proc.pid, "k", ["command"])
-                time.sleep(0.7)
-                cap5a_ok, _, cap5a_err = snap(png5a)
-                ocr5a = helper.ocr(png5a) if cap5a_ok else []
-                palette_visible = "quick open" in ocr_text_joined(ocr5a).casefold()
-                ok_type, err_type = True, ""
-                if palette_visible:
-                    ok_type, err_type = send_keystroke_pid(active_proc.pid, search_query)
+                def dismiss_search_palette() -> None:
+                    send_key_code_pid(active_proc.pid, 53)  # Escape
+                    time.sleep(0.35)
+
+                def open_quick_switcher_and_type() -> Tuple[
+                    bool, str, bool, str, List[Dict[str, Any]], bool, bool, str
+                ]:
+                    ok_k_local, err_k_local = send_keystroke_pid(active_proc.pid, "k", ["command"])
+                    time.sleep(0.7)
+                    cap_ok, _, cap_err = snap(png5a)
+                    ocr_local = helper.ocr(png5a) if cap_ok else []
+                    text_local = ocr_text_joined(ocr_local)
+                    palette = cap_ok and lib.quick_switcher_palette_visible(text_local)
+                    ok_type_local, err_type_local = True, ""
+                    if not palette:
+                        return ok_k_local, err_k_local, True, "", ocr_local, palette, cap_ok, cap_err
+                    ok_type_local, err_type_local = send_keystroke_pid(active_proc.pid, search_query)
                     time.sleep(0.9)
-                    cap5a_ok, _, cap5a_err = snap(png5a)
-                    ocr5a = helper.ocr(png5a) if cap5a_ok else []
+                    cap_ok, _, cap_err = snap(png5a)
+                    ocr_local = helper.ocr(png5a) if cap_ok else []
+                    text_local = ocr_text_joined(ocr_local)
+                    palette = cap_ok and lib.quick_switcher_palette_visible(text_local)
+                    typed_ok = palette and lib.quick_switcher_query_visible(text_local, search_query)
+                    if palette and not typed_ok:
+                        dismiss_search_palette()
+                        ok_k_retry, err_k_retry = send_keystroke_pid(active_proc.pid, "k", ["command"])
+                        time.sleep(0.7)
+                        cap_ok, _, cap_err = snap(png5a)
+                        ocr_local = helper.ocr(png5a) if cap_ok else []
+                        text_local = ocr_text_joined(ocr_local)
+                        palette = cap_ok and lib.quick_switcher_palette_visible(text_local)
+                        ok_type_retry, err_type_retry = (
+                            send_keystroke_pid(active_proc.pid, search_query)
+                            if palette
+                            else (False, "palette missing on retry")
+                        )
+                        time.sleep(0.9)
+                        cap_ok, _, cap_err = snap(png5a)
+                        ocr_local = helper.ocr(png5a) if cap_ok else []
+                        text_local = ocr_text_joined(ocr_local)
+                        palette = cap_ok and lib.quick_switcher_palette_visible(text_local)
+                        typed_ok = palette and lib.quick_switcher_query_visible(text_local, search_query)
+                        ok_k_local = ok_k_local and ok_k_retry
+                        err_k_local = err_k_local or err_k_retry
+                        ok_type_local = ok_type_retry
+                        err_type_local = err_type_retry or err_type_local
+                        if palette and not typed_ok:
+                            ok_type_local = False
+                            err_type_local = (
+                                err_type_local
+                                or f"search query {search_query!r} not visible in palette OCR after retry"
+                            )
+                    elif palette and not typed_ok:
+                        ok_type_local = False
+                        err_type_local = (
+                            err_type_local or f"search query {search_query!r} not visible in palette OCR"
+                        )
+                    return (
+                        ok_k_local,
+                        err_k_local,
+                        ok_type_local,
+                        err_type_local,
+                        ocr_local,
+                        palette,
+                        cap_ok,
+                        cap_err,
+                    )
+
+                (
+                    ok_k,
+                    err_k,
+                    ok_type,
+                    err_type,
+                    ocr5a,
+                    palette_visible,
+                    cap5a_ok,
+                    cap5a_err,
+                ) = open_quick_switcher_and_type()
                 text5a = ocr_text_joined(ocr5a).casefold()
-                palette_visible = palette_visible and "quick open" in text5a
                 if palette_visible and ok_type:
                     send_keystroke_pid(active_proc.pid, "4", ["command"])  # Files section
                     send_key_code_pid(active_proc.pid, 36)  # Open selected result
@@ -1006,6 +1083,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     step5_fails.append(f"tree screenshot failed: {cap5b_err}")
                 elif len(tree_lines) < 2:
                     step5_fails.append("Tree sidebar OCR showed fewer than 2 items")
+
+                if lib.quick_switcher_palette_visible(ocr_text_joined(ocr5b)):
+                    dismiss_search_palette()
+                    time.sleep(0.4)
 
                 add_step(
                     "05-find-note-search-and-tree",
@@ -1092,8 +1173,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
 
                 if cap6b_ok:
-                    pre_quit_header = lib.extract_note_header(helper.ocr(png6b, crop=HEADER_CROP))
-                    pre_quit_selection_px = helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP)
+                    header_probe6 = helper.ocr(png6b, crop=HEADER_CROP)
+                    if lib.quick_switcher_palette_visible(ocr_text_joined(header_probe6)):
+                        send_key_code_pid(active_proc.pid, 53)  # Escape
+                        time.sleep(0.5)
+                        cap6b_ok, win6b, cap6b_err = snap(png6b)
+                    pre_quit_header = lib.extract_note_header(
+                        helper.ocr(png6b, crop=HEADER_CROP) if cap6b_ok else header_probe6
+                    )
+                    pre_quit_selection_px = (
+                        helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP) if cap6b_ok else 0
+                    )
 
                 step6_fails: List[str] = []
                 if not ok_proj:

@@ -194,6 +194,63 @@ class TestTreeSidebarVaultTops(unittest.TestCase):
         self.assertFalse(lib.tree_sidebar_has_vault_tops(header_only, self.GROVE_TOP_LOW))
 
 
+class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
+    # Recorded from 2026-12-11 M4 smoke RED run (build 46002).
+    STEP3_BREADCRUMB_OCR = (
+        "Now / Tree\n"
+        "= Tree • Now\n"
+        "state › dev › okilum › Okilum (бывшая Tessera)\n"
+        "v III Properties"
+    )
+    STEP5A_PALETTE_OCR = (
+        "Search ⌘K\n"
+        "Search notes and files...\n"
+        "Projects\n"
+        "okilum\n"
+        "state/dev/okilum"
+    )
+    STEP6_PALETTE_HEADER_OCR = [{"text": "Search 9K", "x": 0.3, "y": 0.02, "w": 0.1, "h": 0.02}]
+    STEP8_POST_HEADER_OCR = [{"text": "• state › dev › okilum › Okilum (бывшая Tessera)"}]
+
+    def test_legacy_quick_open_detection_misses_search_palette(self) -> None:
+        self.assertNotIn("quick open", self.STEP5A_PALETTE_OCR.casefold())
+        self.assertFalse("quick open" in self.STEP5A_PALETTE_OCR.casefold())
+
+    def test_quick_switcher_palette_visible_on_recorded_title(self) -> None:
+        self.assertTrue(lib.quick_switcher_palette_visible(self.STEP5A_PALETTE_OCR))
+
+    def test_note_open_confirms_from_breadcrumb_when_open_windows_stale(self) -> None:
+        stale = {"notes": ["@AgentContract.md"]}
+        self.assertFalse(lib.note_path_in_open_windows(stale, "state/dev/okilum/@index.md"))
+        self.assertTrue(
+            lib.note_open_confirmed(
+                open_windows=stale,
+                ocr_text=self.STEP3_BREADCRUMB_OCR,
+                note_rel="state/dev/okilum/@index.md",
+                note_marker="@index",
+            )
+        )
+
+    def test_extract_note_header_skips_palette_and_preserves_breadcrumb(self) -> None:
+        header = lib.extract_note_header(
+            self.STEP6_PALETTE_HEADER_OCR + self.STEP8_POST_HEADER_OCR
+        )
+        self.assertEqual(
+            header,
+            "state > dev > okilum > Okilum (бывшая Tessera)",
+        )
+        verdict = lib.evaluate_restored_header(
+            "Search 9K",
+            "state > dev > okilum > Okilum (бывшая Tessera)",
+        )
+        self.assertFalse(verdict["ok"])
+        verdict_ok = lib.evaluate_restored_header(
+            header,
+            "state > dev > okilum > Okilum (бывшая Tessera)",
+        )
+        self.assertTrue(verdict_ok["ok"])
+
+
 class TestRestoreEvaluation(unittest.TestCase):
     def test_restore_passes_for_files_vault_and_note(self) -> None:
         verdict = lib.evaluate_restore_state(

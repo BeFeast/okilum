@@ -358,6 +358,107 @@ def tree_sidebar_has_vault_tops(
     return False
 
 
+_SEARCH_PALETTE_TITLE_RE = re.compile(
+    r"^\s*(?:search\b.*(?:notes\s+and\s+files|⌘|cmd|9k|\bk\b)|quick\s+open\b)",
+    re.IGNORECASE,
+)
+_SEARCH_PALETTE_BODY_RE = re.compile(
+    r"search\s+notes\s+and\s+files",
+    re.IGNORECASE,
+)
+
+
+def is_search_palette_ocr_line(raw: str) -> bool:
+    """True when an OCR line is the Quick Switcher / search palette, not a note breadcrumb."""
+    text = raw.strip()
+    if not text:
+        return False
+    if _SEARCH_PALETTE_TITLE_RE.match(text):
+        return True
+    if _SEARCH_PALETTE_BODY_RE.search(text):
+        return True
+    low = text.casefold()
+    if "quick open" in low:
+        return True
+    if re.search(r"\bsearch\b", low) and (
+        "⌘" in text or "cmd" in low or re.search(r"search\s*[89]k\b", low)
+    ):
+        return True
+    return False
+
+
+def quick_switcher_palette_visible(ocr_text: str) -> bool:
+    """Detect the Cmd+K search palette (current UI title or legacy 'Quick Open')."""
+    for line in ocr_text.splitlines():
+        if is_search_palette_ocr_line(line):
+            return True
+    return False
+
+
+def quick_switcher_query_visible(ocr_text: str, query: str) -> bool:
+    """Return True when the typed search query appears anywhere in palette OCR."""
+    q = query.strip().casefold()
+    if not q:
+        return True
+    return q in ocr_text.casefold()
+
+
+def note_path_in_open_windows(open_windows: Optional[Dict[str, Any]], note_rel: str) -> bool:
+    exp = note_rel.lstrip("/").replace("\\", "/")
+    if not isinstance(open_windows, dict):
+        return False
+    notes = [
+        str(n).lstrip("/").replace("\\", "/") for n in (open_windows.get("notes") or [])
+    ]
+    return exp in notes
+
+
+def ocr_confirms_note_breadcrumb(ocr_text: str, note_rel: str) -> bool:
+    """True when OCR shows the vault-relative parent path as a breadcrumb (not just open-windows.json)."""
+    exp = note_rel.lstrip("/").replace("\\", "/")
+    parent_parts = [p for p in Path(exp).parent.parts if p and p != "."]
+    stem = Path(exp).stem.casefold()
+    name = Path(exp).name.casefold()
+    joined = ocr_text.casefold()
+    if stem and stem in joined:
+        return True
+    if name and name in joined:
+        return True
+    if not parent_parts:
+        return False
+    for raw_line in ocr_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.casefold()
+        if not all(part.casefold() in low for part in parent_parts):
+            continue
+        if re.search(r"[›>»]", line) or " > " in normalize_header_text(line):
+            return True
+    return False
+
+
+def note_open_confirmed(
+    *,
+    open_windows: Optional[Dict[str, Any]],
+    ocr_text: str,
+    note_rel: str,
+    note_marker: str,
+) -> bool:
+    """Confirm the target note is open via open-windows.json and/or breadcrumb OCR."""
+    if note_path_in_open_windows(open_windows, note_rel):
+        return True
+    if ocr_confirms_note_breadcrumb(ocr_text, note_rel):
+        return True
+    marker = note_marker.strip()
+    if marker and marker.casefold() in ocr_text.casefold():
+        return True
+    leaf = Path(note_rel).name
+    if leaf and leaf.casefold() in ocr_text.casefold():
+        return True
+    return False
+
+
 def normalize_header_text(raw: str) -> str:
     """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
 
@@ -376,8 +477,14 @@ def normalize_header_text(raw: str) -> str:
 
 def extract_note_header(header_ocr_lines: Sequence[Any]) -> str:
     """Extract the note header/breadcrumb line from OCR of the note header bar."""
-    candidates = [normalize_header_text(_extract_line_text(item)) for item in header_ocr_lines]
-    candidates = [c for c in candidates if c]
+    candidates: List[str] = []
+    for item in header_ocr_lines:
+        raw = _extract_line_text(item)
+        if is_search_palette_ocr_line(raw):
+            continue
+        norm = normalize_header_text(raw)
+        if norm:
+            candidates.append(norm)
     if not candidates:
         return ""
     # Prefer the longest non-empty line in the header strip (the breadcrumb + title).
