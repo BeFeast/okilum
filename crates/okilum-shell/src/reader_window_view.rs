@@ -28,31 +28,9 @@ pub(crate) fn reader_titlebar_options() -> TitlebarOptions {
 
 pub(super) const READER_SLIDERS_ICON: &str = "icons/sliders.svg";
 
-/// A run of header controls. The standalone header lives inside the window's
-/// TitleBar, which starts a window move on press and zooms on double-click;
-/// the controls handle their press first, then keep it from reaching the bar.
-pub(super) fn header_controls() -> Div {
-    h_flex()
-        .flex_none()
-        .gap(px(2.))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-
-/// Icon-only Reader control (docs/design/reader.md §Icons): 28px, ghost, tooltip.
-pub(super) fn reader_icon_button(
-    id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
-    tooltip: impl Into<SharedString>,
-    _cx: &App,
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .icon(icon)
-        .tooltip(tooltip)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(6.))
-}
+pub(super) use okilum_shell_kit::reader_chrome::{
+    header_controls, preserve_reader_selection, reader_icon_button,
+};
 
 /// More (⋯): open actions and appearance. Themes are picked in Settings (#349).
 pub(super) fn reader_more_menu(
@@ -204,30 +182,6 @@ pub(super) fn reader_more_menu(
         })
 }
 
-// Only Reader presentation controls opt in; document and search clicks retain
-// ordinary toolkit selection behavior.
-pub(super) fn preserve_reader_selection(
-    id: &'static str,
-    control: impl IntoElement,
-) -> impl IntoElement {
-    div()
-        .relative()
-        .debug_selector(move || id.into())
-        .child(control)
-        .child(
-            canvas(
-                |_, _, _| (),
-                |bounds, _, window, cx| {
-                    gpui_base::TextSelection::preserve_on_pointer_down(bounds, window, cx);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
-}
-
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone)]
 struct ReaderPanelDrag;
@@ -312,22 +266,25 @@ impl Reader {
             .child(
                 header_controls()
                     .when(self.project_navigation.active.is_none(), |controls| {
-                        controls.child(preserve_reader_selection(
-                            "reader-notes-preserve",
-                            reader_icon_button(
-                                "reader-notes",
-                                IconName::PanelLeft,
-                                reader_shortcuts::hint("Notes", &ToggleNotes, cx),
-                                cx,
+                        controls.child(
+                            preserve_reader_selection(
+                                "reader-notes-preserve",
+                                reader_icon_button(
+                                    "reader-notes",
+                                    IconName::PanelLeft,
+                                    reader_shortcuts::hint("Notes", &ToggleNotes, cx),
+                                    cx,
+                                )
+                                .debug_selector(|| "reader-notes".into())
+                                .selected(notes_open)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.toggle_panel(reader_layout::Panel::Notes, window, cx)
+                                    },
+                                )),
                             )
-                            .debug_selector(|| "reader-notes".into())
-                            .selected(notes_open)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_panel(reader_layout::Panel::Notes, window, cx)
-                                },
-                            )),
-                        ))
+                            .context_menu(okilum_shell_kit::reader_chrome::notes_menu),
+                        )
                     })
                     .child(title_nav)
                     .child(self.render_toolbar_search(
@@ -1170,6 +1127,9 @@ impl Render for Reader {
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
         self.restore_ui_split(window, cx);
+        self.panels.set_notes_auto_hide(
+            self.project_navigation.active.is_none() && reader_ui_state::notes_auto_hide(cx),
+        );
         if restore_tree_focus
             && self.project_navigation.active.is_none()
             && self.panels.visible(
@@ -2056,6 +2016,24 @@ impl Reader {
                                     }
                                     this.document_painted |= document_ready;
                                 });
+                                if workspace_panels.notes_reveal.is_some() {
+                                    let hover_view = view.clone();
+                                    okilum_shell_kit::reader_chrome::track_notes_pointer(
+                                        bounds,
+                                        panel_widths.notes,
+                                        window,
+                                        move |reveal, window, cx| {
+                                            let _ = hover_view.update(cx, |this, cx| {
+                                                if this.panels.reveal_notes(reveal) {
+                                                    if !reveal {
+                                                        this.focus_after_layout_change(window, cx);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
                                 let drag_view = view.clone();
                                 window.on_mouse_event(
                                     move |event: &MouseMoveEvent, phase, window, cx| {
