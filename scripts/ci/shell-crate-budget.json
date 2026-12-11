@@ -2,12 +2,12 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 243390,
+      "max_lines": 243450,
       "measured": {
-        "lines": 243388,
-        "commit": "macOS: start Sparkle after the first window frame (#3797)",
+        "lines": 243450,
+        "commit": "Reader link hover card (#3806)",
         "date": "2026-12-11",
-        "reason": "Showstopper #3797 (owner-approved, PR #3799): the updater start moves behind the first window frame in okilum-shell/src/updater and lib.rs (+91 net). Moving the macOS updater glue into an okilum-shell-* crate is follow-up work for epic #3241."
+        "reason": "cbe2db9b5 (#3806) was pushed straight to main with +66 lines in okilum-shell (reader_hover.rs, prepared_links.rs, reader_pane.rs, reader_window_view.rs) over the 243,390 budget, so every pre-merge failed. The card itself lives in okilum-shell-text; moving the hover wiring out is follow-up work for epic #3241."
       },
       "raised": [
         {
@@ -135,6 +135,13 @@
           "pr": "#3799",
           "date": "2026-12-11",
           "reason": "Showstopper #3797: Sparkle start after first frame in okilum-shell updater (+91 net, branch measures 243,388)."
+        },
+        {
+          "to": 243450,
+          "from": 243390,
+          "pr": "#3806",
+          "date": "2026-12-11",
+          "reason": "Unblock main after the direct push of #3806 (+60 over budget); hover wiring to move into okilum-shell-text (epic #3241)."
         }
       ]
     }
