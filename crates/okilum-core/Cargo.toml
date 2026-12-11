@@ -35,7 +35,7 @@ rayon = "1"
 walkdir = "2"
 globset = "0.4.20"
 # Vault change watcher (#6). Version already in the lockfile via gpui.
-notify = "7"
+notify = "8.2"
 regex = "1"
 roughr = "=0.14.0"
 euclid = "0.22"

@@ -102,7 +102,7 @@ raw-window-handle = { version = "0.6", features = ["std"] }
 futures = "0.3"
 smallvec = "1"
 async-channel = "2"
-notify = "7"
+notify = "8.2"
 url = "2"
 # Names of downloaded pasted images (#1611); already locked through url.
 percent-encoding = "2"
