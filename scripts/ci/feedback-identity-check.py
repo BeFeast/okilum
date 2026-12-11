@@ -59,12 +59,12 @@ def main():
     assert sum(line.startswith(FAST_REPORTING) and line.endswith(": test") for line in listed.stdout.splitlines()) == 3
     complete = run("complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1")
     assert complete.returncode == 0 and "0 failed" in complete.stdout
-    path = Path("crates/okilum-shell/src/reader_feedback/model.rs")
+    path = Path("crates/oklabs-feedback-client/src/transport.rs")
     original = path.read_bytes()
-    field = b'.text("install_id", report.identity.install_id.to_string())'
+    field = b'form = form.text("install_id", id.to_string());'
     assert original.count(field) == 1
     try:
-        path.write_bytes(original.replace(field, b""))
+        path.write_bytes(original.replace(field, b"let _ = id;"))
         negative = run("missing-field-negative", REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1")
         assert negative.returncode != 0 and "running 1 test" in negative.stdout and "0 passed; 1 failed" in negative.stdout
         assert "install_id" in negative.stdout, "missing-field assertion did not fire"

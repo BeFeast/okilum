@@ -59,6 +59,7 @@ welcome-ui-harness = []
 reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation"]
 
 [dependencies]
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).

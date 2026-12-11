@@ -1,24 +1,22 @@
 //! Feedback payloads and bounded public transport. No credentials or automatic retries.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
+use oklabs_feedback_client::{AttemptFailure, DeliveryState, Target};
+pub(super) use oklabs_feedback_client::{Kind, Receipt, MAX_IMAGE, MAX_LOG, MAX_VIDEO};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
-    time::Duration,
 };
 
 #[path = "draft.rs"]
 pub(super) mod draft;
 
-pub(super) const ENDPOINT: &str = "https://pomoi.co/api/feedback/okilum";
 const FALLBACK_ENDPOINT: &str = "https://feedback.befeast.com/api/feedback/okilum";
-pub(super) const MAX_IMAGE: usize = 8 * 1024 * 1024;
-pub(super) const MAX_LOG: usize = 256 * 1024;
-/// Client-side cap for the optional "video" part. Matches pomoi's
-/// FEEDBACK_VIDEO_MAX_BYTES (90,000,000 bytes, below Cloudflare Free's 100 MB
-/// request limit). The server's 413 text wins when stricter.
-pub(super) const MAX_VIDEO: u64 = 90_000_000;
+const TARGET: Target<'static> = Target {
+    app: "okilum",
+    repository: "BeFeast/okilum",
+};
 
 /// User preferences may tighten the endpoint's ceilings, never raise them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,21 +280,6 @@ impl Metadata {
         )
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Kind {
-    #[default]
-    Bug,
-    Feature,
-}
-impl Kind {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Bug => "bug",
-            Self::Feature => "fr",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct Report {
     pub text: String,
@@ -531,25 +514,21 @@ impl Report {
         text
     }
 }
-#[derive(Clone, Debug, Deserialize)]
-pub(super) struct Receipt {
-    pub issue_number: u64,
-    pub issue_url: String,
-    // Set from the successful local attempt; the server cannot supply this field.
-    #[serde(skip)]
-    pub delivery_endpoint: Option<String>,
-}
-
 /// Shared abort future spans both endpoints and the entire response body.
 pub(super) type CancelSignal = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<(), futures_util::future::Aborted>>,
 >;
 
 pub(super) fn send(report: Report) -> Result<Receipt> {
-    send_using(ENDPOINT, FALLBACK_ENDPOINT, &report)
+    send_using(&TARGET.endpoint()?, FALLBACK_ENDPOINT, &report)
 }
 pub(super) fn send_cancellable(report: Report, cancel: CancelSignal) -> Result<Receipt> {
-    send_using_cancellable(ENDPOINT, FALLBACK_ENDPOINT, &report, Some(cancel))
+    send_using_cancellable(
+        &TARGET.endpoint()?,
+        FALLBACK_ENDPOINT,
+        &report,
+        Some(cancel),
+    )
 }
 fn send_using(primary: &str, fallback: &str, report: &Report) -> Result<Receipt> {
     send_using_cancellable(primary, fallback, report, None)
@@ -560,8 +539,27 @@ fn send_using_cancellable(
     report: &Report,
     cancel: Option<CancelSignal>,
 ) -> Result<Receipt> {
-    okilum_http::primary_then_fallback(primary, fallback, |endpoint| {
-        send_to_cancellable(endpoint, report, cancel.clone())
+    let mut uncertain = false;
+    let result = okilum_http::primary_then_fallback(primary, fallback, |endpoint| {
+        let result = send_to_cancellable(endpoint, report, cancel.clone());
+        if let Err(error) = &result {
+            uncertain |= matches!(
+                error.downcast_ref::<AttemptFailure>(),
+                Some(AttemptFailure::Network(DeliveryState::Uncertain))
+            );
+        }
+        result
+    });
+    result.map_err(|error| {
+        if uncertain {
+            let message =
+                format!("{error} Delivery is uncertain; check the tracker before retrying.");
+            error
+                .context(AttemptFailure::Network(DeliveryState::Uncertain))
+                .context(message)
+        } else {
+            error
+        }
     })
 }
 #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
@@ -589,32 +587,15 @@ fn send_to_cancellable(
             // must never open another connection. Dropping the losing request
             // future also drops the streaming file and response body.
             match select(cancel, send_to_async(endpoint, report).boxed()).await {
-                Either::Left(_) => bail!("Sending cancelled. Your draft and attachments are kept. The server may already have received the report; check before retrying."),
+                Either::Left(_) => Err(anyhow::anyhow!(AttemptFailure::Cancelled)),
                 Either::Right((result, _)) => result,
             }
         })
 }
 async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
-    use futures_util::TryStreamExt;
-    use reqwest::multipart::{Form, Part};
-    use tokio::io::AsyncReadExt;
-    let attachment_error = Arc::new(std::sync::Mutex::new(None::<String>));
     report.validate()?;
-    // A large video needs far longer than the text-only 45 s budget.
-    let timeout = if report.video.is_some() {
-        Duration::from_secs(15 * 60)
-    } else {
-        Duration::from_secs(45)
-    };
-    let failure = |error: anyhow::Error| {
-        crate::reader_diagnostics::network_failure(&format!("Feedback via {endpoint}"), &error);
-        let message = network_failure_message(endpoint, &okilum_http::reason(&error));
-        error.context(message)
-    };
-    let client = okilum_http::async_client(endpoint, &report.meta.version, timeout)
-        .map_err(|error| failure(okilum_http::transport_failure(error)))?;
     let mut meta = serde_json::to_value(&report.meta)?;
-    if super::sprint::enabled() {
+    let title = if super::sprint::enabled() {
         let context = super::sprint::context();
         for key in ["branch", "durations", "duration_seconds"] {
             if let Some(value) = context.get(key) {
@@ -622,150 +603,83 @@ async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
             }
         }
         meta["stage"] = "manual".into();
-    }
-    let mut form = Form::new()
-        .text("text", report.text.clone())
-        .text("kind", report.kind.wire())
-        .text("install_id", report.identity.install_id.to_string())
-        .text("meta", serde_json::to_string(&meta)?);
-    if !report.identity.reporter_name.is_empty() {
-        form = form.text("reporter_name", report.identity.reporter_name.clone());
-    }
-    if super::sprint::enabled() {
-        form = form.text("title", super::sprint::title());
-    }
-    if let Some(bytes) = &report.screenshot {
-        form = form.part(
-            "screenshot",
-            Part::bytes(bytes.as_ref().clone())
-                .file_name("screenshot.png")
-                .mime_str("image/png")?,
-        );
-    }
-    if let Some(log) = &report.log {
-        form = form.text("log", log.clone());
-    }
-    if let Some(video) = &report.video {
+        Some(super::sprint::title())
+    } else {
+        None
+    };
+    let video = if let Some(video) = &report.video {
         let selected = video.clone();
         let file = tokio::task::spawn_blocking(move || selected_video_snapshot(&selected))
             .await
             .context("Prepare the selected video")??;
-        let length = file.metadata()?.len();
-        ensure!(
-            length <= MAX_VIDEO,
-            "Video is {}. Trim or compress it and attach again.",
-            over_limit(length)
-        );
-        form = form.part(
-            "video",
-            Part::stream_with_length(
-                reqwest::Body::wrap_stream(
-                    tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file).take(length))
-                        .map_err({
-                            let attachment_error = attachment_error.clone();
-                            move |error| {
-                                *attachment_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(error.to_string());
-                                error
-                            }
-                        }),
-                ),
-                length,
-            )
-            .file_name(video.name.clone())
-            .mime_str(video.mime)?,
-        );
-    }
-    let response = client
-        .post(endpoint)
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|error| {
-            let local = attachment_error
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            if let Some(local) = local {
-                let error =
-                    anyhow::Error::new(error).context(format!("Read the attached video: {local}"));
-                crate::reader_diagnostics::network_failure(
-                    &format!("Feedback via {endpoint}"),
-                    &error,
-                );
-                error.context("Couldn't read the attached video. Your feedback is kept.")
-            } else {
-                failure(okilum_http::transport_failure(error.into()))
-            }
-        })?;
-    let status = response.status();
-    let bytes = bounded_response(response, 16 * 1024)
-        .await
-        .map_err(|error| {
-            // A received HTTP status is authoritative. In particular, 201 may
-            // already have created an issue: never retry an unreadable receipt.
-            if status == reqwest::StatusCode::CREATED {
-                let error = error.context("Feedback returned HTTP 201 with an unreadable receipt");
-                crate::reader_diagnostics::network_failure(&format!("Feedback via {endpoint}"), &error);
-                error.context("The server accepted your feedback, but its issue link could not be confirmed. Your draft is kept.")
-            } else {
-                let error = error.context(format!(
-                    "Feedback returned HTTP {} with an unreadable body",
-                    status.as_u16()
-                ));
-                crate::reader_diagnostics::network_failure(
-                    &format!("Feedback via {endpoint}"),
-                    &error,
-                );
-                error.context(network_failure_message(
-                    endpoint,
-                    &okilum_http::http_reason(status.as_u16()),
-                ))
-            }
-        })?;
-    if status != reqwest::StatusCode::CREATED {
-        let error = anyhow::anyhow!("Feedback returned HTTP {}", status.as_u16());
-        crate::reader_diagnostics::network_failure(&format!("Feedback via {endpoint}"), &error);
-        if status.as_u16() == 407 {
-            bail!(
-                "{}",
-                network_failure_message(endpoint, &okilum_http::http_reason(407))
-            );
+        Some(oklabs_feedback_client::Video {
+            file,
+            name: &video.name,
+            mime: video.mime,
+        })
+    } else {
+        None
+    };
+    let payload = oklabs_feedback_client::Report {
+        target: TARGET,
+        text: &report.text,
+        title: title.as_deref(),
+        kind: report.kind,
+        meta,
+        screenshot: report.screenshot.as_deref().map(Vec::as_slice),
+        log: report.log.as_deref(),
+        video,
+        install_id: Some(report.identity.install_id),
+        reporter_name: Some(&report.identity.reporter_name),
+    };
+    let operation = format!("Feedback via {endpoint}");
+    let network_failure = |error| {
+        crate::reader_diagnostics::network_failure(&operation, &error);
+        let message = network_failure_message(endpoint, &okilum_http::reason(&error));
+        error.context(message)
+    };
+    let client = okilum_http::async_client(endpoint, &report.meta.version, payload.timeout())
+        .map_err(|error| network_failure(okilum_http::transport_failure(error)))?;
+    match payload.send_to(&client, endpoint).await {
+        Ok(receipt) => {
+            crate::reader_diagnostics::feedback_delivery(endpoint);
+            Ok(receipt)
         }
-        let message = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .and_then(|s| s.as_str())
-                    .map(|s| s.chars().take(512).collect::<String>())
-            })
-            .unwrap_or_else(|| match status.as_u16() {
-                413 => "Attachments exceed the server's size limit. Your draft is kept.".into(),
-                415 => "The server doesn't accept this attachment type. Your draft is kept.".into(),
-                _ => "Feedback couldn't be sent. Your draft is kept.".into(),
-            });
-        if status.as_u16() == 403 {
-            bail!(
-                "{}",
-                network_failure_message(endpoint, &okilum_http::http_reason(403))
-            );
+        Err(error) => {
+            use AttemptFailure::*;
+            match error.downcast_ref::<AttemptFailure>().copied() {
+                Some(Network(_)) => Err(network_failure(okilum_http::transport_failure(error))),
+                Some(Http {
+                    status,
+                    retry_after,
+                }) => {
+                    crate::reader_diagnostics::network_failure(&operation, &error);
+                    let reason = if matches!(status.as_u16(), 403 | 407) {
+                        network_failure_message(
+                            endpoint,
+                            &okilum_http::http_reason(status.as_u16()),
+                        )
+                    } else {
+                        let message = error
+                            .chain()
+                            .nth(1)
+                            .expect("HTTP error has a cause")
+                            .to_string();
+                        match retry_after.filter(|_| status.as_u16() == 429) {
+                            Some(time) => format!("{message} Retry after {time}."),
+                            None => message,
+                        }
+                    };
+                    Err(error.context(reason))
+                }
+                Some(Attachment | Receipt) => {
+                    crate::reader_diagnostics::network_failure(&operation, &error);
+                    Err(error)
+                }
+                Some(Cancelled) | None => Err(error),
+            }
         }
-        bail!("{message} (HTTP {})", status.as_u16());
     }
-    let mut receipt: Receipt = serde_json::from_slice(&bytes)
-        .context("Couldn't confirm the created issue. Your draft is kept.")?;
-    ensure!(
-        receipt.issue_number > 0
-            && receipt.issue_url
-                == format!(
-                    "https://git.oklabs.uk/BeFeast/okilum/issues/{}",
-                    receipt.issue_number
-                ),
-        "Unexpected feedback issue link. Your draft is kept."
-    );
-    receipt.delivery_endpoint = Some(endpoint.to_owned());
-    crate::reader_diagnostics::feedback_delivery(endpoint);
-    Ok(receipt)
 }
 /// Keep the actual cause visible and give the tester a next step even when
 /// corporate filtering prevents Feedback itself from delivering diagnostics.
@@ -798,17 +712,6 @@ fn network_failure_message(endpoint: &str, reason: &str) -> String {
         " Details are in the app diagnostic log."
     };
     format!("{reason}. Your feedback is kept. {action} Host: {host}.{diagnostics}")
-}
-async fn bounded_response(mut response: reqwest::Response, maximum: usize) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= maximum,
-            "Attachment or response exceeds its size limit."
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 fn bounded(reader: impl Read, maximum: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -1056,7 +959,7 @@ mod limits_tests {
 mod cancellation_tests {
     use super::*;
     use futures_util::{future::AbortHandle, FutureExt};
-    use std::net::TcpListener;
+    use std::{net::TcpListener, time::Duration};
 
     fn signal() -> (AbortHandle, CancelSignal) {
         let (abort, registration) = AbortHandle::new_pair();
@@ -1074,7 +977,7 @@ mod cancellation_tests {
             kind: Kind::Bug,
             meta: tests::meta(),
             identity: super::super::identity::Data::anonymous(),
-            screenshot: Some(Arc::new(vec![1, 2, 3])),
+            screenshot: Some(Arc::new(b"\x89PNG\r\n\x1a\n".to_vec())),
             log: None,
             video: None,
         }
@@ -1142,7 +1045,10 @@ mod cancellation_tests {
             .to_string()
             .contains("server may already have received"));
         assert_eq!(report.text, "Keep this draft");
-        assert_eq!(report.screenshot.as_deref().unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(
+            report.screenshot.as_deref().unwrap().as_slice(),
+            b"\x89PNG\r\n\x1a\n"
+        );
         server.join().unwrap();
         fallback.set_nonblocking(true).unwrap();
         assert_eq!(

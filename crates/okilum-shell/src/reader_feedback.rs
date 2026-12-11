@@ -10,6 +10,7 @@ mod model;
 pub(crate) mod sprint;
 mod video;
 use model::{Kind, Metadata, Receipt, Report};
+use oklabs_feedback_client::{AttemptFailure, DeliveryState};
 
 gpui::actions!(
     okilum_feedback,
@@ -484,6 +485,7 @@ struct FeedbackView {
     include_log: bool,
     log_path: Option<PathBuf>,
     state: SendState,
+    delivery: DeliveryState,
     sender: Sender,
     _send: Option<Task<()>>,
     send_abort: Option<futures_util::future::AbortHandle>,
@@ -617,6 +619,7 @@ impl FeedbackView {
             include_log: true,
             log_path,
             state: SendState::Compose,
+            delivery: DeliveryState::Draft,
             sender: Arc::new(move |report| {
                 let report = sprint::enrich(report, sprint_log.as_deref())?;
                 sending_limits
@@ -711,16 +714,25 @@ impl FeedbackView {
         };
         let saved = model::draft::Saved {
             version: 1,
-            text: self.text.read(cx).value().to_string(),
-            feature: self.kind == Kind::Feature,
-            include_log: self.include_log,
-            video: self.video.clone(),
+            contents: model::draft::Contents {
+                text: self.text.read(cx).value().to_string(),
+                feature: self.kind == Kind::Feature,
+                include_log: self.include_log,
+                video: self.video.clone(),
+            },
             screenshot: self.unavailable_screenshot.clone(),
             status,
             sent: matches!(self.state, SendState::Sent(_)),
+            delivery: self.delivery,
         };
         let screenshot = self.image.as_ref().map(|image| image.png.as_slice());
-        match self.draft_store.as_mut().unwrap().save(saved, screenshot) {
+        let store = self.draft_store.as_mut().unwrap();
+        let result = if matches!(self.state, SendState::Sending) {
+            store.begin_send(saved, screenshot)
+        } else {
+            store.save(saved, screenshot)
+        };
+        match result {
             Ok(()) => {
                 self.persistence_error = None;
                 true
@@ -745,7 +757,7 @@ impl FeedbackView {
             cx.notify();
             return;
         }
-        match model::draft::Store::load(previous.directory) {
+        match model::draft::load(previous.directory) {
             Ok(loaded) => {
                 let index = self.saved_drafts.len();
                 self.saved_drafts.push(loaded);
@@ -787,7 +799,7 @@ impl FeedbackView {
         self._draft_checkpoint = None;
         let (store, _) = self.saved_drafts.remove(index);
         // Re-read the committed revision at the explicit selection boundary.
-        let (store, saved) = match model::draft::Store::load(store.directory.clone()) {
+        let (store, saved) = match model::draft::load(store.directory.clone()) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.persistence_error = Some(format!("Couldn't reopen Feedback draft: {error}"));
@@ -821,7 +833,8 @@ impl FeedbackView {
                 self.image_error = Some(format!("Couldn't restore the selected screenshot: {error}. Remove it or attach it again."));
             }
         }
-        self.video = saved.video;
+        self.delivery = saved.delivery;
+        self.video = saved.contents.video;
         self.video_needs_reselect = self.video.as_ref().is_some_and(|video| {
             model::video_file(&video.path).map_or(true, |current| current != *video)
         });
@@ -832,12 +845,12 @@ impl FeedbackView {
             .filter(|_| !self.video_needs_reselect)
             .and_then(|video| self.limits.check_video(video).err())
             .map(|error| format!("{error:#}"));
-        self.kind = if saved.feature {
+        self.kind = if saved.contents.feature {
             Kind::Feature
         } else {
             Kind::Bug
         };
-        self.include_log = saved.include_log;
+        self.include_log = saved.contents.include_log;
         self.image_note = None;
         self.state = SendState::Failed(format!(
             "Reopened saved draft. {} Review the attachments and explicitly choose Retry.",
@@ -845,8 +858,9 @@ impl FeedbackView {
         ));
         self.draft_store = Some(store);
         self.persistence_error = None;
-        self.text
-            .update(cx, |text, cx| text.set_value(saved.text, window, cx));
+        self.text.update(cx, |text, cx| {
+            text.set_value(saved.contents.text, window, cx)
+        });
         cx.notify();
     }
     fn remount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1091,6 +1105,11 @@ impl FeedbackView {
                     this.video_needs_reselect = selection_error.is_some();
                     this.video_error = selection_error;
                 }
+                this.delivery = result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<AttemptFailure>())
+                    .map_or(DeliveryState::Draft, |failure| failure.delivery_state());
                 this.state = match result {
                     Ok(receipt) => SendState::Sent(receipt),
                     Err(error) => SendState::Failed(error.to_string()),
@@ -1556,7 +1575,7 @@ impl Render for FeedbackView {
                 .into_any_element();
         }
         for (index, (_, saved)) in self.saved_drafts.iter().enumerate() {
-            let title: String = saved.text.chars().take(60).collect();
+            let title: String = saved.contents.text.chars().take(60).collect();
             body = body.child(
                 Button::new(("feedback-reopen-draft", index))
                     .when(cfg!(test), |button| {
@@ -2418,7 +2437,7 @@ mod recovery_mounted_tests {
         let directory = view.read_with(visual, |view, _| {
             view.draft_store.as_ref().unwrap().directory.clone()
         });
-        model::draft::Store::load(directory).unwrap()
+        model::draft::load(directory).unwrap()
     }
 
     fn forget_closed_view(reader: &mut VisualTestContext, view: Entity<FeedbackView>) {
@@ -2481,8 +2500,8 @@ mod recovery_mounted_tests {
         draw(&mut feedback);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (_, recovered) = saved(&view, &feedback);
-        assert_eq!(recovered.text, "Keep this feedback Ω");
-        assert_eq!(recovered.video.as_ref(), Some(&selected));
+        assert_eq!(recovered.contents.text, "Keep this feedback Ω");
+        assert_eq!(recovered.contents.video.as_ref(), Some(&selected));
         assert!(recovered
             .status
             .contains("server may already have received"));
@@ -2563,7 +2582,10 @@ mod recovery_mounted_tests {
             1,
             "blocked Retry cannot call the provider"
         );
-        assert_eq!(saved(&view, &feedback).1.video.as_ref(), Some(&selected));
+        assert_eq!(
+            saved(&view, &feedback).1.contents.video.as_ref(),
+            Some(&selected)
+        );
         choose(&mut feedback, &path, true);
         let reselected = view.read_with(&feedback, |view, cx| {
             assert!(view.can_send(cx));
@@ -2628,7 +2650,7 @@ mod recovery_mounted_tests {
         click(&mut feedback, "feedback-send");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         click(&mut feedback, "feedback-remove-video");
-        assert!(saved(&view, &feedback).1.video.is_none());
+        assert!(saved(&view, &feedback).1.contents.video.is_none());
         click(&mut feedback, "feedback-send");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(feedback.debug_bounds("feedback-issue").is_some());
