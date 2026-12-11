@@ -2912,6 +2912,33 @@ fn issue3764_unverifiable_lifecycle_error_names_the_lifecycle() {
     );
 }
 
+/// Review of #3770: a folder name in the reported path never selects the
+/// other lifecycle message. The refusals come from the real lifecycle check.
+#[test]
+fn issue3764_lifecycle_error_ignores_folder_names_in_the_path() -> anyhow::Result<()> {
+    use okilum_write_authority::vault_descriptor::{Lifecycle, ARCHIVE_MARKER, DIRECTORY, FILE};
+    let unverifiable = user_error(&anyhow::anyhow!(
+        "Vault writes are blocked because the lifecycle cannot be verified: x"
+    ));
+    let archive = user_error(&anyhow::anyhow!("This vault is a read-only archive: x"));
+    let directory = tempfile::tempdir()?;
+    let named_archive = directory.path().join("read-only archive");
+    std::fs::create_dir_all(named_archive.join(DIRECTORY))?;
+    std::fs::write(named_archive.join(DIRECTORY).join(FILE), b"{not json")?;
+    let error = Lifecycle::check_ancestors(&named_archive)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), unverifiable, "{error:#}");
+    let named_unverifiable = directory.path().join("lifecycle cannot be verified");
+    std::fs::create_dir(&named_unverifiable)?;
+    std::fs::write(named_unverifiable.join(ARCHIVE_MARKER), b"")?;
+    let error = Lifecycle::check_ancestors(&named_unverifiable)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), archive, "{error:#}");
+    Ok(())
+}
+
 #[test]
 fn issue3764_read_only_archive_error_names_the_archive() {
     let message = user_error(

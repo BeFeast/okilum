@@ -1692,6 +1692,10 @@ fn connect_managed_runtime(controller: &Controller) -> anyhow::Result<()> {
     let identity = okilum_sync_controller::sidecar::windows::bootstrap::connect_current_app(true)?;
     controller.set_configurations(vec![identity.config_file])
 }
+/// The refusals `vault_descriptor::Lifecycle::check_ancestors` reports.
+const ARCHIVE_REFUSAL: &str = "This vault is a read-only archive: ";
+const UNVERIFIABLE_REFUSAL: &str =
+    "Vault writes are blocked because the lifecycle cannot be verified: ";
 fn user_error(error: &anyhow::Error) -> String {
     #[cfg(target_os = "linux")]
     if error.is::<legacy::PreviousConnection>() {
@@ -1702,14 +1706,20 @@ fn user_error(error: &anyhow::Error) -> String {
         return linux_runtime::UNREACHABLE_MANAGED.into();
     }
     let text = format!("{error:#}").to_lowercase();
+    // #3764: the vault's own lifecycle refuses the change, not the connection.
+    // One error in the chain must start with the refusal, so a folder name in
+    // the reported path cannot select the other message.
+    let refused = |prefix: &str| {
+        error
+            .chain()
+            .any(|cause| cause.to_string().starts_with(prefix))
+    };
     if text.contains("sync is disabled") {
         "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
-    } else if text.contains("read-only archive") {
-        // #3764: the vault's own lifecycle refuses the change, not the connection.
-        "This vault is a read-only archive and cannot be modified by Sync.".into()
-    } else if text.contains("lifecycle cannot be verified") {
-        // #3764: a malformed lifecycle descriptor, not the connection.
+    } else if refused(UNVERIFIABLE_REFUSAL) {
         "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into()
+    } else if refused(ARCHIVE_REFUSAL) {
+        "This vault is a read-only archive and cannot be modified by Sync.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")

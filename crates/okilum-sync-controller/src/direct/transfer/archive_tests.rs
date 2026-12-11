@@ -51,7 +51,7 @@ fn respond(stream: &mut std::net::TcpStream, state: &Mutex<Value>) -> Result<()>
     let folder = path.strip_prefix("/rest/config/folders/");
     let device = path.strip_prefix("/rest/config/devices/");
     let reply = match (method.as_str(), path.as_str()) {
-        ("GET", "/rest/system/status") => Some(json!({"myID":"receiver","startTime":"fixture"})),
+        ("GET", "/rest/system/status") => Some(state["status"].clone()),
         ("GET", "/rest/system/version") => Some(json!({"version":"v2.1.6"})),
         ("GET", "/rest/system/connections") => Some(json!({"connections":{}})),
         ("GET", "/rest/config") => Some(json!({
@@ -144,6 +144,10 @@ struct Runtime {
 }
 impl Runtime {
     fn new() -> Result<Self> {
+        Self::device("receiver")
+    }
+    /// A managed runtime whose daemon is `device`, advertising no LAN address.
+    fn device(device: &str) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let base = directory.path().canonicalize()?;
         let prepared = base.join("prepared");
@@ -154,6 +158,7 @@ impl Runtime {
             "folders": {},
             "devices": {"sender": {"deviceID":"sender","addresses":["dynamic"],"introducer":true}},
             "mutations": [],
+            "status": {"myID":device,"startTime":"fixture"},
         })));
         let address = serve(rest.clone())?;
         let config = home.join("config.xml");
@@ -161,7 +166,7 @@ impl Runtime {
         private::write(&home.join("cert.pem"), b"fixture certificate")?;
         let identity = DaemonIdentity {
             config_file: config.canonicalize()?,
-            device_id: "receiver".into(),
+            device_id: device.into(),
             certificate_hash: format!("{:x}", Sha256::digest(b"fixture certificate")),
         };
         let receipt = json!({
@@ -628,5 +633,110 @@ fn issue3764_save_shared_ignores_refuses_a_descriptor_only_archive() -> Result<(
     assert_eq!(files(&archive)?, before);
     assert_eq!(runtime.mutations().as_array().unwrap().len(), 1);
     controller.shutdown();
+    Ok(())
+}
+
+/// Review of #3770 (round 3): a reachable paired computer answers the
+/// address refresh with its current transport hints. When they change while a
+/// vault in this runtime has an unverifiable lifecycle, the second address
+/// application meets the same runtime-wide refusal: Refresh reports it as that
+/// vault's warning, changes no daemon address and does not fail.
+#[test]
+fn issue3764_reachable_peer_hints_meet_the_lifecycle_refusal() -> Result<()> {
+    use okilum_write_authority::vault_descriptor::ARCHIVE_MARKER;
+    let access = okilum_sync::NetworkAccess::new(true);
+    let _scope = access.enter();
+    // Transport hints pass the Syncthing device ID syntax gate.
+    const RECEIVER: &str = "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA";
+    const SOURCE: &str = "BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB-BBBBBBB";
+    let receiver = Runtime::device(RECEIVER)?;
+    let source = Runtime::device(SOURCE)?;
+    receiver.rest.lock().unwrap()["devices"][SOURCE] =
+        json!({"deviceID":SOURCE,"addresses":["dynamic"],"introducer":true});
+    let advertise = |address: &str| {
+        source.rest.lock().unwrap()["status"]["connectionServiceStatus"] =
+            json!({"tcp://0.0.0.0:22000": {"lanAddresses": [address]}});
+    };
+    advertise("tcp://192.0.2.21:22000");
+    // Pair first, then select each computer's managed runtime: the address
+    // refresh is what exchanges transport hints.
+    let sender = Controller::open(source.base.join("direct"), vec![])?;
+    let controller = Controller::open(receiver.base.join("direct"), vec![])?;
+    let url = sender
+        .begin_pairing_at(
+            "Source computer",
+            "127.0.0.1:0".parse()?,
+            "127.0.0.1".parse()?,
+        )?
+        .offer_url
+        .context("pairing link")?;
+    controller.redeem(&url, "Receiver")?;
+    sender.approve(
+        sender
+            .snapshot()?
+            .pending
+            .context("pending request")?
+            .request_id,
+    )?;
+    controller.refresh_pairing()?;
+    // An approved pairing records the receiver's Syncthing identity on the
+    // source; the source accepts transport hints only from such a computer.
+    for paired in sender.shared.db.lock().unwrap().peers.values_mut() {
+        paired.syncthing_device = Some(RECEIVER.into());
+    }
+    controller.set_configurations(vec![receiver.config.clone()])?;
+    sender.set_configurations(vec![source.config.clone()])?;
+    let peer = || {
+        controller
+            .shared
+            .db
+            .lock()
+            .unwrap()
+            .peers
+            .values()
+            .next()
+            .cloned()
+            .unwrap()
+    };
+    let shelf = receiver.base.join("shelf");
+    std::fs::create_dir(&shelf)?;
+    let (vault, _, _) = receiver.receive_at("nested", shelf.join("nested"), peer().peer.id)?;
+    let addresses = || receiver.rest.lock().unwrap()["devices"][SOURCE]["addresses"].clone();
+
+    // Control: the reachable computer's new hint reaches the daemon through
+    // the reply to the address refresh.
+    advertise("tcp://192.0.2.22:22000");
+    controller.refresh()?;
+    assert_eq!(
+        addresses(),
+        json!(["dynamic", "tcp://192.0.2.22:22000"]),
+        "{:?}",
+        receiver.mutations()
+    );
+    assert_eq!(peer().syncthing_device.as_deref(), Some(SOURCE));
+
+    advertise("tcp://192.0.2.23:22000");
+    std::fs::write(shelf.join(ARCHIVE_MARKER), b"")?;
+    std::fs::write(vault.join(".okilum/vault.json"), b"{not json")?;
+    receiver.rest.lock().unwrap()["mutations"] = json!([]);
+    for _ in 0..2 {
+        let snapshot = controller.refresh()?;
+        assert!(
+            snapshot.policy_warnings.iter().any(|w| w.path == vault
+                && w.message
+                    .starts_with("Paired computer addresses were not updated: ")
+                && w.message.contains("lifecycle cannot be verified")),
+            "{:?}",
+            snapshot
+                .policy_warnings
+                .iter()
+                .map(|w| format!("{}: {}", w.path.display(), w.message))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(addresses(), json!(["dynamic", "tcp://192.0.2.22:22000"]));
+        assert_eq!(receiver.mutations(), json!([]), "no address PATCH");
+    }
+    controller.shutdown();
+    sender.shutdown();
     Ok(())
 }
