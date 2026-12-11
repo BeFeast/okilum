@@ -40,7 +40,8 @@ def launch(work, binary, framework, server, available):
     state = home / "Library/Application Support/com.befeast.okilum"
     state.mkdir(parents=True)
     (state / "update-mode").write_text("ask")
-    note = work / "First note.md"
+    note = work / "notes/First note.md"
+    note.parent.mkdir()
     note.write_text("# First note\n\nReader startup must precede update discovery.\n")
     contents = work / "Startup.app/Contents"
     (contents / "MacOS").mkdir(parents=True)
@@ -104,8 +105,10 @@ def main():
             server_thread = threading.Thread(target=server.serve_forever)
             server_thread.start()
             try:
-                for available in (False, True):
-                    name = "new-offer" if available else "up-to-date"
+                # Record the first launch separately from the pair measured
+                # once AppKit and the graphics stack have run on this host.
+                for name, available in (("cold-control", False), ("up-to-date", False),
+                                        ("new-offer", True)):
                     result = launch(Path(directory) / name, binary, framework, server, available)
                     print(json.dumps({"case": name, **result}), flush=True)
                     assert result["available"] == available, result
