@@ -1,0 +1,42 @@
+# #3795: The pinned file strip shows a native miniature and still opens files.
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [0, 0, 1366, 768]
+note: |
+  # Observatory Entrance
+
+  The entrance is beside the eastern gate.
+ready_text: The entrance is beside the eastern gate
+wait_for_vault: 20
+generate:
+  - path: reference/sky.md
+    kind: text
+    text: |
+      # Observatory Almanac
+
+      Saturn rises over the northern ridge.
+sidebar_state:
+  pinned: [reference/sky.md]
+steps:
+  - id: locate-pin
+    region: [0, 30, 1366, 180]
+    text: [Observatory, Almanac]
+    text_absent: [Saturn rises]
+  - id: hover-pin
+    hover_word: Almanac
+    hover_region: [0, 30, 1366, 180]
+    wait: 1.5
+    region: [395, 74, 435, 255]
+    text_order: [Saturn rises, Observatory Almanac]
+  - id: leave-pin
+    hover: [1000, 600]
+    wait: 0.5
+    text_absent: [Saturn rises]
+  - id: open-pin
+    click_word: Almanac
+    click_region: [0, 30, 1366, 180]
+    wait: 1
+    text: Saturn rises

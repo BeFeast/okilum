@@ -16,6 +16,9 @@ use crate::render::{self, Block, InlineMode, Item, Run, Style};
 use crate::text::{guess_language, normalize_language};
 use crate::{Asset, AssetSource, Converted, HtmlInput};
 
+mod preview;
+pub use preview::{html_to_text, HtmlLine, HtmlText};
+
 const MAX_DEPTH: usize = 160;
 const ASSET_SCHEME: &str = "okilum-paste-asset:";
 
@@ -332,26 +335,6 @@ fn find_body(root: &Handle) -> Option<Handle> {
     child_with_tag(&child_with_tag(root, "html")?, "body")
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct HtmlText {
-    pub title: String,
-    pub body: String,
-}
-
-/// Extract native display text. Attributes, URLs, and markup never reach the
-/// renderer. Parse a document so omitted head and body tags work as in HTML.
-pub fn html_to_text(source: &str) -> HtmlText {
-    let dom = parse_document(RcDom::default(), ParseOpts::default()).one(source);
-    let Some(html) = child_with_tag(&dom.document, "html") else {
-        return HtmlText::default();
-    };
-    let title = child_with_tag(&html, "head")
-        .and_then(|head| child_with_tag(&head, "title"))
-        .map_or_else(String::new, |title| display_text(&title));
-    let body = child_with_tag(&html, "body").map_or_else(String::new, |body| display_text(&body));
-    HtmlText { title, body }
-}
-
 fn child_with_tag(parent: &Handle, name: &str) -> Option<Handle> {
     parent
         .children
@@ -359,68 +342,6 @@ fn child_with_tag(parent: &Handle, name: &str) -> Option<Handle> {
         .iter()
         .find(|child| tag(child) == Some(name))
         .cloned()
-}
-
-fn display_text(root: &Handle) -> String {
-    let mut text = String::new();
-    // Close block elements explicitly, including empty ones, so adjacent
-    // paragraphs and cells cannot run together. Depth is bounded by the file,
-    // not by the thread's stack.
-    let mut pending: Vec<_> = root
-        .children
-        .borrow()
-        .iter()
-        .rev()
-        .cloned()
-        .map(Some)
-        .collect();
-    while let Some(node) = pending.pop() {
-        let Some(node) = node else {
-            text.push('\n');
-            continue;
-        };
-        match &node.data {
-            NodeData::Text { contents } => {
-                text.extend(
-                    contents
-                        .borrow()
-                        .chars()
-                        .map(|c| if c == '\n' { ' ' } else { c }),
-                )
-            }
-            NodeData::Element { name, .. } => {
-                let name = name.local.as_ref();
-                if matches!(
-                    name,
-                    "script"
-                        | "style"
-                        | "template"
-                        | "noscript"
-                        | "iframe"
-                        | "object"
-                        | "title"
-                        | "svg"
-                        | "math"
-                ) || has_attr(&node, "hidden")
-                {
-                    continue;
-                }
-                if name == "br" || is_block_tag(name) {
-                    text.push('\n');
-                    pending.push(None);
-                }
-                pending.extend(node.children.borrow().iter().rev().cloned().map(Some));
-            }
-            _ => {}
-        }
-    }
-    // Normalize source indentation without turning inline element boundaries
-    // into whitespace. Keep the explicit breaks added during traversal.
-    text.split('\n')
-        .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Iterative pre-order traversal of element descendants.
@@ -2417,29 +2338,6 @@ fn strip_code_chrome(mut blocks: Vec<Block>) -> Vec<Block> {
 
 fn is_known_label(l: &str) -> bool {
     crate::text::KNOWN_LANGUAGES.contains(&l)
-}
-
-#[cfg(test)]
-mod display_text_tests {
-    use super::*;
-
-    #[test]
-    fn extracts_title_and_body_without_active_or_hidden_content() {
-        let preview = html_to_text(
-            r#"<title>Rocks &amp; Sand</title>
-               <p>Sea<em>side</em>
-                  <a href="https://example.invalid/">walk</a><br>Bring water</p>
-               <script>script content</script><style>style content</style>
-               <iframe>frame content</iframe><template>template content</template>
-               <p hidden>hidden text</p><img src="https://example.invalid/image">
-               <p>&lt;tag&gt; is literal text</p>"#,
-        );
-        assert_eq!(preview.title, "Rocks & Sand");
-        assert_eq!(
-            preview.body,
-            "Seaside walk\nBring water\n<tag> is literal text"
-        );
-    }
 }
 
 #[cfg(test)]

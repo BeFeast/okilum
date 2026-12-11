@@ -161,7 +161,7 @@ fn prepare_first_with_ui_notes(
     let directory = opts.session_directory.as_deref();
     let resolve_moves = |root: &Path, paths: Vec<String>| {
         let mut plan = reader_path_moves::resolve(root, directory, paths, None);
-        let mut known = reader_path_moves::known_roots(directory);
+        let mut known = reader_path_moves::known_roots(directory, opts.restore_workspace);
         known.extend(notes.keys().cloned());
         if let (Some(cutover), Some(directory)) = (
             reader_path_moves::Cutover::into_grove(root, &known),
@@ -3234,7 +3234,14 @@ impl Reader {
         };
         // GPUI's test scheduler times out a blocking wait at random; tests
         // keep the asynchronous publication they were written against.
-        if cfg!(test) {
+        // Restored macOS windows draw while their documents are prepared.
+        if cfg!(test)
+            || (cfg!(target_os = "macos")
+                && self
+                    .loading
+                    .as_ref()
+                    .is_some_and(|load| load.opts.frame_slot.is_some()))
+        {
             return;
         }
         let started = std::time::Instant::now();

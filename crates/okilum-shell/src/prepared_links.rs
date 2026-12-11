@@ -1034,6 +1034,7 @@ mod tests {
                 reason: "Heading not found: Landing".into(),
                 target_revision: Some("exact".into()),
                 action_url: None,
+                file_bytes: None,
             };
             let states = BTreeMap::from([("okilum://missing".into(), state)]);
             div().size_full().child(markdown_plugins(
@@ -1095,6 +1096,7 @@ mod tests {
             reason: "Document not found: absent.md".into(),
             target_revision: None,
             action_url: None,
+            file_bytes: None,
         };
         let p = presentation("u", &BTreeMap::from([("u".into(), missing)]));
         assert!(p.inert && p.style.color.is_some() && p.style.underline.is_some());

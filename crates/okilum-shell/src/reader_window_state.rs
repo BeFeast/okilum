@@ -166,6 +166,7 @@ impl Reader {
             sidebar_search_focus: cx.focus_handle(),
             recent_switcher: Default::default(),
             quick_open,
+            preview_escape: Default::default(),
             shortcut_sheet,
             zoom_hud: Default::default(),
             viewer_save_controls: Default::default(),
@@ -638,7 +639,7 @@ impl Reader {
         if log.is_some_and(|log| log.update(cx, |log, cx| log.dismiss_saving(window, cx))) {
             return;
         }
-        if self.pane.hover_preview.is_active() {
+        if self.preview_escape.dismiss(window, cx) || self.pane.hover_preview.is_active() {
             self.clear_hover(cx);
             return;
         }
@@ -745,7 +746,7 @@ impl Reader {
                 project.update(cx, |project, cx| project.manager_surface_visible(false, cx));
             }
         }
-        self.panels.close(panel);
+        self.panels.close_from_ui(panel);
         self.focus_after_layout_change(window, cx);
         cx.notify();
     }
@@ -768,7 +769,7 @@ impl Reader {
         {
             self.close_panel(panel, window, cx);
         } else {
-            self.panels.open(panel);
+            self.panels.open_from_toggle(panel);
             if panel == reader_layout::Panel::Notes {
                 if self.can_focus_now_feed() {
                     self.now_feed_focus.focus(window, cx);
@@ -811,7 +812,7 @@ impl Reader {
     /// - the vault search entry once Notes is hidden: the header always draws
     ///   it, but it is the Notes panel's entry point (opening Notes focuses
     ///   it), as a resize that hides Notes already treats it.
-    fn focus_after_layout_change(&mut self, window: &mut Window, cx: &mut App) {
+    pub(super) fn focus_after_layout_change(&mut self, window: &mut Window, cx: &mut App) {
         let reader_stand_in = self.focus_handle.is_focused(window);
         let search_without_notes = self.sidebar_search_focus.is_focused(window)
             && !self.panels.visible(

@@ -1,8 +1,18 @@
 //! A vault HTML attachment's native text preview. Source uses the code viewer.
 use crate::prelude::*;
-use std::io::Read as _;
+use gpui::{list, ListAlignment, ListState};
+use std::{io::Read as _, rc::Rc};
 
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+// The parser supplies a heading level, list depth, and the literal text.
+type ExtractText = fn(&str) -> (String, Vec<(Option<u8>, usize, String)>);
+
+struct Line {
+    heading_level: Option<u8>,
+    list_depth: usize,
+    text: SharedString,
+}
 
 pub fn eligible(rel: &str) -> bool {
     Path::new(rel)
@@ -14,7 +24,8 @@ enum State {
     Loading,
     Content {
         title: SharedString,
-        body: SharedString,
+        body: Rc<[Line]>,
+        list: ListState,
     },
     Message(&'static str),
 }
@@ -22,11 +33,7 @@ enum State {
 pub struct HtmlPreview(State);
 
 impl HtmlPreview {
-    pub fn new(
-        path: PathBuf,
-        extract_text: fn(&str) -> (String, String),
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(path: PathBuf, extract_text: ExtractText, cx: &mut Context<Self>) -> Self {
         let task = cx.background_executor().spawn(async move {
             let file = std::fs::File::open(path).map_err(|_| "This file couldn’t be read.")?;
             let mut bytes = Vec::new();
@@ -42,10 +49,21 @@ impl HtmlPreview {
         });
         cx.spawn(async move |this, cx| {
             let state = match task.await {
-                Ok((title, body)) => State::Content {
-                    title: title.into(),
-                    body: body.into(),
-                },
+                Ok((title, body)) => {
+                    let rows = body.len().max(1) + usize::from(!title.is_empty());
+                    State::Content {
+                        title: title.into(),
+                        body: body
+                            .into_iter()
+                            .map(|(heading_level, list_depth, text)| Line {
+                                heading_level,
+                                list_depth,
+                                text: text.into(),
+                            })
+                            .collect(),
+                        list: ListState::new(rows, ListAlignment::Top, px(300.)),
+                    }
+                }
                 Err(message) => State::Message(message),
             };
             let _ = this.update(cx, |this, cx| {
@@ -84,43 +102,58 @@ pub fn with_source_toggle(
 
 impl Render for HtmlPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font_size = reader_ui_state::font_size(cx);
         let content = match &self.0 {
-            State::Loading => div().child("Opening file…").into_any_element(),
-            State::Message(message) => div().child(*message).into_any_element(),
-            State::Content { title, body } => v_flex()
-                .gap_3()
-                .when(!title.is_empty(), |pane| {
-                    pane.child(
-                        div()
+            State::Loading => div().px_6().child("Opening file…").into_any_element(),
+            State::Message(message) => div().px_6().child(*message).into_any_element(),
+            State::Content {
+                title,
+                body,
+                list: state,
+            } => {
+                let title = title.clone();
+                let body = body.clone();
+                let muted = cx.theme().muted_foreground;
+                list(state.clone(), move |index, _, _| {
+                    let row = div()
+                        .w_full()
+                        .px_6()
+                        .whitespace_normal()
+                        .when(index == 0, |row| row.pt_3());
+                    let has_title = !title.is_empty();
+                    let row = if index == 0 && has_title {
+                        row.pb_3()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
+                            .child(title.clone())
+                    } else if let Some(line) = body.get(index - usize::from(has_title)) {
+                        row.child(
+                            div()
+                                .pl(px(16. * line.list_depth.min(8) as f32))
+                                .pb(px(if line.list_depth == 0 { 8. } else { 4. }))
+                                .when_some(line.heading_level, |line, level| {
+                                    let scale = 1.0 + (7.0 - f32::from(level)) * 0.09;
+                                    line.text_size(px(font_size * scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                })
+                                .child(line.text.clone()),
+                        )
+                    } else {
+                        row.text_color(muted).child("No body text")
+                    };
+                    row.into_any_element()
                 })
-                .child(if body.is_empty() {
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No body text")
-                } else {
-                    div().child(body.clone())
-                })
-                .into_any_element(),
+                .size_full()
+                .into_any_element()
+            }
         };
         div()
-            .id("html-preview-scroll")
+            .mx_auto()
+            .w_full()
+            .max_w(px(reader_ui_state::note_column_width(cx)))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .mx_auto()
-                    .w_full()
-                    .max_w(px(reader_ui_state::note_column_width(cx)))
-                    .px_6()
-                    .py_3()
-                    .text_size(px(reader_ui_state::font_size(cx)))
-                    .whitespace_normal()
-                    .child(content),
-            )
+            .text_size(px(font_size))
+            .child(content)
     }
 }

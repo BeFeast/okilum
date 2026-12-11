@@ -82,6 +82,7 @@ struct Pending {
     done: mpsc::Receiver<()>,
     child: Arc<Mutex<Option<Child>>>,
     aborted: Arc<AtomicBool>,
+    #[cfg(test)]
     settled: Arc<AtomicBool>,
     started: Instant,
 }
@@ -337,6 +338,7 @@ fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pendin
         done,
         child,
         aborted,
+        #[cfg(test)]
         settled,
         started,
     }

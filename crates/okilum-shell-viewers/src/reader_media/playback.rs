@@ -192,6 +192,10 @@ fn codec_label(name: &str) -> String {
     }
 }
 
+pub(super) fn preview_frame(root: &Path, relative: &str) -> anyhow::Result<Arc<RenderImage>> {
+    backend::poster(root, relative).map(|poster| poster.image)
+}
+
 struct Poster {
     image: Arc<RenderImage>,
     display_size: Option<(u32, u32)>,

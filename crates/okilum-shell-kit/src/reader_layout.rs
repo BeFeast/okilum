@@ -17,8 +17,26 @@ pub struct Panels {
     /// A temporary window-local view; saved preferences retain the original sides.
     #[serde(skip)]
     pub maximized_restore: Option<(bool, bool, Panel)>,
+    /// Window-local reveal. None uses regular manual panel visibility.
+    #[serde(skip)]
+    pub notes_reveal: Option<bool>,
 }
 impl Panels {
+    pub fn set_notes_auto_hide(&mut self, enabled: bool) {
+        self.notes_reveal = enabled.then_some(self.notes_reveal.unwrap_or(false));
+    }
+
+    pub fn reveal_notes(&mut self, reveal: bool) -> bool {
+        let Some(current) = &mut self.notes_reveal else {
+            return false;
+        };
+        if *current == reveal || (reveal && self.maximized_restore.is_some()) {
+            return false;
+        }
+        *current = reveal;
+        true
+    }
+
     pub fn maximized(&self) -> bool {
         self.maximized_restore.is_some()
     }
@@ -28,6 +46,7 @@ impl Panels {
             return;
         }
         self.maximized_restore = Some((self.notes, self.backlinks, self.active));
+        self.reveal_notes(false);
         self.notes = false;
         self.backlinks = false;
         self.active = Panel::Closed;
@@ -46,6 +65,7 @@ impl Panels {
     pub fn preferences(&self) -> Self {
         let mut saved = self.clone();
         saved.restore_maximized();
+        saved.notes_reveal = None;
         saved
     }
 
@@ -53,6 +73,7 @@ impl Panels {
     /// Keep the wide choices; only explicit opens activate a compact overlay.
     pub fn viewport_changed(&mut self, previous: f32, current: f32) {
         if !overlay(previous) && overlay(current) {
+            self.reveal_notes(false);
             self.active = Panel::Closed;
             if let Some((_, _, active)) = &mut self.maximized_restore {
                 *active = Panel::Closed;
@@ -61,13 +82,43 @@ impl Panels {
     }
 
     pub fn visible(&self, panel: Panel, available: f32) -> bool {
+        if let (Panel::Notes, Some(reveal)) = (panel, self.notes_reveal) {
+            return reveal;
+        }
         let enabled = match panel {
             Panel::Notes => self.notes,
             Panel::Backlinks => self.backlinks,
             Panel::Closed => false,
         };
-        enabled && (!overlay(available) || self.active == panel)
+        enabled
+            && (!overlay(available) || (self.notes_reveal != Some(true) && self.active == panel))
     }
+
+    pub fn open_from_toggle(&mut self, panel: Panel) {
+        if panel == Panel::Notes && self.notes_reveal.is_some() {
+            self.restore_maximized();
+            self.reveal_notes(true);
+        } else {
+            self.open(panel);
+        }
+    }
+
+    pub fn close_from_ui(&mut self, panel: Panel) {
+        if panel == Panel::Notes && self.notes_reveal.is_some() {
+            self.reveal_notes(false);
+        } else {
+            self.close(panel);
+        }
+    }
+
+    pub fn dismiss_notes_overlay(&mut self) {
+        if self.notes_reveal.is_some() {
+            self.reveal_notes(false);
+        } else {
+            self.active = Panel::Closed;
+        }
+    }
+
     pub fn open(&mut self, panel: Panel) {
         if panel == Panel::Closed {
             return;
@@ -75,7 +126,10 @@ impl Panels {
         self.restore_maximized();
         match panel {
             Panel::Notes => self.notes = true,
-            Panel::Backlinks => self.backlinks = true,
+            Panel::Backlinks => {
+                self.reveal_notes(false);
+                self.backlinks = true;
+            }
             Panel::Closed => return,
         }
         self.active = panel;
@@ -95,7 +149,9 @@ impl Panels {
         }
     }
     pub fn dismiss_target(&self, available: f32) -> Panel {
-        if self.visible(self.active, available) {
+        if self.notes_reveal == Some(true) {
+            Panel::Notes
+        } else if self.visible(self.active, available) {
             self.active
         } else if self.visible(Panel::Notes, available) {
             Panel::Notes

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
 from urllib.parse import quote
@@ -706,6 +707,48 @@ def rebase_jsonl_dates(vault, specs):
         target.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
+class NetworkCanary:
+    """Loopback listener for `network_canary: true`; fixtures point URLs at it
+    via `{canary_url}`, and every accepted TCP connection counts as a fetch."""
+
+    def __init__(self):
+        self.sock = socket.create_server(('127.0.0.1', 0))
+        self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
+        self.lock = threading.Lock()
+        self.count = 0
+        threading.Thread(target=self._serve, daemon=True).start()
+        # Control: the listener must observe a real connection before it may
+        # vouch for an app that made none.
+        socket.create_connection(self.sock.getsockname(), timeout=2).close()
+        deadline = time.monotonic() + 2
+        while self.connections() == 0 and time.monotonic() < deadline:
+            time.sleep(.02)
+        require(self.connections() == 1, 'Network canary missed its control connection')
+        with self.lock:
+            self.count = 0
+
+    def _serve(self):
+        while True:
+            try:
+                connection, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.count += 1
+            connection.close()
+
+    def connections(self):
+        with self.lock:
+            return self.count
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
 def expand_now(text):
     if '{now}' not in text:
         return text
@@ -763,6 +806,41 @@ def check_file_text(root, expected):
                 f'File differs from the expected UTF-8 bytes: {target.relative_to(root)}')
         checked.append(str(target.relative_to(root)))
     return sorted(checked)
+
+
+def check_feedback_export(path, rule):
+    """Local Feedback report bundle (#3803): manifest lists report.md, diagnostics.json,
+    and any attachments written beside them in the per-report folder."""
+    require(set(rule) <= {'files', 'report_contains', 'diagnostics_log',
+                          'diagnostics_log_contains', 'wait'},
+            f'Unknown feedback_export keys: {rule}')
+    deadline = time.monotonic() + float(rule.get('wait', 10))
+    while not path.is_file():
+        require(time.monotonic() < deadline, f'No feedback export manifest at {path}')
+        time.sleep(.2)
+    manifest = json.loads(path.read_text(encoding='utf-8'))
+    report_dir = Path(manifest['report_dir'])
+    files = manifest.get('files', {})
+    check = {'manifest': str(path), 'report_dir': str(report_dir), 'files': sorted(files)}
+    for name in rule.get('files', ()):
+        require(name in files, {**check, 'missing_file': name})
+    if 'report_contains' in rule:
+        body = (report_dir / 'report.md').read_text(encoding='utf-8')
+        needle = rule['report_contains']
+        check['report_contains'] = needle in body
+        require(needle in body, check)
+    if 'diagnostics_log' in rule:
+        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
+        expected = rule['diagnostics_log']
+        check['diagnostics_log'] = diagnostics.get('log')
+        require(diagnostics.get('log') == expected, check)
+    if 'diagnostics_log_contains' in rule:
+        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
+        needle = rule['diagnostics_log_contains']
+        body = diagnostics.get('log', '')
+        check['diagnostics_log_contains'] = needle in body
+        require(needle in body, {**check, 'missing': needle})
+    return check
 
 
 def check_kibana_export(path, rule):
@@ -837,6 +915,119 @@ def condition(path, rule, default_region):
         details['pixels'] = pixels(path, spec['region'], spec['expression'])
         ok = ok and spec['min'] <= details['pixels'] <= spec['max']
     return ok, details
+
+
+def step_text_visible(shot, step, default_region):
+    """Whether OCR on `shot` satisfies this step's text / text_order / text_absent rules."""
+    region = step.get('region', default_region)
+    visible = text(shot, region)
+    if 'text' in step:
+        needles = step['text']
+        if isinstance(needles, str):
+            needles = [needles]
+        if not all(needle in visible for needle in needles):
+            return False
+    if 'text_absent' in step:
+        forbidden = step['text_absent']
+        if isinstance(forbidden, str):
+            forbidden = [forbidden]
+        if any(needle in visible for needle in forbidden):
+            return False
+    if 'text_order' in step:
+        pos = 0
+        for needle in step['text_order']:
+            found = visible.find(needle, pos)
+            if found == -1:
+                return False
+            pos = found + len(needle)
+    return True
+
+
+def apply_step_before_input(step, ctx):
+    """Open URLs, T3 fixture knobs, and window focus before keys/click or timed `act()`."""
+    rig, scenario, result = ctx.rig, ctx.scenario, ctx.result
+    if 'open_url' in step:
+        url = step['open_url'].replace('{outside_file}', quote(str(ctx.outside_file)))
+        if '{kibana_logs_url}' in url:
+            require(ctx.kibana_link is not None, '{kibana_logs_url} needs a kibana fixture')
+            url = url.replace('{kibana_logs_url}', ctx.kibana_link)
+        if '{kibana_vault_id}' in url:
+            require(ctx.kibana_link is not None, '{kibana_vault_id} needs a kibana fixture')
+            url = url.replace('{kibana_vault_id}', ctx.kibana_vault_id)
+        if 'discover_url' in step:
+            require(ctx.kibana_link is not None, 'discover_url needs a kibana fixture')
+            discover = step['discover_url'].replace('{kibana_endpoint}', result['kibana_endpoint'])
+            url += '&discover=' + quote(discover, safe='')
+        require(url.startswith('okilum://'), 'open_url must be an okilum:// URL')
+        command(ctx.binary, url, env=rig.env, stdout=ctx.log, stderr=ctx.log, timeout=15)
+    if 'open_args' in step:
+        argv = [
+            a.replace('{vault}', str(ctx.vault))
+             .replace('{scratch}', str(ctx.root))
+             .replace('{companion}', str(ctx.companion or ''))
+             .replace('{outside_file}', str(ctx.outside_file))
+            for a in step['open_args']
+        ]
+        command(ctx.binary, *argv, env=rig.env, stdout=ctx.log, stderr=ctx.log, timeout=15)
+    t3 = ctx.t3
+    if 't3_events' in step:
+        require(t3 is not None, 't3_events needs a t3_projects fixture')
+        t3.publish(step['t3_events'])
+    if 't3_linked' in step:
+        require(t3 is not None, 't3_linked needs a t3_projects fixture')
+        t3.linked = t3.expand(step['t3_linked'])
+    if 't3_linked_discovery_unsupported' in step:
+        require(t3 is not None, 'linked discovery needs a t3_projects fixture')
+        t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
+    if 't3_lost_acks' in step:
+        require(t3 is not None, 't3_lost_acks needs a t3_projects fixture')
+        with t3.lock:
+            t3.lost_acks = step['t3_lost_acks']
+    if 't3_link_expiry' in step:
+        require(t3 is not None, 'link expiry needs a t3_projects fixture')
+        for peer in t3.linked:
+            if peer['id'] in step['t3_link_expiry']:
+                peer['expiresAt'] = step['t3_link_expiry'][peer['id']]
+    if 't3_linked_messages_offline' in step:
+        require(t3 is not None, 'linked offline needs a t3_projects fixture')
+        t3.linked_messages_offline = step['t3_linked_messages_offline']
+    if step.get('t3_disconnect'):
+        require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
+        t3.disconnect()
+    if step.get('t3_reconnect'):
+        require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
+        t3.reconnect()
+    if 'key_sequence' in step:
+        require(ctx.key_sequence is None, 'Finish the previous key sequence first')
+        if 'stable_frames' in step:
+            stable_key_frames(rig, step, ctx.output, ctx.frames_dir, ctx.check)
+        else:
+            ctx.key_sequence = rig.start_key_sequence(step['key_sequence'], step.get('mods', ()))
+    if step.get('finish_key_sequence'):
+        require(ctx.key_sequence is not None, 'No key sequence to finish')
+        require(ctx.key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
+        ctx.key_sequence = None
+    if 'start_process' in step:
+        name = step['start_process']
+        require(Path(name).name == name, 'start_process takes a bare name')
+        require(subprocess.run(['pgrep', '-x', name]).returncode == 1,
+                f'A {name} process is already running on this host')
+        fake = ctx.root / 'processes' / name
+        fake.parent.mkdir(exist_ok=True)
+        shutil.copy2(shutil.which('sleep'), fake)
+        ctx.side_procs.append(subprocess.Popen([fake, '3600']))
+    if step.get('focus_round_trip'):
+        command('swaymsg', 'workspace', 'number', '2', env=rig.env, capture_output=True, timeout=10)
+        time.sleep(.5)
+        command('swaymsg', 'workspace', 'number', '1', env=rig.env, capture_output=True, timeout=10)
+    if 'mark_window' in step:
+        mark = step['mark_window']
+        require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+        command('swaymsg', f'mark --add {mark}', env=rig.env, capture_output=True, timeout=10)
+    if 'focus_window' in step:
+        mark = step['focus_window']
+        require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
+        command('swaymsg', f'[con_mark="^{mark}$"] focus', env=rig.env, capture_output=True, timeout=10)
 
 
 def act(rig, spec):
@@ -1215,7 +1406,13 @@ def run_app(args, scenario, output, result):
         if 'note' in scenario:
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
-        write_fixtures(vault, scenario.get('generate', ()))
+        canary = NetworkCanary() if scenario.get('network_canary') else None
+        generate = scenario.get('generate', ())
+        if canary is not None:
+            result['canary_control'] = 1
+            generate = [{**spec, 'text': spec['text'].replace('{canary_url}', canary.url)}
+                        if 'text' in spec else spec for spec in generate]
+        write_fixtures(vault, generate)
         snapshot_digests = {}
         for name in scenario.get('snapshot_vault_files', ()):
             path = (vault / name).resolve()
@@ -1225,6 +1422,7 @@ def run_app(args, scenario, output, result):
         slow_io_env = {}
         if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
             require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
+        if {'slow_metadata', 'slow_pdf_output', 'slow_recent_validation'} & scenario.keys():
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
@@ -1309,10 +1507,25 @@ def run_app(args, scenario, output, result):
             sidebar = state / 'sidebar'
             sidebar.mkdir()
             (sidebar / f'{key}.json').write_text(json.dumps(scenario['sidebar_state']))
-        (state / 'reader-ui.json').write_text(json.dumps({
+        reader_ui = {
             'version': 1, 'appearance': scenario.get('appearance', 'light'),
             **scenario.get('preferences', {}),
-        }))
+        }
+        if 'slow_recent_validation' in scenario:
+            slow_root = str((root / scenario['slow_recent_validation']).resolve())
+            require(app == 'okilum' and scenario.get('start_screen') and
+                    'known_vaults' in scenario and slow_root in documents,
+                    'Slow recent validation requires an unrelated known vault and saved startup')
+            (state / 'open-windows.json').write_text(json.dumps({
+                'version': 1, 'roots': [str(vault)], 'notes': ['scenario.md'],
+                'single_file': [False],
+            }))
+            reader_ui['vaults'] = {str(vault): {
+                'note': 'scenario.md', 'workspace_view': {'files': {'sidebar_tab': 'tree'}},
+            }}
+            slow_io_env.update(OKILUM_VERIFY_SLOW_HISTORY_ROOT=slow_root,
+                               OKILUM_VERIFY_SLOW_HISTORY_MARKER=str(root / 'slow-history-started'))
+        (state / 'reader-ui.json').write_text(json.dumps(reader_ui))
         features = dict(scenario.get('features', {}))
         if 'kibana' in scenario and 'logs' not in features:
             features['logs'] = True
@@ -1336,6 +1549,10 @@ def run_app(args, scenario, output, result):
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
+        if 'slow_recent_validation' in scenario:
+            # The rig still owns HOME and XDG_STATE_HOME. The explicit override
+            # would exempt this otherwise isolated history from pruning.
+            rig.env.pop('OKILUM_STATE_DIR')
         reader_perf = output / 'reader-perf.json'
         if any(step.get('reader_perf_open_layout') for step in scenario['steps']):
             reader_perf.unlink(missing_ok=True)
@@ -1388,6 +1605,14 @@ def run_app(args, scenario, output, result):
                 # asking through a file portal the rig does not have.
                 kibana_export = output / 'kibana-export.jsonl'
                 rig.env['OKILUM_VERIFY_SAVE_PATH'] = str(kibana_export)
+            if 'feedback_export' in scenario:
+                feedback_manifest = output / 'feedback-export.json'
+                feedback_attach = output / 'feedback-attach.png'
+                feedback_attach.write_bytes(base64.b64decode(
+                    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))
+                rig.env['OKILUM_VERIFY_FEEDBACK_ATTACH'] = str(feedback_attach)
+                rig.env['OKILUM_VERIFY_FEEDBACK_MANIFEST'] = str(feedback_manifest)
+                rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1457,7 +1682,7 @@ def run_app(args, scenario, output, result):
                     if not restore:
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
-                    launch_env = {**rig.env, **appimage_env}
+                    launch_env = {**rig.env, **appimage_env, **slow_io_env}
                     if scenario.get('network_vault'):
                         launch_env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
                     if appimage:
@@ -1474,6 +1699,12 @@ def run_app(args, scenario, output, result):
                 first_frame, event = wait_first_frame(root, proc)
                 result['launch_to_first_frame_seconds'] = round(first_frame - start, 3)
                 result['first_frame_event'] = event
+                if 'slow_recent_validation' in scenario:
+                    phases = [e for e in trace_events(root) if e.get('launch') == event['launch']]
+                    validation = next(e for e in phases if e['phase'] == 'startup_history_and_root_validation')
+                    duration = validation['details']['duration_ms']
+                    result['startup_history_validation_ms'] = duration
+                    require(duration < 4000, f'Saved startup waited for slow recent validation ({duration:.0f} ms)')
                 # Ready means fixture content is actually readable in the note pane.
                 shot = output / 'ready.png'
                 deadline = time.monotonic() + 20
@@ -1491,8 +1722,32 @@ def run_app(args, scenario, output, result):
                         require(proc.poll() is None, f'App exited while indexing: {proc.returncode}')
                         require(time.monotonic() < deadline, 'Vault indexing did not finish')
                         time.sleep(.25)
+                if 'slow_recent_validation' in scenario:
+                    marker = Path(slow_io_env['OKILUM_VERIFY_SLOW_HISTORY_MARKER'])
+                    deadline = time.monotonic() + 12
+                    while not marker.is_file() and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    result['slow_recent_validation_observed'] = marker.is_file()
+                    require(marker.is_file(), 'The injected recent validation did not run')
                 layout_words = {}
-                key_sequence = None
+                step_ctx = type('StepCtx', (), {})()
+                step_ctx.key_sequence = None
+                step_ctx.rig = rig
+                step_ctx.scenario = scenario
+                step_ctx.result = result
+                step_ctx.vault = vault
+                step_ctx.root = root
+                step_ctx.companion = companion
+                step_ctx.outside_file = outside_file
+                step_ctx.outside_dir = outside_dir
+                step_ctx.t3 = t3
+                step_ctx.kibana_link = kibana_link
+                step_ctx.kibana_vault_id = kibana_vault_id if 'kibana' in scenario else None
+                step_ctx.binary = binary
+                step_ctx.log = log
+                step_ctx.output = output
+                step_ctx.frames_dir = frames_dir
+                step_ctx.side_procs = side_procs
                 for step in scenario['steps']:
                     name = step['id']
                     shot = output / f'{name}.png'
@@ -1503,100 +1758,12 @@ def run_app(args, scenario, output, result):
                         if from_first_frame:
                             require('max_ms' in step and (step.get('restart') or 'reopen' in step),
                                     'First-frame timing needs a restart or reopen and max_ms')
+                        step_ctx.check = check
                         if 'max_ms' in step and not from_first_frame:
+                            apply_step_before_input(step, step_ctx)
                             timed_step(rig, step, scenario, output, frames_dir, check)
                         else:
-                            if 'open_url' in step:
-                                url = step['open_url'].replace('{outside_file}', quote(str(outside_file)))
-                                if '{kibana_logs_url}' in url:
-                                    require(kibana_link is not None, '{kibana_logs_url} needs a kibana fixture')
-                                    url = url.replace('{kibana_logs_url}', kibana_link)
-                                if '{kibana_vault_id}' in url:
-                                    require(kibana_link is not None, '{kibana_vault_id} needs a kibana fixture')
-                                    url = url.replace('{kibana_vault_id}', kibana_vault_id)
-                                if 'discover_url' in step:
-                                    require(kibana_link is not None, 'discover_url needs a kibana fixture')
-                                    discover = step['discover_url'].replace('{kibana_endpoint}', result['kibana_endpoint'])
-                                    url += '&discover=' + quote(discover, safe='')
-                                require(url.startswith('okilum://'), 'open_url must be an okilum:// URL')
-                                command(binary, url, env=rig.env, stdout=log, stderr=log, timeout=15)
-                            if 'open_args' in step:
-                                argv = [
-                                    a.replace('{vault}', str(vault))
-                                     .replace('{scratch}', str(root))
-                                     .replace('{companion}', str(companion or ''))
-                                     .replace('{outside_file}', str(outside_file))
-                                    for a in step['open_args']
-                                ]
-                                command(binary, *argv, env=rig.env, stdout=log, stderr=log, timeout=15)
-                            if 't3_events' in step:
-                                require(t3 is not None, 't3_events needs a t3_projects fixture')
-                                t3.publish(step['t3_events'])
-                            if 't3_linked' in step:
-                                require(t3 is not None, 't3_linked needs a t3_projects fixture')
-                                t3.linked = t3.expand(step['t3_linked'])
-                            if 't3_linked_discovery_unsupported' in step:
-                                require(t3 is not None, 'linked discovery needs a t3_projects fixture')
-                                t3.linked_discovery_unsupported = step['t3_linked_discovery_unsupported']
-                            if 't3_lost_acks' in step:
-                                require(t3 is not None, 't3_lost_acks needs a t3_projects fixture')
-                                with t3.lock:
-                                    t3.lost_acks = step['t3_lost_acks']
-                            if 't3_link_expiry' in step:
-                                require(t3 is not None, 'link expiry needs a t3_projects fixture')
-                                for peer in t3.linked:
-                                    if peer['id'] in step['t3_link_expiry']:
-                                        peer['expiresAt'] = step['t3_link_expiry'][peer['id']]
-                            if 't3_linked_messages_offline' in step:
-                                require(t3 is not None, 'linked offline needs a t3_projects fixture')
-                                t3.linked_messages_offline = step['t3_linked_messages_offline']
-                            if step.get('t3_disconnect'):
-                                require(t3 is not None, 't3_disconnect needs a t3_projects fixture')
-                                t3.disconnect()
-                            if step.get('t3_reconnect'):
-                                require(t3 is not None, 't3_reconnect needs a t3_projects fixture')
-                                t3.reconnect()
-                            if 'key_sequence' in step:
-                                require(key_sequence is None, 'Finish the previous key sequence first')
-                                if 'stable_frames' in step:
-                                    stable_key_frames(rig, step, output, frames_dir, check)
-                                else:
-                                    key_sequence = rig.start_key_sequence(
-                                        step['key_sequence'], step.get('mods', ()))
-                            if step.get('finish_key_sequence'):
-                                require(key_sequence is not None, 'No key sequence to finish')
-                                require(key_sequence.wait(timeout=15) == 0, 'Key sequence failed')
-                                key_sequence = None
-                            if 'start_process' in step:
-                                # A local process with this exact name (a copy of
-                                # sleep), e.g. a synthetic `t3-code`. It is
-                                # visible host-wide, so require none beforehand.
-                                name = step['start_process']
-                                require(Path(name).name == name, 'start_process takes a bare name')
-                                require(subprocess.run(['pgrep', '-x', name]).returncode == 1,
-                                        f'A {name} process is already running on this host')
-                                fake = root / 'processes' / name
-                                fake.parent.mkdir(exist_ok=True)
-                                shutil.copy2(shutil.which('sleep'), fake)
-                                side_procs.append(subprocess.Popen([fake, '3600']))
-                            if step.get('focus_round_trip'):
-                                # Empty workspace takes keyboard focus, then back:
-                                # the app window deactivates and reactivates.
-                                command('swaymsg', 'workspace', 'number', '2', env=rig.env,
-                                        capture_output=True, timeout=10)
-                                time.sleep(.5)
-                                command('swaymsg', 'workspace', 'number', '1', env=rig.env,
-                                        capture_output=True, timeout=10)
-                            if 'mark_window' in step:
-                                mark = step['mark_window']
-                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
-                                command('swaymsg', f'mark --add {mark}', env=rig.env,
-                                        capture_output=True, timeout=10)
-                            if 'focus_window' in step:
-                                mark = step['focus_window']
-                                require(re.fullmatch(r'[a-zA-Z0-9_-]+', mark), 'Expected a window mark')
-                                command('swaymsg', f'[con_mark="^{mark}$"] focus', env=rig.env,
-                                        capture_output=True, timeout=10)
+                            apply_step_before_input(step, step_ctx)
                             if 'keys' in step:
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
@@ -1616,8 +1783,31 @@ def run_app(args, scenario, output, result):
                                 rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
+                            if 'hover_word' in step:
+                                probe = output / f'{name}-hover.png'
+                                rig.shot(probe)
+                                found = words(
+                                    probe,
+                                    step.get('hover_region', step.get('region', scenario['region'])),
+                                )
+                                matches = [
+                                    word for word in found if word['text'] == step['hover_word']
+                                ]
+                                require(
+                                    len(matches) == 1,
+                                    {'hover_word': step['hover_word'], 'words': found},
+                                )
+                                word = matches[0]
+                                rig.move_pointer(
+                                    (word['left'] + word['right']) // 2,
+                                    (word['top'] + word['bottom']) // 2,
+                                )
                             if 'hover' in step:
                                 rig.move_pointer(*step['hover'])
+                            if 'hover_direct' in step:
+                                rig.move_pointer_direct(*step['hover_direct'])
+                            if step.get('click_at_pointer'):
+                                command('wlrctl', 'pointer', 'click', 'left', env=rig.env)
                             if 'type' in step:
                                 typed = (step['type'].replace('{vault}', str(vault))
                                          .replace('{companion}', str(companion or ''))
@@ -1716,6 +1906,14 @@ def run_app(args, scenario, output, result):
                             else:
                                 time.sleep(step.get('wait', .4))
                                 rig.shot(shot)
+                                if set(step) & {'text', 'text_absent', 'text_order'}:
+                                    deadline = time.monotonic() + step.get('wait_for_text', 10)
+                                    while (time.monotonic() < deadline
+                                           and not step_text_visible(shot, step, scenario['region'])):
+                                        require(proc.poll() is None, f'App exited: {proc.returncode}')
+                                        time.sleep(.2)
+                                        rig.shot(shot)
+                                    require(step_text_visible(shot, step, scenario['region']), check)
                                 if set(step) & {'vault_replace', 'vault_create', 'vault_create_outside_symlink', 'vault_remove', 'vault_move', 't3_answer_revision', 'cutover', 'restart'}:
                                     deadline = time.monotonic() + 10
                                     while time.monotonic() < deadline and not condition(shot, step, scenario['region'])[0]:
@@ -1743,6 +1941,10 @@ def run_app(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 'canary_connections' in step:
+                            require(canary is not None, 'canary_connections needs network_canary: true')
+                            check['canary_connections'] = canary.connections()
+                            require(check['canary_connections'] == step['canary_connections'], check)
                         if 't3_opened_url' in step:
                             require(t3_opened_url is not None and t3_opened_url.is_file(),
                                     'No desktop URL was opened')
@@ -1890,6 +2092,12 @@ def run_app(args, scenario, output, result):
                         if 'kibana_export' in step:
                             require('kibana' in scenario, 'kibana_export needs a kibana fixture')
                             check['kibana_export'] = check_kibana_export(kibana_export, step['kibana_export'])
+                        if 'feedback_export' in step:
+                            require('feedback_export' in scenario,
+                                      'feedback_export step needs a feedback_export scenario')
+                            manifest = output / 'feedback-export.json'
+                            check['feedback_export'] = check_feedback_export(
+                                manifest, step['feedback_export'])
                         if 'vault_text' in step:
                             expected = step['vault_text']
                             if any('{t3_created_manager}' in source for source in expected.values()):
@@ -2074,6 +2282,9 @@ def run_app(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            if canary is not None:
+                result['canary_connections'] = canary.connections()
+                canary.close()
             for side in side_procs:
                 side.kill()
                 side.wait()

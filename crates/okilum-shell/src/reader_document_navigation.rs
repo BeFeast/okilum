@@ -763,7 +763,7 @@ impl Reader {
         let width = f32::from(self.body_bounds.size.width);
         if reader_layout::overlay(width) && self.panels.visible(reader_layout::Panel::Notes, width)
         {
-            self.panels.active = reader_layout::Panel::Closed;
+            self.panels.dismiss_notes_overlay();
             self.resizing_panel = None;
             self.focus_document(window, cx);
             cx.notify();

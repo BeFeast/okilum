@@ -687,7 +687,10 @@ impl Reader {
                                 path.clone(),
                                 |source| {
                                     let text = okilum_paste::html_to_text(source);
-                                    (text.title, text.body)
+                                    let lines = text.body.into_iter().map(|line| {
+                                        (line.heading_level, line.list_depth, line.text)
+                                    });
+                                    (text.title, lines.collect())
                                 },
                                 cx,
                             )
