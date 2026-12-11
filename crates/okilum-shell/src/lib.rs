@@ -43,8 +43,8 @@ mod reader_agent_document;
 #[cfg(not(all(unix, feature = "brain")))]
 mod reader_app_menu;
 use okilum_shell_viewers::{
-    reader_audio, reader_canvas, reader_drawing, reader_image, reader_media, reader_plain_text,
-    reader_segmented, reader_status_line,
+    reader_audio, reader_canvas, reader_drawing, reader_html, reader_image, reader_media,
+    reader_plain_text, reader_segmented, reader_status_line,
 };
 mod reader_archive;
 mod reader_archive_vault;

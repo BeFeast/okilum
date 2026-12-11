@@ -271,6 +271,8 @@ pub(crate) struct FilePreview {
     pub text: Option<Entity<reader_plain_text::PlainTextPreview>>,
     /// Source code with syntax highlighting (#998).
     pub code: Option<Entity<reader_code_file::CodePreview>>,
+    html: Option<Entity<reader_html::HtmlPreview>>,
+    html_source: bool,
     /// A ZIP archive's entries, previews and extraction (#996).
     pub archive: Option<Entity<reader_archive::ArchivePreview>>,
     /// A HAR capture's requests (#2836). Its Source view is `code`.
@@ -315,6 +317,8 @@ impl FilePreview {
             canvas: None,
             drawing: None,
             code: None,
+            html: None,
+            html_source: false,
             rel: rel.into(),
             path,
             details: live::metadata_label(&ext, &meta),
@@ -326,6 +330,12 @@ impl FilePreview {
 }
 
 impl FilePreview {
+    pub(super) fn visible_code(&self) -> Option<&Entity<reader_code_file::CodePreview>> {
+        self.code
+            .as_ref()
+            .filter(|_| self.html.is_none() || self.html_source)
+    }
+
     /// Moves keyboard focus to the shown viewer (#2957): a log takes it in its
     /// own view, as on opening; every other viewer gives it to `reader`, the
     /// Reader's own handle, which the viewer's element tracks and which
@@ -671,6 +681,18 @@ impl Reader {
                     preview.url = Some(cx.new(|cx| reader_url::UrlPreview::new(path, details, cx)));
                 } else if reader_code_file::eligible(rel) {
                     let (root, path) = (self.vault_root.clone(), preview.path.clone());
+                    if !self.single_file && reader_html::eligible(rel) {
+                        preview.html = Some(cx.new(|cx| {
+                            reader_html::HtmlPreview::new(
+                                path.clone(),
+                                |source| {
+                                    let text = okilum_paste::html_to_text(source);
+                                    (text.title, text.body)
+                                },
+                                cx,
+                            )
+                        }));
+                    }
                     preview.code = Some(cx.new(|cx| {
                         reader_code_file::CodePreview::new(root, rel.into(), path, window, cx)
                             .without_header()
@@ -852,13 +874,30 @@ impl Reader {
                 .into_any_element();
         }
         if let Some(code) = &preview.code {
+            let content = if let Some(html) = &preview.html {
+                reader_html::with_source_toggle(
+                    html,
+                    preview.visible_code(),
+                    cx.listener(|reader, _, window, cx| {
+                        if let Some(preview) = reader.pane.file_preview.as_mut() {
+                            preview.html_source = !preview.html_source;
+                            reader.pane.find_open = false;
+                            reader.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .into_any_element()
+            } else {
+                code.clone().into_any_element()
+            };
             return v_flex()
                 .id("reader-file-preview")
                 .key_context("ReaderFile")
                 .track_focus(&self.focus_handle)
                 .size_full()
                 .child(self.render_file_header_viewport(window, cx))
-                .child(code.clone())
+                .child(content)
                 .into_any_element();
         }
         if reader_media::is_video(&preview.path) {
