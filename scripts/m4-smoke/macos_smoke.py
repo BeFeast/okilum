@@ -1050,15 +1050,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                     send_keystroke_pid(active_proc.pid, "4", ["command"])  # Files section
                     send_key_code_pid(active_proc.pid, 36)  # Open selected result
                     time.sleep(1.0)
-                opened = read_json_file(profile_dir / "open-windows.json") or {}
                 expected_stem = Path(search_query).stem.casefold()
-                search_found = palette_visible and (any(
-                    Path(str(note)).stem.casefold() == expected_stem
-                    for note in (opened.get("notes") or [])
-                ) or (
-                    args.search_marker is not None
-                    and search_marker.casefold() in text5a
-                ))
+                search_found = False
+                opened: Dict[str, Any] = {}
+                if palette_visible and ok_type:
+                    # open-windows.json is rewritten asynchronously; poll it like step 03.
+                    deadline5 = time.monotonic() + 5.0
+                    while time.monotonic() < deadline5:
+                        opened = read_json_file(profile_dir / "open-windows.json") or {}
+                        if any(
+                            Path(str(note)).stem.casefold() == expected_stem
+                            for note in (opened.get("notes") or [])
+                        ):
+                            search_found = True
+                            break
+                        time.sleep(0.25)
+                    if not search_found:
+                        # The JSON may not change when the result is the note already open:
+                        # require the palette to be closed (a result was opened) and the
+                        # breadcrumb to name the expected note.
+                        png5a_after = out_dir / "05a-after-open.png"
+                        cap_after_ok, _, _ = snap(png5a_after)
+                        text_after = ocr_text_joined(helper.ocr(png5a_after)) if cap_after_ok else ""
+                        search_found = lib.search_result_open_confirmed(
+                            ocr_text_after=text_after,
+                            expected_stem=expected_stem,
+                            note_rel=note_rel,
+                        )
+                if not search_found:
+                    search_found = palette_visible and (
+                        args.search_marker is not None
+                        and search_marker.casefold() in text5a
+                    )
 
                 ok_tree, err_tree = send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
                 time.sleep(0.9)

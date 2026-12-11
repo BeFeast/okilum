@@ -231,6 +231,33 @@ class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
             )
         )
 
+    def test_search_result_open_confirmed_after_palette_closes(self) -> None:
+        # 2026-12-11 13:15 run: Enter opened the target note (already open), so
+        # open-windows.json did not change; the palette closed and the breadcrumb names it.
+        self.assertTrue(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP3_BREADCRUMB_OCR,
+                expected_stem="@index",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+        # Palette still open: nothing was opened.
+        self.assertFalse(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP5A_PALETTE_OCR + "\n" + self.STEP3_BREADCRUMB_OCR,
+                expected_stem="@index",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+        # A different query must not be satisfied by the target note's breadcrumb.
+        self.assertFalse(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP3_BREADCRUMB_OCR,
+                expected_stem="other",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+
     def test_extract_note_header_skips_palette_and_preserves_breadcrumb(self) -> None:
         header = lib.extract_note_header(
             self.STEP6_PALETTE_HEADER_OCR + self.STEP8_POST_HEADER_OCR

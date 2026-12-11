@@ -459,6 +459,25 @@ def note_open_confirmed(
     return False
 
 
+def search_result_open_confirmed(
+    *,
+    ocr_text_after: str,
+    expected_stem: str,
+    note_rel: str,
+) -> bool:
+    """Confirm a search result was opened when open-windows.json did not change.
+
+    The palette must be closed (Enter opened a result) and the breadcrumb must name
+    the expected note. Only applies when the expected note is the smoke's target note,
+    whose breadcrumb path is known.
+    """
+    if quick_switcher_palette_visible(ocr_text_after):
+        return False
+    if Path(note_rel).stem.casefold() != expected_stem.casefold():
+        return False
+    return ocr_confirms_note_breadcrumb(ocr_text_after, note_rel)
+
+
 def normalize_header_text(raw: str) -> str:
     """Normalize a note header / breadcrumb OCR line for stable equality checks (#3655).
 
