@@ -15,6 +15,25 @@ concurrency:
   group: updater-native-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  startup:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the production Reader
+        run: |
+          test "$(git rev-parse HEAD)" = "$OKILUM_SOURCE_COMMIT"
+          test "$(uname -m)" = arm64
+          bash scripts/vendor-setup.sh
+          bash scripts/vendor-setup.sh --verify
+          archive="$RUNNER_TEMP/Sparkle-2.10.0.tar.xz"
+          python3 scripts/updater/sparkle.py fetch "$archive"
+          python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
+          cargo build --locked --release -p okilum-shell --bin okilum
+      - name: Measure first note frame before Sparkle startup and discovery
+        run: python3 scripts/ci/macos-updater-startup.py target/release/okilum vendor/sparkle/Sparkle.framework
   sparkle:
     runs-on: macos-15
     timeout-minutes: 30

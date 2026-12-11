@@ -2,12 +2,12 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 243340,
+      "max_lines": 243390,
       "measured": {
-        "lines": 243328,
-        "commit": "Feedback local report export (#3803)",
+        "lines": 243388,
+        "commit": "macOS: start Sparkle after the first window frame (#3797)",
         "date": "2026-12-11",
-        "reason": "#3803 adds Feedback export/open-folder controls and wiring in reader_feedback.rs (+140 net at 243,290). Bundle writing lives in the new okilum-shell-feedback crate; further Feedback view extraction is follow-up work for epic #3241."
+        "reason": "Showstopper #3797 (owner-approved, PR #3799): the updater start moves behind the first window frame in okilum-shell/src/updater and lib.rs (+91 net). Moving the macOS updater glue into an okilum-shell-* crate is follow-up work for epic #3241."
       },
       "raised": [
         {
@@ -128,6 +128,13 @@
           "pr": "#3679",
           "date": "2026-12-11",
           "reason": "Red main (#3679): direct pushes after #3748 added +1,359 lines to okilum-shell without the pre-merge gate (1dfd788be headless vault and search probes +603, 7c4ad2e94 Turn on Logs from okilum://logs +410, 36327f0f3 GPU warm-up helper off the startup thread +223, 6484f15f9 layout-vault cold-start probe +73, 22326b0f5 unified search entry points +43, c6460d10d probe subcommands in the Windows console launcher +12, merges #3751-#3767 -5), putting main 36327f0f3 at 243,099 over 241,740; the #3679 test fixes add +4 (243,103). Moving the headless probes and the Logs entry into okilum-shell-* crates is follow-up work for epic #3241."
+        },
+        {
+          "to": 243390,
+          "from": 243340,
+          "pr": "#3799",
+          "date": "2026-12-11",
+          "reason": "Showstopper #3797: Sparkle start after first frame in okilum-shell updater (+91 net, branch measures 243,388)."
         }
       ]
     }
