@@ -1,8 +1,10 @@
 # Preparatory only: absent enable variable skips the job before any API request.
+# The 5-minute schedule is off while the pilot is off (every tick was skipped and
+# only occupied a runner). Restore `schedule: - cron: '*/5 * * * *'` in the same
+# change that sets OKILUM_DEPOT_PILOT_ENABLED=true; see docs/ci/depot-pilot.md.
 name: depot-pilot-guard
 on:
-  schedule:
-    - cron: '*/5 * * * *'
+  workflow_dispatch:
 concurrency:
   group: depot-pilot-guard
   cancel-in-progress: false
