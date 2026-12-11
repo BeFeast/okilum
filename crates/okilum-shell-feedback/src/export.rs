@@ -1,5 +1,5 @@
 //! Write an offline Feedback bundle: report.md, optional media, diagnostics.json.
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use chrono::Local;
 use serde_json::{json, Value};
 use std::{
@@ -23,8 +23,8 @@ pub fn ensure_feedback_root(config_base: &Path) -> Result<PathBuf> {
 #[cfg(debug_assertions)]
 pub fn verify_attachment_path() -> Option<PathBuf> {
     std::env::var_os("OKILUM_VERIFY_FEEDBACK_ATTACH")
-    .filter(|path| !path.is_empty())
-    .map(PathBuf::from)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(not(debug_assertions))]
@@ -85,11 +85,7 @@ pub fn report_markdown(input: &BundleInput) -> String {
         attachments.push(format!("- {name}"));
     }
     if !attachments.is_empty() {
-        lines.extend([
-            String::new(),
-            "## Attachments".into(),
-            String::new(),
-        ]);
+        lines.extend([String::new(), "## Attachments".into(), String::new()]);
         lines.extend(attachments);
     }
     lines.join("\n")
@@ -132,11 +128,7 @@ fn flatten_value(prefix: &str, value: &Value, rows: &mut Vec<(String, String)>) 
             }
         }
         Value::Array(values) => {
-            let rendered = values
-                .iter()
-                .map(value_cell)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let rendered = values.iter().map(value_cell).collect::<Vec<_>>().join(", ");
             rows.push((prefix.into(), rendered));
         }
         _ => rows.push((prefix.into(), value_cell(value))),
@@ -156,10 +148,12 @@ pub fn write_bundle(config_base: &Path, input: &BundleInput) -> Result<ExportRes
     fs::create_dir_all(&feedback_root)
         .with_context(|| format!("create {}", feedback_root.display()))?;
     let report_dir = unique_report_dir(&feedback_root)?;
-    fs::create_dir_all(&report_dir)
-        .with_context(|| format!("create {}", report_dir.display()))?;
+    fs::create_dir_all(&report_dir).with_context(|| format!("create {}", report_dir.display()))?;
 
-    write_atomic(&report_dir.join("report.md"), report_markdown(input).as_bytes())?;
+    write_atomic(
+        &report_dir.join("report.md"),
+        report_markdown(input).as_bytes(),
+    )?;
 
     if let Some(bytes) = &input.screenshot {
         ensure!(!bytes.is_empty(), "Screenshot attachment is empty");
@@ -173,13 +167,8 @@ pub fn write_bundle(config_base: &Path, input: &BundleInput) -> Result<ExportRes
             .filter(|name| !name.is_empty())
             .unwrap_or("video");
         let target = report_dir.join(safe_filename(name));
-        fs::copy(source, &target).with_context(|| {
-            format!(
-                "copy {} to {}",
-                source.display(),
-                target.display()
-            )
-        })?;
+        fs::copy(source, &target)
+            .with_context(|| format!("copy {} to {}", source.display(), target.display()))?;
     }
 
     if let Some(log) = &input.diagnostics_text {

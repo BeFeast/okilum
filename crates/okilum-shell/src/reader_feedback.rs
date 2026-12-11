@@ -258,7 +258,9 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         };
         if let Some(path) = okilum_shell_feedback::verify_attachment_path() {
             if path.is_file() {
-                view.update(cx, |view, cx| view.attach_paths(std::slice::from_ref(&path), cx));
+                view.update(cx, |view, cx| {
+                    view.attach_paths(std::slice::from_ref(&path), cx)
+                });
             }
         }
         view.update(cx, |view, _| {
@@ -1183,10 +1185,11 @@ impl FeedbackView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(result) => this.export_note = Some(okilum_shell_feedback::export_note(&result)),
+                    Ok(result) => {
+                        this.export_note = Some(okilum_shell_feedback::export_note(&result))
+                    }
                     Err(error) => {
-                        this.export_error =
-                            Some(format!("Couldn't export the report: {error:#}"));
+                        this.export_error = Some(format!("Couldn't export the report: {error:#}"));
                     }
                 }
                 cx.notify();
