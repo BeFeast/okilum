@@ -994,6 +994,14 @@ fn install_windows_registrations() {
     }
 }
 
+fn set_startup_menus(cx: &mut App) {
+    let _phase = reader_diagnostics::trace(cx).map(|trace| trace.phase("deferred_menus_install"));
+    #[cfg(all(unix, feature = "brain"))]
+    brain::app_quit::set_menus(cx);
+    #[cfg(not(all(unix, feature = "brain")))]
+    reader_app_menu::set_menus(cx);
+}
+
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
@@ -1587,7 +1595,7 @@ pub fn run() {
         appimage_acceptance::install(cx);
         version_info::install(cx);
         // Install Quit action + shortcut now so keymap snapshots include it;
-        // defer building the native NSMenu bar until right after the first window opens.
+        // defer building the native NSMenu bar until after the first frame.
         #[cfg(all(unix, feature = "brain"))]
         brain::app_quit::install_without_menus(cx);
         #[cfg(not(all(unix, feature = "brain")))]
@@ -1630,7 +1638,7 @@ pub fn run() {
         cx.activate(true);
         drop(appearance_phase);
 
-        // Defer menus, Sync serving, editor icon warming, CLI install and temp
+        // Defer Sync serving, editor icon warming, CLI install and temp
         // search-session cleanup until right after the first window opens (with
         // a short fallback timer in case startup opens no window immediately).
         {
@@ -1642,12 +1650,14 @@ pub fn run() {
                     if deferred_ran.replace(true) {
                         return;
                     }
-                    let menus_phase = diagnostics.phase("deferred_menus_install");
-                    #[cfg(all(unix, feature = "brain"))]
-                    brain::app_quit::set_menus(cx);
-                    #[cfg(not(all(unix, feature = "brain")))]
-                    reader_app_menu::set_menus(cx);
-                    drop(menus_phase);
+                    #[cfg(not(target_os = "macos"))]
+                    set_startup_menus(cx);
+                    #[cfg(target_os = "macos")]
+                    if cx.windows().is_empty() {
+                        // Keep the app menu available if launch opened no window.
+                        // The first frame installs the Sparkle items when available.
+                        set_startup_menus(cx);
+                    }
                     // Paired computers reach this app without Settings → Sync (#2589).
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if serves_sync {

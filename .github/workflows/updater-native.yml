@@ -107,6 +107,12 @@ jobs:
             python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
             echo "DYLD_FRAMEWORK_PATH=$PWD/vendor/sparkle" >> "$GITHUB_ENV"
           fi
+      - name: Measure first note frame before Sparkle startup and discovery
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo build --locked --release -p okilum-shell --bin okilum
+          python3 scripts/ci/macos-updater-startup.py target/release/okilum vendor/sparkle/Sparkle.framework
       - name: Run native updater, window close and final editor guards
         shell: bash
         run: |
