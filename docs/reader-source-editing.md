@@ -587,6 +587,17 @@ while preview is open to confirm no stale writes and a refreshed preview. Finall
 close affected editors and use Recover link moves to restore the original paths
 and bytes; a later external edit must cause recovery to stop without overwriting it.
 
+## Rename or move a linked note (#3733)
+
+Reader Rename, Move to…, and Inbox Move show a confirmation for a file symlink.
+The operation moves the link's vault identity and keeps its referent in place.
+Moving a relative link across folders rebases its target path when needed.
+The preview includes incoming Markdown and wiki link rewrites in ordinary
+notes. The journal records the symlink entry separately from those source
+preimages, and Undo verifies the entry before restoring it and the rewrites.
+Links that leave the vault, directory symlinks and Windows junctions are
+ineligible.
+
 ## Source history and recovery (#362)
 
 More → **Note history…** previews and restores previous source versions.

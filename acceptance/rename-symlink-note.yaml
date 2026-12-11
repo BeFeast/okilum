@@ -1,0 +1,61 @@
+# Rename the linked entry from Reader, then undo the rename.
+appearance: light
+open: Linked.md
+region: [300, 90, 800, 540]
+ready_text: The linked fox reads the target sentence
+generate:
+  - path: Real.md
+    kind: text
+    text: |
+      # Real target
+
+      The linked fox reads the target sentence.
+  - path: Linked.md
+    kind: symlink
+    target: Real.md
+snapshot_vault_files: [Real.md]
+wait_for_vault: 45
+rig:
+  persistent_pointer: true
+steps:
+  - id: focus-linked-note
+    wait: 16
+    click: [600, 210]
+  - id: open-rename
+    keys: [F2]
+    wait: 0.5
+  - id: enter-new-name
+    keys: [a]
+    mods: [ctrl]
+    type: Renamed
+    keys_after_type: [Return]
+    wait: 2
+    region: [425, 80, 550, 600]
+    text: symbolic link
+    vault_symlink:
+      Linked.md: still
+  - id: confirm-rename
+    keys: [Return]
+    wait: 6
+    region: [820, 620, 545, 148]
+    text: Renamed to Renamed
+    vault_files:
+      Linked.md: 0
+      Renamed.md: 1
+    vault_symlink:
+      Renamed.md: still
+    vault_file_bytes:
+      Real.md: Real.md
+      Renamed.md: Real.md
+  - id: undo-rename
+    click_word: Undo
+    click_region: [970, 665, 395, 70]
+    wait: 3
+    text: The linked fox reads the target sentence
+    vault_files:
+      Linked.md: 1
+      Renamed.md: 0
+    vault_symlink:
+      Linked.md: still
+    vault_file_bytes:
+      Real.md: Real.md

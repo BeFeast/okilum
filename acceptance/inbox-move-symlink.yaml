@@ -1,0 +1,95 @@
+# Move a relative Inbox symlink, rewrite an incoming link and undo both.
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+note: |
+  # Workspace entry
+
+  Start here before opening Inbox.
+ready_text: Start here before opening Inbox
+wait_for_vault: 45
+region: [310, 42, 1010, 670]
+rig:
+  persistent_pointer: true
+generate:
+  - path: Originals/Observation.md
+    kind: text
+    text: Original field observation.
+  - path: inbox/Field capture.md
+    kind: symlink
+    target: Originals/Observation.md
+  - path: Filed/Archive/Filed records.md
+    kind: text
+    text: 'Filed records.'
+  - path: Reference.md
+    kind: text
+    text: '[Capture](inbox/Field%20capture.md)'
+snapshot_vault_files: [Originals/Observation.md, Reference.md]
+steps:
+  - id: vault-inventory-loaded
+    wait: 20
+    region: [0, 90, 280, 220]
+    text: Filed
+  - id: inbox-menu
+    click: [1312, 22]
+    hover: [700, 400]
+    wait: 2.5
+    region: [900, 30, 466, 600]
+    text: Inbox
+  - id: capture-is-pending
+    click: [1126, 74]
+    wait: 3
+    region: [550, 85, 265, 140]
+    text: Field capture
+  - id: open-moved-note
+    click_word: capture
+    click_region: [550, 85, 265, 140]
+    wait: 3
+    text: Original field observation
+  - id: move-action
+    region: [722, 90, 72, 32]
+    text: Move
+  - id: choose-folder
+    click: [757, 104]
+    wait: 2.5
+    region: [767, 140, 150, 95]
+    text: Filed
+  - id: select-archive
+    type: Archive
+    keys_after_type: [Return]
+    wait: 3
+    region: [470, 106, 425, 100]
+    text: Links will be updated
+    vault_symlink:
+      inbox/Field capture.md: still
+  - id: confirm-move
+    keys: [Return]
+    wait: 6
+    region: [850, 650, 510, 110]
+    text: Moved to
+    vault_files:
+      inbox/Field capture.md: 0
+      Filed/Archive/Field capture.md: 1
+    vault_symlink:
+      Filed/Archive/Field capture.md: still
+    vault_file_bytes:
+      Originals/Observation.md: Originals/Observation.md
+      Filed/Archive/Field capture.md: Originals/Observation.md
+    vault_text_contains:
+      Reference.md: Filed/Archive/Field%20capture.md
+  - id: undo-vault-move
+    click_word: Undo
+    click_region: [970, 665, 395, 70]
+    wait: 3
+    text: Original field observation
+    vault_files:
+      inbox/Field capture.md: 1
+      Filed/Archive/Field capture.md: 0
+    vault_symlink:
+      inbox/Field capture.md: still
+    vault_file_bytes:
+      Originals/Observation.md: Originals/Observation.md
+      inbox/Field capture.md: Originals/Observation.md
+      Reference.md: Reference.md

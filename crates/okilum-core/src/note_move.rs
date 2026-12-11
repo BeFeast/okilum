@@ -10,6 +10,11 @@ use std::{
     path::{Component, Path},
 };
 
+#[path = "note_link_move.rs"]
+mod link;
+pub(crate) use link::LinkTransfer;
+pub use link::{link_move_revision, LinkMove};
+
 mod directory;
 pub use directory::{DirectoryMovePlan, DirectorySnapshot};
 

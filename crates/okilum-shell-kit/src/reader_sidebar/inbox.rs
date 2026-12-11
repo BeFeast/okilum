@@ -55,10 +55,15 @@ impl Opened {
         self.moved = true;
     }
 
-    pub fn undo_move(&mut self, from: &str, to: &str) {
+    pub fn undo_move(&mut self, root: &Path, from: &str, to: &str) {
         if self.moved && self.path == to {
             self.path = from.to_owned();
             self.moved = false;
+            #[cfg(any(unix, windows))]
+            if okilum_core::note_symlink::is_vault_symlink_note(root, Path::new(from)) {
+                self.revision =
+                    okilum_core::note_move::link_move_revision(root, Path::new(from)).ok();
+            }
         }
     }
 
@@ -81,8 +86,15 @@ const CHANGED: &str = "The note changed. Open it from Inbox again.";
 /// The hash catches an in-place edit that keeps the length and mtime.
 /// The read itself is capped at [`HASHED_BYTES`]; an oversized revision is
 /// reported as such. Reads the file, so callers run it off the UI thread.
-fn revision(path: &Path) -> Result<Identity, &'static str> {
-    match Identity::read_capped(path, true, None, HASHED_BYTES) {
+fn revision(root: &Path, relative: &str) -> Result<Identity, &'static str> {
+    let path = root.join(relative);
+    #[cfg(any(unix, windows))]
+    if okilum_core::note_symlink::is_vault_symlink_note_path(&path) {
+        let hash = okilum_core::note_move::link_move_revision(root, Path::new(relative))
+            .map_err(|_| CHANGED)?;
+        return Ok(Identity::link_entry(hash));
+    }
+    match Identity::read_capped(&path, true, None, HASHED_BYTES) {
         Err(Oversized) => Err(TOO_LARGE),
         Ok(Some(revision)) if revision.hash.is_some() => Ok(revision),
         Ok(_) => Err(CHANGED),
@@ -102,7 +114,7 @@ pub fn inventory(
         .and_then(|path| load(&store_path(path)).ok())
         .unwrap_or_default();
     items.retain_mut(|item| {
-        item.identity = revision(&vault.root.join(&item.path)).ok();
+        item.identity = revision(&vault.root, &item.path).ok();
         !removals.get(&item.path).is_some_and(|saved| {
             saved
                 .iter()
@@ -113,8 +125,7 @@ pub fn inventory(
 }
 
 pub fn remove(sidebar: &Path, root: &Path, item: &InboxItem) -> Result<Removal> {
-    let path = root.join(&item.path);
-    let observed = revision(&path).map_err(anyhow::Error::msg)?;
+    let observed = revision(root, &item.path).map_err(anyhow::Error::msg)?;
     ensure!(item.identity.as_ref() == Some(&observed), "{CHANGED}");
     let removal = Removal {
         id: Uuid::new_v4(),

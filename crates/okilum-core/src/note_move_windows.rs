@@ -13,6 +13,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 
+#[path = "note_link_move.rs"]
+mod link;
+pub(crate) use link::LinkTransfer;
+pub use link::{link_move_revision, LinkMove};
+
 type Identity = crate::windows_files::Identity;
 fn parent(root: &Path, relative: &Path, markdown: bool) -> Result<(Directory, OsString)> {
     ensure!(

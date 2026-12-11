@@ -1,4 +1,4 @@
-//! Revision-bound, lossless link rewrite previews for ordinary note moves.
+//! Revision-bound, lossless link rewrite previews for vault moves.
 pub use crate::link_candidates::CandidateIndex;
 mod operation;
 use crate::link_candidates::syntax;
@@ -41,6 +41,8 @@ pub struct Preview {
     pub timings: PreviewTimings,
     #[serde(default)]
     pub directory: Option<crate::note_move::DirectorySnapshot>,
+    #[serde(default)]
+    pub link: Option<crate::note_move::LinkMove>,
     pub from: String,
     pub to: String,
     pub changes: Vec<Change>,
@@ -70,6 +72,11 @@ pub struct PreviewTimings {
     /// included in candidates_ms, and validate independently fingerprints again.
     pub files_read: usize,
 }
+fn read_rewrite_source(root: &Path, path: &Path) -> std::io::Result<String> {
+    crate::text_encoding::editable_utf8(crate::note_symlink::read_regular_note_bytes(root, path)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
+}
+
 impl Preview {
     pub fn prepare(root: &Path, from: &str, to: &str) -> Result<Self> {
         Self::prepare_with(root, from, to, None, &mut |_, _| Ok(()))
@@ -86,14 +93,9 @@ impl Preview {
     ) -> Result<Self> {
         let from = crate::vault::note_path(Path::new(from));
         let to = crate::vault::note_path(Path::new(to));
-        Self::prepare_with_reader(
-            root,
-            &from,
-            &to,
-            index,
-            checkpoint,
-            &mut crate::vault::read_source,
-        )
+        Self::prepare_with_reader(root, &from, &to, index, checkpoint, &mut |path| {
+            read_rewrite_source(root, path)
+        })
     }
 
     fn prepare_with_reader(
@@ -105,7 +107,15 @@ impl Preview {
         read: &mut impl FnMut(&Path) -> std::io::Result<String>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
-        let directory = if fs::symlink_metadata(root.join(from))?.is_dir() {
+        let source_parent = Path::new(from).parent().context("Missing source folder")?;
+        crate::vault_mutation::validate_directories(root, source_parent, false)?;
+        let metadata = fs::symlink_metadata(root.join(from))?;
+        let link = metadata
+            .file_type()
+            .is_symlink()
+            .then(|| crate::note_move::LinkMove::prepare(root, Path::new(from), Path::new(to)))
+            .transpose()?;
+        let directory = if metadata.is_dir() {
             let snapshot = crate::note_move::DirectorySnapshot::read(root, Path::new(from))?;
             crate::note_move::DirectoryMovePlan::prepare(
                 root,
@@ -115,7 +125,9 @@ impl Preview {
             )?;
             Some(snapshot)
         } else {
-            crate::note_move::MovePlan::prepare(root, Path::new(from), Path::new(to))?;
+            if link.is_none() {
+                crate::note_move::MovePlan::prepare(root, Path::new(from), Path::new(to))?;
+            }
             None
         };
         let plan_ms = started.elapsed().as_secs_f64() * 1000.;
@@ -151,6 +163,7 @@ impl Preview {
                 ..Default::default()
             },
             directory,
+            link,
             from: from.into(),
             to: to.into(),
             changes: vec![],
@@ -196,6 +209,9 @@ impl Preview {
         };
         preview.enumeration_skips.sort();
         for (count, note) in vault.markdown_entries().enumerate() {
+            if preview.link.is_some() && note.path == from {
+                continue;
+            }
             if candidates
                 .as_ref()
                 .is_some_and(|paths| !paths.contains(&note.path))
@@ -217,7 +233,7 @@ impl Preview {
                     continue;
                 }
                 Err(error) => {
-                    return Err(error).with_context(|| format!("Read moved note {}", note.path))
+                    return Err(error).with_context(|| format!("Read moved note {}", note.path));
                 }
             };
             let rewrite_started = std::time::Instant::now();
@@ -282,6 +298,19 @@ impl Preview {
         Ok(())
     }
 
+    /// Inbox binds a linked note by the symlink entry's own revision.
+    pub fn check_inbox_revision(&self, expected: [u8; 32]) -> Result<()> {
+        if let Some(link) = &self.link {
+            ensure!(
+                link.check_revision(expected),
+                "The note changed. Open it from Inbox again."
+            );
+            Ok(())
+        } else {
+            self.check_source_hash(expected)
+        }
+    }
+
     pub fn changed_notes(&self) -> usize {
         self.changes
             .iter()
@@ -308,6 +337,9 @@ impl Preview {
     /// Include displayed descendants even when their source was unreadable/skipped.
     pub fn editor_paths(&self) -> Vec<String> {
         let mut paths = self.affected_paths();
+        if self.link.is_some() {
+            paths.push(self.from.clone());
+        }
         if self.directory.is_some() {
             paths.extend(
                 self.inventory
@@ -358,6 +390,7 @@ impl Preview {
                     .snapshots
                     .keys()
                     .chain(self.unchanged.keys())
+                    .chain(self.link.as_ref().map(|_| &self.from))
                     .chain(
                         self.skipped_files
                             .iter()
@@ -370,7 +403,7 @@ impl Preview {
         for skipped in &self.skipped_files {
             if paths.contains(&skipped.path) {
                 ensure!(
-                    crate::vault::read_source(&root.join(&skipped.path)).is_err(),
+                    read_rewrite_source(root, &root.join(&skipped.path)).is_err(),
                     "{} is now readable; preview again to include its links. Nothing was written",
                     skipped.path
                 );
@@ -411,21 +444,30 @@ impl Preview {
             Ok(())
         };
         for (path, revision) in &self.unchanged {
-            if crate::vault::warm::SourceRevision::read(&root.join(path))
+            if crate::vault::warm::SourceRevision::read_rewrite_candidate(root, &root.join(path))
                 .ok()
                 .as_ref()
                 != Some(revision)
             {
-                validate_unaffected(path, &crate::vault::read_source(&root.join(path))?)?;
+                validate_unaffected(path, &read_rewrite_source(root, &root.join(path))?)?;
             }
         }
         for (path, before) in &self.snapshots {
-            let current = crate::vault::read_source(&root.join(path))?;
+            let current = read_rewrite_source(root, &root.join(path))?;
             if current != *before {
                 validate_unaffected(path, &current)?;
             }
         }
-        if let Some(snapshot) = &self.directory {
+        if let Some(link) = &self.link {
+            ensure!(
+                crate::note_move::LinkMove::prepare(
+                    root,
+                    Path::new(&self.from),
+                    Path::new(&self.to)
+                )? == *link,
+                "The linked note changed; preview again. Nothing was written"
+            );
+        } else if let Some(snapshot) = &self.directory {
             crate::note_move::DirectoryMovePlan::prepare(
                 root,
                 Path::new(&self.from),
@@ -787,6 +829,9 @@ fn encode_path(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod link_move_tests;
 
 #[cfg(test)]
 mod tests {

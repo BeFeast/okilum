@@ -419,7 +419,7 @@ pub fn compute_inbox(
 
 /// Platform birth time of a file, in unix seconds.
 pub fn birth_time(root: &Path, rel: &str) -> Option<u64> {
-    std::fs::metadata(root.join(rel))
+    std::fs::symlink_metadata(root.join(rel))
         .and_then(|m| m.created())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
