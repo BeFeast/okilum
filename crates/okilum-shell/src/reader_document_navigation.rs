@@ -1,7 +1,7 @@
 use super::*;
 
 #[cfg(test)]
-pub(super) use okilum_shell_text::{reader_landing_state, ReaderLanding};
+pub(super) use okilum_shell_text::{ReaderLanding, reader_landing_state};
 
 impl Reader {
     pub(super) fn open_note(
@@ -213,9 +213,6 @@ impl Reader {
         };
         self.link_notice = unavailable_reason
             .map(UnavailableNoteLink::message)
-            .or_else(|| {
-                matches!(link, LinkKind::Inside(_)).then_some(note_symlink::INSIDE_READ_ONLY)
-            })
             .map(Into::into);
         self.pane.link_choices.clear();
         // A root publication clears history before replacing its old document;

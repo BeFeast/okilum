@@ -9,10 +9,10 @@ mod directory;
 mod raw_transaction;
 #[cfg(unix)]
 use crate::unix_publish::flagged_rename as renameat_with;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use directory::Directory;
 #[cfg(unix)]
 pub(crate) use directory::open_regular_at;
-use directory::Directory;
 #[cfg(unix)]
 use rustix::fs::RenameFlags;
 /// An explicit inspection token. Cleanup accepts only the exact revision shown
@@ -76,8 +76,8 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 #[cfg(unix)]
@@ -109,8 +109,7 @@ fn flock_retry_interrupted(
 }
 /// Shown when the recovery folder itself cannot be used, so the reader is not
 /// told that another window holds the note.
-pub const RECOVERY_UNAVAILABLE: &str =
-    "Okilum couldn’t prepare a recovery copy for this note. Check that it can write to its data folder.";
+pub const RECOVERY_UNAVAILABLE: &str = "Okilum couldn’t prepare a recovery copy for this note. Check that it can write to its data folder.";
 
 impl EditorLock {
     pub(crate) fn acquire(path: &Path) -> Result<Self> {
@@ -169,6 +168,15 @@ struct Draft {
     // base must survive an older in-flight save publishing another revision.
     #[serde(default)]
     pending_input: bool,
+    /// Present when this draft was authored through a vault file symlink.
+    /// Recovery adopts it only while the alias still names this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<crate::note_symlink::LinkPublication>,
+}
+
+struct LinkEdit {
+    vault_root: PathBuf,
+    publication: Mutex<crate::note_symlink::LinkPublication>,
 }
 
 // Keep the existing JSON recovery format. Flatten only at the persistence
@@ -234,8 +242,14 @@ pub struct FileEditor {
     writes: Arc<JournalWrites>,
     generation: u64,
     base_generation: u64,
-    /// A vault note path that is a symlink leaf: read-only until #3738.
+    /// Outside-vault symlink leaf: read and refuse writes.
     vault_symlink_read_only: bool,
+    /// Regular file this editor publishes. For a vault symlink this is the
+    /// bound target, while `draft.path` stays the alias.
+    publish_path: PathBuf,
+    /// Shared with `save_copy` so a worker autosave's new file identity is
+    /// the identity the next save checks.
+    link: Option<Arc<LinkEdit>>,
 }
 
 #[derive(Default)]
@@ -351,7 +365,7 @@ impl std::error::Error for NotWritable {}
 
 #[cfg(unix)]
 pub(crate) fn check_writable_in_place(path: &Path) -> Result<()> {
-    use rustix::fs::{access, Access};
+    use rustix::fs::{Access, access};
     for target in [path, path.parent().context("Missing source folder")?] {
         access(target, Access::WRITE_OK).map_err(|errno| {
             NotWritable(std::io::Error::from_raw_os_error(errno.raw_os_error()))
@@ -399,16 +413,8 @@ pub struct PublicationRefresh {
 impl FileEditor {
     /// Read-only recovery discovery: never acquire an editor or rewrite a draft.
     pub fn has_unsaved_draft(path: &Path, state: &Path) -> Result<bool> {
-        let path = match path.canonicalize() {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
-                .parent()
-                .context("Source has no folder")?
-                .canonicalize()?
-                .join(path.file_name().context("Source has no filename")?),
-            Err(error) => return Err(error.into()),
-        };
-        let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let path = Self::recovery_path(path)?;
+        let key = Self::resolved_journal_key(&path);
         let bytes = match fs::read(state.join(format!("{key}.json"))) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -533,7 +539,7 @@ impl FileEditor {
         path: &Path,
         state: &okilum_safe_write::unix_files::Directory,
     ) -> Result<Option<EditorLock>> {
-        use rustix::fs::{openat, FlockOperation, Mode, OFlags};
+        use rustix::fs::{FlockOperation, Mode, OFlags, openat};
         use std::ffi::OsStr;
 
         let key = Self::resolved_journal_key(path);
@@ -605,18 +611,33 @@ impl FileEditor {
         Ok(Some(lock))
     }
 
-    /// The journal name for `path`, as `has_unsaved_draft` derives it.
-    fn journal_key(path: &Path) -> Result<String> {
-        let path = match path.canonicalize() {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
+    /// Journal identity for `path`. A symlink leaf keeps its own name so a
+    /// draft bound to an alias is not the target file's draft.
+    fn recovery_path(path: &Path) -> Result<PathBuf> {
+        if fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|meta| meta.file_type().is_symlink())
+        {
+            let parent = path
+                .parent()
+                .context("Source has no folder")?
+                .canonicalize()?;
+            return Ok(parent.join(path.file_name().context("Source has no filename")?));
+        }
+        match path.canonicalize() {
+            Ok(path) => Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path
                 .parent()
                 .context("Source has no folder")?
                 .canonicalize()?
-                .join(path.file_name().context("Source has no filename")?),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Self::resolved_journal_key(&path))
+                .join(path.file_name().context("Source has no filename")?)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The journal name for `path`, as `has_unsaved_draft` derives it.
+    fn journal_key(path: &Path) -> Result<String> {
+        Ok(Self::resolved_journal_key(&Self::recovery_path(path)?))
     }
 
     fn resolved_journal_key(path: &Path) -> String {
@@ -690,7 +711,9 @@ impl FileEditor {
             Ok(bytes) => {
                 let draft: Draft = serde_json::from_slice(&bytes)?;
                 if draft.path != path || draft.pending_input || draft.text != draft.base {
-                    bail!("The destination has a saved recovery draft. Choose another name; the draft has been preserved");
+                    bail!(
+                        "The destination has a saved recovery draft. Choose another name; the draft has been preserved"
+                    );
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -728,15 +751,15 @@ impl FileEditor {
         ensure!(parent.starts_with(&root), "The note is outside the vault");
         let note = parent.join(path.file_name().context("Missing note filename")?);
         if crate::note_symlink::is_vault_symlink_note_path(&note) {
-            if owned {
-                match crate::note_symlink::classify(&root, &note) {
-                    crate::note_symlink::LinkKind::Outside => {
-                        bail!(crate::note_symlink::OUTSIDE_UNAVAILABLE)
-                    }
-                    _ => bail!(crate::note_symlink::INSIDE_READ_ONLY),
+            match crate::note_symlink::classify(&root, &note) {
+                crate::note_symlink::LinkKind::Inside(_) => {
+                    return Self::open_bound(&root, &note, state, owned);
                 }
+                crate::note_symlink::LinkKind::Outside if owned => {
+                    bail!(crate::note_symlink::OUTSIDE_UNAVAILABLE)
+                }
+                _ => return Self::open_vault_symlink_read_only(&root, &note, state),
             }
-            return Self::open_vault_symlink_read_only(&root, &note, state);
         }
         Self::open_with(&note, state, owned, Some(&root))
     }
@@ -756,7 +779,9 @@ impl FileEditor {
             text: text.clone(),
             base: text.clone(),
             pending_input: false,
+            link: None,
         };
+        let publish_path = link.to_path_buf();
         Ok(Self {
             authority,
             directory,
@@ -770,6 +795,8 @@ impl FileEditor {
             base_generation: 0,
             raw_transaction: None,
             vault_symlink_read_only: true,
+            publish_path,
+            link: None,
         })
     }
 
@@ -808,6 +835,113 @@ impl FileEditor {
         );
         self.lock = Some(Arc::new(lock));
         Ok(())
+    }
+
+    fn open_bound(vault_root: &Path, link_path: &Path, state: &Path, owned: bool) -> Result<Self> {
+        let bound = crate::note_symlink::read_bound_note(vault_root, link_path)?;
+        let root = crate::vault::canonical_root(vault_root)?;
+        let note_path = root.join(&bound.publication.alias);
+        let publish_path = bound.publication.target.clone();
+        let directory = Directory::open(publish_path.parent().context("Missing note folder")?)?;
+        let name = publish_path.file_name().context("Missing note filename")?;
+        let (bytes, opened) = directory.read_bytes(name)?;
+        anyhow::ensure!(
+            bytes == bound.bytes,
+            "The source file changed while opening; reopen it"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                (bound.metadata.dev(), bound.metadata.ino()) == (opened.dev(), opened.ino()),
+                "The source file changed while opening; reopen it"
+            );
+        }
+        #[cfg(windows)]
+        anyhow::ensure!(
+            bound.file_id == opened,
+            "The source file changed while opening; reopen it"
+        );
+        let text = crate::text_encoding::editable_utf8(bytes)?;
+        let authority = okilum_write_authority::Authority::for_path(&publish_path)?;
+        let journal_key = Self::resolved_journal_key(&note_path);
+        let lock_key = Self::resolved_journal_key(&publish_path);
+        let lock_path = state.join(format!("{lock_key}.lock"));
+        let journal = state.join(format!("{journal_key}.json"));
+        let lock = if owned {
+            fs::create_dir_all(state).context(RECOVERY_UNAVAILABLE)?;
+            Some(Arc::new(EditorLock::acquire_or(&lock_path, BEING_EDITED)?))
+        } else {
+            check_writable_in_place(&publish_path)?;
+            anyhow::ensure!(
+                !Self::has_unsaved_draft(&note_path, state)?,
+                "{UNSAVED_DRAFT}"
+            );
+            if lock_path.exists() {
+                drop(EditorLock::acquire_or(&lock_path, BEING_EDITED)?);
+            }
+            None
+        };
+        let base: Text = text.into();
+        #[cfg(unix)]
+        let opened_stamp = Some(DiskStamp::of(&opened));
+        #[cfg(windows)]
+        let opened_stamp: Option<DiskStamp> = None;
+        let publication = bound.publication;
+        let (draft, holds_base) = if journal.exists() {
+            let draft: Draft = serde_json::from_slice(&fs::read(&journal)?)?;
+            if draft.path != note_path {
+                bail!("Recovery draft belongs to another file");
+            }
+            let dirty = draft.pending_input || draft.text != draft.base;
+            if dirty && draft.link.as_ref() != Some(&publication) {
+                bail!(
+                    "{}; your draft was retained",
+                    crate::note_symlink::LINK_TARGET_CHANGED
+                );
+            }
+            if !dirty || (cfg!(unix) && draft.text == base) {
+                let draft = Draft {
+                    path: note_path.clone(),
+                    text: base.clone(),
+                    base: base.clone(),
+                    pending_input: false,
+                    link: Some(publication.clone()),
+                };
+                (draft, true)
+            } else {
+                let holds_base = draft.base == base;
+                (draft, holds_base)
+            }
+        } else {
+            let draft = Draft {
+                path: note_path,
+                text: base.clone(),
+                base,
+                pending_input: false,
+                link: Some(publication.clone()),
+            };
+            (draft, true)
+        };
+        Ok(Self {
+            authority,
+            directory,
+            draft,
+            on_disk: opened_stamp.filter(|_| holds_base),
+            journal,
+            lock,
+            lock_path,
+            writes: Arc::default(),
+            generation: 0,
+            base_generation: 0,
+            raw_transaction: None,
+            vault_symlink_read_only: false,
+            publish_path,
+            link: Some(Arc::new(LinkEdit {
+                vault_root: root,
+                publication: Mutex::new(publication),
+            })),
+        })
     }
 
     fn open_with(path: &Path, state: &Path, owned: bool, root: Option<&Path>) -> Result<Self> {
@@ -864,12 +998,19 @@ impl FileEditor {
         );
         directory.validate(path.parent().unwrap())?;
         let base: Text = base.into();
+        let publish_path = path.clone();
         // A recovered draft may carry another base than the file holds; then
         // its stamp says nothing about the base.
         let (draft, holds_base) = if journal.exists() {
             let draft: Draft = serde_json::from_slice(&fs::read(&journal)?)?;
             if draft.path != path {
                 bail!("Recovery draft belongs to another file");
+            }
+            if draft.link.is_some() && (draft.pending_input || draft.text != draft.base) {
+                bail!(
+                    "{}; your draft was retained",
+                    crate::note_symlink::LINK_TARGET_CHANGED
+                );
             }
             // Windows keeps an unacknowledged save pending even when publication
             // already reached disk. Only Save/reload can acknowledge its journal.
@@ -881,6 +1022,7 @@ impl FileEditor {
                     text: base.clone(),
                     base,
                     pending_input: false,
+                    link: None,
                 };
                 (draft, true)
             } else {
@@ -893,6 +1035,7 @@ impl FileEditor {
                 text: base.clone(),
                 base,
                 pending_input: false,
+                link: None,
             };
             (draft, true)
         };
@@ -910,11 +1053,62 @@ impl FileEditor {
             base_generation: 0,
             raw_transaction: None,
             vault_symlink_read_only: false,
+            publish_path,
+            link: None,
         })
     }
     /// Canonical identity held by this editor, for root-bound mutation callers.
     pub fn path(&self) -> &Path {
         &self.draft.path
+    }
+    fn publish_name(&self) -> &std::ffi::OsStr {
+        self.publish_path
+            .file_name()
+            .unwrap_or_else(|| self.publish_name())
+    }
+    fn publish_parent(&self) -> &Path {
+        self.publish_path
+            .parent()
+            .unwrap_or_else(|| self.draft.path.parent().unwrap())
+    }
+    /// Alias and target identity captured for this edit, after the last save.
+    pub(crate) fn link_publication(&self) -> Option<crate::note_symlink::LinkPublication> {
+        self.link
+            .as_ref()
+            .map(|link| link.publication.lock().unwrap().clone())
+    }
+    pub(crate) fn ensure_link_publication(
+        &self,
+        expected: &crate::note_symlink::LinkPublication,
+    ) -> Result<()> {
+        let Some(current) = self.link_publication() else {
+            bail!(crate::note_symlink::LINK_TARGET_CHANGED);
+        };
+        ensure!(
+            current == *expected,
+            "{}",
+            crate::note_symlink::LINK_TARGET_CHANGED
+        );
+        Ok(())
+    }
+    fn sync_draft_link(&mut self) {
+        self.draft.link = self.link_publication();
+    }
+    fn ensure_link_binding(&self) -> Result<()> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let publication = link.publication.lock().unwrap().clone();
+        crate::note_symlink::ensure_publication(&link.vault_root, &publication)
+    }
+    fn refresh_link_binding(&self) -> Result<()> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let publication = link.publication.lock().unwrap().clone();
+        let updated = crate::note_symlink::published_identity(&link.vault_root, &publication)?;
+        *link.publication.lock().unwrap() = updated;
+        Ok(())
     }
     pub fn text(&self) -> &str {
         &self.draft.text
@@ -944,8 +1138,8 @@ impl FileEditor {
     /// The note's text with its stamp. The stamp is taken before the read, so
     /// a write during the read leaves it older than the text, never newer.
     fn read_current(&self) -> Result<(String, Option<DiskStamp>)> {
-        self.directory.validate(self.draft.path.parent().unwrap())?;
-        let (text, _metadata) = self.directory.read(self.draft.path.file_name().unwrap())?;
+        self.directory.validate(self.publish_parent())?;
+        let (text, _metadata) = self.directory.read(self.publish_name())?;
         #[cfg(unix)]
         return Ok((text, Some(DiskStamp::of(&_metadata))));
         #[cfg(windows)]
@@ -954,7 +1148,7 @@ impl FileEditor {
     /// The note's stamp now, verifying content against the base when required.
     #[cfg(unix)]
     fn stamp_now(&self) -> Result<Option<DiskStamp>> {
-        let file = open_regular_at(&self.directory.file, self.draft.path.file_name().unwrap())?;
+        let file = open_regular_at(&self.directory.file, self.publish_name())?;
         let stamp = DiskStamp::of(&file.metadata()?);
         if self.on_disk == Some(stamp) {
             let changed = u64::try_from(stamp.ctime.0)
@@ -964,7 +1158,7 @@ impl FileEditor {
                         .checked_add(std::time::Duration::new(seconds, stamp.ctime.1 as u32))
                 })
                 .unwrap_or(std::time::SystemTime::now());
-            if crate::change_detection::needs_content_check(&self.draft.path, changed)
+            if crate::change_detection::needs_content_check(&self.publish_path, changed)
                 && crate::change_detection::hash_reader(&file, stamp.size)?
                     != crate::change_detection::digest(self.base_bytes())
             {
@@ -1024,6 +1218,7 @@ impl FileEditor {
     }
     /// Retain the native immutable Rope revision without copying/scanning text.
     pub fn queue_snapshot(&mut self, text: Text) -> DraftWrite {
+        self.sync_draft_link();
         // An editor without ownership has no edit of its own: capturing the
         // text it already holds stays clean instead of becoming an unowned
         // pending revision. A different text is refused when it is persisted.
@@ -1151,7 +1346,7 @@ impl FileEditor {
     }
 
     fn refresh_from_disk_inner(&mut self, guarded: bool) -> Result<Save> {
-        self.directory.validate(self.draft.path.parent().unwrap())?;
+        self.directory.validate(self.publish_parent())?;
         if self.on_disk.is_some() && self.stamp_now()? == self.on_disk {
             return Ok(Save::Saved);
         }
@@ -1263,6 +1458,8 @@ impl FileEditor {
             base_generation: self.base_generation,
             raw_transaction: self.raw_transaction.clone(),
             vault_symlink_read_only: self.vault_symlink_read_only,
+            publish_path: self.publish_path.clone(),
+            link: self.link.clone(),
         })
     }
     /// A copy saved `text`: that is the file now, so it becomes the base.
@@ -1284,6 +1481,7 @@ impl FileEditor {
         self.saved_snapshot_queued_at(text, stamp)
     }
     pub fn saved_snapshot_queued_at(&mut self, text: Text, stamp: Option<DiskStamp>) -> DraftWrite {
+        self.sync_draft_link();
         self.draft.pending_input = !text.same(&self.draft.text);
         let retired = std::mem::replace(&mut self.draft.base, text);
         self.on_disk = stamp;
@@ -1293,7 +1491,13 @@ impl FileEditor {
         write.retired.push(retired);
         write
     }
-    fn acknowledge_saved(&mut self, stamp: Option<DiskStamp>) -> Result<()> {
+    fn acknowledge_saved(&mut self, stamp: Option<DiskStamp>, refresh_link: bool) -> Result<()> {
+        if refresh_link {
+            self.refresh_link_binding()?;
+        } else {
+            self.ensure_link_binding()?;
+        }
+        self.sync_draft_link();
         let previous_base = std::mem::replace(&mut self.draft.base, self.draft.text.clone());
         self.draft.pending_input = false;
         self.retire_snapshot_writes();
@@ -1357,6 +1561,9 @@ impl FileEditor {
         if self.vault_symlink_read_only {
             bail!(crate::note_symlink::LINK_WRITE_REFUSED);
         }
+        if self.link.is_some() {
+            return self.ensure_link_binding();
+        }
         crate::note_symlink::refuse_vault_symlink_write_path(&self.draft.path)
     }
 
@@ -1365,29 +1572,27 @@ impl FileEditor {
         self.refuse_unresolved_link_recovery()?;
         self.refuse_symlink_publication()?;
         if !self.dirty() && !self.draft.pending_input {
-            self.directory.validate(self.draft.path.parent().unwrap())?;
+            self.directory.validate(self.publish_parent())?;
             // Undo or a clean explicit Save can have equal bytes in distinct
             // native revisions. Publish the worker's equality proof by sharing
             // the same snapshot, so UI dirty hints remain constant-time.
             self.draft.base = self.draft.text.clone();
             return Ok(Save::Saved);
         }
-        self.directory.validate(self.draft.path.parent().unwrap())?;
-        let (current, metadata) = self
-            .directory
-            .read_bytes(self.draft.path.file_name().unwrap())?;
+        self.directory.validate(self.publish_parent())?;
+        let (current, metadata) = self.directory.read_bytes(self.publish_name())?;
         if self.raw_transaction.is_some() && current != self.base_bytes() {
             return Ok(Save::Conflict);
         }
         if current == self.proposed_bytes() {
-            self.directory.validate(self.draft.path.parent().unwrap())?;
-            self.acknowledge_saved(Some(DiskStamp::of(&metadata)))?;
+            self.directory.validate(self.publish_parent())?;
+            self.acknowledge_saved(Some(DiskStamp::of(&metadata)), false)?;
             return Ok(Save::Saved);
         }
         if current != self.base_bytes() {
             return Ok(Save::Conflict);
         }
-        let parent = self.draft.path.parent().unwrap();
+        let parent = self.publish_parent();
         let directory = &self.directory.file;
         let (mut temp, name) = self.directory.temporary()?;
         let backup = parent.join(&name);
@@ -1402,6 +1607,9 @@ impl FileEditor {
             let history = self.begin_save_history(&backup, None)?;
             self.directory.validate(parent)?;
             before_exchange();
+            // The hook can retarget the alias after staging. Refuse before
+            // the rename, and keep the staged bytes out of either file.
+            self.ensure_link_binding()?;
             Ok(history)
         })();
         let history = match preparation {
@@ -1410,7 +1618,7 @@ impl FileEditor {
                 return Err(with_cleanup(
                     error,
                     clean_owned_temp(directory, name.as_ref(), &temp),
-                ))
+                ));
             }
         };
         let mut compatible = false;
@@ -1418,7 +1626,7 @@ impl FileEditor {
             directory,
             backup.file_name().unwrap(),
             directory,
-            self.draft.path.file_name().unwrap(),
+            self.publish_name(),
             RenameFlags::EXCHANGE,
         ) {
             Ok(()) => {}
@@ -1442,7 +1650,7 @@ impl FileEditor {
                 return Err(with_cleanup(
                     error.into(),
                     clean_owned_temp(directory, name.as_ref(), &temp),
-                ))
+                ));
             }
         }
         let completion = (|| -> Result<Option<Save>> {
@@ -1480,7 +1688,7 @@ impl FileEditor {
                     directory,
                     backup.file_name().unwrap(),
                     directory,
-                    self.draft.path.file_name().unwrap(),
+                    self.publish_name(),
                     RenameFlags::EXCHANGE,
                 )?;
                 directory.sync_all()?;
@@ -1518,7 +1726,7 @@ impl FileEditor {
             return Ok(outcome);
         }
         let stamp = DiskStamp::of(&temp.metadata().context(UnconfirmedSave::Published)?);
-        self.acknowledge_saved(Some(stamp))
+        self.acknowledge_saved(Some(stamp), true)
             .context(UnconfirmedSave::Published)?;
         self.forget_link_recovery(&history);
         // Cleanup is best effort; a retention error never reverses a saved note.
@@ -1531,8 +1739,8 @@ impl FileEditor {
     /// the captured inode permit create-only restoration after interruption.
     #[cfg(unix)]
     fn compatible_replace(&self, directory: &File, backup: &Path, history: &Path) -> Result<bool> {
-        use rustix::fs::{linkat, openat, renameat, AtFlags, Mode, OFlags};
-        let note = self.draft.path.file_name().unwrap();
+        use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat};
+        let note = self.publish_name();
         let old_name = backup.file_name().unwrap();
         let prepared = format!(".okilum-save-{}", uuid::Uuid::new_v4());
         let current = match self.directory.read_bytes(note) {
@@ -1542,7 +1750,7 @@ impl FileEditor {
                 return Err(with_cleanup(
                     e,
                     clean_recovery_file(directory, old_name, self.proposed_bytes()),
-                ))
+                ));
             }
         };
         if current.as_deref() != Some(self.base_bytes()) {
@@ -1628,7 +1836,7 @@ impl FileEditor {
                 return Ok(false);
             }
             directory.sync_all()?;
-            self.directory.validate(self.draft.path.parent().unwrap())?;
+            self.directory.validate(self.publish_parent())?;
             publication_attempted = true;
             #[cfg(test)]
             if network_save_tests::FAIL_PUBLICATION.with(|v| v.get())
@@ -1733,7 +1941,7 @@ impl FileEditor {
                         Ok(false) => {
                             return outcome.map_err(|error| {
                                 error.context(UnconfirmedSave::UnknownPublication)
-                            })
+                            });
                         }
                         Err(restore) => {
                             return outcome.map_err(|error| {
@@ -1742,7 +1950,7 @@ impl FileEditor {
                                         "Cannot put the original note back: {restore:#}"
                                     ))
                                     .context(UnconfirmedSave::UnknownPublication)
-                            })
+                            });
                         }
                     }
                 }
@@ -1768,14 +1976,14 @@ impl FileEditor {
                         Err(rustix::io::Errno::NOENT) => {
                             return outcome.map_err(|error| {
                                 error.context(UnconfirmedSave::UnknownPublication)
-                            })
+                            });
                         }
                         Err(error) => {
                             return outcome.map_err(|original| {
                                 original
                                     .context(format!("Cannot verify unpublished save: {error}"))
                                     .context(UnconfirmedSave::UnknownPublication)
-                            })
+                            });
                         }
                         Ok(_) => {}
                     }
@@ -1812,27 +2020,25 @@ impl FileEditor {
     fn save_before_exchange_locked(&mut self, before_exchange: impl FnOnce()) -> Result<Save> {
         self.refuse_symlink_publication()?;
         if !self.dirty() && !self.draft.pending_input {
-            self.directory.validate(self.draft.path.parent().unwrap())?;
+            self.directory.validate(self.publish_parent())?;
             // Undo or a clean explicit Save can have equal bytes in distinct
             // native revisions. Publish the worker's equality proof by sharing
             // the same snapshot, so UI dirty hints remain constant-time.
             self.draft.base = self.draft.text.clone();
             return Ok(Save::Saved);
         }
-        self.directory.validate(self.draft.path.parent().unwrap())?;
-        let (current, _) = self
-            .directory
-            .read_bytes(self.draft.path.file_name().unwrap())?;
+        self.directory.validate(self.publish_parent())?;
+        let (current, _) = self.directory.read_bytes(self.publish_name())?;
         if self.raw_transaction.is_some() && current != self.base_bytes() {
             return Ok(Save::Conflict);
         }
         if current == self.proposed_bytes() {
-            self.acknowledge_saved(None)?;
+            self.acknowledge_saved(None, false)?;
             return Ok(Save::Saved);
         }
         let directory = self.directory.pin()?;
         let Some(plan) = directory.prepare_replace_tracked(
-            self.draft.path.file_name().unwrap(),
+            self.publish_name(),
             self.base_bytes(),
             self.proposed_bytes(),
             |path, identity| self.track_raw_windows_identity(path, identity),
@@ -1843,6 +2049,10 @@ impl FileEditor {
         self.track_raw_windows_preimage(plan.preimage_path(), plan.preimage_identity())?;
         let history = self.begin_save_history(plan.preimage_path(), Some(plan.prepared_path()))?;
         before_exchange();
+        if let Err(error) = self.ensure_link_binding() {
+            plan.discard()?;
+            return Err(error);
+        }
         let preimage_identity = plan.preimage_identity();
         let committed = plan.commit();
         // Recovery bytes were flushed to app state before publication. Keep
@@ -1876,7 +2086,7 @@ impl FileEditor {
             return Ok(Save::Saved);
         }
         crate::source_history::Preimage::finish_windows(&history, &directory, preimage_identity)?;
-        self.acknowledge_saved(None)?;
+        self.acknowledge_saved(None, true)?;
         let _ = crate::source_history::prune(self.journal.parent().unwrap());
         Ok(Save::Saved)
     }
@@ -1929,12 +2139,16 @@ mod tests {
         fs::rename(&state, &moved).unwrap();
         fs::create_dir(&state).unwrap();
 
-        assert!(FileEditor::claim_idle_for_archive(&note, &state)
-            .unwrap()
-            .is_some());
-        assert!(FileEditor::claim_idle_for_retype(&note, &recovery)
-            .unwrap()
-            .is_none());
+        assert!(
+            FileEditor::claim_idle_for_archive(&note, &state)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            FileEditor::claim_idle_for_retype(&note, &recovery)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             FileEditor::unsaved_draft_text(&note, &moved)
                 .unwrap()
@@ -2134,10 +2348,12 @@ mod tests {
                 .path();
             assert_eq!(fs::metadata(&archived).unwrap().ino(), original_inode);
             assert_eq!(fs::read_to_string(archived).unwrap(), "base");
-            assert!(fs::read_dir(&folder)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with(".okilum-save-")));
+            assert!(
+                fs::read_dir(&folder)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(".okilum-save-"))
+            );
             let draft: Draft = serde_json::from_slice(&fs::read(&editor.journal).unwrap()).unwrap();
             assert_eq!(draft.text, "mine");
             assert_eq!(draft.base, "base");
@@ -2261,11 +2477,10 @@ mod tests {
             Save::Conflict
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "race");
-        assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".okilum-save-")
-            && fs::read(e.path()).unwrap() == b"last"));
+        assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with(".okilum-save-")
+                && fs::read(e.path()).unwrap() == b"last"
+        }));
     }
     #[test]
     fn stale_background_writes_cannot_replace_newer_or_saved_drafts() {
@@ -2651,10 +2866,12 @@ mod windows_editor_tests {
         assert!(!reopened.has_pending_revision());
         assert_eq!(reopened.text(), "proposed שלום\r\n");
         let listing = crate::source_history::list(&state, &root).unwrap();
-        assert!(listing
-            .versions
-            .iter()
-            .any(|v| v.text == "base\r\n" && v.protected));
+        assert!(
+            listing
+                .versions
+                .iter()
+                .any(|v| v.text == "base\r\n" && v.protected)
+        );
     }
     #[test]
     fn windows_editor_acknowledged_journal_keeps_a_new_disk_revision() {
@@ -2699,11 +2916,13 @@ mod windows_editor_tests {
         let recovered = FileEditor::open(&note, &state).unwrap();
         assert_eq!(recovered.text(), "my draft\r\n");
         assert!(recovered.dirty());
-        assert!(crate::source_history::list(&state, &root)
-            .unwrap()
-            .versions
-            .iter()
-            .any(|v| v.text == "base\r\n" && v.protected));
+        assert!(
+            crate::source_history::list(&state, &root)
+                .unwrap()
+                .versions
+                .iter()
+                .any(|v| v.text == "base\r\n" && v.protected)
+        );
     }
 
     #[test]
@@ -2737,15 +2956,19 @@ mod windows_editor_tests {
         assert_eq!(recovered.text(), "mine");
         assert!(recovered.dirty());
         let history = crate::source_history::list(&state, &root).unwrap();
-        assert!(history
-            .versions
-            .iter()
-            .any(|v| v.text == "base" && v.protected));
-        assert!(fs::read_dir(&root).unwrap().any(|e| e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".raced")));
+        assert!(
+            history
+                .versions
+                .iter()
+                .any(|v| v.text == "base" && v.protected)
+        );
+        assert!(
+            fs::read_dir(&root).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".raced"))
+        );
     }
 }
 
@@ -2826,9 +3049,11 @@ mod network_save_tests {
                     })
                     .collect();
                 assert_eq!(artifacts.len(), if unknown_before_publish { 2 } else { 1 });
-                assert!(artifacts
-                    .iter()
-                    .any(|p| fs::read(p).unwrap() == b"base\r\n"));
+                assert!(
+                    artifacts
+                        .iter()
+                        .any(|p| fs::read(p).unwrap() == b"base\r\n")
+                );
                 drop(editor);
                 assert!(draft.text != draft.base);
             });
@@ -3052,9 +3277,11 @@ mod network_save_tests {
                     .unwrap();
                 assert_eq!(inspection.state(), InterruptedSaveState::SourceMissing);
                 assert_eq!(inspection.original_bytes(), before);
-                assert!(fs::read_dir(&root)
-                    .unwrap()
-                    .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"mine\r\n"));
+                assert!(
+                    fs::read_dir(&root)
+                        .unwrap()
+                        .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"mine\r\n")
+                );
                 inspection.restore_missing_source().unwrap();
                 assert_eq!(fs::read(&note).unwrap(), before);
                 drop(inspection);
@@ -3137,11 +3364,12 @@ mod network_save_tests {
     fn assert_unpublished(editor: &FileEditor, root: &Path, note: &Path) {
         assert_eq!(fs::read(note).unwrap(), b"base");
         assert_eq!(fs::metadata(note).unwrap().nlink(), 1);
-        assert!(fs::read_dir(root).unwrap().all(|e| !e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".okilum-save-")));
+        assert!(fs::read_dir(root).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".okilum-save-")
+        }));
         assert_eq!(editor.text(), "mine");
         assert!(editor.dirty());
         FileEditor::open(note, &root.join("reopen-state")).unwrap();
@@ -3267,11 +3495,12 @@ mod network_save_tests {
                     } else {
                         assert_eq!(result.unwrap(), Save::Conflict);
                         assert!(!note.exists());
-                        assert!(fs::read_dir(root.path()).unwrap().all(|e| !e
-                            .unwrap()
-                            .file_name()
-                            .to_string_lossy()
-                            .starts_with(".okilum-save-")));
+                        assert!(fs::read_dir(root.path()).unwrap().all(|e| {
+                            !e.unwrap()
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".okilum-save-")
+                        }));
                     }
                     assert_eq!(editor.text(), "mine");
                     assert!(editor.dirty());
@@ -3298,11 +3527,12 @@ mod network_save_tests {
                 assert_eq!(outcome, Save::Conflict);
                 assert_eq!(fs::read(&note).unwrap(), b"external");
                 assert_eq!(editor.text(), "mine");
-                assert!(fs::read_dir(root.path()).unwrap().all(|e| !e
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".okilum-save-")));
+                assert!(fs::read_dir(root.path()).unwrap().all(|e| {
+                    !e.unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".okilum-save-")
+                }));
             });
         }
     }
@@ -3517,9 +3747,11 @@ mod persistence_order_tests {
         assert_eq!(fs::read(&path).unwrap(), "\u{feff}base\r\n".as_bytes());
         drop(older);
         drop(editor);
-        assert!(!FileEditor::open(&path, &state)
-            .unwrap()
-            .has_pending_revision());
+        assert!(
+            !FileEditor::open(&path, &state)
+                .unwrap()
+                .has_pending_revision()
+        );
     }
 
     #[test]
@@ -3730,10 +3962,12 @@ mod local_writer_review_tests {
         let hold = vault.begin_drain("promoted-root").unwrap();
         editor.queue_text("held draft".into());
         assert!(editor.save().is_err());
-        assert!(okilum_write_authority::Authority::for_root(&sibling)
-            .unwrap()
-            .admit()
-            .is_err());
+        assert!(
+            okilum_write_authority::Authority::for_root(&sibling)
+                .unwrap()
+                .admit()
+                .is_err()
+        );
         let token = hold.token().clone();
         hold.release(&token).unwrap();
         assert_eq!(editor.save().unwrap(), Save::Saved);
@@ -3890,7 +4124,7 @@ mod deferred_open_tests {
             Foundation::LocalFree,
             Security::{
                 Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
             },
         };
         fn set_dacl(path: &Path, sddl: &str) {
@@ -3955,6 +4189,49 @@ mod deferred_open_tests {
         assert!(
             FileEditor::open_deferred(&path, &state).is_ok(),
             "positive control"
+        );
+    }
+}
+
+#[cfg(test)]
+mod link_publication_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    #[test]
+    fn windows_symlink_bind_hook_refuses_a_retarget_before_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("Real.md");
+        let other = root.join("Other.md");
+        fs::write(&real, "original\n").unwrap();
+        fs::write(&other, "original\n").unwrap();
+        let link = root.join("Linked.md");
+        symlink(&real, &link).unwrap();
+        let state = temp.path().join("state");
+        let mut editor = FileEditor::open_in_vault(&root, &link, &state).unwrap();
+        editor.set_text("should not publish\n".into()).unwrap();
+        let error = editor
+            .save_before_exchange(|| {
+                fs::remove_file(&link).unwrap();
+                symlink(&other, &link).unwrap();
+            })
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(crate::note_symlink::LINK_TARGET_CHANGED),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "original\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "original\n");
+        assert_eq!(editor.text(), "should not publish\n");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 }

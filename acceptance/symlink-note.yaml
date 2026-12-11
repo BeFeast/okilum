@@ -1,4 +1,4 @@
-# A vault symlink opens as the link identity, read-only, with target bytes shown.
+# A vault symlink opens as the link, and an edit is saved through to the target.
 appearance: light
 open: Linked.md
 note: |
@@ -23,19 +23,14 @@ steps:
     text: Linked
   - id: linked-note
     text: linked fox
-  - id: read-only-notice
-    region: [720, 620, 620, 140]
-    text: read-only
   - id: attempt-edit
     keys: [e]
     mods: [ctrl]
     wait: 0.4
-  - id: type-attempt
+  - id: type-and-save
     keys: [End, Return, e, d, i, t, e, d]
-    wait: 0.5
+    wait: 2.5
     vault_text_contains:
-      Real.md: target sentence
-    vault_text_excludes:
       Real.md: edited
     vault_symlink:
       Linked.md: still

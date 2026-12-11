@@ -3,7 +3,7 @@
 use super::{Change, Plan, Target};
 use crate::file_editor::{FileEditor, Save};
 use crate::tasks::{Index, Task};
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
 /// An in-process Undo capability issued only after a successful save. The
@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub struct Receipt {
     root: PathBuf,
     plan: Plan,
+    /// Set when the edit was published through a vault file symlink.
+    link: Option<crate::note_symlink::LinkPublication>,
 }
 impl Receipt {
     pub fn path(&self) -> &str {
@@ -27,6 +29,11 @@ impl Receipt {
             "Undo belongs to a different vault"
         );
         let mut editor = open_for_task(&self.root, &self.plan.path, drafts)?;
+        if let Some(expected) = &self.link {
+            editor.ensure_link_publication(expected)?;
+        } else if editor.link_publication().is_some() {
+            bail!(crate::note_symlink::LINK_TARGET_CHANGED);
+        }
         let before = self
             .plan
             .undo_source(editor.text())
@@ -83,21 +90,30 @@ fn commit_plan(root: PathBuf, editor: &mut FileEditor, plan: Plan) -> Result<Opt
     let _admission = okilum_write_authority::operation(&root)?;
     editor.set_text(plan.after.clone())?;
     save(editor)?;
-    Ok(Some(Receipt { root, plan }))
+    Ok(Some(Receipt {
+        root,
+        plan,
+        link: editor.link_publication(),
+    }))
 }
 fn open_for_task(root: &Path, relative: &str, drafts: &Path) -> Result<FileEditor> {
-    crate::note_symlink::refuse_vault_symlink_write(root, Path::new(relative))?;
     let path = bound_path(root, relative)?;
-    let editor = open_clean(&path, drafts)?;
+    // Open through the vault so a symlink leaf is bound instead of resolved.
+    let editor = FileEditor::open_in_vault(root, &path, drafts)?;
     ensure!(
         !editor.dirty(),
         "This note has unsaved edits. Open its source before changing tasks."
     );
+    if editor.link_publication().is_none() {
+        ensure!(
+            editor.path() == path,
+            "The task source location changed while opening it"
+        );
+    }
     Ok(editor)
 }
+#[cfg(all(test, unix))]
 fn open_clean(path: &Path, drafts: &Path) -> Result<FileEditor> {
-    // Opening owns the editor lock before inspecting any retained draft. Never
-    // adopt another editor's dirty recovery text as the dashboard's source.
     let editor = FileEditor::open(path, drafts)?;
     ensure!(
         editor.path() == path,
@@ -115,7 +131,6 @@ fn save(editor: &mut FileEditor) -> Result<()> {
 }
 fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
     okilum_write_authority::Authority::for_root(root)?;
-    crate::note_symlink::refuse_vault_symlink_write(root, Path::new(relative))?;
     crate::note_symlink::editable_leaf(
         root,
         relative,
@@ -221,14 +236,16 @@ mod tests {
         let mut fabricated = task.clone();
         fabricated.line += 1;
         assert!(apply_indexed(&root, &drafts, &index, &fabricated, Change::Checked(true)).is_err());
-        assert!(apply_indexed(
-            &root,
-            &drafts,
-            &Index::default(),
-            &task,
-            Change::Checked(true)
-        )
-        .is_err());
+        assert!(
+            apply_indexed(
+                &root,
+                &drafts,
+                &Index::default(),
+                &task,
+                Change::Checked(true)
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
         let external = text + "\r\nExternal prose\r\n";
         std::fs::write(root.join("a.md"), &external).unwrap();
@@ -312,18 +329,22 @@ mod tests {
         .unwrap();
         let changed = std::fs::read_to_string(root.join("a.md")).unwrap();
         assert_eq!(changed, text.replace("⏳ 2026-10-07", "⏳ 2026-10-09"));
-        assert!(drafts
-            .join("source-history")
-            .read_dir()
-            .unwrap()
-            .next()
-            .is_some());
+        assert!(
+            drafts
+                .join("source-history")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_some()
+        );
         receipt.undo(&root, &drafts).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
         assert!(receipt.undo(&root, &drafts).is_err());
-        assert!(apply(&root, &drafts, &target, Change::Checked(false))
-            .unwrap()
-            .is_none());
+        assert!(
+            apply(&root, &drafts, &target, Change::Checked(false))
+                .unwrap()
+                .is_none()
+        );
     }
     #[test]
     fn active_editor_dirty_recovery_and_external_revision_refuse_without_overwrite() {
@@ -458,17 +479,19 @@ mod tests {
             let mut index = Index::default();
             index.replace(name, original);
             for task in index.note_tasks(name) {
-                assert!(apply_indexed(
-                    &root,
-                    &drafts,
-                    &index,
-                    &task,
-                    Change::CheckWithDone {
-                        checked: true,
-                        done,
-                    },
-                )
-                .is_err());
+                assert!(
+                    apply_indexed(
+                        &root,
+                        &drafts,
+                        &index,
+                        &task,
+                        Change::CheckWithDone {
+                            checked: true,
+                            done,
+                        },
+                    )
+                    .is_err()
+                );
             }
             assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
         }
@@ -530,16 +553,18 @@ mod tests {
         std::fs::write(&bad_reopen_file, bad_reopen_source).unwrap();
         let bad_reopen_target =
             Target::capture("legacy-bad-reopen.md", bad_reopen_source, 1).unwrap();
-        assert!(apply(
-            &root,
-            &drafts,
-            &bad_reopen_target,
-            Change::CheckWithDone {
-                checked: false,
-                done,
-            },
-        )
-        .is_err());
+        assert!(
+            apply(
+                &root,
+                &drafts,
+                &bad_reopen_target,
+                Change::CheckWithDone {
+                    checked: false,
+                    done,
+                },
+            )
+            .is_err()
+        );
         assert_eq!(
             std::fs::read(&bad_reopen_file).unwrap(),
             bad_reopen_source.as_bytes()
@@ -558,5 +583,50 @@ mod tests {
             assert!(Target::capture(name, source, line).is_err());
             assert_eq!(std::fs::read(&file).unwrap(), source.as_bytes());
         }
+    }
+
+    #[test]
+    fn windows_symlink_bind_task_undo_stays_on_the_bound_target() {
+        let (_temp, root, drafts, text) = fixture();
+        let link = root.join("Linked.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("a.md"), &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(root.join("a.md"), &link).unwrap();
+        let mut index = Index::default();
+        index.replace("Linked.md", &text);
+        let task = index
+            .query(&crate::tasks::Query::parse(
+                "",
+                time::macros::date!(2026 - 10 - 07),
+            ))
+            .remove(0);
+        let receipt = apply_indexed(&root, &drafts, &index, &task, Change::Checked(true))
+            .unwrap()
+            .unwrap();
+        let edited = text.replacen("[ ]", "[x]", 1);
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), edited);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        receipt.undo(&root, &drafts).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
+
+        let receipt = apply_indexed(&root, &drafts, &index, &task, Change::Checked(true))
+            .unwrap()
+            .unwrap();
+        let other = root.join("Other.md");
+        std::fs::write(&other, &edited).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&other, &link).unwrap();
+        assert!(receipt.undo(&root, &drafts).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), edited);
     }
 }

@@ -1227,7 +1227,7 @@ pub mod write {
     use super::{Plan, Target};
     use crate::file_editor::{FileEditor, Save};
     use crate::records::FieldSchema;
-    use anyhow::{bail, ensure, Result};
+    use anyhow::{Result, bail, ensure};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1236,6 +1236,8 @@ pub mod write {
     pub struct Receipt {
         root: PathBuf,
         plan: Plan,
+        /// Set when the edit was published through a vault file symlink.
+        link: Option<crate::note_symlink::LinkPublication>,
     }
 
     impl Receipt {
@@ -1252,8 +1254,12 @@ pub mod write {
                 root.canonicalize()? == self.root,
                 "Undo belongs to a different vault"
             );
-            let path = bound_path(&self.root, &self.plan.path)?;
-            let mut editor = open_clean(&path, drafts)?;
+            let mut editor = open_for_property(&self.root, &self.plan.path, drafts)?;
+            if let Some(expected) = &self.link {
+                editor.ensure_link_publication(expected)?;
+            } else if editor.link_publication().is_some() {
+                bail!(crate::note_symlink::LINK_TARGET_CHANGED);
+            }
             let before = self
                 .plan
                 .undo_source(editor.text())
@@ -1276,8 +1282,7 @@ pub mod write {
     ) -> Result<Option<Receipt>> {
         let root = root.canonicalize()?;
         okilum_write_authority::Authority::for_root(&root)?;
-        let path = bound_path(&root, target.path())?;
-        let mut editor = open_clean(&path, drafts)?;
+        let mut editor = open_for_property(&root, target.path(), drafts)?;
         let plan = target
             .plan(editor.text(), schema, field, value)
             .map_err(anyhow::Error::msg)?;
@@ -1291,19 +1296,26 @@ pub mod write {
         let _admission = okilum_write_authority::operation(&root)?;
         editor.set_text(plan.after.clone())?;
         save(editor)?;
-        Ok(Some(Receipt { root, plan }))
+        Ok(Some(Receipt {
+            root,
+            plan,
+            link: editor.link_publication(),
+        }))
     }
 
-    fn open_clean(path: &Path, drafts: &Path) -> Result<FileEditor> {
-        let editor = FileEditor::open(path, drafts)?;
-        ensure!(
-            editor.path() == path,
-            "The note location changed while opening it"
-        );
+    fn open_for_property(root: &Path, relative: &str, drafts: &Path) -> Result<FileEditor> {
+        let path = bound_path(root, relative)?;
+        let editor = FileEditor::open_in_vault(root, &path, drafts)?;
         ensure!(
             !editor.dirty(),
             "This note has unsaved edits. Open its source before changing properties."
         );
+        if editor.link_publication().is_none() {
+            ensure!(
+                editor.path() == path,
+                "The note location changed while opening it"
+            );
+        }
         Ok(editor)
     }
 
@@ -1320,7 +1332,6 @@ pub mod write {
 
     fn bound_path(root: &Path, relative: &str) -> Result<PathBuf> {
         okilum_write_authority::Authority::for_root(root)?;
-        crate::note_symlink::refuse_automated_write(root, relative)?;
         crate::note_symlink::editable_leaf(
             root,
             relative,
@@ -1906,5 +1917,52 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn windows_symlink_bind_property_undo_stays_on_the_bound_target() {
+        let schema = schema();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let drafts = temp.path().join("drafts");
+        std::fs::create_dir_all(root.join("state/dev/okilum")).unwrap();
+        let original =
+            "---\ntype: project\nkind: project\narea: Dev\nstatus: active\n---\n# Okilum\n";
+        let real = root.join("state/dev/okilum/index.md");
+        std::fs::write(&real, original).unwrap();
+        let link = root.join("state/dev/okilum/Linked.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+        let rel = "state/dev/okilum/Linked.md";
+        let target = Target::capture(rel, original).unwrap();
+        let receipt = write::apply(&root, &drafts, &schema, &target, "status", "parked")
+            .unwrap()
+            .unwrap();
+        let edited = original.replacen("status: active", "status: parked", 1);
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), edited);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        receipt.undo(&root, &drafts).unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), original);
+
+        let receipt = write::apply(&root, &drafts, &schema, &target, "status", "parked")
+            .unwrap()
+            .unwrap();
+        let other = root.join("state/dev/okilum/Other.md");
+        std::fs::write(&other, &edited).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&other, &link).unwrap();
+        assert!(receipt.undo(&root, &drafts).is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), edited);
     }
 }
