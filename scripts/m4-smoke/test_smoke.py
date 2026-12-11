@@ -199,7 +199,7 @@ class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
     STEP3_BREADCRUMB_OCR = (
         "Now / Tree\n"
         "= Tree • Now\n"
-        "state › dev › okilum › Okilum (бывшая Tessera)\n"
+        "state › dev › okilum › Okilum (project index)\n"
         "v III Properties"
     )
     STEP5A_PALETTE_OCR = (
@@ -210,7 +210,7 @@ class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
         "state/dev/okilum"
     )
     STEP6_PALETTE_HEADER_OCR = [{"text": "Search 9K", "x": 0.3, "y": 0.02, "w": 0.1, "h": 0.02}]
-    STEP8_POST_HEADER_OCR = [{"text": "• state › dev › okilum › Okilum (бывшая Tessera)"}]
+    STEP8_POST_HEADER_OCR = [{"text": "• state › dev › okilum › Okilum (project index)"}]
 
     def test_legacy_quick_open_detection_misses_search_palette(self) -> None:
         self.assertNotIn("quick open", self.STEP5A_PALETTE_OCR.casefold())
@@ -264,16 +264,16 @@ class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
         )
         self.assertEqual(
             header,
-            "state > dev > okilum > Okilum (бывшая Tessera)",
+            "state > dev > okilum > Okilum (project index)",
         )
         verdict = lib.evaluate_restored_header(
             "Search 9K",
-            "state > dev > okilum > Okilum (бывшая Tessera)",
+            "state > dev > okilum > Okilum (project index)",
         )
         self.assertFalse(verdict["ok"])
         verdict_ok = lib.evaluate_restored_header(
             header,
-            "state > dev > okilum > Okilum (бывшая Tessera)",
+            "state > dev > okilum > Okilum (project index)",
         )
         self.assertTrue(verdict_ok["ok"])
 
@@ -600,7 +600,7 @@ class TestRecordedFalseRedAudit(unittest.TestCase):
         )
 
     def test_header_names_note_from_recorded_headers(self) -> None:
-        target_header = [{"text": "• state › dev › okilum › Okilum (бывшая Tessera)"}]
+        target_header = [{"text": "• state › dev › okilum › Okilum (project index)"}]
         startup_header = [{"text": "Agent Contract — always-on rules (single source)"}]
         palette_over_header = [{"text": "state"}, {"text": "Search 9K"}]
         self.assertTrue(lib.header_names_note(target_header, self.TARGET))
@@ -633,7 +633,7 @@ class TestRecordedFalseRedAudit(unittest.TestCase):
             after_selection_px=42,
             tree_ocr_lines=["E Tree © Now", "• Open / Drafts", "= Vault Index", "› state"],
             expected_note=self.TARGET,
-            note_title="Okilum (бывшая Tessera)",
+            note_title="Okilum (project index)",
         )
         self.assertFalse(verdict["ok"])
 
