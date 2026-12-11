@@ -2167,8 +2167,9 @@ impl Reader {
                 }
             }))
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                if this.pane.hover_preview.is_active()
-                    && !this.pane.hover_preview.contains(event.position)
+                if this.pane.link_card.is_active()
+                    || this.pane.hover_preview.is_active()
+                        && !this.pane.hover_preview.contains(event.position)
                 {
                     this.clear_hover(cx);
                 }

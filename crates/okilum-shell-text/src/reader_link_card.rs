@@ -1,14 +1,13 @@
 //! Custom-drawn Reader link hover cards (#3806). Metadata comes from prepared
 //! link state only; painting never reads from disk.
 use crate::{prelude::*, prepared_links::external_tooltip};
-use gpui_base::POPUP_PRIORITY;
-use gpui_component::Icon;
+use gpui_base::{ElementExt as _, POPUP_PRIORITY};
 use okilum_core::document_links::{self, prepared::LinkState};
 use okilum_shell_kit::{brand, lucide, recent_hover};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
-pub const SHOW_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
-const CARD_HEIGHT: f32 = 72.;
+const SHOW_DELAY: Duration = Duration::from_millis(150);
+const LEAVE_DELAY: Duration = Duration::from_millis(300);
 const CARD_MAX_WIDTH: f32 = 340.;
 const MARGIN: f32 = 8.;
 
@@ -18,17 +17,21 @@ pub struct Model {
     pub title: SharedString,
     pub location: Option<SharedString>,
     pub detail: Option<SharedString>,
-    pub action: SharedString,
+    pub action: Option<&'static str>,
+    copy: String,
+    copy_label: &'static str,
     icon: SharedString,
 }
 
 #[derive(Default)]
 pub struct Hover {
-    pub url: Option<String>,
-    pub position: Point<Pixels>,
-    pub over: bool,
-    pub visible: bool,
-    pub generation: u64,
+    url: Option<String>,
+    position: Point<Pixels>,
+    over_link: bool,
+    over_card: bool,
+    visible: bool,
+    copied: bool,
+    timer: Option<Task<()>>,
 }
 
 impl Hover {
@@ -37,35 +40,123 @@ impl Hover {
     }
 
     pub fn is_active(&self) -> bool {
-        self.visible && self.url.is_some()
+        self.url.is_some()
     }
 
-    pub fn track(&mut self, url: &str, position: Point<Pixels>, active: bool) {
-        if active {
-            self.url = Some(url.to_owned());
-            self.position = position;
-            self.over = true;
-        } else if self.url.as_deref() == Some(url) {
+    pub fn track<T: 'static>(
+        &mut self,
+        url: &str,
+        position: Point<Pixels>,
+        active: bool,
+        cx: &mut Context<T>,
+        card: fn(&mut T) -> &mut Self,
+    ) {
+        if !active {
+            if self.url.as_deref() == Some(url) && self.over_link {
+                self.over_link = false;
+                self.leave(cx, card);
+            }
+            return;
+        }
+        if self.url.as_deref() != Some(url) {
+            *self = Self {
+                url: Some(url.to_owned()),
+                position,
+                over_link: true,
+                ..Default::default()
+            };
+            self.schedule(true, SHOW_DELAY, cx, card);
+            cx.notify();
+        } else {
+            self.over_link = true;
+            if self.visible {
+                self.timer = None;
+            } else {
+                self.position = position;
+            }
+        }
+    }
+
+    fn leave<T: 'static>(&mut self, cx: &mut Context<T>, card: fn(&mut T) -> &mut Self) {
+        if self.over_link || self.over_card {
+            return;
+        }
+        if self.visible {
+            self.schedule(false, LEAVE_DELAY, cx, card);
+        } else {
             self.clear();
         }
     }
 
-    pub fn overlay(
+    fn schedule<T: 'static>(
+        &mut self,
+        visible: bool,
+        delay: Duration,
+        cx: &mut Context<T>,
+        card: fn(&mut T) -> &mut Self,
+    ) {
+        self.timer = Some(cx.spawn(async move |owner, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = owner.update(cx, |owner, cx| {
+                let hover = card(owner);
+                hover.visible = visible;
+                if !visible {
+                    hover.url = None;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn overlay<T: 'static>(
         &self,
-        states: &Arc<BTreeMap<String, LinkState>>,
+        states: &BTreeMap<String, LinkState>,
+        vault_root: &Path,
         window: &Window,
-        _cx: &App,
+        cx: &Context<T>,
+        card: fn(&mut T) -> &mut Self,
+        open: fn(&WeakEntity<T>, &str, &mut Window, &mut App),
     ) -> Option<AnyElement> {
-        if !self.visible {
-            return None;
-        }
-        let url = self.url.as_ref()?;
-        let model = model(url, states.as_ref())?;
+        let url = self.url.as_ref().filter(|_| self.visible)?.clone();
+        let model = model(&url, states, vault_root)?;
         let pointer = self.position;
         let line = window.text_style().line_height_in_pixels(window.rem_size());
+        let copied = self.copied;
+        let owner = cx.entity().downgrade();
+        let hover = cx.listener(move |owner, active: &bool, _, cx| {
+            let hover = card(owner);
+            hover.over_card = *active;
+            if *active {
+                hover.timer = None;
+            } else {
+                hover.leave(cx, card);
+            }
+        });
+        let copy = cx.listener(move |owner, _: &ClickEvent, _, cx| {
+            card(owner).copied = true;
+            cx.notify();
+        });
         Some(
             canvas(
-                move |_, window, cx| paint(&model, pointer, line, window, cx),
+                move |_, window, cx| {
+                    paint(
+                        &model,
+                        pointer,
+                        line,
+                        copied,
+                        hover,
+                        copy,
+                        move |window, cx| {
+                            let _ = owner.update(cx, |owner, cx| {
+                                card(owner).clear();
+                                cx.notify();
+                            });
+                            open(&owner, &url, window, cx);
+                        },
+                        window,
+                        cx,
+                    )
+                },
                 |_, _, _, _| {},
             )
             .absolute()
@@ -88,7 +179,7 @@ pub fn wants_card(url: &str, states: &BTreeMap<String, LinkState>) -> bool {
     })
 }
 
-pub fn model(url: &str, states: &BTreeMap<String, LinkState>) -> Option<Model> {
+fn model(url: &str, states: &BTreeMap<String, LinkState>, vault_root: &Path) -> Option<Model> {
     if let Some(tooltip) = external_tooltip(url) {
         let (host, address) = tooltip.split_once('\n').unwrap_or((&tooltip, ""));
         return Some(Model {
@@ -96,7 +187,9 @@ pub fn model(url: &str, states: &BTreeMap<String, LinkState>) -> Option<Model> {
             title: host.into(),
             location: None,
             detail: (!address.is_empty()).then(|| address.into()),
-            action: "Click to open".into(),
+            action: Some("Open link"),
+            copy: url.to_owned(),
+            copy_label: "Copy URL",
             icon: lucide::asset_path("globe").into(),
         });
     }
@@ -105,16 +198,18 @@ pub fn model(url: &str, states: &BTreeMap<String, LinkState>) -> Option<Model> {
     let action_url = state.action_url.as_deref()?;
     if let Some(path) = action_url.strip_prefix("okilum://missing-file/") {
         let path = document_links::decode(path);
-        let name = Path::new(&path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&path);
+        let path = PathBuf::from(path);
+        let root = okilum_core::vault::plain_path(vault_root);
+        let display = path.strip_prefix(root).unwrap_or(&path);
+        let name = display.file_name().unwrap_or(display.as_os_str());
         return Some(Model {
             kind_chip: "FILE".into(),
             title: "File not found".into(),
-            location: parent_location(&path),
-            detail: Some(name.into()),
-            action: SharedString::default(),
+            location: display.parent().and_then(path_location),
+            detail: Some(name.to_string_lossy().into_owned().into()),
+            action: None,
+            copy: path.to_string_lossy().into_owned(),
+            copy_label: "Copy path",
             icon: lucide::asset_path("file-x").into(),
         });
     }
@@ -133,26 +228,29 @@ pub fn model(url: &str, states: &BTreeMap<String, LinkState>) -> Option<Model> {
         .and_then(|e| e.to_str())
         .map(str::to_uppercase);
     let chip = extension.unwrap_or_else(|| "FILE".into());
-    let action = match state.reason.as_str() {
-        "Open file" => "Click to open",
-        _ => "Click to preview",
+    let action = if action_url.starts_with("okilum://outside-file/") {
+        "File options"
+    } else {
+        "Preview file"
     };
     Some(Model {
         kind_chip: chip.into(),
         title: name.into(),
         location: parent_location(&rel),
         detail: state.file_bytes.map(size_label),
-        action: action.into(),
+        action: Some(action),
         icon: icon_for_extension(path.extension().and_then(|e| e.to_str())),
+        copy: rel,
+        copy_label: "Copy path",
     })
 }
 
 fn parent_location(path: &str) -> Option<SharedString> {
-    Path::new(path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .and_then(|p| p.to_str())
-        .map(SharedString::from)
+    Path::new(path).parent().and_then(path_location)
+}
+
+fn path_location(path: &Path) -> Option<SharedString> {
+    (!path.as_os_str().is_empty()).then(|| okilum_core::vault::note_path(path).into())
 }
 
 fn size_label(bytes: u64) -> SharedString {
@@ -178,91 +276,132 @@ fn icon_for_extension(ext: Option<&str>) -> SharedString {
     lucide::asset_path(name).into()
 }
 
-fn paint(model: &Model, pointer: Point<Pixels>, line: Pixels, window: &mut Window, cx: &mut App) {
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    model: &Model,
+    pointer: Point<Pixels>,
+    line: Pixels,
+    copied: bool,
+    hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    open: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let margin = window.client_inset().unwrap_or_default() + px(MARGIN);
+    let viewport = window.viewport_size();
+    let width = px(CARD_MAX_WIDTH).min(viewport.width - margin * 2.);
+    let padding = px(10.);
+    let icon_size = px(36.);
+    let caption_size = px(12.);
+    let border = px(1.);
+    let text_width = width - padding * 3. - icon_size - border * 2.;
+    if text_width <= px(0.) {
+        return;
+    }
+
     let palette = brand::palette(cx);
     let theme = cx.theme();
-    let muted = theme.muted_foreground;
-    let icon = Icon::default().path(model.icon.clone());
     let chip_bg = brand::reader_palette(cx)
         .code_language
         .and_then(|b| b.background)
         .unwrap_or(palette.surface_raised);
-    let card = h_flex()
+    let caption = |value: SharedString| {
+        div()
+            .truncate()
+            .text_size(caption_size)
+            .line_height(px(16.))
+            .text_color(theme.muted_foreground)
+            .child(value)
+    };
+    let copy_value = model.copy.clone();
+    let button = |id, label| Button::new(id).xsmall().ghost().label(label);
+    let card = v_flex()
         .id("reader-link-hover-card")
         .debug_selector(|| "reader-link-hover-card".into())
-        .items_center()
-        .gap_2()
-        .h(px(CARD_HEIGHT))
-        .max_w(px(CARD_MAX_WIDTH))
-        .px_2()
-        .py_1()
+        .occlude()
+        .on_prepaint(gpui_base::GlobalState::record_native_overlay)
+        .on_hover(hover)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .w(width)
+        .p(padding)
+        .gap_1()
         .rounded(px(8.))
-        .border_1()
+        .border(border)
         .border_color(palette.border)
         .bg(palette.surface)
         .shadow_md()
         .child(
             h_flex()
-                .flex_none()
-                .justify_center()
-                .items_center()
-                .size(px(48.))
-                .rounded(px(6.))
-                .bg(chip_bg)
-                .child(icon.with_size(px(24.)).text_color(theme.foreground)),
+                .items_start()
+                .gap(padding)
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .justify_center()
+                        .items_center()
+                        .size(icon_size)
+                        .rounded(px(6.))
+                        .bg(chip_bg)
+                        .child(
+                            Icon::default()
+                                .path(model.icon.clone())
+                                .with_size(px(20.))
+                                .text_color(theme.foreground),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(15.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text)
+                                .child(model.title.clone()),
+                        )
+                        .child(caption(model.kind_chip.clone()).font_weight(FontWeight::MEDIUM))
+                        .children(model.location.clone().map(caption))
+                        .children(model.detail.as_ref().map(|detail| {
+                            caption(
+                                recent_hover::middle_ellipsis(
+                                    detail,
+                                    text_width,
+                                    caption_size,
+                                    window,
+                                )
+                                .into(),
+                            )
+                        })),
+                ),
         )
         .child(
-            v_flex()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .debug_selector(|| "reader-link-hover-title".into())
-                        .truncate()
-                        .text_size(px(15.))
-                        .line_height(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text)
-                        .child(model.title.clone()),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "reader-link-hover-kind".into())
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(muted)
-                        .child(model.kind_chip.clone()),
-                )
-                .children(model.location.as_ref().map(|path| {
-                    div()
-                        .debug_selector(|| "reader-link-hover-location".into())
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(muted)
-                        .child(path.clone())
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .children(model.action.map(|label| {
+                    button("reader-link-open", label).on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        open(window, cx);
+                    })
                 }))
-                .children(model.detail.as_ref().map(|detail| {
-                    div()
-                        .debug_selector(|| "reader-link-hover-detail".into())
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(muted)
-                        .child(detail.clone())
-                }))
-                .when(!model.action.is_empty(), |column| {
-                    column.child(
-                        div()
-                            .debug_selector(|| "reader-link-hover-action".into())
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child(model.action.clone()),
+                .child(
+                    button(
+                        "reader-link-copy",
+                        if copied { "Copied" } else { model.copy_label },
                     )
-                }),
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+                        copy(event, window, cx);
+                    }),
+                ),
         );
     let mut element = card.into_any_element();
-    let margin = window.client_inset().unwrap_or(px(0.)) + px(MARGIN);
-    let viewport = window.viewport_size();
-    let width = px(CARD_MAX_WIDTH).min(viewport.width - margin * 2.);
     let measured = element.layout_as_root(
         size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
         window,
@@ -275,8 +414,9 @@ fn paint(model: &Model, pointer: Point<Pixels>, line: Pixels, window: &mut Windo
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use document_links::prepared::{LinkState, LinkStatus};
+    use super::{model, wants_card};
+    use okilum_core::document_links::prepared::{LinkState, LinkStatus};
+    use std::{collections::BTreeMap, path::Path};
 
     #[test]
     fn model_for_attachment_includes_size_and_action() {
@@ -291,11 +431,12 @@ mod tests {
                 file_bytes: Some(1250),
             },
         )]);
-        let card = model(url, &states).unwrap();
+        let card = model(url, &states, Path::new("vault")).unwrap();
         assert_eq!(card.title.as_ref(), "chime.wav");
         assert_eq!(card.location.as_deref(), Some("assets"));
         assert_eq!(card.detail.as_deref(), Some("1.2 KB"));
-        assert_eq!(card.action.as_ref(), "Click to preview");
+        assert_eq!(card.action, Some("Preview file"));
+        assert_eq!(card.copy, "assets/chime.wav");
         assert_eq!(card.kind_chip.as_ref(), "WAV");
     }
 

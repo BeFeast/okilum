@@ -213,7 +213,7 @@ impl Reader {
     ) {
         if !active {
             self.leave_hover(url, cx);
-            self.hover_link_card(url, false, position, window, cx);
+            self.track_link_card(url, false, position, cx);
             return;
         }
         if self.quick_open.open || self.pane.editing.is_some() || self.file_menu.is_some() {
@@ -239,54 +239,40 @@ impl Reader {
             self.pane.hover_preview.missing = true;
             return;
         }
-        self.hover_link_card(url, active, position, window, cx);
+        self.track_link_card(url, active, position, cx);
     }
 
-    fn hover_link_card(
+    fn track_link_card(
         &mut self,
         url: &str,
         active: bool,
         position: Point<Pixels>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let states = &*self.pane.prepared_links;
-        if !okilum_shell_text::reader_link_card::wants_card(url, states) {
-            if !active {
-                self.pane.link_card.track(url, position, false);
-            }
-            return;
+        if !active
+            || okilum_shell_text::reader_link_card::wants_card(url, &self.pane.prepared_links)
+        {
+            self.pane
+                .link_card
+                .track(url, position, active, cx, |reader| {
+                    &mut reader.pane.link_card
+                });
         }
-        if !active {
-            self.pane.link_card.track(url, position, false);
-            cx.notify();
-            return;
-        }
-        if self.pane.link_card.url.as_deref() == Some(url) && self.pane.link_card.over {
-            self.pane.link_card.position = position;
-            return;
-        }
-        self.pane.link_card.generation = self.pane.link_card.generation.wrapping_add(1);
-        let generation = self.pane.link_card.generation;
-        self.pane.link_card.track(url, position, true);
-        self.pane.link_card.visible = false;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(okilum_shell_text::reader_link_card::SHOW_DELAY)
-                .await;
-            let _ = this.update_in_own_window(cx, |this, _, cx| {
-                if this.pane.link_card.generation == generation && this.pane.link_card.over {
-                    this.pane.link_card.visible = true;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
-    pub(super) fn render_link_card(&self, window: &Window, cx: &App) -> Option<AnyElement> {
-        self.pane.link_card.overlay(&self.pane.prepared_links, window, cx)
+    pub(super) fn render_link_card(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.pane.link_card.overlay(
+            &self.pane.prepared_links,
+            &self.vault_root,
+            window,
+            cx,
+            |reader| &mut reader.pane.link_card,
+            reader_link_navigation::handle_link,
+        )
     }
 
     pub(super) fn hover_note(

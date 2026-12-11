@@ -1772,6 +1772,8 @@ def run_app(args, scenario, output, result):
                                 rig.move_pointer(*step['hover'])
                             if 'hover_direct' in step:
                                 rig.move_pointer_direct(*step['hover_direct'])
+                            if step.get('click_at_pointer'):
+                                command('wlrctl', 'pointer', 'click', 'left', env=rig.env)
                             if 'type' in step:
                                 typed = step['type']
                                 if '{kibana_endpoint}' in typed:

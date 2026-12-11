@@ -253,7 +253,8 @@ fn card(
     };
     let theme = cx.theme();
     let muted = theme.muted_foreground;
-    let url = url.map(|url| middle_ellipsis(&url, width - px(PADDING * 2.), window));
+    let url =
+        url.map(|url| middle_ellipsis(&url, width - px(PADDING * 2.), px(CAPTION_SIZE), window));
     let mut frame = v_flex()
         .id("recent-hover-card")
         .debug_selector(|| "recent-hover-card".into())
@@ -356,14 +357,14 @@ fn placeholder(
         .into_any_element()
 }
 
-fn middle_ellipsis(url: &str, width: Pixels, window: &Window) -> String {
+pub fn middle_ellipsis(url: &str, width: Pixels, font_size: Pixels, window: &Window) -> String {
     let style = window.text_style();
     let measure = |text: &str| {
         window
             .text_system()
             .shape_line(
                 text.to_owned().into(),
-                px(CAPTION_SIZE),
+                font_size,
                 &[style.to_run(text.len())],
                 None,
             )
