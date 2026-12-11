@@ -166,6 +166,7 @@ impl Reader {
             sidebar_search_focus: cx.focus_handle(),
             recent_switcher: Default::default(),
             quick_open,
+            preview_escape: Default::default(),
             shortcut_sheet,
             zoom_hud: Default::default(),
             viewer_save_controls: Default::default(),
@@ -638,7 +639,7 @@ impl Reader {
         if log.is_some_and(|log| log.update(cx, |log, cx| log.dismiss_saving(window, cx))) {
             return;
         }
-        if self.pane.hover_preview.is_active() {
+        if self.preview_escape.dismiss(window, cx) || self.pane.hover_preview.is_active() {
             self.clear_hover(cx);
             return;
         }

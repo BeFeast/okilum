@@ -129,7 +129,7 @@ jobs:
             ${{ runner.temp }}/code-toolbar-native-app.log
             ${{ runner.temp }}/code-toolbar-native-receipt.json
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
       # A known app-probe failure must not hide independent Rust regressions.
       # The failed probe still fails the job; no threshold or reserve changes.
       - name: Exercise read-only data viewing and compiled negative controls
@@ -202,7 +202,7 @@ jobs:
             ${{ runner.temp }}/code-toolbar-native-app.log
             ${{ runner.temp }}/code-toolbar-native-receipt.json
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:
@@ -246,7 +246,7 @@ jobs:
           name: windows-atlas-upload-controls
           path: target/windows-atlas-upload-controls/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
 
 
   tree-budget:
@@ -321,14 +321,14 @@ jobs:
             ${{ runner.temp }}/code-toolbar-native-app.log
             ${{ runner.temp }}/code-toolbar-native-receipt.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         if: ${{ always() && runner.os == 'Windows' && steps.release_build.outcome == 'success' }}
         with:
           name: code-toolbar-release-windows-binary
           path: target/code-toolbar-release/release/okilum.exe
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.release_cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         with:

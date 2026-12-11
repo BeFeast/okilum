@@ -1,0 +1,33 @@
+# #3803: Export report writes an offline bundle under the Feedback folder.
+note: |
+  # Feedback export
+
+  Visible text for the acceptance Reader.
+appearance: light
+region: [300, 90, 800, 540]
+ready_text: Feedback export
+feedback_export: true
+state_files:
+  - path: reader-diagnostic.log
+    text: |
+      {"time":1,"phase":"verify","details":{"message":"synthetic diagnostic tail"}}
+steps:
+  - id: open-feedback
+    wait: 2
+    text: Open Feedback Folder
+    region: [200, 80, 1000, 820]
+  - id: describe-issue
+    click: [480, 220]
+    type: 'Offline export acceptance line'
+    wait: 0.5
+  - id: export-report
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 5
+    feedback_export:
+      files: [report.md, diagnostics.json, screenshot.png]
+      report_contains: Offline export acceptance line
+      diagnostics_log_contains: synthetic diagnostic tail
+  - id: draft-intact
+    text: Offline export acceptance line
+    region: [250, 170, 500, 180]

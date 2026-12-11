@@ -152,6 +152,132 @@ class TestDraftsOcrValidation(unittest.TestCase):
         self.assertIn("0 entries", verdict["reason"])
 
 
+class TestTreeSidebarVaultTops(unittest.TestCase):
+    # Recorded Apple Vision OCR (2026-12-11 M4 smoke 02-open-grove-files.png, x < 0.18).
+    GROVE_STEP2_OCR_LEFT = [
+        {"text": "m Projects v", "x": 0.15407, "y": 0.015, "w": 0.063953, "h": 0.016},
+        {"text": "Now / Tree", "x": 0.095921, "y": 0.02607, "w": 0.045077, "h": 0.01322},
+        {"text": "= Tree O Now", "x": 0.101744, "y": 0.061, "w": 0.072674, "h": 0.015253},
+        {"text": "• Open / Drafts", "x": 0.0625, "y": 0.095861, "w": 0.0625, "h": 0.013139},
+        {"text": "• Temporary draft deleted before r... now X", "x": 0.002907, "y": 0.122, "w": 0.177326, "h": 0.015255},
+        {"text": "• Untitled 2", "x": 0.002907, "y": 0.148, "w": 0.047965, "h": 0.015399},
+        {"text": "now X", "x": 0.149709, "y": 0.15, "w": 0.030523, "h": 0.01122},
+        {"text": "• Smoke draft note", "x": 0.002907, "y": 0.176, "w": 0.077035, "h": 0.014},
+        {"text": "now X", "x": 0.149709, "y": 0.178649, "w": 0.030523, "h": 0.011351},
+        {"text": "= Vault Index @", "x": 0.008721, "y": 0.209, "w": 0.071221, "h": 0.011044},
+        {"text": "› inbox", "x": 0.008721, "y": 0.237, "w": 0.034884, "h": 0.014},
+        {"text": "› knowledge", "x": 0.008721, "y": 0.265795, "w": 0.05814, "h": 0.015251},
+        {"text": "› log", "x": 0.007778, "y": 0.290643, "w": 0.026791, "h": 0.020433},
+        {"text": "› sources", "x": 0.008554, "y": 0.32341, "w": 0.043844, "h": 0.012821},
+        {"text": "› state", "x": 0.008721, "y": 0.350763, "w": 0.031977, "h": 0.011237},
+    ]
+    GROVE_TOP_LOW = frozenset({"inbox", "knowledge", "log", "sources", "state"})
+
+    def test_legacy_exact_match_fails_on_chevron_prefixed_rows(self) -> None:
+        legacy = any(
+            line.get("text", "").strip().lower() in self.GROVE_TOP_LOW
+            for line in self.GROVE_STEP2_OCR_LEFT
+            if float(line.get("x", 1.0)) < 0.18
+        )
+        self.assertFalse(legacy)
+
+    def test_tree_sidebar_has_vault_tops_accepts_vision_ocr_chevrons(self) -> None:
+        self.assertTrue(lib.tree_sidebar_has_vault_tops(self.GROVE_STEP2_OCR_LEFT, self.GROVE_TOP_LOW))
+        self.assertEqual(lib.normalize_sidebar_tree_label("› inbox"), "inbox")
+        self.assertEqual(lib.normalize_sidebar_tree_label("• Smoke draft note"), "smoke draft note")
+
+    def test_tree_sidebar_ignores_header_rows_without_vault_names(self) -> None:
+        header_only = [
+            {"text": "m Projects v", "x": 0.15407, "y": 0.015, "w": 0.06, "h": 0.016},
+            {"text": "= Vault Index @", "x": 0.008721, "y": 0.209, "w": 0.07, "h": 0.011},
+        ]
+        self.assertFalse(lib.tree_sidebar_has_vault_tops(header_only, self.GROVE_TOP_LOW))
+
+
+class TestNoteOpenAndQuickSwitcher(unittest.TestCase):
+    # Recorded from 2026-12-11 M4 smoke RED run (build 46002).
+    STEP3_BREADCRUMB_OCR = (
+        "Now / Tree\n"
+        "= Tree • Now\n"
+        "state › dev › okilum › Okilum (project index)\n"
+        "v III Properties"
+    )
+    STEP5A_PALETTE_OCR = (
+        "Search ⌘K\n"
+        "Search notes and files...\n"
+        "Projects\n"
+        "okilum\n"
+        "state/dev/okilum"
+    )
+    STEP6_PALETTE_HEADER_OCR = [{"text": "Search 9K", "x": 0.3, "y": 0.02, "w": 0.1, "h": 0.02}]
+    STEP8_POST_HEADER_OCR = [{"text": "• state › dev › okilum › Okilum (project index)"}]
+
+    def test_legacy_quick_open_detection_misses_search_palette(self) -> None:
+        self.assertNotIn("quick open", self.STEP5A_PALETTE_OCR.casefold())
+        self.assertFalse("quick open" in self.STEP5A_PALETTE_OCR.casefold())
+
+    def test_quick_switcher_palette_visible_on_recorded_title(self) -> None:
+        self.assertTrue(lib.quick_switcher_palette_visible(self.STEP5A_PALETTE_OCR))
+
+    def test_note_open_confirms_from_breadcrumb_when_open_windows_stale(self) -> None:
+        stale = {"notes": ["@AgentContract.md"]}
+        self.assertFalse(lib.note_path_in_open_windows(stale, "state/dev/okilum/@index.md"))
+        self.assertTrue(
+            lib.note_open_confirmed(
+                open_windows=stale,
+                ocr_text=self.STEP3_BREADCRUMB_OCR,
+                note_rel="state/dev/okilum/@index.md",
+                note_marker="@index",
+            )
+        )
+
+    def test_search_result_open_confirmed_after_palette_closes(self) -> None:
+        # 2026-12-11 13:15 run: Enter opened the target note (already open), so
+        # open-windows.json did not change; the palette closed and the breadcrumb names it.
+        self.assertTrue(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP3_BREADCRUMB_OCR,
+                expected_stem="@index",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+        # Palette still open: nothing was opened.
+        self.assertFalse(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP5A_PALETTE_OCR + "\n" + self.STEP3_BREADCRUMB_OCR,
+                expected_stem="@index",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+        # A different query must not be satisfied by the target note's breadcrumb.
+        self.assertFalse(
+            lib.search_result_open_confirmed(
+                ocr_text_after=self.STEP3_BREADCRUMB_OCR,
+                expected_stem="other",
+                note_rel="state/dev/okilum/@index.md",
+            )
+        )
+
+    def test_extract_note_header_skips_palette_and_preserves_breadcrumb(self) -> None:
+        header = lib.extract_note_header(
+            self.STEP6_PALETTE_HEADER_OCR + self.STEP8_POST_HEADER_OCR
+        )
+        self.assertEqual(
+            header,
+            "state > dev > okilum > Okilum (project index)",
+        )
+        verdict = lib.evaluate_restored_header(
+            "Search 9K",
+            "state > dev > okilum > Okilum (project index)",
+        )
+        self.assertFalse(verdict["ok"])
+        verdict_ok = lib.evaluate_restored_header(
+            header,
+            "state > dev > okilum > Okilum (project index)",
+        )
+        self.assertTrue(verdict_ok["ok"])
+
+
 class TestRestoreEvaluation(unittest.TestCase):
     def test_restore_passes_for_files_vault_and_note(self) -> None:
         verdict = lib.evaluate_restore_state(
@@ -404,6 +530,112 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertIn("git -C", cmd)
         self.assertIn("archive origin/main scripts/m4-smoke", cmd)
         self.assertNotIn("ssh ", cmd)
+
+
+class TestRecordedFalseRedAudit(unittest.TestCase):
+    """Detectors fixed from the 2026-12-11 run records (build 46003)."""
+
+    TARGET = "state/dev/okilum/@index.md"
+
+    def test_draft_rows_stop_at_merged_vault_index_heading(self) -> None:
+        # 08c tree OCR: Vision merged "Vault Index" into "VaultIndex", so 08d
+        # clicked the heading and the tree breadcrumb row as if they were drafts.
+        texts = [
+            "E Tree © Now", "stat", "v Open / Drafts", "• Untitled 2", "now X",
+            "• Smoke draft note", "now X", "= VaultIndex @", "1 4 ' state › dev",
+            "U nalenote", "› • hedroom",
+        ]
+        lines = [
+            {"text": t, "x": 0.02, "y": 0.03 * i, "w": 0.2, "h": 0.02}
+            for i, t in enumerate(texts)
+        ]
+        rows = lib.find_draft_entry_boxes(lines, stop_labels=["inbox", "state"])
+        self.assertEqual([r["text"] for r in rows], ["Untitled 2", "Smoke draft note"])
+
+    def test_drafts_check_stops_at_merged_vault_index_heading(self) -> None:
+        res = lib.validate_drafts_ocr(
+            ["v Open / Drafts", "• Untitled 2", "now X", "= VaultIndex @", "@"],
+            expected_drafts_min=1,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["entries"], ["Untitled 2"])
+
+    def test_vault_layout_read_from_vaults_key(self) -> None:
+        # reader-ui.json stores per-vault layouts under `vaults`; `last_layout`
+        # belongs to whichever window was active last.
+        reader_ui = {
+            "vaults": {"/vaults/grove": {"note": self.TARGET, "tree_cursor": "state/dev/okilum"}},
+            "last_layout": {"note": "@AgentContract.md"},
+        }
+        self.assertEqual(lib.layout_note(reader_ui, "/vaults/grove"), self.TARGET)
+        self.assertEqual(lib.layout_note(None, "/vaults/grove"), "")
+        self.assertEqual(
+            lib.layout_note({"last_layout": {"note": "a.md"}}, "/vaults/grove"), "a.md"
+        )
+
+    def test_search_open_requires_a_note_change(self) -> None:
+        # 13:15 run: the target was already open from step 03, so neither state
+        # file could change when the search result was opened.
+        self.assertFalse(
+            lib.search_opened_note(
+                before_note=self.TARGET, after_note=self.TARGET, expected_stem="@index"
+            )
+        )
+        self.assertTrue(
+            lib.search_opened_note(
+                before_note="@AgentContract.md", after_note=self.TARGET, expected_stem="@index"
+            )
+        )
+        self.assertFalse(
+            lib.search_opened_note(
+                before_note="@AgentContract.md", after_note="", expected_stem="@index"
+            )
+        )
+        self.assertFalse(
+            lib.search_opened_note(
+                before_note="@AgentContract.md",
+                after_note="@Assets/Clippings/Videos/2026/09/17.md",
+                expected_stem="@index",
+            )
+        )
+
+    def test_header_names_note_from_recorded_headers(self) -> None:
+        target_header = [{"text": "• state › dev › okilum › Okilum (project index)"}]
+        startup_header = [{"text": "Agent Contract — always-on rules (single source)"}]
+        palette_over_header = [{"text": "state"}, {"text": "Search 9K"}]
+        self.assertTrue(lib.header_names_note(target_header, self.TARGET))
+        self.assertFalse(lib.header_names_note(startup_header, self.TARGET))
+        self.assertFalse(lib.header_names_note(palette_over_header, self.TARGET))
+        self.assertFalse(
+            lib.header_names_note(target_header + [{"text": "Search ⌘K"}], self.TARGET)
+        )
+
+    def test_palette_left_open_is_seen_in_header_not_sidebar(self) -> None:
+        # Step 05 checked the sidebar crop for the palette, which never contains it.
+        sidebar = ["E Tree © Now", "stat", "v Open / Drafts", "= Vault Index @", "1 4 ' state › dev"]
+        header = ["state", "Search ⌘K"]
+        self.assertFalse(lib.quick_switcher_palette_visible("\n".join(sidebar)))
+        self.assertTrue(lib.quick_switcher_palette_visible("\n".join(header)))
+
+    def test_restart_tree_cursor_waits_for_reveal(self) -> None:
+        self.assertTrue(
+            lib.restart_tree_cursor_down({"tree_cursor": "state/dev/okilum"}, self.TARGET)
+        )
+        self.assertFalse(lib.restart_tree_cursor_down({"tree_cursor": self.TARGET}, self.TARGET))
+        self.assertIsNone(lib.restart_tree_cursor_down({"tree_cursor": "state"}, self.TARGET))
+        self.assertIsNone(lib.restart_tree_cursor_down({}, self.TARGET))
+
+    def test_restored_tree_before_reveal_is_not_settled(self) -> None:
+        # 10.12 08c frame: the tree still showed only "› state" (reveal pending);
+        # step 08 now re-captures until 08/08b/08c hold or 10 s pass.
+        verdict = lib.evaluate_restored_tree_selection(
+            before_selection_px=639,
+            after_selection_px=42,
+            tree_ocr_lines=["E Tree © Now", "• Open / Drafts", "= Vault Index", "› state"],
+            expected_note=self.TARGET,
+            note_title="Okilum (project index)",
+        )
+        self.assertFalse(verdict["ok"])
 
 
 class TestPublicRepoHygiene(unittest.TestCase):
