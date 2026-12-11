@@ -31,6 +31,13 @@
 //!   vault's metadata on its own thread at an adaptive interval and feeds the
 //!   differences through the same coalescing (#516). The reader says so in
 //!   its header; it is never a silent substitute for native events.
+//! - **Directory links are not followed (#3734).** The vault scan and the
+//!   polling backend skip directory symlinks; [`native_watcher`] keeps the
+//!   native backends in line. inotify registers recursive watches by walking
+//!   the tree, so it is configured not to descend into links, including those
+//!   inside a folder created or moved in after registration (and link
+//!   cycles). FSEvents and `ReadDirectoryChangesW` report the real tree and
+//!   never cross a link or junction into its target.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -38,6 +45,16 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+/// A native watcher that never descends into directory symlinks (#3734).
+/// Use it instead of `notify::recommended_watcher` for any recursive watch
+/// over a vault.
+pub fn native_watcher<F: notify::EventHandler>(handler: F) -> notify::Result<RecommendedWatcher> {
+    RecommendedWatcher::new(
+        handler,
+        notify::Config::default().with_follow_symlinks(false),
+    )
+}
 
 /// One coalesced batch of changes, as vault-relative note paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -186,7 +203,7 @@ impl VaultWatcher {
     /// [`poll`](Self::poll).
     pub fn new(root: &Path) -> notify::Result<VaultWatcher> {
         let (tx, rx) = mpsc::channel();
-        let mut watcher = notify::recommended_watcher(move |ev| {
+        let mut watcher = native_watcher(move |ev| {
             let _ = tx.send(ev);
         })?;
         watcher.watch(root, RecursiveMode::Recursive)?;
@@ -206,7 +223,7 @@ impl VaultWatcher {
     /// enrolling unexpanded subtrees or reading source bodies.
     pub fn for_folders(root: &Path) -> notify::Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let watcher = notify::recommended_watcher(move |ev| {
+        let watcher = native_watcher(move |ev| {
             let _ = tx.send(ev);
         })?;
         Ok(Self {
@@ -1165,5 +1182,70 @@ mod topology_tests {
             .expect("metadata notification must reach reconciliation");
         assert_eq!(changes.changed, BTreeSet::from(["Pending.md".into()]));
         assert!(!changes.rescan);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod directory_link_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Wait until the watcher has been quiet for one batch window and return
+    /// every note it reported meanwhile.
+    fn drain(watcher: &mut VaultWatcher) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Some(changes) = watcher.wait(Duration::from_secs(2)) {
+            seen.extend(changes.changed);
+            assert!(Instant::now() < deadline, "watcher must become quiet");
+        }
+        seen
+    }
+
+    #[test]
+    fn native_watcher_does_not_follow_directory_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("vault");
+        let outside = base.join("outside");
+        let later_outside = base.join("later-outside");
+        let stage = base.join("stage");
+        for dir in [&root.join("real"), &outside, &later_outside, &stage] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&outside, root.join("link")).unwrap();
+        symlink(&root, root.join("real/cycle")).unwrap();
+        let mut watcher = VaultWatcher::new(&root).unwrap();
+        drain(&mut watcher);
+
+        // Positive control: the real tree is watched.
+        std::fs::write(root.join("real/a.md"), "# a").unwrap();
+        let seen = drain(&mut watcher);
+        assert!(seen.contains("real/a.md"), "control must fire: {seen:?}");
+
+        // A link present at registration.
+        std::fs::write(outside.join("x.md"), "# x").unwrap();
+        let seen = drain(&mut watcher);
+        assert!(
+            !seen.iter().any(|p| p.starts_with("link/")),
+            "directory link followed at registration: {seen:?}"
+        );
+
+        // A folder moved in after registration, carrying a link: notify
+        // registers the new subtree by walking it.
+        symlink(&later_outside, stage.join("inner-link")).unwrap();
+        std::fs::rename(&stage, root.join("later")).unwrap();
+        drain(&mut watcher);
+        std::fs::write(later_outside.join("y.md"), "# y").unwrap();
+        std::fs::write(root.join("later/real.md"), "# real").unwrap();
+        let seen = drain(&mut watcher);
+        assert!(
+            seen.contains("later/real.md"),
+            "moved-in folder control must fire: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|p| p.starts_with("later/inner-link/")),
+            "directory link followed after registration: {seen:?}"
+        );
     }
 }
