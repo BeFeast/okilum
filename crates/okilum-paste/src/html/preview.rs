@@ -123,6 +123,8 @@ fn display_lines(root: Handle) -> Vec<HtmlLine> {
                 NodeData::Text { contents } => display.text.push_str(&contents.borrow()),
                 NodeData::Element { name, .. } => {
                     let name = name.local.as_ref();
+                    // Active, embedded and media elements contribute no text:
+                    // neither their source nor their fallback content.
                     if matches!(
                         name,
                         "script"
@@ -131,6 +133,14 @@ fn display_lines(root: Handle) -> Vec<HtmlLine> {
                             | "noscript"
                             | "iframe"
                             | "object"
+                            | "embed"
+                            | "noembed"
+                            | "frameset"
+                            | "frame"
+                            | "noframes"
+                            | "audio"
+                            | "video"
+                            | "canvas"
                             | "title"
                             | "svg"
                             | "math"
@@ -206,6 +216,20 @@ mod tests {
             text,
             ["Seaside walk", "Bring water", "<tag> is literal text"]
         );
+    }
+
+    #[test]
+    fn drops_embedded_and_media_fallback_text() {
+        let preview = html_to_text(
+            r#"<p>Before</p>
+               <noembed>noembed text <iframe src="https://example.invalid/a"></iframe></noembed>
+               <noframes>noframes text</noframes><embed src="https://example.invalid/b">
+               <video src="https://example.invalid/c">video text</video>
+               <audio>audio text</audio><canvas>canvas text</canvas>
+               <iframe srcdoc="<p>srcdoc text</p>"></iframe><p>After</p>"#,
+        );
+        let text: Vec<_> = preview.body.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(text, ["Before", "After"]);
     }
 
     #[test]

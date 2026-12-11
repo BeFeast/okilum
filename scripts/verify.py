@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
 from urllib.parse import quote
@@ -706,6 +707,48 @@ def rebase_jsonl_dates(vault, specs):
         target.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
+class NetworkCanary:
+    """Loopback listener for `network_canary: true`; fixtures point URLs at it
+    via `{canary_url}`, and every accepted TCP connection counts as a fetch."""
+
+    def __init__(self):
+        self.sock = socket.create_server(('127.0.0.1', 0))
+        self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
+        self.lock = threading.Lock()
+        self.count = 0
+        threading.Thread(target=self._serve, daemon=True).start()
+        # Control: the listener must observe a real connection before it may
+        # vouch for an app that made none.
+        socket.create_connection(self.sock.getsockname(), timeout=2).close()
+        deadline = time.monotonic() + 2
+        while self.connections() == 0 and time.monotonic() < deadline:
+            time.sleep(.02)
+        require(self.connections() == 1, 'Network canary missed its control connection')
+        with self.lock:
+            self.count = 0
+
+    def _serve(self):
+        while True:
+            try:
+                connection, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.count += 1
+            connection.close()
+
+    def connections(self):
+        with self.lock:
+            return self.count
+
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
 def expand_now(text):
     if '{now}' not in text:
         return text
@@ -1215,7 +1258,13 @@ def run_app(args, scenario, output, result):
         if 'note' in scenario:
             (vault / 'scenario.md').write_text(scenario['note'])
         copy_vault_fixture(vault, scenario.get('vault'))
-        write_fixtures(vault, scenario.get('generate', ()))
+        canary = NetworkCanary() if scenario.get('network_canary') else None
+        generate = scenario.get('generate', ())
+        if canary is not None:
+            result['canary_control'] = 1
+            generate = [{**spec, 'text': spec['text'].replace('{canary_url}', canary.url)}
+                        if 'text' in spec else spec for spec in generate]
+        write_fixtures(vault, generate)
         snapshot_digests = {}
         for name in scenario.get('snapshot_vault_files', ()):
             path = (vault / name).resolve()
@@ -1740,6 +1789,10 @@ def run_app(args, scenario, output, result):
                                     pos = found + len(needle)
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
+                        if 'canary_connections' in step:
+                            require(canary is not None, 'canary_connections needs network_canary: true')
+                            check['canary_connections'] = canary.connections()
+                            require(check['canary_connections'] == step['canary_connections'], check)
                         if 't3_opened_url' in step:
                             require(t3_opened_url is not None and t3_opened_url.is_file(),
                                     'No desktop URL was opened')
@@ -2071,6 +2124,9 @@ def run_app(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            if canary is not None:
+                result['canary_connections'] = canary.connections()
+                canary.close()
             for side in side_procs:
                 side.kill()
                 side.wait()
