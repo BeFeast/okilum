@@ -40,17 +40,17 @@ steps:
   - id: hover-wav
     hover_direct: [714, 245]
     wait: 0.7
+  - id: wav-inside-frame
+    region: [735, 300, 318, 93]
+    text: [Chime, WAV, assets, "8.7 MB", Preview file, Copy path]
     pixels:
-      region: [724, 290, 340, 96]
+      region: [724, 290, 340, 114]
       expression: &frame >-
         ((i>8 && i<w-9 && (j==0 || j==h-1)) ||
         (j>8 && j<h-9 && (i==0 || i==w-1))) &&
         abs(r-196/255)<0.003 && abs(g-199/255)<0.003 && abs(b-204/255)<0.003
-      min: 750
-      max: 800
-  - id: wav-inside-frame
-    region: [735, 300, 318, 75]
-    text: [Chime, WAV, assets, Preview file, Copy path]
+      min: 785
+      max: 836
   - id: leave-wav
     hover_direct: [1180, 560]
     wait: 0.5
@@ -118,10 +118,10 @@ steps:
   - id: return-to-wav
     hover_direct: [853, 245]
     wait: 0.7
-    region: [874, 300, 318, 75]
-    text: Preview file
+    region: [874, 300, 318, 93]
+    text: ["8.7 MB", Preview file]
   - id: preview-wav
-    hover_direct: [893, 366]
+    hover_direct: [893, 384]
     click_at_pointer: true
     wait: 0.7
     region: [310, 54, 1000, 390]
