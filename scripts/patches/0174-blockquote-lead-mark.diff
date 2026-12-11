@@ -361,16 +361,16 @@ index edb15690..b360a84a 100644
 +                BlockNode::Paragraph(selected_paragraph("second paragraph")),
 +            ],
 +        };
-+        assert_eq!(quote.text(), "first paragraphsecond paragraph");
++        assert_eq!(quote.text(), "first paragraph\nsecond paragraph\n\n");
 +        assert!(!quote.text().contains("!!"));
 +        assert_eq!(
 +            quote.selected_text(SelectionFormat::Plain),
-+            "first paragraph\n\nsecond paragraph"
++            "first paragraph\nsecond paragraph\n\n"
 +        );
 +        assert!(!quote.selected_text(SelectionFormat::Plain).contains("!!"));
 +        assert_eq!(
 +            quote.selected_text(SelectionFormat::Source),
-+            "> first paragraph\n>\n> second paragraph\n"
++            "> first paragraph\n> second paragraph\n"
 +        );
 +        assert!(!quote.selected_text(SelectionFormat::Source).contains("!!"));
 +    }
