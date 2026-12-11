@@ -475,6 +475,8 @@ impl Controller {
             .create_ignores
             .prepare(&api.folder(&source.id)?, &bytes, &expected)?
         {
+            // #3764: only a writable lifecycle receives the staging rule.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             source.create_ignores.apply(
                 &api,
@@ -551,6 +553,8 @@ impl Controller {
     fn apply_source_history(&self, source: &mut Source) -> Result<()> {
         let api = self.source_history_binding(source)?;
         if source.history.prepare(&api.folder(&source.id)?)? {
+            // #3764: versioning governs `.stversions` cleanup in the vault.
+            crate::admission::ensure_writable_lifecycle(&source.path)?;
             self.save_source(source)?;
             self.check()?;
             let after = source.history.apply(&api, &source.id)?;
@@ -581,7 +585,11 @@ impl Controller {
     }
     pub(super) fn reconcile_source_history(&self, warnings: &mut Vec<history::HistoryWarning>) {
         let sources = self.shared.db.lock().unwrap().sources.clone();
-        for mut source in sources.into_iter().filter(|s| s.active) {
+        // #3764: a read-only archive keeps its versioning, as in transfers.
+        for mut source in sources
+            .into_iter()
+            .filter(|s| s.active && !crate::admission::read_only_archive(&s.path))
+        {
             if let Err(error) = self.apply_source_history(&mut source) {
                 warnings.push(history::HistoryWarning { path: source.path.clone(), message: format!("Previous Sync versions could not be updated: {error:#}. Check this folder and its Sync connection.") });
             }

@@ -262,6 +262,10 @@ impl Controller {
         let _guard = self.shared.transfer_lock.lock().unwrap();
         validate(text)?;
         let fresh = self.ignore_preview(&preview.vault.path)?;
+        // #3764: background ignore loops skip a read-only archive; an explicit
+        // save refuses it, or an unverifiable lifecycle, whatever the
+        // filesystem permissions allow.
+        crate::admission::ensure_writable_lifecycle(&fresh.vault.path)?;
         ensure!(
             existing::same_binding(&fresh.vault, &preview.vault)
                 && fresh.policy == preview.policy
@@ -340,6 +344,9 @@ impl Controller {
             .local()?
             .context("Local ignores disappeared; review required")?;
         let after = proposed(Some(expected))?;
+        // #3764: no rescan or file write for an archive or an unverifiable
+        // lifecycle; the loops already skip a confirmed archive.
+        crate::admission::ensure_writable_lifecycle(path)?;
         if local == after {
             let vault = self.ignore_binding(path)?;
             self.verify_policy_revision(&vault, &policy)?;

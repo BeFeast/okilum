@@ -1288,6 +1288,23 @@ fn refresh_settings_snapshot(
         }
     }
 }
+/// Open the journal, or reuse the open controller. One opened before this
+/// computer had any Sync connection keeps that empty inventory; it adopts the
+/// connections found now, as a fresh open would, so Share on a synced vault
+/// inspects the real configuration instead of none (#3764).
+fn open_or_reuse(
+    controller: Option<Controller>,
+    state: &Path,
+    configs: &[PathBuf],
+) -> anyhow::Result<Controller> {
+    let Some(controller) = controller else {
+        return Controller::open(state.to_owned(), configs.to_vec());
+    };
+    if !configs.is_empty() && controller.configuration_paths()?.is_empty() {
+        controller.set_configurations(configs.to_vec())?;
+    }
+    Ok(controller)
+}
 fn perform_with_locations(
     controller: Option<Controller>,
     operation: Operation,
@@ -1345,10 +1362,7 @@ fn perform_with_locations(
         #[cfg(target_os = "linux")]
         let configs = runtime.configs.clone();
         ticket.check()?;
-        let controller = match controller {
-            Some(c) => c,
-            None => Controller::open(state.clone(), configs.clone())?,
-        };
+        let controller = open_or_reuse(controller, &state, &configs)?;
         let guard = ControllerGuard {
             ticket: ticket.clone(),
             controller: controller.clone(),
@@ -1678,6 +1692,10 @@ fn connect_managed_runtime(controller: &Controller) -> anyhow::Result<()> {
     let identity = okilum_sync_controller::sidecar::windows::bootstrap::connect_current_app(true)?;
     controller.set_configurations(vec![identity.config_file])
 }
+/// The refusals `vault_descriptor::Lifecycle::check_ancestors` reports.
+const ARCHIVE_REFUSAL: &str = "This vault is a read-only archive: ";
+const UNVERIFIABLE_REFUSAL: &str =
+    "Vault writes are blocked because the lifecycle cannot be verified: ";
 fn user_error(error: &anyhow::Error) -> String {
     #[cfg(target_os = "linux")]
     if error.is::<legacy::PreviousConnection>() {
@@ -1687,12 +1705,24 @@ fn user_error(error: &anyhow::Error) -> String {
     if error.is::<linux_runtime::UnreachableManaged>() {
         return linux_runtime::UNREACHABLE_MANAGED.into();
     }
+    // #3764: the vault's own lifecycle refuses the change, not the connection.
+    // One error in the chain must start with the refusal. These exact checks
+    // come before every whole-chain substring check below, so a folder name in
+    // the reported path cannot select another message.
+    let refused = |prefix: &str| {
+        error
+            .chain()
+            .any(|cause| cause.to_string().starts_with(prefix))
+    };
+    if refused(UNVERIFIABLE_REFUSAL) {
+        return "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh.".into();
+    }
+    if refused(ARCHIVE_REFUSAL) {
+        return "This vault is a read-only archive and cannot be modified by Sync.".into();
+    }
     let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
         "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
-    } else if text.contains("read-only archive") {
-        // #3764: the vault's own lifecycle refuses the change, not the connection.
-        "This vault is a read-only archive and cannot be modified by Sync.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")

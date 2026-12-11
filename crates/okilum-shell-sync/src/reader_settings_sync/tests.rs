@@ -2835,6 +2835,127 @@ fn issue3764_share_on_synced_vault_next_to_archive_opens_existing_review(cx: &mu
     controller.shutdown();
 }
 
+/// Post-merge review of #3768: Settings opened before this computer had any
+/// Sync connection keeps its controller. Once a connection exists, Share on a
+/// vault Syncthing syncs routes to Inspect on that same controller, which must
+/// see the discovered configuration instead of the empty one it opened with.
+#[cfg(unix)]
+#[test]
+fn issue3764_reused_controller_adopts_discovered_connections() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let access = okilum_t3::NetworkAccess::new(true);
+    let _scope = access.enter();
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let state = base.join("direct");
+    let opened = super::open_or_reuse(None, &state, &[])?;
+    assert!(opened.configuration_paths()?.is_empty());
+
+    let vault = base.join("synced-vault");
+    std::fs::create_dir_all(vault.join(".stfolder"))?;
+    let address = issue3764_rest(
+        serde_json::json!([{"id":"synced-vault","label":"synced-vault",
+        "path":vault,"type":"sendreceive","paused":false,"devices":[{"deviceID":"local-device"}]}]),
+    );
+    let home = base.join("connection");
+    std::fs::create_dir(&home)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    let config = home.join("config.xml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"<configuration><gui tls="false"><address>{address}</address><apikey>synthetic-fixture-key</apikey></gui></configuration>"#
+        ),
+    )?;
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::write(home.join("cert.pem"), b"synthetic certificate")?;
+    let configs = vec![config];
+    // Control: the empty inventory the controller opened with cannot inspect it.
+    assert!(direct::inspect_existing(&opened.configuration_paths()?, &vault).is_err());
+
+    let reused = super::open_or_reuse(Some(opened.clone()), &state, &configs)?;
+    assert_eq!(
+        opened.configuration_paths()?,
+        configs,
+        "the same controller adopts the connection"
+    );
+    let routed = super::route_existing_share(&reused, Operation::Share(vault.clone()))?;
+    let Operation::Inspect(path) = routed else {
+        panic!("Share on a synced vault opens the existing-vault review");
+    };
+    let inspected = direct::inspect_existing(&reused.configuration_paths()?, &path)?;
+    assert_eq!(inspected.path, vault);
+
+    // A controller with its own connections keeps them.
+    let other = base.join("other/config.xml");
+    super::open_or_reuse(Some(reused.clone()), &state, std::slice::from_ref(&other))?;
+    assert_eq!(reused.configuration_paths()?, configs);
+    reused.shutdown();
+    Ok(())
+}
+
+#[test]
+fn issue3764_unverifiable_lifecycle_error_names_the_lifecycle() {
+    let message = user_error(
+        &anyhow::anyhow!(
+            "Vault writes are blocked because the lifecycle cannot be verified: /synthetic/shelf"
+        )
+        .context("refresh Sync"),
+    );
+    assert_eq!(
+        message,
+        "Sync leaves this vault unchanged because its lifecycle cannot be verified. Check .okilum/vault.json in the vault and its enclosing folders, then refresh."
+    );
+    assert!(
+        !message.contains("/synthetic"),
+        "no local path in the banner"
+    );
+}
+
+/// Review of #3770: a folder name in the reported path never selects the
+/// other lifecycle message. The refusals come from the real lifecycle check.
+#[test]
+fn issue3764_lifecycle_error_ignores_folder_names_in_the_path() -> anyhow::Result<()> {
+    use okilum_write_authority::vault_descriptor::{Lifecycle, ARCHIVE_MARKER, DIRECTORY, FILE};
+    let unverifiable = user_error(&anyhow::anyhow!(
+        "Vault writes are blocked because the lifecycle cannot be verified: x"
+    ));
+    let archive = user_error(&anyhow::anyhow!("This vault is a read-only archive: x"));
+    let directory = tempfile::tempdir()?;
+    let named_archive = directory.path().join("read-only archive");
+    std::fs::create_dir_all(named_archive.join(DIRECTORY))?;
+    std::fs::write(named_archive.join(DIRECTORY).join(FILE), b"{not json")?;
+    let error = Lifecycle::check_ancestors(&named_archive)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), unverifiable, "{error:#}");
+    let named_unverifiable = directory.path().join("lifecycle cannot be verified");
+    std::fs::create_dir(&named_unverifiable)?;
+    std::fs::write(named_unverifiable.join(ARCHIVE_MARKER), b"")?;
+    let error = Lifecycle::check_ancestors(&named_unverifiable)
+        .unwrap_err()
+        .context("refresh Sync");
+    assert_eq!(user_error(&error), archive, "{error:#}");
+    // Round 4: no whole-chain substring check outranks a lifecycle refusal.
+    let disabled = user_error(&anyhow::anyhow!("Sync is disabled"));
+    let named_disabled = directory.path().join("sync is disabled");
+    for (marker, expected) in [(false, &unverifiable), (true, &archive)] {
+        let vault = named_disabled.join(if marker { "archive" } else { "malformed" });
+        std::fs::create_dir_all(vault.join(DIRECTORY))?;
+        if marker {
+            std::fs::write(vault.join(ARCHIVE_MARKER), b"")?;
+        } else {
+            std::fs::write(vault.join(DIRECTORY).join(FILE), b"{not json")?;
+        }
+        let error = Lifecycle::check_ancestors(&vault)
+            .unwrap_err()
+            .context("refresh Sync");
+        assert_ne!(user_error(&error), disabled, "{error:#}");
+        assert_eq!(&user_error(&error), expected, "{error:#}");
+    }
+    Ok(())
+}
+
 #[test]
 fn issue3764_read_only_archive_error_names_the_archive() {
     let message = user_error(
