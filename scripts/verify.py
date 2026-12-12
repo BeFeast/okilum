@@ -1423,7 +1423,10 @@ def run_app(args, scenario, output, result):
         slow_io_env = {}
         if 'slow_metadata' in scenario or scenario.get('slow_pdf_output'):
             require(app == 'okilum-pdf', 'Slow file fixture requires the PDF app')
-        if {'slow_metadata', 'slow_pdf_output', 'slow_recent_validation'} & scenario.keys():
+        if (
+                {'slow_metadata', 'slow_pdf_output', 'slow_recent_validation',
+                 'slow_saved_target_validation'} & scenario.keys()
+        ):
             library = root / 'slow-metadata.so'
             command('gcc', '-shared', '-fPIC', str(ROOT / 'scripts/qa/slow-metadata.c'),
                     '-o', str(library), '-ldl')
@@ -1526,6 +1529,23 @@ def run_app(args, scenario, output, result):
             }}
             slow_io_env.update(OKILUM_VERIFY_SLOW_HISTORY_ROOT=slow_root,
                                OKILUM_VERIFY_SLOW_HISTORY_MARKER=str(root / 'slow-history-started'))
+        if scenario.get('slow_saved_target_validation'):
+            require(app == 'okilum', 'Slow saved target validation requires the Reader app')
+            vault_path = str(vault.resolve())
+            (state / 'open-windows.json').write_text(json.dumps({
+                'version': 1, 'roots': [vault_path], 'notes': ['scenario.md'],
+                'single_file': [False],
+            }))
+            reader_ui['vaults'] = {
+                vault_path: {
+                    'note': 'scenario.md',
+                    'workspace_view': {'files': {'sidebar_tab': 'tree'}},
+                },
+            }
+            slow_io_env.update(
+                OKILUM_VERIFY_SLOW_SAVED_TARGET=vault_path,
+                OKILUM_VERIFY_SLOW_SAVED_TARGET_MARKER=str(root / 'slow-saved-target-started'),
+            )
         (state / 'reader-ui.json').write_text(json.dumps(reader_ui))
         features = dict(scenario.get('features', {}))
         if 'kibana' in scenario and 'logs' not in features:
@@ -1706,6 +1726,19 @@ def run_app(args, scenario, output, result):
                     duration = validation['details']['duration_ms']
                     result['startup_history_validation_ms'] = duration
                     require(duration < 4000, f'Saved startup waited for slow recent validation ({duration:.0f} ms)')
+                if scenario.get('slow_saved_target_validation'):
+                    phases = [e for e in trace_events(root) if e.get('launch') == event['launch']]
+                    validation = next(
+                        (e for e in phases if e['phase'] == 'startup_history_and_root_validation'),
+                        None,
+                    )
+                    if validation is not None:
+                        duration = validation['details']['duration_ms']
+                        result['startup_history_validation_ms'] = duration
+                        require(
+                            duration < 4000,
+                            f'Saved startup waited for slow target validation ({duration:.0f} ms)',
+                        )
                 # Ready means fixture content is actually readable in the note pane.
                 shot = output / 'ready.png'
                 deadline = time.monotonic() + 20
@@ -1730,6 +1763,24 @@ def run_app(args, scenario, output, result):
                         time.sleep(.05)
                     result['slow_recent_validation_observed'] = marker.is_file()
                     require(marker.is_file(), 'The injected recent validation did not run')
+                if scenario.get('slow_saved_target_validation'):
+                    marker = Path(slow_io_env['OKILUM_VERIFY_SLOW_SAVED_TARGET_MARKER'])
+                    deadline = time.monotonic() + 12
+                    while not marker.is_file() and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    result['slow_saved_target_validation_observed'] = marker.is_file()
+                    require(marker.is_file(), 'The injected saved-target validation did not run')
+                    phases = [e for e in trace_events(root) if e.get('launch') == event['launch']]
+                    front = next(
+                        (e for e in phases if e['phase'] == 'startup_saved_front_validation'),
+                        None,
+                    )
+                    if front is not None:
+                        result['startup_saved_front_validation_ms'] = front['details']['duration_ms']
+                        require(
+                            front['details']['duration_ms'] >= 3500,
+                            'Saved-target validation was not slowed',
+                        )
                 layout_words = {}
                 step_ctx = type('StepCtx', (), {})()
                 step_ctx.key_sequence = None

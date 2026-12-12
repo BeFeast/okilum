@@ -1,0 +1,13 @@
+# Saved session restore must not wait on saved-target validation (#3807).
+note: '# Warm start note'
+slow_saved_target_validation: true
+region: [300, 46, 760, 610]
+ready_text: Warm start note
+steps:
+  - id: note-before-slow-validation
+    text: Warm start note
+  - id: missing-saved-note
+    restart: true
+    vault_remove: scenario.md
+    wait: 5
+    text: This folder has no notes yet

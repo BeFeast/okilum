@@ -1519,6 +1519,30 @@ pub(crate) fn resolve_sync(mut opts: super::Opts, state: Option<PathBuf>) -> Res
     Ok(opts)
 }
 
+/// Validate the saved front window off the UI thread after it is already visible.
+pub(crate) fn resolve_saved_startup_target(
+    mut opts: super::Opts,
+    cx: &mut App,
+) -> gpui::Task<Result<super::Opts>> {
+    if opts.reusable_roots.is_empty() {
+        opts.reusable_roots = reusable_roots(cx);
+    }
+    let state = opts.session_directory.clone();
+    #[cfg(test)]
+    let state = state.or_else(|| {
+        cx.try_global::<super::reader_history::TestSessionDirectory>()
+            .map(|directory| directory.0.clone())
+    });
+    let diagnostics = opts.diagnostics.clone();
+    cx.background_executor().spawn(async move {
+        let _phase = diagnostics
+            .as_ref()
+            .map(|trace| trace.phase("startup_saved_front_validation"));
+        okilum_shell_kit::reader_startup_saved_target::validation_delay();
+        resolve_sync(opts, state)
+    })
+}
+
 /// Validate a request off the UI thread; `finish_open` then shows it.
 pub(crate) fn resolve(mut opts: super::Opts, cx: &mut App) -> gpui::Task<Result<super::Opts>> {
     if opts.reusable_roots.is_empty() {

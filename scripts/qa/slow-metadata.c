@@ -24,10 +24,17 @@ static void delay_once(const char *marker, time_t seconds) {
     }
 }
 
+static void delay_saved_target(const char *path) {
+    const char *target = getenv("OKILUM_VERIFY_SLOW_SAVED_TARGET");
+    if (target && path && strcmp(path, target) == 0)
+        delay_once(getenv("OKILUM_VERIFY_SLOW_SAVED_TARGET_MARKER"), 4);
+}
+
 static void delay_metadata(const char *path) {
     const char *target = getenv("OKILUM_VERIFY_SLOW_METADATA");
     if (target && path && strcmp(path, target) == 0)
         delay_once(getenv("OKILUM_VERIFY_SLOW_METADATA_MARKER"), 4);
+    delay_saved_target(path);
 }
 
 int fsync(int fd) {
