@@ -1,0 +1,36 @@
+{
+ "_comment": "Wire shape of T3 MCP structuredContent for an idle t3_thread_launch (no message or attachments) and its follow-up t3_thread_read verification. Verified against T3 0.1.16-nightly.20261211.6081 (t3_thread_launch success schema: threadId, optional link, projectId, modelSelection, runId: NullOr(RunId), status: NullOr(RunStatus); handler returns runId: run?.id ?? null, status: run?.status ?? null, never omitting runId). Identifiers and text are synthetic.",
+ "launch": {
+  "threadId": "mcp:launch:fixture-empty-manager",
+  "link": "[Okilum Manager](t3code://threads/local/mcp%3Alaunch%3Afixture-empty-manager)",
+  "projectId": "okilum",
+  "modelSelection": {
+   "instanceId": "codex",
+   "model": "gpt-5.4"
+  },
+  "runId": null,
+  "status": null
+ },
+ "read": {
+  "thread": {
+   "threadId": "mcp:launch:fixture-empty-manager",
+   "projectId": "okilum",
+   "title": "Okilum Manager",
+   "status": "idle",
+   "latestRunId": null,
+   "activeRunId": null,
+   "providerInstanceId": "codex",
+   "model": "gpt-5.4",
+   "runtimeMode": "full-access",
+   "interactionMode": "default",
+   "archivedAt": null,
+   "deletedAt": null,
+   "createdAt": "2026-12-12T10:00:00.000Z",
+   "updatedAt": "2026-12-12T10:00:00.000Z"
+  },
+  "recentRuns": [],
+  "items": [],
+  "nextPosition": null,
+  "hasMore": false
+ }
+}

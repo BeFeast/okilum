@@ -1066,29 +1066,24 @@ fn linked_message_receipt(thread: &str, value: Value) -> GatewayResult<SendRecei
 
 // An MCP receipt can be lost before Okilum learns the server's message ID.
 // Matching text after our last read is evidence for the user's confirmation,
-// never authority to clear a pending operation automatically.
+// never authority to clear a pending operation automatically. Older retained
+// records without a server timeline position cannot establish a match safely
+// across local and remote clocks, so the check stays conservative.
 fn linked_message_candidate(history: &Value, record: &crate::chat::MessageRecord) -> bool {
+    let Some(after_position) = record.after_position else {
+        return false;
+    };
     history["items"].as_array().is_some_and(|items| {
         items.iter().any(|item| {
-            if item["type"] != "user_message"
-                || item["creationSource"] != "mcp"
-                || item["sourceThreadId"] != record.message.thread_id
-                || item["text"] != record.message.text
-                || item["textTruncated"] != false
-                || !item["messageId"].as_str().is_some_and(|id| !id.is_empty())
-            {
-                return false;
-            }
-            match record.after_position {
-                Some(position) => item["position"]
+            item["type"] == "user_message"
+                && item["creationSource"] == "mcp"
+                && item["sourceThreadId"] == record.message.thread_id
+                && item["text"] == record.message.text
+                && item["textTruncated"] == false
+                && item["messageId"].as_str().is_some_and(|id| !id.is_empty())
+                && item["position"]
                     .as_i64()
-                    .is_some_and(|item| item > position),
-                None => item["updatedAt"]
-                    .as_str()
-                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-                    .and_then(|stamp| u64::try_from(stamp.timestamp_millis()).ok())
-                    .is_some_and(|stamp| stamp >= record.created_at_millis),
-            }
+                    .is_some_and(|position| position > after_position)
         })
     })
 }

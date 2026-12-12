@@ -576,4 +576,207 @@ mod tests {
         assert_eq!(launches.len(), 2);
         assert_ne!(launches[0], launches[1], "a new, explicit request");
     }
+
+    fn fixture_with(source: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        let path = root.join(GOALS);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        (temp, root, path)
+    }
+
+    #[test]
+    fn binding_updates_and_inserts_in_block_mappings_preserving_comments_and_other_entries() {
+        // 1. Existing null scalar in a block mapping.
+        let with_null = concat!(
+            "# Portfolio header comment\n",
+            "projects:\n",
+            "  # Keep Cedar's block note\n",
+            "  cedar:\n",
+            "    env: peer # peer env\n",
+            "    t3: [cedar]\n",
+            "    manager_thread: null # inline manager comment\n",
+            "  # Keep Other untouched\n",
+            "  other:\n",
+            "    t3: [other]\n",
+            "    title: 'Other #2'\n",
+        );
+        let (temp, root, path) = fixture_with(with_null);
+        let cedar = entry("cedar", "/workspace/cedar");
+        let edit = ManagerBindingEdit::open(&root, &cedar, "peer", "cedar").unwrap();
+        let expected = with_null.replace(
+            "manager_thread: null # inline manager comment",
+            "manager_thread: \"cedar-manager\" # inline manager comment",
+        );
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected);
+        let saved = edit
+            .save(&temp.path().join("state"), "cedar-manager")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(
+            saved.manager_goal(&cedar, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+
+        // 2. Absent manager_thread key inserted into a block mapping.
+        let without_key = concat!(
+            "# Portfolio header comment\n",
+            "projects:\n",
+            "  cedar:\n",
+            "    # Leading comment inside cedar\n",
+            "    env: peer\n",
+            "    t3: [cedar] # keep t3 list\n",
+            "  other:\n",
+            "    t3: [other]\n",
+            "    title: 'Other #2'\n",
+        );
+        let (temp, root, path) = fixture_with(without_key);
+        let edit = ManagerBindingEdit::open(&root, &cedar, "peer", "cedar").unwrap();
+        let expected = without_key.replace(
+            "    env: peer\n",
+            "    manager_thread: \"cedar-manager\"\n    env: peer\n",
+        );
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected);
+        let saved = edit
+            .save(&temp.path().join("state"), "cedar-manager")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(
+            saved.manager_goal(&cedar, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+    }
+
+    #[test]
+    fn binding_preserves_crlf_comments_and_unrelated_entries() {
+        let cedar = entry("cedar", "/workspace/cedar");
+
+        // 1. CRLF flow mapping with existing null scalar.
+        let flow_crlf = SOURCE.replace('\n', "\r\n");
+        let (temp, root, path) = fixture_with(&flow_crlf);
+        let edit = ManagerBindingEdit::open(&root, &cedar, "peer", "cedar").unwrap();
+        let expected_flow =
+            flow_crlf.replace("manager_thread: null", "manager_thread: \"cedar-manager\"");
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected_flow);
+        let saved = edit
+            .save(&temp.path().join("state"), "cedar-manager")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected_flow);
+        assert_eq!(
+            saved.manager_goal(&cedar, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+
+        // 2. CRLF block mapping inserting absent manager_thread.
+        let block_crlf = concat!(
+            "# Header comment\r\n",
+            "projects:\r\n",
+            "  # Keep Cedar\r\n",
+            "  cedar:\r\n",
+            "    env: peer\r\n",
+            "    t3: [cedar]\r\n",
+            "  other:\r\n",
+            "    t3: [other]\r\n",
+            "    title: 'Other #2'\r\n",
+        );
+        let (temp, root, path) = fixture_with(block_crlf);
+        let edit = ManagerBindingEdit::open(&root, &cedar, "peer", "cedar").unwrap();
+        let expected_block = block_crlf.replace(
+            "    env: peer\r\n",
+            "    manager_thread: \"cedar-manager\"\r\n    env: peer\r\n",
+        );
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected_block);
+        let saved = edit
+            .save(&temp.path().join("state"), "cedar-manager")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected_block);
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "")
+                .contains('\n'),
+            "CRLF file must not gain bare LF line endings"
+        );
+        assert_eq!(
+            saved.manager_goal(&cedar, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+
+        // 3. CRLF block mapping with empty `manager_thread:` (no scalar value).
+        let empty_value_crlf = concat!(
+            "projects:\r\n",
+            "  cedar:\r\n",
+            "    env: peer\r\n",
+            "    t3: [cedar]\r\n",
+            "    manager_thread:\r\n",
+            "  other:\r\n",
+            "    t3: [other]\r\n",
+        );
+        let (temp, root, path) = fixture_with(empty_value_crlf);
+        let edit = ManagerBindingEdit::open(&root, &cedar, "peer", "cedar").unwrap();
+        let expected_empty = empty_value_crlf.replace(
+            "    manager_thread:\r\n",
+            "    manager_thread: \"cedar-manager\"\r\n",
+        );
+        assert_eq!(edit.updated("cedar-manager").unwrap(), expected_empty);
+        let saved = edit
+            .save(&temp.path().join("state"), "cedar-manager")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected_empty);
+        assert_eq!(
+            saved.manager_goal(&cedar, Some("peer")).unwrap(),
+            Some(("cedar", Some("cedar-manager")))
+        );
+    }
+
+    #[test]
+    fn binding_inserts_new_row_preserving_comments_line_endings_and_unrelated_entries() {
+        let birch = entry("birch", "/workspace/birch");
+        let lf_source = concat!(
+            "# Portfolio header\n",
+            "projects:\n",
+            "  # Keep Cedar's note\n",
+            "  cedar: {env: peer, t3: [cedar], manager_thread: null} # Keep inline\n",
+            "  other:\n",
+            "    t3: [other]\n",
+            "    title: 'Other #2'\n",
+        );
+        let crlf_source = lf_source.replace('\n', "\r\n");
+
+        for (label, source, newline) in [
+            ("LF", lf_source, "\n"),
+            ("CRLF", crlf_source.as_str(), "\r\n"),
+        ] {
+            let (temp, root, path) = fixture_with(source);
+            let edit = ManagerBindingEdit::open(&root, &birch, "peer", "birch").unwrap();
+            let slug = edit.slug.clone();
+            assert!(slug.starts_with("t3-"), "{label}: {slug}");
+            let inserted = format!(
+                "{slug}: {{\"env\":\"peer\",\"t3\":[\"birch\"],\"title\":\"birch\",\"manager_thread\":\"birch-manager\"}}"
+            );
+            let expected = source.replace("  cedar: ", &format!("  {inserted}{newline}  cedar: "));
+            assert_eq!(edit.updated("birch-manager").unwrap(), expected, "{label}");
+            let saved = edit
+                .save(&temp.path().join("state"), "birch-manager")
+                .unwrap();
+            let on_disk = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(on_disk, expected, "{label}");
+            if newline == "\r\n" {
+                assert!(
+                    !on_disk.replace("\r\n", "").contains('\n'),
+                    "CRLF new-row insertion must not introduce bare LF"
+                );
+            }
+            assert!(on_disk.contains("# Portfolio header"), "{label}");
+            assert!(on_disk.contains("# Keep Cedar's note"), "{label}");
+            assert!(on_disk.contains("# Keep inline"), "{label}");
+            assert!(on_disk.contains("title: 'Other #2'"), "{label}");
+            assert_eq!(
+                saved.manager_goal(&birch, Some("peer")).unwrap(),
+                Some((slug.as_str(), Some("birch-manager"))),
+                "{label}"
+            );
+        }
+    }
 }

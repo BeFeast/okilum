@@ -328,3 +328,98 @@ fn a_reset_refused_for_a_client_without_full_access_says_so() {
         .contains("icon:"));
     std::fs::remove_dir_all(vault).unwrap();
 }
+
+#[test]
+fn empty_manager_launch_accepts_t3_idle_fixture_and_rejects_wrong_project_or_started_run() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/t3-empty-launch-2026-12-12.json"
+    ))
+    .unwrap();
+    let expected_id = fixture["launch"]["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fixture["launch"].get("runId"),
+        Some(&Value::Null),
+        "T3 idle launch explicitly returns runId: null"
+    );
+
+    // 1. Supported real T3 idle launch shape (both local and linked) succeeds
+    //    and confirms the created thread via t3_thread_read.
+    for peer in [None, Some("peer")] {
+        let served = fixture.clone();
+        let mut tools = current_tools();
+        tools["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "t3_environment_links"}));
+        let server = fake_t3_with_tools(tools, move |name, args| match name {
+            "t3_environment_links" => structured(json!({"links":[{
+                "environmentId": "peer", "status": "reachable", "expiresAt": "2099-01-01T00:00:00Z"
+            }]})),
+            "t3_thread_launch" => {
+                assert_eq!(args["projectId"], "okilum");
+                assert_eq!(args["title"], "Okilum Manager");
+                assert_eq!(args["clientRequestId"], "okilum-req-1");
+                assert_eq!(args.get("environmentId").and_then(Value::as_str), peer);
+                assert!(args.get("message").is_none(), "idle launch omits message");
+                assert!(
+                    args.get("attachments").is_none(),
+                    "idle launch omits attachments"
+                );
+                structured(served["launch"].clone())
+            }
+            "t3_thread_read" => {
+                assert_eq!(args["threadId"], served["launch"]["threadId"]);
+                assert_eq!(args.get("environmentId").and_then(Value::as_str), peer);
+                structured(served["read"].clone())
+            }
+            other => panic!("unexpected tool {other}"),
+        });
+        let gateway = gateway(&server, Some(token("good")));
+        let scope = gateway.manager_operation_scope(peer).unwrap();
+        let created = gateway
+            .create_empty_manager(peer, "okilum", "Okilum Manager", "okilum-req-1", &scope)
+            .unwrap();
+        assert_eq!(created, expected_id);
+        let calls = tool_calls(&server.requests());
+        assert!(
+            calls.iter().any(|c| c["name"] == "t3_thread_read"),
+            "idle launch must verify the created thread"
+        );
+    }
+
+    // 2. Wrong project, non-null runId (initial run started), omitted runId,
+    //    and blank threadId are all rejected without calling t3_thread_read.
+    let mut wrong_project = fixture["launch"].clone();
+    wrong_project["projectId"] = json!("other-project");
+
+    let mut started_run = fixture["launch"].clone();
+    started_run["runId"] = json!("run:unexpected-1");
+    started_run["status"] = json!("running");
+
+    let mut omitted_run_id = fixture["launch"].clone();
+    omitted_run_id.as_object_mut().unwrap().remove("runId");
+
+    let mut blank_thread_id = fixture["launch"].clone();
+    blank_thread_id["threadId"] = json!("   ");
+
+    for (label, bad_launch) in [
+        ("wrong projectId", wrong_project),
+        ("started runId", started_run),
+        ("omitted runId", omitted_run_id),
+        ("blank threadId", blank_thread_id),
+    ] {
+        let server = fake_t3(move |name, _| match name {
+            "t3_thread_launch" => structured(bad_launch.clone()),
+            other => panic!("rejected launch ({label}) must not call {other}"),
+        });
+        let gateway = gateway(&server, Some(token("good")));
+        let scope = gateway.manager_operation_scope(None).unwrap();
+        let error = gateway
+            .create_empty_manager(None, "okilum", "Okilum Manager", "okilum-req-1", &scope)
+            .unwrap_err();
+        assert!(
+            matches!(error, GatewayError::Protocol(_)),
+            "{label}: expected Protocol error, got {error:?}"
+        );
+    }
+}
