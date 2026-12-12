@@ -12,6 +12,7 @@ mod diagnostic_io;
 
 pub mod actions;
 pub mod appearance;
+pub mod attachment_settings;
 pub mod brand;
 pub mod clock;
 pub mod code_view;

@@ -100,6 +100,18 @@ pub fn attachment_folder(
     note_rel: &str,
     kind: AttachmentKind,
 ) -> io::Result<PathBuf> {
+    attachment_folder_with_setting(vault_root, note_rel, kind, None)
+}
+
+/// The folder a pasted image or file is saved in, using `override_setting`
+/// (from Okilum Settings → Vaults) before `.obsidian/app.json`, the vault
+/// layout, or legacy defaults. Never outside the vault.
+pub fn attachment_folder_with_setting(
+    vault_root: &Path,
+    note_rel: &str,
+    kind: AttachmentKind,
+    override_setting: Option<&str>,
+) -> io::Result<PathBuf> {
     use okilum_core::vault_descriptor::LayoutState;
 
     let mut note_dir = note_rel.split('/').collect::<Vec<_>>();
@@ -107,7 +119,11 @@ pub fn attachment_folder(
         return Err(io::Error::other("Choose a note inside the vault"));
     }
     note_dir.pop();
-    let setting = okilum_core::vault_conventions::obsidian_attachment_setting(vault_root);
+    let setting = override_setting
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| okilum_core::vault_conventions::obsidian_attachment_setting(vault_root));
     let configured = setting
         .as_deref()
         .map(str::trim)
@@ -348,10 +364,26 @@ pub fn save_pasted_image_with(
     stamp: &str,
     options: super::image_import::Options,
 ) -> Result<SavedImage, SaveError> {
+    save_pasted_image_with_folder(vault_root, note_rel, image, stamp, options, None)
+}
+
+pub fn save_pasted_image_with_folder(
+    vault_root: &Path,
+    note_rel: &str,
+    image: &PastedImage,
+    stamp: &str,
+    options: super::image_import::Options,
+    attachment_setting: Option<&str>,
+) -> Result<SavedImage, SaveError> {
     let _admission = okilum_write_authority::operation(vault_root)
         .map_err(|e| SaveError::Write(io::Error::other(e)))?;
-    let folder = attachment_folder(vault_root, note_rel, AttachmentKind::Image)
-        .map_err(SaveError::Folder)?;
+    let folder = attachment_folder_with_setting(
+        vault_root,
+        note_rel,
+        AttachmentKind::Image,
+        attachment_setting,
+    )
+    .map_err(SaveError::Folder)?;
     let _destination = okilum_write_authority::operation_for_directory(&folder)
         .map_err(|e| SaveError::Write(io::Error::other(e)))?;
     if options.enabled {
@@ -492,6 +524,17 @@ pub fn save_pasted_files_with(
     stamp: &str,
     is_cache: &dyn Fn(&Path) -> bool,
 ) -> Result<SavedFiles, SaveError> {
+    save_pasted_files_with_folder(vault_root, note_rel, files, stamp, is_cache, None)
+}
+
+pub fn save_pasted_files_with_folder(
+    vault_root: &Path,
+    note_rel: &str,
+    files: &[PathBuf],
+    stamp: &str,
+    is_cache: &dyn Fn(&Path) -> bool,
+    attachment_setting: Option<&str>,
+) -> Result<SavedFiles, SaveError> {
     let mut saved = SavedFiles::default();
     let mut links = Vec::new();
     let root = std::fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
@@ -555,8 +598,13 @@ pub fn save_pasted_files_with(
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| display.clone())
         };
-        let folder = attachment_folder(vault_root, note_rel, AttachmentKind::of_path(source))
-            .map_err(SaveError::Folder)?;
+        let folder = attachment_folder_with_setting(
+            vault_root,
+            note_rel,
+            AttachmentKind::of_path(source),
+            attachment_setting,
+        )
+        .map_err(SaveError::Folder)?;
         let (file_name, bytes) =
             copy_noclobber(vault_root, source, &folder, &stem, extension.as_deref()).map_err(
                 |error| match error {
@@ -1061,5 +1109,104 @@ mod underscore_tests {
             attachment_folder(root.path(), "note.md", AttachmentKind::File).unwrap(),
             root.path().join("_Assets/Attachments")
         );
+    }
+
+    #[test]
+    fn issue3637_override_setting_routes_new_attachments_and_leaves_existing_untouched() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = vault.path();
+        std::fs::create_dir_all(root.join("attachments")).unwrap();
+        std::fs::write(root.join("attachments/existing.png"), b"old-bytes").unwrap();
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        std::fs::write(
+            root.join(".obsidian/app.json"),
+            r#"{"attachmentFolderPath":"ObsidianDir"}"#,
+        )
+        .unwrap();
+        let note = "Projects/Alpha/plan.md";
+        std::fs::create_dir_all(root.join("Projects/Alpha")).unwrap();
+        std::fs::write(root.join(note), "# Plan\n\n![[existing.png]]\n").unwrap();
+
+        let png = PastedImage {
+            bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            kind: ImageKind::Png,
+            source: None,
+        };
+
+        // 1. Vault folder override beats .obsidian/app.json and leaves existing.png untouched.
+        let saved_vault = save_pasted_image_with_folder(
+            root,
+            note,
+            &png,
+            "20261211060001",
+            super::super::image_import::Options::disabled(),
+            Some("Media/Shots"),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_vault.path,
+            root.join("Media/Shots/Pasted image 20261211060001.png")
+        );
+        assert_eq!(
+            std::fs::read(root.join("attachments/existing.png")).unwrap(),
+            b"old-bytes"
+        );
+
+        // 2. Same folder as note (`./`).
+        let saved_note_dir = save_pasted_image_with_folder(
+            root,
+            note,
+            &png,
+            "20261211060002",
+            super::super::image_import::Options::disabled(),
+            Some("./"),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_note_dir.path,
+            root.join("Projects/Alpha/Pasted image 20261211060002.png")
+        );
+
+        // 3. Subfolder under note (`./assets`).
+        let saved_sub = save_pasted_image_with_folder(
+            root,
+            note,
+            &png,
+            "20261211060003",
+            super::super::image_import::Options::disabled(),
+            Some("./assets"),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_sub.path,
+            root.join("Projects/Alpha/assets/Pasted image 20261211060003.png")
+        );
+
+        // 4. All three new embeds plus the existing attachment resolve in the vault index.
+        let indexed = okilum_core::Vault::scan(root).unwrap();
+        let resolver = okilum_core::document_links::IndexedResolver::new(&indexed);
+        for (target, expected) in [
+            ("existing.png", "attachments/existing.png"),
+            (
+                "Pasted image 20261211060001.png",
+                "Media/Shots/Pasted image 20261211060001.png",
+            ),
+            (
+                "Pasted image 20261211060002.png",
+                "Projects/Alpha/Pasted image 20261211060002.png",
+            ),
+            (
+                "Pasted image 20261211060003.png",
+                "Projects/Alpha/assets/Pasted image 20261211060003.png",
+            ),
+        ] {
+            let resolved = resolver.resolve(target, true, note);
+            assert_eq!(resolved.status, "attachment", "target={target}");
+            assert_eq!(
+                resolved.candidates.first().map(String::as_str),
+                Some(expected),
+                "target={target}"
+            );
+        }
     }
 }
