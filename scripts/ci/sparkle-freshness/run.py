@@ -585,7 +585,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         print(f'PASS Sparkle eligibility ({defaults}): {scenario}', flush=True)
                         continue
                     if scenario in ('bad-signature', 'guard-refusal', 'quit-guard-refusal', 'older-feed', 'feed-error', 'withdrawn-feed', 'bad-feed-signature'):
-                        report = 'report 10 Your latest edits could not be protected' if scenario == 'quit-guard-refusal' else 'report 2 '
+                        report = 'report 2 Your edits could not be protected' if scenario == 'quit-guard-refusal' else 'report 2 '
                         wait_for(lambda: report in trace.read_text(), process, output)
                         if scenario == 'older-feed':
                             assert 'cancel replacement error=OkilumUpdate/3' in trace.read_text(), trace.read_text()
@@ -661,6 +661,14 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert 'persist UI after editor protection' not in trace.read_text()
                         assert not (case / 'protected-editor').exists()
                         assert 'termination requested' not in trace.read_text()
+                    if scenario == 'quit-guard-refusal':
+                        wait_for(lambda: 'cycle finished' in trace.read_text(), process, output)
+                        assert process.poll() is None, trace.read_text()
+                        process.terminate()
+                        process.wait(timeout=10)
+                        time.sleep(3)  # detect a prepared installer left behind by the refusal
+                        assert not receipt.exists(), trace.read_text()
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1', trace.read_text()
                     if scenario.startswith('background-'):
                         assert 'selection background' in trace.read_text()
                     if scenario == 'background-phase-unchanged':

@@ -1014,13 +1014,7 @@ bool okilum_updater_guard_requested(void) { return TSGuardRequested; }
 bool okilum_updater_restart_relaunches(void) { return TSDriver.quitReply == nil; }
 void okilum_updater_refuse_restart(void) {
     TSGuardRequested = NO;
-    if (TSInstallOnQuitArmed && TSDriver.quitReply) {
-        TSDriver.verifiedRestart = NO;
-        void (^quit)(BOOL) = TSDriver.quitReply;
-        TSDriver.quitReply = nil;
-        quit(NO);
-        TSSend(10, @"Your latest edits could not be protected. Nothing was installed.");
-    } else if (TSDriver.restartReply) {
+    if (TSDriver.restartReply) {
         NSError *error = [NSError errorWithDomain:@"OkilumUpdate" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Your edits could not be protected. Nothing was installed."}];
         [TSDriver cancelForReplacement:TSDriver.restartReply error:error];
     } else if (TSDriver.retryTermination) {
