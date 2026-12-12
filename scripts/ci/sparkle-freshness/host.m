@@ -416,13 +416,18 @@ static void FinishComparison(void) {
         });
         return;
     }
-    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]
-        || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
+        reply(SPUUserUpdateChoiceDismiss);
+        okilum_updater_cancel();
+        return;
+    }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
         okilum_updater_cancel();
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]
         && [self.item.versionString isEqualToString:@"2"]) {
+        reply(SPUUserUpdateChoiceDismiss);
         NSString *restartFeed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartFeed"];
         NSData *data = [NSData dataWithContentsOfFile:restartFeed];
         if (![data writeToFile:[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"] atomically:YES]) exit(34);
@@ -431,11 +436,13 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue]) {
+        reply(SPUUserUpdateChoiceDismiss);
         Trace(@"restart while armed clicked");
         if (!okilum_updater_restart()) exit(81);
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
+        reply(SPUUserUpdateChoiceDismiss);
         Trace(@"ordinary quit requested");
         [NSApp terminate:nil];
         Trace(@"ordinary quit returned to main queue");

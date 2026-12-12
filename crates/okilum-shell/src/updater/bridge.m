@@ -564,18 +564,22 @@ static TSTerminationDelegate *TSTermination;
             TSRestartWhenReady = NO;
             [driver requestRestart]; return;
         }
-        // Sparkle: Dismiss at Ready retains the prepared installer for termination.
-        void (^continuation)(SPUUserUpdateChoice) = driver.restartReply;
-        driver.restartReply = nil;
-        driver.dismissedInstallReply = continuation;
-        if (continuation) continuation(SPUUserUpdateChoiceDismiss);
-        TSInstallOnQuitArmed = YES;
-        if (TSQuitWhenReady) {
-            TSQuitWhenReady = NO;
-            dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
-        }
         [driver presentReady:^(SPUUserUpdateChoice choice) {
-            if (choice == SPUUserUpdateChoiceInstall) [driver requestRestart];
+            if (choice == SPUUserUpdateChoiceInstall) {
+                [driver requestRestart];
+                return;
+            }
+            // Sparkle: Dismiss at Ready retains the prepared installer for termination.
+            void (^continuation)(SPUUserUpdateChoice) = driver.restartReply;
+            if (!continuation) return;
+            driver.restartReply = nil;
+            driver.dismissedInstallReply = continuation;
+            continuation(SPUUserUpdateChoiceDismiss);
+            TSInstallOnQuitArmed = YES;
+            if (TSQuitWhenReady) {
+                TSQuitWhenReady = NO;
+                dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+            }
         }];
     });
     [self watchVerification:generation];
