@@ -486,15 +486,24 @@ mod native_tests {
                 path,
                 child: Some(child),
             };
-            let mut ready = [0u8; 5];
-            helper
+            // Bounded handshake: a helper that never prints must fail the
+            // test, not hang it. On timeout `helper` drops here, which kills
+            // the child, closes its stdout and ends the reader thread.
+            let mut stdout = helper
                 .child
                 .as_mut()
                 .unwrap()
                 .stdout
                 .take()
-                .context("helper stdout missing")?
-                .read_exact(&mut ready)?;
+                .context("helper stdout missing")?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut ready = [0u8; 5];
+                let _ = tx.send(stdout.read_exact(&mut ready).map(|()| ready));
+            });
+            let ready = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .context("helper did not report ready within 10 s")??;
             ensure!(&ready == b"ready", "helper did not finish startup");
             Ok(helper)
         }
