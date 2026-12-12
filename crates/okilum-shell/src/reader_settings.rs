@@ -2166,8 +2166,11 @@ impl Settings {
                                 .selected(updater::mode() == mode)
                                 .on_click(move |_, _, cx| updater::set_mode(mode, cx))
                         })))
-                        .child(div().text_sm().text_color(p.text_muted)
-                            .child("Downloaded updates are installed only when you choose Restart now."))
+                        .child(div().text_sm().text_color(p.text_muted).child(if cfg!(target_os = "macos") {
+                            "Downloaded updates install when you quit Okilum. Restart now is available if you want the update immediately."
+                        } else {
+                            "Downloaded updates are installed only when you choose Restart now."
+                        }))
                         .when(cfg!(target_os = "linux"), |content| {
                             content.child(setting_row(
                                 "Fallback DNS for updates",

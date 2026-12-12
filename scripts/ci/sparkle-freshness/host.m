@@ -282,6 +282,7 @@ static void FinishComparison(void) {
 }
 @end
 @interface TestDriver : TSUserDriver
+@property(nonatomic) BOOL ordinaryQuitRequested;
 @end
 @implementation TestDriver
 - (void)showUpdaterError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
@@ -340,8 +341,8 @@ static void FinishComparison(void) {
 - (void)showReadyToInstallAndRelaunch:(void (^)(SPUUserUpdateChoice))reply {
     Trace([@"prepared " stringByAppendingString:self.item.versionString]);
     if ([self.item.versionString isEqualToString:@"2"]) {
-        // Publish only AFTER the real N download/extraction. The unchanged-feed
-        // control copies the same feed; all scenarios use this exact hook.
+        // Publish only after the real N download/extraction. The unchanged-feed
+        // controls copy the same feed, including the armed Cancel and Restart.
         NSString *pending = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSPendingFeed"];
         NSData *data = [NSData dataWithContentsOfFile:pending];
         NSString *feed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"];
@@ -408,14 +409,40 @@ static void FinishComparison(void) {
         });
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
+        reply(SPUUserUpdateChoiceDismiss);
+        if (!okilum_updater_can_cancel()) exit(82);
+        Trace(@"cancel while armed clicked");
+        okilum_updater_cancel();
+        return;
+    }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
         okilum_updater_cancel();
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]
+        && [self.item.versionString isEqualToString:@"2"]) {
+        reply(SPUUserUpdateChoiceDismiss);
+        Trace(@"armed background recheck started");
+        if (!okilum_updater_check(true, false)) exit(80);
+        return;
+    }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue]) {
+        if ([self.item.versionString isEqualToString:@"2"]) {
+            reply(SPUUserUpdateChoiceDismiss);
+            Trace(@"restart while armed clicked");
+            if (!okilum_updater_restart()) exit(81);
+        }
+        return;
+    }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
-        Trace(@"ordinary quit requested");
-        [NSApp terminate:nil];
-        Trace(@"ordinary quit returned to main queue");
+        reply(SPUUserUpdateChoiceDismiss);
+        if (!self.ordinaryQuitRequested) {
+            self.ordinaryQuitRequested = YES;
+            Trace(@"ordinary quit requested");
+            [NSApp terminate:nil];
+            Trace(@"ordinary quit returned to main queue");
+        }
         return;
     }
     reply(SPUUserUpdateChoiceInstall); // automated click on Restart
