@@ -8,11 +8,13 @@ and creates no windows. Settings → Updates offers three persisted modes:
 background download (default), ask before downloading, and Off (manual only).
 The background mode drives the existing silent metadata probe into the custom
 download driver, which stops at Ready. Ask/Off show the available version and a
-Download update button. Sparkle's own automatic installer remains disabled;
-every prepared installation still passes [signed freshness and the final Rust
-editor guard](macos-update-freshness.md) after an explicit Restart now click.
-Ordinary Quit cancels the prepared installation through Sparkle's public Skip
-continuation; quitting during extraction waits for that cancellable boundary.
+Download update button. Sparkle's own automatic installer remains disabled.
+After [signed freshness](macos-update-freshness.md), Ready replies with Sparkle's
+public `Dismiss` continuation so the prepared update installs when the user quits;
+the UI says so and does not block on a restart prompt. Restart now remains available
+for an immediate relaunch. Both quit-time and immediate paths pass the final Rust
+editor guard. Cancel update still uses `Skip`. Quit during extraction waits for that
+cancellable boundary.
 
 The application menu has **About Okilum**, **Check for Updates…** and
 **Receive Beta Builds**. Sparkle uses the public thirty-minute scheduled-check

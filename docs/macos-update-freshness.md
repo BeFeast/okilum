@@ -2,15 +2,15 @@
 
 ## Current policy (#2467)
 
-[Update modes](update-modes.md) supersedes the download-consent and ordinary-Quit
-policy described in the historical lifecycle below. Background mode now downloads
-through the same custom silent driver and stops at Ready; Ask/Off require an
-explicit Download. An unconsumed Ready continuation is cancelled on ordinary Quit,
-including after extraction, rather than consumed for installation. Restart remains
-explicit and retains all signed freshness, replacement, editor/save and window
-restore guards. A refused termination after an already clicked Restart retains
-its existing guarded retry/Quit path (#1651); it already has installation consent.
-Sparkle's automatic installer remains disabled, because it bypasses Ready replies.
+[Update modes](update-modes.md) supersedes the download-consent policy described in
+the historical lifecycle below. Background mode downloads through the same custom
+silent driver and stops at Ready; Ask/Off require an explicit Download. After
+freshness, Ready consumes Sparkle's public `Dismiss` reply so the retained installer
+applies on ordinary Quit (#3805); Cancel still uses `Skip`. Restart now remains
+optional and retains all signed freshness, replacement, editor/save and window
+restore guards for an immediate relaunch. A refused termination after an already
+clicked Restart retains its existing guarded retry/Quit path (#1651). Sparkle's
+automatic installer remains disabled, because it bypasses Ready replies.
 
 ## Historical behavior and approved lifecycle
 
@@ -29,10 +29,9 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
    Quit uses this same post-verification Rust protection/persistence boundary;
    only after it succeeds can AppKit accept termination without relaunching.
 3. Cancels ordinary AppKit termination during download/extraction/verification,
-   and rechecks a prepared update on ordinary Quit. This matters even with silent
-   automatic installation disabled: Sparkle installs prepared interactive updates
-   when the app exits. Other application delegate callbacks and existing
-   termination refusal are forwarded unchanged.
+   and rechecks a prepared update on ordinary Quit when install-on-quit is armed.
+   Other application delegate callbacks and existing termination refusal are
+   forwarded unchanged.
 4. Cancels a superseded prepared installer using its public
    `SPUUserUpdateChoiceSkip` reply, waits for `didFinishUpdateCycleForUpdateCheck`,
    then starts a new Sparkle check synchronously inside that completion callback,

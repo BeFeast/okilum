@@ -501,16 +501,6 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert (case / 'protected-editor').read_text() == 'edited after verification'
                         print('PASS retry editor refusal preserves app and About action', flush=True)
                         continue
-                    if scenario.startswith('quit-'):
-                        wait_for(lambda: process.poll() is not None, process, output)
-                        time.sleep(3)  # catch an accidentally retained install-on-quit
-                        assert process.returncode == 0, trace.read_text()
-                        assert not receipt.exists()
-                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
-                        assert 'final editor guard boundary' not in trace.read_text(), trace.read_text()
-                        assert 'report 7 ' in trace.read_text(), trace.read_text()
-                        print(f'PASS ordinary Quit never installs: {scenario}', flush=True)
-                        continue
                     if scenario in ('mode-ask', 'mode-off'):
                         wait_for(lambda: process.poll() is not None, process, output)
                         assert process.returncode == 0, trace.read_text()
