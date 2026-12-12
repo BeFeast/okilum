@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod appimage;
 // Platform engines retain selection/validation; Okilum owns policy and UI.
+mod install_on_quit;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_repo;
 #[cfg(target_os = "macos")]
@@ -630,6 +631,17 @@ fn show_ready_notice(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn macos_ready_copy_mentions_install_on_quit() {
+        #[cfg(target_os = "macos")]
+        assert!(
+            install_on_quit::READY_MESSAGE
+                .to_ascii_lowercase()
+                .contains("quit"),
+            "ready notice should say the update installs on quit"
+        );
+    }
     use gpui::{AppContext, TestAppContext};
     use gpui_component::{Root, WindowExt as _};
 

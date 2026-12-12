@@ -187,10 +187,15 @@ pub(super) fn show_ready(
     use std::rc::Rc;
     let restart = Rc::new(restart);
     window.defer(cx, move |window, cx| {
+        let message = if cfg!(target_os = "macos") {
+            super::install_on_quit::READY_MESSAGE
+        } else {
+            "Update ready"
+        };
         window.push_notification(
             Notification::new()
                 .id::<UpdateNotice>()
-                .message("Update ready")
+                .message(message)
                 .autohide(false)
                 .placement(gpui::Anchor::BottomRight)
                 .action(move |_, _, _| {
