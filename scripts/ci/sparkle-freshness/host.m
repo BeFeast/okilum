@@ -348,8 +348,15 @@ static void FinishComparison(void) {
 - (void)showReadyToInstallAndRelaunch:(void (^)(SPUUserUpdateChoice))reply {
     Trace([@"prepared " stringByAppendingString:self.item.versionString]);
     if ([self.item.versionString isEqualToString:@"2"]) {
+        BOOL armedReadySession = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]
+            || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue];
         // Publish only AFTER the real N download/extraction. The unchanged-feed
         // control copies the same feed; all scenarios use this exact hook.
+        // Armed Ready-2 harnesses must cancel or Restart before this replacement feed.
+        if (armedReadySession) {
+            [super showReadyToInstallAndRelaunch:reply];
+            return;
+        }
         NSString *pending = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSPendingFeed"];
         NSData *data = [NSData dataWithContentsOfFile:pending];
         NSString *feed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"];
@@ -417,8 +424,10 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
-        reply(SPUUserUpdateChoiceDismiss);
-        okilum_updater_cancel();
+        if ([self.item.versionString isEqualToString:@"2"]) {
+            reply(SPUUserUpdateChoiceDismiss);
+            okilum_updater_cancel();
+        }
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
@@ -436,9 +445,11 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue]) {
-        reply(SPUUserUpdateChoiceDismiss);
-        Trace(@"restart while armed clicked");
-        if (!okilum_updater_restart()) exit(81);
+        if ([self.item.versionString isEqualToString:@"2"]) {
+            reply(SPUUserUpdateChoiceDismiss);
+            Trace(@"restart while armed clicked");
+            if (!okilum_updater_restart()) exit(81);
+        }
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
