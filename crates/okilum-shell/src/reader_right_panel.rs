@@ -371,6 +371,10 @@ impl Reader {
         // under a rule, muted, this note's name bold on a light mark,
         // never link-blue. Each place opens the source there.
         let entry = self.list_preview_entry(&head.path, title.clone());
+        let body = self.body_bounds;
+        let widths = self
+            .workspace_panels()
+            .widths(&self.panel_widths, f32::from(body.size.width));
         let header = h_flex()
             .id(SharedString::from(format!("bl-source-{gx}")))
             .group(group.clone())
@@ -418,8 +422,9 @@ impl Reader {
                                 .child(title),
                         ),
                     &self.vault_root,
-                    entry.clone(),
+                    entry,
                 )
+                .beside_panel(body.right() - px(widths.backlinks), &self.backlink_hover)
                 .escape_dismissible(&self.preview_escape),
             )
             .child(
@@ -516,7 +521,7 @@ impl Reader {
                     cx.stop_propagation();
                     cx.open_url(&external[ix].1);
                 });
-                let row = div()
+                div()
                     .id(SharedString::from(format!("bl-{gx}-{lx}")))
                     .debug_selector(move || format!("backlink-place-{gx}-{lx}"))
                     .px_2()
@@ -536,8 +541,7 @@ impl Reader {
                             cx,
                         )
                     }))
-                    .child(text);
-                reader_recent::list_hover(row, &self.vault_root, entry.clone()).segment(lx + 1)
+                    .child(text)
             })
             .collect::<Vec<_>>();
         let card = v_flex().child(header).child(
@@ -597,9 +601,10 @@ impl Reader {
             .min_h(px(96.))
             .overflow_hidden()
             // Scrolling wins over previews (#1101); the list scrolls itself.
-            .on_scroll_wheel(
-                cx.listener(|this, _: &ScrollWheelEvent, _, cx| this.panel_scrolled(cx)),
-            )
+            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, window, cx| {
+                this.backlink_hover
+                    .scrolled(&this.preview_escape, window, cx);
+            }))
             .py_1()
             .when_some(empty, |panel, line| {
                 panel.child(panel_empty_line(muted, line))

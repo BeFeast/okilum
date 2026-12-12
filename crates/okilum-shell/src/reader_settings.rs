@@ -3502,6 +3502,17 @@ mod tests {
         assert!(visual.debug_bounds("reminder-note").is_some());
         assert_eq!(current(visual), at(9, 0));
 
+        // Vault settings now scroll at the default window size.
+        let content = visual.debug_bounds("settings-content").unwrap();
+        let later = visual.debug_bounds("reminder-later").unwrap();
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: content.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), content.center().y - later.center().y)),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
         // Positive control: "later" moves and is saved per vault.
         click(visual, "reminder-later");
         assert_eq!(current(visual), at(9, 30));

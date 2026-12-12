@@ -749,6 +749,7 @@ struct Reader {
     pane: reader_pane::Surface,
     /// The «Linked from» list renders only the cards in view: a hub note has thousands.
     backlinks_list: ListState,
+    backlink_hover: okilum_shell_kit::recent_hover::PanelHover,
     /// The Syncthing `.stignore` state of the open vault root (#1248), for Settings → Vault.
     stignore: Option<(PathBuf, okilum_core::syncthing_ignore::Status)>,
     /// Roots the offer was shown for in this launch: once per vault.

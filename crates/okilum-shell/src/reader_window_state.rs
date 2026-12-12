@@ -241,6 +241,7 @@ impl Reader {
                     .is_some_and(|state| state.0),
             ),
             backlinks_list: ListState::new(0, ListAlignment::Top, px(200.)),
+            backlink_hover: Default::default(),
             stignore: None,
             stignore_offered: Default::default(),
             stignore_busy: false,

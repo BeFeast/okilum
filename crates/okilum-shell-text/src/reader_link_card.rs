@@ -420,13 +420,13 @@ mod tests {
 
     #[test]
     fn model_for_attachment_includes_size_and_action() {
-        let url = "http://a/x";
+        let url = "okilum://attachment/assets/chime.wav";
         let states = BTreeMap::from([(
             url.into(),
             LinkState {
                 status: LinkStatus::Resolved,
                 reason: "Preview file".into(),
-                action_url: Some("okilum://attachment/assets/chime.wav".into()),
+                action_url: Some(url.into()),
                 target_revision: None,
                 file_bytes: Some(1250),
             },

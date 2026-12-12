@@ -12,6 +12,8 @@ const GAP: f32 = 10.;
 const PADDING: f32 = 12.;
 const CAPTION_SIZE: f32 = 11.;
 const SHOW_DELAY: Duration = Duration::from_millis(150);
+const PANEL_SHOW_DELAY: Duration = Duration::from_millis(350);
+const PANEL_SCROLL_QUIET: Duration = Duration::from_millis(300);
 /// Size of the preview body inside the card's bordered frame, in pixels.
 pub const BODY_SIZE: (u32, u32) = (314, 132);
 const LOADING: &str = "Loading preview…";
@@ -126,7 +128,7 @@ pub fn cached_row(
         click.update(cx, |hovered, _| hovered.clear());
         window.refresh();
     })
-    .when(shown, |row| attach(row, entry, vault, body))
+    .when(shown, |row| attach(row, entry, vault, body, None))
 }
 
 /// One vault-menu Recent row. The caller adds the click that opens the note.
@@ -171,14 +173,20 @@ pub fn item(
     .icon(IconName::FileText)
 }
 
-fn attach(row: Stateful<Div>, entry: NavEntry, vault: SharedString, body: Body) -> Stateful<Div> {
+fn attach(
+    row: Stateful<Div>,
+    entry: NavEntry,
+    vault: SharedString,
+    body: Body,
+    panel_left: Option<Pixels>,
+) -> Stateful<Div> {
     row.on_mouse_move(|_, window, _| window.refresh())
         .on_prepaint(move |bounds, window, cx| {
             if bounds
                 .intersect(&window.content_mask().bounds)
                 .contains(&window.mouse_position())
             {
-                card(&entry, &vault, &body, bounds, window, cx);
+                card(&entry, &vault, &body, bounds, panel_left, window, cx);
             }
         })
 }
@@ -230,13 +238,23 @@ fn card(
     vault: &str,
     body: &Body,
     row: Bounds<Pixels>,
+    panel_left: Option<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let viewport = window.viewport_size();
     let margin = window.client_inset().unwrap_or_default() + px(MARGIN);
     let width = px(CARD_WIDTH).min(viewport.width - margin * 2.);
-    let height = (viewport.height - margin - row.bottom()).max(row.top() - margin) - px(GAP);
+    let beside = panel_left
+        .map(|left| left - width - px(GAP))
+        .filter(|left| *left >= margin);
+    let above = row.top() - margin;
+    let above_panel_row = panel_left.is_some() && beside.is_none();
+    let height = if above_panel_row {
+        above
+    } else {
+        (viewport.height - margin - row.bottom()).max(above)
+    } - px(GAP);
     if width <= px(PADDING * 2.) || height < px(64.) {
         return;
     }
@@ -318,7 +336,12 @@ fn card(
         window,
         cx,
     );
-    let at = origin(window.mouse_position(), row, measured, viewport, margin);
+    let mut at = origin(window.mouse_position(), row, measured, viewport, margin);
+    if let Some(left) = beside {
+        at.x = left;
+    } else if above_panel_row {
+        at.y = (row.top() - px(GAP) - measured.height).max(margin);
+    }
     window.defer_draw(frame, at, gpui_base::POPUP_PRIORITY + 1, None);
 }
 
@@ -404,6 +427,7 @@ pub struct FileRow<T: Send + Sync + 'static> {
     load: Load<T>,
     preview: Draw<T>,
     escape: Option<EscapePreview<T>>,
+    panel: Option<(PanelHover, Pixels)>,
 }
 
 type Load<T> = fn(&Path, &str) -> Result<T, SharedString>;
@@ -416,6 +440,22 @@ struct FileHover<T> {
 
 /// Lets the owning view dismiss its active result preview before handling Escape.
 pub struct EscapePreview<T>(Rc<std::cell::RefCell<Option<WeakEntity<FileHover<T>>>>>);
+
+/// Coordinates hover previews for a scrollable side panel.
+#[derive(Clone, Default)]
+pub struct PanelHover(Rc<std::cell::Cell<Option<std::time::Instant>>>);
+
+impl PanelHover {
+    pub fn scrolled<T: Send + Sync + 'static>(
+        &self,
+        active: &EscapePreview<T>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.set(Some(cx.background_executor().now()));
+        active.dismiss(window, cx);
+    }
+}
 
 impl<T> Default for EscapePreview<T> {
     fn default() -> Self {
@@ -461,11 +501,12 @@ impl<T: Send + Sync + 'static> FileHover<T> {
         root: PathBuf,
         path: String,
         load: Load<T>,
+        delay: Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.clear(window);
-        let delay = cx.background_executor().timer(SHOW_DELAY);
+        let delay = cx.background_executor().timer(delay);
         self.task = Some(cx.spawn_in(window, async move |state, cx| {
             delay.await;
             let result = cx
@@ -525,7 +566,14 @@ impl<T: Send + Sync + 'static> LinkedRow<T> {
                 return;
             }
             self.state.update(cx, |state, cx| {
-                state.start(root.into(), entry.path.clone(), load, window, cx)
+                state.start(
+                    root.into(),
+                    entry.path.clone(),
+                    load,
+                    SHOW_DELAY,
+                    window,
+                    cx,
+                )
             });
             self.target = Some((source, entry, window.mouse_position()));
         } else if self
@@ -556,7 +604,7 @@ impl<T: Send + Sync + 'static> LinkedRow<T> {
                     // The rich-text event supplies a point rather than row bounds.
                     let line = window.text_style().line_height_in_pixels(window.rem_size());
                     let row = Bounds::new(at - point(px(0.), line), size(px(0.), line * 2.));
-                    card(&entry, &vault, &body, row, window, cx);
+                    card(&entry, &vault, &body, row, None, window, cx);
                 },
                 |_, _, _, _| {},
             )
@@ -592,7 +640,12 @@ impl<T: Send + Sync + 'static> FileRow<T> {
             load,
             preview,
             escape: None,
+            panel: None,
         }
+    }
+    pub fn beside_panel(mut self, left: Pixels, hover: &PanelHover) -> Self {
+        self.panel = Some((hover.clone(), left));
+        self
     }
     pub fn escape_dismissible(mut self, handle: &EscapePreview<T>) -> Self {
         self.escape = Some(EscapePreview(handle.0.clone()));
@@ -616,6 +669,7 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
             load,
             preview,
             escape,
+            panel,
         } = self;
         let (root, path) = if let Some((root, relative)) = entry.external_vault_target() {
             (root.to_owned(), relative.to_owned())
@@ -634,6 +688,7 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
         let state = window.use_keyed_state(id, cx, |_, _| FileHover::default());
         let scroll = state.clone();
         let click = state.clone();
+        let panel_left = panel.as_ref().map(|(_, left)| *left);
         let display = state
             .read(cx)
             .result
@@ -647,7 +702,15 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
             }
             state.update(cx, |state, cx| {
                 if *over {
-                    state.start(root.clone(), path.clone(), load, window, cx);
+                    let delay = panel.as_ref().map_or(SHOW_DELAY, |(panel, _)| {
+                        let quiet = panel.0.get().map_or(Duration::ZERO, |at| {
+                            let elapsed =
+                                cx.background_executor().now().saturating_duration_since(at);
+                            PANEL_SCROLL_QUIET.saturating_sub(elapsed) + PANEL_SCROLL_QUIET
+                        });
+                        PANEL_SHOW_DELAY.max(quiet)
+                    });
+                    state.start(root.clone(), path.clone(), load, delay, window, cx);
                 } else {
                     state.clear(window);
                 }
@@ -659,7 +722,9 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             click.update(cx, |state, _| state.clear(window));
         })
-        .when_some(display, |row, body| attach(row, entry, vault, body))
+        .when_some(display, |row, body| {
+            attach(row, entry, vault, body, panel_left)
+        })
     }
 }
 
