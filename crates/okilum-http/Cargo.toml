@@ -23,6 +23,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 
 
 [dev-dependencies]
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 velopack = { version = "=1.2.161", features = ["public-utils", "helper-replacement-tests"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,5 @@
 use super::*;
-use okilum_t3::projects::portfolio::ManagerBindingEdit;
+use okilum_t3::projects::portfolio::{ManagerBindingEdit, RetainedCreationScopeChanged};
 
 pub(super) fn controls<H: Host>(
     host: &H,
@@ -22,9 +22,18 @@ pub(super) fn controls<H: Host>(
         .threads_for(entry)
         .filter(|thread| thread.archived_at.is_none() && thread.deleted_at.is_none())
         .collect::<Vec<_>>();
+    let retained = directory
+        .dashboard
+        .manager_creation_retained
+        .as_ref()
+        .filter(|(id, _)| *id == entry.id)
+        .map(|(_, title)| title.clone());
+    // A thread the lost launch may have made carries its title: list it first.
+    let launched = |title: &str| retained.as_deref() == Some(title);
     candidates.sort_by(|a, b| {
-        b.is_pinned()
-            .cmp(&a.is_pinned())
+        launched(&b.title)
+            .cmp(&launched(&a.title))
+            .then_with(|| b.is_pinned().cmp(&a.is_pinned()))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -63,6 +72,24 @@ pub(super) fn controls<H: Host>(
             )
             .when(busy, |view| {
                 view.child(div().text_sm().child("Saving manager binding…"))
+            })
+            .when(retained.is_some(), |view| {
+                view.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(div().text_sm().child(
+                            "Bind the thread the earlier Create made, or forget that attempt. Nothing is launched until you press Create again.",
+                        ))
+                        .child(
+                            Button::new("forget-manager-creation")
+                                .small()
+                                .outline()
+                                .disabled(busy)
+                                .label("Forget earlier attempt")
+                                .on_click(cx.listener(|host: &mut H, _, _, cx| forget(host, cx))),
+                        ),
+                )
             })
             .when_some(
                 directory.dashboard.manager_binding_error.clone(),
@@ -124,8 +151,8 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
     }
     let origin = origin.clone();
     let environment = environment.environment_id.clone();
-    let peer = entry.peer.as_ref().map(|peer| peer.environment_id.clone());
     let entry = entry.clone();
+    let entry_id = entry.id.clone();
     let vault = host.vault_root().to_path_buf();
     let state = state.to_path_buf();
     let gateway = gateway.clone();
@@ -146,10 +173,7 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
                 }
                 let edit = ManagerBindingEdit::open(&bind_vault, &entry, &environment, &project)?;
                 match selection {
-                    Some(id) => {
-                        gateway.verify_manager_target(peer.as_deref(), &project, &id)?;
-                        edit.save(&state, &id)
-                    }
+                    Some(id) => edit.bind_existing(&state, &*gateway, &origin, &id),
                     None => edit.create(&state, &*gateway, &origin),
                 }
             })
@@ -166,11 +190,17 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
                     if active {
                         navigation.t3.dashboard.manager_binding_busy = false;
                         navigation.t3.dashboard.manager_choice = false;
+                        navigation.t3.dashboard.manager_creation_retained = None;
                     }
                     navigation.t3.retry_linked();
                     super::super::refresh_t3_picker(host, cx);
                 }
                 Err(error) if active => {
+                    if let Some(changed) = error.downcast_ref::<RetainedCreationScopeChanged>() {
+                        navigation.t3.dashboard.manager_creation_retained =
+                            Some((entry_id.clone(), changed.title.clone()));
+                        navigation.t3.dashboard.manager_choice = true;
+                    }
                     navigation.t3.dashboard.manager_binding_busy = false;
                     navigation.t3.dashboard.manager_binding_error = Some(format!("{error:#}"));
                     super::super::load_portfolio(host, cx);
@@ -178,6 +208,66 @@ fn bind<H: Host>(host: &mut H, selection: Option<String>, cx: &mut Context<H>) {
                 }
                 Err(_) => {}
             }
+        });
+    })
+    .detach();
+    cx.notify();
+}
+
+/// Explicitly drops a retained creation. Launches nothing: a thread the
+/// earlier request made stays in T3, and the next Create is a new request.
+fn forget<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let directory = &host.navigation().t3;
+    let (Some(entry), Some(state), Some(origin)) = (
+        directory.active_entry(),
+        host.session_directory(),
+        &directory.origin,
+    ) else {
+        return;
+    };
+    if directory.dashboard.manager_binding_busy
+        || directory
+            .dashboard
+            .manager_creation_retained
+            .as_ref()
+            .is_none_or(|(id, _)| *id != entry.id)
+    {
+        return;
+    }
+    let Some(environment) = entry.peer.as_ref().or(directory.identity.as_ref()) else {
+        return;
+    };
+    let project = linked::raw_project_id(entry).to_owned();
+    let origin = origin.clone();
+    let environment = environment.environment_id.clone();
+    let entry = entry.clone();
+    let vault = host.vault_root().to_path_buf();
+    let state = state.to_path_buf();
+    let generation = host.navigation().generation;
+    let dashboard = &mut host.navigation_mut().t3.dashboard;
+    dashboard.manager_binding_busy = true;
+    dashboard.manager_binding_error = None;
+    cx.spawn(async move |host, cx| {
+        let forget_vault = vault.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                ManagerBindingEdit::open(&forget_vault, &entry, &environment, &project)?
+                    .forget_retained_creation(&state, &origin)
+            })
+            .await;
+        let _ = host.update(cx, |host, cx| {
+            if host.vault_root() != vault || host.navigation().generation != generation {
+                return;
+            }
+            let navigation = host.navigation_mut();
+            let dashboard = &mut navigation.t3.dashboard;
+            dashboard.manager_binding_busy = false;
+            match result {
+                Ok(()) => dashboard.manager_creation_retained = None,
+                Err(error) => dashboard.manager_binding_error = Some(format!("{error:#}")),
+            }
+            cx.notify();
         });
     })
     .detach();

@@ -62,17 +62,18 @@ folder's dashboard even when it has no T3 project.
 
 ### Assignment rule
 
-Only explicit `t3` IDs bind a T3 project to a goal. `portfolio::assign`
+Explicit `t3` IDs bind a T3 project to a goal. A workspace on this machine
+inside exactly one goal folder binds to that goal (A4); the origins and
+conditions are in `docs/projects-picker-fallback.md`. `portfolio::assign`
 implements the table; the unit test `assignment_rule_table` has one case per
 row and runs each case with the input order and the activity dates reversed.
-
-Automatic matching: see #3593.
 
 | Row | Situation | Result |
 |---|---|---|
 | A1 | A goal's `t3` lists the project ID (or its executor project) | The project binds: it takes the goal's cadence and `title`. One goal can list several projects |
 | A2 | Two or more goals list the same ID | The project binds to none of them and stays `weekly`; each goal keeps its folder-only row |
-| A3 | No goal lists the project, even if its folder or repository is named like a goal or lies in a goal's folder | The project stays `weekly` in its ordinary section |
+| A3 | No goal lists the project and A4 does not apply, even if its folder or repository is named like a goal | The project stays `weekly` in its ordinary section |
+| A4 | No goal lists the project, it comes from a T3 server on this machine (loopback), and its canonical workspace lies inside exactly one goal folder whose goal has no `t3` list | The project binds as in A1. Direct remote and linked rows never bind this way |
 | C1 | The goal's declared folder is scratch: a `qa-evidence` or `fixture-*` component in its vault-relative path, or archived or read-only lifecycle on the folder or an ancestor up to the vault root, along the declared path or the folder it resolves to (through a symlink) inside the vault | The goal binds nothing and does not count for A2. Its folder-only row appears only in search, tagged `archived` |
 | C4 | `vault:` names a folder that does not resolve to a directory inside the vault (deleted, not synced yet, or escaping) | Same as C1, without a folder-only row |
 | C2 | The T3 project is archived (T3's flag, a scratch path, or archived or read-only lifecycle in the vault the catalog resolved from its workspace root) | It binds to no goal |
@@ -153,6 +154,16 @@ sends through T3 MCP. A lost response retains the original request ID, and
 only an explicit retry resubmits it. An unavailable link keeps the draft.
 When the MCP sign-in or peer link changes, the previous delivery must be
 checked in T3 before deciding how to proceed.
+**Discard** clears only the pending record: the composer keeps its draft,
+edited or not, for editing or an explicit resend, and an empty composer gets
+the discarded text back.
+
+**Create manager thread** keeps its request until a reply binds the thread.
+If the reply is lost and the sign-in or link then changes, the old request is
+never retried and no second thread is launched. The panel lists the project's
+threads (the one titled like the lost launch first) so the user can bind the
+thread T3 made, or **Forget earlier attempt**; only a later Create launches
+a new request.
 
 «Open in T3» opens the T3 desktop app with `t3code://threads/<env>/<thread>`
 (the Manager, else the newest top-level thread). The web page is only the

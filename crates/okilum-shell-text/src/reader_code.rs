@@ -3,7 +3,54 @@ use crate::prelude::*;
 use gpui_base::{text::CodeBlock, POPUP_PRIORITY};
 use okilum_core::code_language;
 use okilum_shell_kit::file_glyph;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+/// One active language card per rendered markdown surface.
+struct LanguageCardSession {
+    owner: Cell<Option<usize>>,
+    glyphs: RefCell<Vec<(usize, Bounds<Pixels>)>>,
+}
+
+fn language_card_session(window: &Window) -> Rc<LanguageCardSession> {
+    thread_local! {
+        static SESSIONS: RefCell<HashMap<EntityId, Rc<LanguageCardSession>>> = RefCell::new(HashMap::new());
+    }
+    let view = window.current_view();
+    SESSIONS.with(|sessions| {
+        sessions
+            .borrow_mut()
+            .entry(view)
+            .or_insert_with(|| {
+                Rc::new(LanguageCardSession {
+                    owner: Cell::new(None),
+                    glyphs: RefCell::new(Vec::new()),
+                })
+            })
+            .clone()
+    })
+}
+
+fn register_language_glyph(session: &LanguageCardSession, offset: usize, trigger: Bounds<Pixels>) {
+    let mut glyphs = session.glyphs.borrow_mut();
+    if let Some(entry) = glyphs.iter_mut().find(|(o, _)| *o == offset) {
+        *entry = (offset, trigger);
+    } else {
+        glyphs.push((offset, trigger));
+    }
+}
+
+fn foreign_glyph_hovered(
+    session: &LanguageCardSession,
+    offset: usize,
+    pointer: Point<Pixels>,
+) -> bool {
+    session
+        .glyphs
+        .borrow()
+        .iter()
+        .any(|(other, bounds)| *other != offset && bounds.contains(&pointer))
+}
 
 struct CopyState {
     value: SharedString,
@@ -194,16 +241,26 @@ fn language_glyph(
         .child(
             canvas(
                 move |glyph, window, cx| {
+                    let session = language_card_session(window);
                     let trigger = glyph.intersect(&window.content_mask().bounds);
-                    let shown = hover.get();
+                    if !trigger.is_empty() {
+                        register_language_glyph(&session, offset, trigger);
+                    }
+                    let mut shown = hover.get();
                     let pointer = window.mouse_position();
+                    let on_glyph = !trigger.is_empty() && trigger.contains(&pointer);
                     let over_card = shown
                         .card
                         .is_some_and(|card| trigger.union(&card).contains(&pointer));
-                    let card = if !shown.pointer_exited
-                        && !trigger.is_empty()
-                        && (trigger.contains(&pointer) || over_card)
-                    {
+                    let foreign_glyph = foreign_glyph_hovered(&session, offset, pointer);
+                    let wants = !trigger.is_empty()
+                        && (on_glyph || (!shown.pointer_exited && over_card && !foreign_glyph));
+                    if on_glyph {
+                        shown.pointer_exited = false;
+                        session.owner.set(Some(offset));
+                    }
+                    let show = wants && (on_glyph || session.owner.get() == Some(offset));
+                    let card = if show {
                         draw_language_card(
                             language_tooltip(offset, icon, color, label, extension, cx),
                             glyph,
@@ -211,18 +268,28 @@ fn language_glyph(
                             cx,
                         )
                     } else {
+                        if session.owner.get() == Some(offset) && !wants {
+                            session.owner.set(None);
+                        }
                         None
                     };
-                    hover.set(LanguageHover { card, ..shown });
-                    (trigger, hover)
+                    hover.set(LanguageHover {
+                        pointer_exited: shown.pointer_exited,
+                        card,
+                    });
+                    (trigger, hover, session, offset)
                 },
-                |_, (trigger, hover), window, _| {
+                |_, (trigger, hover, session, offset), window, _| {
                     let shown = hover.get();
                     let active = shown.card.map_or(trigger, |card| trigger.union(&card));
-                    let owner = window.current_view();
+                    let view = window.current_view();
                     let state = hover.clone();
+                    let claim = session.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                         if phase.capture() {
+                            if !trigger.is_empty() && trigger.contains(&event.position) {
+                                claim.owner.set(Some(offset));
+                            }
                             let state_now = state.get();
                             state.set(LanguageHover {
                                 pointer_exited: false,
@@ -231,10 +298,11 @@ fn language_glyph(
                             if (!trigger.is_empty() && active.contains(&event.position))
                                 != state_now.card.is_some()
                             {
-                                cx.notify(owner);
+                                cx.notify(view);
                             }
                         }
                     });
+                    let owner = session.clone();
                     window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
                         if phase.capture() {
                             let shown = hover.get();
@@ -242,8 +310,11 @@ fn language_glyph(
                                 card: None,
                                 pointer_exited: true,
                             });
+                            if owner.owner.get() == Some(offset) {
+                                owner.owner.set(None);
+                            }
                             if shown.card.is_some() {
-                                cx.notify(owner);
+                                cx.notify(view);
                             }
                         }
                     });

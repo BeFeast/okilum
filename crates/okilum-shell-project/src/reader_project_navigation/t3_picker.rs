@@ -282,6 +282,9 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
             #[cfg(not(any(test, feature = "test-support")))]
             let fixture = None;
             let alias = environment.alias.clone();
+            let primary = RowOrigin::Primary {
+                this_machine: environment.is_loopback(),
+            };
             let gateway = this
                 .update(cx, |_, cx| {
                     picker_gateway(environment, fixture, access.clone(), cx)
@@ -326,7 +329,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     state.clone(),
                     open_vaults.clone(),
                     &catalog,
-                    None,
+                    &primary,
                     &mut paths,
                 )
                 .await;
@@ -361,7 +364,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     state.clone(),
                     open_vaults.clone(),
                     &catalog,
-                    None,
+                    &primary,
                     &mut paths,
                 )
                 .await;
@@ -447,7 +450,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                                     state.clone(),
                                     open_vaults.clone(),
                                     &catalog,
-                                    None,
+                                    &primary,
                                     &mut paths,
                                 )
                                 .await;
@@ -576,6 +579,7 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: Some(folder.to_string_lossy().into_owned()),
+                local_workspace: None,
                 sort_name: None,
                 cadence: None,
                 archived: false,
@@ -629,6 +633,7 @@ pub fn start_vault_dashboard<H: Host>(
         vault_name: None,
         linked_vault_issue: None,
         workspace_root: Some(root.to_string_lossy().into_owned()),
+        local_workspace: None,
         sort_name: None,
         cadence: None,
         archived: false,
@@ -870,6 +875,27 @@ impl PathCache {
     }
 }
 
+/// Where the rows of one snapshot come from. Only rows from a T3 server on
+/// this machine carry workspace evidence for automatic portfolio matching
+/// (`docs/projects-picker-fallback.md`).
+#[derive(Clone, Debug)]
+enum RowOrigin {
+    /// The primary connection; `this_machine` when its host is loopback.
+    Primary {
+        this_machine: bool,
+    },
+    Linked(okilum_t3::ServerIdentity),
+}
+
+impl RowOrigin {
+    fn peer(&self) -> Option<&okilum_t3::ServerIdentity> {
+        match self {
+            Self::Primary { .. } => None,
+            Self::Linked(identity) => Some(identity),
+        }
+    }
+}
+
 async fn make_snapshot(
     executor: &gpui::BackgroundExecutor,
     alias: Option<&str>,
@@ -877,7 +903,7 @@ async fn make_snapshot(
     state: Option<PathBuf>,
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
-    peer: Option<okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
 ) -> Snapshot {
     make_snapshot_cached(
         executor,
@@ -886,7 +912,7 @@ async fn make_snapshot(
         state,
         open_vaults,
         catalog,
-        peer,
+        origin,
         &mut PathCache::default(),
     )
     .await
@@ -900,7 +926,7 @@ async fn make_snapshot_cached(
     state: Option<PathBuf>,
     open_vaults: Vec<PathBuf>,
     catalog: &catalog::Catalog,
-    peer: Option<okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
     paths: &mut PathCache,
 ) -> Snapshot {
     let threads = catalog.threads.clone();
@@ -944,6 +970,7 @@ async fn make_snapshot_cached(
     }
     let vault = vault.to_owned();
     let alias = alias.map(str::to_owned);
+    let origin = origin.clone();
     let inputs = (open_vaults, state);
     let mut cache = std::mem::take(paths);
     if !cache.fresh(&inputs) {
@@ -973,16 +1000,14 @@ async fn make_snapshot_cached(
             let works = projects
                 .into_iter()
                 .map(|row| {
-                    let work = match cache.rows.remove(&row.id) {
-                        Some((cached, work)) if cached == row => work,
-                        _ => path_work(
-                            &vault,
-                            &cache.known_vaults,
-                            alias.as_deref(),
-                            peer.as_ref(),
-                            &row,
-                        ),
-                    };
+                    let work = reuse_or_redo(
+                        cache.rows.remove(&row.id),
+                        &vault,
+                        &cache.known_vaults,
+                        alias.as_deref(),
+                        &origin,
+                        &row,
+                    );
                     rows.insert(row.id.clone(), (row, work.clone()));
                     work
                 })
@@ -1022,14 +1047,49 @@ async fn make_snapshot_cached(
     }
 }
 
+/// The path work for `row`: the cached work while the row is unchanged, with
+/// its rule A4 workspace evidence checked against the file system again, so
+/// a workspace removed or retargeted since stops matching at once.
+fn reuse_or_redo(
+    cached: Option<(okilum_t3::Project, PathWork)>,
+    vault: &Path,
+    known_vaults: &[PathBuf],
+    alias: Option<&str>,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+) -> PathWork {
+    match cached {
+        Some((cached, mut work)) if &cached == row => {
+            work.entry.local_workspace =
+                local_workspace(vault, origin, row, work.entry.local_workspace.take());
+            work
+        }
+        _ => path_work(vault, known_vaults, alias, origin, row),
+    }
+}
+
+/// Rule A4 evidence: only a workspace on this machine, canonical, so a
+/// symlink counts where its files live (`docs/projects-picker-fallback.md`).
+fn local_workspace(
+    vault: &Path,
+    origin: &RowOrigin,
+    row: &okilum_t3::Project,
+    previous: Option<portfolio::LocalWorkspace>,
+) -> Option<portfolio::LocalWorkspace> {
+    matches!(origin, RowOrigin::Primary { this_machine: true })
+        .then(|| portfolio::LocalWorkspace::read(&row.workspace_root, vault, previous))
+        .flatten()
+}
+
 /// The file-system work for one T3 project row; see [`PathCache`].
 fn path_work(
     vault: &Path,
     known_vaults: &[PathBuf],
     alias: Option<&str>,
-    peer: Option<&okilum_t3::ServerIdentity>,
+    origin: &RowOrigin,
     row: &okilum_t3::Project,
 ) -> PathWork {
+    let peer = origin.peer();
     let (resolved, linked_vault_issue) = if peer.is_none() {
         (catalog::resolve_vault(vault, known_vaults, row), None)
     } else {
@@ -1039,6 +1099,8 @@ fn path_work(
         }
     };
     let archived = portfolio::archived_workspace(&row.workspace_root, resolved.as_ref());
+    // Display above and below stays the same for every origin.
+    let local_workspace = local_workspace(vault, origin, row, None);
     let folder = resolved.as_ref().map(|v| v.folder.clone());
     let vault_root = resolved.as_ref().map(|v| v.root.clone());
     let vault_name = resolved.as_ref().map(|v| v.name.clone());
@@ -1112,6 +1174,7 @@ fn path_work(
             vault_name,
             linked_vault_issue,
             workspace_root: Some(workspace_root.clone()),
+            local_workspace,
             cadence: None,
             archived,
             project: Project {

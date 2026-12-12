@@ -71,6 +71,18 @@ enum LinkedAction {
     Discard,
 }
 
+/// The composer text after a resolved action, or `None` to leave it as is.
+/// A delivered message clears an unchanged draft. Discard only clears the
+/// pending record: the draft stays for editing or an explicit resend, and an
+/// empty composer gets the discarded text back.
+fn composer_after(action: LinkedAction, composer: &str, sent: &str) -> Option<String> {
+    if action == LinkedAction::Discard {
+        composer.trim().is_empty().then(|| sent.to_owned())
+    } else {
+        (composer.trim() == sent).then(String::new)
+    }
+}
+
 enum LinkedOutcome {
     Resolved,
     Checked(bool),
@@ -158,7 +170,7 @@ impl Chat {
                 };
                 (result, pending(&journal))
             }).await;
-            if matches!(&result, Ok(LinkedOutcome::Resolved)) {
+            if action != LinkedAction::Discard && matches!(&result, Ok(LinkedOutcome::Resolved)) {
                 if let Some((drafts, key)) = retained_draft {
                     let mut drafts = drafts.borrow_mut();
                     if drafts.get(&key).is_some_and(|draft| draft.trim() == sent_text) {
@@ -192,9 +204,10 @@ impl Chat {
                     }
                     Ok(LinkedOutcome::Resolved) => {
                         if let Some(input) = &chat.input {
-                            if input.read(cx).value().trim() == sent_text {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                                chat.remember_draft("");
+                            let composer = input.read(cx).value().to_string();
+                            if let Some(value) = composer_after(action, &composer, &sent_text) {
+                                input.update(cx, |input, cx| input.set_value(&value, window, cx));
+                                chat.remember_draft(&value);
                             }
                         }
                     }
@@ -310,5 +323,57 @@ impl Chat {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{composer_after, LinkedAction};
+
+    #[test]
+    fn discard_keeps_an_unchanged_draft_for_an_explicit_resend() {
+        let pending = "Please confirm the build";
+        assert_eq!(
+            composer_after(LinkedAction::Discard, pending, pending),
+            None
+        );
+        assert_eq!(
+            composer_after(LinkedAction::Discard, &format!("{pending}\n"), pending),
+            None
+        );
+    }
+
+    #[test]
+    fn discard_keeps_an_edited_draft() {
+        assert_eq!(
+            composer_after(
+                LinkedAction::Discard,
+                "Please confirm the release build",
+                "Please confirm the build"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn discard_restores_the_pending_text_into_an_empty_composer() {
+        let pending = "Please confirm the build";
+        assert_eq!(
+            composer_after(LinkedAction::Discard, "  ", pending).as_deref(),
+            Some(pending)
+        );
+    }
+
+    #[test]
+    fn delivery_clears_only_an_unchanged_draft() {
+        let sent = "Please confirm the build";
+        for action in [
+            LinkedAction::Send,
+            LinkedAction::Retry,
+            LinkedAction::Confirm,
+        ] {
+            assert_eq!(composer_after(action, sent, sent).as_deref(), Some(""));
+            assert_eq!(composer_after(action, "Edited", sent), None);
+        }
     }
 }
