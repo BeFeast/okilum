@@ -1,6 +1,6 @@
 //! Moves the directory entry of a file symlink. All payloads come from readlink.
-use crate::vault_mutation::{MoveScope, validate_directories};
-use anyhow::{Context, Result, bail, ensure};
+use crate::vault_mutation::{validate_directories, MoveScope};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
@@ -378,7 +378,7 @@ fn parent_any(root: &Path, item: &Path) -> Result<(Directory, OsString)> {
 #[cfg(unix)]
 mod platform {
     use super::*;
-    use rustix::fs::{AtFlags, FileType, RenameFlags, readlinkat, statat, symlinkat, unlinkat};
+    use rustix::fs::{readlinkat, statat, symlinkat, unlinkat, AtFlags, FileType, RenameFlags};
     use std::os::unix::ffi::OsStringExt;
     pub(super) struct Directory(pub(super) fs::File);
 
@@ -480,15 +480,15 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use crate::windows_files::{Directory as Pinned, Identity, file_identity, move_no_replace};
+    use crate::windows_files::{file_identity, move_no_replace, Directory as Pinned, Identity};
     use std::io;
     use std::os::windows::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, SetFileInformationByHandle,
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
     };
 
     pub(super) struct Directory(Pinned);

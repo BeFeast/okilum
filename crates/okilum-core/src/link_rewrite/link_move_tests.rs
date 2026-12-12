@@ -1,5 +1,5 @@
 use super::{Operation, Preview};
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[cfg(unix)]
