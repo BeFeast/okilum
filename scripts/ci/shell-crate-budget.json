@@ -5,7 +5,7 @@
       "max_lines": 241055,
       "measured": {
         "lines": 240955,
-        "commit": "Move the Feedback payload model into okilum-shell-feedback (#PRNUM)",
+        "commit": "Move the Feedback payload model into okilum-shell-feedback (#3809)",
         "date": "2026-12-12",
         "lowered_from": 243450,
         "reason": "Moved the Feedback payload, attachment and transport model, identity, drafts, video selection checks and the render-scale snapshot (2,277 lines with their tests) out of okilum-shell. Main 9effaec7c measured 243,232; this branch measures 240,955. The limit leaves 100 lines of headroom for the four PRs that were red on the budget (#3787 +5, #3788 +4, #3790 +17, #3792 +35)."
