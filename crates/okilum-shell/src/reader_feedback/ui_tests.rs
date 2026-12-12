@@ -1344,3 +1344,8 @@ fn feedback1502_capture_targets_only_the_owner_window(cx: &mut TestAppContext) {
         });
     });
 }
+
+#[test]
+fn video_hint_names_the_90_mb_client_cap() {
+    assert!(video_hint().contains("up to 90 MB"));
+}

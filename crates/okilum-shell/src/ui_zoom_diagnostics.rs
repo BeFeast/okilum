@@ -8,8 +8,7 @@
 //! and drawable size. It is read-only and never changes a scale.
 use super::*;
 
-mod snapshot;
-pub(crate) use snapshot::Snapshot;
+pub(crate) use okilum_shell_feedback::ui_zoom_diagnostics::Snapshot;
 
 pub(crate) fn snapshot(window: &Window, cx: &App) -> Snapshot {
     let viewport = window.viewport_size();
