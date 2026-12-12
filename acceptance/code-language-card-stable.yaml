@@ -1,16 +1,23 @@
 # #3808: inspect six frames over at least 1.6 s with the pointer stationary,
-# then cross the gap directly into the card and leave.
+# then cross the gap directly into the card and leave. With three fenced blocks,
+# moving between glyphs shows exactly one card at a time.
 appearance: dark
 preferences: {theme: obsidianite, note_open_mode: read}
 rig: {persistent_pointer: true}
 note: |
-  Fenced sample
+  Fenced samples
 
   ```md
   Amber
   Cedar
+  ```
+
+  ```md
   Birch
   Maple
+  ```
+
+  ```md
   Spruce
   Ash
   ```
@@ -20,44 +27,73 @@ region: [350, 100, 665, 620]
 ready_text: Closing paragraph
 steps:
   - id: before-hover
-    region: &card [830, 132, 165, 58]
+    region: &card1 [830, 132, 165, 58]
     text_absent: Markdown
   - id: hover-01
     hover_direct: [970, 199]
     wait: 0.2
-    region: *card
+    region: *card1
     text: Markdown
   - id: hover-02
     wait: 0.3
-    region: *card
+    region: *card1
     text: Markdown
   - id: hover-03
     wait: 0.3
-    region: *card
+    region: *card1
     text: Markdown
   - id: hover-04
     wait: 0.3
-    region: *card
+    region: *card1
     text: Markdown
   - id: hover-05
     wait: 0.3
-    region: *card
+    region: *card1
     text: Markdown
   - id: hover-06
     wait: 0.4
-    region: *card
+    region: *card1
     text: Markdown
   - id: enter-card
     hover_direct: [970, 164]
     wait: 0.5
-    # The cursor can obscure the label. Check the upper border instead.
     pixels:
       region: [875, 132, 70, 6]
       expression: "abs(r-58/255)<0.003 && abs(g-53/255)<0.003 && abs(b-80/255)<0.003"
       min: 60
       max: 80
+  - id: glyph-2
+    hover_direct: [970, 285]
+    wait: 0.2
+    region: &card2 [830, 218, 165, 58]
+    text: Markdown
+  - id: glyph-2-no-card1
+    wait: 0
+    region: *card1
+    text_absent: Markdown
+  - id: glyph-2-no-card3
+    wait: 0
+    region: &card3 [830, 304, 165, 58]
+    text_absent: Markdown
+  - id: glyph-2-stable
+    wait: 0.5
+    region: *card2
+    text: Markdown
+  - id: glyph-2-stable-no-card1
+    wait: 0
+    region: *card1
+    text_absent: Markdown
+  - id: glyph-2-again
+    hover_direct: [970, 285]
+    wait: 0.3
+    region: *card2
+    text: Markdown
+  - id: glyph-2-again-no-card1
+    wait: 0
+    region: *card1
+    text_absent: Markdown
   - id: leave
     hover_direct: [700, 199]
     wait: 0.5
-    region: *card
+    region: *card1
     text_absent: Markdown
