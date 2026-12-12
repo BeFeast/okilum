@@ -75,8 +75,8 @@ pub fn unavailable_reason(error: &anyhow::Error) -> Option<UnavailableNoteLink> 
             .copied()
     })
 }
-/// Rename, move, and Inbox Move refuse symlinked notes (#3729).
-pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
+/// Ordinary file moves do not accept symlink entries.
+pub const LINK_MUTATION_REFUSED: &str = "Use a linked note move to rename or move this symlink";
 /// Trash refuses symlinked note paths until move semantics are defined (#3732).
 pub const LINK_TRASH_REFUSED: &str = "Linked notes can't be moved to Trash in Okilum yet";
 /// User-visible write refusal for targets outside the vault.
@@ -324,6 +324,17 @@ pub fn published_identity(
 /// Read only from the handle admitted by the vault-relative open.
 pub fn read_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
     read_opened(open_note(vault_root, path)?)
+}
+
+/// Read an ordinary source for rewriting without admitting a symlink leaf.
+pub(crate) fn read_regular_note_bytes(vault_root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    read_opened(open_regular_note(vault_root, path)?)
+}
+
+pub(crate) fn open_regular_note(vault_root: &Path, path: &Path) -> std::io::Result<fs::File> {
+    let relative = note_relative(vault_root, path)?;
+    check_local_source(path)?;
+    open_leaf(vault_root, relative, false)
 }
 
 fn read_opened(mut file: impl std::io::Read) -> std::io::Result<Vec<u8>> {

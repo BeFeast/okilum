@@ -434,6 +434,7 @@ fn unavailable_link_read_error(error: &std::io::Error) -> bool {
         .is_some_and(|source| source.is::<crate::note_symlink::UnavailableNoteLink>())
 }
 
+#[cfg(test)]
 pub(crate) fn read_source(path: &Path) -> std::io::Result<String> {
     if cloud_placeholder(path) {
         return Err(std::io::Error::new(

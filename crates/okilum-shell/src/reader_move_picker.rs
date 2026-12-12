@@ -179,7 +179,7 @@ impl Reader {
         let meta = std::fs::symlink_metadata(root.join(from))?;
         anyhow::ensure!(
             meta.is_dir()
-                || (meta.is_file()
+                || ((meta.is_file() || meta.file_type().is_symlink())
                     && Path::new(from)
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("md"))),
@@ -189,7 +189,6 @@ impl Reader {
             std::fs::symlink_metadata(root.join(folder))?.is_dir(),
             "Destination folder changed"
         );
-        okilum_core::note_symlink::refuse_link_mutation(root, Path::new(from))?;
         let name = Path::new(from)
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("Missing item name"))?;

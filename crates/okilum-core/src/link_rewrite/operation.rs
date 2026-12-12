@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     file_editor::{EditorLock, FileEditor, Save},
-    note_move::MovePlan,
+    note_move::{LinkTransfer, MovePlan},
 };
 use std::path::PathBuf;
 
@@ -11,6 +11,10 @@ pub struct Operation {
     pub root: PathBuf,
     #[serde(default)]
     pub directory: Option<crate::note_move::DirectorySnapshot>,
+    #[serde(default)]
+    link: Option<LinkTransfer>,
+    #[serde(default)]
+    reverse_link: Option<LinkTransfer>,
     pub from: String,
     pub to: String,
     pub files: BTreeMap<String, Versions>,
@@ -50,17 +54,28 @@ impl Operation {
     fn move_completed(&self) -> Result<bool> {
         let from = self.root.join(&self.from);
         let to = self.root.join(&self.to);
-        let source_exists = from.try_exists()?;
-        let target_exists = to.try_exists()?;
+        self.move_completed_at(&from, &to)
+    }
+
+    fn move_completed_at(&self, from: &Path, to: &Path) -> Result<bool> {
+        let exists = |path: &Path| -> std::io::Result<bool> {
+            match fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        };
+        let source_exists = exists(from)?;
+        let target_exists = exists(to)?;
         #[cfg(target_os = "macos")]
         if source_exists && target_exists {
             use std::os::unix::fs::MetadataExt;
-            let source = fs::symlink_metadata(&from)?;
-            let target = fs::symlink_metadata(&to)?;
+            let source = fs::symlink_metadata(from)?;
+            let target = fs::symlink_metadata(to)?;
             let source_parent = from.parent().context("Missing source folder")?;
             let target_parent = to.parent().context("Missing destination folder")?;
-            if !source.file_type().is_symlink()
-                && !target.file_type().is_symlink()
+            if (self.link.is_some()
+                || (!source.file_type().is_symlink() && !target.file_type().is_symlink()))
                 && (source.dev(), source.ino()) == (target.dev(), target.ino())
                 && source_parent.canonicalize()? == target_parent.canonicalize()?
             {
@@ -83,7 +98,10 @@ impl Operation {
                 return Ok(new);
             }
         }
-        ensure!(!(source_exists && target_exists), "Both source and destination exist; recovery will not guess which belongs to the operation");
+        ensure!(
+            !(source_exists && target_exists),
+            "Both source and destination exist; recovery will not guess which belongs to the operation"
+        );
         Ok(!source_exists && target_exists)
     }
 
@@ -116,7 +134,13 @@ impl Operation {
         ensure!(
             operation.root.is_absolute()
                 && operation.from != operation.to
-                && (operation.directory.is_some() || operation.files.contains_key(&operation.from)),
+                && (operation.directory.is_some()
+                    || operation.link.is_some()
+                    || operation.files.contains_key(&operation.from))
+                && (operation.link.is_none()
+                    || (operation.directory.is_none()
+                        && !operation.files.contains_key(&operation.from)))
+                && (operation.reverse_link.is_none() || operation.link.is_some()),
             "Invalid recovery operation identity"
         );
         for name in operation
@@ -203,8 +227,28 @@ impl Operation {
         let mut operation = Self::load(path)?;
         let _admission = okilum_write_authority::operation(&operation.root)?;
         ensure!(!operation.reverted, "This operation was already reverted");
-        let moved = operation.move_completed()?;
-        let _move_admission = if moved {
+        let root = operation.root.clone();
+        let from = PathBuf::from(&operation.from);
+        let to = PathBuf::from(&operation.to);
+        let _link_locks = if operation.link.is_some() {
+            let drafts = state.join("editor-drafts");
+            Some((
+                FileEditor::reserve_destination(&root.join(&from), &drafts)?,
+                FileEditor::reserve_destination(&root.join(&to), &drafts)?,
+            ))
+        } else {
+            None
+        };
+        let moved = if let Some(reverse) = &operation.reverse_link {
+            !reverse.published(&root, &to, &from, || {
+                operation.move_completed_at(&root.join(&to), &root.join(&from))
+            })?
+        } else if let Some(link) = &operation.link {
+            link.published(&root, &from, &to, || operation.move_completed())?
+        } else {
+            operation.move_completed()?
+        };
+        let _move_admission = if moved && operation.link.is_none() {
             Some(
                 crate::vault_mutation::MoveScope::prepare(
                     &operation.root,
@@ -242,13 +286,16 @@ impl Operation {
                 "{current} has an unrelated unsaved draft; resolve it before reverting"
             );
             let bytes = editor.current()?;
-            ensure!(bytes==versions.before || bytes==versions.after,"{current} changed since the move; its preimage is retained, but it cannot be reverted automatically");
+            ensure!(
+                bytes == versions.before || bytes == versions.after,
+                "{current} changed since the move; its preimage is retained, but it cannot be reverted automatically"
+            );
             if editor.dirty() {
                 editor.reload()?;
             }
             editors.insert(original.clone(), editor);
         }
-        let _destination = if moved {
+        let _destination = if moved && operation.link.is_none() {
             Some(FileEditor::reserve_destination(
                 &operation.root.join(&operation.from),
                 &state.join("editor-drafts"),
@@ -283,7 +330,26 @@ impl Operation {
                 "{original} changed while reverting; recovery remains available"
             );
         }
-        if moved {
+        if let Some(link) = &operation.link {
+            if moved {
+                if let Some(reverse) = &operation.reverse_link {
+                    reverse.cancel(&root, &to, &from)?;
+                }
+                operation.reverse_link = Some(link.reverse());
+                operation.persist(path)?;
+                let mut transfer = operation
+                    .reverse_link
+                    .take()
+                    .context("Missing reverse link transfer")?;
+                transfer.commit(&root, &to, &from, |staged| {
+                    operation.reverse_link = Some(staged.clone());
+                    operation.persist(path)
+                })?;
+                operation.reverse_link = Some(transfer);
+            } else if operation.reverse_link.is_none() {
+                link.cancel(&root, &from, &to)?;
+            }
+        } else if moved {
             let moved = if let Some(snapshot) = &operation.directory {
                 let current = crate::note_move::DirectorySnapshot::read(
                     &operation.root,
@@ -335,6 +401,14 @@ impl Preview {
         mut before_file: impl FnMut(&str) -> Result<()>,
     ) -> Result<Applied> {
         let _admission = okilum_write_authority::operation(root)?;
+        let _source = if self.link.is_some() {
+            Some(FileEditor::reserve_destination(
+                &root.join(&self.from),
+                &state.join("editor-drafts"),
+            )?)
+        } else {
+            None
+        };
         let _destination =
             FileEditor::reserve_destination(&root.join(&self.to), &state.join("editor-drafts"))?;
         let mut destination_children = vec![];
@@ -384,6 +458,8 @@ impl Preview {
         let mut operation = Operation {
             root: root.canonicalize()?,
             directory: self.directory.clone(),
+            link: self.link.as_ref().map(crate::note_move::LinkMove::transfer),
+            reverse_link: None,
             from: self.from.clone(),
             to: self.to.clone(),
             files: BTreeMap::new(),
@@ -406,6 +482,8 @@ impl Preview {
                 .as_millis(),
             uuid::Uuid::new_v4()
         ));
+        fs::create_dir_all(state.join("link-moves"))?;
+        let _journal_lock = Operation::lock(&journal)?;
         operation.persist(&journal)?;
         let mut attempted = vec![];
         let result = (|| -> Result<_> {
@@ -424,6 +502,47 @@ impl Preview {
                         "{path} changed during application"
                     );
                 }
+            }
+            if let Some(link) = &self.link {
+                ensure!(
+                    crate::note_move::LinkMove::prepare(
+                        root,
+                        Path::new(&self.from),
+                        Path::new(&self.to)
+                    )? == *link,
+                    "The linked note changed during application"
+                );
+                let mut transfer = operation.link.take().context("Missing link transfer")?;
+                let result =
+                    transfer.commit(root, Path::new(&self.from), Path::new(&self.to), |staged| {
+                        operation.link = Some(staged.clone());
+                        operation.persist(&journal)
+                    });
+                let outcome = match result {
+                    Ok(()) => Ok(None),
+                    Err(error) => match transfer.published(
+                        root,
+                        Path::new(&self.from),
+                        Path::new(&self.to),
+                        || operation.move_completed(),
+                    ) {
+                        Ok(true) => Ok(Some(format!(
+                            "The linked note moved, but verification requires attention: {error:#}"
+                        ))),
+                        Ok(false) => {
+                            match transfer.cancel(root, Path::new(&self.from), Path::new(&self.to))
+                            {
+                                Ok(()) => Err(error),
+                                Err(cleanup) => Err(error.context(format!(
+                                    "Link recovery requires attention: {cleanup:#}"
+                                ))),
+                            }
+                        }
+                        Err(_) => Err(error),
+                    },
+                };
+                operation.link = Some(transfer);
+                return outcome;
             }
             let moved = if let Some(snapshot) = &self.directory {
                 let current =
@@ -514,13 +633,29 @@ impl Preview {
                     .files
                     .iter()
                     .filter(|(p, v)| {
-                        fs::read(root.join(p))
+                        crate::note_symlink::read_regular_note_bytes(root, &root.join(p))
                             .ok()
                             .is_some_and(|b| b == v.after.as_bytes() && v.before != v.after)
                     })
                     .map(|(p, _)| p.as_str())
                     .collect();
-                Ok(Applied { journal, moved:false, warning:Some(format!("Move interrupted: {error:#}. Applied files: {}. Use Recover link moves to inspect/revert; original bytes are retained.{}",if applied.is_empty(){"none".into()}else{applied.join(", ")}, if rollback_errors.is_empty() { String::new() } else { format!(" Rollback needs inspection: {}", rollback_errors.join("; ")) })) })
+                Ok(Applied {
+                    journal,
+                    moved: false,
+                    warning: Some(format!(
+                        "Move interrupted: {error:#}. Applied files: {}. Use Recover link moves to inspect/revert; original bytes are retained.{}",
+                        if applied.is_empty() {
+                            "none".into()
+                        } else {
+                            applied.join(", ")
+                        },
+                        if rollback_errors.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Rollback needs inspection: {}", rollback_errors.join("; "))
+                        }
+                    )),
+                })
             }
         }
     }

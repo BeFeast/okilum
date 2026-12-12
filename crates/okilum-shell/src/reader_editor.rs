@@ -4082,7 +4082,7 @@ impl Reader {
         }
         if result.is_ok() && same_move_root(&self.vault_root, &operation.root) {
             if let Some(opened) = self.inbox_opened.as_mut() {
-                opened.undo_move(&operation.from, &operation.to);
+                opened.undo_move(&operation.root, &operation.from, &operation.to);
             }
             self.tree.note_moved(&operation.to, &operation.from);
             self.remap_move_sidebar(&operation.to, &operation.from, cx);

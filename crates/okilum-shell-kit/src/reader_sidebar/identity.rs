@@ -28,6 +28,16 @@ pub struct Identity {
 }
 
 impl Identity {
+    #[cfg(any(unix, windows))]
+    pub(super) fn link_entry(hash: [u8; 32]) -> Self {
+        Self {
+            id: None,
+            size: None,
+            modified: None,
+            hash: Some(hash),
+        }
+    }
+
     pub fn metadata(path: &Path, native_ids: bool) -> Option<Self> {
         let meta = fs::symlink_metadata(path).ok()?;
         if !meta.is_file() && !meta.is_dir() {

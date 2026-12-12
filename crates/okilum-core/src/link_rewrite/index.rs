@@ -152,7 +152,7 @@ impl CandidateIndex {
         let mut unchanged = BTreeMap::new();
         for (count, note) in vault.markdown_entries().enumerate() {
             checkpoint("Checking link index revisions", count)?;
-            let stamp = SourceRevision::read(&root.join(&note.path)).ok();
+            let stamp = SourceRevision::read_rewrite_candidate(root, &root.join(&note.path)).ok();
             let reusable = stamp.as_ref().is_some_and(|stamp| stamp.is_precise())
                 && self.sources.get(&note.path) == Some(&stamp)
                 && !self.dirty.contains(&note.path);

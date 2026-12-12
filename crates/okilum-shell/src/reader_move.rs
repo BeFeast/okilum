@@ -130,7 +130,7 @@ fn needs_move_confirmation(preview: &Preview) -> bool {
     // Unresolved links are information, not writes to approve (#722): note
     // renames and folder moves apply at once with the journal and Undo. Only a
     // large rewrite of other notes' links keeps its explicit review.
-    preview.directory.is_none() && preview.affected_paths().len() > 20
+    preview.link.is_some() || (preview.directory.is_none() && preview.affected_paths().len() > 20)
 }
 
 struct MoveProgress;
@@ -237,6 +237,13 @@ impl Reader {
         let Some(state) = self.session_directory.clone() else {
             return;
         };
+        // The read-only notice from reopening the same link covers the Undo
+        // button. Its source editing guard still applies at the new path.
+        let linked_note =
+            self.link_notice.as_deref() == Some(okilum_core::note_symlink::INSIDE_READ_ONLY);
+        if linked_note {
+            self.link_notice = None;
+        }
         let reader = cx.weak_entity();
         self.invalidate_creation_undo(window, cx);
         self.move_notice_generation = self.move_notice_generation.wrapping_add(1);
@@ -273,8 +280,12 @@ impl Reader {
                     let reader = reader.clone();
                     let journal = journal.clone();
                     let state = state.clone();
-                    reader_icon_button("undo-move", IconName::Undo2, "Undo", cx)
-                        .debug_selector(|| "undo-move".into())
+                    let undo = if linked_note {
+                        Button::new("undo-move").ghost().label("Undo")
+                    } else {
+                        reader_icon_button("undo-move", IconName::Undo2, "Undo", cx)
+                    };
+                    undo.debug_selector(|| "undo-move".into())
                         .on_click(move |_, window, cx| {
                             let _ = reader.update(cx, |r, cx| {
                                 if r.renaming.is_some() {
@@ -391,18 +402,6 @@ impl Reader {
         }
         let directory =
             std::fs::symlink_metadata(self.vault_root.join(&path)).is_ok_and(|m| m.is_dir());
-        if !directory
-            && okilum_core::note_symlink::refuse_link_mutation(&self.vault_root, Path::new(&path))
-                .is_err()
-        {
-            self.file_operation_blocked(
-                "rename",
-                &path,
-                okilum_core::note_symlink::LINK_MUTATION_REFUSED,
-                cx,
-            );
-            return;
-        }
         if (!directory
             && !Path::new(&path)
                 .extension()
@@ -598,13 +597,16 @@ impl Reader {
             "Wait for loading to finish"
         );
         self.check_move_editors(&[from.to_owned()], cx)?;
-        let directory = std::fs::symlink_metadata(self.vault_root.join(from))?.is_dir();
+        let metadata = std::fs::symlink_metadata(self.vault_root.join(from))?;
+        let directory = metadata.is_dir();
+        let link = metadata.file_type().is_symlink();
         let other_source_editor = from == self.pane.current_rel && self.source_has_other_editor(cx);
         let state = self
             .session_directory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("No recovery storage is available"))?;
         let guard = if !directory
+            && !link
             && (from != self.pane.current_rel || self.pane.editing.is_none())
             && !other_source_editor
         {
@@ -629,8 +631,7 @@ impl Reader {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Use a UTF-8 filename"))?;
         let to = okilum_core::vault::note_path(relative);
-        if !directory {
-            okilum_core::note_symlink::refuse_link_mutation(&self.vault_root, Path::new(from))?;
+        if !directory && !link {
             MovePlan::prepare(&self.vault_root, Path::new(from), Path::new(&to))?;
         }
         let destination_guard =
@@ -678,7 +679,7 @@ impl Reader {
                 )
                 .and_then(|preview| {
                     if let Some(hash) = expected {
-                        preview.check_source_hash(hash)?;
+                        preview.check_inbox_revision(hash)?;
                     }
                     Ok(preview)
                 });
@@ -801,6 +802,9 @@ impl Reader {
                         .max_h(px(300.))
                         .overflow_y_scroll()
                         .gap_2()
+                        .when(display.link.is_some(), |d| {
+                            d.child("This moves the symbolic link. Its target stays in place.")
+                        })
                         .when(!names.is_empty(), |d| {
                             d.child(if paths.len() == 1 {
                                 "Links will be updated in 1 note".to_string()

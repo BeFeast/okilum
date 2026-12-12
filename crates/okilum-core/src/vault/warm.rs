@@ -79,6 +79,14 @@ impl SourceRevision {
         Self::read_with(path, |size| crate::change_detection::hash_file(path, size))
     }
 
+    #[cfg(any(unix, windows))]
+    pub(crate) fn read_rewrite_candidate(root: &Path, path: &Path) -> std::io::Result<Self> {
+        Self::read_with(path, |size| {
+            let file = crate::note_symlink::open_regular_note(root, path)?;
+            crate::change_detection::hash_reader(file, size)
+        })
+    }
+
     fn read_in_vault(root: &Path, path: &Path) -> std::io::Result<Self> {
         Self::read_with(path, |size| {
             let file = crate::note_symlink::open_note(root, path)?;
