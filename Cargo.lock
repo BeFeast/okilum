@@ -6713,6 +6713,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "okilum-core",
  "okilum-gpui",
+ "okilum-shell-feedback",
  "okilum-t3",
  "okilum-write-authority",
  "raw-window-handle",

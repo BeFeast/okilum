@@ -808,39 +808,64 @@ def check_file_text(root, expected):
     return sorted(checked)
 
 
-def check_feedback_export(path, rule):
+def check_feedback_export(path, rule, previous_report_dir=None, previous_diagnostics_log=None):
     """Local Feedback report bundle (#3803): manifest lists report.md, diagnostics.json,
     and any attachments written beside them in the per-report folder."""
     require(set(rule) <= {'files', 'report_contains', 'diagnostics_log',
-                          'diagnostics_log_contains', 'wait'},
+                          'diagnostics_log_contains', 'report_description_equals_previous_log',
+                          'wait'},
             f'Unknown feedback_export keys: {rule}')
     deadline = time.monotonic() + float(rule.get('wait', 10))
-    while not path.is_file():
-        require(time.monotonic() < deadline, f'No feedback export manifest at {path}')
+    manifest = None
+    while True:
+        if path.is_file():
+            try:
+                candidate = json.loads(path.read_text(encoding='utf-8'))
+            except json.JSONDecodeError:
+                candidate = None
+            if candidate and candidate.get('report_dir') != previous_report_dir:
+                manifest = candidate
+                break
+        require(time.monotonic() < deadline, f'No new feedback export manifest at {path}')
         time.sleep(.2)
-    manifest = json.loads(path.read_text(encoding='utf-8'))
     report_dir = Path(manifest['report_dir'])
     files = manifest.get('files', {})
     check = {'manifest': str(path), 'report_dir': str(report_dir), 'files': sorted(files)}
     for name in rule.get('files', ()):
         require(name in files, {**check, 'missing_file': name})
+    diagnostics_text = None
+    diagnostics_path = report_dir / 'diagnostics.json'
+    if diagnostics_path.is_file():
+        diagnostics_text = json.loads(diagnostics_path.read_text(encoding='utf-8')).get('log', '')
     if 'report_contains' in rule:
         body = (report_dir / 'report.md').read_text(encoding='utf-8')
         needle = rule['report_contains']
         check['report_contains'] = needle in body
         require(needle in body, check)
     if 'diagnostics_log' in rule:
-        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
         expected = rule['diagnostics_log']
-        check['diagnostics_log'] = diagnostics.get('log')
-        require(diagnostics.get('log') == expected, check)
+        check['diagnostics_log'] = diagnostics_text
+        require(diagnostics_text == expected, check)
     if 'diagnostics_log_contains' in rule:
-        diagnostics = json.loads((report_dir / 'diagnostics.json').read_text(encoding='utf-8'))
         needle = rule['diagnostics_log_contains']
-        body = diagnostics.get('log', '')
+        body = diagnostics_text or ''
         check['diagnostics_log_contains'] = needle in body
         require(needle in body, {**check, 'missing': needle})
-    return check
+    if rule.get('report_description_equals_previous_log'):
+        require(previous_diagnostics_log is not None,
+                'report_description_equals_previous_log needs an earlier feedback_export step')
+        body = (report_dir / 'report.md').read_text(encoding='utf-8')
+        prefix = '## Description\n\n'
+        suffix = '\n\n## Kind'
+        start = body.find(prefix)
+        end = body.find(suffix, start + len(prefix)) if start != -1 else -1
+        require(start != -1 and end != -1, {**check, 'error': 'Description section missing'})
+        description = body[start + len(prefix):end]
+        check['description_len'] = len(description)
+        check['previous_diagnostics_log_len'] = len(previous_diagnostics_log)
+        check['report_description_equals_previous_log'] = description == previous_diagnostics_log
+        require(description == previous_diagnostics_log, check)
+    return check, str(report_dir), diagnostics_text
 
 
 def check_kibana_export(path, rule):
@@ -1628,6 +1653,8 @@ def run_app(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_SAVE_PATH'] = str(kibana_export)
             if 'feedback_export' in scenario:
                 feedback_manifest = output / 'feedback-export.json'
+                feedback_last_report_dir = None
+                feedback_last_diagnostics_log = None
                 feedback_attach = output / 'feedback-attach.png'
                 feedback_attach.write_bytes(base64.b64decode(
                     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))
@@ -2165,8 +2192,16 @@ def run_app(args, scenario, output, result):
                             require('feedback_export' in scenario,
                                       'feedback_export step needs a feedback_export scenario')
                             manifest = output / 'feedback-export.json'
-                            check['feedback_export'] = check_feedback_export(
-                                manifest, step['feedback_export'])
+                            (
+                                check['feedback_export'],
+                                feedback_last_report_dir,
+                                feedback_last_diagnostics_log,
+                            ) = check_feedback_export(
+                                manifest,
+                                step['feedback_export'],
+                                previous_report_dir=feedback_last_report_dir,
+                                previous_diagnostics_log=feedback_last_diagnostics_log,
+                            )
                         if 'vault_text' in step:
                             expected = step['vault_text']
                             if any('{t3_created_manager}' in source for source in expected.values()):

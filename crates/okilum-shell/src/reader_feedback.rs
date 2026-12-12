@@ -6,8 +6,13 @@ use gpui_component::{
     input::{Input, InputState, Paste, Textarea, TextareaState},
 };
 pub(crate) mod sprint;
-use model::{Kind, Metadata, Receipt, Report};
+#[cfg(test)]
+use model::video_hint;
+use model::{
+    placeholder, report_text, screenshot_hint, video_hint_for, Kind, Metadata, Receipt, Report,
+};
 use okilum_shell_feedback::{identity, model, video};
+use okilum_shell_kit::feedback_live_logs::FeedbackLiveLogsView;
 use oklabs_feedback_client::{AttemptFailure, DeliveryState};
 
 gpui::actions!(
@@ -164,27 +169,6 @@ fn native_backing_scale(window: &Window) -> Option<f32> {
 fn show(window: &mut Window, cx: &mut App) {
     show_mode(window, cx, false);
 }
-/// What a Sprint report says when the tester typed nothing (#1597). It used to be
-/// the field's starting value, with the caret before it, so typing produced
-/// "ываыSprint test report". Now it is the placeholder and the sent fallback.
-const SPRINT_REPORT_TEXT: &str = "Sprint test report";
-
-fn placeholder(sprint: bool) -> &'static str {
-    if sprint {
-        SPRINT_REPORT_TEXT
-    } else {
-        "What happened, or what would you like to see?"
-    }
-}
-
-/// Empty feedback is valid; Sprint builds retain their one-click default line.
-fn report_text(value: &str, sprint: bool) -> String {
-    if value.trim().is_empty() && sprint {
-        SPRINT_REPORT_TEXT.to_string()
-    } else {
-        value.to_string()
-    }
-}
 
 fn show_mode(window: &mut Window, cx: &mut App, send_immediately: bool) {
     cx.default_global::<Drafts>();
@@ -246,7 +230,7 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         .find(|handle| handle.window_id() == owner);
     let options = reader_owned_windows::options(
         owner_window,
-        size(px(560.), px(700.)),
+        size(px(980.), px(700.)),
         size(px(400.), px(360.)),
         cx,
     );
@@ -383,24 +367,10 @@ impl Render for FeedbackWindow {
             .child(div().flex_1().min_h_0().p_5().child(self.view.clone()))
     }
 }
-/// The video slot's hint; the size is the client cap (pomoi's limit).
-#[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-fn video_hint() -> String {
-    video_hint_for(model::Limits::default())
-}
-fn video_hint_for(limits: model::Limits) -> String {
-    format!(
-        "Video: MP4, MOV or WebM up to {}. Drop it here or use Attach video…",
-        model::human_size(limits.video_bytes)
-    )
-}
-fn screenshot_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Screenshot a window: ⇧⌘4, then Space. Paste or drop the image here."
-    } else if cfg!(windows) {
-        "Capture Okilum window attaches only this app's window. Or press Win+Shift+S, then paste or drop the image here."
-    } else {
-        "GNOME screenshot: PrtSc. Paste or drop the image here."
+fn open_logs_folder_for(log_path: Option<&Path>, window: &mut Window, cx: &mut App) {
+    match okilum_shell_feedback::live_logs::ensure_logs_dir(log_path) {
+        Ok(dir) => reader_files::reveal(&dir, window, cx),
+        Err(error) => reader_toast::error(format!("{error:#}"), window, cx),
     }
 }
 
@@ -489,6 +459,8 @@ struct FeedbackView {
     video_error: Option<String>,
     include_log: bool,
     log_path: Option<PathBuf>,
+    live_logs: Entity<FeedbackLiveLogsView>,
+    _live_logs: Subscription,
     state: SendState,
     delivery: DeliveryState,
     sender: Sender,
@@ -603,6 +575,18 @@ impl FeedbackView {
                 })
             })
             .collect();
+        let folder_log_path = log_path.clone();
+        let live_logs = cx.new(|cx| {
+            FeedbackLiveLogsView::new(
+                log_path.clone(),
+                limits.log_bytes as usize,
+                std::rc::Rc::new(move |window, cx| {
+                    open_logs_folder_for(folder_log_path.as_deref(), window, cx);
+                }),
+                cx,
+            )
+        });
+        let live_logs_subscription = cx.observe(&live_logs, |_, _, cx| cx.notify());
         Self {
             text,
             reporter,
@@ -623,6 +607,8 @@ impl FeedbackView {
             video_error: None,
             include_log: true,
             log_path,
+            live_logs,
+            _live_logs: live_logs_subscription,
             state: SendState::Compose,
             delivery: DeliveryState::Draft,
             sender: Arc::new(move |report| {
@@ -956,6 +942,9 @@ impl FeedbackView {
         match result {
             Ok(limits) => {
                 self.limits = limits;
+                self.live_logs.update(cx, |logs, cx| {
+                    logs.set_max_bytes(limits.log_bytes as usize, cx)
+                });
                 *self.sender_limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
                 self.limits_error = None;
                 self.preflight_error = self
@@ -1518,7 +1507,7 @@ impl FeedbackView {
 }
 
 impl Render for FeedbackView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let p = brand::palette(cx);
         let mut body = v_flex()
@@ -1623,13 +1612,24 @@ impl Render for FeedbackView {
         body = body
             .child(div().text_sm().child(self.limits.summary()))
             .child(
-                Button::new("feedback-limits")
-                    .small()
-                    .ghost()
-                    .debug_selector(|| "feedback-limits".into())
-                    .disabled(busy || self.attaching)
-                    .label("Attachment limits…")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_limits(window, cx))),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("feedback-limits")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "feedback-limits".into())
+                            .disabled(busy || self.attaching)
+                            .label("Attachment limits…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_limits(window, cx)),
+                            ),
+                    )
+                    .child(FeedbackLiveLogsView::toggle_button(
+                        self.live_logs.clone(),
+                        busy,
+                        cx,
+                    )),
             );
         if let Some(inputs) = &self.limit_inputs {
             let labels = [
@@ -1935,8 +1935,12 @@ impl Render for FeedbackView {
             SendState::Failed(_) => "Retry",
             _ => "Send",
         };
-        v_flex()
-            .size_full()
+        let show_live_logs =
+            self.live_logs.read(cx).is_open() && window.bounds().size.width >= px(720.);
+        let form = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .gap_3()
             .child(body)
             .child(
@@ -2017,7 +2021,12 @@ impl Render for FeedbackView {
                                     .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                             ),
                     ),
-            )
+            );
+        h_flex()
+            .size_full()
+            .gap_4()
+            .child(form)
+            .when(show_live_logs, |row| row.child(self.live_logs.clone()))
             .into_any_element()
     }
 }

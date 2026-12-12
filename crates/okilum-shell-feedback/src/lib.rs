@@ -10,6 +10,7 @@ mod diagnostic_io;
 mod export;
 pub mod hooks;
 pub mod identity;
+pub mod live_logs;
 pub mod model;
 pub mod video;
 

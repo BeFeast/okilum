@@ -30,4 +30,4 @@ steps:
       diagnostics_log_contains: synthetic diagnostic tail
   - id: draft-intact
     text: Offline export acceptance line
-    region: [250, 170, 500, 180]
+    region: [200, 170, 550, 180]

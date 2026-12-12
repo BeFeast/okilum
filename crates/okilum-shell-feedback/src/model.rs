@@ -808,6 +808,48 @@ pub fn image_file(path: &Path) -> Result<(Arc<Vec<u8>>, image::RgbaImage)> {
     image_bytes(&bounded(std::fs::File::open(path)?, MAX_IMAGE)?, false)
 }
 
+/// What a Sprint report says when the tester typed nothing (#1597).
+pub const SPRINT_REPORT_TEXT: &str = "Sprint test report";
+
+pub fn placeholder(sprint: bool) -> &'static str {
+    if sprint {
+        SPRINT_REPORT_TEXT
+    } else {
+        "What happened, or what would you like to see?"
+    }
+}
+
+/// Empty feedback is valid; Sprint builds retain their one-click default line.
+pub fn report_text(value: &str, sprint: bool) -> String {
+    if value.trim().is_empty() && sprint {
+        SPRINT_REPORT_TEXT.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The video slot's hint; the size is the client cap (pomoi's limit).
+pub fn video_hint() -> String {
+    video_hint_for(Limits::default())
+}
+
+pub fn video_hint_for(limits: Limits) -> String {
+    format!(
+        "Video: MP4, MOV or WebM up to {}. Drop it here or use Attach video…",
+        human_size(limits.video_bytes)
+    )
+}
+
+pub fn screenshot_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Screenshot a window: ⇧⌘4, then Space. Paste or drop the image here."
+    } else if cfg!(windows) {
+        "Capture Okilum window attaches only this app's window. Or press Win+Shift+S, then paste or drop the image here."
+    } else {
+        "GNOME screenshot: PrtSc. Paste or drop the image here."
+    }
+}
+
 #[cfg(test)]
 #[path = "model_tests.rs"]
 mod tests;
