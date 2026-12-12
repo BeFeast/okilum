@@ -21,6 +21,9 @@ pub mod draft_shortcut_store;
 pub mod draft_shortcut_uninstall;
 // #3756: long-lived children start outside the Windows install folder.
 pub mod child_dir;
+// #3563: Linux cold-start GPU pipeline warm-up helper.
+#[cfg(target_os = "linux")]
+pub mod gpu_warmup;
 pub mod hooks;
 #[cfg(windows)]
 pub mod markdown_handler;

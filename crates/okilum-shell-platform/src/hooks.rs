@@ -44,7 +44,7 @@ pub fn install(
     });
 }
 
-pub(crate) fn release_version() -> &'static str {
+pub fn release_version() -> &'static str {
     RELEASE_VERSION.get().copied().unwrap_or("0.0.0-dev")
 }
 

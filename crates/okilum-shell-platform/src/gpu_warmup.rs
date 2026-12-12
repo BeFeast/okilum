@@ -47,7 +47,9 @@ use std::time::{Duration, Instant};
 use gpui_wgpu::wgpu;
 use sha2::{Digest, Sha256};
 
-use crate::reader_diagnostics::Trace;
+/// Callback for emitting structured launch-trace events without depending on
+/// `okilum-shell`'s `reader_diagnostics::Trace`.
+pub type TraceEventSink = Arc<dyn Fn(&'static str, serde_json::Value) + Send + Sync>;
 
 const SHADERS: &str = concat!(
     include_str!("gpu_warmup/shaders.wgsl"),
@@ -61,7 +63,7 @@ const SUBPIXEL_SHADERS: &str = concat!(
 );
 
 /// The hidden first argument that makes this binary the warm-up helper.
-pub(crate) const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
+pub const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
 /// Set by the parent to its pid; the helper refuses to run without a match.
 const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
 
@@ -90,7 +92,7 @@ struct Pending {
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// In the helper process: compile, report one JSON line on stdout, exit.
-pub(crate) fn child_entry() -> Option<i32> {
+pub fn child_entry() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
         return None;
@@ -135,14 +137,14 @@ pub(crate) fn child_entry() -> Option<i32> {
 }
 
 /// Start the helper. Call once, before GPUI initializes.
-pub(crate) fn start(trace: &Trace) {
+pub fn start(trace: TraceEventSink) {
     let env = |name: &str| std::env::var_os(name);
     let reason = disabled_reason(env).or_else(|| {
         let forced = env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
         (!forced && !only_intel_gpus(drm_vendors())).then_some("not a single Intel GPU")
     });
     if let Some(reason) = reason {
-        trace.event(
+        trace(
             "gpu_pipeline_warmup",
             serde_json::json!({ "outcome": "off", "reason": reason }),
         );
@@ -150,7 +152,7 @@ pub(crate) fn start(trace: &Trace) {
     }
     // Warm already: no helper, no Vulkan, no wait.
     if marker_path().is_some_and(|marker| marker.exists()) {
-        trace.event("gpu_pipeline_warmup", skipped("already warm"));
+        trace("gpu_pipeline_warmup", skipped("already warm"));
         return;
     }
     // `/proc/self/exe` pins this process's own image: a package update that
@@ -159,7 +161,7 @@ pub(crate) fn start(trace: &Trace) {
     command
         .arg(CHILD_FLAG)
         .env(PARENT_ENV, std::process::id().to_string());
-    let pending = supervise(command, trace.clone(), Duration::ZERO);
+    let pending = supervise(command, trace, Duration::ZERO);
     *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
 }
 
@@ -168,7 +170,7 @@ pub(crate) fn start(trace: &Trace) {
 /// (or its end) releases the waiter; a supervisor thread reaps it and logs.
 /// `exec_delay` runs in the child's `pre_exec` hook (tests only: simulates a
 /// slow executable load).
-fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pending {
+fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) -> Pending {
     use std::os::unix::process::CommandExt;
     command
         .stdin(Stdio::null())
@@ -298,7 +300,7 @@ fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pendin
                                 Ok(None) => serde_json::Value::Null,
                                 Err(error) => error.to_string().into(),
                             };
-                            supervise_trace.event("gpu_pipeline_warmup", details);
+                            supervise_trace("gpu_pipeline_warmup", details);
                         });
                     match supervise {
                         Ok(handle) => {
@@ -314,7 +316,7 @@ fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pendin
                                 let _ = child.wait();
                             }
                             spawn_settled.store(true, Ordering::Release);
-                            trace.event(
+                            trace(
                                 "gpu_pipeline_warmup",
                                 serde_json::json!({
                                     "outcome": "failed",
@@ -326,7 +328,7 @@ fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pendin
                 }
                 Err(error) => {
                     spawn_settled.store(true, Ordering::Release);
-                    trace.event(
+                    trace(
                         "gpu_pipeline_warmup",
                         serde_json::json!({ "outcome": "failed", "error": error.to_string() }),
                     );
@@ -346,7 +348,7 @@ fn supervise(mut command: Command, trace: Trace, exec_delay: Duration) -> Pendin
 
 /// Before the first window's renderer exists: let a running helper finish,
 /// or kill it at the limit.
-pub(crate) fn wait(trace: Option<&Trace>) {
+pub fn wait<F: Fn(&'static str, serde_json::Value)>(trace: Option<F>) {
     let Some(pending) = PENDING
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -357,7 +359,7 @@ pub(crate) fn wait(trace: Option<&Trace>) {
     let waiting = Instant::now();
     let outcome = finish(pending, WAIT_LIMIT);
     if let Some(trace) = trace {
-        trace.event(
+        trace(
             "gpu_pipeline_warmup_wait",
             serde_json::json!({
                 "outcome": outcome,
@@ -545,7 +547,7 @@ fn marker_path() -> Option<std::path::PathBuf> {
 }
 
 fn marker_dir() -> Option<std::path::PathBuf> {
-    crate::reader_open::cache_base()
+    crate::reader_cache::cache_base()
         .ok()
         .map(|base| base.join("okilum").join("gpu-pipelines"))
 }
@@ -1145,7 +1147,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        let trace = Trace::new(Some(state.path().to_owned()), None);
+        let trace: TraceEventSink = Arc::new(|_, _| {});
         (supervise(command, trace, delay), state)
     }
 

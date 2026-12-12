@@ -10,6 +10,32 @@ use anyhow::{bail, ensure, Context as _, Result};
 
 const RETAINED_VAULTS: usize = 3;
 
+/// Where derived caches live. An isolated instance (an absolute `OKILUM_STATE_DIR`: QA, a
+/// portable copy) owns them under `<state>/cache`, exactly as it owns its config under
+/// `<state>/config`, for every window and the first-run folder picker. Without that, a second
+/// vault opened in such an instance went to the user's shared cache, and its retention (the three
+/// most recently opened vaults) evicted caches that belong to the user's own Reader (#1129).
+pub fn cache_base() -> Result<PathBuf> {
+    cache_base_with(okilum_shell_kit::reader_history::isolated_state_directory())
+}
+
+pub fn cache_base_with(isolated_state: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(state) = isolated_state {
+        return Ok(state.join("cache"));
+    }
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    #[cfg(windows)]
+    let base = dirs::cache_dir();
+    base.filter(|p| p.is_absolute())
+        .context("No absolute application cache directory is available; supply --index-dir")
+}
+
 pub fn validate_external_cache(base: &Path, root: &Path) -> Result<()> {
     if base
         .components()

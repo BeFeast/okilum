@@ -62,9 +62,6 @@ okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
 unicode-segmentation = "1.12.0"
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
-
 [target.'cfg(windows)'.dev-dependencies]
 # #1502: the own-window capture control renders through the same D3D11 +
 # DirectComposition path as GPUI; already in the graph through gpui-pre-windows.
@@ -72,6 +69,9 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Di
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
+# Already in the graph through gpui-pre-linux; its `wgpu` builds GPUI's
+# pipelines into Mesa's shader cache before the first window (#3563).
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
 libc = "0.2"
 rustix = { version = "=1.1.6", features = ["event", "net", "pipe", "fs", "process"] }
 wayland-client = "=0.31.15"

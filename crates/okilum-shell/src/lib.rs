@@ -29,9 +29,9 @@ mod desktop_app_menu;
 mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
-#[cfg(target_os = "linux")]
-mod gpu_warmup;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
+#[cfg(target_os = "linux")]
+use okilum_shell_platform::gpu_warmup;
 mod linux_sprint;
 mod open_in;
 mod prepared_links;
@@ -44,7 +44,7 @@ mod reader_agent_document;
 mod reader_app_menu;
 use okilum_shell_viewers::{
     reader_audio, reader_canvas, reader_drawing, reader_html, reader_image, reader_media,
-    reader_plain_text, reader_segmented, reader_status_line,
+    reader_plain_text, reader_segmented, reader_status_line, reader_url,
 };
 mod reader_archive;
 mod reader_archive_vault;
@@ -131,7 +131,6 @@ mod reader_service_storage;
 mod reader_session;
 mod reader_settings;
 mod reader_sidebar_view;
-mod reader_url;
 mod reader_viewer_chrome;
 #[cfg(feature = "data-view-native-harness")]
 mod reader_viewer_native;
@@ -1231,7 +1230,10 @@ pub fn run() {
     // while GPUI starts; the launch callback waits for it (#3563).
     #[cfg(target_os = "linux")]
     if _instance_lock.is_some() {
-        gpu_warmup::start(&diagnostics);
+        let trace = diagnostics.clone();
+        gpu_warmup::start(Arc::new(move |event, details| {
+            trace.event(event, details);
+        }));
     }
     // Only the instance that owns the profile answers paired computers (#2589).
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1346,7 +1348,7 @@ pub fn run() {
         diagnostics.event("app_run_callback", serde_json::json!({}));
         // Before any window (Reader, entry, draft) creates a renderer.
         #[cfg(target_os = "linux")]
-        gpu_warmup::wait(Some(&diagnostics));
+        gpu_warmup::wait(Some(|event, details| diagnostics.event(event, details)));
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
         folder_service::install(service_open_tx);
