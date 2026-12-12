@@ -22,17 +22,28 @@ def run(name, *args):
 
 
 def main():
-    paths = [ROOT / 'crates/okilum-shell/src' / name for name in
-             ('reader_open.rs', 'reader_app_menu.rs', 'brain/app_quit.rs')]
-    original = {path: path.read_bytes() for path in paths}
+    window_close = ROOT / 'crates/okilum-shell/src/reader_open.rs'
+    quit_hooks = (
+        (ROOT / 'crates/okilum-shell/src/reader_app_menu.rs',
+         'crate::reader_editor', 'request_quit'),
+        (ROOT / 'crates/okilum-shell-brain/src/brain/app_quit.rs',
+         'crate::hooks', 'request'),
+    )
+    original = {}
+    for path in (window_close, *(path for path, _, _ in quit_hooks)):
+        try:
+            original[path] = path.read_bytes()
+        except FileNotFoundError:
+            raise SystemExit('deleted-note-close-check: missing source file '
+                             f'{path.relative_to(ROOT).as_posix()}') from None
     try:
-        text = original[paths[0]].decode()
+        text = original[window_close].decode()
         needle = 'reader.prepare_window_close(window, cx)'
         assert text.count(needle) == 1, 'native close hook not found exactly once'
-        paths[0].write_bytes(text.replace(needle, 'reader.save_source_for_close(cx)').encode())
-        for path, callback in zip(paths[1:], ('request_quit', 'request')):
+        window_close.write_bytes(text.replace(needle, 'reader.save_source_for_close(cx)').encode())
+        for path, module, callback in quit_hooks:
             text = original[path].decode()
-            needle = (f'    if !crate::reader_editor::confirm_deleted_for_quit({callback}, cx) {{\n'
+            needle = (f'    if !{module}::confirm_deleted_for_quit({callback}, cx) {{\n'
                       '        return;\n    }\n')
             assert text.count(needle) == 1, f'Quit hook not found exactly once: {path.name}'
             path.write_bytes(text.replace(needle, '').encode())
