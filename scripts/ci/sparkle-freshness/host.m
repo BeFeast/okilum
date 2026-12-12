@@ -119,14 +119,6 @@ static void Report(int kind, const char *text) {
     if (kind == 7 && (TSDownloadedAdmission || TSPendingAdmission || TSDriver.retryTermination || okilum_updater_ready()
         || okilum_updater_guard_requested() || TSTermination.verifiedQuit)) exit(50);
     Trace([NSString stringWithFormat:@"report %d %s", kind, text ?: ""]);
-    if (kind == 5 && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]
-        && ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            Trace(@"ordinary quit requested");
-            [NSApp terminate:nil];
-            Trace(@"ordinary quit returned to main queue");
-        });
-    }
     if (kind == 7 && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSImmediateQuit"] boolValue]) {
         // Quit twice before the cancellation callback can return to Sparkle.
         // This must wait for cycle/helper cleanup, not install the cancelled N.
@@ -348,15 +340,8 @@ static void FinishComparison(void) {
 - (void)showReadyToInstallAndRelaunch:(void (^)(SPUUserUpdateChoice))reply {
     Trace([@"prepared " stringByAppendingString:self.item.versionString]);
     if ([self.item.versionString isEqualToString:@"2"]) {
-        BOOL armedReadySession = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]
-            || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue];
-        // Publish only AFTER the real N download/extraction. The unchanged-feed
-        // control copies the same feed; all scenarios use this exact hook.
-        // Armed Ready-2 harnesses must cancel or Restart before this replacement feed.
-        if (armedReadySession) {
-            [super showReadyToInstallAndRelaunch:reply];
-            return;
-        }
+        // Publish only after the real N download/extraction. The unchanged-feed
+        // controls copy the same feed, including the armed Cancel and Restart.
         NSString *pending = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSPendingFeed"];
         NSData *data = [NSData dataWithContentsOfFile:pending];
         NSString *feed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"];
@@ -424,10 +409,10 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
-        if ([self.item.versionString isEqualToString:@"2"]) {
-            reply(SPUUserUpdateChoiceDismiss);
-            okilum_updater_cancel();
-        }
+        reply(SPUUserUpdateChoiceDismiss);
+        if (!TSInstallOnQuitArmed || !okilum_updater_can_cancel()) exit(82);
+        Trace(@"cancel while armed clicked");
+        okilum_updater_cancel();
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
@@ -437,9 +422,6 @@ static void FinishComparison(void) {
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]
         && [self.item.versionString isEqualToString:@"2"]) {
         reply(SPUUserUpdateChoiceDismiss);
-        NSString *restartFeed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartFeed"];
-        NSData *data = [NSData dataWithContentsOfFile:restartFeed];
-        if (![data writeToFile:[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"] atomically:YES]) exit(34);
         Trace(@"armed background recheck started");
         if (!okilum_updater_check(true, false)) exit(80);
         return;
@@ -453,10 +435,13 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
+        BOOL quitAlreadyRequested = TSQuitWhenReady;
         reply(SPUUserUpdateChoiceDismiss);
-        Trace(@"ordinary quit requested");
-        [NSApp terminate:nil];
-        Trace(@"ordinary quit returned to main queue");
+        if (!quitAlreadyRequested) {
+            Trace(@"ordinary quit requested");
+            [NSApp terminate:nil];
+            Trace(@"ordinary quit returned to main queue");
+        }
         return;
     }
     reply(SPUUserUpdateChoiceInstall); // automated click on Restart

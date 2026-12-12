@@ -391,8 +391,6 @@ static TSTerminationDelegate *TSTermination;
 @property(nonatomic) uint64_t expected;
 @property(nonatomic) uint64_t received;
 @property(nonatomic, copy) void (^restartReply)(SPUUserUpdateChoice);
-/// Ready reply retained after `Dismiss` arms install-on-quit; `Skip` cancels it.
-@property(nonatomic, copy) void (^dismissedInstallReply)(SPUUserUpdateChoice);
 @property(nonatomic, copy) void (^retryTermination)(void);
 @property(nonatomic, strong) SUAppcastItem *item;
 @property(nonatomic) BOOL verifying;
@@ -440,9 +438,7 @@ static TSTerminationDelegate *TSTermination;
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
     void (^cancellation)(void) = self.cancellation;
     void (^ready)(SPUUserUpdateChoice) = self.restartReply;
-    BOOL armed = TSInstallOnQuitArmed;
-    void (^dismissed)(SPUUserUpdateChoice) = self.dismissedInstallReply;
-    if (!cancellation && !ready && !armed) return;
+    if (!cancellation && !ready) return;
     TSCancelledCycle = YES;
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
@@ -450,10 +446,9 @@ static TSTerminationDelegate *TSTermination;
     TSQuitWhenReady = NO;
     TSQuittingForInstall = NO;
     self.replacing = NO;
-    if (armed && dismissed) dismissed(SPUUserUpdateChoiceSkip);
     [self dismissUpdateInstallation]; // invalidate in-flight freshness first
     if (ready) ready(SPUUserUpdateChoiceSkip);
-    else if (!armed) cancellation();
+    else cancellation();
     TSSend(7, nil);
 }
 - (void)showUpdateFoundWithAppcastItem:(SUAppcastItem *)item state:(SPUUserUpdateState *)state reply:(void (^)(SPUUserUpdateChoice))reply {
@@ -495,7 +490,7 @@ static TSTerminationDelegate *TSTermination;
         TSQuitWhenReady = NO;
         TSSend(14, error.localizedDescription);
     } else if (intent) {
-        if (TSQuitWhenReady) TSSend(13, @"Downloading the latest update. Okilum will install it automatically when you quit again.");
+        if (TSQuitWhenReady) TSSend(13, @"Downloading the latest update. Okilum will quit and install it when it is ready.");
         else {
             TSRestartWhenReady = YES;
             TSSend(13, TSDownloadingLatest);
@@ -503,7 +498,6 @@ static TSTerminationDelegate *TSTermination;
     }
     self.restartRequested = NO;
     self.restartReply = nil;
-    self.dismissedInstallReply = nil;
     self.retryTermination = nil;
     self.verifiedRestart = NO;
     TSGuardRequested = NO;
@@ -569,12 +563,9 @@ static TSTerminationDelegate *TSTermination;
                 [driver requestRestart];
                 return;
             }
-            // Sparkle: Dismiss at Ready retains the prepared installer for termination.
-            void (^continuation)(SPUUserUpdateChoice) = driver.restartReply;
-            if (!continuation) return;
-            driver.restartReply = nil;
-            driver.dismissedInstallReply = continuation;
-            continuation(SPUUserUpdateChoiceDismiss);
+            // Sparkle already observes application termination at Ready.
+            // Sending Dismiss would end the session and lose the ability to Skip.
+            if (!driver.restartReply) return;
             TSInstallOnQuitArmed = YES;
             if (TSQuitWhenReady) {
                 TSQuitWhenReady = NO;
@@ -585,9 +576,8 @@ static TSTerminationDelegate *TSTermination;
     [self watchVerification:generation];
 }
 - (void)presentReady:(void (^)(SPUUserUpdateChoice))reply {
-    // Rust About retains the Ready state; Restart now calls requestRestart.
-    // The Ready continuation was already consumed with Dismiss (#3805).
-    (void)reply;
+    // Rust About keeps the Restart action while ordinary Quit can install.
+    reply(SPUUserUpdateChoiceDismiss);
 }
 - (void)requestRestart {
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
@@ -641,7 +631,7 @@ static TSTerminationDelegate *TSTermination;
 }
 - (void)requestQuitInstall {
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
-    if (!TSInstallOnQuitArmed || !self.quitReply || self.verifying) return;
+    if (!TSInstallOnQuitArmed || !self.quitReply || self.verifying || TSManualCheck) return;
     self.verifying = YES;
     NSUInteger generation = ++self.generation;
     __weak TSUserDriver *weakSelf = self;
@@ -652,7 +642,7 @@ static TSTerminationDelegate *TSTermination;
         driver.preparing = NO;
         if (!current) {
             if (!error) {
-                void (^reply)(SPUUserUpdateChoice) = driver.dismissedInstallReply ?: driver.restartReply;
+                void (^reply)(SPUUserUpdateChoice) = driver.restartReply;
                 if (reply) {
                     TSQuitWhenReady = YES;
                     [driver cancelForReplacement:reply error:nil];
@@ -686,7 +676,7 @@ static TSTerminationDelegate *TSTermination;
     }
     if (TSInstallOnQuitArmed) {
         self.quitReply = reply;
-        if (!self.verifying) [self requestQuitInstall];
+        if (!TSGuardRequested) [self requestQuitInstall];
         return;
     }
     // No retained installer: wait for Sparkle's cancellation cycle before exit.
@@ -710,7 +700,6 @@ static TSTerminationDelegate *TSTermination;
     self.verifying = NO;
     if (self.quitReply) { void (^quit)(BOOL) = self.quitReply; self.quitReply = nil; quit(NO); }
     self.restartReply = nil;
-    self.dismissedInstallReply = nil;
     self.verifiedRestart = NO;
     self.restartRequested = NO;
     TSGuardRequested = NO;
@@ -719,8 +708,8 @@ static TSTerminationDelegate *TSTermination;
     [super dismissUpdateInstallation];
 }
 @end
-// Install-on-quit (#3805) uses Sparkle's Ready Dismiss retention; only an
-// explicit Cancel or superseded feed clears it before ordinary Quit.
+// Sparkle's prepared installer observes termination. Gate ordinary Quit on
+// freshness and editor protection, or wait for cancellation before quitting.
 // Forward every other delegate callback unchanged; no GPUI/source patch.
 @implementation TSTerminationDelegate
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -738,14 +727,6 @@ static TSTerminationDelegate *TSTermination;
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     // Repeated Quit cannot bypass helper cleanup already in progress.
     if (TSQuitAfterCycle) return NSTerminateCancel;
-    if (TSInstallOnQuitArmed && !self.verifiedQuit && !TSDriver.preparing && !TSDriver.verifying && !TSGuardRequested) {
-        [TSDriver verifyQuit:^(BOOL current) {
-            if (!current) return;
-            self.verifiedQuit = YES;
-            [app terminate:nil];
-        }];
-        return NSTerminateCancel;
-    }
     if (self.verifiedQuit || (!TSDriver.restartReply && !TSDriver.retryTermination && !TSDriver.preparing && !TSCancelledCycle && !TSInstallOnQuitArmed)) {
         // Consume approval once, even if the original delegate refuses Quit.
         // Its own NSTerminateLater/reply contract remains its responsibility.
@@ -823,6 +804,30 @@ bool okilum_updater_check(bool download, bool foreground) {
             return false;
         }
         TSPreparingAbandoned = NO;
+    }
+    // Refresh an armed download through the metadata probe. The installation
+    // updater must keep its current session until Skip, Restart, or Quit.
+    if (TSInstallOnQuitArmed && download && !foreground && !TSDriver.verifying
+        && !TSGuardRequested && !TSProbe.completion && !TSManualCheck && !TSDriver.quitReply) {
+        NSUInteger generation = TSDriver.generation;
+        TSManualCheck = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (TSDriver.generation != generation) { TSManualCheck = NO; return; }
+            TSCheckFreshness(TSDriver.item, NO, ^(BOOL current, NSError *error) {
+                TSManualCheck = NO;
+                if (TSDriver.generation != generation) return;
+                if (!current && !error) {
+                    TSQuitWhenReady = TSDriver.quitReply != nil;
+                    TSDriver.foreground = NO;
+                    [TSDriver cancelForReplacement:TSDriver.restartReply error:nil];
+                } else if (TSDriver.quitReply) {
+                    [TSDriver requestQuitInstall];
+                } else {
+                    TSSend(5, TSDriver.item.versionString);
+                }
+            });
+        });
+        return true;
     }
     // Sparkle's session flag describes its current driver, not ownership of our
     // retained Ready/retry continuations. Discovery must never replace them.
@@ -918,12 +923,6 @@ void okilum_updater_forget_beta(void) {
 // Called on main only after the Rust save/recovery guards succeed.
 bool okilum_updater_restart(void) {
     if (!TSUpdater || TSPreparingAbandoned) return false;
-    if (TSInstallOnQuitArmed && !TSDriver.restartReply && !TSDriver.retryTermination) {
-        TSDriver.restartRequested = YES;
-        TSInstallRequested = YES;
-        [TSUpdater checkForUpdates];
-        return false;
-    }
     if (!TSDriver.restartReply && !TSDriver.retryTermination) {
         // #2679: the notice the user clicked predates Sparkle's current state;
         // a newer update superseded it. Never answer «no longer ready»: keep
@@ -1007,18 +1006,18 @@ bool okilum_updater_guard_requested(void) { return TSGuardRequested; }
 bool okilum_updater_restart_relaunches(void) { return TSDriver.quitReply == nil; }
 void okilum_updater_refuse_restart(void) {
     TSGuardRequested = NO;
-    if (TSDriver.restartReply) {
+    if (TSInstallOnQuitArmed && TSDriver.quitReply) {
+        TSDriver.verifiedRestart = NO;
+        void (^quit)(BOOL) = TSDriver.quitReply;
+        TSDriver.quitReply = nil;
+        quit(NO);
+        TSSend(10, @"Your latest edits could not be protected. Nothing was installed.");
+    } else if (TSDriver.restartReply) {
         NSError *error = [NSError errorWithDomain:@"OkilumUpdate" code:4 userInfo:@{NSLocalizedDescriptionKey:@"Your edits could not be protected. Nothing was installed."}];
         [TSDriver cancelForReplacement:TSDriver.restartReply error:error];
     } else if (TSDriver.retryTermination) {
         TSDriver.verifiedRestart = NO;
         if (TSDriver.quitReply) { void (^quit)(BOOL) = TSDriver.quitReply; TSDriver.quitReply = nil; quit(NO); }
         TSSend(10, @"Your latest edits could not be protected. Okilum will stay open. Try Restart now again after resolving the error.");
-    } else if (TSInstallOnQuitArmed && TSDriver.quitReply) {
-        TSDriver.verifiedRestart = NO;
-        void (^quit)(BOOL) = TSDriver.quitReply;
-        TSDriver.quitReply = nil;
-        quit(NO);
-        TSSend(10, @"Your latest edits could not be protected. Nothing was installed.");
     }
 }
