@@ -13,6 +13,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import lib  # noqa: E402
+import macos_smoke  # noqa: E402
 import run_via_t3  # noqa: E402
 
 
@@ -636,6 +637,52 @@ class TestRecordedFalseRedAudit(unittest.TestCase):
             note_title="Okilum (project index)",
         )
         self.assertFalse(verdict["ok"])
+
+
+class TestInputSourceAndShortcuts(unittest.TestCase):
+    def test_ascii_input_source_is_left_alone(self) -> None:
+        class FakeHelper:
+            def __init__(self) -> None:
+                self.selected: list[str] = []
+
+            def input_source(self) -> dict[str, object]:
+                return {"id": "com.apple.keylayout.ABC", "ascii_capable": True}
+
+            def select_input_source(self, target: str) -> dict[str, object]:
+                self.selected.append(target)
+                return {"ok": True, "id": target, "status": 0}
+
+        helper = FakeHelper()
+        restore_id, info = macos_smoke.ensure_ascii_input_source(helper)
+        self.assertIsNone(restore_id)
+        self.assertFalse(info["switched"])
+        self.assertEqual(info["initial"], "com.apple.keylayout.ABC")
+        self.assertEqual(helper.selected, [])
+
+    def test_non_latin_input_source_switches_to_ascii_and_returns_restore_id(self) -> None:
+        class FakeHelper:
+            def __init__(self) -> None:
+                self.selected: list[str] = []
+
+            def input_source(self) -> dict[str, object]:
+                return {"id": "com.apple.keylayout.RussianWin", "ascii_capable": False}
+
+            def select_input_source(self, target: str) -> dict[str, object]:
+                self.selected.append(target)
+                return {"ok": True, "id": "com.apple.keylayout.ABC", "status": 0}
+
+        helper = FakeHelper()
+        restore_id, info = macos_smoke.ensure_ascii_input_source(helper)
+        self.assertEqual(restore_id, "com.apple.keylayout.RussianWin")
+        self.assertTrue(info["switched"])
+        self.assertEqual(info["switched_to"], "com.apple.keylayout.ABC")
+        self.assertEqual(helper.selected, ["ascii"])
+
+    def test_shortcuts_use_physical_key_codes_not_keystroke(self) -> None:
+        src = (SCRIPT_DIR / "macos_smoke.py").read_text(encoding="utf-8")
+        # Modified shortcuts must use send_key_code_pid so non-Latin layouts never drop Cmd+K (#3816).
+        modified_keystroke = re.findall(r"(?<!def )send_keystroke_pid\([^)]*\[[^\]]+\]", src)
+        self.assertEqual(modified_keystroke, [])
 
 
 class TestPublicRepoHygiene(unittest.TestCase):

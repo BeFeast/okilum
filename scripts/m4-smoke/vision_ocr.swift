@@ -1,13 +1,16 @@
 import AppKit
+import Carbon
 import CoreGraphics
 import Foundation
 import Vision
 
-// Minimal macOS helper for Vision OCR, window discovery, and TCC permission checks.
+// Minimal macOS helper for Vision OCR, window discovery, input-source queries, and TCC permission checks.
 // Modes:
 //   --check-permissions
 //   --find-window <bundle_id_or_name>
 //   --ocr <image_path> [--crop x,y,w,h]
+//   --input-source
+//   --select-input-source <id|ascii>
 
 struct OCRLine: Codable {
     let text: String
@@ -33,6 +36,64 @@ struct WindowInfoOut: Codable {
 struct PermissionsOut: Codable {
     let accessibility: Bool
     let screen_recording: Bool
+}
+
+struct InputSourceOut: Codable {
+    let id: String?
+    let ascii_capable: Bool
+}
+
+struct SelectInputSourceOut: Codable {
+    let ok: Bool
+    let id: String?
+    let status: Int32
+}
+
+func tisStringProperty(_ source: TISInputSource, _ key: CFString) -> String? {
+    guard let raw = TISGetInputSourceProperty(source, key) else { return nil }
+    return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+}
+
+func tisBoolProperty(_ source: TISInputSource, _ key: CFString) -> Bool {
+    guard let raw = TISGetInputSourceProperty(source, key) else { return false }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
+}
+
+func emitCurrentInputSource() {
+    guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+        emitJSON(InputSourceOut(id: nil, ascii_capable: true))
+        return
+    }
+    let id = tisStringProperty(current, kTISPropertyInputSourceID)
+    let ascii = tisBoolProperty(current, kTISPropertyInputSourceIsASCIICapable)
+    emitJSON(InputSourceOut(id: id, ascii_capable: ascii))
+}
+
+func selectInputSource(target: String) {
+    var chosen: TISInputSource? = nil
+    if target == "ascii" {
+        if let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() {
+            chosen = ascii
+        }
+    } else {
+        let filter: [CFString: Any] = [
+            kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource as Any,
+            kTISPropertyInputSourceID: target,
+        ]
+        if let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] {
+            chosen = list.first
+        }
+    }
+    guard let source = chosen else {
+        emitJSON(SelectInputSourceOut(ok: false, id: nil, status: -1))
+        exit(1)
+    }
+    let status = TISSelectInputSource(source)
+    let selectedID = tisStringProperty(source, kTISPropertyInputSourceID)
+    emitJSON(SelectInputSourceOut(ok: status == noErr, id: selectedID, status: Int32(status)))
+    if status != noErr {
+        exit(1)
+    }
 }
 
 func emitJSON<T: Encodable>(_ value: T) {
@@ -357,6 +418,11 @@ case "--tree-selection":
 case "--click":
     guard args.count > 3, let x = Double(args[2]), let y = Double(args[3]) else { exit(1) }
     clickPoint(x: x, y: y)
+case "--input-source":
+    emitCurrentInputSource()
+case "--select-input-source":
+    guard args.count > 2 else { exit(1) }
+    selectInputSource(target: args[2])
 default:
     fputs("Unknown mode: \(args[1])\n", stderr)
     exit(1)

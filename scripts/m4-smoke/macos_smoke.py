@@ -45,6 +45,14 @@ HEADER_CROP = (0.18, 0.04, 0.56, 0.06)
 SIDEBAR_CROP = (0.0, 0.04, 0.28, 0.85)
 TREE_SELECT_CROP = (0.0, 0.10, 0.24, 0.85)
 
+# Physical ANSI virtual key codes (HIToolbox/Events.h) so shortcuts do not
+# break when macOS is left on a non-Latin keyboard layout (#3816).
+KEY_CODE_Q = 12
+KEY_CODE_4 = 21
+KEY_CODE_P = 35
+KEY_CODE_L = 37
+KEY_CODE_K = 40
+
 
 def run_cmd(
     cmd: List[str],
@@ -206,7 +214,7 @@ def quit_isolated_process(proc: Optional[subprocess.Popen], *, ax_ok: bool, time
         return True
 
     if ax_ok:
-        send_keystroke_pid(pid, "q", ["command"])
+        send_key_code_pid(pid, KEY_CODE_Q, ["command"])
         deadline = time.monotonic() + min(timeout, 10.0)
         while time.monotonic() < deadline:
             if proc.poll() is not None:
@@ -411,6 +419,30 @@ class MacHelper:
         except (ValueError, TypeError):
             return 0
 
+    def input_source(self) -> Dict[str, Any]:
+        if not self.binary:
+            return {"id": None, "ascii_capable": True}
+        r = run_cmd([str(self.binary), "--input-source"], timeout=10)
+        if r.returncode != 0:
+            return {"id": None, "ascii_capable": True}
+        try:
+            data = json.loads(r.stdout)
+            return data if isinstance(data, dict) else {"id": None, "ascii_capable": True}
+        except ValueError:
+            return {"id": None, "ascii_capable": True}
+
+    def select_input_source(self, target: str) -> Dict[str, Any]:
+        if not self.binary or not target:
+            return {"ok": False, "id": None, "status": -1}
+        r = run_cmd([str(self.binary), "--select-input-source", target], timeout=10)
+        try:
+            data = json.loads(r.stdout)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+        return {"ok": r.returncode == 0, "id": None, "status": r.returncode}
+
     def click_window_norm(self, win: Dict[str, Any], nx: float, ny: float) -> bool:
         if not self.binary or not all(win.get(k) is not None for k in ("x", "y", "w", "h")):
             return False
@@ -521,6 +553,30 @@ def wait_for_launch_metrics(
 
 def ocr_text_joined(lines: List[Dict[str, Any]]) -> str:
     return "\n".join(str(item.get("text") or "") for item in lines)
+
+
+def ensure_ascii_input_source(helper: Any) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Temporarily switch to an ASCII-capable layout when a non-Latin one is active (#3816).
+
+    Returns `(restore_id, info_dict)`. Callers must pass `restore_id` back to
+    `helper.select_input_source` in a `finally:` block whenever it is not None.
+    """
+    initial = helper.input_source() or {}
+    initial_id = initial.get("id")
+    ascii_capable = initial.get("ascii_capable")
+    info: Dict[str, Any] = {
+        "initial": initial_id,
+        "ascii_capable": ascii_capable,
+        "switched": False,
+    }
+    if initial_id and ascii_capable is False:
+        selected = helper.select_input_source("ascii") or {}
+        switched = bool(selected.get("ok"))
+        info["switched"] = switched
+        info["switched_to"] = selected.get("id")
+        if switched:
+            return str(initial_id), info
+    return None, info
 
 
 def wait_until(
@@ -667,6 +723,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         prev_frontmost = frontmost_app_name()
         ax_ok = bool(perms.get("accessibility"))
+        prev_input_source, input_source_info = ensure_ascii_input_source(helper)
+        result["input_source"] = input_source_info
         seeded_drafts, deleted_draft_file = seed_isolated_profile(profile_dir)
         iso_env = dict(os.environ)
         iso_env["OKILUM_STATE_DIR"] = str(profile_dir)
@@ -762,7 +820,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return met, cap_ok, win, err, ocr
 
         def focus_restart_note() -> None:
-            send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
+            send_key_code_pid(active_proc.pid, KEY_CODE_L, ["command", "shift"])
             time.sleep(1.0)
             if Path(note_rel).stem == "@index":
                 # reader-ui.json lags the reveal by its write debounce: wait for the
@@ -1074,7 +1132,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 def palette_attempt() -> Tuple[
                     bool, str, bool, str, List[Dict[str, Any]], bool, bool, str, bool
                 ]:
-                    ok_k_local, err_k_local = send_keystroke_pid(active_proc.pid, "k", ["command"])
+                    ok_k_local, err_k_local = send_key_code_pid(
+                        active_proc.pid, KEY_CODE_K, ["command"]
+                    )
                     _, cap_ok, _, cap_err, ocr_local = snap_until(png5a, palette_shown, 5.0)
                     palette = cap_ok and palette_shown(ocr_local)
                     if not palette:
@@ -1157,7 +1217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ) = open_quick_switcher_and_type()
                 text5a = ocr_text_joined(ocr5a).casefold()
                 if palette_visible and ok_type:
-                    send_keystroke_pid(active_proc.pid, "4", ["command"])  # Files section
+                    send_key_code_pid(active_proc.pid, KEY_CODE_4, ["command"])  # Files section
                     send_key_code_pid(active_proc.pid, 36)  # Open selected result
                 search_found = False
                 search_proof = ""
@@ -1220,7 +1280,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         and search_marker.casefold() in text5a
                     )
                     search_proof = "palette-marker" if search_found else search_proof
-                ok_tree, err_tree = send_keystroke_pid(active_proc.pid, "l", ["command", "shift"])
+                ok_tree, err_tree = send_key_code_pid(
+                    active_proc.pid, KEY_CODE_L, ["command", "shift"]
+                )
                 time.sleep(0.9)
                 cap5b_ok, _, cap5b_err = snap(png5b)
                 ocr5b = helper.ocr(png5b, crop=SIDEBAR_CROP) if cap5b_ok else []
@@ -1293,7 +1355,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     details={"remediation": perms.get("remediation")},
                 )
             else:
-                ok_proj, err_proj = send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
+                ok_proj, err_proj = send_key_code_pid(
+                    active_proc.pid, KEY_CODE_P, ["command", "option"]
+                )
                 time.sleep(1.5)
                 send_key_code_pid(active_proc.pid, 36)  # Return
                 time.sleep(2.0)
@@ -1326,7 +1390,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if files_btn6 is not None:
                     helper.click_window_norm(win6a, files_btn6[0], files_btn6[1])
                 else:
-                    send_keystroke_pid(active_proc.pid, "p", ["command", "option"])
+                    send_key_code_pid(active_proc.pid, KEY_CODE_P, ["command", "option"])
                 snap_until(png6b, lambda o: lib.find_header_files_button(o) is None, 5.0, settle_s=0.6)
                 cap6b_ok, win6b, cap6b_err, ocr6b = open_target_and_reveal()
                 files_btn6b = lib.find_header_files_button(ocr6b)
@@ -1612,10 +1676,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as exc:
             result["blocked_reason"] = f"Unhandled smoke error: {type(exc).__name__}: {exc}"
         finally:
-            # Quit ONLY our isolated Okilum process and restore prior frontmost app.
-            # The user's live Okilum profile and process are never touched.
+            # Quit ONLY our isolated Okilum process and restore prior frontmost app
+            # and keyboard input source. The user's live Okilum profile and process
+            # are never touched.
             try:
                 quit_isolated_process(active_proc, ax_ok=ax_ok, timeout=10.0)
+                if prev_input_source:
+                    restored = helper.select_input_source(prev_input_source)
+                    result["input_source"]["restored"] = bool(restored.get("ok"))
                 if prev_frontmost and prev_frontmost.lower() != "okilum":
                     escaped_app = prev_frontmost.replace('"', '\\"')
                     osascript(f'tell application "{escaped_app}" to activate', timeout=10)
