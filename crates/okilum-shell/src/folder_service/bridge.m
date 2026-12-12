@@ -6,31 +6,24 @@ typedef void (*OkilumFolderOpen)(const char *url);
 static OkilumFolderOpen folderOpen;
 static OkilumFolderOpen singleFileOpen;
 
-static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSString **error) {
+static NSURL *singleLocalUrl(NSPasteboard *board) {
     // Finder's legacy filename list and modern file URLs are both supported.
     NSArray<NSURL *> *urls = [board readObjectsForClasses:@[NSURL.class] options:@{}];
     // A legacy filename representation may omit remote items from a mixed
     // modern selection; count the complete URL selection before consulting it.
     if (urls.count > 1) {
-        if (error) *error = selectionError;
         return nil;
     }
     id paths = [board propertyListForType:@"NSFilenamesPboardType"];
     if (paths != nil) {
-        if ([paths isKindOfClass:NSArray.class]) {
-            NSMutableArray<NSURL *> *legacy = [NSMutableArray array];
-            for (id path in paths) {
-                if (![path isKindOfClass:NSString.class] || ![path isAbsolutePath]) {
-                    if (error) *error = selectionError;
-                    return nil;
-                }
-                [legacy addObject:[NSURL fileURLWithPath:path]];
-            }
-            urls = legacy;
+        if (![paths isKindOfClass:NSArray.class] || [paths count] != 1) {
+            return nil;
         }
-    } else {
-        // Do not filter non-file URLs before counting: mixed selection is ambiguous.
-        urls = [board readObjectsForClasses:@[NSURL.class] options:@{}];
+        id path = [paths firstObject];
+        if (![path isKindOfClass:NSString.class] || ![path isAbsolutePath]) {
+            return nil;
+        }
+        return [NSURL fileURLWithPath:path];
     }
     return urls.count == 1 ? urls.firstObject : nil;
 }
@@ -42,8 +35,11 @@ static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSSt
 
 @implementation OkilumFolderService
 - (void)openFolderAsVault:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error {
-    NSURL *url = singleLocalUrl(board, @"Select exactly one local folder.", error);
-    if (!url) return;
+    NSURL *url = singleLocalUrl(board);
+    if (!url) {
+        if (error) *error = @"Select exactly one local folder.";
+        return;
+    }
     NSNumber *directory = nil;
     if (!url.isFileURL || ![url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:NULL]
         || !directory.boolValue) {
@@ -60,8 +56,11 @@ static NSURL *singleLocalUrl(NSPasteboard *board, NSString *selectionError, NSSt
 }
 
 - (void)openFileAsSingleFile:(NSPasteboard *)board userData:(NSString *)data error:(NSString **)error {
-    NSURL *url = singleLocalUrl(board, @"Select exactly one local file.", error);
-    if (!url) return;
+    NSURL *url = singleLocalUrl(board);
+    if (!url) {
+        if (error) *error = @"Select exactly one local file.";
+        return;
+    }
     NSNumber *regularFile = nil;
     NSNumber *directory = nil;
     if (!url.isFileURL
