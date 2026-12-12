@@ -53,6 +53,34 @@ btrfs, unprivileged `BTRFS_IOC_FS_INFO` supplies the full filesystem UUID and
 preserve both inode and birthtime, so their different tree IDs must remain
 separate identities. Other Linux filesystems use the native `f_fsid` qualified
 by filesystem type; no libblkid, device access or mount-table lookup is needed.
+Linux kernel network mounts whose `fstatfs` `f_fsid` is zero (`nfs`, `nfs4`,
+`cifs`, `smb3`) fall back to an fd-scoped `/proc/self/fdinfo/<fd>` `mnt_id`
+lookup in `/proc/self/mountinfo` and hash `(fstype, mount_source)` with the
+same `OKmt` mount-source marker and single UUID-less scope guard as macOS
+(#3546, #3793). Other zero-`f_fsid` filesystems, including FUSE (`fuse.*`,
+which often reassigns inodes across remounts), are excluded from this fallback
+and fail closed.
+
+Mount-source identities (macOS and Linux) carry two inherent userspace limits
+(#3793):
+- **Replaced export behind the same source:** If a server replaces the exported
+  filesystem behind the same mount source spelling and the new root keeps the
+  same inode with no birthtime (common on NFS, where an export root is often
+  inode 2 with no birthtime), userspace cannot distinguish the replacement from
+  a remount. The existing binding — including any unfinished hold — stays
+  attached until explicit recovery or re-attach.
+- **Same folder opened both locally and via a self-mounted network export:**
+  Opening one physical folder through its native local filesystem and also
+  through a loopback/self-mounted NFS or SMB export produces two different
+  volume identities (native UUID vs. mount-source digest) and is not detected
+  by the single-mount-source guard. Cooperating local writers must not open the
+  same physical folder through both paths at once.
+
+`okilum-sync-controller` reads the same `filesystem_identity::from_file`
+witness for attached replicas. With FUSE excluded by the Linux allowlist,
+NFS/SMB replicas fail closed on mount-source spelling or inode changes, and
+write operations still acquire `Authority::for_root`, which enforces the
+single-mount-source writer guard.
 
 Existing Mac and Linux schema-1 bindings migrate automatically under registry, admission,
 exclusive writer and owner locks. The canonical root and every recorded authority

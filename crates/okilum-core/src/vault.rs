@@ -3102,3 +3102,137 @@ mod quick_attachment_receipt_tests {
         );
     }
 }
+
+impl Vault {
+    /// Returns true when scan diagnostics indicate the network vault root itself
+    /// is unavailable rather than a single denied child entry under an online share.
+    pub fn network_root_unavailable(&self) -> bool {
+        self.network_root_unavailable_with_probe(probe_root_readable)
+    }
+
+    fn network_root_unavailable_with_probe(
+        &self,
+        mut root_readable: impl FnMut(&Path) -> bool,
+    ) -> bool {
+        let mut probed: Option<bool> = None;
+        self.unreadable.iter().any(|item| {
+            if item.path != self.root {
+                return false;
+            }
+            // Linux CIFS/SMB can report EACCES on a denied child entry under `root`
+            // with `path == root` during `enumerate entry`. An SMB session revoked
+            // mid-readdir after some notes were collected produces the same shape,
+            // so probe `self.root` directly before concluding the share is online.
+            let child_denied_during_walk = !self.notes.is_empty()
+                && item.operation == "enumerate entry"
+                && is_permission_denied_error(&item.error)
+                && *probed.get_or_insert_with(|| root_readable(&self.root));
+            !child_denied_during_walk
+        })
+    }
+}
+
+fn probe_root_readable(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.into_iter().any(|entry| entry.is_ok())
+}
+
+fn is_permission_denied_error(error: &str) -> bool {
+    error.contains("Permission denied")
+        || error.contains("Access is denied")
+        || has_exact_os_error(error, 13)
+}
+
+fn has_exact_os_error(error: &str, code: i32) -> bool {
+    let mut rest = error;
+    while let Some(index) = rest.find("os error ") {
+        rest = &rest[index + "os error ".len()..];
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0 && rest[..digits_len].parse::<i32>().ok() == Some(code) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod network_root_unavailable_tests {
+    use super::*;
+
+    #[test]
+    fn network_root_unavailable_allows_denied_child_entry_when_notes_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
+        let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+        vault.root = root.clone();
+        vault.unreadable.push(UnreadableEntry {
+            path: root,
+            operation: "enumerate entry",
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert!(!vault.network_root_unavailable());
+
+        vault.unreadable[0].error = "Input/output error (os error 5)".into();
+        assert!(vault.network_root_unavailable());
+
+        vault.unreadable[0].error = "Permission denied (os error 13)".into();
+        vault.notes.clear();
+        assert!(vault.network_root_unavailable());
+    }
+
+    #[test]
+    fn network_root_unavailable_rejects_os_error_130_family() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
+        for error in [
+            "Owner died (os error 130)",
+            "State not recoverable (os error 131)",
+            "Operation not possible due to RF-kill (os error 132)",
+            "Memory page has hardware error (os error 133)",
+        ] {
+            let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+            vault.root = root.clone();
+            vault.unreadable.push(UnreadableEntry {
+                path: root.clone(),
+                operation: "enumerate entry",
+                error: error.into(),
+            });
+            assert!(
+                vault.network_root_unavailable(),
+                "must treat {error} as root unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn network_root_unavailable_detects_revoked_root_after_partial_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_root = dir.path().join("revoked-smb-session");
+        let mut vault = Vault::from_note_paths(["00-Index.md".into()]);
+        vault.root = missing_root.clone();
+        vault.unreadable.push(UnreadableEntry {
+            path: missing_root,
+            operation: "enumerate entry",
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert!(
+            vault.network_root_unavailable(),
+            "revoked/unreadable root must be treated as unavailable even with partial notes"
+        );
+        assert!(
+            vault.network_root_unavailable_with_probe(|_| false),
+            "failed root probe must mark vault unavailable"
+        );
+        assert!(
+            !vault.network_root_unavailable_with_probe(|_| true),
+            "readable root probe confirms denied child entry only"
+        );
+    }
+}

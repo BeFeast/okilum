@@ -141,6 +141,8 @@ enum Event {
         index: Option<PathBuf>,
         titles: std::collections::HashMap<String, String>,
         path_moves: reader_path_moves::Plan,
+        /// Evaluated off the UI thread so ambiguous root EACCES checks never block GPUI.
+        root_unavailable: bool,
     },
     Failed(String, Option<PathBuf>),
 }
@@ -1245,6 +1247,7 @@ fn prepare_rest_with_io_and_snapshot(
         let titles = snapshot.display_titles(&vault.notes);
         drop(title_phase);
         drop(publication_pins);
+        let root_unavailable = published.network_root_unavailable();
         return Ok(Event::Ready {
             move_snapshot: Box::new(snapshot),
             vault: published,
@@ -1254,6 +1257,7 @@ fn prepare_rest_with_io_and_snapshot(
             index: Some(base),
             titles,
             path_moves: Default::default(),
+            root_unavailable,
         });
     }
 }
@@ -3427,8 +3431,9 @@ impl Reader {
                 index,
                 titles,
                 path_moves,
+                root_unavailable,
             } => {
-                if self.loading.as_ref().unwrap().network && network_root_unavailable(&vault) {
+                if self.loading.as_ref().unwrap().network && root_unavailable {
                     let load = self.loading.as_mut().unwrap();
                     load.active = false;
                     load.network_waiting = true;
@@ -10507,41 +10512,4 @@ mod quick_view_tests {
             }
         });
     }
-
-    #[test]
-    fn network_root_unavailable_allows_denied_child_entry_when_notes_loaded() {
-        let root = PathBuf::from("/mnt/smb-qa");
-        let mut vault = okilum_core::Vault::from_note_paths(["00-Index.md".into()]);
-        vault.root = root.clone();
-        vault.unreadable.push(okilum_core::vault::UnreadableEntry {
-            path: root,
-            operation: "enumerate entry",
-            error: "Permission denied (os error 13)".into(),
-        });
-        assert!(!super::network_root_unavailable(&vault));
-
-        vault.unreadable[0].error = "Input/output error (os error 5)".into();
-        assert!(super::network_root_unavailable(&vault));
-
-        vault.unreadable[0].error = "Permission denied (os error 13)".into();
-        vault.notes.clear();
-        assert!(super::network_root_unavailable(&vault));
-    }
-}
-
-fn network_root_unavailable(vault: &okilum_core::Vault) -> bool {
-    vault.unreadable.iter().any(|item| {
-        if item.path != vault.root {
-            return false;
-        }
-        // Linux CIFS/SMB can report EACCES on a denied child entry under `root`
-        // with `path == root` during `enumerate entry`. When notes were still
-        // enumerated, the share itself is online and only that entry is denied.
-        let child_denied_during_walk = !vault.notes.is_empty()
-            && item.operation == "enumerate entry"
-            && (item.error.contains("Permission denied")
-                || item.error.contains("Access is denied")
-                || item.error.contains("os error 13"));
-        !child_denied_during_walk
-    })
 }

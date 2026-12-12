@@ -58,12 +58,53 @@ pub(super) fn read(path: &Path) -> Result<Identity> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
+    #[cfg(test)]
+    if let Some((backing, fstype, source)) = simulated_mount(path) {
+        let handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(backing)?;
+        return from_file_with(&handle, |_| {
+            mount_source_digest(fstype.as_bytes(), source.as_bytes())
+        });
+    }
     from_file(&handle)
+}
+
+/// Test-only network mounts on this thread: identities of paths under `prefix`
+/// carry a mount-source digest instead of a native `f_fsid`. With `backing`,
+/// the prefix is another spelling of that directory, as a second mount of the
+/// same export would be; identities then read the backing object.
+#[cfg(test)]
+pub(super) struct SimulatedMount {
+    pub prefix: PathBuf,
+    pub fstype: &'static str,
+    pub source: &'static str,
+    pub backing: Option<PathBuf>,
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static SIMULATED_MOUNTS: std::cell::RefCell<Vec<SimulatedMount>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(test)]
+fn simulated_mount(path: &Path) -> Option<(PathBuf, &'static str, &'static str)> {
+    SIMULATED_MOUNTS.with(|mounts| {
+        let mounts = mounts.borrow();
+        let mount = mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.prefix))
+            .max_by_key(|mount| mount.prefix.as_os_str().len())?;
+        let backing = match &mount.backing {
+            Some(backing) => backing.join(path.strip_prefix(&mount.prefix).ok()?),
+            None => path.to_path_buf(),
+        };
+        Some((backing, mount.fstype, mount.source))
+    })
 }
 
 /// Stable persisted identity; callers retain their own descriptor/path guards.
 pub fn from_file(handle: &File) -> Result<Identity> {
-    let meta = handle.metadata()?;
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(handle.as_raw_fd(), &mut stat) } != 0 {
         return Err(std::io::Error::last_os_error())
@@ -71,19 +112,19 @@ pub fn from_file(handle: &File) -> Result<Identity> {
     }
     // Linux fsid_t is two native 32-bit words. Encode explicitly for durable JSON.
     let fsid: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
-    let mut filesystem = if fsid != [0; 2] {
-        let mut filesystem = [0; 16];
-        #[allow(clippy::unnecessary_cast)] // f_type is 32-bit on 32-bit Linux.
-        let filesystem_type = stat.f_type as i64;
-        filesystem[..8].copy_from_slice(&filesystem_type.to_le_bytes());
-        filesystem[8..12].copy_from_slice(&fsid[0].to_le_bytes());
-        filesystem[12..].copy_from_slice(&fsid[1].to_le_bytes());
-        filesystem
-    } else {
-        // Linux kernel NFS/NFSv4 mounts report a zero `f_fsid`. Identify them by
-        // their fd-scoped mountinfo `(fstype, mount_source)`, matching macOS (#3202).
-        mount_source_identity(handle)?
-    };
+    if fsid == [0; 2] {
+        // Linux kernel NFS/SMB mounts can report a zero `f_fsid`. Identify
+        // allowlisted network filesystems by their fd-scoped mountinfo
+        // `(fstype, mount_source)`, matching macOS (#3202).
+        return from_file_with(handle, mount_source_identity);
+    }
+    let meta = handle.metadata()?;
+    let mut filesystem = [0; 16];
+    #[allow(clippy::unnecessary_cast)] // f_type is 32-bit on 32-bit Linux.
+    let filesystem_type = stat.f_type as i64;
+    filesystem[..8].copy_from_slice(&filesystem_type.to_le_bytes());
+    filesystem[8..12].copy_from_slice(&fsid[0].to_le_bytes());
+    filesystem[12..].copy_from_slice(&fsid[1].to_le_bytes());
     let subvolume = if stat.f_type == 0x9123683e {
         // Full btrfs filesystem UUID and subvolume ID: snapshots can share inode
         // numbers AND birthtimes. Both queries are unprivileged and fd-scoped.
@@ -134,6 +175,24 @@ pub fn from_file(handle: &File) -> Result<Identity> {
     ))
 }
 
+fn from_file_with(
+    handle: &File,
+    mount_source: impl FnOnce(&File) -> Result<[u8; 16]>,
+) -> Result<Identity> {
+    let meta = handle.metadata()?;
+    let filesystem = mount_source(handle)?;
+    Ok(Identity(
+        meta.dev(),
+        meta.ino(),
+        meta.created()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|time| u64::try_from(time.as_nanos()).ok()),
+        Some(filesystem),
+        None,
+    ))
+}
+
 fn mount_source_identity(handle: &File) -> Result<[u8; 16]> {
     let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.as_raw_fd()))
         .context("Stable writer filesystem identity is unavailable")?;
@@ -153,22 +212,38 @@ fn parse_fdinfo_mnt_id(fdinfo: &str) -> Option<u64> {
     })
 }
 
+/// Restrict the zero-`f_fsid` mount-source fallback to Linux kernel NFS/SMB
+/// mounts. FUSE filesystems (sshfs, rclone, gvfs, gocryptfs) also report a
+/// zero `f_fsid` but often reassign inodes across remounts, so they stay
+/// refused rather than entering the mount-source path (#3793).
+fn is_supported_mount_source_fstype(fstype: &str) -> bool {
+    matches!(fstype, "nfs" | "nfs4" | "cifs" | "smb3")
+}
+
 fn parse_mountinfo_source(mountinfo: &str, target_mnt_id: u64) -> Option<(&str, &str)> {
     mountinfo.lines().find_map(|line| {
-        let mut head = line.split_whitespace();
-        let mnt_id: u64 = head.next()?.parse().ok()?;
+        let mut fields = line.split_ascii_whitespace();
+        let mnt_id: u64 = fields.next()?.parse().ok()?;
         if mnt_id != target_mnt_id {
             return None;
         }
-        let (_, after_sep) = line.split_once(" - ")?;
-        let mut tail = after_sep.split_whitespace();
-        let fstype = tail.next()?;
-        let source = tail.next()?;
+        // Skip parent_id, major:minor, root, mount_point, mount_options (fields 2..=6).
+        // Paths in mountinfo escape spaces as `\040`, so each field is one token.
+        for _ in 0..5 {
+            fields.next()?;
+        }
+        // Skip zero or more optional fields up to the single `-` separator.
+        fields.find(|&field| field == "-")?;
+        let fstype = fields.next()?;
+        if !is_supported_mount_source_fstype(fstype) {
+            return None;
+        }
+        let source = fields.next()?;
         Some((fstype, source))
     })
 }
 
-fn mount_source_digest(filesystem: &[u8], source: &[u8]) -> Result<[u8; 16]> {
+pub(super) fn mount_source_digest(filesystem: &[u8], source: &[u8]) -> Result<[u8; 16]> {
     ensure!(
         !filesystem.is_empty() && !source.is_empty(),
         "Stable writer filesystem identity is unavailable"
@@ -207,6 +282,46 @@ mod tests {
             Some(("nfs4", "127.0.0.1:/export"))
         );
         assert_eq!(parse_mountinfo_source(mountinfo, 999), None);
+    }
+
+    #[test]
+    fn mountinfo_parser_restricts_fstype_and_handles_escapes_and_optional_fields() {
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+412 22 0:61 / /mnt/My\\040Share rw,relatime shared:240 master:12 propagate_from:3 - nfs4 127.0.0.1:/export/My\\040Vault rw,vers=4.2
+413 22 0:62 / /mnt/plain rw,relatime - nfs 192.0.2.1:/srv/notes rw,vers=3
+414 22 0:63 / /mnt/smb-share rw,relatime shared:241 unbindable - cifs //192.0.2.2/Team\\040Vault rw
+415 22 0:64 / /mnt/smb3-share rw,relatime - smb3 //192.0.2.2/Vault rw
+416 22 0:65 / /mnt/sshfs rw,relatime shared:242 - fuse.sshfs user@host:/vault rw
+417 22 0:66 / /mnt/rclone rw,relatime - fuse.rclone remote:vault rw
+418 22 0:67 / /mnt/gvfs rw,relatime - fuse.gvfsd-fuse gvfsd-fuse rw
+419 22 0:68 / /mnt/gocryptfs rw,relatime - fuse.gocryptfs /var/cipher rw
+420 22 0:69 / /mnt/raw-fuse rw,relatime - fuse /dev/fuse rw
+";
+        assert_eq!(
+            parse_mountinfo_source(mountinfo, 412),
+            Some(("nfs4", "127.0.0.1:/export/My\\040Vault"))
+        );
+        assert_eq!(
+            parse_mountinfo_source(mountinfo, 413),
+            Some(("nfs", "192.0.2.1:/srv/notes"))
+        );
+        assert_eq!(
+            parse_mountinfo_source(mountinfo, 414),
+            Some(("cifs", "//192.0.2.2/Team\\040Vault"))
+        );
+        assert_eq!(
+            parse_mountinfo_source(mountinfo, 415),
+            Some(("smb3", "//192.0.2.2/Vault"))
+        );
+        // Local and FUSE filesystems must not enter the mount-source fallback.
+        for rejected in [22, 416, 417, 418, 419, 420] {
+            assert_eq!(
+                parse_mountinfo_source(mountinfo, rejected),
+                None,
+                "mnt_id {rejected} must be rejected"
+            );
+        }
     }
 
     #[test]
