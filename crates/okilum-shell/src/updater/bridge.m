@@ -210,6 +210,9 @@ static BOOL TSCancelledCycle;
 static BOOL TSScheduledCheckSkipped;
 static BOOL TSInstallOnQuitArmed;
 static BOOL TSQuittingForInstall;
+// #3805 / #2679: ordinary Quit was chosen while armed, but the feed already
+// offers a newer build. Carry quit intent to the newest verified Ready.
+static BOOL TSQuitWhenReady;
 // #2679: Restart now was chosen, but the update it was shown for has been
 // superseded (or is still downloading). The consent carries over to the newest
 // update: Okilum restarts into it as soon as it is verified. Survives Sparkle's
@@ -388,6 +391,8 @@ static TSTerminationDelegate *TSTermination;
 @property(nonatomic) uint64_t expected;
 @property(nonatomic) uint64_t received;
 @property(nonatomic, copy) void (^restartReply)(SPUUserUpdateChoice);
+/// Ready reply retained after `Dismiss` arms install-on-quit; `Skip` cancels it.
+@property(nonatomic, copy) void (^dismissedInstallReply)(SPUUserUpdateChoice);
 @property(nonatomic, copy) void (^retryTermination)(void);
 @property(nonatomic, strong) SUAppcastItem *item;
 @property(nonatomic) BOOL verifying;
@@ -435,20 +440,20 @@ static TSTerminationDelegate *TSTermination;
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
     void (^cancellation)(void) = self.cancellation;
     void (^ready)(SPUUserUpdateChoice) = self.restartReply;
-    if (!cancellation && !ready) return;
+    BOOL armed = TSInstallOnQuitArmed;
+    void (^dismissed)(SPUUserUpdateChoice) = self.dismissedInstallReply;
+    if (!cancellation && !ready && !armed) return;
     TSCancelledCycle = YES;
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
     TSRestartWhenReady = NO;
-    TSInstallOnQuitArmed = NO;
+    TSQuitWhenReady = NO;
     TSQuittingForInstall = NO;
     self.replacing = NO;
+    if (armed && dismissed) dismissed(SPUUserUpdateChoiceSkip);
     [self dismissUpdateInstallation]; // invalidate in-flight freshness first
     if (ready) ready(SPUUserUpdateChoiceSkip);
-    else if (TSInstallOnQuitArmed) {
-        TSInstallOnQuitArmed = NO;
-        [self dismissUpdateInstallation];
-    } else cancellation();
+    else if (!armed) cancellation();
     TSSend(7, nil);
 }
 - (void)showUpdateFoundWithAppcastItem:(SUAppcastItem *)item state:(SPUUserUpdateState *)state reply:(void (^)(SPUUserUpdateChoice))reply {
@@ -484,16 +489,21 @@ static TSTerminationDelegate *TSTermination;
     // Superseded (no error): a newer update replaces this one. A Restart the
     // user already chose carries over and continues when the newest update is
     // verified (#2679); the single notice says so. An error ends the attempt.
-    BOOL intent = self.restartRequested || TSRestartWhenReady;
+    BOOL intent = self.restartRequested || TSRestartWhenReady || TSQuitWhenReady;
     if (intent && error) {
         TSRestartWhenReady = NO;
+        TSQuitWhenReady = NO;
         TSSend(14, error.localizedDescription);
     } else if (intent) {
-        TSRestartWhenReady = YES;
-        TSSend(13, TSDownloadingLatest);
+        if (TSQuitWhenReady) TSSend(13, @"Downloading the latest update. Okilum will install it automatically when you quit again.");
+        else {
+            TSRestartWhenReady = YES;
+            TSSend(13, TSDownloadingLatest);
+        }
     }
     self.restartRequested = NO;
     self.restartReply = nil;
+    self.dismissedInstallReply = nil;
     self.retryTermination = nil;
     self.verifiedRestart = NO;
     TSGuardRequested = NO;
@@ -557,8 +567,13 @@ static TSTerminationDelegate *TSTermination;
         // Sparkle: Dismiss at Ready retains the prepared installer for termination.
         void (^continuation)(SPUUserUpdateChoice) = driver.restartReply;
         driver.restartReply = nil;
+        driver.dismissedInstallReply = continuation;
         if (continuation) continuation(SPUUserUpdateChoiceDismiss);
         TSInstallOnQuitArmed = YES;
+        if (TSQuitWhenReady) {
+            TSQuitWhenReady = NO;
+            dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+        }
         [driver presentReady:^(SPUUserUpdateChoice choice) {
             if (choice == SPUUserUpdateChoiceInstall) [driver requestRestart];
         }];
@@ -632,10 +647,23 @@ static TSTerminationDelegate *TSTermination;
         driver.verifying = NO;
         driver.preparing = NO;
         if (!current) {
+            if (!error) {
+                void (^reply)(SPUUserUpdateChoice) = driver.dismissedInstallReply ?: driver.restartReply;
+                if (reply) {
+                    TSQuitWhenReady = YES;
+                    [driver cancelForReplacement:reply error:nil];
+                } else {
+                    void (^quit)(BOOL) = driver.quitReply;
+                    driver.quitReply = nil;
+                    quit(NO);
+                    TSSend(10, @"The feed changed. Okilum will stay open until the update is verified again.");
+                }
+                return;
+            }
             void (^quit)(BOOL) = driver.quitReply;
             driver.quitReply = nil;
             quit(NO);
-            if (error) TSSend(10, error.localizedDescription ?: @"The feed changed. Okilum will stay open until the update is verified again.");
+            TSSend(10, error.localizedDescription ?: @"The feed changed. Okilum will stay open until the update is verified again.");
             return;
         }
         driver.verifiedRestart = YES;
@@ -678,6 +706,7 @@ static TSTerminationDelegate *TSTermination;
     self.verifying = NO;
     if (self.quitReply) { void (^quit)(BOOL) = self.quitReply; self.quitReply = nil; quit(NO); }
     self.restartReply = nil;
+    self.dismissedInstallReply = nil;
     self.verifiedRestart = NO;
     self.restartRequested = NO;
     TSGuardRequested = NO;
@@ -733,7 +762,10 @@ static TSUpdaterDelegate *TSDelegate;
 
 static BOOL TSReplacingUpdate(void) { return TSDriver.replacing; }
 static void TSEndReplacement(void) { TSDriver.replacing = NO; }
-static BOOL TSRetainsInstallation(void) { return TSDriver.restartReply || TSDriver.retryTermination || TSDriver.preparing || TSDriver.verifying || TSGuardRequested; }
+static BOOL TSRetainsInstallation(void) {
+    return TSInstallOnQuitArmed || TSDriver.restartReply || TSDriver.retryTermination || TSDriver.preparing
+        || TSDriver.verifying || TSGuardRequested;
+}
 
 static void TSStart(NSBundle *bundle, TSUserDriver *driver, TSUpdaterDelegate *delegate) {
     TSTermination = [TSTerminationDelegate new];
@@ -790,7 +822,7 @@ bool okilum_updater_check(bool download, bool foreground) {
     }
     // Sparkle's session flag describes its current driver, not ownership of our
     // retained Ready/retry continuations. Discovery must never replace them.
-    if (!TSUpdater || TSDriver.restartReply || TSDriver.retryTermination || TSDriver.preparing
+    if (!TSUpdater || TSInstallOnQuitArmed || TSDriver.restartReply || TSDriver.retryTermination || TSDriver.preparing
         || TSDriver.verifying || TSGuardRequested || TSUpdater.sessionInProgress || TSProbe.completion || TSManualCheck) return false;
     TSManualCheck = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -823,7 +855,9 @@ void okilum_updater_set_mode(int mode) {
     TSUpdater.automaticallyChecksForUpdates = TSAutomaticChecks;
     TSUpdater.automaticallyDownloadsUpdates = NO;
 }
-bool okilum_updater_can_cancel(void) { return TSDriver.cancellation != nil || TSDriver.restartReply != nil; }
+bool okilum_updater_can_cancel(void) {
+    return TSInstallOnQuitArmed || TSDriver.cancellation != nil || TSDriver.restartReply != nil;
+}
 void okilum_updater_cancel(void) { [TSDriver cancel]; }
 
 bool okilum_updater_install_authorized(void) {
@@ -838,6 +872,7 @@ static void TSAbandonPreparing(void) {
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
     TSRestartWhenReady = NO;
+    TSQuitWhenReady = NO;
     TSInstallOnQuitArmed = NO;
     TSQuittingForInstall = NO;
     TSDriver.generation += 1; // invalidate both freshness completions
@@ -921,7 +956,9 @@ bool okilum_updater_restart(void) {
 // consume the install continuation. Repeated UI clicks cannot bypass them.
 bool okilum_updater_finish_restart(void) {
     NSCAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
-    if (TSPreparingAbandoned || (!TSDriver.restartReply && !TSDriver.retryTermination) || TSDriver.verifying || !TSDriver.verifiedRestart || !TSGuardRequested) return false;
+    BOOL armedQuit = TSInstallOnQuitArmed && TSDriver.quitReply != nil;
+    BOOL installContinuation = TSDriver.restartReply || TSDriver.retryTermination || armedQuit;
+    if (TSPreparingAbandoned || !installContinuation || TSDriver.verifying || !TSDriver.verifiedRestart || !TSGuardRequested) return false;
     TSDriver.preparing = NO;
     TSDriver.verifiedRestart = NO;
     TSGuardRequested = NO;
@@ -973,5 +1010,11 @@ void okilum_updater_refuse_restart(void) {
         TSDriver.verifiedRestart = NO;
         if (TSDriver.quitReply) { void (^quit)(BOOL) = TSDriver.quitReply; TSDriver.quitReply = nil; quit(NO); }
         TSSend(10, @"Your latest edits could not be protected. Okilum will stay open. Try Restart now again after resolving the error.");
+    } else if (TSInstallOnQuitArmed && TSDriver.quitReply) {
+        TSDriver.verifiedRestart = NO;
+        void (^quit)(BOOL) = TSDriver.quitReply;
+        TSDriver.quitReply = nil;
+        quit(NO);
+        TSSend(10, @"Your latest edits could not be protected. Nothing was installed.");
     }
 }

@@ -119,7 +119,8 @@ static void Report(int kind, const char *text) {
     if (kind == 7 && (TSDownloadedAdmission || TSPendingAdmission || TSDriver.retryTermination || okilum_updater_ready()
         || okilum_updater_guard_requested() || TSTermination.verifiedQuit)) exit(50);
     Trace([NSString stringWithFormat:@"report %d %s", kind, text ?: ""]);
-    if (kind == 5 && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
+    if (kind == 5 && [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]
+        && ![[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             Trace(@"ordinary quit requested");
             [NSApp terminate:nil];
@@ -415,8 +416,23 @@ static void FinishComparison(void) {
         });
         return;
     }
-    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]) {
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"ready"]
+        || [[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
         okilum_updater_cancel();
+        return;
+    }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSArmedBackgroundNewest"] boolValue]
+        && [self.item.versionString isEqualToString:@"2"]) {
+        NSString *restartFeed = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartFeed"];
+        NSData *data = [NSData dataWithContentsOfFile:restartFeed];
+        if (![data writeToFile:[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSFeedPath"] atomically:YES]) exit(34);
+        Trace(@"armed background recheck started");
+        if (!okilum_updater_check(true, false)) exit(80);
+        return;
+    }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSRestartArmed"] boolValue]) {
+        Trace(@"restart while armed clicked");
+        if (!okilum_updater_restart()) exit(81);
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {

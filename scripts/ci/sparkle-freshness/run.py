@@ -242,7 +242,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             'standard-main': 'EXPECTED observer-incomplete/defaults-missing: Foundation refuses the main bundle id as a suite; never reproduction or CF-readback substitution',
             'explicit-suite-background': 'Regression must install admitted version 4 after observed group0->6 on the unchanged signed feed',
         }
-        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'quit-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
+        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
                          'eligibility-phase-background', 'eligibility-phase-foreground',
                          'eligibility-skip-background', 'eligibility-skip-foreground',
                          'eligibility-major-background', 'eligibility-major-foreground',
@@ -311,7 +311,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'NSAppTransportSecurity': {'NSAllowsLocalNetworking': True},
                 'TSTerminationRetry': 'delay' if scenario == 'termination-delayed-retry' else 'refuse' if scenario.startswith('termination-') else '',
                 'TSRetryGuardRefuse': scenario == 'termination-retry-guard-refusal',
-                'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
+                'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else 'armed' if scenario == 'cancel-armed' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
                 'TSImmediateQuit': scenario == 'cancel-ready-immediate',
                 'TSTrace': str(trace), 'TSReceipt': str(receipt),
                 'TSPendingFeed': str(case / 'pending.xml'), 'TSFeedPath': str(case / 'appcast.xml'),
@@ -326,6 +326,10 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'TSQuit': scenario.startswith('quit-'),
                 'TSQuitDuringDownload': scenario == 'quit-during-download',
             }
+            if scenario == 'restart-armed':
+                base_info['TSRestartArmed'] = True
+            if scenario == 'quit-armed-background-newest':
+                base_info['TSArmedBackgroundNewest'] = True
 
             if production_config:
                 del base_info['SURequireSignedFeed']
@@ -355,7 +359,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 base_info['TSRestartCase'] = scenario.removeprefix('restart-')
             if scenario.startswith('mode-'):
                 base_info['TSMode'] = {'mode-background': 0, 'mode-ask': 1, 'mode-off': 2}[scenario]
-            if scenario in ('restart-newest', 'quit-newest'):
+            if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                 base_info['TSRestartFeed'] = str(case / 'restart.xml')
             signatures = {}
             for version in ('1.5', 2, 3, 4):
@@ -397,10 +401,10 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             feed(case / 'appcast.xml', [(4, 'stable'), (2, 'stable')] if compare or rotates else [(2, 'stable')])
             initial_feed_hash = hashlib.sha256((case / 'appcast.xml').read_bytes()).hexdigest()
             newer = [(4, 'beta'), (3, 'stable'), (2, 'stable')]
-            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'restart-newest', 'quit-newest') else newer)
+            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'restart-newest', 'quit-newest', 'quit-armed-background-newest') else newer)
             if scenario == 'background-phase-unchanged':
                 feed(case / 'pending.xml', [(4, 'beta'), (2, 'stable')])
-            if scenario in ('restart-newest', 'quit-newest'):
+            if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                 feed(case / 'restart.xml', newer)
             if scenario == 'older-feed':
                 # Still newer than the running app, but older than downloaded N.
@@ -553,6 +557,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert not receipt.exists(), trace.read_text()
                         assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
                         assert 'final editor guard boundary' not in trace.read_text()
+                        if scenario == 'cancel-armed':
+                            assert 'verified-ready 2' in trace.read_text(), trace.read_text()
                         print(f'PASS Sparkle cancellation: {scenario}', flush=True)
                         continue
                     if compare:
@@ -590,14 +596,14 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         expected_revision = 'edited after retry verification' if scenario.startswith('termination-') else 'edited after verification'
                         assert (case / 'protected-editor').read_text() == expected_revision, trace.read_text()
                         assert trace.read_text().index('editor changed after verification') < trace.read_text().index('protect current editor after verification'), trace.read_text()
-                        if scenario not in ('quit-during-download', 'restart-newest'):
+                        if scenario not in ('quit-during-download', 'restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                             assert f'verified-ready {expected}' in trace.read_text()
                         assert trace.read_text().count('original delegate restored for shutdown') == 1, trace.read_text()
                         if scenario not in ('unchanged', 'phase-unchanged', 'background-phase-unchanged'):
                             assert 'replacement session started before scheduling' in trace.read_text(), trace.read_text()
                             assert trace.read_text().index('dismiss 2') < trace.read_text().index(f'offer {expected}'), trace.read_text()
                             assert any(f'GET /{expected}.zip' in r for r in requests), requests
-                        if scenario not in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-newest', 'quit-newest'):
+                        if scenario not in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-newest', 'quit-newest', 'quit-armed-background-newest'):
                             assert 'verified-ready 2' not in trace.read_text(), trace.read_text()
                     if scenario.startswith('termination-'):
                         callbacks = trace.read_text()
@@ -611,6 +617,16 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert callbacks.count('protect current editor after verification') == 2, callbacks
                         assert callbacks.count('persist UI after editor protection') == 2, callbacks
                         assert sum('GET /appcast.xml' in r for r in requests) >= 5, requests
+                    if scenario == 'restart-armed':
+                        callbacks = trace.read_text()
+                        assert 'verified-ready 2' in callbacks, callbacks
+                        assert 'restart while armed clicked' in callbacks, callbacks
+                        assert callbacks.index('verified-ready 2') < callbacks.index('restart while armed clicked'), callbacks
+                    if scenario == 'quit-armed-background-newest':
+                        callbacks = trace.read_text()
+                        assert 'armed background recheck started' in callbacks, callbacks
+                        assert 'verified-ready 4' in callbacks, callbacks
+                        assert callbacks.index('armed background recheck started') < callbacks.index('verified-ready 4'), callbacks
                     if scenario == 'restart-newest':
                         # #2679: Restart chosen for a superseded update carries
                         # over to the newest one. No refusal, no second click:
