@@ -79,5 +79,5 @@ jobs:
             evidence/native/gui/*.json
             evidence/native/gui/*.log
             evidence/native/gui/BLOCKED.txt
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: warn

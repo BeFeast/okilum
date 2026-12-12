@@ -33,6 +33,9 @@ pub struct LinkState {
     pub target_revision: Option<String>,
     #[serde(default)]
     pub action_url: Option<String>,
+    /// Local file byte length from background preparation; never read on hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_bytes: Option<u64>,
 }
 impl LinkState {
     pub fn unknown() -> Self {
@@ -44,6 +47,7 @@ impl LinkState {
             reason: reason.into(),
             target_revision: None,
             action_url: None,
+            file_bytes: None,
         }
     }
 }

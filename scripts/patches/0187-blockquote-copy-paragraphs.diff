@@ -1,0 +1,69 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -233,7 +233,28 @@
+                 text.push_str(&Self::children_text(children, kind));
+             }
+             BlockNode::Blockquote { children, .. } => {
+-                let block_text = Self::children_text(children, kind);
++                // Consecutive `> ` lines are one paragraph. Source copy has to
++                // put a blank `>` line between blocks or a paste merges them
++                // (#3772). Plain copy keeps the rendered line breaks.
++                let block_text = if matches!(kind, BlockTextKind::SelectedSource) {
++                    let mut block_text = String::new();
++                    for child in children {
++                        let part = child.text_by_kind(kind);
++                        if part.is_empty() {
++                            continue;
++                        }
++                        if !block_text.is_empty() {
++                            if !block_text.ends_with('\n') {
++                                block_text.push('\n');
++                            }
++                            block_text.push('\n');
++                        }
++                        block_text.push_str(&part);
++                    }
++                    block_text
++                } else {
++                    Self::children_text(children, kind)
++                };
+ 
+                 if !block_text.is_empty() {
+                     if matches!(kind, BlockTextKind::SelectedSource) {
+@@ -3911,11 +3932,32 @@
+             "first paragraph\nsecond paragraph\n\n"
+         );
+         assert!(!quote.selected_text(SelectionFormat::Plain).contains("!!"));
++        let source = quote.selected_text(SelectionFormat::Source);
++        assert_eq!(source, "> first paragraph\n>\n> second paragraph\n");
++        assert!(!source.contains("!!"));
++        assert_eq!(blockquote_paragraphs(&source), 2);
++        // The copy this replaced pastes back as a single paragraph.
+         assert_eq!(
+-            quote.selected_text(SelectionFormat::Source),
+-            "> first paragraph\n> second paragraph\n"
++            blockquote_paragraphs("> first paragraph\n> second paragraph\n"),
++            1
+         );
+-        assert!(!quote.selected_text(SelectionFormat::Source).contains("!!"));
++    }
++
++    /// Paragraphs inside a blockquote, as Markdown sees the copied source.
++    fn blockquote_paragraphs(source: &str) -> usize {
++        let ast = markdown::to_mdast(source.trim_end_matches('\n'), &markdown::ParseOptions::gfm())
++            .expect("copied blockquote is markdown");
++        let markdown::mdast::Node::Root(root) = ast else {
++            panic!("markdown root");
++        };
++        let Some(markdown::mdast::Node::Blockquote(quote)) = root.children.first() else {
++            panic!("blockquote, got {:?}", root.children.first());
++        };
++        quote
++            .children
++            .iter()
++            .filter(|node| matches!(node, markdown::mdast::Node::Paragraph(_)))
++            .count()
+     }
+ 
+     #[test]

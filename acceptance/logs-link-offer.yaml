@@ -1,0 +1,61 @@
+# With Logs off, opening an okilum://logs link does not open the Logs view
+# silently or fail: the window shows an inline "Logs is off" offer with
+# "Turn on Logs" and "Not now". Clicking "Turn on Logs" enables Logs and opens
+# the link's source (#3599, epic #2091).
+note: |
+  # Logs Link Offer Fixture
+
+  The vault that owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+features:
+  logs: false
+preferences:
+  note_open_mode: read
+  settings_section: features
+kibana:
+  scenario: sync
+  source:
+    name: Synthetic Kibana
+    columns: [service, details]
+steps:
+  - id: offer-visible
+    open_url: '{kibana_logs_url}'
+    wait: 5
+    region: [260, 0, 1106, 220]
+    text_order: [Logs is off, Turn on Logs, Not now]
+    text_absent: [Linked query and fixed time range loaded, Synthetic investigation event]
+  - id: turn-on-logs
+    click: [916, 64]
+    wait: 6
+    text: Linked query and fixed time range loaded
+  - id: key-typed
+    click: [600, 83]
+    type: test-secret
+    wait: 1
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    text: History loaded
+    wait: 8
+  - id: rows-from-server
+    text: Synthetic investigation event
+    wait: 1
+  - id: settings-features-logs-on
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    region: [180, 40, 1150, 460]
+    text: [Features, Logs]
+    pixels:
+      region: [1255, 365, 60, 44]
+      expression: "r<0.25 && g>0.25 && g<0.60 && b>0.75 ? 1 : 0"
+      min: 200
+      max: 1000

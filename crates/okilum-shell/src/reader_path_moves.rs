@@ -3,12 +3,11 @@ use super::*;
 pub(super) use reader_sidebar::cutover::Cutover;
 pub(super) use reader_sidebar::moves::{resolve, save_sidebar, Plan};
 
-pub(super) fn known_roots(directory: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn known_roots(directory: Option<&Path>, startup: bool) -> Vec<PathBuf> {
     let Some(directory) = directory else {
         return Vec::new();
     };
-    let mut roots =
-        reader_history::ReadingHistory::known_vault_roots(directory).unwrap_or_default();
+    let mut roots = reader_recent_vaults::cutover_history_roots(directory, startup);
     roots.extend(
         reader_open_windows::load_session_windows(directory)
             .into_iter()
@@ -26,7 +25,8 @@ pub(super) fn live_plan(
 ) -> Plan {
     let mut plan = resolve(&vault.root, directory, paths, Some(vault));
     if archive_cutover {
-        plan.handoff = Cutover::from_archive(&vault.root, &known_roots(directory)).map(Arc::new);
+        plan.handoff =
+            Cutover::from_archive(&vault.root, &known_roots(directory, false)).map(Arc::new);
     }
     plan
 }

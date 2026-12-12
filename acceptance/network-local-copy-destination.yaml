@@ -1,0 +1,77 @@
+# From the network vault Sync offer, "Choose folder…" asks where a local
+# working copy would go (#3551). The folder is checked as it is typed:
+# inside the vault, a nonempty folder and a remote mount are refused; a new
+# local folder is accepted and Review shows source and destination. Nothing
+# is copied in this step.
+appearance: light
+features: {sync: false}
+network_vault: true
+rig:
+  persistent_pointer: true
+note: |
+  # Network notebook
+
+  This note stays open.
+companion_vault:
+  generate:
+    - path: mine.md
+      kind: text
+      text: |
+        # My own notes
+    - path: remote/readme.md
+      kind: text
+      text: |
+        # Remote share
+env:
+  # Debug-only hook: the rig cannot mount a share, so this folder counts as one.
+  OKILUM_VERIFY_REMOTE_MOUNT: '{companion}/remote'
+ready_text: Network notebook
+region: [300, 90, 800, 540]
+wait_for_vault: 30
+steps:
+  - id: sync-offer
+    region: [0, 640, 300, 128]
+    text_order: [local copy, Sync, Choose, Not now]
+  - id: open-destination
+    click_word: Choose
+    click_region: [0, 640, 300, 128]
+    wait: 2
+    region: [420, 75, 530, 300]
+    text_order: [Local copy of this vault, Copy from, Copy to, Okilum will create this folder]
+  - id: inside-source-refused
+    keys: [a]
+    mods: [ctrl]
+    type: '{vault}/Notes copy'
+    type_delay_ms: 5
+    wait: 1
+    region: [420, 75, 530, 300]
+    text: inside the network vault
+  - id: nonempty-refused
+    keys: [a]
+    mods: [ctrl]
+    type: '{companion}'
+    type_delay_ms: 5
+    wait: 1
+    region: [420, 75, 530, 300]
+    text: is not empty
+  - id: remote-mount-refused
+    keys: [a]
+    mods: [ctrl]
+    type: '{companion}/remote/copy'
+    type_delay_ms: 5
+    wait: 1
+    region: [420, 75, 530, 300]
+    text: network or remote mount
+  - id: new-local-folder-accepted
+    keys: [a]
+    mods: [ctrl]
+    type: '{scratch}/local-working-copy'
+    type_delay_ms: 5
+    wait: 1
+    region: [420, 75, 530, 300]
+    text: Okilum will create this folder
+  - id: confirmation-preview
+    keys: [Return]
+    wait: 1
+    region: [420, 75, 530, 300]
+    text_order: [Copy from, vault, Copy to, local-working-copy, Nothing has been copied]

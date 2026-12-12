@@ -398,12 +398,24 @@ impl Reader {
                                     Item::Scratch(file) => file.to_string_lossy().into_owned(),
                                     Item::Note(path) => path.clone(),
                                 });
+                                let entry = match &row.item {
+                                    Item::Scratch(file) => reader_title_nav::Entry {
+                                        path: file.to_string_lossy().into_owned(),
+                                        label: row.label.clone(),
+                                        vault_root: file.parent().map(Path::to_path_buf),
+                                        unsaved: true,
+                                        ..Default::default()
+                                    },
+                                    Item::Note(path) => {
+                                        self.list_preview_entry(path, row.label.clone())
+                                    }
+                                };
                                 let close_label = row.label.clone();
                                 h_flex()
                                     .id(key)
                                     .w_full()
                                     .px_1()
-                                    .child(
+                                    .child(reader_recent::list_hover(
                                         div()
                                             .id("open")
                                             .flex_1()
@@ -451,7 +463,9 @@ impl Reader {
                                                         now,
                                                     )),
                                             ),
-                                    )
+                                        &self.vault_root,
+                                        entry,
+                                    ))
                                     .child(
                                         reader_icon_button("close", IconName::Close, "Close", cx)
                                             .on_click(cx.listener(move |this, _, window, cx| {

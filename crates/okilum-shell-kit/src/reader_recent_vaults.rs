@@ -586,6 +586,28 @@ pub fn users_history(directory: &Path) -> bool {
         && super::reader_history::state_directory().is_ok_and(|own| own == directory)
 }
 
+/// Apply the history cleanup policy to restore candidates before the cleanup
+/// is written, so a scratch copy cannot be mistaken for an archive successor.
+pub fn cutover_history_roots(directory: &Path, startup: bool) -> Vec<PathBuf> {
+    let mut roots =
+        super::reader_history::ReadingHistory::known_vault_roots(directory).unwrap_or_default();
+    if startup && users_history(directory) {
+        let places = Places::current();
+        roots.retain(|root| !places.unchosen(root));
+    }
+    roots
+}
+
+/// Clean up the user's recent-vault list without changing isolated profiles.
+pub fn prune_user_history(directory: &Path) {
+    if !users_history(directory) {
+        return;
+    }
+    if let Err(error) = prune(directory, Places::current()) {
+        diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
+    }
+}
+
 /// Take folders nobody chose as a vault off the list for good (#3208):
 /// listed roots under [`Places`] become hidden. Only for the user's own
 /// history; a QA instance with its own state keeps what it opens.

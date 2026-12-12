@@ -180,6 +180,11 @@ impl Host for Reader {
         }
     }
 
+    fn dashboard_note_preview(&self, row: Stateful<Div>, path: &str, label: String) -> AnyElement {
+        reader_recent::list_hover(row, &self.vault_root, self.list_preview_entry(path, label))
+            .into_any_element()
+    }
+
     fn open_dashboard_note(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_vault_project(window, cx);
         self.open_note(path, None, window, cx);
@@ -750,16 +755,20 @@ impl Reader {
                 for (index, item) in self.inbox.iter().enumerate() {
                     let path = item.path.clone();
                     let opened = reader_sidebar::inbox::Opened::new(item);
-                    body = body.child(
-                        Button::new(("inbox-note", index))
-                            .ghost()
-                            .label(self.note_label(&path))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.project_navigation.section = Section::Reader;
-                                this.inbox_opened = Some(opened.clone());
-                                this.open_note(&path, None, window, cx);
-                            })),
-                    );
+                    let preview = self.list_preview_entry(&path, self.note_label(&path));
+                    let button = Button::new(("inbox-note", index))
+                        .ghost()
+                        .label(self.note_label(&path))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.project_navigation.section = Section::Reader;
+                            this.inbox_opened = Some(opened.clone());
+                            this.open_note(&path, None, window, cx);
+                        }));
+                    body = body.child(reader_recent::list_hover(
+                        div().id(("inbox-note-hover", index)).child(button),
+                        &self.vault_root,
+                        preview,
+                    ));
                 }
             }
             Section::Logs => {
@@ -821,15 +830,19 @@ impl Reader {
                     .enumerate()
                 {
                     let path = entry.path.clone();
-                    body = body.child(
-                        Button::new(("app-log-file", index))
-                            .ghost()
-                            .label(path.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.project_navigation.section = Section::Reader;
-                                this.preview_file(&path, window, cx);
-                            })),
-                    );
+                    let preview = self.list_preview_entry(&path, path.clone());
+                    let button = Button::new(("app-log-file", index))
+                        .ghost()
+                        .label(path.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.project_navigation.section = Section::Reader;
+                            this.preview_file(&path, window, cx);
+                        }));
+                    body = body.child(reader_recent::list_hover(
+                        div().id(("app-log-file-hover", index)).child(button),
+                        &self.vault_root,
+                        preview,
+                    ));
                 }
             }
             Section::Reader => {}

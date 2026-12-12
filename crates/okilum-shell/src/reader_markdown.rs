@@ -149,16 +149,7 @@ pub(super) fn reader_plugins_at(
     )
     .on_link_hover(move |url, active, position, window, cx| {
         let _ = hover_entity.update(cx, |this, cx| {
-            if active {
-                this.pointer_link =
-                    Some((url.to_string(), this.pane.navigation.preparation_generation));
-            } else if this
-                .pointer_link
-                .as_ref()
-                .is_some_and(|(link, _)| link.as_str() == url.as_ref())
-            {
-                this.pointer_link = None;
-            }
+            this.track_pointer_link(url, active);
             this.hover_link(url, active, position, window, cx)
         });
     })

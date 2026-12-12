@@ -26,7 +26,7 @@ fn now() -> DateTime<Utc> {
     Utc::now()
 }
 
-pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
+pub(super) fn render<H: Host>(host: &H, state: &State, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     let status = |message: &str| feed::status(format!("Сегодня · {message}"), &palette);
     let plan = match state.outcome.as_ref() {
@@ -49,16 +49,18 @@ pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
         None
     };
     if let Some(message) = message {
-        return div().child(status(&message).id("life-today-status").when_some(
-            plan.note_path.clone(),
-            |line, path| {
-                line.cursor_pointer()
-                    .hover(|line| line.text_color(palette.link))
-                    .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-                        open_note(host, &path, window, cx);
-                    }))
-            },
-        ));
+        let line = status(&message).id("life-today-status");
+        let Some(path) = plan.note_path.as_ref() else {
+            return div().child(line);
+        };
+        let open = path.clone();
+        let row = line
+            .cursor_pointer()
+            .hover(|line| line.text_color(palette.link))
+            .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                open_note(host, &open, window, cx);
+            }));
+        return div().child(host.dashboard_note_preview(row, path, "Сегодня".into()));
     }
 
     let mut metadata = plan.date.to_string();
@@ -81,22 +83,29 @@ pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
                 plan.items
                     .iter()
                     .take(life_today::MAX_ITEMS)
-                    .map(|item| row(item, cx)),
+                    .map(|item| row(host, item, cx)),
             )
             .when(rest > 0, |card| {
                 card.child(feed::status(format!("ещё {rest}"), &palette))
             })
-            .child(
-                div()
+            .map(|card| {
+                let link = div()
+                    .id("life-today-open")
                     .mt_1()
                     .text_sm()
                     .text_color(palette.link)
-                    .child("Открыть план →"),
-            ),
+                    .child("Открыть план →");
+                match &plan.note_path {
+                    Some(path) => {
+                        card.child(host.dashboard_note_preview(link, path, "Сегодня".into()))
+                    }
+                    None => card.child(link),
+                }
+            }),
     )
 }
 
-fn row<H: Host>(item: &Item, cx: &mut Context<H>) -> gpui::Div {
+fn row<H: Host>(host: &H, item: &Item, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     h_flex()
         .min_w_0()
@@ -128,23 +137,30 @@ fn row<H: Host>(item: &Item, cx: &mut Context<H>) -> gpui::Div {
                 .child(item.title.clone()),
         )
         .when_some(item.source.clone(), |row, source| {
-            row.child(
-                div()
-                    .id(SharedString::from(format!("life-today-source-{}", item.id)))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(palette.link)
-                    .cursor_pointer()
-                    .hover(|link| link.text_color(palette.text))
-                    .child("Источник →")
-                    .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-                        cx.stop_propagation();
-                        match &source {
-                            Source::Note { path } => open_note(host, path, window, cx),
-                            Source::Web { url } => cx.open_url(url),
-                        }
-                    })),
-            )
+            let path = match &source {
+                Source::Note { path } => Some(path.clone()),
+                Source::Web { .. } => None,
+            };
+            let label = item.title.clone();
+            let link = div()
+                .id(SharedString::from(format!("life-today-source-{}", item.id)))
+                .flex_none()
+                .text_xs()
+                .text_color(palette.link)
+                .cursor_pointer()
+                .hover(|link| link.text_color(palette.text))
+                .child("Источник →")
+                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                    cx.stop_propagation();
+                    match &source {
+                        Source::Note { path } => open_note(host, path, window, cx),
+                        Source::Web { url } => cx.open_url(url),
+                    }
+                }));
+            match path {
+                Some(path) => row.child(host.dashboard_note_preview(link, &path, label)),
+                None => row.child(link),
+            }
         })
 }
 

@@ -1,0 +1,321 @@
+//! Okilum's authored draft fields and recovery of a selected video and images.
+use super::{Video, MAX_IMAGE};
+use anyhow::{ensure, Context, Result};
+use oklabs_feedback_client::{Draft, Outbox};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Contents {
+    pub text: String,
+    pub feature: bool,
+    pub include_log: bool,
+    pub video: Option<Video>,
+    /// Content-addressed `<sha256>.png` filenames for multi-image drafts (#3801).
+    /// Empty for legacy v1 single-screenshot drafts (which fall back to `Draft::screenshot`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+pub type Saved = Draft<Contents>;
+pub type Store = Outbox;
+
+/// Failure while restoring one persisted image, retaining the corrupted
+/// filename so the UI keeps the draft blocked until explicitly removed.
+#[derive(Debug)]
+pub struct ImageLoadError {
+    pub filename: String,
+    pub message: String,
+}
+
+fn valid_png_name(name: &str) -> bool {
+    name.len() == 68
+        && name.ends_with(".png")
+        && name.as_bytes()[..64].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_bounded_png(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_IMAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_IMAGE,
+        "Feedback recovery image exceeds its limit."
+    );
+    Ok(bytes)
+}
+
+fn publish_png(directory: &Path, bytes: &[u8]) -> Result<String> {
+    ensure!(
+        bytes.len() <= MAX_IMAGE,
+        "Feedback screenshot exceeds its limit."
+    );
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    }
+    let name = format!("{:x}.png", Sha256::digest(bytes));
+    let target = directory.join(&name);
+    if !target.try_exists()? {
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary
+            .persist_noclobber(&target)
+            .map_err(|error| error.error)?;
+        #[cfg(unix)]
+        fs::File::open(directory)?.sync_all()?;
+    } else {
+        ensure!(
+            read_bounded_png(&target)? == bytes,
+            "Saved screenshot changed. Its files have been kept."
+        );
+    }
+    Ok(name)
+}
+
+/// Publish all individual attached images content-addressed into `store.directory`
+/// and save the draft revision (with `composed_screenshot` as `Draft::screenshot`).
+pub fn save_with_images(
+    store: &mut Store,
+    mut saved: Saved,
+    images: &[&[u8]],
+    composed_screenshot: Option<&[u8]>,
+    begin_send: bool,
+) -> Result<()> {
+    let mut names = Vec::with_capacity(images.len());
+    for bytes in images {
+        names.push(publish_png(&store.directory, bytes)?);
+    }
+    saved.contents.images = names;
+    if begin_send {
+        store.begin_send(saved, composed_screenshot)
+    } else {
+        store.save(saved, composed_screenshot)
+    }
+}
+
+/// Load all persisted images for a draft. Supports multi-image drafts via
+/// `contents.images` and falls back to `saved.screenshot` for legacy drafts.
+pub fn load_images(
+    store: &Store,
+    saved: &Saved,
+) -> std::result::Result<Vec<Vec<u8>>, ImageLoadError> {
+    if !saved.contents.images.is_empty() {
+        let mut loaded = Vec::with_capacity(saved.contents.images.len());
+        for name in &saved.contents.images {
+            if !valid_png_name(name) {
+                return Err(ImageLoadError {
+                    filename: name.clone(),
+                    message: "Invalid saved screenshot identity.".into(),
+                });
+            }
+            let bytes =
+                read_bounded_png(&store.directory.join(name)).map_err(|error| ImageLoadError {
+                    filename: name.clone(),
+                    message: error.to_string(),
+                })?;
+            if format!("{:x}.png", Sha256::digest(&bytes)) != *name {
+                return Err(ImageLoadError {
+                    filename: name.clone(),
+                    message: "Saved Feedback screenshot changed; its files have been kept.".into(),
+                });
+            }
+            loaded.push(bytes);
+        }
+        return Ok(loaded);
+    }
+    match store.screenshot(saved) {
+        Ok(Some(bytes)) => Ok(vec![bytes]),
+        Ok(None) => Ok(Vec::new()),
+        Err(error) => Err(ImageLoadError {
+            filename: saved.screenshot.clone().unwrap_or_default(),
+            message: error.to_string(),
+        }),
+    }
+}
+
+fn restore_video(saved: &mut Saved) -> Result<()> {
+    if let Some(video) = &mut saved.contents.video {
+        video.mime = super::video_mime(&video.path)
+            .context("Unsupported saved video type; its selection has been kept.")?;
+    }
+    Ok(())
+}
+
+pub fn load(directory: PathBuf) -> Result<(Store, Saved)> {
+    let (store, mut saved) = Store::load(directory)?;
+    restore_video(&mut saved)?;
+    Ok((store, saved))
+}
+
+pub fn discover(root: &Path) -> Result<oklabs_feedback_client::Discovered<Contents>> {
+    oklabs_feedback_client::discover(root, restore_video)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, io::Read};
+    fn saved() -> Saved {
+        Saved {
+            version: 1,
+            contents: Contents {
+                text: "Authored Ελληνικά draft".into(),
+                feature: true,
+                include_log: true,
+                video: None,
+                images: Vec::new(),
+            },
+            screenshot: None,
+            status: "Sending: delivery may have happened. Check before retrying.".into(),
+            sent: false,
+            delivery: Default::default(),
+        }
+    }
+    #[test]
+    fn restart_recovers_exact_authored_state_and_refuses_stale_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft");
+        let mut store = Store::new(path.clone());
+        store
+            .save(saved(), Some(b"original screenshot bytes"))
+            .unwrap();
+        let (mut stale, _) = load(path.clone()).unwrap();
+        let (mut reopened, recovered) = load(path.clone()).unwrap();
+        assert_eq!(recovered.contents.text, saved().contents.text);
+        assert!(recovered.contents.feature && recovered.contents.include_log);
+        assert!(recovered.status.contains("Check before retrying"));
+        assert_eq!(
+            reopened.screenshot(&recovered).unwrap().unwrap(),
+            b"original screenshot bytes"
+        );
+        reopened
+            .save(recovered.clone(), Some(b"replacement screenshot"))
+            .unwrap();
+        assert!(stale.save(saved(), None).is_err());
+        fs::write(path.join(".interrupted-unpublished"), b"partial").unwrap();
+        assert_eq!(
+            load(path.clone()).unwrap().1.contents.text,
+            saved().contents.text
+        );
+        assert_eq!(discover(dir.path()).unwrap().0.len(), 1);
+        let (mut store, mut recovered) = load(path).unwrap();
+        recovered.sent = true;
+        store.save(recovered, None).unwrap();
+        assert!(discover(dir.path()).unwrap().0.is_empty());
+    }
+    #[test]
+    fn corrupt_selected_screenshot_is_visible_and_never_substituted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path().join("draft"));
+        store.save(saved(), Some(b"approved")).unwrap();
+        let (store, saved) = load(store.directory).unwrap();
+        fs::write(
+            store.directory.join(saved.screenshot.as_ref().unwrap()),
+            b"replaced",
+        )
+        .unwrap();
+        assert!(store.screenshot(&saved).is_err());
+    }
+    #[test]
+    fn restarted_selection_refuses_same_size_changed_bytes_and_reselection_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.webm");
+        fs::write(&path, b"original").unwrap();
+        let selected = super::super::video_file(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut state = saved();
+        state.contents.video = Some(selected.clone());
+        let mut store = Store::new(dir.path().join("authored-draft"));
+        store.save(state, None).unwrap();
+        let directory = store.directory.clone();
+        drop(store);
+        fs::write(&path, b"replaced").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let (_, recovered) = load(directory).unwrap();
+        let recovered = recovered.contents.video.unwrap();
+        assert_eq!(
+            recovered, selected,
+            "restart retains the exact original selection"
+        );
+        assert!(super::super::selected_video_snapshot(&recovered).is_err());
+        let explicitly_reselected = super::super::video_file(&path).unwrap();
+        let mut frozen = super::super::selected_video_snapshot(&explicitly_reselected).unwrap();
+        fs::write(&path, b"mutated!").unwrap();
+        let mut bytes = Vec::new();
+        frozen.read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            bytes, b"replaced",
+            "source mutation cannot replace approved upload bytes"
+        );
+    }
+    #[test]
+    fn byte_identical_replacement_is_a_new_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mov");
+        fs::write(&path, b"original bytes").unwrap();
+        let selected = super::super::video_file(&path).unwrap();
+        let replacement = dir.path().join("replacement.mov");
+        fs::write(&replacement, b"original bytes").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_ne!(super::super::video_file(&path).unwrap(), selected);
+        assert!(super::super::selected_video_snapshot(&selected).is_err());
+    }
+    #[test]
+    fn corrupt_committed_draft_does_not_hide_healthy_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut healthy = Store::new(dir.path().join("healthy"));
+        healthy.save(saved(), None).unwrap();
+        fs::create_dir(dir.path().join("corrupt")).unwrap();
+        fs::write(dir.path().join("corrupt/1.json"), b"broken").unwrap();
+        fs::create_dir(dir.path().join("unpublished")).unwrap();
+        let (drafts, errors) = discover(dir.path()).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert!(dir.path().join("corrupt/1.json").exists());
+    }
+    #[test]
+    fn multi_image_draft_roundtrip_and_corrupt_image_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi-draft");
+        let mut store = Store::new(path.clone());
+        let img1 = b"first-image-bytes".as_slice();
+        let img2 = b"second-image-bytes".as_slice();
+        let img3 = b"third-image-bytes".as_slice();
+        let composed = b"composed-grid-bytes".as_slice();
+        save_with_images(
+            &mut store,
+            saved(),
+            &[img1, img2, img3],
+            Some(composed),
+            false,
+        )
+        .unwrap();
+
+        let (reopened, recovered) = load(path.clone()).unwrap();
+        assert_eq!(recovered.contents.images.len(), 3);
+        let loaded = load_images(&reopened, &recovered).unwrap();
+        assert_eq!(loaded, vec![img1.to_vec(), img2.to_vec(), img3.to_vec()]);
+        assert_eq!(reopened.screenshot(&recovered).unwrap().unwrap(), composed);
+
+        // Tampering with one of the saved images fails cleanly with its identity.
+        let second_name = recovered.contents.images[1].clone();
+        fs::write(reopened.directory.join(&second_name), b"tampered").unwrap();
+        let err = load_images(&reopened, &recovered).unwrap_err();
+        assert_eq!(err.filename, second_name);
+    }
+}

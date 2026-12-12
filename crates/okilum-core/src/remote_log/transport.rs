@@ -121,6 +121,7 @@ pub struct Kibana {
     key: Arc<ApiKey>,
     runtime: Arc<tokio::runtime::Runtime>,
     cancelled: Arc<AtomicBool>,
+    access: okilum_network_access::NetworkAccess,
     diagnostics: Arc<Mutex<super::result::ConnectionDetails>>,
     #[cfg(test)]
     test_clock: Option<Arc<TestClock>>,
@@ -139,6 +140,8 @@ impl Kibana {
         key: ApiKey,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
+        let access = okilum_network_access::NetworkAccess::current();
+        ensure!(access.allowed(), "Logs turned off");
         let runtime = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -153,6 +156,7 @@ impl Kibana {
         // credentials out of the UI error chain.
         .map_err(|error| anyhow::anyhow!("Kibana network policy: {}", okilum_http::reason(&error)))?
         .connect_timeout(Duration::from_secs(3))
+        .retry(reqwest::retry::never())
         .build()
         .map_err(|error| {
             anyhow::anyhow!("Kibana HTTP client: {}", okilum_http::reason(&error.into()))
@@ -164,6 +168,7 @@ impl Kibana {
             key: Arc::new(key),
             runtime,
             cancelled,
+            access,
             diagnostics: Default::default(),
             #[cfg(test)]
             test_clock: None,
@@ -288,6 +293,7 @@ impl Kibana {
             }
         };
         let execute = async {
+            ensure!(self.access.allowed(), "Logs turned off");
             #[cfg(test)]
             if diagnostic_route == "async poll" {
                 self.polls_started.fetch_add(1, Ordering::AcqRel);

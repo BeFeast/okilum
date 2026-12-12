@@ -151,7 +151,7 @@ jobs:
         with:
           name: okilum-windows-velopack
           path: target/windows-release/*
-          retention-days: 30
+          retention-days: 3
 
       # A main beta: the receipt names the accepted GitHub run, attempt, artifact
       # id and sha256 digest; release-publish fetches and re-verifies those bytes.
@@ -161,6 +161,7 @@ jobs:
         with:
           name: windows-handoff
           path: target/windows-handoff/windows-handoff.json
+          # release-publish.yml fetches this receipt to retrieve the verified hosted Windows beta, including retries.
           retention-days: 7
 
       - name: Dispatch protected publication
@@ -270,12 +271,14 @@ jobs:
         with:
           name: okilum-windows-velopack
           path: target/windows-release/*
-          retention-days: 30
+          # release-publish.yml fetches this installer with windows-portable. Keep both available for retries.
+          retention-days: 7
       - name: Stage portable archive for publication
         uses: https://code.forgejo.org/actions/upload-artifact@v3
         with:
           name: windows-portable
           path: target/windows-dist/okilum-*-x86_64.zip
+          # release-publish.yml fetches this archive with the installer. Keep both available for retries.
           retention-days: 7
       - name: Dispatch protected publication
         env:

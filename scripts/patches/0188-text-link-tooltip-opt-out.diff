@@ -1,0 +1,67 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -982,6 +982,7 @@
+             .contains(&window.mouse_position())
+             && let Some(link) =
+                 Self::link_for_position(&text_layout, &self.links, window.mouse_position())
++            && !link.presentation.suppress_tooltip
+         {
+             if let Some(text) = link.presentation.tooltip.clone().or(link.title) {
+                 let links = self.links.clone();
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -20,6 +20,8 @@
+ pub struct LinkPresentation {
+     pub style: gpui::HighlightStyle,
+     pub tooltip: Option<SharedString>,
++    /// Suppress stock tooltips when the caller provides its own hover UI.
++    pub suppress_tooltip: bool,
+     pub inert: bool,
+     /// A non-selectable trailing external-link marker.
+     pub external: bool,
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -455,11 +455,9 @@
+                         InlineFlowItem::Marker { link } => {
+                             let link = link.clone();
+                             let handler = self.link_click_handler.clone();
+-                            let tooltip = link
+-                                .presentation
+-                                .tooltip
+-                                .clone()
+-                                .unwrap_or_else(|| link.url.clone());
++                            let hover = crate::GlobalState::global(cx)
++                                .text_view_state()
++                                .and_then(|view| view.read(cx).link_hover_handler.clone());
+                             div()
+                                 .id(("external-link-marker", elements.len()))
+                                 .debug_selector(|| "external-link-marker".into())
+@@ -469,9 +467,22 @@
+                                 .text_color(crate::Theme::global(cx).tokens.colors.primary)
+                                 .cursor_pointer()
+                                 .child("↗")
+-                                .tooltip(move |_, cx| {
+-                                    cx.new(|_| super::inline::LinkTooltip(tooltip.clone()))
+-                                        .into()
++                                .when(!link.presentation.suppress_tooltip, |marker| {
++                                    let tooltip = link
++                                        .presentation
++                                        .tooltip
++                                        .clone()
++                                        .unwrap_or_else(|| link.url.clone());
++                                    marker.tooltip(move |_, cx| {
++                                        cx.new(|_| super::inline::LinkTooltip(tooltip.clone()))
++                                            .into()
++                                    })
++                                })
++                                .when_some(hover, |marker, handler| {
++                                    let url = link.url.clone();
++                                    marker.on_hover(move |active, window, cx| {
++                                        handler(&url, *active, window.mouse_position(), window, cx);
++                                    })
+                                 })
+                                 .on_click(move |event, window, cx| {
+                                     cx.stop_propagation();

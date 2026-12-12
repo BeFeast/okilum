@@ -40,6 +40,7 @@ fn mount(cx: &mut TestAppContext, opened: Rc<RefCell<Vec<String>>>) -> &mut Visu
                     .debug_selector(|| "test-preview-harvest".into())
                     .child("Apples ripen beside the quiet meadow")
                     .into_any_element(),
+                None,
             ),
             "linked/outside.md" => Preview::Unavailable("Linked from outside".into()),
             _ => Preview::Loading,
@@ -71,10 +72,14 @@ fn hover(visual: &mut VisualTestContext, selector: &'static str) {
     let row = visual.debug_bounds(selector).expect("row rendered");
     visual.simulate_mouse_move(row.center(), None, Modifiers::default());
     visual.run_until_parked();
+    visual.executor().advance_clock(SHOW_DELAY);
+    visual.run_until_parked();
 }
 
 #[gpui::test]
-fn hovering_a_recent_row_shows_its_full_title_and_preview_beside_the_menu(cx: &mut TestAppContext) {
+fn hovering_a_recent_row_shows_its_full_title_and_preview_near_the_pointer(
+    cx: &mut TestAppContext,
+) {
     let opened = Rc::new(RefCell::new(Vec::new()));
     let visual = mount(cx, opened.clone());
     assert!(
@@ -88,10 +93,8 @@ fn hovering_a_recent_row_shows_its_full_title_and_preview_beside_the_menu(cx: &m
     let card = visual
         .debug_bounds("recent-hover-card")
         .expect("hovering a Recent row shows its card");
-    assert!(
-        card.left() >= row.right(),
-        "card sits beside the menu, not over it"
-    );
+    assert_eq!(card.left(), (row.center().x + px(GAP)).round());
+    assert!(card.top() >= row.bottom());
     assert_eq!(card.size.width, px(CARD_WIDTH));
     let title = visual.debug_bounds("recent-hover-title").unwrap();
     assert!(
@@ -102,10 +105,8 @@ fn hovering_a_recent_row_shows_its_full_title_and_preview_beside_the_menu(cx: &m
         title.right() <= card.right(),
         "the title stays inside the card"
     );
-    assert!(
-        visual.debug_bounds("test-preview-harvest").is_some(),
-        "the caller's preview body is painted"
-    );
+    let preview = visual.debug_bounds("test-preview-harvest").unwrap();
+    assert!(preview.bottom() <= title.top());
 
     // Another row replaces the card; its unreadable preview is not painted.
     hover(visual, "recent-row-linked/outside.md");
@@ -117,10 +118,7 @@ fn hovering_a_recent_row_shows_its_full_title_and_preview_beside_the_menu(cx: &m
     hover(visual, "recent-row-linked/outside.md");
     let card = visual.debug_bounds("recent-hover-card").unwrap();
     let outside = visual.debug_bounds("recent-row-linked/outside.md").unwrap();
-    assert!(
-        card.top() <= outside.top() + px(1.),
-        "card follows the hovered row"
-    );
+    assert!(card.top() >= outside.bottom());
 
     // Leaving the menu dismisses the card.
     visual.simulate_mouse_move(point(px(900.), px(700.)), None, Modifiers::default());
@@ -141,12 +139,34 @@ fn hovering_a_recent_row_shows_its_full_title_and_preview_beside_the_menu(cx: &m
 fn meta_names_the_folder_or_vault_and_the_age() {
     assert_eq!(
         meta("a/b/note.md", "Vault", Some("3d")),
-        "a/b · opened 3d ago"
+        "Vault · a/b · opened 3d ago"
     );
     assert_eq!(meta("note.md", "Vault", Some("now")), "Vault · opened now");
     assert_eq!(
         meta("x/n.md", "Vault", Some("yesterday")),
-        "x · opened yesterday"
+        "Vault · x · opened yesterday"
     );
     assert_eq!(meta("note.md", "Vault", None), "Vault");
+}
+
+#[test]
+fn position_flips_left_and_above_at_the_window_edges() {
+    let viewport = size(px(800.), px(600.));
+    let card = size(px(340.), px(240.));
+    let row = Bounds::new(point(px(20.), px(534.)), size(px(760.), px(32.)));
+    let cursor = point(px(770.), px(550.));
+    let at = origin(cursor, row, card, viewport, px(MARGIN));
+    assert_eq!(at, point(px(420.), px(284.)));
+    let bounds = Bounds::new(at, card);
+    assert!(bounds.bottom() <= row.top());
+    assert!(bounds.right() < cursor.x);
+}
+
+#[test]
+fn source_url_comes_from_a_declared_web_property() {
+    assert_eq!(
+        source_url("source: https://example.org/report\nurl: https://example.org/other").as_deref(),
+        Some("https://example.org/report")
+    );
+    assert_eq!(source_url("source: notes/report.md"), None);
 }

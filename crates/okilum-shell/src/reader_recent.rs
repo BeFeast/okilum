@@ -11,6 +11,32 @@ use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECEN
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
+#[track_caller]
+pub(super) fn list_hover(
+    row: Stateful<Div>,
+    root: &Path,
+    entry: reader_title_nav::Entry,
+) -> okilum_shell_kit::recent_hover::FileRow<gallery::Preview> {
+    okilum_shell_kit::recent_hover::FileRow::new(
+        row,
+        entry,
+        root,
+        vault_name::shown,
+        hover_load,
+        gallery::hover_preview,
+    )
+}
+
+pub(super) fn hover_load(root: &Path, path: &str) -> Result<gallery::Preview, SharedString> {
+    gallery::load(root, path).map_err(|error| format!("Preview unavailable: {error}").into())
+}
+
+impl Reader {
+    pub(super) fn list_preview_entry(&self, path: &str, label: String) -> reader_title_nav::Entry {
+        okilum_shell_kit::recent_hover::file_entry(path, label, &self.sidebar.recent)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RecentDocument {
     root: PathBuf,
@@ -1116,7 +1142,7 @@ impl Reader {
                                     } else {
                                         Some(entry.location(&self.vault_root))
                                     };
-                                    v_flex()
+                                    let row = v_flex()
                                         .id(("recent-switcher-row", index))
                                         .px_2()
                                         .py_1()
@@ -1138,7 +1164,10 @@ impl Reader {
                                                     .whitespace_normal()
                                                     .child(location),
                                             )
-                                        })
+                                        });
+                                    let preview =
+                                        self.list_preview_entry(&entry.path, entry.title.clone());
+                                    reader_recent::list_hover(row, &entry.root, preview)
                                 },
                             )),
                     ),

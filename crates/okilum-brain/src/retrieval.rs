@@ -378,7 +378,7 @@ impl BrainIndex {
         });
         let weak = Arc::downgrade(&index);
         let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            okilum_core::watch::native_watcher(move |event: notify::Result<notify::Event>| {
                 if let Some(index) = weak.upgrade() {
                     // Directory create/remove/rename must invalidate too. Read-only
                     // access events never dirty the index or cause an indexing loop.

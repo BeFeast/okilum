@@ -40,12 +40,14 @@ impl Tree {
         expansion: &Expansion,
         nonce: &str,
         reader: &WeakEntity<Reader>,
+        root: &Path,
         cx: &App,
     ) -> Stateful<Div> {
         let render = RenderTree {
             expansion,
             nonce,
             reader,
+            root,
             cx,
         };
         render
@@ -96,6 +98,7 @@ struct RenderTree<'a> {
     expansion: &'a Expansion,
     nonce: &'a str,
     reader: &'a WeakEntity<Reader>,
+    root: &'a Path,
     cx: &'a App,
 }
 
@@ -161,22 +164,25 @@ impl RenderTree<'_> {
                     }
                 }
                 Target::Leaf(target) => {
+                    let preview =
+                        reader_title_nav::Entry::file(&target.path, Vault::title_of(&target.path));
                     let target = target.clone();
+                    let element = element
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .small()
+                                .text_color(self.cx.theme().muted_foreground),
+                        )
+                        .child(label)
+                        .on_click(move |_, window, cx| {
+                            let _ = reader.update(cx, |reader, cx| {
+                                if is_current(reader, &nonce) {
+                                    target.open(reader, window, cx);
+                                }
+                            });
+                        });
                     tree = tree.child(
-                        element
-                            .child(
-                                Icon::new(IconName::FileText)
-                                    .small()
-                                    .text_color(self.cx.theme().muted_foreground),
-                            )
-                            .child(label)
-                            .on_click(move |_, window, cx| {
-                                let _ = reader.update(cx, |reader, cx| {
-                                    if is_current(reader, &nonce) {
-                                        target.open(reader, window, cx);
-                                    }
-                                });
-                            }),
+                        reader_recent::list_hover(element, self.root, preview).segment(index),
                     );
                 }
             }

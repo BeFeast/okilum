@@ -17,7 +17,7 @@ mod ranking;
 #[cfg(unix)]
 pub use hybrid::export_embedding_notes;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use tantivy::collector::TopDocs;
 use tantivy::directory::error::LockError;
 use tantivy::directory::MmapDirectory;
+use tantivy::postings::Postings;
 use tantivy::query::{
     BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query,
     TermQuery,
@@ -46,7 +47,7 @@ use crate::analyzer::{analyze_query_terms, build_analyzer, ANALYZER_NAME};
 use crate::markdown::{normalize_area, parse_markdown, scan_vault, FileStamp};
 
 /// Bump when the Tantivy schema, analyzer, or note filter changes to trigger a clean rebuild.
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 
 const MIN_WEIGHTED_COVERAGE: f32 = 0.62;
 const STRONG_WEIGHTED_COVERAGE: f32 = 0.75;
@@ -54,6 +55,10 @@ const CANDIDATE_WEIGHTED_COVERAGE: f32 = 0.36;
 const BM25_EVIDENCE_SCALE: f32 = 2.55;
 const RERANK_DEPTH: usize = 48;
 const EVIDENCE_CANDIDATE_DEPTH: usize = 144;
+const MAX_PARTIAL_TITLE_HITS: usize = 2;
+const PASSAGE_WINDOW: u32 = 32;
+const MAX_PASSAGE_GROUPS: usize = 8;
+const MIN_PASSAGE_NOTE_TERMS: u32 = 4096;
 
 const LOCK_RETRY_ATTEMPTS: usize = 3;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -202,6 +207,8 @@ struct Fields {
     evidence: Field,
     fingerprint: Field,
     kind: Field,
+    citations: Field,
+    superseded: Field,
 }
 
 pub struct SearchIndex {
@@ -336,6 +343,17 @@ impl SearchIndex {
         }
 
         if to_delete.is_empty() && to_index.is_empty() && self.meta_path.exists() {
+            // Another handle may have indexed these files since this reader opened.
+            let searcher = self.reader.searcher();
+            let opened_segments = searcher.generation().segments();
+            let current_segments = self.index.searchable_segment_metas()?;
+            if opened_segments.len() != current_segments.len()
+                || current_segments.iter().any(|segment| {
+                    opened_segments.get(&segment.id()) != Some(&segment.delete_opstamp())
+                })
+            {
+                self.reload()?;
+            }
             return Ok(SyncStats {
                 indexed: 0,
                 deleted: 0,
@@ -365,7 +383,7 @@ impl SearchIndex {
             };
             let text = String::from_utf8_lossy(&bytes);
             let note = parse_markdown(path, &text);
-            writer.add_document(doc!(
+            let mut document = doc!(
                 self.fields.path => note.path,
                 self.fields.path_text => path.as_str(),
                 self.fields.evidence => note.title.as_str(),
@@ -382,7 +400,12 @@ impl SearchIndex {
                 self.fields.excerpt => note.excerpt,
                 self.fields.fingerprint => format!("{:x}", Sha256::digest(&bytes)),
                 self.fields.kind => note.kind,
-            ))?;
+                self.fields.superseded => note.superseded,
+            );
+            for citation in note.citations {
+                document.add_text(self.fields.citations, citation);
+            }
+            writer.add_document(document)?;
             if let Some(stamp) = current_files.get(path) {
                 updated_files.insert(path.clone(), stamp.clone());
             }
@@ -555,6 +578,7 @@ impl SearchIndex {
         if response.top_score < response.threshold {
             return Ok(response);
         }
+        let mut partial_titles = Vec::new();
         if use_evidence {
             let evidence = term_evidence(
                 &searcher,
@@ -564,7 +588,7 @@ impl SearchIndex {
             )?;
             response.evidence = evidence
                 .iter()
-                .take(rerank_depth)
+                .take(RERANK_DEPTH)
                 .map(|entry| entry.coverage)
                 .max_by(f32::total_cmp);
             let supporting_bm25 = BM25_EVIDENCE_SCALE * (total_docs as f32).ln_1p();
@@ -572,7 +596,7 @@ impl SearchIndex {
                 top_docs
                     .iter()
                     .zip(&evidence)
-                    .take(rerank_depth)
+                    .take(RERANK_DEPTH)
                     .any(|((score, _), entry)| {
                         entry.matches >= 2
                             && (entry.coverage >= STRONG_WEIGHTED_COVERAGE - coverage_discount
@@ -582,14 +606,28 @@ impl SearchIndex {
             if !has_support {
                 return Ok(response);
             }
-            top_docs = top_docs
-                .into_iter()
-                .zip(evidence)
-                .filter(|(_, entry)| {
-                    entry.matches >= 2 && entry.coverage >= CANDIDATE_WEIGHTED_COVERAGE
-                })
-                .map(|((score, address), entry)| (score * (0.25 + 0.75 * entry.coverage), address))
-                .collect();
+            let mut supported = Vec::with_capacity(top_docs.len());
+            for ((score, address), entry) in top_docs.into_iter().zip(evidence) {
+                if entry.matches >= 2 && entry.coverage >= CANDIDATE_WEIGHTED_COVERAGE {
+                    supported.push((score * (0.25 + 0.75 * entry.coverage), address));
+                } else if entry.matches == 1
+                    && entry.coverage >= 0.25
+                    && score >= 0.65 * response.top_score
+                {
+                    // Once the query has independent support, keep a strong
+                    // exact-name match when its title names the subject.
+                    let doc: TantivyDocument = searcher.doc(address)?;
+                    let title = doc
+                        .get_first(self.fields.title)
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("");
+                    if ranking::has_title_lead(&mut analyzer, title, &alternatives) {
+                        supported.push((0.85 * score, address));
+                        partial_titles.push(address);
+                    }
+                }
+            }
+            top_docs = supported;
             top_docs.sort_by(|left, right| right.0.total_cmp(&left.0));
         }
 
@@ -615,8 +653,20 @@ impl SearchIndex {
         } else {
             Vec::new()
         };
+        let passage_support = if default_ranking
+            && options.limit > 3
+            && (4..=MAX_PASSAGE_GROUPS).contains(&alternatives.len())
+        {
+            passage_evidence(&searcher, self.fields.body, &alternatives, &top_docs)?
+        } else {
+            Vec::new()
+        };
+        let mut passage_paths = BTreeSet::new();
+        let mut citation_scores = BTreeMap::<String, f32>::new();
+        let mut partial_hits = Vec::new();
         for (position, (score, doc_addr)) in top_docs.into_iter().enumerate() {
             let doc: TantivyDocument = searcher.doc(doc_addr)?;
+            let partial = partial_titles.contains(&doc_addr);
             let mut hit = self.to_hit(&doc, score);
             if prefer_curated {
                 hit.score *= match hit.layer.as_str() {
@@ -635,16 +685,68 @@ impl SearchIndex {
                     .get(position)
                     .is_some_and(|entry| entry.matches >= 2 && entry.coverage >= 0.55);
                 hit.score *= ranking::document_factor(&hit.path, &hit.layer, kind, intent, focused);
+                // A leading title term is useful for entity lookups when the
+                // rest of the note uses different names for the same subject.
+                hit.score *= ranking::title_factor(&mut analyzer, &hit.title, &alternatives);
+                let superseded = doc
+                    .get_first(self.fields.superseded)
+                    .and_then(|value| value.as_bool())
+                    == Some(true);
+                if !partial {
+                    if !superseded && passage_support.get(position) == Some(&true) {
+                        passage_paths.insert(hit.path.clone());
+                    }
+                    let source_count = doc.get_all(self.fields.citations).count();
+                    let support = hit.score / (source_count.max(1) as f32).sqrt();
+                    for citation in doc
+                        .get_all(self.fields.citations)
+                        .filter_map(|v| v.as_str())
+                    {
+                        let best = citation_scores.entry(citation.to_owned()).or_default();
+                        *best = best.max(support);
+                    }
+                }
             }
-            response.hits.push(hit);
+            if partial {
+                partial_hits.push(hit);
+            } else {
+                response.hits.push(hit);
+            }
         }
         if default_ranking {
-            response.hits.sort_by(|left, right| {
+            for hit in &mut response.hits {
+                if let Some(&support) = citation_scores.get(&hit.path) {
+                    // Credit the best matching citation once, inside the
+                    // lexical candidate pool after query admission.
+                    hit.score = hit.score.max(0.85 * support + 0.2 * hit.score);
+                }
+            }
+            let compare_hits = |left: &SearchHit, right: &SearchHit| {
                 right
                     .score
                     .total_cmp(&left.score)
                     .then_with(|| left.path.cmp(&right.path))
-            });
+            };
+            response.hits.sort_by(compare_hits);
+            let leading_hits = response.hits.len().min(3);
+            if let Some(last_leader) = response.hits.get(leading_hits.saturating_sub(1)) {
+                let score_ceiling = last_leader.score;
+                // Bring concentrated body matches closer to the leading hits
+                // when document-level BM25 ranked the passage lower.
+                for hit in &mut response.hits[leading_hits..] {
+                    if passage_paths.contains(&hit.path) {
+                        hit.score += 0.85 * (score_ceiling - hit.score).max(0.0);
+                    }
+                }
+                for hit in &mut partial_hits {
+                    hit.score = hit.score.min(score_ceiling);
+                }
+            }
+            partial_hits.sort_by(compare_hits);
+            response
+                .hits
+                .extend(partial_hits.into_iter().take(MAX_PARTIAL_TITLE_HITS));
+            response.hits[leading_hits..].sort_by(compare_hits);
             response.hits.truncate(options.limit);
         }
 
@@ -715,6 +817,20 @@ struct TermEvidence {
     coverage: f32,
 }
 
+fn candidates_by_segment(candidates: &[(f32, DocAddress)]) -> BTreeMap<u32, Vec<(u32, usize)>> {
+    let mut segments = BTreeMap::<_, Vec<_>>::new();
+    for (index, (_, address)) in candidates.iter().enumerate() {
+        segments
+            .entry(address.segment_ord)
+            .or_default()
+            .push((address.doc_id, index));
+    }
+    for addresses in segments.values_mut() {
+        addresses.sort_unstable();
+    }
+    segments
+}
+
 fn term_evidence(
     searcher: &Searcher,
     fields: &[Field],
@@ -725,16 +841,7 @@ fn term_evidence(
     if candidates.is_empty() {
         return Ok(evidence);
     }
-    let mut by_segment = BTreeMap::<_, Vec<_>>::new();
-    for (index, (_, address)) in candidates.iter().enumerate() {
-        by_segment
-            .entry(address.segment_ord)
-            .or_default()
-            .push((address.doc_id, index));
-    }
-    for addresses in by_segment.values_mut() {
-        addresses.sort_unstable();
-    }
+    let by_segment = candidates_by_segment(candidates);
     let mut total = 0.0;
     for group in terms {
         let mut matched = vec![false; candidates.len()];
@@ -773,6 +880,71 @@ fn term_evidence(
         entry.coverage /= total;
     }
     Ok(evidence)
+}
+
+fn passage_evidence(
+    searcher: &Searcher,
+    field: Field,
+    groups: &[Vec<&str>],
+    candidates: &[(f32, DocAddress)],
+) -> Result<Vec<bool>, SearchError> {
+    let mut positions_by_candidate = vec![Vec::new(); candidates.len()];
+    let mut positions = Vec::new();
+    for (segment, addresses) in candidates_by_segment(candidates) {
+        let reader = searcher.segment_reader(segment);
+        let lengths = reader.get_fieldnorms_reader(field)?;
+        let long_notes: Vec<_> = addresses
+            .into_iter()
+            .filter(|&(doc_id, _)| lengths.fieldnorm(doc_id) >= MIN_PASSAGE_NOTE_TERMS)
+            .collect();
+        if long_notes.is_empty() {
+            continue;
+        }
+        let inverted = reader.inverted_index(field)?;
+        for (group_index, group) in groups.iter().enumerate() {
+            for term in group {
+                let term = Term::from_field_text(field, term);
+                let Some(mut postings) =
+                    inverted.read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
+                else {
+                    continue;
+                };
+                for &(doc_id, index) in &long_notes {
+                    if postings.doc() <= doc_id && postings.seek(doc_id) == doc_id {
+                        postings.positions(&mut positions);
+                        positions_by_candidate[index]
+                            .extend(positions.iter().map(|&position| (position, group_index)));
+                    }
+                }
+            }
+        }
+    }
+    let required_groups = (groups.len() * 4).div_ceil(5);
+    Ok(positions_by_candidate
+        .into_iter()
+        .map(|mut positions| has_supported_passage(&mut positions, required_groups))
+        .collect())
+}
+
+fn has_supported_passage(positions: &mut [(u32, usize)], required_groups: usize) -> bool {
+    positions.sort_unstable();
+    let mut counts = [0; MAX_PASSAGE_GROUPS];
+    let mut distinct_groups = 0;
+    let mut start = 0;
+    for &(position, group) in positions.iter() {
+        while position - positions[start].0 >= PASSAGE_WINDOW {
+            let previous_group = positions[start].1;
+            counts[previous_group] -= 1;
+            distinct_groups -= usize::from(counts[previous_group] == 0);
+            start += 1;
+        }
+        distinct_groups += usize::from(counts[group] == 0);
+        counts[group] += 1;
+        if distinct_groups >= required_groups {
+            return true;
+        }
+    }
+    false
 }
 
 fn open_existing(tantivy_dir: &Path) -> Result<(Index, IndexReader), SearchError> {
@@ -836,6 +1008,8 @@ fn build_schema() -> (Schema, Fields) {
     let area = builder.add_text_field("area", STRING | STORED);
     let excerpt = builder.add_text_field("excerpt", STORED);
     let fingerprint = builder.add_text_field("fingerprint", STORED);
+    let citations = builder.add_text_field("citations", STORED);
+    let superseded = builder.add_bool_field("superseded", STORED);
     let evidence = builder.add_text_field(
         "evidence",
         TextOptions::default()
@@ -855,6 +1029,8 @@ fn build_schema() -> (Schema, Fields) {
         evidence,
         fingerprint,
         kind,
+        citations,
+        superseded,
     };
     (builder.build(), fields)
 }
@@ -906,6 +1082,66 @@ mod tests {
             .unwrap();
         assert!(raw.abstained);
         assert!(raw.evidence.is_none());
+    }
+
+    #[test]
+    fn compiled_theses_rank_their_lexical_sources_without_changing_raw_scores() {
+        let vault = TempDir::new().unwrap();
+        let index_dir = TempDir::new().unwrap();
+        let source = "log/music/studio/reports/calibration.md";
+        let alternate = "log/music/studio/reports/maintenance.md";
+        let unrelated = "log/music/studio/reports/cabling.md";
+        for path in [source, alternate] {
+            write_note(vault.path(), path, "# Maintenance\n\nPiano tuning.");
+        }
+        write_note(vault.path(), unrelated, "# Cabling\n\nReplacing a jack.");
+        write_note(
+            vault.path(),
+            "knowledge/music/piano.md",
+            "# Piano tuning\n\nPiano tuning details and references.",
+        );
+
+        let index = SearchIndex::open(index_dir.path()).unwrap();
+        index.sync(vault.path()).unwrap();
+        let raw_options = SearchOptions {
+            min_score: Some(0.0),
+            ..SearchOptions::default()
+        };
+
+        write_note(
+            vault.path(),
+            "knowledge/music/piano.md",
+            &format!(
+                "---\ntype: practice\n---\n# Piano tuning\n\n<!-- knowledge-compiler:practice -->\n\n\
+                ## Тезисы\n\n- Notes — [[{source}#Evidence|source]]\n- Background — [[{unrelated}]]\n\n\
+                ## Изменилось\n\n- Later link — [[{alternate}]]\n"
+            ),
+        );
+        index.sync(vault.path()).unwrap();
+
+        let query = "piano tuning";
+        let ranked = index.search(query, &SearchOptions::default()).unwrap();
+        let score = |path| {
+            ranked
+                .hits
+                .iter()
+                .find(|hit| hit.path == path)
+                .unwrap()
+                .score
+        };
+        assert!(score(source) > score(alternate));
+        assert!(ranked.hits.iter().all(|hit| hit.path != unrelated));
+        let raw = index.search(query, &raw_options).unwrap();
+        let score = |path| raw.hits.iter().find(|hit| hit.path == path).unwrap().score;
+        assert_eq!(score(source), score(alternate));
+    }
+
+    #[test]
+    fn passage_evidence_counts_distinct_groups_in_one_window() {
+        let mut scattered = [(52, 3), (1, 0), (10, 1), (12, 1), (20, 2)];
+        assert!(!has_supported_passage(&mut scattered, 4));
+        let mut clustered = [(60, 3), (1, 0), (32, 0), (40, 1), (43, 2)];
+        assert!(has_supported_passage(&mut clustered, 4));
     }
 
     #[test]
@@ -1043,6 +1279,41 @@ mod tests {
     }
 
     #[test]
+    fn increasing_the_result_limit_preserves_the_abstention_gate() {
+        let vault = TempDir::new().unwrap();
+        let index_dir = TempDir::new().unwrap();
+        for word in ["artichoke", "bassoon", "harpsichord"] {
+            for id in 0..24 {
+                write_note(
+                    vault.path(),
+                    &format!("inbox/{word}-{id}.md"),
+                    &format!("# {word}\n\n## {word} reference\n\n{word}."),
+                );
+            }
+        }
+        write_note(
+            vault.path(),
+            "inbox/catalog.md",
+            "# Catalog\n\nEntries include an artichoke, a bassoon and a harpsichord.",
+        );
+        let index = SearchIndex::open(index_dir.path()).unwrap();
+        index.sync(vault.path()).unwrap();
+
+        for limit in [10, 100] {
+            let result = index
+                .search(
+                    "artichoke bassoon harpsichord",
+                    &SearchOptions {
+                        limit,
+                        ..SearchOptions::default()
+                    },
+                )
+                .unwrap();
+            assert!(result.abstained, "limit {limit}: {result:?}");
+        }
+    }
+
+    #[test]
     fn incremental_sync_by_mtime_and_delete() {
         let vault = TempDir::new().unwrap();
         let idx_dir = TempDir::new().unwrap();
@@ -1076,6 +1347,83 @@ mod tests {
 
         let gone = index.search("gamma", &SearchOptions::default()).unwrap();
         assert!(gone.hits.is_empty());
+    }
+
+    #[test]
+    fn sync_finds_a_new_note_in_an_existing_directory() {
+        for reopen in [false, true] {
+            let vault = TempDir::new().unwrap();
+            let index_dir = TempDir::new().unwrap();
+            let mut index = SearchIndex::open(index_dir.path()).unwrap();
+            write_note(vault.path(), "inbox/existing.md", "# Existing\n");
+            assert_eq!(index.sync(vault.path()).unwrap().indexed, 1);
+            assert_eq!(index.sync(vault.path()).unwrap().indexed, 0);
+
+            write_note(vault.path(), "inbox/new.md", "# New\nquizzacious\n");
+            if reopen {
+                index = SearchIndex::open(index_dir.path()).unwrap();
+            }
+            let stats = index.sync(vault.path()).unwrap();
+            assert_eq!((stats.indexed, stats.unchanged, stats.deleted), (1, 1, 0));
+            let result = index
+                .search("quizzacious", &SearchOptions::default())
+                .unwrap();
+            assert_eq!(result.hits[0].path, "inbox/new.md");
+        }
+    }
+
+    #[test]
+    fn noop_sync_observes_a_new_note_indexed_by_another_handle() {
+        let vault = TempDir::new().unwrap();
+        let index_dir = TempDir::new().unwrap();
+        let index = SearchIndex::open(index_dir.path()).unwrap();
+        write_note(vault.path(), "inbox/existing.md", "# Existing\n");
+        index.sync(vault.path()).unwrap();
+        let other = SearchIndex::open(index_dir.path()).unwrap();
+
+        write_note(vault.path(), "inbox/new.md", "# New\nquizzacious\n");
+        assert_eq!(other.sync(vault.path()).unwrap().indexed, 1);
+        assert_eq!(index.sync(vault.path()).unwrap().indexed, 0);
+        let result = index
+            .search("quizzacious", &SearchOptions::default())
+            .unwrap();
+        assert_eq!(result.hits[0].path, "inbox/new.md");
+    }
+
+    #[test]
+    fn sync_detects_in_place_edits_with_unchanged_directory_mtime() {
+        let vault = TempDir::new().unwrap();
+        let index_dir = TempDir::new().unwrap();
+        let path = "inbox/existing.md";
+        write_note(vault.path(), path, "# Existing\narachnid\n");
+        let index = SearchIndex::open(index_dir.path()).unwrap();
+        assert_eq!(index.sync(vault.path()).unwrap().indexed, 1);
+
+        let directory = vault.path().join("inbox");
+        let directory_mtime = fs::metadata(&directory).unwrap().modified().unwrap();
+        let previous_mtime = fs::metadata(vault.path().join(path))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(vault.path().join(path))
+            .unwrap();
+        use std::io::Write;
+        file.write_all(b"# Existing\nfernleaf\n").unwrap();
+        file.set_modified(previous_mtime + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(directory).unwrap().modified().unwrap(),
+            directory_mtime
+        );
+
+        assert_eq!(index.sync(vault.path()).unwrap().indexed, 1);
+        let edited = index.search("fernleaf", &SearchOptions::default()).unwrap();
+        assert_eq!(edited.hits[0].path, path);
+        let old = index.search("arachnid", &SearchOptions::default()).unwrap();
+        assert!(old.hits.is_empty());
     }
 
     #[test]
@@ -1213,6 +1561,11 @@ mod tests {
             "state/opaque-tree/hidden.md",
             "# Opaque\nunique_token\n",
         );
+        write_note(
+            vault.path(),
+            "state/opaque-tree-guide.md",
+            "# Guide\nunique_token\n",
+        );
         write_note(vault.path(), ".git/info.md", "# Git\nunique_token\n");
         write_note(
             vault.path(),
@@ -1228,7 +1581,7 @@ mod tests {
 
         let index = SearchIndex::open(idx_dir.path()).unwrap();
         let stats = index.sync(vault.path()).unwrap();
-        assert_eq!(stats.indexed, 3);
+        assert_eq!(stats.indexed, 4);
 
         let res = index
             .search(
@@ -1241,9 +1594,26 @@ mod tests {
             )
             .unwrap();
         let paths: Vec<&str> = res.hits.iter().map(|h| h.path.as_str()).collect();
-        assert_eq!(paths.len(), 3);
+        assert_eq!(paths.len(), 4);
         assert!(paths.contains(&"inbox/allowed.md"));
         assert!(paths.contains(&".claude/skills/foo/SKILL.md"));
         assert!(paths.contains(&"@Schema/README.md"));
+        assert!(paths.contains(&"state/opaque-tree-guide.md"));
+
+        write_note(vault.path(), "@Schema/opaque-roots.json", "[]");
+        assert_eq!(index.sync(vault.path()).unwrap().indexed, 1);
+        write_note(
+            vault.path(),
+            "@Schema/opaque-roots.json",
+            r#"["state/opaque-tree"]"#,
+        );
+        let stats = index.sync(vault.path()).unwrap();
+        assert_eq!((stats.indexed, stats.deleted), (0, 1));
+        assert!(index
+            .search("opaque", &SearchOptions::default())
+            .unwrap()
+            .hits
+            .iter()
+            .all(|hit| hit.path != "state/opaque-tree/hidden.md"));
     }
 }

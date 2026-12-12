@@ -682,8 +682,8 @@ class SprintQuitTests(unittest.TestCase):
         result, calls, sleeps, _, _ = self.run_call(
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='120 0')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertIn('right before the replacement; reopening the installed Okilum unchanged', result.stdout)
-        self.assertEqual(calls, ['quit', 'open /Applications/Okilum.app'])
+        self.assertIn('right before the replacement; the previous Okilum is still installed.', result.stdout)
+        self.assertEqual(calls, ['quit'])
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -738,19 +738,19 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, self.APP)
 
-    def test_return_to_active_okilum_before_replacement_reopens_old_bundle(self):
+    def test_return_to_active_okilum_before_replacement_leaves_old_bundle_installed(self):
         result, calls, _, _, _ = self.run_call(
             self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
             idle='0', foreground='t3 t3 okilum okilum')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit', 'open /Applications/Okilum.app'])
+        self.assertEqual(calls, ['quit'])
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
                  dict(foreground='t3 t3 unknown', expected=['quit']),
                  dict(foreground='t3 t3 unknown', call='close_for_replacement',
                       quit='cancel-then-exit', exit_after=2,
-                      expected=['quit', 'open /Applications/Okilum.app'])]
+                      expected=['quit'])]
         for case in cases:
             expected = case.pop('expected')
             with self.subTest(case=case):
@@ -848,7 +848,7 @@ class SprintQuitTests(unittest.TestCase):
         self.assertIn('if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi', script)
         self.assertLess(script.index('\nSPRINT_DEFERRED=75\n'), script.index('\ntrap sprint_exit EXIT\n'))
 
-    def test_sprint_order_close_snapshot_replace_restart_launch(self):
+    def test_sprint_order_close_snapshot_replace_restart_and_gate(self):
         script = SCRIPT.read_text()
         close = script.index('closed=0; close_for_replacement || closed=$?')
         snapshot = script.index('old_sync_helper=$(bundle_processes "$SYNC_HELPER")')
@@ -856,8 +856,11 @@ class SprintQuitTests(unittest.TestCase):
         self.assertLess(snapshot, script.index('mv "$app" "$backup"'))
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         self.assertLess(script.index('ditto "$bundle_stage" "$app"'), restart)
-        self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage launch'))
-        self.assertLess(restart, script.index('open "$app"\nrestore_on_failure=0'))
+        self.assertLess(script.index('keep_one_registration\nrestart_old_sync_helper'), script.index('set_stage startup-check'))
+        gate = script.index('set_stage startup-check')
+        self.assertLess(restart, gate)
+        self.assertRegex(script[gate:], r'machine-lease run --machine m4 .*Sprint startup measurements')
+        self.assertNotIn('open "$app"', script)
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS renamex_np')
     def test_native_mac_vendor_setup_swaps_directories_atomically(self):

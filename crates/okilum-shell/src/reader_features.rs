@@ -269,6 +269,9 @@ fn resume(feature: Feature, cx: &mut App) {
     let _ = (feature, cx);
 }
 fn suspend(feature: Feature, cx: &mut App) {
+    if feature == Feature::Logs {
+        okilum_shell_logs::hooks::suspend(cx);
+    }
     if feature == Feature::Agents {
         reader_t3_settings::suspend(cx);
         cx.set_global(okilum_shell_kit::project_avatar::ProjectIcons::default());
@@ -309,9 +312,9 @@ impl Reader {
                 self.project_navigation.section = reader_project_navigation::Section::Reader;
             }
         }
-        if !enabled(Feature::Logs, cx)
-            && self.project_navigation.section == reader_project_navigation::Section::Logs
-        {
+        if enabled(Feature::Logs, cx) {
+            self.logs_link_offer = None;
+        } else if self.project_navigation.section == reader_project_navigation::Section::Logs {
             self.project_navigation.section = reader_project_navigation::Section::Reader;
         }
         self.refresh_palette_sections(cx);
@@ -411,6 +414,7 @@ pub(crate) fn test_init(cx: &mut App) {
         okilum_shell_logs::hooks::LogsHooks {
             release_version: env!("OKILUM_RELEASE_VERSION"),
             source_commit: env!("OKILUM_SOURCE_COMMIT"),
+            access: |cx| access(Feature::Logs, cx),
             toast_error: |message, window, cx| crate::reader_toast::error(message, window, cx),
             toast_transient: |message, window, cx| {
                 crate::reader_toast::transient(message, window, cx)
@@ -550,7 +554,7 @@ pub(crate) fn enable_test_modules(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[gpui::test]
     fn missing_application_preferences_never_grant_a_module(cx: &mut TestAppContext) {

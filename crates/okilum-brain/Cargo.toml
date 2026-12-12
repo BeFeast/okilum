@@ -24,7 +24,7 @@ regex = "1"
 tar = "0.4"
 
 # Filesystem events drive derived brain indexing; no periodic full scans.
-notify = "7"
+notify = "8.2"
 
 [dev-dependencies]
 # Private writer state and temp directory per test process (#3271).

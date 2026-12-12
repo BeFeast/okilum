@@ -59,11 +59,13 @@ welcome-ui-harness = []
 reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation"]
 
 [dependencies]
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
 okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 # Shared components below the app (epic #3241).
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
+okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-shell-editor = { path = "../okilum-shell-editor" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 okilum-shell-viewers = { path = "../okilum-shell-viewers" }
@@ -102,7 +104,7 @@ raw-window-handle = { version = "0.6", features = ["std"] }
 futures = "0.3"
 smallvec = "1"
 async-channel = "2"
-notify = "7"
+notify = "8.2"
 url = "2"
 # Names of downloaded pasted images (#1611); already locked through url.
 percent-encoding = "2"

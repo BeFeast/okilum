@@ -26,12 +26,6 @@ pub(super) struct HoverPreview {
     message: Option<String>,
     _subscription: Option<Subscription>,
     bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// Open beside a side panel whose left edge is this x, never over it
-    /// (#1101).
-    beside: Option<Pixels>,
-    /// The last wheel scroll over a panel list; kept across `clear_hover`
-    /// so previews stay quiet until the pointer rests after scrolling.
-    scrolled_at: Option<std::time::Instant>,
 }
 
 impl HoverPreview {
@@ -42,9 +36,6 @@ impl HoverPreview {
         self.source.is_some()
     }
 }
-
-/// How long scrolling must have stopped before a panel preview may open.
-const QUIET_AFTER_SCROLL: Duration = Duration::from_millis(300);
 
 fn command(modifiers: gpui::Modifiers) -> bool {
     if cfg!(target_os = "macos") {
@@ -164,8 +155,12 @@ pub(super) fn link_presentation(
         return gpui_component::text::LinkPresentation::default();
     }
     let mut presentation = prepared_links::presentation(url, states);
-    if resolved_target(url, states, "").is_some() || missing_cards.contains(url) {
+    if resolved_target(url, states, "").is_some()
+        || missing_cards.contains(url)
+        || okilum_shell_text::reader_link_card::wants_card(url, states)
+    {
         presentation.tooltip = None;
+        presentation.suppress_tooltip = true;
     }
     presentation
 }
@@ -180,10 +175,23 @@ impl Reader {
         let generation = self.pane.hover_preview.generation.wrapping_add(1);
         self.pane.hover_preview = HoverPreview {
             generation,
-            scrolled_at: self.pane.hover_preview.scrolled_at,
             ..Default::default()
         };
+        self.pane.link_card.clear();
         cx.notify();
+    }
+
+    pub(super) fn track_pointer_link(&mut self, url: &SharedString, active: bool) {
+        if active {
+            self.pointer_link =
+                Some((url.to_string(), self.pane.navigation.preparation_generation));
+        } else if self
+            .pointer_link
+            .as_ref()
+            .is_some_and(|(link, _)| link.as_str() == url.as_ref())
+        {
+            self.pointer_link = None;
+        }
     }
 
     pub(super) fn hover_link(
@@ -196,6 +204,7 @@ impl Reader {
     ) {
         if !active {
             self.leave_hover(url, cx);
+            self.track_link_card(url, false, position, cx);
             return;
         }
         if self.quick_open.open || self.pane.editing.is_some() || self.file_menu.is_some() {
@@ -219,7 +228,42 @@ impl Reader {
                 cx,
             );
             self.pane.hover_preview.missing = true;
+            return;
         }
+        self.track_link_card(url, active, position, cx);
+    }
+
+    fn track_link_card(
+        &mut self,
+        url: &str,
+        active: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if !active
+            || okilum_shell_text::reader_link_card::wants_card(url, &self.pane.prepared_links)
+        {
+            self.pane
+                .link_card
+                .track(url, position, active, cx, |reader| {
+                    &mut reader.pane.link_card
+                });
+        }
+    }
+
+    pub(super) fn render_link_card(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        self.pane.link_card.overlay(
+            &self.pane.prepared_links,
+            &self.vault_root,
+            window,
+            cx,
+            |reader| &mut reader.pane.link_card,
+            reader_link_navigation::handle_link,
+        )
     }
 
     pub(super) fn hover_note(
@@ -227,41 +271,6 @@ impl Reader {
         source: String,
         target: Target,
         position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.hover_note_at(source, target, position, None, window, cx);
-    }
-
-    /// A side-panel row's title (#1101): the preview opens left of the panel
-    /// (`panel_left`), and only once scrolling has been quiet for a moment.
-    pub(super) fn hover_note_beside(
-        &mut self,
-        source: String,
-        target: Target,
-        position: Point<Pixels>,
-        panel_left: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.hover_note_at(source, target, position, Some(panel_left), window, cx);
-    }
-
-    /// A wheel scroll over a side-panel list closes the preview and keeps new
-    /// ones away until scrolling stops (#1101). The list still scrolls.
-    pub(super) fn panel_scrolled(&mut self, cx: &mut Context<Self>) {
-        self.pane.hover_preview.scrolled_at = Some(cx.background_executor().now());
-        if self.pane.hover_preview.is_active() {
-            self.clear_hover(cx);
-        }
-    }
-
-    fn hover_note_at(
-        &mut self,
-        source: String,
-        target: Target,
-        position: Point<Pixels>,
-        beside: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -282,23 +291,13 @@ impl Reader {
         self.pane.hover_preview.source = Some(source);
         self.pane.hover_preview.target = Some(target);
         self.pane.hover_preview.anchor = position;
-        self.pane.hover_preview.beside = beside;
         self.pane.hover_preview.over_source = true;
         let delay = if immediate {
             Duration::ZERO
         } else {
             Duration::from_millis(350)
         };
-        // After a panel scroll the pointer must rest QUIET_AFTER_SCROLL once
-        // scrolling has stopped; any further scroll cancels this wait.
-        let quiet = beside
-            .and(self.pane.hover_preview.scrolled_at)
-            .map(|at| {
-                let elapsed = cx.background_executor().now().saturating_duration_since(at);
-                QUIET_AFTER_SCROLL.saturating_sub(elapsed) + QUIET_AFTER_SCROLL
-            })
-            .unwrap_or_default();
-        self.schedule_hover(delay.max(quiet), window, cx);
+        self.schedule_hover(delay, window, cx);
     }
 
     pub(super) fn hover_modifiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -576,16 +575,7 @@ impl Reader {
         let bounds = h.bounds.clone();
         Some(
             anchored()
-                .position(match h.beside {
-                    // Left of the panel, level with the hovered title.
-                    Some(left) if left - width - px(12.) >= px(12.) => {
-                        point(left - width - px(12.), h.anchor.y - px(18.))
-                    }
-                    // No room beside it: above the hovered row, so neither
-                    // the row nor the rows below it are covered.
-                    Some(_) => point(h.anchor.x - width, h.anchor.y - height - px(12.)),
-                    None => h.anchor + point(px(12.), px(18.)),
-                })
+                .position(h.anchor + point(px(12.), px(18.)))
                 .snap_to_window_with_margin(px(12.))
                 .child(
                     v_flex()
@@ -796,6 +786,7 @@ mod tests {
             reason: String::new(),
             action_url: None,
             target_revision: None,
+            file_bytes: None,
         };
         let states: prepared_links::States = Arc::new(
             [
@@ -850,6 +841,7 @@ mod tests {
                     reason: String::new(),
                     action_url: None,
                     target_revision: None,
+                    file_bytes: None,
                 },
             );
         }
@@ -959,7 +951,8 @@ mod tests {
             assert!(
                 link_presentation("https://example.org", &r.pane.prepared_links, &cards)
                     .tooltip
-                    .is_some()
+                    .is_none(),
+                "external links use the custom hover card"
             );
         });
         let origin = reader.read_with(visual, |r, cx| {
@@ -1157,7 +1150,8 @@ mod tests {
         });
         visual.run_until_parked();
         let visible = |visual: &mut gpui::VisualTestContext| {
-            reader.read_with(visual, |v, _| v.pane.hover_preview.visible)
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.debug_bounds("recent-hover-card").is_some()
         };
         let settle = |visual: &mut gpui::VisualTestContext, ms: u64| {
             visual.executor().advance_clock(Duration::from_millis(ms));
@@ -1170,6 +1164,15 @@ mod tests {
         let list = visual.debug_bounds("backlinks-list").unwrap();
         let away = point(px(300.), px(300.));
 
+        let wheel = |visual: &mut gpui::VisualTestContext| {
+            visual.simulate_event(gpui::ScrollWheelEvent {
+                position: place.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-24.))),
+                ..Default::default()
+            });
+            visual.run_until_parked();
+        };
+
         // The context line never previews.
         visual.simulate_mouse_move(place.center(), None, gpui::Modifiers::default());
         settle(visual, 1000);
@@ -1181,7 +1184,7 @@ mod tests {
         assert!(!visible(visual), "not before the link-hover delay");
         settle(visual, 400);
         assert!(visible(visual), "title previews");
-        let preview = visual.debug_bounds("note-hover-preview").unwrap();
+        let preview = visual.debug_bounds("recent-hover-card").unwrap();
         assert!(
             preview.right() <= list.left(),
             "preview {preview:?} covers the list {list:?}"
@@ -1189,7 +1192,7 @@ mod tests {
 
         // A scroll over the list closes it; resting again right away does
         // not reopen it until scrolling has been quiet.
-        reader.update_in(visual, |v, _, cx| v.panel_scrolled(cx));
+        wheel(visual);
         visual.run_until_parked();
         assert!(!visible(visual), "scroll closes the preview");
         visual.simulate_mouse_move(away, None, gpui::Modifiers::default());
@@ -1204,13 +1207,13 @@ mod tests {
 
         // Drive the scroll clock separately from the hover timer. A later
         // wheel event cancels the first pending preview, even past its deadline.
-        reader.update_in(visual, |v, _, cx| v.panel_scrolled(cx));
+        wheel(visual);
         settle(visual, 100);
         visual.simulate_mouse_move(away, None, gpui::Modifiers::default());
         visual.simulate_mouse_move(title.center(), None, gpui::Modifiers::default());
         settle(visual, 200);
         assert!(!visible(visual), "the first quiet-period wait is pending");
-        reader.update_in(visual, |v, _, cx| v.panel_scrolled(cx));
+        wheel(visual);
         visual.run_until_parked();
         visual.simulate_mouse_move(away, None, gpui::Modifiers::default());
         visual.simulate_mouse_move(title.center(), None, gpui::Modifiers::default());
@@ -1373,55 +1376,6 @@ mod tests {
             visual.run_until_parked();
             std::fs::remove_dir_all(root).unwrap();
         }
-    }
-
-    #[gpui::test]
-    fn quick_open_hover_is_immediate_with_command_and_escape_preserves_query(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (reader, visual, root) = fixture(cx);
-        reader.update_in(visual, |v, window, cx| {
-            v.open_quick_open(false, window, cx);
-            v.quick_open
-                .input
-                .update(cx, |input, cx| input.set_value("Target", window, cx));
-            v.refresh_quick_open(cx);
-        });
-        visual.executor().advance_clock(Duration::from_millis(300));
-        visual.run_until_parked();
-        let row = visual
-            .debug_bounds("quick-open-result-0")
-            .expect("result positive control");
-        let mut modifiers = gpui::Modifiers::default();
-        if cfg!(target_os = "macos") {
-            modifiers.platform = true;
-        } else {
-            modifiers.control = true;
-        }
-        visual.simulate_mouse_move(row.center(), None, modifiers);
-        visual.run_until_parked();
-        reader.read_with(visual, |v, cx| {
-            assert!(v.pane.hover_preview.visible, "held command skips delay");
-            assert_eq!(v.quick_open.input.read(cx).value(), "Target");
-        });
-        reader.update_in(visual, |v, window, cx| {
-            assert!(
-                v.quick_open
-                    .input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window),
-                "hover preserves palette focus"
-            );
-        });
-        visual.simulate_keystrokes("escape");
-        visual.run_until_parked();
-        reader.read_with(visual, |v, cx| {
-            assert!(!v.pane.hover_preview.is_active());
-            assert!(v.quick_open.open);
-            assert_eq!(v.quick_open.input.read(cx).value(), "Target");
-        });
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[gpui::test]

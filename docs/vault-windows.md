@@ -192,3 +192,11 @@ and scroll after duplication.
 
 The two gallery entry points for all vaults open the same view. The vault
 menu selects a filter without changing the saved project navigation scope.
+
+The Compact list and the Recent rows in the vault menu use the same hover card
+as Search, Pinned and the Reader's other file lists. After a short pause the
+card opens beside the pointer, below the row. It flips left or above when it
+runs out of room. The note miniature, media frame or file-type placeholder sits
+above the title, vault, folder and last-opened age. A web address declared in
+Markdown frontmatter as `source`, `source_url` or `url` appears on one line
+with an ellipsis in the middle.

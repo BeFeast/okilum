@@ -58,7 +58,7 @@ jobs:
           name: folder-move-2682-${{ runner.os }}
           path: qa/folder-move-2682/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
       # Cargo caches are 1-4 GB: only main saves them, so branch runs cannot
       # evict main's caches from the 10 GB repo quota (#2880, #2881).
       - name: Save Cargo cache

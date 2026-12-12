@@ -58,5 +58,5 @@ jobs:
       with:
         name: rss-probe-${{ github.sha }}
         path: rss-probe.log
-        retention-days: 14
+        retention-days: 3
         if-no-files-found: warn

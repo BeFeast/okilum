@@ -1,0 +1,52 @@
+# #3802: Feedback Live Logs beside the form with category filters, Copy Diagnostics, and Open Logs Folder.
+note: |
+  # Feedback live logs
+
+  Visible text for the acceptance Reader.
+appearance: light
+rig:
+  persistent_pointer: true
+region: [300, 90, 800, 540]
+ready_text: Feedback live logs
+feedback_export: true
+state_files:
+  - path: reader-diagnostic.log
+    text: |
+      {"time":1,"phase":"network_error","details":{"operation":"sync","error":"alpha-network-marker"}}
+      {"time":2,"phase":"editor_frame_layout","details":{"message":"beta-editor-marker"}}
+steps:
+  - id: open-feedback
+    wait: 2
+    text: [Live Logs, Copy Diagnostics, Open Logs Folder, alpha-network-marker, beta-editor-marker]
+    region: [750, 80, 420, 650]
+  - id: filter-network
+    click_word: Network
+    click_region: [750, 105, 420, 35]
+    wait: 0.5
+    text: alpha-network-marker
+    text_absent: beta-editor-marker
+    region: [750, 80, 420, 650]
+  - id: copy-diagnostics
+    click_word: Diagnostics
+    click_region: [750, 690, 420, 40]
+    wait: 0.5
+    text: Copied diagnostics
+    region: [750, 80, 420, 650]
+  - id: export-attachment
+    click_word: Export
+    click_region: [190, 690, 180, 40]
+    wait: 1.5
+    feedback_export:
+      files: [report.md, diagnostics.json]
+      diagnostics_log_contains: alpha-network-marker
+  - id: paste-copied-diagnostics
+    keys: [v]
+    mods: [ctrl]
+    wait: 0.5
+  - id: export-and-verify-clipboard
+    click_word: Export
+    click_region: [190, 690, 180, 40]
+    wait: 1.5
+    feedback_export:
+      files: [report.md, diagnostics.json]
+      report_description_equals_previous_log: true

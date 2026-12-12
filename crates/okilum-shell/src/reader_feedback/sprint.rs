@@ -1,12 +1,12 @@
 //! Sprint-only opt-in app report delivery; the menu click is the Send action.
-use super::model::Report;
 use anyhow::{Context, Result};
+use okilum_shell_feedback::model::Report;
 use std::path::Path;
 
 pub(crate) fn enabled() -> bool {
     cfg!(target_os = "macos") && env!("OKILUM_RELEASE_VERSION").starts_with("Sprint ")
 }
-pub(super) fn context() -> serde_json::Value {
+pub(crate) fn context() -> serde_json::Value {
     let path = std::env::var_os("OKILUM_SPRINT_CONTEXT")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -20,7 +20,7 @@ pub(super) fn context() -> serde_json::Value {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_else(|| serde_json::json!({"branch":"unknown"}))
 }
-pub(super) fn title() -> String {
+pub(crate) fn title() -> String {
     let context = context();
     let branch = context
         .get("branch")

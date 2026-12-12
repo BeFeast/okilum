@@ -746,43 +746,47 @@ impl Reader {
             "",
         );
         for (ix, ((label, rel), folder)) in shown.into_iter().zip(folders).enumerate() {
-            recent = recent.child(
-                Button::new(("empty-recent", ix))
-                    .ghost()
-                    .w_full()
-                    .h(px(44.))
-                    .px_3()
-                    .rounded_md()
-                    .accessibility_label(label.clone())
-                    .debug_selector(move || format!("empty-recent-{ix}"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_3()
-                            .child(
-                                Icon::new(IconName::FileText)
-                                    .small()
-                                    .text_color(p.text_muted),
+            let preview = self.list_preview_entry(&rel, label.clone());
+            let button = Button::new(("empty-recent", ix))
+                .ghost()
+                .w_full()
+                .h(px(44.))
+                .px_3()
+                .rounded_md()
+                .accessibility_label(label.clone())
+                .debug_selector(move || format!("empty-recent-{ix}"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            Icon::new(IconName::FileText)
+                                .small()
+                                .text_color(p.text_muted),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .when_some(folder, |row, folder| {
+                            row.child(
+                                div()
+                                    .max_w(relative(0.4))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .text_size(px(12.))
+                                    .text_color(p.text_muted)
+                                    .child(folder),
                             )
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .when_some(folder, |row, folder| {
-                                row.child(
-                                    div()
-                                        .max_w(relative(0.4))
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_right()
-                                        .text_size(px(12.))
-                                        .text_color(p.text_muted)
-                                        .child(folder),
-                                )
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_note(&rel, None, window, cx)
-                    })),
-            );
+                        }),
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_note(&rel, None, window, cx)),
+                );
+            recent = recent.child(reader_recent::list_hover(
+                div().id(("empty-recent-hover", ix)).w_full().child(button),
+                &self.vault_root,
+                preview,
+            ));
         }
         let page = v_flex()
             .w_full()

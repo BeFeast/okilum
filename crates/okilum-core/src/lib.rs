@@ -52,6 +52,7 @@ pub mod link_candidates;
 pub mod link_registration;
 #[cfg(any(unix, windows))]
 pub mod link_rewrite;
+pub mod local_copy;
 pub mod log;
 pub mod maestro_observation;
 pub mod markdown_registration;

@@ -4405,6 +4405,9 @@ mod tests {
         // Reads HOME only to say whether the app is in ~/Applications (About,
         // version info); writes nothing there.
         ("crates/okilum-shell/src/version_info.rs", 1),
+        // Windows: long-lived children start in the home folder, outside the
+        // install folder Velopack renames (#3756); writes nothing there.
+        ("crates/okilum-shell-platform/src/child_dir.rs", 1),
         // Moves notes to the system trash; not an app-owned location.
         ("crates/okilum-shell-platform/src/reader_trash_fs.rs", 2),
         // Reads the home folder only to suggest ~/Documents when a new untitled

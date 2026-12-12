@@ -1,0 +1,45 @@
+# Open an HTML attachment in the vault, inspect its literal source, and return.
+appearance: light
+preferences:
+  note_open_mode: read
+open: sample.html
+generate:
+  - path: sample.html
+    kind: text
+    text: |
+      <!doctype html>
+      <html>
+      <head>
+      <title>Harbor Report</title>
+      <link rel="stylesheet" href="https://example.invalid/style.css">
+      </head>
+      <body>
+      <p>Quiet waters &amp; clear skies.</p>
+      <script>/* SaffronScript */</script>
+      <style>/* SaffronStyle */</style>
+      <img src="https://example.invalid/photo.png">
+      </body>
+      </html>
+ready_text: sample.html
+region: [280, 50, 795, 620]
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+snapshot_vault_files: [sample.html]
+steps:
+  - id: html-preview
+    wait: 1
+    text: [Harbor Report, Quiet waters, clear skies, Show source]
+    text_absent: [SaffronScript, SaffronStyle, example.invalid, doctype]
+  - id: html-source
+    click: [333, 108]
+    hover: [600, 500]
+    wait: 1
+    text: [SaffronScript, SaffronStyle, Show preview]
+  - id: html-preview-return
+    click: [333, 108]
+    hover: [600, 500]
+    wait: 1
+    text: [Harbor Report, Quiet waters, clear skies]
+    text_absent: [SaffronScript, SaffronStyle]
+    vault_file_bytes: {sample.html: sample.html}

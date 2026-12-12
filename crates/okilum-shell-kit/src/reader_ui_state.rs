@@ -267,6 +267,7 @@ struct Saved {
     /// (#1762); off by default, Reveal beside the breadcrumb does it on
     /// request.
     tree_auto_reveal: bool,
+    notes_auto_hide: bool,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
     /// Show a transient toast naming each executed keyboard shortcut (#3750); off by default.
@@ -341,6 +342,9 @@ struct Saved {
     /// a preset key, or a custom colour as lowercase `#rrggbb` (#1399).
     /// Unknown keys from a newer build are kept, not shown.
     vault_colors: BTreeMap<PathBuf, String>,
+    /// Per-vault attachment folder override (#3637), keyed by canonical root.
+    /// Absent means Default (follow `.obsidian/app.json`, vault layout, or legacy defaults).
+    attachment_folders: BTreeMap<PathBuf, String>,
     /// Vaults whose colour does not tint the title bar (#1050); tinting is
     /// on by default whenever a colour is set.
     untinted_vaults: BTreeSet<PathBuf>,
@@ -371,6 +375,7 @@ impl Default for Saved {
             toolbar_labels: false,
             tree_note_titles: false,
             tree_auto_reveal: false,
+            notes_auto_hide: false,
             recent_previews: true,
             shortcut_toast: false,
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
@@ -403,6 +408,7 @@ impl Default for Saved {
             delimited_no_header: Default::default(),
             vaults: Default::default(),
             vault_colors: Default::default(),
+            attachment_folders: Default::default(),
             untinted_vaults: Default::default(),
             link_trusted_vaults: Default::default(),
             last_layout: None,
@@ -429,6 +435,7 @@ struct Store {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -453,6 +460,7 @@ struct Store {
     log_saved_changed: BTreeSet<String>,
     log_regex_changed: BTreeSet<String>,
     colors_changed: BTreeSet<PathBuf>,
+    attachment_folders_changed: BTreeSet<PathBuf>,
     trust_changed: BTreeSet<PathBuf>,
     delimited_changed: BTreeSet<PathBuf>,
     frames_changed: BTreeSet<String>,
@@ -586,6 +594,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         toolbar_labels_changed: false,
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
+        notes_auto_hide_changed: false,
         recent_previews_changed: false,
         shortcut_toast_changed: false,
         draft_archive_days_changed: false,
@@ -610,6 +619,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         log_saved_changed: Default::default(),
         log_regex_changed: Default::default(),
         colors_changed: Default::default(),
+        attachment_folders_changed: Default::default(),
         trust_changed: Default::default(),
         delimited_changed: Default::default(),
         frames_changed: Default::default(),
@@ -769,6 +779,44 @@ pub fn trust_for_links(root: &Path, cx: &mut App) {
     schedule(cx);
 }
 
+/// Per-vault attachment folder override (#3637); `None` uses the vault's default.
+pub fn attachment_folder(root: &Path, cx: &App) -> Option<String> {
+    cx.try_global::<Store>()?
+        .saved
+        .attachment_folders
+        .get(root)
+        .cloned()
+}
+
+/// Persist a per-vault attachment folder override (#3637); `None` restores Default.
+pub fn set_attachment_folder(root: &Path, folder: Option<String>, cx: &mut App) {
+    let Some(state) = cx.try_global::<Store>() else {
+        return;
+    };
+    let normalized = folder.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    if state.saved.attachment_folders.get(root) == normalized.as_ref() {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    match normalized {
+        Some(folder) => {
+            state
+                .saved
+                .attachment_folders
+                .insert(root.to_owned(), folder);
+        }
+        None => {
+            state.saved.attachment_folders.remove(root);
+        }
+    }
+    state.attachment_folders_changed.insert(root.to_owned());
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 /// Every window of this vault repaints with the new colour at once.
 pub fn set_vault_color(root: &Path, color: Option<brand::VaultColor>, cx: &mut App) {
     // Compare stored keys: «None» must also clear a preset this build
@@ -841,6 +889,7 @@ struct WriteJob {
     toolbar_labels_changed: bool,
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
+    notes_auto_hide_changed: bool,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -865,6 +914,7 @@ struct WriteJob {
     log_saved_changed: BTreeSet<String>,
     log_regex_changed: BTreeSet<String>,
     colors_changed: BTreeSet<PathBuf>,
+    attachment_folders_changed: BTreeSet<PathBuf>,
     trust_changed: BTreeSet<PathBuf>,
     delimited_changed: BTreeSet<PathBuf>,
     serial: Arc<AtomicU64>,
@@ -901,6 +951,7 @@ impl WriteJob {
             .vaults
             .keys()
             .chain(self.saved.vault_colors.keys())
+            .chain(self.saved.attachment_folders.keys())
             .chain(self.saved.untinted_vaults.iter())
             .chain(self.saved.link_trusted_vaults.iter())
             .chain(self.saved.source_maps.keys())
@@ -980,6 +1031,9 @@ impl WriteJob {
         }
         if self.tree_auto_reveal_changed {
             latest.tree_auto_reveal = self.saved.tree_auto_reveal;
+        }
+        if self.notes_auto_hide_changed {
+            latest.notes_auto_hide = self.saved.notes_auto_hide;
         }
         if self.shortcut_toast_changed {
             latest.shortcut_toast = self.saved.shortcut_toast;
@@ -1110,6 +1164,18 @@ impl WriteJob {
                 latest.untinted_vaults.remove(root);
             }
         }
+        for root in &self.attachment_folders_changed {
+            match self.saved.attachment_folders.get(root) {
+                Some(folder) => {
+                    latest
+                        .attachment_folders
+                        .insert(root.clone(), folder.clone());
+                }
+                None => {
+                    latest.attachment_folders.remove(root);
+                }
+            }
+        }
         for root in &self.trust_changed {
             if self.saved.link_trusted_vaults.contains(root) {
                 latest.link_trusted_vaults.insert(root.clone());
@@ -1161,6 +1227,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.toolbar_labels_changed
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
+            && !state.notes_auto_hide_changed
             && !state.recent_previews_changed
             && !state.shortcut_toast_changed
             && !state.draft_archive_days_changed
@@ -1185,6 +1252,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && state.log_regex_changed.is_empty()
             && state.log_saved_changed.is_empty()
             && state.colors_changed.is_empty()
+            && state.attachment_folders_changed.is_empty()
             && state.trust_changed.is_empty()
             && state.delimited_changed.is_empty()
             && !state.last_changed
@@ -1213,6 +1281,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         toolbar_labels_changed: state.toolbar_labels_changed,
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
+        notes_auto_hide_changed: state.notes_auto_hide_changed,
         recent_previews_changed: state.recent_previews_changed,
         shortcut_toast_changed: state.shortcut_toast_changed,
         draft_archive_days_changed: state.draft_archive_days_changed,
@@ -1237,6 +1306,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         log_saved_changed: state.log_saved_changed.clone(),
         log_regex_changed: state.log_regex_changed.clone(),
         colors_changed: state.colors_changed.clone(),
+        attachment_folders_changed: state.attachment_folders_changed.clone(),
         trust_changed: state.trust_changed.clone(),
         delimited_changed: state.delimited_changed.clone(),
         serial: state.serial.clone(),
@@ -1545,6 +1615,22 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.tree_auto_reveal = value;
     state.tree_auto_reveal_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
+pub fn notes_auto_hide(cx: &App) -> bool {
+    cx.try_global::<Store>()
+        .is_some_and(|state| state.saved.notes_auto_hide)
+}
+
+pub fn set_notes_auto_hide(value: bool, cx: &mut App) {
+    if !installed(cx) || notes_auto_hide(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.notes_auto_hide = value;
+    state.notes_auto_hide_changed = true;
     schedule(cx);
     cx.refresh_windows();
 }
@@ -2396,6 +2482,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.toolbar_labels_changed = false;
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
+        state.notes_auto_hide_changed = false;
         state.recent_previews_changed = false;
         state.shortcut_toast_changed = false;
         state.draft_archive_days_changed = false;
@@ -2420,6 +2507,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.log_saved_changed.clear();
         state.log_regex_changed.clear();
         state.colors_changed.clear();
+        state.attachment_folders_changed.clear();
         state.trust_changed.clear();
         state.delimited_changed.clear();
         state.last_changed = false;
@@ -3183,6 +3271,48 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn attachment_folders_persist_per_root_and_merge_with_other_processes(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        let other = fixture.path().join("other");
+        for dir in [&root, &other] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let directory = fixture.path().join("state");
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            install(&directory, cx);
+            assert_eq!(attachment_folder(&root, cx), None);
+            set_attachment_folder(&root, Some("Media".into()), cx);
+            flush(cx);
+            let mut external = read(&path).unwrap();
+            external
+                .attachment_folders
+                .insert(other.clone(), "./assets".into());
+            std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+            set_attachment_folder(&root, Some("./".into()), cx);
+            flush(cx);
+            let merged = read(&path).unwrap();
+            assert_eq!(
+                merged.attachment_folders.get(&root).map(String::as_str),
+                Some("./")
+            );
+            assert_eq!(
+                merged.attachment_folders.get(&other).map(String::as_str),
+                Some("./assets")
+            );
+            set_attachment_folder(&root, None, cx);
+            flush(cx);
+            let cleared = read(&path).unwrap();
+            assert!(!cleared.attachment_folders.contains_key(&root));
+            assert_eq!(
+                cleared.attachment_folders.get(&other).map(String::as_str),
+                Some("./assets")
+            );
+        });
+    }
+
     /// #774: colours are per canonical root, survive a restart, and merge
     /// per root so another process's colour for a different vault (and an
     /// unknown future preset) is neither lost nor overwritten.
@@ -3560,6 +3690,7 @@ mod tests {
                 toolbar_labels_changed: false,
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
+                notes_auto_hide_changed: false,
                 recent_previews_changed: false,
                 shortcut_toast_changed: false,
                 draft_archive_days_changed: false,
@@ -3584,6 +3715,7 @@ mod tests {
                 log_saved_changed: Default::default(),
                 log_regex_changed: Default::default(),
                 colors_changed: Default::default(),
+                attachment_folders_changed: Default::default(),
                 trust_changed: Default::default(),
                 delimited_changed: Default::default(),
                 frames_changed: Default::default(),
@@ -3812,6 +3944,7 @@ mod tests {
                     toolbar_labels_changed: false,
                     tree_note_titles_changed: false,
                     tree_auto_reveal_changed: false,
+                    notes_auto_hide_changed: false,
                     recent_previews_changed: false,
                     shortcut_toast_changed: false,
                     draft_archive_days_changed: false,
@@ -3836,6 +3969,7 @@ mod tests {
                     log_saved_changed: Default::default(),
                     log_regex_changed: Default::default(),
                     colors_changed: Default::default(),
+                    attachment_folders_changed: Default::default(),
                     trust_changed: Default::default(),
                     delimited_changed: Default::default(),
                     serial: store.serial.clone(),

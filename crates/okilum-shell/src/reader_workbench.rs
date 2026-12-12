@@ -501,17 +501,8 @@ impl Reader {
             "planned" | "planning" => tokens.text_muted,
             _ => tokens.accent,
         };
-        let tooltip = format!(
-            "{}\n{} files changed this week{}",
-            location(&activity.unit.path),
-            activity.count,
-            if status.is_empty() {
-                String::new()
-            } else {
-                format!(" · {status}")
-            }
-        );
-        h_flex()
+        let preview = self.list_preview_entry(&open, activity.unit.title.clone());
+        let row = h_flex()
             .id(SharedString::from(format!(
                 "now-project-{}",
                 activity.unit.path
@@ -531,9 +522,6 @@ impl Reader {
                 } else {
                     brand::reader_palette(cx).hover
                 })
-            })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
             .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
             .child(
@@ -581,8 +569,8 @@ impl Reader {
                         this.open_note(&open, None, window, cx);
                     }
                 });
-            })
-            .into_any_element()
+            });
+        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
     }
 
     fn now_note_row(
@@ -598,7 +586,9 @@ impl Reader {
         let selected = path == self.pane.current_rel;
         let tooltip = location(path);
         let path = path.to_owned();
-        v_flex()
+        let mut preview = self.list_preview_entry(&path, title.clone());
+        preview.folder = self.tree.is_directory(&path);
+        let row = v_flex()
             .id(SharedString::from(format!("now-note-{path}")))
             .w_full()
             .min_w_0()
@@ -614,8 +604,10 @@ impl Reader {
                     "now-note".into()
                 }
             })
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+            .when(preview.folder, |row| {
+                row.tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+                })
             })
             .hover(|style| {
                 style.bg(if selected {
@@ -655,8 +647,8 @@ impl Reader {
                         this.open_note(&path, None, window, cx);
                     }
                 });
-            })
-            .into_any_element()
+            });
+        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
     }
 
     pub(super) fn now_tree_footer(

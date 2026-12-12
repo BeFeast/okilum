@@ -1473,6 +1473,10 @@ impl Reader {
                                     reader_settings::show_sync(window, cx);
                                 })),
                         )
+                        .child(okilum_shell_kit::local_copy_dialog::offer_button(
+                            self.vault_root.clone(),
+                            crate::reader_untitled::home(),
+                        ))
                         .child(
                             Button::new("network-sync-dismiss")
                                 .small()
@@ -1791,7 +1795,7 @@ impl Reader {
                         })
                         .group(group.clone())
                         .pl(px(4. + row.depth as f32 * 14.))
-                        .tooltip({
+                        .when(directory, |d| {
                             let path = if let Some(name) = vault_name {
                                 format!("Separate vault “{name}”\n{}", row.path)
                             } else if row.agent_shim {
@@ -1799,10 +1803,10 @@ impl Reader {
                             } else {
                                 row.path.clone()
                             };
-                            move |window, cx| {
+                            d.tooltip(move |window, cx| {
                                 gpui_component::tooltip::Tooltip::new(path.clone())
                                     .build(window, cx)
-                            }
+                            })
                         })
                         .cursor_pointer()
                         .when(is_current, |d| {
@@ -1928,7 +1932,18 @@ impl Reader {
                             if !directory {
                                 let file_entity = entity.clone();
                                 let file_rel = row.path.clone();
-                                return d
+                                let preview = reader_title_nav::Entry {
+                                    path: file_rel.clone(),
+                                    label: row.label.clone(),
+                                    ..Default::default()
+                                };
+                                return div()
+                                    .id(("tree-file-hover", ix))
+                                    .w_full()
+                                    .child(
+                                        reader_recent::list_hover(d, &rules_root, preview)
+                                            .segment(ix),
+                                    )
                                     .context_menu(move |menu, window, cx| {
                                         let Some(view) = file_entity.upgrade() else {
                                             return menu;

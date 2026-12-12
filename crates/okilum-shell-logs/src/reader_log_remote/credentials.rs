@@ -99,7 +99,7 @@ impl Panel {
         self.credentials.session_only |= session_only;
         self.credentials.retry_save = !session_only;
         self.stop();
-        self.submit_query(source, replacement, true, self.generation, window, cx);
+        self.submit_query(source, replacement, true, window, cx);
     }
     pub(super) fn credential_status(&self) -> &'static str {
         if self.credentials.session_only {

@@ -127,23 +127,20 @@ impl ManagerBindingEdit {
         Portfolio::load(&self.root).context("Cannot reload the saved portfolio")
     }
 
-    pub fn create(
-        self,
-        state: &Path,
-        gateway: &dyn ManagerGateway,
-        origin: &str,
-    ) -> Result<Portfolio> {
-        use std::{fs::OpenOptions, io::Write};
-        self.updated("manager-binding-preview")?;
-        let peer = self.linked.then_some(self.environment.as_str());
+    fn creation_directory(&self, state: &Path, origin: &str) -> Result<PathBuf> {
         let hash = Sha256::digest(serde_json::to_vec(&(
             origin,
             &self.environment,
             &self.project,
         ))?);
-        let directory = state.join("t3-manager-creates").join(format!("{hash:x}"));
-        std::fs::create_dir_all(&directory)?;
-        let lock = OpenOptions::new()
+        Ok(state.join("t3-manager-creates").join(format!("{hash:x}")))
+    }
+
+    /// Holds the per-project creation lock and checks that the portfolio
+    /// still matches the revision this edit was opened against.
+    fn lock_creation(&self, directory: &Path) -> Result<std::fs::File> {
+        std::fs::create_dir_all(directory)?;
+        let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
@@ -154,12 +151,50 @@ impl ManagerBindingEdit {
             std::fs::read_to_string(&self.path)? == self.source,
             "Portfolio changed; try again"
         );
+        Ok(lock)
+    }
+
+    fn peer(&self) -> Option<&str> {
+        self.linked.then_some(self.environment.as_str())
+    }
+
+    /// A Manager creation whose launch outcome is still unknown, if any.
+    pub fn retained_creation(
+        &self,
+        state: &Path,
+        origin: &str,
+    ) -> Result<Option<RetainedManagerCreation>> {
+        let path = self.creation_directory(state, origin)?.join("intent.json");
+        read_intent(&path).map(|intent| intent.map(RetainedManagerCreation::from))
+    }
+
+    pub fn create(
+        self,
+        state: &Path,
+        gateway: &dyn ManagerGateway,
+        origin: &str,
+    ) -> Result<Portfolio> {
+        use std::io::Write;
+        self.updated("manager-binding-preview")?;
+        let peer = self.peer();
+        let directory = self.creation_directory(state, origin)?;
+        let _lock = self.lock_creation(&directory)?;
         let path = directory.join("intent.json");
-        let (scope, request, fixed_title): (String, String, String) = match std::fs::read(&path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).context("Cannot read retained Manager creation")?
+        let (scope, request, fixed_title) = match read_intent(&path)? {
+            Some(intent) => {
+                // The launch may already have created a thread. Its request id
+                // is only meaningful under the credential and link that sent
+                // it; under any other scope a retry could create a second
+                // thread, so recovery is the explicit bind or forget below.
+                if gateway.manager_operation_scope(peer)? != intent.0 {
+                    return Err(RetainedCreationScopeChanged {
+                        title: intent.2.clone(),
+                    }
+                    .into());
+                }
+                intent
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            None => {
                 let intent = (
                     gateway.manager_operation_scope(peer)?,
                     format!("okilum-{}", uuid::Uuid::new_v4()),
@@ -169,7 +204,6 @@ impl ManagerBindingEdit {
                 crate::chat::publish_intent(&path, |file| file.write_all(&bytes))?;
                 intent
             }
-            Err(error) => return Err(error.into()),
         };
         let thread =
             gateway.create_empty_manager(peer, &self.project, &fixed_title, &request, &scope)?;
@@ -179,7 +213,86 @@ impl ManagerBindingEdit {
         crate::chat::sync_directory(&directory)?;
         Ok(portfolio)
     }
+
+    /// Binds a thread the user chose. This is also how a retained creation
+    /// is resolved after a lost reply: the chosen thread is the outcome, so
+    /// the retained intent is cleared and nothing is launched.
+    pub fn bind_existing(
+        self,
+        state: &Path,
+        gateway: &dyn ManagerGateway,
+        origin: &str,
+        thread: &str,
+    ) -> Result<Portfolio> {
+        self.updated(thread)?;
+        let directory = self.creation_directory(state, origin)?;
+        let _lock = self.lock_creation(&directory)?;
+        gateway.verify_manager_target(self.peer(), &self.project, thread)?;
+        let portfolio = self.save(state, thread)?;
+        clear_intent(&directory)
+            .context("Manager bound, but the earlier creation attempt could not be cleared")?;
+        Ok(portfolio)
+    }
+
+    /// Explicitly forgets a retained creation without launching anything.
+    /// A later «Create manager thread» starts a new request.
+    pub fn forget_retained_creation(&self, state: &Path, origin: &str) -> Result<()> {
+        let directory = self.creation_directory(state, origin)?;
+        let _lock = self.lock_creation(&directory)?;
+        clear_intent(&directory)
+    }
 }
+
+type Intent = (String, String, String);
+
+fn read_intent(path: &Path) -> Result<Option<Intent>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .context("Cannot read retained Manager creation"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn clear_intent(directory: &Path) -> Result<()> {
+    match std::fs::remove_file(directory.join("intent.json")) {
+        Ok(()) => crate::chat::sync_directory(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A Manager creation kept after its launch reply was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedManagerCreation {
+    /// The title the launch used; the created thread, if any, carries it.
+    pub title: String,
+}
+
+impl From<Intent> for RetainedManagerCreation {
+    fn from((_, _, title): Intent) -> Self {
+        Self { title }
+    }
+}
+
+/// The T3 sign-in or link changed after a creation whose reply was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedCreationScopeChanged {
+    pub title: String,
+}
+
+impl std::fmt::Display for RetainedCreationScopeChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "T3 sign-in or link changed after an earlier Create. It may already have made \"{}\" in T3: choose that thread to bind it, or forget the earlier attempt.",
+            self.title
+        )
+    }
+}
+
+impl std::error::Error for RetainedCreationScopeChanged {}
 
 fn mapping(node: Node<'_>) -> Option<Node<'_>> {
     match node.kind() {
@@ -337,5 +450,130 @@ mod tests {
             .unwrap()
             .contains(&format!("created-{second}")));
         assert!(!directory.join("intent.json").exists());
+    }
+
+    type Repair = (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        T3Entry,
+        crate::testing::FakeServer,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<&'static str>>,
+    );
+
+    /// A launch whose reply was lost, then a re-pair (the link's identity
+    /// changes), must neither retry the old request under the new scope nor
+    /// launch a second thread. The user resolves it by binding the thread
+    /// the first launch made, or by forgetting the attempt.
+    fn repaired_after_lost_reply() -> Repair {
+        let (temp, root, path) = fixture();
+        let mut entry = entry("cedar", "/workspace/cedar");
+        entry.peer = Some(crate::ServerIdentity {
+            environment_id: "peer".into(),
+            label: "Peer".into(),
+        });
+        let launches = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = launches.clone();
+        let expires = Arc::new(Mutex::new("2099-01-01T00:00:00Z"));
+        let link = expires.clone();
+        let mut tools = current_tools();
+        tools["tools"].as_array_mut().unwrap().extend([
+            json!({"name": "t3_thread_launch"}),
+            json!({"name": "t3_environment_links"}),
+        ]);
+        let server = fake_t3_with_tools(tools, move |tool, args| match tool {
+            "t3_environment_links" => structured(json!({"links":[{
+                "environmentId":"peer", "status":"reachable", "expiresAt": *link.lock().unwrap()
+            }]})),
+            "t3_thread_launch" => {
+                let key = args["clientRequestId"].as_str().unwrap().to_owned();
+                let mut launches = observed.lock().unwrap();
+                launches.push(key.clone());
+                if launches.len() == 1 {
+                    return serde_json::Value::Null;
+                }
+                structured(
+                    json!({"threadId":format!("created-{key}"), "projectId":"cedar", "runId":null}),
+                )
+            }
+            "t3_thread_read" => {
+                assert_eq!(args["environmentId"], "peer");
+                structured(json!({
+                    "thread": {"threadId":args["threadId"],"projectId":"cedar"}
+                }))
+            }
+            _ => panic!("unexpected tool {tool}"),
+        });
+        (temp, root, path, entry, server, launches, expires)
+    }
+
+    #[test]
+    fn changed_scope_after_lost_creation_reply_is_resolved_by_an_explicit_bind() {
+        let (temp, root, path, entry, server, launches, expires) = repaired_after_lost_reply();
+        let state = temp.path().join("state");
+        let gateway = gateway(&server, Some(token("good")));
+        let edit = || ManagerBindingEdit::open(&root, &entry, "peer", "cedar").unwrap();
+        assert!(edit().create(&state, &gateway, &server.origin).is_err());
+        let retained = edit().retained_creation(&state, &server.origin).unwrap();
+        assert_eq!(
+            retained.as_ref().map(|r| r.title.as_str()),
+            Some("cedar Manager")
+        );
+        *expires.lock().unwrap() = "2099-02-01T00:00:00Z";
+        for _ in 0..2 {
+            let error = edit().create(&state, &gateway, &server.origin).unwrap_err();
+            let changed = error
+                .downcast_ref::<RetainedCreationScopeChanged>()
+                .expect("a changed scope is reported as recoverable");
+            assert_eq!(changed.title, "cedar Manager");
+        }
+        assert_eq!(launches.lock().unwrap().len(), 1, "no second launch");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+
+        let first = launches.lock().unwrap()[0].clone();
+        let created = format!("created-{first}");
+        let saved = edit()
+            .bind_existing(&state, &gateway, &server.origin, &created)
+            .unwrap();
+        assert_eq!(
+            saved.manager_goal(&entry, Some("peer")).unwrap(),
+            Some(("cedar", Some(created.as_str())))
+        );
+        let directory = std::fs::read_dir(state.join("t3-manager-creates"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(!directory.join("intent.json").exists());
+        assert_eq!(
+            launches.lock().unwrap().len(),
+            1,
+            "binding launches nothing"
+        );
+    }
+
+    #[test]
+    fn forgetting_a_retained_creation_launches_nothing_until_create_is_pressed_again() {
+        let (temp, root, path, entry, server, launches, expires) = repaired_after_lost_reply();
+        let state = temp.path().join("state");
+        let gateway = gateway(&server, Some(token("good")));
+        let edit = || ManagerBindingEdit::open(&root, &entry, "peer", "cedar").unwrap();
+        assert!(edit().create(&state, &gateway, &server.origin).is_err());
+        *expires.lock().unwrap() = "2099-02-01T00:00:00Z";
+        edit()
+            .forget_retained_creation(&state, &server.origin)
+            .unwrap();
+        assert_eq!(
+            edit().retained_creation(&state, &server.origin).unwrap(),
+            None
+        );
+        assert_eq!(launches.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+        edit().create(&state, &gateway, &server.origin).unwrap();
+        let launches = launches.lock().unwrap();
+        assert_eq!(launches.len(), 2);
+        assert_ne!(launches[0], launches[1], "a new, explicit request");
     }
 }

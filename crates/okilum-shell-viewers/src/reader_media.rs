@@ -40,6 +40,16 @@ pub fn is_video(path: &Path) -> bool {
     VideoContainer::from_path(path).is_some()
 }
 
+/// Bounded, local poster decode for background file previews.
+pub fn preview_frame(root: &Path, relative: &str) -> Option<anyhow::Result<Arc<RenderImage>>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if is_video(Path::new(relative)) {
+        return Some(playback::preview_frame(root, relative));
+    }
+    let _ = (root, relative);
+    None
+}
+
 /// File URLs use ordinary Windows paths; vault roots can retain a verbatim
 /// prefix. Resolve both spellings before comparing their vault identities.
 pub fn relative_file(root: &Path, path: &Path) -> anyhow::Result<String> {

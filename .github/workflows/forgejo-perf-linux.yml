@@ -133,7 +133,7 @@ jobs:
             ${{ runner.temp }}/ab-binaries/pr/**
             ${{ runner.temp }}/ab-binaries/pair.json
             ${{ runner.temp }}/ab-hardware.json
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: warn
 
   # Report-only instrumentation must not consume the shipped input A/B deadline.
@@ -209,5 +209,5 @@ jobs:
             ${{ runner.temp }}/trace/okilum
             ${{ runner.temp }}/trace/BUILD.txt
             ${{ runner.temp }}/trace/SHA256SUMS
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: warn

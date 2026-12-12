@@ -1,0 +1,328 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    time::{Duration, SystemTime},
+};
+
+const TARGET: Target<'static> = Target {
+    app: "ok-player",
+    repository: "BeFeast/ok-player",
+};
+const CREATED: &str =
+    r#"{"issue_number":42,"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/42"}"#;
+
+fn report() -> Report<'static> {
+    Report {
+        target: TARGET,
+        text: "a report",
+        title: None,
+        kind: Kind::Feature,
+        meta: serde_json::json!({"version":"1"}),
+        screenshot: None,
+        log: None,
+        video: None,
+        install_id: None,
+        reporter_name: None,
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn mock(
+    response: Option<String>,
+    before_response: impl FnOnce() + Send + 'static,
+) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/api/feedback/ok-player",
+        listener.local_addr().unwrap()
+    );
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                length = Some(value.trim().parse().unwrap());
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        before_response();
+        if let Some(response) = response {
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+        body
+    });
+    (endpoint, worker)
+}
+
+#[test]
+fn multipart_preserves_field_order_and_attachment_bytes() {
+    let png = b"\x89PNG\r\n\x1a\nimage";
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"video data").unwrap();
+    use std::io::Seek;
+    file.rewind().unwrap();
+    let (endpoint, worker) = mock(
+        Some(format!(
+            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CREATED}",
+            CREATED.len()
+        )),
+        || {},
+    );
+    let report = Report {
+        title: Some("feature title"),
+        screenshot: Some(png),
+        log: Some("log text"),
+        video: Some(Video {
+            file,
+            name: "clip.webm",
+            mime: "video/webm",
+        }),
+        install_id: Some("71973b67-77e5-4fde-9097-9e7301c4bc04".parse().unwrap()),
+        reporter_name: Some("tester"),
+        ..report()
+    };
+    runtime().block_on(async {
+        assert_eq!(
+            report
+                .send_to(&client(), &endpoint)
+                .await
+                .unwrap()
+                .issue_number,
+            42
+        );
+    });
+    let wire = worker.join().unwrap();
+    let boundary = wire.split(|b| *b == b'\r').next().unwrap();
+    let mut expected = Vec::new();
+    for (headers, body) in [
+        ("name=\"text\"", b"a report".as_slice()),
+        ("name=\"kind\"", b"fr"),
+        (
+            "name=\"install_id\"",
+            b"71973b67-77e5-4fde-9097-9e7301c4bc04",
+        ),
+        ("name=\"meta\"", br#"{"version":"1"}"#),
+        ("name=\"reporter_name\"", b"tester"),
+        ("name=\"title\"", b"feature title"),
+        (
+            "name=\"screenshot\"; filename=\"screenshot.png\"\r\nContent-Type: image/png",
+            png,
+        ),
+        ("name=\"log\"", b"log text"),
+        (
+            "name=\"video\"; filename=\"clip.webm\"\r\nContent-Type: video/webm",
+            b"video data",
+        ),
+    ] {
+        expected.extend_from_slice(boundary);
+        write!(
+            expected,
+            "\r\nContent-Disposition: form-data; {headers}\r\n\r\n"
+        )
+        .unwrap();
+        expected.extend_from_slice(body);
+        expected.extend_from_slice(b"\r\n");
+    }
+    expected.extend_from_slice(boundary);
+    expected.extend_from_slice(b"--\r\n");
+    assert_eq!(
+        String::from_utf8_lossy(&wire),
+        String::from_utf8_lossy(&expected)
+    );
+    assert_eq!(wire, expected);
+}
+
+#[test]
+fn multipart_checks_exact_character_and_byte_limits() {
+    let text = "Ω".repeat(10_000);
+    let title = "Ω".repeat(256);
+    let log = "Ω".repeat(MAX_LOG / 2);
+    let mut screenshot = vec![0; MAX_IMAGE + 1];
+    screenshot[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    let meta = |size: usize| serde_json::json!({"a":"x".repeat(size - 8)});
+    assert!(Report {
+        text: &text,
+        title: Some(&title),
+        meta: meta(16 * 1024),
+        screenshot: Some(&screenshot[..MAX_IMAGE]),
+        log: Some(&log),
+        ..report()
+    }
+    .multipart()
+    .is_ok());
+    for report in [
+        Report {
+            text: &format!("{text}Ω"),
+            ..report()
+        },
+        Report {
+            title: Some(&format!("{title}Ω")),
+            ..report()
+        },
+        Report {
+            meta: meta(16 * 1024 + 1),
+            ..report()
+        },
+        Report {
+            meta: serde_json::json!([]),
+            ..report()
+        },
+        Report {
+            screenshot: Some(&screenshot),
+            ..report()
+        },
+        Report {
+            log: Some(&format!("{log}x")),
+            ..report()
+        },
+    ] {
+        assert!(report.multipart().is_err());
+    }
+}
+
+#[test]
+fn receipt_requires_the_apps_exact_repo_and_issue_number() {
+    assert_eq!(
+        TARGET.endpoint().unwrap(),
+        "https://pomoi.co/api/feedback/ok-player"
+    );
+    assert_eq!(
+        Receipt::parse(CREATED.as_bytes(), TARGET)
+            .unwrap()
+            .issue_number,
+        42
+    );
+    for url in [
+        "https://git.oklabs.uk/BeFeast/okilum/issues/42",
+        "https://git.oklabs.uk/BeFeast/ok-player/issues/43",
+        "https://git.oklabs.uk/BeFeast/ok-player/issues/42?next=elsewhere",
+        "https://example.com/BeFeast/ok-player/issues/42",
+    ] {
+        let body = serde_json::json!({"issue_number":42,"issue_url":url});
+        assert!(Receipt::parse(&serde_json::to_vec(&body).unwrap(), TARGET).is_err());
+    }
+}
+
+fn draft() -> Draft<serde_json::Value> {
+    Draft {
+        version: 1,
+        contents: serde_json::json!({"text":"a report"}),
+        screenshot: None,
+        status: "Draft saved".into(),
+        sent: false,
+        delivery: DeliveryState::Draft,
+    }
+}
+
+#[test]
+fn outbox_persists_before_request_and_retains_retry_after_on_429() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    let mut outbox = Outbox::new(path.clone());
+    let (endpoint, worker) = mock(
+        Some("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()),
+        {
+            let path = path.clone();
+            move || {
+                let (_, saved) = Outbox::load::<serde_json::Value>(path).unwrap();
+                assert_eq!(saved.contents["text"], "a report");
+                assert_eq!(saved.delivery, DeliveryState::Uncertain);
+            }
+        },
+    );
+    let before = SystemTime::now();
+    outbox.begin_send(draft(), None).unwrap();
+    let error =
+        runtime().block_on(async { report().send_to(&client(), &endpoint).await.unwrap_err() });
+    worker.join().unwrap();
+    let delivery = error
+        .downcast_ref::<AttemptFailure>()
+        .unwrap()
+        .delivery_state();
+    let DeliveryState::RateLimited(Some(retry)) = delivery else {
+        panic!("{error:#}")
+    };
+    assert!(SystemTime::from(retry.0) >= before + Duration::from_secs(90));
+    assert!(SystemTime::from(retry.0) <= SystemTime::now() + Duration::from_secs(90));
+    let (_, mut saved) = Outbox::load::<serde_json::Value>(path.clone()).unwrap();
+    saved.delivery = delivery;
+    outbox.save(saved, None).unwrap();
+    let (_, saved) = Outbox::load::<serde_json::Value>(path).unwrap();
+    assert_eq!(saved.delivery, delivery);
+    assert_eq!(
+        RetryAfter::parse("Wed, 21 Oct 2015 07:28:00 GMT"),
+        Some(RetryAfter(
+            chrono::DateTime::from_timestamp(1_445_412_480, 0).unwrap()
+        ))
+    );
+}
+
+#[test]
+fn outbox_keeps_lost_response_uncertain_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    let (endpoint, worker) = mock(None, || {});
+    Outbox::new(path.clone()).begin_send(draft(), None).unwrap();
+    let error =
+        runtime().block_on(async { report().send_to(&client(), &endpoint).await.unwrap_err() });
+    assert!(!worker.join().unwrap().is_empty());
+    assert_eq!(
+        error
+            .downcast_ref::<AttemptFailure>()
+            .unwrap()
+            .delivery_state(),
+        DeliveryState::Uncertain
+    );
+    let (_, saved) = Outbox::load::<serde_json::Value>(path).unwrap();
+    assert_eq!(saved.delivery, DeliveryState::Uncertain);
+    assert!(!saved.sent);
+}
+
+#[test]
+fn old_draft_revisions_remain_readable_and_sent_drafts_are_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(
+        path.join("1.json"),
+        br#"{"version":1,"text":"old report","feature":true,"include_log":false,"video":null,"screenshot":null,"status":"Review before sending","sent":false}"#,
+    )
+    .unwrap();
+    let (mut outbox, mut saved) = Outbox::load::<serde_json::Value>(path).unwrap();
+    assert_eq!(saved.contents["text"], "old report");
+    assert_eq!(saved.contents["feature"], true);
+    assert_eq!(saved.delivery, DeliveryState::Draft);
+    let (pending, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(errors.is_empty());
+
+    saved.sent = true;
+    outbox.save(saved, None).unwrap();
+    let (pending, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
+    assert!(pending.is_empty() && errors.is_empty());
+}

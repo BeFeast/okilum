@@ -1034,6 +1034,7 @@ mod tests {
                 reason: "Heading not found: Landing".into(),
                 target_revision: Some("exact".into()),
                 action_url: None,
+                file_bytes: None,
             };
             let states = BTreeMap::from([("okilum://missing".into(), state)]);
             div().size_full().child(markdown_plugins(
@@ -1095,6 +1096,7 @@ mod tests {
             reason: "Document not found: absent.md".into(),
             target_revision: None,
             action_url: None,
+            file_bytes: None,
         };
         let p = presentation("u", &BTreeMap::from([("u".into(), missing)]));
         assert!(p.inert && p.style.color.is_some() && p.style.underline.is_some());
@@ -1652,7 +1654,8 @@ mod tests {
         visual.run_until_parked();
         reader.update_in(visual, |v, _, _| assert_eq!(v.pane.current_rel, "start.md"));
         // Read failure remains unknown, never a fabricated missing heading.
-        std::fs::write(root.join("target.md"), [0xff, 0xfe]).unwrap();
+        // Not FF FE: since #3759 that is an empty UTF-16 note, which reads.
+        std::fs::write(root.join("target.md"), [0xff, 0xff]).unwrap();
         reader.update_in(visual, |v, _, cx| v.refresh_link_preparation(cx));
         visual.run_until_parked();
         reader.read_with(visual, |v, _| {

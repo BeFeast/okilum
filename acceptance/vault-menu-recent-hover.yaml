@@ -1,4 +1,4 @@
-# #3763: hovering a Recent row in the vault menu shows a card beside the menu
+# #3763: hovering a Recent row in the vault menu shows a card beside the pointer
 # with the full, untruncated title and a native preview of the note. An
 # outside-vault link shows only its row and the refusal, never its content.
 # Leaving the row hides the card; clicking the row still opens the note.
@@ -45,18 +45,18 @@ steps:
   - id: hover-long-row
     hover: [200, 111]
     wait: 1.5
-    region: [452, 60, 420, 360]
-    text_order: [Quarterly harvest, irrigation notes, reference, Prune, pear, rows]
+    region: [208, 129, 350, 360]
+    text_order: [Prune, pear, rows, Quarterly harvest, irrigation notes, reference]
   - id: hover-outside-link
     hover: [200, 139]
     wait: 1
-    region: [452, 60, 420, 360]
+    region: [208, 129, 350, 360]
     text: Linked from outside
     text_absent: [External Document, outsidequartz, irrigation notes]
   - id: leave-menu
     hover: [900, 600]
     wait: 0.6
-    region: [452, 60, 420, 360]
+    region: [208, 129, 350, 360]
     text_absent: [irrigation notes, Linked from outside, Prune]
   - id: click-long-row
     click: [200, 111]
