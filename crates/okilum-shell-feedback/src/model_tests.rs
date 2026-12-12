@@ -365,7 +365,6 @@ fn video_cap_is_pomois_90_mb_in_decimal_units() {
     assert_eq!(human_size(MAX_VIDEO), "90 MB");
     assert_eq!(human_size(95_300_000), "95.3 MB");
     assert_eq!(human_size(1_500), "2 KB");
-    assert!(super::super::video_hint().contains("up to 90 MB"));
 }
 #[test]
 fn video_files_are_checked_by_type_emptiness_and_the_exact_byte_cap() {

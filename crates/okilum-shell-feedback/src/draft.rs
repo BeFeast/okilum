@@ -6,15 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Contents {
+pub struct Contents {
     pub text: String,
     pub feature: bool,
     pub include_log: bool,
     pub video: Option<Video>,
 }
 
-pub(crate) type Saved = Draft<Contents>;
-pub(crate) type Store = Outbox;
+pub type Saved = Draft<Contents>;
+pub type Store = Outbox;
 
 fn restore_video(saved: &mut Saved) -> Result<()> {
     if let Some(video) = &mut saved.contents.video {
@@ -24,13 +24,13 @@ fn restore_video(saved: &mut Saved) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn load(directory: PathBuf) -> Result<(Store, Saved)> {
+pub fn load(directory: PathBuf) -> Result<(Store, Saved)> {
     let (store, mut saved) = Store::load(directory)?;
     restore_video(&mut saved)?;
     Ok((store, saved))
 }
 
-pub(crate) fn discover(root: &Path) -> Result<oklabs_feedback_client::Discovered<Contents>> {
+pub fn discover(root: &Path) -> Result<oklabs_feedback_client::Discovered<Contents>> {
     oklabs_feedback_client::discover(root, restore_video)
 }
 

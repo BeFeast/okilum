@@ -2,12 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 243450,
+      "max_lines": 241055,
       "measured": {
-        "lines": 243450,
-        "commit": "Reader link hover card (#3806)",
-        "date": "2026-12-11",
-        "reason": "cbe2db9b5 (#3806) was pushed straight to main with +66 lines in okilum-shell (reader_hover.rs, prepared_links.rs, reader_pane.rs, reader_window_view.rs) over the 243,390 budget, so every pre-merge failed. The card itself lives in okilum-shell-text; moving the hover wiring out is follow-up work for epic #3241."
+        "lines": 240955,
+        "commit": "Move the Feedback payload model into okilum-shell-feedback (#PRNUM)",
+        "date": "2026-12-12",
+        "lowered_from": 243450,
+        "reason": "Moved the Feedback payload, attachment and transport model, identity, drafts, video selection checks and the render-scale snapshot (2,277 lines with their tests) out of okilum-shell. Main 9effaec7c measured 243,232; this branch measures 240,955. The limit leaves 100 lines of headroom for the four PRs that were red on the budget (#3787 +5, #3788 +4, #3790 +17, #3792 +35)."
       },
       "raised": [
         {

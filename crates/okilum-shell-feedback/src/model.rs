@@ -1,7 +1,7 @@
 //! Feedback payloads and bounded public transport. No credentials or automatic retries.
 use anyhow::{ensure, Context, Result};
 use oklabs_feedback_client::{AttemptFailure, DeliveryState, Target};
-pub(super) use oklabs_feedback_client::{Kind, Receipt, MAX_IMAGE, MAX_LOG, MAX_VIDEO};
+pub use oklabs_feedback_client::{Kind, Receipt, MAX_IMAGE, MAX_LOG, MAX_VIDEO};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read, Seek, SeekFrom},
@@ -10,7 +10,7 @@ use std::{
 };
 
 #[path = "draft.rs"]
-pub(super) mod draft;
+pub mod draft;
 
 const FALLBACK_ENDPOINT: &str = "https://feedback.befeast.com/api/feedback/okilum";
 const TARGET: Target<'static> = Target {
@@ -21,7 +21,7 @@ const TARGET: Target<'static> = Target {
 /// User preferences may tighten the endpoint's ceilings, never raise them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct Limits {
+pub struct Limits {
     pub video_bytes: u64,
     pub video_seconds: Option<u64>,
     pub screenshot_bytes: u64,
@@ -231,7 +231,7 @@ fn parse_units(input: &str, unit: u64) -> Result<u64> {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct Metadata {
+pub struct Metadata {
     pub version: String,
     pub build: String,
     pub channel: String,
@@ -281,7 +281,7 @@ impl Metadata {
     }
 }
 #[derive(Clone, Debug)]
-pub(super) struct Report {
+pub struct Report {
     pub text: String,
     pub kind: Kind,
     pub meta: Metadata,
@@ -294,7 +294,7 @@ pub(super) struct Report {
 /// A user-chosen screen recording. Only the path is kept; the file is
 /// streamed from disk on Send, so a 90 MB clip never sits in memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Video {
+pub struct Video {
     pub path: std::path::PathBuf,
     pub name: String,
     pub size: u64,
@@ -304,7 +304,7 @@ pub(super) struct Video {
 }
 /// Content and filesystem identity captured at explicit selection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct VideoIdentity {
+pub struct VideoIdentity {
     digest: [u8; 32],
     modified: Option<std::time::SystemTime>,
     created: Option<std::time::SystemTime>,
@@ -401,7 +401,7 @@ impl Video {
     }
 }
 /// Decimal units, like the server limit: 90,000,000 bytes is "90 MB".
-pub(super) fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     if bytes >= 1_000_000 {
         let label = format!("{:.1}", bytes as f64 / 1_000_000.);
         format!("{} MB", label.strip_suffix(".0").unwrap_or(&label))
@@ -420,7 +420,7 @@ fn over_limit(bytes: u64) -> String {
     }
 }
 /// MIME type for a supported video extension (mp4/m4v, mov, webm).
-pub(super) fn video_mime(path: &Path) -> Option<&'static str> {
+pub fn video_mime(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
         "mp4" | "m4v" => Some("video/mp4"),
@@ -429,7 +429,7 @@ pub(super) fn video_mime(path: &Path) -> Option<&'static str> {
         _ => None,
     }
 }
-pub(super) fn video_file(path: &Path) -> Result<Video> {
+pub fn video_file(path: &Path) -> Result<Video> {
     let mime = video_mime(path).context("Choose an MP4, MOV or WebM video.")?;
     ensure!(
         std::fs::metadata(path)
@@ -458,7 +458,7 @@ pub(super) fn video_file(path: &Path) -> Result<Video> {
         identity: video_identity(&mut file)?,
     })
 }
-pub(super) fn video_file_with_limits(path: &Path, limits: Limits) -> Result<Video> {
+pub fn video_file_with_limits(path: &Path, limits: Limits) -> Result<Video> {
     limits.check_sizes(None, Some(std::fs::metadata(path)?.len()), None)?;
     let video = video_file(path)?;
     limits.check_video(&video)?;
@@ -515,14 +515,14 @@ impl Report {
     }
 }
 /// Shared abort future spans both endpoints and the entire response body.
-pub(super) type CancelSignal = futures_util::future::Shared<
+pub type CancelSignal = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<(), futures_util::future::Aborted>>,
 >;
 
-pub(super) fn send(report: Report) -> Result<Receipt> {
+pub fn send(report: Report) -> Result<Receipt> {
     send_using(&TARGET.endpoint()?, FALLBACK_ENDPOINT, &report)
 }
-pub(super) fn send_cancellable(report: Report, cancel: CancelSignal) -> Result<Receipt> {
+pub fn send_cancellable(report: Report, cancel: CancelSignal) -> Result<Receipt> {
     send_using_cancellable(
         &TARGET.endpoint()?,
         FALLBACK_ENDPOINT,
@@ -724,10 +724,10 @@ fn bounded(reader: impl Read, maximum: usize) -> Result<Vec<u8>> {
 }
 
 #[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-pub(super) fn log_tail(path: &Path) -> Result<String> {
+pub fn log_tail(path: &Path) -> Result<String> {
     log_tail_with_limit(path, MAX_LOG)
 }
-pub(super) fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
+pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
     ensure!(
         maximum > 0 && maximum <= MAX_LOG,
         "Invalid diagnostic log limit"
@@ -757,10 +757,7 @@ pub(super) fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String>
 
 /// Accept user-selected PNG/JPEG, plus the BMP representation native
 /// clipboards use. The endpoint accepts PNG, so normalize before preview/send.
-pub(super) fn image_bytes(
-    bytes: &[u8],
-    clipboard: bool,
-) -> Result<(Arc<Vec<u8>>, image::RgbaImage)> {
+pub fn image_bytes(bytes: &[u8], clipboard: bool) -> Result<(Arc<Vec<u8>>, image::RgbaImage)> {
     use image::ImageDecoder;
     let format = image::guess_format(bytes).context("Choose a PNG or JPEG screenshot.")?;
     let maximum = if clipboard && format == image::ImageFormat::Bmp {
@@ -802,7 +799,7 @@ pub(super) fn image_bytes(
     }
     Ok((Arc::new(png.into_inner()), preview))
 }
-pub(super) fn image_file(path: &Path) -> Result<(Arc<Vec<u8>>, image::RgbaImage)> {
+pub fn image_file(path: &Path) -> Result<(Arc<Vec<u8>>, image::RgbaImage)> {
     let metadata = std::fs::metadata(path)?;
     ensure!(
         metadata.is_file() && metadata.len() <= MAX_IMAGE as u64,

@@ -5,11 +5,9 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{Input, InputState, Paste, Textarea, TextareaState},
 };
-mod identity;
-mod model;
 pub(crate) mod sprint;
-mod video;
 use model::{Kind, Metadata, Receipt, Report};
+use okilum_shell_feedback::{identity, model, video};
 use oklabs_feedback_client::{AttemptFailure, DeliveryState};
 
 gpui::actions!(
@@ -30,6 +28,13 @@ struct Draft {
 impl Global for Drafts {}
 
 pub(crate) fn install(cx: &mut App) {
+    okilum_shell_feedback::hooks::install(okilum_shell_feedback::hooks::FeedbackHooks {
+        network_failure: crate::reader_diagnostics::network_failure,
+        feedback_delivery: crate::reader_diagnostics::feedback_delivery,
+        sprint_enabled: sprint::enabled,
+        sprint_context: sprint::context,
+        sprint_title: sprint::title,
+    });
     cx.set_global(Drafts::default());
     cx.bind_keys([
         #[cfg(debug_assertions)]

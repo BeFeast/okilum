@@ -204,7 +204,7 @@ const MIGRATED: &[(&str, &str, Option<&str>)] = &[
         None,
     ),
     (
-        "crates/okilum-shell/src/reader_feedback/model.rs",
+        "crates/okilum-shell-feedback/src/model.rs",
         "okilum_http::async_client(",
         None,
     ),
