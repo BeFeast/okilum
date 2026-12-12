@@ -407,6 +407,7 @@ pub(crate) mod tests {
 
     /// What the next app launch does with the saved intent: Settings
     /// reconciles the service with it.
+    #[cfg(unix)]
     pub(crate) fn launch_with(wanted: bool) -> (ServiceStatus, u8) {
         let service = enabled();
         service.status.set(Unregistered);
