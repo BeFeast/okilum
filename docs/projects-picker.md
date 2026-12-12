@@ -154,6 +154,16 @@ sends through T3 MCP. A lost response retains the original request ID, and
 only an explicit retry resubmits it. An unavailable link keeps the draft.
 When the MCP sign-in or peer link changes, the previous delivery must be
 checked in T3 before deciding how to proceed.
+**Discard** clears only the pending record: the composer keeps its draft,
+edited or not, for editing or an explicit resend, and an empty composer gets
+the discarded text back.
+
+**Create manager thread** keeps its request until a reply binds the thread.
+If the reply is lost and the sign-in or link then changes, the old request is
+never retried and no second thread is launched. The panel lists the project's
+threads (the one titled like the lost launch first) so the user can bind the
+thread T3 made, or **Forget earlier attempt**; only a later Create launches
+a new request.
 
 «Open in T3» opens the T3 desktop app with `t3code://threads/<env>/<thread>`
 (the Manager, else the newest top-level thread). The web page is only the

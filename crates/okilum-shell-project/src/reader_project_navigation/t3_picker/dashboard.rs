@@ -100,6 +100,10 @@ pub(super) struct Dashboard {
     manager_choice: bool,
     manager_binding_busy: bool,
     manager_binding_error: Option<String>,
+    /// `(entry id, launch title)` of a creation whose reply was lost before
+    /// the T3 sign-in or link changed; resolved only by an explicit bind or
+    /// forget.
+    manager_creation_retained: Option<(String, String)>,
     rules_reread_status: Option<RulesRereadStatus>,
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
