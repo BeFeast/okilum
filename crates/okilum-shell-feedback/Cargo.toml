@@ -5,9 +5,28 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# Feedback payload, attachments, bounded transport, identity, drafts and the
+# local report export below the okilum app crate (epic #3241). Never depends
+# on the app crate, `Reader` or GPUI.
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
+okilum-http = { path = "../okilum-http" }
+oklabs-feedback-client = { path = "../oklabs-feedback-client" }
+serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "net", "time", "fs", "io-util"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Transport tests check that a refused connection keeps reqwest's error.
+reqwest = { version = "0.12", default-features = false }
