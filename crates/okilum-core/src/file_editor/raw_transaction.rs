@@ -103,6 +103,7 @@ impl FileEditor {
                 base: String::from_utf8_lossy(&current).into_owned().into(),
                 text: String::from_utf8_lossy(proposed).into_owned().into(),
                 pending_input: false,
+                link: None,
             },
             directory,
             on_disk: None,
@@ -113,6 +114,8 @@ impl FileEditor {
             generation: 0,
             base_generation: 0,
             vault_symlink_read_only: false,
+            publish_path: path.clone(),
+            link: None,
             raw_transaction: Some(transaction),
         };
         editor.persist()?;

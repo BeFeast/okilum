@@ -213,9 +213,6 @@ impl Reader {
         };
         self.link_notice = unavailable_reason
             .map(UnavailableNoteLink::message)
-            .or_else(|| {
-                matches!(link, LinkKind::Inside(_)).then_some(note_symlink::INSIDE_READ_ONLY)
-            })
             .map(Into::into);
         self.pane.link_choices.clear();
         // A root publication clears history before replacing its old document;

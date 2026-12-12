@@ -1,23 +1,41 @@
 //! File symlinks inside a vault.
 //!
-//! A file symlink is a note. Its identity is the link path. Symlinked notes
-//! are read-only. Outside targets are available only through the desktop
-//! Reader's explicit-open snapshot. Directory symlinks and
-//! Windows junctions are not followed. A `.lnk` file is an ordinary file, not a
-//! symlink, and is not opened as its target.
+//! A file symlink is a note. Its identity is the link path. A target inside
+//! the vault is edited by writing that regular file, so the link itself stays
+//! a link. The edit is bound to the alias and the target file's identity for
+//! the whole save, undo, and recovery lifecycle. Outside targets are read-only.
+//! Directory symlinks and Windows junctions are not followed. A `.lnk` file is
+//! an ordinary file, not a symlink, and is not opened as its target.
 
 use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
+
+/// Alias plus the regular file a save, undo, or recovered draft must still name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPublication {
+    pub alias: String,
+    pub target: PathBuf,
+    identity: okilum_write_authority::filesystem_identity::Identity,
+}
+
+/// Bytes and identity of one inside-vault link, read from a single no-follow open.
+pub struct BoundNote {
+    pub publication: LinkPublication,
+    pub bytes: Vec<u8>,
+    pub metadata: fs::Metadata,
+    #[cfg(windows)]
+    pub file_id: crate::windows_files::Identity,
+}
 
 /// Shown when a note is a link to a file outside the vault.
 pub const OUTSIDE_UNAVAILABLE: &str = "Linked from outside this vault — unavailable";
 pub const OUTSIDE_READ_ONLY: &str = "Linked from outside this vault";
-/// Shown when an inside-vault link is opened for reading (#3732).
-pub const INSIDE_READ_ONLY: &str = "Linked note — read-only in this version";
 /// Shown when a link is dangling, looping, or not a file.
 pub const UNAVAILABLE: &str = "This linked note is unavailable.";
 
@@ -61,8 +79,11 @@ pub fn unavailable_reason(error: &anyhow::Error) -> Option<UnavailableNoteLink> 
 pub const LINK_MUTATION_REFUSED: &str = "Linked notes can't be renamed or moved in Okilum yet";
 /// Trash refuses symlinked note paths until move semantics are defined (#3732).
 pub const LINK_TRASH_REFUSED: &str = "Linked notes can't be moved to Trash in Okilum yet";
-/// User-visible write refusal at save and related entry points (#3732).
-pub const LINK_WRITE_REFUSED: &str = "Linked notes are read-only in this version";
+/// User-visible write refusal for targets outside the vault.
+pub const LINK_WRITE_REFUSED: &str = "Linked notes outside this vault are read-only";
+/// The alias no longer names the file this edit was bound to (#3738).
+pub const LINK_TARGET_CHANGED: &str =
+    "This link no longer points to the same note; your edit was not saved.";
 /// Automated view/task writes refuse symlink identity (#3729).
 pub const AGENT_LINK_WRITE_REFUSED: &str = "Writes through symlinked notes are not supported yet";
 
@@ -211,6 +232,93 @@ pub fn refuse_automated_write(vault_root: &Path, relative: &str) -> Result<()> {
         bail!(AGENT_LINK_WRITE_REFUSED);
     }
     Ok(())
+}
+
+/// Read an inside-vault file symlink without following anything beyond that
+/// one regular file. The returned identity is the target handle that matched
+/// the link, not a later reopen.
+pub fn read_bound_note(vault_root: &Path, link_path: &Path) -> Result<BoundNote> {
+    let root = crate::vault::canonical_root(vault_root)?;
+    let parent = crate::vault::canonical_root(link_path.parent().context("Missing note folder")?)?;
+    ensure!(parent.starts_with(&root), "The note is outside the vault");
+    let link = parent.join(link_path.file_name().context("Missing note filename")?);
+    let meta = fs::symlink_metadata(&link).context("The linked note is unavailable")?;
+    ensure!(meta.file_type().is_symlink(), "The note is not a link");
+    let target = match classify(&root, &link) {
+        LinkKind::Inside(target) => target,
+        LinkKind::Outside => bail!(OUTSIDE_UNAVAILABLE),
+        LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => bail!(UNAVAILABLE),
+    };
+    let relative = target
+        .strip_prefix(&root)
+        .context("The linked note is outside the vault")?;
+    ensure!(
+        !crate::vault::service_path(relative),
+        "Service files cannot be edited as notes"
+    );
+    let alias = link
+        .strip_prefix(&root)
+        .context("The link is outside the vault")?;
+    let mut target_file = open_leaf(&root, relative, false)
+        .with_context(|| format!("The linked target {}", crate::vault::display_path(&target)))?;
+    let via_link = open_leaf(&root, alias, true)?;
+    verify_link_identity(&target_file, &via_link)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = target_file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.nlink() == 1,
+            "Editing requires a regular file without symlinks or hard links"
+        );
+    }
+    let identity = okilum_write_authority::filesystem_identity::from_file(&target_file)
+        .context("The linked note has no stable file identity")?;
+    #[cfg(windows)]
+    let file_id = crate::windows_files::file_identity(&target_file)?;
+    // Keep the classified handle alive until the identity is recorded so the
+    // filesystem cannot recycle it between the link check and the binding.
+    let metadata = target_file.metadata()?;
+    let mut bytes = Vec::new();
+    target_file.read_to_end(&mut bytes)?;
+    Ok(BoundNote {
+        publication: LinkPublication {
+            alias: crate::vault::note_path(alias),
+            target,
+            identity,
+        },
+        bytes,
+        metadata,
+        #[cfg(windows)]
+        file_id,
+    })
+}
+
+/// Refuse unless `current` is still the bound alias and target file.
+pub fn ensure_publication(vault_root: &Path, expected: &LinkPublication) -> Result<()> {
+    let current = read_bound_note(vault_root, &vault_root.join(&expected.alias))?;
+    ensure!(
+        current.publication.alias == expected.alias
+            && current.publication.target == expected.target
+            && current.publication.identity == expected.identity,
+        "{LINK_TARGET_CHANGED}"
+    );
+    Ok(())
+}
+
+/// Identity of the same target path after this editor's own replace.
+/// A different path, or a link that no longer names it, is refused.
+pub fn published_identity(
+    vault_root: &Path,
+    expected: &LinkPublication,
+) -> Result<LinkPublication> {
+    let current = read_bound_note(vault_root, &vault_root.join(&expected.alias))?;
+    ensure!(
+        current.publication.alias == expected.alias
+            && current.publication.target == expected.target,
+        "{LINK_TARGET_CHANGED}"
+    );
+    Ok(current.publication)
 }
 
 /// Read only from the handle admitted by the vault-relative open.
@@ -683,7 +791,8 @@ fn verify_link_identity(expected: &fs::File, opened: &fs::File) -> std::io::Resu
     Ok(())
 }
 
-/// Path `FileEditor` may open for writing. Symlinked note paths are refused.
+/// Path a writer may open. An inside-vault file symlink is returned
+/// unfollowed; the editor binds the target instead of resolving it.
 pub fn edit_path(vault_root: &Path, path: &Path) -> Result<PathBuf> {
     let root = crate::vault::canonical_root(vault_root)?;
     let parent = crate::vault::canonical_root(path.parent().context("Missing note folder")?)?;
@@ -693,14 +802,15 @@ pub fn edit_path(vault_root: &Path, path: &Path) -> Result<PathBuf> {
     if meta.file_type().is_symlink() {
         match classify(&root, &path) {
             LinkKind::Outside => bail!(OUTSIDE_UNAVAILABLE),
-            LinkKind::Inside(_) => bail!(INSIDE_READ_ONLY),
+            LinkKind::Inside(_) => return Ok(path),
             LinkKind::Plain | LinkKind::Directory | LinkKind::Unavailable => bail!(UNAVAILABLE),
         }
     }
     Ok(path)
 }
 
-/// Vault-relative note path. Parents must be real directories. Symlink leaves refuse.
+/// Vault-relative note path. Parents must be real directories. A symlink leaf
+/// is returned unfollowed so the caller can bind it instead of resolving it.
 pub fn editable_leaf(
     root: &Path,
     relative: &str,
@@ -726,7 +836,7 @@ pub fn editable_leaf(
     path.push(leaf);
     let metadata = fs::symlink_metadata(&path).context(missing)?;
     if metadata.file_type().is_symlink() {
-        refuse_vault_symlink_write_path(&path)?;
+        return Ok(path);
     }
     ensure!(
         path.canonicalize().context(missing)? == path,
@@ -783,6 +893,7 @@ mod tests {
     use std::os::unix::fs::{symlink, symlink as symlink_dir};
     #[cfg(windows)]
     use std::os::windows::fs::{symlink_dir, symlink_file as symlink};
+    use std::path::Path;
 
     fn vault() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -837,48 +948,139 @@ mod tests {
         verify_link_identity(&expected, &opened).unwrap();
     }
 
+    fn replace_file(path: &Path, bytes: &str) {
+        fs::remove_file(path).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
     #[test]
-    fn inside_symlink_is_a_note_read_only_and_save_refuses() {
+    fn windows_symlink_bind_saves_through_the_link_and_keeps_it() {
         let root = vault();
         let real = root.path().join("Real.md");
         let body = "# Real\n\nsymlinkfox inside the vault.\n";
         fs::write(&real, body).unwrap();
-        symlink(&real, root.path().join("Linked.md")).unwrap();
-        let scanned = Vault::scan(root.path()).unwrap();
-        assert!(
-            scanned.notes.iter().any(|note| note.path == "Linked.md"),
-            "a file symlink is a note"
-        );
-        assert_eq!(scanned.read_note("Linked.md").unwrap(), body);
-        let index = tempfile::tempdir().unwrap();
-        let searcher = crate::search::Searcher::open_or_build(&scanned, index.path()).unwrap();
-        let hits = searcher.search("symlinkfox", 10).unwrap();
-        assert!(
-            hits.iter().any(|hit| hit.path == "Linked.md"),
-            "the link is searchable, hits: {hits:?}"
-        );
-        let state = tempfile::tempdir().unwrap();
         let link = root.path().join("Linked.md");
-        let Err(error) =
+        symlink(&real, &link).unwrap();
+        let scanned = Vault::scan(root.path()).unwrap();
+        assert!(scanned.notes.iter().any(|note| note.path == "Linked.md"));
+        assert_eq!(scanned.read_note("Linked.md").unwrap(), body);
+        let state = tempfile::tempdir().unwrap();
+        let mut editor =
             crate::file_editor::FileEditor::open_in_vault(root.path(), &link, state.path())
-        else {
-            panic!("owned edit must refuse a vault symlink");
-        };
-        assert!(format!("{error:#}").contains(INSIDE_READ_ONLY), "{error:#}");
-        let mut editor = crate::file_editor::FileEditor::open_deferred_in_vault(
-            root.path(),
-            &link,
-            state.path(),
-        )
-        .unwrap();
-        assert!(editor.vault_symlink_read_only());
-        let err = editor.acquire_lock().unwrap_err();
-        assert!(format!("{err:#}").contains(LINK_WRITE_REFUSED), "{err:#}");
-        assert_eq!(fs::read_to_string(&real).unwrap(), body);
+                .unwrap();
+        assert!(!editor.vault_symlink_read_only());
+        editor.set_text(format!("{body}edited\n")).unwrap();
+        assert!(matches!(
+            editor.save().unwrap(),
+            crate::file_editor::Save::Saved
+        ));
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            format!("{body}edited\n")
+        );
         assert!(fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink());
+        editor.set_text(format!("{body}second\n")).unwrap();
+        assert!(matches!(
+            editor.save().unwrap(),
+            crate::file_editor::Save::Saved
+        ));
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            format!("{body}second\n")
+        );
+        let mut copy = editor.save_copy().unwrap();
+        copy.set_text(format!("{body}worker\n")).unwrap();
+        assert!(matches!(
+            copy.save().unwrap(),
+            crate::file_editor::Save::Saved
+        ));
+        editor.saved_as(format!("{body}worker\n")).unwrap();
+        editor.set_text(format!("{body}after-worker\n")).unwrap();
+        assert!(matches!(
+            editor.save().unwrap(),
+            crate::file_editor::Save::Saved
+        ));
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            format!("{body}after-worker\n")
+        );
+    }
+
+    #[test]
+    fn windows_symlink_bind_refuses_retarget_and_identical_replacement() {
+        let root = vault();
+        let real = root.path().join("Real.md");
+        let other = root.path().join("Other.md");
+        let body = "same bytes\n";
+        fs::write(&real, body).unwrap();
+        fs::write(&other, body).unwrap();
+        let link = root.path().join("Linked.md");
+        symlink(&real, &link).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut editor =
+            crate::file_editor::FileEditor::open_in_vault(root.path(), &link, state.path())
+                .unwrap();
+        editor.set_text("draft through the link\n".into()).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        let error = editor.save().unwrap_err();
+        assert!(
+            format!("{error:#}").contains(LINK_TARGET_CHANGED),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), body);
+        assert_eq!(fs::read_to_string(&other).unwrap(), body);
+        assert_eq!(editor.text(), "draft through the link\n");
+        fs::remove_file(&link).unwrap();
+        symlink(&real, &link).unwrap();
+        replace_file(&real, body);
+        let error = editor.save().unwrap_err();
+        assert!(
+            format!("{error:#}").contains(LINK_TARGET_CHANGED),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), body);
+        assert_eq!(editor.text(), "draft through the link\n");
+    }
+
+    #[test]
+    fn windows_symlink_bind_recovery_keeps_the_alias_binding() {
+        let root = vault();
+        let real = root.path().join("Real.md");
+        let body = "original\n";
+        fs::write(&real, body).unwrap();
+        let link = root.path().join("Linked.md");
+        symlink(&real, &link).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut editor =
+            crate::file_editor::FileEditor::open_in_vault(root.path(), &link, state.path())
+                .unwrap();
+        editor.set_text("unsaved draft\n".into()).unwrap();
+        drop(editor);
+        replace_file(&real, body);
+        let error =
+            match crate::file_editor::FileEditor::open_in_vault(root.path(), &link, state.path()) {
+                Err(error) => error,
+                Ok(_) => panic!("a replaced target must not adopt the alias draft"),
+            };
+        assert!(
+            format!("{error:#}").contains(LINK_TARGET_CHANGED),
+            "{error:#}"
+        );
+        assert!(
+            crate::file_editor::FileEditor::has_unsaved_draft(&link, state.path()).unwrap(),
+            "the alias draft stays on disk"
+        );
+        let direct = crate::file_editor::FileEditor::open(&real, state.path()).unwrap();
+        assert_eq!(direct.text(), body);
+        drop(direct);
+        assert!(
+            crate::file_editor::FileEditor::has_unsaved_draft(&link, state.path()).unwrap(),
+            "opening the target must not consume the alias draft"
+        );
     }
 
     #[test]
