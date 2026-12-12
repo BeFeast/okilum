@@ -448,9 +448,10 @@ mod native_tests {
     use anyhow::Context as _;
     use std::{
         fs,
+        io::Read,
         os::unix::process::ExitStatusExt,
         path::{Path, PathBuf},
-        process::{Child, Command},
+        process::{Child, Command, Stdio},
         time::Instant,
     };
 
@@ -465,8 +466,46 @@ mod native_tests {
         child: Option<Child>,
     }
     impl Helper {
+        /// Starts a helper copy and waits until it enters user code (past dyld
+        /// launch), avoiding a race where dyld transiently maps the replaced
+        /// path during startup (#3818). Uses `/bin/bash` directly (on macOS
+        /// `/bin/sh` re-execs `/private/var/select/sh`), and both `printf` and
+        /// `read` are shell builtins so the helper keeps zero child processes
+        /// until signalled.
         fn start() -> Result<Self> {
-            Self::spawn("/bin/sleep", &["60"])
+            let root = tempfile::tempdir()?;
+            let path = root.path().join(HELPER_NAME);
+            fs::copy("/bin/bash", &path)?;
+            let child = Command::new(&path)
+                .args(["-c", "printf ready; read -r _"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut helper = Self {
+                root,
+                path,
+                child: Some(child),
+            };
+            // Bounded handshake: a helper that never prints must fail the
+            // test, not hang it. On timeout `helper` drops here, which kills
+            // the child, closes its stdout and ends the reader thread.
+            let mut stdout = helper
+                .child
+                .as_mut()
+                .unwrap()
+                .stdout
+                .take()
+                .context("helper stdout missing")?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut ready = [0u8; 5];
+                let _ = tx.send(stdout.read_exact(&mut ready).map(|()| ready));
+            });
+            let ready = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .context("helper did not report ready within 10 s")??;
+            ensure!(&ready == b"ready", "helper did not finish startup");
+            Ok(helper)
         }
         fn spawn(program: &str, args: &[&str]) -> Result<Self> {
             let root = tempfile::tempdir()?;
