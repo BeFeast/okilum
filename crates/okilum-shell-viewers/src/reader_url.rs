@@ -5,7 +5,7 @@
 //! or unavailable), and keeps access to the raw shortcut source and file info.
 //! Derived metadata and thumbnails live in the app cache directory outside the
 //! vault so they remain rebuildable from canonical `.url` files.
-use super::*;
+use crate::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -22,7 +22,7 @@ const HTML_TIMEOUT: Duration = Duration::from_secs(8);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const CACHE_VERSION: u32 = 1;
 
-pub(crate) fn eligible(rel: &str) -> bool {
+pub fn eligible(rel: &str) -> bool {
     Path::new(rel)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -112,7 +112,7 @@ pub(crate) struct CachedPreview {
 }
 
 pub(crate) fn cache_dir() -> anyhow::Result<PathBuf> {
-    Ok(crate::reader_open::cache_base()?.join("url-previews"))
+    Ok(okilum_shell_platform::reader_cache::cache_base()?.join("url-previews"))
 }
 
 pub(crate) fn cache_key(url: &str) -> String {
@@ -300,9 +300,12 @@ fn fetch_bounded(
     let mut current = start_url.clone();
     for _ in 0..=MAX_REDIRECTS {
         let addrs = validate_and_resolve(&current, policy)?;
-        let mut builder = okilum_http::per_request_builder(env!("CARGO_PKG_VERSION"), timeout)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
+        let mut builder = okilum_http::per_request_builder(
+            okilum_shell_platform::hooks::release_version(),
+            timeout,
+        )
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
         if let Some(url::Host::Domain(domain)) = current.host() {
             builder = builder.resolve_to_addrs(domain, &addrs);
         }
@@ -558,7 +561,7 @@ enum FetchState {
     Unavailable(SharedString),
 }
 
-pub(crate) struct UrlPreview {
+pub struct UrlPreview {
     path: PathBuf,
     details: String,
     raw_source: String,
@@ -576,7 +579,7 @@ pub(crate) struct UrlPreview {
 }
 
 impl UrlPreview {
-    pub(crate) fn new(path: PathBuf, details: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, details: String, cx: &mut Context<Self>) -> Self {
         Self::new_with_options(path, details, None, FetchPolicy::production(), cx)
     }
 
@@ -607,7 +610,7 @@ impl UrlPreview {
         view
     }
 
-    pub(crate) fn reload(&mut self, path: PathBuf, details: String, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, path: PathBuf, details: String, cx: &mut Context<Self>) {
         self.path = path;
         self.details = details;
         self.start_load(false, cx);
@@ -1038,7 +1041,7 @@ mod tests {
 
     #[test]
     fn fetch_caches_metadata_and_thumbnail_and_reuses_cache_on_reopen() {
-        let png = crate::note_paste::image_import::fixture_png();
+        let png = okilum_shell_platform::note_paste::image_import::fixture_png();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = server.local_addr().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1113,7 +1116,7 @@ mod tests {
         let source = "[InternetShortcut]\r\nURL=https://example.invalid/guide\r\n";
         std::fs::write(&file, source).unwrap();
 
-        let png = crate::note_paste::image_import::fixture_png();
+        let png = okilum_shell_platform::note_paste::image_import::fixture_png();
         let entry = CachedPreview {
             version: CACHE_VERSION,
             url: "https://example.invalid/guide".into(),

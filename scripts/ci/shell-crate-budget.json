@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 241055,
+      "max_lines": 238666,
       "measured": {
-        "lines": 240955,
-        "commit": "Move the Feedback payload model into okilum-shell-feedback (#3809)",
-        "date": "2026-12-12",
-        "lowered_from": 243450,
-        "reason": "Moved the Feedback payload, attachment and transport model, identity, drafts, video selection checks and the render-scale snapshot (2,277 lines with their tests) out of okilum-shell. Main 9effaec7c measured 243,232; this branch measures 240,955. The limit leaves 100 lines of headroom for the four PRs that were red on the budget (#3787 +5, #3788 +4, #3790 +17, #3792 +35)."
+        "lines": 238466,
+        "commit": "Move gpu_warmup into okilum-shell-platform and reader_url into okilum-shell-viewers (Refs #3241)",
+        "date": "2026-12-13",
+        "lowered_from": 241055,
+        "reason": "Moved the Linux GPU pipeline warm-up helper (gpu_warmup.rs + shaders, 1,293 lines) and cache_base into okilum-shell-platform, and the .url Internet Shortcut preview viewer (reader_url.rs, 1,236 lines) into okilum-shell-viewers (-2,539 net lines in okilum-shell/src). Main 942178432 measured 241,005; this branch measures 238,466. The limit leaves 200 lines of headroom for upcoming PRs."
       },
       "raised": [
         {

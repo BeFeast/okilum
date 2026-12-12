@@ -34,6 +34,7 @@ pub mod reader_status_line;
 pub mod reader_table_copy;
 #[cfg(any(target_os = "macos", all(any(test, feature = "test-support"), unix)))]
 pub mod reader_thumbnail;
+pub mod reader_url;
 pub mod reader_viewer_chrome;
 pub mod shortcut_hint;
 

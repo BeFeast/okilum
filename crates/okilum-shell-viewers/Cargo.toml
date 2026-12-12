@@ -31,11 +31,14 @@ gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 log = "0.4"
 okilum-core = { workspace = true, default-features = false }
+okilum-http = { path = "../okilum-http" }
+okilum-paste = { path = "../okilum-paste" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
 okilum-shell-platform = { path = "../okilum-shell-platform" }
 okilum-shell-text = { path = "../okilum-shell-text" }
 percent-encoding = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 resvg = "=0.45.1"
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4", "symphonia-alac"] }
 serde.workspace = true

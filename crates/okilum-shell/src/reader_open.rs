@@ -648,24 +648,12 @@ pub(crate) fn parse_args(
 /// vault opened in such an instance went to the user's shared cache, and its retention (the three
 /// most recently opened vaults) evicted caches that belong to the user's own Reader (#1129).
 pub(crate) fn cache_base() -> Result<PathBuf> {
-    cache_base_with(crate::reader_history::isolated_state_directory())
+    okilum_shell_platform::reader_cache::cache_base()
 }
 
+#[cfg(test)]
 fn cache_base_with(isolated_state: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(state) = isolated_state {
-        return Ok(state.join("cache"));
-    }
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
-    #[cfg(windows)]
-    let base = dirs::cache_dir();
-    base.filter(|p| p.is_absolute())
-        .context("No absolute application cache directory is available; supply --index-dir")
+    okilum_shell_platform::reader_cache::cache_base_with(isolated_state)
 }
 
 /// Compute without touching the filesystem; preparation validates before writes.

@@ -271,7 +271,7 @@ const MIGRATED: &[(&str, &str, Option<&str>)] = &[
         Some(".connect_timeout(TIMEOUT)"),
     ),
     (
-        "crates/okilum-shell/src/reader_url.rs",
+        "crates/okilum-shell-viewers/src/reader_url.rs",
         "okilum_http::per_request_builder(",
         Some(".connect_timeout(CONNECT_TIMEOUT)"),
     ),
