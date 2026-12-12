@@ -26,3 +26,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Transport tests check that a refused connection keeps reqwest's error.
+reqwest = { version = "0.12", default-features = false }
