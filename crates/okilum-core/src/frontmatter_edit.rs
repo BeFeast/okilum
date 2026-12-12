@@ -1227,7 +1227,7 @@ pub mod write {
     use super::{Plan, Target};
     use crate::file_editor::{FileEditor, Save};
     use crate::records::FieldSchema;
-    use anyhow::{Result, bail, ensure};
+    use anyhow::{bail, ensure, Result};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1942,12 +1942,10 @@ mod tests {
             .unwrap();
         let edited = original.replacen("status: active", "status: parked", 1);
         assert_eq!(std::fs::read_to_string(&real).unwrap(), edited);
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         receipt.undo(&root, &drafts).unwrap();
         assert_eq!(std::fs::read_to_string(&real).unwrap(), original);
 

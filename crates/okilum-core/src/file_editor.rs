@@ -9,10 +9,10 @@ mod directory;
 mod raw_transaction;
 #[cfg(unix)]
 use crate::unix_publish::flagged_rename as renameat_with;
-use anyhow::{Context, Result, bail, ensure};
-use directory::Directory;
+use anyhow::{bail, ensure, Context, Result};
 #[cfg(unix)]
 pub(crate) use directory::open_regular_at;
+use directory::Directory;
 #[cfg(unix)]
 use rustix::fs::RenameFlags;
 /// An explicit inspection token. Cleanup accepts only the exact revision shown
@@ -76,8 +76,8 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
     },
 };
 #[cfg(unix)]
@@ -365,7 +365,7 @@ impl std::error::Error for NotWritable {}
 
 #[cfg(unix)]
 pub(crate) fn check_writable_in_place(path: &Path) -> Result<()> {
-    use rustix::fs::{Access, access};
+    use rustix::fs::{access, Access};
     for target in [path, path.parent().context("Missing source folder")?] {
         access(target, Access::WRITE_OK).map_err(|errno| {
             NotWritable(std::io::Error::from_raw_os_error(errno.raw_os_error()))
@@ -540,7 +540,7 @@ impl FileEditor {
         path: &Path,
         state: &okilum_safe_write::unix_files::Directory,
     ) -> Result<Option<EditorLock>> {
-        use rustix::fs::{FlockOperation, Mode, OFlags, openat};
+        use rustix::fs::{openat, FlockOperation, Mode, OFlags};
         use std::ffi::OsStr;
 
         let key = Self::resolved_journal_key(path);
@@ -1741,7 +1741,7 @@ impl FileEditor {
     /// the captured inode permit create-only restoration after interruption.
     #[cfg(unix)]
     fn compatible_replace(&self, directory: &File, backup: &Path, history: &Path) -> Result<bool> {
-        use rustix::fs::{AtFlags, Mode, OFlags, linkat, openat, renameat};
+        use rustix::fs::{linkat, openat, renameat, AtFlags, Mode, OFlags};
         let note = self.publish_name();
         let old_name = backup.file_name().unwrap();
         let prepared = format!(".okilum-save-{}", uuid::Uuid::new_v4());
@@ -2141,16 +2141,12 @@ mod tests {
         fs::rename(&state, &moved).unwrap();
         fs::create_dir(&state).unwrap();
 
-        assert!(
-            FileEditor::claim_idle_for_archive(&note, &state)
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            FileEditor::claim_idle_for_retype(&note, &recovery)
-                .unwrap()
-                .is_none()
-        );
+        assert!(FileEditor::claim_idle_for_archive(&note, &state)
+            .unwrap()
+            .is_some());
+        assert!(FileEditor::claim_idle_for_retype(&note, &recovery)
+            .unwrap()
+            .is_none());
         assert_eq!(
             FileEditor::unsaved_draft_text(&note, &moved)
                 .unwrap()
@@ -2350,12 +2346,10 @@ mod tests {
                 .path();
             assert_eq!(fs::metadata(&archived).unwrap().ino(), original_inode);
             assert_eq!(fs::read_to_string(archived).unwrap(), "base");
-            assert!(
-                fs::read_dir(&folder)
-                    .unwrap()
-                    .flatten()
-                    .any(|e| e.file_name().to_string_lossy().starts_with(".okilum-save-"))
-            );
+            assert!(fs::read_dir(&folder)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".okilum-save-")));
             let draft: Draft = serde_json::from_slice(&fs::read(&editor.journal).unwrap()).unwrap();
             assert_eq!(draft.text, "mine");
             assert_eq!(draft.base, "base");
@@ -2868,12 +2862,10 @@ mod windows_editor_tests {
         assert!(!reopened.has_pending_revision());
         assert_eq!(reopened.text(), "proposed שלום\r\n");
         let listing = crate::source_history::list(&state, &root).unwrap();
-        assert!(
-            listing
-                .versions
-                .iter()
-                .any(|v| v.text == "base\r\n" && v.protected)
-        );
+        assert!(listing
+            .versions
+            .iter()
+            .any(|v| v.text == "base\r\n" && v.protected));
     }
     #[test]
     fn windows_editor_acknowledged_journal_keeps_a_new_disk_revision() {
@@ -2918,13 +2910,11 @@ mod windows_editor_tests {
         let recovered = FileEditor::open(&note, &state).unwrap();
         assert_eq!(recovered.text(), "my draft\r\n");
         assert!(recovered.dirty());
-        assert!(
-            crate::source_history::list(&state, &root)
-                .unwrap()
-                .versions
-                .iter()
-                .any(|v| v.text == "base\r\n" && v.protected)
-        );
+        assert!(crate::source_history::list(&state, &root)
+            .unwrap()
+            .versions
+            .iter()
+            .any(|v| v.text == "base\r\n" && v.protected));
     }
 
     #[test]
@@ -2958,19 +2948,15 @@ mod windows_editor_tests {
         assert_eq!(recovered.text(), "mine");
         assert!(recovered.dirty());
         let history = crate::source_history::list(&state, &root).unwrap();
-        assert!(
-            history
-                .versions
-                .iter()
-                .any(|v| v.text == "base" && v.protected)
-        );
-        assert!(
-            fs::read_dir(&root).unwrap().any(|e| e
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".raced"))
-        );
+        assert!(history
+            .versions
+            .iter()
+            .any(|v| v.text == "base" && v.protected));
+        assert!(fs::read_dir(&root).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".raced")));
     }
 }
 
@@ -3051,11 +3037,9 @@ mod network_save_tests {
                     })
                     .collect();
                 assert_eq!(artifacts.len(), if unknown_before_publish { 2 } else { 1 });
-                assert!(
-                    artifacts
-                        .iter()
-                        .any(|p| fs::read(p).unwrap() == b"base\r\n")
-                );
+                assert!(artifacts
+                    .iter()
+                    .any(|p| fs::read(p).unwrap() == b"base\r\n"));
                 drop(editor);
                 assert!(draft.text != draft.base);
             });
@@ -3279,11 +3263,9 @@ mod network_save_tests {
                     .unwrap();
                 assert_eq!(inspection.state(), InterruptedSaveState::SourceMissing);
                 assert_eq!(inspection.original_bytes(), before);
-                assert!(
-                    fs::read_dir(&root)
-                        .unwrap()
-                        .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"mine\r\n")
-                );
+                assert!(fs::read_dir(&root)
+                    .unwrap()
+                    .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"mine\r\n"));
                 inspection.restore_missing_source().unwrap();
                 assert_eq!(fs::read(&note).unwrap(), before);
                 drop(inspection);
@@ -3749,11 +3731,9 @@ mod persistence_order_tests {
         assert_eq!(fs::read(&path).unwrap(), "\u{feff}base\r\n".as_bytes());
         drop(older);
         drop(editor);
-        assert!(
-            !FileEditor::open(&path, &state)
-                .unwrap()
-                .has_pending_revision()
-        );
+        assert!(!FileEditor::open(&path, &state)
+            .unwrap()
+            .has_pending_revision());
     }
 
     #[test]
@@ -3964,12 +3944,10 @@ mod local_writer_review_tests {
         let hold = vault.begin_drain("promoted-root").unwrap();
         editor.queue_text("held draft".into());
         assert!(editor.save().is_err());
-        assert!(
-            okilum_write_authority::Authority::for_root(&sibling)
-                .unwrap()
-                .admit()
-                .is_err()
-        );
+        assert!(okilum_write_authority::Authority::for_root(&sibling)
+            .unwrap()
+            .admit()
+            .is_err());
         let token = hold.token().clone();
         hold.release(&token).unwrap();
         assert_eq!(editor.save().unwrap(), Save::Saved);
@@ -4126,7 +4104,7 @@ mod deferred_open_tests {
             Foundation::LocalFree,
             Security::{
                 Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+                SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
             },
         };
         fn set_dacl(path: &Path, sddl: &str) {
@@ -4229,12 +4207,10 @@ mod link_publication_tests {
         assert_eq!(fs::read_to_string(&real).unwrap(), "original\n");
         assert_eq!(fs::read_to_string(&other).unwrap(), "original\n");
         assert_eq!(editor.text(), "should not publish\n");
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]

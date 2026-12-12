@@ -3,7 +3,7 @@
 use super::{Change, Plan, Target};
 use crate::file_editor::{FileEditor, Save};
 use crate::tasks::{Index, Task};
-use anyhow::{Result, bail, ensure};
+use anyhow::{bail, ensure, Result};
 use std::path::{Path, PathBuf};
 
 /// An in-process Undo capability issued only after a successful save. The
@@ -236,16 +236,14 @@ mod tests {
         let mut fabricated = task.clone();
         fabricated.line += 1;
         assert!(apply_indexed(&root, &drafts, &index, &fabricated, Change::Checked(true)).is_err());
-        assert!(
-            apply_indexed(
-                &root,
-                &drafts,
-                &Index::default(),
-                &task,
-                Change::Checked(true)
-            )
-            .is_err()
-        );
+        assert!(apply_indexed(
+            &root,
+            &drafts,
+            &Index::default(),
+            &task,
+            Change::Checked(true)
+        )
+        .is_err());
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
         let external = text + "\r\nExternal prose\r\n";
         std::fs::write(root.join("a.md"), &external).unwrap();
@@ -329,22 +327,18 @@ mod tests {
         .unwrap();
         let changed = std::fs::read_to_string(root.join("a.md")).unwrap();
         assert_eq!(changed, text.replace("⏳ 2026-10-07", "⏳ 2026-10-09"));
-        assert!(
-            drafts
-                .join("source-history")
-                .read_dir()
-                .unwrap()
-                .next()
-                .is_some()
-        );
+        assert!(drafts
+            .join("source-history")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some());
         receipt.undo(&root, &drafts).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
         assert!(receipt.undo(&root, &drafts).is_err());
-        assert!(
-            apply(&root, &drafts, &target, Change::Checked(false))
-                .unwrap()
-                .is_none()
-        );
+        assert!(apply(&root, &drafts, &target, Change::Checked(false))
+            .unwrap()
+            .is_none());
     }
     #[test]
     fn active_editor_dirty_recovery_and_external_revision_refuse_without_overwrite() {
@@ -479,19 +473,17 @@ mod tests {
             let mut index = Index::default();
             index.replace(name, original);
             for task in index.note_tasks(name) {
-                assert!(
-                    apply_indexed(
-                        &root,
-                        &drafts,
-                        &index,
-                        &task,
-                        Change::CheckWithDone {
-                            checked: true,
-                            done,
-                        },
-                    )
-                    .is_err()
-                );
+                assert!(apply_indexed(
+                    &root,
+                    &drafts,
+                    &index,
+                    &task,
+                    Change::CheckWithDone {
+                        checked: true,
+                        done,
+                    },
+                )
+                .is_err());
             }
             assert_eq!(std::fs::read(&file).unwrap(), original.as_bytes());
         }
@@ -553,18 +545,16 @@ mod tests {
         std::fs::write(&bad_reopen_file, bad_reopen_source).unwrap();
         let bad_reopen_target =
             Target::capture("legacy-bad-reopen.md", bad_reopen_source, 1).unwrap();
-        assert!(
-            apply(
-                &root,
-                &drafts,
-                &bad_reopen_target,
-                Change::CheckWithDone {
-                    checked: false,
-                    done,
-                },
-            )
-            .is_err()
-        );
+        assert!(apply(
+            &root,
+            &drafts,
+            &bad_reopen_target,
+            Change::CheckWithDone {
+                checked: false,
+                done,
+            },
+        )
+        .is_err());
         assert_eq!(
             std::fs::read(&bad_reopen_file).unwrap(),
             bad_reopen_source.as_bytes()
@@ -606,12 +596,10 @@ mod tests {
             .unwrap();
         let edited = text.replacen("[ ]", "[x]", 1);
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), edited);
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         receipt.undo(&root, &drafts).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), text);
 

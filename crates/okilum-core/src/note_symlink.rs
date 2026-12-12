@@ -7,7 +7,7 @@
 //! Directory symlinks and Windows junctions are not followed. A `.lnk` file is
 //! an ordinary file, not a symlink, and is not opened as its target.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -545,7 +545,7 @@ fn target_revision_at(path: &Path) -> std::io::Result<TargetRevision> {
 fn target_revision(file: &fs::File) -> std::io::Result<TargetRevision> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
     };
     require_regular(file)?;
     let info = crate::windows_files::legacy_information(file)?;
@@ -684,7 +684,7 @@ fn require_regular(file: &fs::File) -> std::io::Result<()> {
 
 #[cfg(unix)]
 fn open_leaf(root: &Path, relative: &Path, follow_leaf: bool) -> std::io::Result<fs::File> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use rustix::fs::{openat, Mode, OFlags, CWD};
     let directory_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mut dir = openat(CWD, root, directory_flags, Mode::empty())?;
     for component in relative
@@ -978,12 +978,10 @@ mod tests {
             fs::read_to_string(&real).unwrap(),
             format!("{body}edited\n")
         );
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         editor.set_text(format!("{body}second\n")).unwrap();
         assert!(matches!(
             editor.save().unwrap(),
@@ -1063,14 +1061,11 @@ mod tests {
         editor.set_text("unsaved draft\n".into()).unwrap();
         drop(editor);
         replace_file(&real, body);
-        let error = match crate::file_editor::FileEditor::open_in_vault(
-            root.path(),
-            &link,
-            state.path(),
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("a replaced target must not adopt the alias draft"),
-        };
+        let error =
+            match crate::file_editor::FileEditor::open_in_vault(root.path(), &link, state.path()) {
+                Err(error) => error,
+                Ok(_) => panic!("a replaced target must not adopt the alias draft"),
+            };
         assert!(
             format!("{error:#}").contains(LINK_TARGET_CHANGED),
             "{error:#}"
@@ -1154,12 +1149,10 @@ mod tests {
             fs::read(&outside).unwrap(),
             b"outside-sentence stays put.\n"
         );
-        assert!(
-            fs::symlink_metadata(root.path().join("Outside.md"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(fs::symlink_metadata(root.path().join("Outside.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         let kept = vault_link_path(root.path(), &root.path().join("Outside.md")).unwrap();
         assert_eq!(kept.file_name().unwrap(), "Outside.md");
         assert!(kept.starts_with(root.path().canonicalize().unwrap()));
@@ -1191,12 +1184,10 @@ mod tests {
         );
         let (after_vault, after, _) =
             reconcile_parallel(root.path(), Some(&before), false, &mut |_, _| Ok(())).unwrap();
-        assert!(
-            after_vault
-                .notes
-                .iter()
-                .any(|note| note.path == "Linked.md")
-        );
+        assert!(after_vault
+            .notes
+            .iter()
+            .any(|note| note.path == "Linked.md"));
         assert_eq!(after_vault.resolve("Linked").path(), None);
         assert_eq!(after_vault.resolve("Inside alias").path(), Some("Real.md"));
         assert!(after.source("Linked.md").is_none());
@@ -1369,13 +1360,11 @@ mod tests {
         let root = vault();
         fs::write(root.path().join("First.md"), "first note\n").unwrap();
         let fifo = root.path().join("pipe");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
         symlink(&fifo, root.path().join("Linked.md")).unwrap();
         let started = std::time::Instant::now();
         reconcile_parallel(root.path(), None, true, &mut |_, _| Ok(())).unwrap();
