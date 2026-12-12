@@ -141,6 +141,8 @@ enum Event {
         index: Option<PathBuf>,
         titles: std::collections::HashMap<String, String>,
         path_moves: reader_path_moves::Plan,
+        /// Evaluated off the UI thread so ambiguous root EACCES checks never block GPUI.
+        root_unavailable: bool,
     },
     Failed(String, Option<PathBuf>),
 }
@@ -1245,6 +1247,7 @@ fn prepare_rest_with_io_and_snapshot(
         let titles = snapshot.display_titles(&vault.notes);
         drop(title_phase);
         drop(publication_pins);
+        let root_unavailable = network_root_unavailable(&published);
         return Ok(Event::Ready {
             move_snapshot: Box::new(snapshot),
             vault: published,
@@ -1254,6 +1257,7 @@ fn prepare_rest_with_io_and_snapshot(
             index: Some(base),
             titles,
             path_moves: Default::default(),
+            root_unavailable,
         });
     }
 }
@@ -3427,8 +3431,9 @@ impl Reader {
                 index,
                 titles,
                 path_moves,
+                root_unavailable,
             } => {
-                if self.loading.as_ref().unwrap().network && network_root_unavailable(&vault) {
+                if self.loading.as_ref().unwrap().network && root_unavailable {
                     let load = self.loading.as_mut().unwrap();
                     load.active = false;
                     load.network_waiting = true;
@@ -10510,7 +10515,9 @@ mod quick_view_tests {
 
     #[test]
     fn network_root_unavailable_allows_denied_child_entry_when_notes_loaded() {
-        let root = PathBuf::from("/mnt/smb-qa");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
         let mut vault = okilum_core::Vault::from_note_paths(["00-Index.md".into()]);
         vault.root = root.clone();
         vault.unreadable.push(okilum_core::vault::UnreadableEntry {
@@ -10527,21 +10534,107 @@ mod quick_view_tests {
         vault.notes.clear();
         assert!(super::network_root_unavailable(&vault));
     }
+
+    #[test]
+    fn network_root_unavailable_rejects_os_error_130_family() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("00-Index.md"), "# Index\n").unwrap();
+        let root = dir.path().to_path_buf();
+        for error in [
+            "Owner died (os error 130)",
+            "State not recoverable (os error 131)",
+            "Operation not possible due to RF-kill (os error 132)",
+            "Memory page has hardware error (os error 133)",
+        ] {
+            let mut vault = okilum_core::Vault::from_note_paths(["00-Index.md".into()]);
+            vault.root = root.clone();
+            vault.unreadable.push(okilum_core::vault::UnreadableEntry {
+                path: root.clone(),
+                operation: "enumerate entry",
+                error: error.into(),
+            });
+            assert!(
+                super::network_root_unavailable(&vault),
+                "must treat {error} as root unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn network_root_unavailable_detects_revoked_root_after_partial_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_root = dir.path().join("revoked-smb-session");
+        let mut vault = okilum_core::Vault::from_note_paths(["00-Index.md".into()]);
+        vault.root = missing_root.clone();
+        vault.unreadable.push(okilum_core::vault::UnreadableEntry {
+            path: missing_root,
+            operation: "enumerate entry",
+            error: "Permission denied (os error 13)".into(),
+        });
+        assert!(
+            super::network_root_unavailable(&vault),
+            "revoked/unreadable root must be treated as unavailable even with partial notes"
+        );
+        assert!(
+            super::network_root_unavailable_with_probe(&vault, |_| false),
+            "failed root probe must mark vault unavailable"
+        );
+        assert!(
+            !super::network_root_unavailable_with_probe(&vault, |_| true),
+            "readable root probe confirms denied child entry only"
+        );
+    }
 }
 
 fn network_root_unavailable(vault: &okilum_core::Vault) -> bool {
+    network_root_unavailable_with_probe(vault, probe_root_readable)
+}
+
+fn network_root_unavailable_with_probe(
+    vault: &okilum_core::Vault,
+    mut root_readable: impl FnMut(&Path) -> bool,
+) -> bool {
+    let mut probed: Option<bool> = None;
     vault.unreadable.iter().any(|item| {
         if item.path != vault.root {
             return false;
         }
         // Linux CIFS/SMB can report EACCES on a denied child entry under `root`
-        // with `path == root` during `enumerate entry`. When notes were still
-        // enumerated, the share itself is online and only that entry is denied.
+        // with `path == root` during `enumerate entry`. An SMB session revoked
+        // mid-readdir after some notes were collected produces the same shape,
+        // so probe `vault.root` directly before concluding the share is online.
         let child_denied_during_walk = !vault.notes.is_empty()
             && item.operation == "enumerate entry"
-            && (item.error.contains("Permission denied")
-                || item.error.contains("Access is denied")
-                || item.error.contains("os error 13"));
+            && is_permission_denied_error(&item.error)
+            && *probed.get_or_insert_with(|| root_readable(&vault.root));
         !child_denied_during_walk
     })
+}
+
+fn probe_root_readable(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.into_iter().any(|entry| entry.is_ok())
+}
+
+fn is_permission_denied_error(error: &str) -> bool {
+    error.contains("Permission denied")
+        || error.contains("Access is denied")
+        || has_exact_os_error(error, 13)
+}
+
+fn has_exact_os_error(error: &str, code: i32) -> bool {
+    let mut rest = error;
+    while let Some(index) = rest.find("os error ") {
+        rest = &rest[index + "os error ".len()..];
+        let digits_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits_len > 0 && rest[..digits_len].parse::<i32>().ok() == Some(code) {
+            return true;
+        }
+    }
+    false
 }
