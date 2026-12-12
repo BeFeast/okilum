@@ -1942,7 +1942,7 @@ impl Render for FeedbackView {
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .justify_between()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         h_flex()
@@ -1968,6 +1968,7 @@ impl Render for FeedbackView {
                     )
                     .child(
                         h_flex()
+                            .ml_auto()
                             .gap_2()
                             .child(
                                 Button::new("feedback-copy")

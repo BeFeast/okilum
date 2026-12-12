@@ -306,6 +306,33 @@ fn png() -> Vec<u8> {
     bytes.into_inner()
 }
 
+fn reveal_form_control(visual: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    let form = visual.debug_bounds("feedback-form").unwrap();
+    for _ in 0..4 {
+        let bounds = visual.debug_bounds(selector).unwrap();
+        if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
+            break;
+        }
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(form.center().x, form.top() + px(4.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            touch_phase: TouchPhase::Moved,
+            modifiers: Modifiers::default(),
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let bounds = visual.debug_bounds(selector).unwrap();
+    let viewport = visual.update(|window, _| window.viewport_size());
+    assert!(bounds.size.height > px(0.) && bounds.size.width > px(0.));
+    assert!(
+        bounds.top() >= form.top() && bounds.bottom() <= form.bottom(),
+        "{selector} must be visible in the form"
+    );
+    assert!(bounds.top() >= px(0.) && bounds.bottom() <= viewport.height);
+    bounds
+}
+
 #[gpui::test]
 fn feedback_window_pastes_text_and_image_and_remove_omits_the_attachment(cx: &mut TestAppContext) {
     with_reader(cx, |visual| {
@@ -348,7 +375,7 @@ fn feedback_window_pastes_text_and_image_and_remove_omits_the_attachment(cx: &mu
             assert!(view.report(cx).unwrap().screenshot.is_some());
             assert!(view.report(cx).unwrap().log.is_none());
         });
-        let remove = visual.debug_bounds("feedback-remove").unwrap();
+        let remove = reveal_form_control(visual, "feedback-remove");
         visual.simulate_click(remove.center(), Modifiers::default());
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -370,7 +397,7 @@ fn picker_and_native_file_drop_attach_images_and_invalid_replacement_keeps_the_p
         let reader = visual;
         let (view, mut feedback) = open_from_button(reader);
         let visual = &mut feedback;
-        let attach = visual.debug_bounds("feedback-attach").unwrap();
+        let attach = reveal_form_control(visual, "feedback-attach");
         visual.simulate_click(attach.center(), Modifiers::default());
         visual.run_until_parked();
         visual.simulate_path_prompt_response(|options| {
@@ -487,29 +514,7 @@ fn dropped_video_goes_to_the_video_slot_beside_the_screenshot_and_remove_omits_i
         // Authored identity/disclosure and both media slots can overflow the
         // normal form. Reach the real control through its scroll viewport;
         // debug bounds alone do not prove that an offscreen click can fire.
-        let form = visual.debug_bounds("feedback-form").unwrap();
-        let before = visual.debug_bounds("feedback-remove-video").unwrap();
-        diagnostic_println!("FEEDBACK_2683_REMOVE_BEFORE form={form:?} button={before:?}");
-        for _ in 0..4 {
-            let bounds = visual.debug_bounds("feedback-remove-video").unwrap();
-            if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
-                break;
-            }
-            visual.simulate_event(ScrollWheelEvent {
-                position: point(form.center().x, form.top() + px(4.)),
-                delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
-                touch_phase: TouchPhase::Moved,
-                modifiers: Modifiers::default(),
-            });
-            visual.run_until_parked();
-            visual.update(|window, cx| window.draw(cx).clear(cx));
-        }
-        let remove = visual.debug_bounds("feedback-remove-video").unwrap();
-        let viewport = visual.update(|window, _| window.viewport_size());
-        assert!(remove.size.height > px(0.) && remove.size.width > px(0.));
-        assert!(remove.top() >= form.top() && remove.bottom() <= form.bottom());
-        assert!(remove.top() >= px(0.) && remove.bottom() <= viewport.height);
-        diagnostic_println!("FEEDBACK_2683_REMOVE_VISIBLE button={remove:?}");
+        let remove = reveal_form_control(visual, "feedback-remove-video");
         visual.simulate_click(remove.center(), Modifiers::default());
         visual.run_until_parked();
         view.read_with(visual, |view, cx| {
@@ -1202,7 +1207,13 @@ fn minimum_feedback_window_keeps_actions_visible_and_submit_from_input(cx: &mut 
         feedback.run_until_parked();
         feedback.update(|window, cx| window.draw(cx).clear(cx));
         let viewport = feedback.update(|window, _| window.viewport_size());
-        for selector in ["feedback-send", "feedback-cancel"] {
+        for selector in [
+            "feedback-export-report",
+            "feedback-open-folder",
+            "feedback-copy",
+            "feedback-cancel",
+            "feedback-send",
+        ] {
             let bounds = feedback
                 .debug_bounds(selector)
                 .expect("footer action rendered");
