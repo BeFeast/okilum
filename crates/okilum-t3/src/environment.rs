@@ -95,6 +95,19 @@ impl Environment {
         Self::new(alias, parsed.as_str()).context(EXPECTED)
     }
 
+    /// Whether the origin names this machine by a loopback host. Automatic
+    /// portfolio matching trusts workspace paths only from such a server
+    /// (`docs/projects-picker-fallback.md`); a LAN address or a host name
+    /// counts as remote even when it reaches this machine.
+    pub fn is_loopback(&self) -> bool {
+        match self.origin.host() {
+            Some(Host::Domain(name)) => name == "localhost",
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+    }
+
     pub fn transport_rule(&self) -> &'static str {
         if self.origin.scheme() == "http" {
             "HTTP allowed for private, tailnet or localhost addresses"
@@ -156,6 +169,23 @@ fn private_ipv6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_hosts_are_this_machine() {
+        for (origin, local) in [
+            ("http://localhost:3773", true),
+            ("http://127.0.0.1:3773", true),
+            ("http://127.1.2.3:3773", true),
+            ("http://[::1]:3773", true),
+            ("http://10.10.0.23:23110", false),
+            ("http://192.168.1.5:3773", false),
+            ("https://t3.oklabs.uk", false),
+            ("https://localhost.example", false),
+        ] {
+            let env = Environment::new("app", origin).unwrap();
+            assert_eq!(env.is_loopback(), local, "{origin}");
+        }
+    }
 
     #[test]
     fn https_origin_is_normalised() {

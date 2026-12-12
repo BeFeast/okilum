@@ -720,9 +720,16 @@ impl Controller {
         Ok(fresh)
     }
     pub fn begin_pairing(&self, name: &str) -> Result<Snapshot> {
+        self.begin_pairing_with_lan_address(name, lan::address)
+    }
+    pub fn begin_pairing_with_lan_address(
+        &self,
+        name: &str,
+        lan_address: impl FnOnce() -> Result<IpAddr>,
+    ) -> Result<Snapshot> {
         self.check()?;
         validate_name(name)?;
-        let ip = lan::address().context("cannot select a LAN address for pairing")?;
+        let ip = lan_address().context("cannot select a LAN address for pairing")?;
         self.begin_pairing_at(name, "0.0.0.0:0".parse()?, ip)
     }
     pub fn begin_pairing_at(

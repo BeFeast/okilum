@@ -2,7 +2,9 @@
 use super::*;
 use super::{thumb_code, thumb_markdown};
 use okilum_shell_kit::reader_recent_selection as selection;
+use okilum_shell_kit::recent_hover::{self, Body, Hovered, Preview as HoverPreview, BODY_SIZE};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const MAX_CARDS: usize = 40;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -164,6 +166,7 @@ pub(crate) struct Gallery {
     generation: u64,
     theme_revision: u64,
     previews_requested: bool,
+    hovered: Entity<Hovered>,
     suspended: bool,
     requests: async_channel::Sender<Work>,
     pending: async_channel::Receiver<Work>,
@@ -181,6 +184,7 @@ impl Gallery {
     ) -> Self {
         let (requests, pending) = async_channel::bounded(1);
         let task = Self::worker(root.clone(), pending.clone(), cx);
+        let hovered = cx.new(|_| Hovered::default());
         let mut this = Self {
             root,
             selected: None,
@@ -194,6 +198,7 @@ impl Gallery {
             generation: 0,
             theme_revision: 0,
             previews_requested: false,
+            hovered,
             suspended: false,
             requests,
             pending,
@@ -220,6 +225,10 @@ impl Gallery {
         cx: &mut Context<Self>,
     ) {
         self.suspended = false;
+        self.hovered.update(cx, |hovered, cx| {
+            hovered.clear();
+            cx.notify();
+        });
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let old_visible: Vec<_> = self
@@ -248,22 +257,20 @@ impl Gallery {
         self.previews = self.entries.iter().map(|_| Preview::Loading).collect();
         while self.pending.try_recv().is_ok() {}
         self.previews_requested = reader_ui_state::recent_previews(cx);
-        if self.previews_requested {
-            let jobs: Vec<_> = self
-                .entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.path.clone(),
-                        locate(&self.root, entry),
-                        self.cache.get(&entry.path).cloned(),
-                    )
-                })
-                .collect();
-            // A single long-lived worker and a one-request mailbox coalesce refreshes.
-            // Replacing an active CPU decode would allow overlapping cancelled workers.
-            let _ = self.requests.try_send(Work { generation, jobs });
-        }
+        let jobs: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    locate(&self.root, entry),
+                    self.cache.get(&entry.path).cloned(),
+                )
+            })
+            .collect();
+        // Bounded previews for preview cards and compact hover cards (#3794).
+        // A single long-lived worker and a one-request mailbox coalesce refreshes.
+        let _ = self.requests.try_send(Work { generation, jobs });
         cx.notify();
     }
 
@@ -428,31 +435,31 @@ impl Render for Gallery {
         let palette = brand::palette(cx);
         let visible = self.visible();
         let show_previews = reader_ui_state::recent_previews(cx);
-        if show_previews {
-            for &index in &visible {
-                let key =
-                    match &self.previews[index] {
-                        Preview::Markdown(prepared) => Some(PresentationKey::Markdown(
-                            prepared.key(224, self.theme_revision, cx),
-                        )),
-                        Preview::Code(prepared) => Some(PresentationKey::Code(prepared.key(
-                            224,
-                            self.theme_revision,
-                            cx,
-                        ))),
-                        _ => None,
-                    };
-                if let Some(key) = key {
-                    let path = &self.entries[index].path;
-                    if !self
-                        .presentation_keys
-                        .get(path)
-                        .is_some_and(|(old, _)| *old == key)
-                    {
-                        self.layout_epoch = self.layout_epoch.wrapping_add(1);
-                        self.presentation_keys
-                            .insert(path.clone(), (key, self.layout_epoch));
-                    }
+        let thumb_w = if show_previews { 224 } else { BODY_SIZE.0 };
+        for &index in &visible {
+            let key = match &self.previews[index] {
+                Preview::Markdown(prepared) => Some(PresentationKey::Markdown(prepared.key(
+                    thumb_w,
+                    self.theme_revision,
+                    cx,
+                ))),
+                Preview::Code(prepared) => Some(PresentationKey::Code(prepared.key(
+                    thumb_w,
+                    self.theme_revision,
+                    cx,
+                ))),
+                _ => None,
+            };
+            if let Some(key) = key {
+                let path = &self.entries[index].path;
+                if !self
+                    .presentation_keys
+                    .get(path)
+                    .is_some_and(|(old, _)| *old == key)
+                {
+                    self.layout_epoch = self.layout_epoch.wrapping_add(1);
+                    self.presentation_keys
+                        .insert(path.clone(), (key, self.layout_epoch));
                 }
             }
         }
@@ -469,13 +476,36 @@ impl Render for Gallery {
                 .child(label)
         };
         let body: AnyElement = if !show_previews {
+            let gallery_root = self.root.clone();
+            let hovered = self.hovered.clone();
+            let gallery = cx.weak_entity();
+            let hover_body: Body = Rc::new(move |path, _, cx| {
+                let Some(gallery) = gallery.upgrade() else {
+                    return HoverPreview::Loading;
+                };
+                let view = gallery.read(cx);
+                let Some(index) = view.entries.iter().position(|entry| entry.path == path) else {
+                    return HoverPreview::Loading;
+                };
+                let key = view
+                    .presentation_keys
+                    .get(path)
+                    .map_or(index as u64, |(_, key)| *key);
+                hover_preview(&view.previews[index].clone(), key, cx)
+            });
             let render_row = |index: usize| {
                 let entry = &self.entries[index];
                 let relative = entry.path.clone();
                 let folder = folder_line(entry);
-                h_flex()
+                let vault = entry
+                    .vault_root
+                    .as_ref()
+                    .map(|root| vault_name::shown(root, cx))
+                    .unwrap_or_else(|| vault_name::shown(&gallery_root, cx));
+                let row = h_flex()
                     .id(("recent-gallery-row", index))
                     .debug_selector(move || format!("recent-gallery-row-{index}"))
+                    .relative()
                     .w_full()
                     .px_3()
                     .py_1p5()
@@ -535,8 +565,16 @@ impl Render for Gallery {
                             this.selected = Some(relative.clone());
                             this.accept(cx);
                         }
-                    }))
-                    .map(|row| draft_menu(row, entry, cx))
+                    }));
+                let row = recent_hover::cached_row(
+                    row,
+                    entry.clone(),
+                    vault.into(),
+                    hovered.clone(),
+                    hover_body.clone(),
+                    cx,
+                );
+                draft_menu(row, entry, cx)
             };
             let mut list = v_flex()
                 .id("recent-gallery-list")
@@ -548,7 +586,7 @@ impl Render for Gallery {
             if !drafts.is_empty() {
                 list = list
                     .child(section_heading("recent-gallery-section-drafts", "Drafts"))
-                    .children(drafts.iter().copied().map(&render_row));
+                    .children(drafts.iter().copied().map(render_row));
             }
             if !files.is_empty() {
                 if !drafts.is_empty() {
@@ -556,7 +594,7 @@ impl Render for Gallery {
                         section_heading("recent-gallery-section-files", "Opened files").pt_2(),
                     );
                 }
-                list = list.children(files.iter().copied().map(&render_row));
+                list = list.children(files.iter().copied().map(render_row));
             }
             list.into_any_element()
         } else {
@@ -730,8 +768,19 @@ fn folder_line(entry: &reader_title_nav::Entry) -> String {
     }
 }
 
+pub(crate) fn hover_preview(preview: &Preview, key: u64, cx: &mut App) -> HoverPreview {
+    let source = match preview {
+        Preview::Loading => return HoverPreview::Loading,
+        Preview::Unavailable(reason) => return HoverPreview::Unavailable(reason.clone().into()),
+        Preview::Code(_) => return HoverPreview::Unavailable("Text file".into()),
+        Preview::Markdown(md) => md.source_url.clone(),
+        Preview::Image(_) => None,
+    };
+    HoverPreview::Ready(thumbnail(preview, key, BODY_SIZE, cx), source)
+}
+
 /// Native thumbnail of a loaded preview; empty while loading or unavailable.
-pub(crate) fn thumbnail(preview: &Preview, key: u64, size: (u32, u32), cx: &mut App) -> AnyElement {
+fn thumbnail(preview: &Preview, key: u64, size: (u32, u32), cx: &mut App) -> AnyElement {
     match preview {
         Preview::Image(image) => img(image.clone())
             .size_full()
@@ -789,6 +838,8 @@ fn load_cached(root: &Path, relative: &str, cached: Option<Cached>) -> anyhow::R
             pixel.swap(0, 2);
         }
         Preview::Image(Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
+    } else if let Some(poster) = reader_media::preview_frame(root, relative) {
+        Preview::Image(poster?)
     } else if extension == "md" {
         Preview::Markdown(thumb_markdown::load(root, relative)?)
     } else if reader_code_file::eligible(relative) || matches!(extension.as_str(), "txt" | "log") {

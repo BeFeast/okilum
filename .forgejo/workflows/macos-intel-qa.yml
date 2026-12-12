@@ -67,4 +67,4 @@ jobs:
             ${{ runner.temp }}/intel-qa-${{ github.run_number }}/*.zip
             ${{ runner.temp }}/intel-qa-${{ github.run_number }}/metrics.txt
             ${{ runner.temp }}/intel-qa-${{ github.run_number }}/compiler.log
-          retention-days: 14
+          retention-days: 3

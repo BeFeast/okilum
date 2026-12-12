@@ -1,0 +1,68 @@
+# #3801: Feedback supports up to 6 images, each with its own preview and remove;
+# drafts with images survive a restart; sending uploads the labelled composite PNG.
+note: |
+  # Feedback multi-images
+
+  Visible text for the acceptance Reader.
+appearance: light
+rig:
+  persistent_pointer: true
+region: [300, 90, 800, 540]
+ready_text: Feedback multi-images
+feedback_intake:
+  attach_images:
+    - color: [220, 40, 40]
+      size: [160, 120]
+    - color: [40, 200, 60]
+      size: [160, 120]
+    - color: [40, 90, 220]
+      size: [160, 120]
+state_files:
+  - path: reader-diagnostic.log
+    text: |
+      {"time":1,"phase":"verify","details":{"message":"synthetic diagnostic tail"}}
+steps:
+  - id: open-feedback
+    wait: 2.5
+    text: [Attach screenshot, all attached images, '3/6']
+    region: [180, 60, 600, 700]
+  - id: describe-report
+    click: [420, 280]
+    type: 'Multi-image draft survives restart'
+    wait: 1
+  - id: restart-app
+    restart: true
+    wait: 2.5
+    text: Reopen saved draft
+    region: [180, 60, 600, 700]
+  - id: reopen-saved-draft
+    click_word: Reopen
+    click_region: [180, 60, 600, 260]
+    wait: 1.5
+    text: [Multi-image draft survives restart]
+    region: [180, 60, 600, 700]
+  - id: scroll-to-images
+    scroll: [450, 400, 220]
+    wait: 0.6
+    text: ['3/6', '#2', Upload preview]
+    region: [180, 60, 600, 700]
+  - id: remove-second-image
+    click_word: '#2'
+    click_region: [180, 200, 600, 500]
+    wait: 1
+    text: ['2/6']
+    text_absent: '#3'
+    region: [180, 60, 600, 700]
+  - id: send-to-intake
+    click: [715, 704]
+    wait: 2
+    text: Thank you
+    region: [180, 60, 600, 700]
+    feedback_intake_check:
+      text_contains: Multi-image draft survives restart
+      screenshot_present: true
+      screenshot_has_colors:
+        - [220, 40, 40]
+        - [40, 90, 220]
+      screenshot_absent_colors:
+        - [40, 200, 60]

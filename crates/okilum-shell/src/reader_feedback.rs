@@ -5,15 +5,26 @@ use gpui_component::{
     checkbox::Checkbox,
     input::{Input, InputState, Paste, Textarea, TextareaState},
 };
-mod identity;
-mod model;
 pub(crate) mod sprint;
-mod video;
-use model::{Kind, Metadata, Receipt, Report};
+#[cfg(test)]
+use model::video_hint;
+use model::{
+    placeholder, report_text, screenshot_hint, video_hint_for, Kind, Metadata, Receipt, Report,
+};
+use okilum_shell_feedback::{identity, images, model, video};
+use okilum_shell_kit::{
+    feedback_images::FeedbackImageStrip, feedback_live_logs::FeedbackLiveLogsView,
+};
+use oklabs_feedback_client::{AttemptFailure, DeliveryState};
 
 gpui::actions!(
     okilum_feedback,
-    [SendFeedback, CloseFeedback, SendSprintReport]
+    [
+        SendFeedback,
+        CloseFeedback,
+        SendSprintReport,
+        ExportFeedbackReport
+    ]
 );
 #[derive(Default)]
 struct Drafts(std::collections::HashMap<WindowId, Draft>);
@@ -24,8 +35,21 @@ struct Draft {
 impl Global for Drafts {}
 
 pub(crate) fn install(cx: &mut App) {
+    okilum_shell_feedback::hooks::install(okilum_shell_feedback::hooks::FeedbackHooks {
+        network_failure: crate::reader_diagnostics::network_failure,
+        feedback_delivery: crate::reader_diagnostics::feedback_delivery,
+        sprint_enabled: sprint::enabled,
+        sprint_context: sprint::context,
+        sprint_title: sprint::title,
+    });
     cx.set_global(Drafts::default());
     cx.bind_keys([
+        #[cfg(debug_assertions)]
+        KeyBinding::new(
+            "secondary-shift-e",
+            ExportFeedbackReport,
+            Some("OkilumFeedback"),
+        ),
         KeyBinding::new("secondary-v", Paste, Some("OkilumFeedback")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("shift-insert", Paste, Some("OkilumFeedback")),
@@ -51,6 +75,30 @@ pub(crate) fn install(cx: &mut App) {
             let _ = handle.update(cx, |_, window, cx| show(window, cx));
         });
     });
+    #[cfg(debug_assertions)]
+    if std::env::var_os("OKILUM_VERIFY_OPEN_FEEDBACK").is_some() {
+        cx.spawn(async move |cx| {
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let opened = cx.update(|cx| {
+                    let Some(handle) = cx.active_window() else {
+                        return false;
+                    };
+                    handle
+                        .update(cx, |_, window, cx| {
+                            show(window, cx);
+                        })
+                        .is_ok()
+                });
+                if opened {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 }
 pub(crate) fn button(cx: &App) -> impl IntoElement {
     reader_icon_button(
@@ -123,27 +171,6 @@ fn native_backing_scale(window: &Window) -> Option<f32> {
 fn show(window: &mut Window, cx: &mut App) {
     show_mode(window, cx, false);
 }
-/// What a Sprint report says when the tester typed nothing (#1597). It used to be
-/// the field's starting value, with the caret before it, so typing produced
-/// "ываыSprint test report". Now it is the placeholder and the sent fallback.
-const SPRINT_REPORT_TEXT: &str = "Sprint test report";
-
-fn placeholder(sprint: bool) -> &'static str {
-    if sprint {
-        SPRINT_REPORT_TEXT
-    } else {
-        "What happened, or what would you like to see?"
-    }
-}
-
-/// Empty feedback is valid; Sprint builds retain their one-click default line.
-fn report_text(value: &str, sprint: bool) -> String {
-    if value.trim().is_empty() && sprint {
-        SPRINT_REPORT_TEXT.to_string()
-    } else {
-        value.to_string()
-    }
-}
 
 fn show_mode(window: &mut Window, cx: &mut App, send_immediately: bool) {
     cx.default_global::<Drafts>();
@@ -205,7 +232,7 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         .find(|handle| handle.window_id() == owner);
     let options = reader_owned_windows::options(
         owner_window,
-        size(px(560.), px(700.)),
+        size(px(980.), px(700.)),
         size(px(400.), px(360.)),
         cx,
     );
@@ -221,6 +248,13 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         } else {
             cx.new(|cx| FeedbackView::new(meta, window, cx))
         };
+        let paths: Vec<_> = okilum_shell_feedback::verify_attachment_paths()
+            .into_iter()
+            .filter(|path| path.is_file())
+            .collect();
+        if !paths.is_empty() {
+            view.update(cx, |view, cx| view.attach_paths(&paths, cx));
+        }
         view.update(cx, |view, _| {
             view.visible = true;
             view.capture_target = owner_window;
@@ -335,24 +369,10 @@ impl Render for FeedbackWindow {
             .child(div().flex_1().min_h_0().p_5().child(self.view.clone()))
     }
 }
-/// The video slot's hint; the size is the client cap (pomoi's limit).
-#[cfg_attr(not(test), allow(dead_code, reason = "exercised only by tests"))]
-fn video_hint() -> String {
-    video_hint_for(model::Limits::default())
-}
-fn video_hint_for(limits: model::Limits) -> String {
-    format!(
-        "Video: MP4, MOV or WebM up to {}. Drop it here or use Attach video…",
-        model::human_size(limits.video_bytes)
-    )
-}
-fn screenshot_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Screenshot a window: ⇧⌘4, then Space. Paste or drop the image here."
-    } else if cfg!(windows) {
-        "Capture Okilum window attaches only this app's window. Or press Win+Shift+S, then paste or drop the image here."
-    } else {
-        "GNOME screenshot: PrtSc. Paste or drop the image here."
+fn open_logs_folder_for(log_path: Option<&Path>, window: &mut Window, cx: &mut App) {
+    match okilum_shell_feedback::live_logs::ensure_logs_dir(log_path) {
+        Ok(dir) => reader_files::reveal(&dir, window, cx),
+        Err(error) => reader_toast::error(format!("{error:#}"), window, cx),
     }
 }
 
@@ -403,10 +423,6 @@ enum SendState {
     Failed(String),
     Sent(Receipt),
 }
-struct Attachment {
-    png: Arc<Vec<u8>>,
-    preview: Arc<RenderImage>,
-}
 enum ImageInput {
     File(PathBuf),
     Clipboard(Vec<u8>),
@@ -428,7 +444,7 @@ struct FeedbackView {
     meta: Metadata,
     kind: Kind,
     visible: bool,
-    image: Option<Attachment>,
+    images: FeedbackImageStrip,
     image_error: Option<String>,
     /// What a paste did to the attachments, e.g. replaced the screenshot.
     image_note: Option<String>,
@@ -441,7 +457,10 @@ struct FeedbackView {
     video_error: Option<String>,
     include_log: bool,
     log_path: Option<PathBuf>,
+    live_logs: Entity<FeedbackLiveLogsView>,
+    _live_logs: Subscription,
     state: SendState,
+    delivery: DeliveryState,
     sender: Sender,
     _send: Option<Task<()>>,
     send_abort: Option<futures_util::future::AbortHandle>,
@@ -458,6 +477,8 @@ struct FeedbackView {
     limits_error: Option<String>,
     limit_inputs: Option<[Entity<InputState>; 6]>,
     preflight_error: Option<String>,
+    export_error: Option<String>,
+    export_note: Option<String>,
     sender_limits: Arc<std::sync::Mutex<model::Limits>>,
     _text: Subscription,
     _draft_checkpoint: Option<Task<()>>,
@@ -552,6 +573,18 @@ impl FeedbackView {
                 })
             })
             .collect();
+        let folder_log_path = log_path.clone();
+        let live_logs = cx.new(|cx| {
+            FeedbackLiveLogsView::new(
+                log_path.clone(),
+                limits.log_bytes as usize,
+                std::rc::Rc::new(move |window, cx| {
+                    open_logs_folder_for(folder_log_path.as_deref(), window, cx);
+                }),
+                cx,
+            )
+        });
+        let live_logs_subscription = cx.observe(&live_logs, |_, _, cx| cx.notify());
         Self {
             text,
             reporter,
@@ -562,7 +595,7 @@ impl FeedbackView {
             meta,
             kind: Kind::Bug,
             visible: false,
-            image: None,
+            images: FeedbackImageStrip::default(),
             image_error: None,
             image_note: None,
             attaching: false,
@@ -572,7 +605,10 @@ impl FeedbackView {
             video_error: None,
             include_log: true,
             log_path,
+            live_logs,
+            _live_logs: live_logs_subscription,
             state: SendState::Compose,
+            delivery: DeliveryState::Draft,
             sender: Arc::new(move |report| {
                 let report = sprint::enrich(report, sprint_log.as_deref())?;
                 sending_limits
@@ -603,6 +639,8 @@ impl FeedbackView {
             limits_error,
             limit_inputs: None,
             preflight_error: None,
+            export_error: None,
+            export_note: None,
             sender_limits,
             _text: subscription,
             _draft_checkpoint: None,
@@ -640,7 +678,9 @@ impl FeedbackView {
             }
         }
         if self.draft_store.is_none() {
-            if self.text.read(cx).value().is_empty() && self.image.is_none() && self.video.is_none()
+            if self.text.read(cx).value().is_empty()
+                && self.images.is_empty()
+                && self.video.is_none()
             {
                 return true;
             }
@@ -665,16 +705,28 @@ impl FeedbackView {
         };
         let saved = model::draft::Saved {
             version: 1,
-            text: self.text.read(cx).value().to_string(),
-            feature: self.kind == Kind::Feature,
-            include_log: self.include_log,
-            video: self.video.clone(),
+            contents: model::draft::Contents {
+                text: self.text.read(cx).value().to_string(),
+                feature: self.kind == Kind::Feature,
+                include_log: self.include_log,
+                video: self.video.clone(),
+                images: Vec::new(),
+            },
             screenshot: self.unavailable_screenshot.clone(),
             status,
             sent: matches!(self.state, SendState::Sent(_)),
+            delivery: self.delivery,
         };
-        let screenshot = self.image.as_ref().map(|image| image.png.as_slice());
-        match self.draft_store.as_mut().unwrap().save(saved, screenshot) {
+        let composed = self.images.upload_png();
+        let store = self.draft_store.as_mut().unwrap();
+        let result = model::draft::save_with_images(
+            store,
+            saved,
+            &self.images.png_slices(),
+            composed.as_deref().map(Vec::as_slice),
+            matches!(self.state, SendState::Sending),
+        );
+        match result {
             Ok(()) => {
                 self.persistence_error = None;
                 true
@@ -699,7 +751,7 @@ impl FeedbackView {
             cx.notify();
             return;
         }
-        match model::draft::Store::load(previous.directory) {
+        match model::draft::load(previous.directory) {
             Ok(loaded) => {
                 let index = self.saved_drafts.len();
                 self.saved_drafts.push(loaded);
@@ -715,7 +767,9 @@ impl FeedbackView {
         if self.busy() || self.attaching || index >= self.saved_drafts.len() {
             return;
         }
-        if (!self.text.read(cx).value().is_empty() || self.image.is_some() || self.video.is_some())
+        if (!self.text.read(cx).value().is_empty()
+            || !self.images.is_empty()
+            || self.video.is_some())
             && !self.checkpoint(cx)
         {
             cx.notify();
@@ -741,7 +795,7 @@ impl FeedbackView {
         self._draft_checkpoint = None;
         let (store, _) = self.saved_drafts.remove(index);
         // Re-read the committed revision at the explicit selection boundary.
-        let (store, saved) = match model::draft::Store::load(store.directory.clone()) {
+        let (store, saved) = match model::draft::load(store.directory.clone()) {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.persistence_error = Some(format!("Couldn't reopen Feedback draft: {error}"));
@@ -754,28 +808,25 @@ impl FeedbackView {
             cx.notify();
             return;
         }
-        let image = store.screenshot(&saved).and_then(|bytes| {
-            bytes
-                .map(|bytes| {
-                    let preview = image::load_from_memory(&bytes)?.into_rgba8();
-                    Ok(Attachment {
-                        png: Arc::new(bytes),
-                        preview: Arc::new(RenderImage::new(vec![image::Frame::new(preview)])),
-                    })
-                })
-                .transpose()
-        });
-        self.image = None;
+        self.images.clear();
         self.unavailable_screenshot = None;
         self.image_error = None;
-        match image {
-            Ok(image) => self.image = image,
+        match FeedbackImageStrip::restore_from_draft(
+            &store,
+            &saved,
+            self.limits.screenshot_bytes as usize,
+        ) {
+            Ok(strip) => self.images = strip,
             Err(error) => {
-                self.unavailable_screenshot = saved.screenshot.clone();
-                self.image_error = Some(format!("Couldn't restore the selected screenshot: {error}. Remove it or attach it again."));
+                self.unavailable_screenshot = Some(error.filename);
+                self.image_error = Some(format!(
+                    "Couldn't restore the selected screenshot: {}. Remove it or attach it again.",
+                    error.message
+                ));
             }
         }
-        self.video = saved.video;
+        self.delivery = saved.delivery;
+        self.video = saved.contents.video;
         self.video_needs_reselect = self.video.as_ref().is_some_and(|video| {
             model::video_file(&video.path).map_or(true, |current| current != *video)
         });
@@ -786,12 +837,12 @@ impl FeedbackView {
             .filter(|_| !self.video_needs_reselect)
             .and_then(|video| self.limits.check_video(video).err())
             .map(|error| format!("{error:#}"));
-        self.kind = if saved.feature {
+        self.kind = if saved.contents.feature {
             Kind::Feature
         } else {
             Kind::Bug
         };
-        self.include_log = saved.include_log;
+        self.include_log = saved.contents.include_log;
         self.image_note = None;
         self.state = SendState::Failed(format!(
             "Reopened saved draft. {} Review the attachments and explicitly choose Retry.",
@@ -799,8 +850,9 @@ impl FeedbackView {
         ));
         self.draft_store = Some(store);
         self.persistence_error = None;
-        self.text
-            .update(cx, |text, cx| text.set_value(saved.text, window, cx));
+        self.text.update(cx, |text, cx| {
+            text.set_value(saved.contents.text, window, cx)
+        });
         cx.notify();
     }
     fn remount(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -891,6 +943,9 @@ impl FeedbackView {
         match result {
             Ok(limits) => {
                 self.limits = limits;
+                self.live_logs.update(cx, |logs, cx| {
+                    logs.set_max_bytes(limits.log_bytes as usize, cx)
+                });
                 *self.sender_limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
                 self.limits_error = None;
                 self.preflight_error = self
@@ -918,7 +973,7 @@ impl FeedbackView {
         }
         self.limits
             .check_sizes(
-                self.image.as_ref().map(|image| image.png.len() as u64),
+                self.images.upload_bytes_len(),
                 self.video.as_ref().map(|video| video.size),
                 self.include_log.then_some(0),
             )
@@ -934,7 +989,7 @@ impl FeedbackView {
                 install_id: self.identity.install_id,
                 reporter_name: self.reporter.read(cx).value().trim().to_owned(),
             },
-            screenshot: self.image.as_ref().map(|image| image.png.clone()),
+            screenshot: self.images.upload_png(),
             log: None,
             video: self.video.clone(),
         }
@@ -1045,6 +1100,11 @@ impl FeedbackView {
                     this.video_needs_reselect = selection_error.is_some();
                     this.video_error = selection_error;
                 }
+                this.delivery = result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<AttemptFailure>())
+                    .map_or(DeliveryState::Draft, |failure| failure.delivery_state());
                 this.state = match result {
                     Ok(receipt) => SendState::Sent(receipt),
                     Err(error) => SendState::Failed(error.to_string()),
@@ -1063,6 +1123,94 @@ impl FeedbackView {
         // Send cannot race an old upload or consume its completion.
         cx.notify();
     }
+    fn open_feedback_folder(&self, window: &mut Window, cx: &mut App) {
+        let root = match reader_layout::config_base()
+            .ok_or_else(|| anyhow::anyhow!("Feedback folder unavailable"))
+            .and_then(|base| okilum_shell_feedback::ensure_feedback_root(&base))
+        {
+            Ok(root) => root,
+            Err(error) => {
+                reader_toast::error(format!("{error:#}"), window, cx);
+                return;
+            }
+        };
+        reader_files::reveal(&root, window, cx);
+    }
+    fn export_report(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.export_error = None;
+        self.export_note = None;
+        let base = match reader_layout::config_base() {
+            Some(base) => base,
+            None => {
+                self.export_error =
+                    Some("Feedback export is unavailable. Check the app data directory.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let mut report = match self.report(cx) {
+            Ok(report) => report,
+            Err(error) => {
+                self.export_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if report.log.is_some() {
+            report = match sprint::enrich(report, self.log_path.as_deref()) {
+                Ok(report) => report,
+                Err(error) => {
+                    self.export_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+        }
+        let input = okilum_shell_feedback::BundleInput {
+            description: report.text,
+            kind: report.kind.wire(),
+            metadata: match serde_json::to_value(&report.meta) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.export_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            },
+            screenshot: report
+                .screenshot
+                .as_ref()
+                .map(|bytes| bytes.as_ref().clone()),
+            video_source: report.video.as_ref().map(|video| video.path.clone()),
+            video_name: report.video.as_ref().map(|video| video.name.clone()),
+            diagnostics_text: report.log,
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    okilum_shell_feedback::write_bundle(&base, &input).and_then(|result| {
+                        okilum_shell_feedback::write_verify_manifest(&result).map(|()| result)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(result) => {
+                        this.export_note = Some(okilum_shell_feedback::export_note(&result))
+                    }
+                    Err(error) => {
+                        this.export_error = Some(format!("Couldn't export the report: {error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn copy(&mut self, cx: &mut Context<Self>) {
         match self.report(cx) {
             Ok(report) => cx.write_to_clipboard(ClipboardItem::new_string(report.copy_text())),
@@ -1079,49 +1227,92 @@ impl FeedbackView {
         }
     }
     fn image_input(&mut self, input: ImageInput, cx: &mut Context<Self>) {
-        if self.busy() {
+        self.add_images(vec![input], cx);
+    }
+    fn add_images(&mut self, inputs: Vec<ImageInput>, cx: &mut Context<Self>) {
+        if self.busy() || inputs.is_empty() {
             return;
         }
+        if inputs.len() > self.images.remaining() {
+            self.image_error = Some(format!(
+                "A report can include at most {} images. Remove one before adding another.",
+                images::MAX_IMAGES
+            ));
+            cx.notify();
+            return;
+        }
+        let limits = self.limits;
+        let existing = self.images.attached_snapshot();
+        self.run_image_task(
+            move || {
+                let raw = inputs
+                    .into_iter()
+                    .map(|input| match input {
+                        ImageInput::File(path) => Ok(images::RawImageInput::File(path)),
+                        ImageInput::Clipboard(bytes) => Ok(images::RawImageInput::Bytes {
+                            bytes,
+                            clipboard: true,
+                        }),
+                        ImageInput::Pasted(image) => {
+                            crate::note_paste::attachments::normalize(&image)
+                                .map(|(bytes, _)| images::RawImageInput::Bytes {
+                                    bytes,
+                                    clipboard: true,
+                                })
+                                .map_err(|_| anyhow::anyhow!("Choose a PNG or JPEG screenshot."))
+                        }
+                        #[cfg(windows)]
+                        ImageInput::Captured(captured) => crate::own_window_capture::png(captured)
+                            .map(|bytes| images::RawImageInput::Bytes {
+                                bytes,
+                                clipboard: false,
+                            }),
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                images::append_and_compose(existing, raw, limits)
+            },
+            cx,
+        );
+    }
+    fn remove_image_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.busy() || index >= self.images.len() {
+            return;
+        }
+        if self.images.len() == 1 {
+            self.remove_image(cx);
+            return;
+        }
+        self.image_note = None;
+        let existing = self.images.attached_snapshot();
+        let cap = self.limits.screenshot_bytes as usize;
+        self.run_image_task(
+            move || images::remove_and_recompose(existing, index, cap),
+            cx,
+        );
+    }
+    fn run_image_task(
+        &mut self,
+        work: impl FnOnce() -> anyhow::Result<(Vec<images::AttachedImage>, Option<images::ComposedUpload>)>
+            + Send
+            + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.image_generation += 1;
         let generation = self.image_generation;
         self.attaching = true;
         self.image_error = None;
         self.preflight_error = None;
-        let limits = self.limits;
         self._image = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let image = match input {
-                        ImageInput::File(path) => model::image_file(&path),
-                        ImageInput::Clipboard(bytes) => model::image_bytes(&bytes, true),
-                        ImageInput::Pasted(image) => {
-                            match crate::note_paste::attachments::normalize(&image) {
-                                Ok((bytes, _)) => model::image_bytes(&bytes, true),
-                                Err(_) => Err(anyhow::anyhow!("Choose a PNG or JPEG screenshot.")),
-                            }
-                        }
-                        #[cfg(windows)]
-                        ImageInput::Captured(captured) => {
-                            model::image_bytes(&crate::own_window_capture::png(captured)?, false)
-                        }
-                    }?;
-                    limits.check_sizes(Some(image.0.len() as u64), None, None)?;
-                    Ok::<_, anyhow::Error>(image)
-                })
-                .await;
+            let result = cx.background_executor().spawn(async move { work() }).await;
             let _ = this.update(cx, |this, cx| {
                 if generation != this.image_generation {
                     return;
                 }
                 this.attaching = false;
                 match result {
-                    Ok((png, preview)) => {
+                    Ok((attached, composed)) => {
                         this.unavailable_screenshot = None;
-                        this.image = Some(Attachment {
-                            png,
-                            preview: Arc::new(RenderImage::new(vec![image::Frame::new(preview)])),
-                        })
+                        this.images = FeedbackImageStrip::from_parts(attached, composed);
                     }
                     Err(error) => this.image_error = Some(error.to_string()),
                 }
@@ -1135,7 +1326,7 @@ impl FeedbackView {
         self.image_generation += 1;
         self._image = None;
         self.attaching = false;
-        self.image = None;
+        self.images.clear();
         self.unavailable_screenshot = None;
         self.image_error = None;
         self.image_note = None;
@@ -1143,9 +1334,9 @@ impl FeedbackView {
         self.checkpoint(cx);
         cx.notify();
     }
-    /// Attaches the owner window's pixels as the screenshot (#1502). Only that
+    /// Attaches the owner window's pixels as a screenshot (#1502). Only that
     /// Okilum window is read, never the desktop; the user still previews,
-    /// removes or replaces it and sends explicitly.
+    /// removes or sends explicitly.
     #[cfg(windows)]
     fn capture_owner(&mut self, cx: &mut Context<Self>) {
         use crate::own_window_capture::{capture, Failure};
@@ -1158,12 +1349,10 @@ impl FeedbackView {
             .unwrap_or(Err(Failure::NotOwn));
         match result {
             Ok(captured) => {
-                self.image_note = Some(if self.image.is_some() || self.attaching {
-                    "Replaced the screenshot with a capture of the Okilum window.".into()
-                } else {
+                self.image_note = Some(
                     "Attached a capture of the Okilum window; nothing else on the screen is included."
-                        .into()
-                });
+                        .into(),
+                );
                 self.image_input(ImageInput::Captured(captured), cx);
             }
             Err(failure) => {
@@ -1173,14 +1362,8 @@ impl FeedbackView {
             }
         }
     }
-    /// Says so when a paste replaces the screenshot: a report takes one.
-    fn note_replacement(&mut self) {
-        self.image_note = if self.image.is_some() || self.attaching {
-            Some("Replaced the screenshot with the pasted image: a report takes one.".into())
-        } else {
-            // Pasted media is attached, never typed in as a path (#1609).
-            Some("Attached the pasted image as the screenshot.".into())
-        };
+    fn note_added(&mut self) {
+        self.image_note = Some("Attached the pasted image.".into());
     }
     /// Captures an explicit video selection and its identity. A rejected
     /// replacement keeps the previous selection; transport verifies it again.
@@ -1212,17 +1395,19 @@ impl FeedbackView {
         cx.notify();
     }
     /// Routes dropped or pasted files: videos (mp4/mov/webm) to the video
-    /// slot, anything else to the screenshot slot. At most one of each.
+    /// slot, anything else to the image strip (up to 6 images, 1 video).
     fn attach_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
-        let (videos, images): (Vec<_>, Vec<_>) = paths
+        let (videos, imgs): (Vec<_>, Vec<_>) = paths
             .iter()
             .partition(|path| model::video_mime(path).is_some());
-        if paths.is_empty() || videos.len() > 1 || images.len() > 1 {
-            self.image_error =
-                Some("Attach one screenshot and at most one video at a time.".into());
+        if paths.is_empty() || videos.len() > 1 || imgs.len() > images::MAX_IMAGES {
+            self.image_error = Some(format!(
+                "Attach up to {} images and at most one video.",
+                images::MAX_IMAGES
+            ));
             cx.notify();
             return;
         }
@@ -1233,9 +1418,12 @@ impl FeedbackView {
         if let Some(video) = videos.first() {
             self.attach_video(video, cx);
         }
-        if let Some(image) = images.first() {
-            self.note_replacement();
-            self.image_input(ImageInput::File((*image).clone()), cx);
+        if !imgs.is_empty() {
+            self.note_added();
+            self.add_images(
+                imgs.into_iter().cloned().map(ImageInput::File).collect(),
+                cx,
+            );
         }
     }
     fn video_picker(&mut self, cx: &mut Context<Self>) {
@@ -1273,16 +1461,14 @@ impl FeedbackView {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Attach PNG or JPEG screenshot".into()),
+            multiple: true,
+            prompt: Some("Attach PNG or JPEG screenshots (up to 6)".into()),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = result.await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.image_input(ImageInput::File(path), cx);
-                    }
+                    this.add_images(paths.into_iter().map(ImageInput::File).collect(), cx);
                 }
                 Ok(Ok(None)) => {}
                 _ => {
@@ -1313,7 +1499,7 @@ impl FeedbackView {
             match attachment {
                 ClipAttachment::Files(paths) => self.attach_paths(&paths, cx),
                 ClipAttachment::Image(image) => {
-                    self.note_replacement();
+                    self.note_added();
                     self.image_input(ImageInput::Pasted(image), cx);
                 }
             }
@@ -1331,7 +1517,9 @@ impl FeedbackView {
                     self.image_input(ImageInput::Clipboard(image.bytes), cx);
                     return true;
                 }
-                ClipboardEntry::ExternalPaths(paths) if (1..=2).contains(&paths.0.len()) => {
+                ClipboardEntry::ExternalPaths(paths)
+                    if (1..=images::MAX_IMAGES + 1).contains(&paths.0.len()) =>
+                {
                     let paths = paths.0.to_vec();
                     self.attach_paths(&paths, cx);
                     return true;
@@ -1360,7 +1548,7 @@ impl FeedbackView {
 }
 
 impl Render for FeedbackView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let p = brand::palette(cx);
         let mut body = v_flex()
@@ -1372,6 +1560,9 @@ impl Render for FeedbackView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .capture_action(cx.listener(|this, _: &ExportFeedbackReport, _, cx| {
+                this.export_report(cx);
+            }))
             .capture_action(cx.listener(|this, _: &Paste, _, cx| {
                 if !this.paste_image(cx) {
                     cx.propagate();
@@ -1391,35 +1582,10 @@ impl Render for FeedbackView {
                 this.attach_paths(&paths, cx);
             }));
         if let SendState::Sent(receipt) = &self.state {
-            let url = receipt.issue_url.clone();
-            let delivery_host = receipt
-                .delivery_endpoint
-                .as_deref()
-                .and_then(|endpoint| url::Url::parse(endpoint).ok())
-                .and_then(|endpoint| endpoint.host_str().map(str::to_owned));
-            return v_flex()
-                .size_full()
-                .child(
-                    body.child("Thank you — feedback sent.")
-                        .when_some(delivery_host, |body, host| {
-                            body.child(div().text_sm().child(format!("Sent via {host}")))
-                        })
-                        .child(
-                            h_flex().child(
-                                div()
-                                    .id("feedback-issue")
-                                    .debug_selector(|| "feedback-issue".into())
-                                    .cursor_pointer()
-                                    .hover(|row| row.underline())
-                                    .child(format!("Open issue #{} ↗", receipt.issue_number))
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            ),
-                        ),
-                )
-                .into_any_element();
+            return okilum_shell_kit::feedback_images::render_sent_receipt(receipt, body);
         }
         for (index, (_, saved)) in self.saved_drafts.iter().enumerate() {
-            let title: String = saved.text.chars().take(60).collect();
+            let title: String = saved.contents.text.chars().take(60).collect();
             body = body.child(
                 Button::new(("feedback-reopen-draft", index))
                     .when(cfg!(test), |button| {
@@ -1462,13 +1628,24 @@ impl Render for FeedbackView {
         body = body
             .child(div().text_sm().child(self.limits.summary()))
             .child(
-                Button::new("feedback-limits")
-                    .small()
-                    .ghost()
-                    .debug_selector(|| "feedback-limits".into())
-                    .disabled(busy || self.attaching)
-                    .label("Attachment limits…")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_limits(window, cx))),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("feedback-limits")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "feedback-limits".into())
+                            .disabled(busy || self.attaching)
+                            .label("Attachment limits…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_limits(window, cx)),
+                            ),
+                    )
+                    .child(FeedbackLiveLogsView::toggle_button(
+                        self.live_logs.clone(),
+                        busy,
+                        cx,
+                    )),
             );
         if let Some(inputs) = &self.limit_inputs {
             let labels = [
@@ -1518,7 +1695,7 @@ impl Render for FeedbackView {
                 div()
                     .debug_selector(|| "feedback-public-notice".into())
                     .text_sm()
-                    .child("Sending creates a public issue. Your message, system details and chosen screenshot or video are public. Diagnostic logs stay private."),
+                    .child("Sending creates a public issue. Your message, system details and all attached images or video are public. Diagnostic logs stay private."),
             )
             .child(h_flex().gap_1().children(
                 [(Kind::Bug, "Problem"), (Kind::Feature, "Idea")].map(|(kind, label)| {
@@ -1606,17 +1783,26 @@ impl Render for FeedbackView {
                             .label("Attach video…")
                             .on_click(cx.listener(|this, _, _, cx| this.video_picker(cx))),
                     )
-                    .when(self.image.is_some() || self.attaching || self.unavailable_screenshot.is_some(), |row| {
-                        row.child(
-                            Button::new("feedback-remove")
-                                .debug_selector(|| "feedback-remove".into())
-                                .small()
-                                .ghost()
-                                .disabled(busy)
-                                .label("Remove")
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_image(cx))),
-                        )
-                    }),
+                    .when(
+                        !self.images.is_empty()
+                            || self.attaching
+                            || self.unavailable_screenshot.is_some(),
+                        |row| {
+                            row.child(
+                                Button::new("feedback-remove")
+                                    .debug_selector(|| "feedback-remove".into())
+                                    .small()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label(if self.images.len() > 1 {
+                                        "Remove all"
+                                    } else {
+                                        "Remove"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.remove_image(cx))),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -1631,66 +1817,26 @@ impl Render for FeedbackView {
                     .text_color(p.text_muted)
                     .child(video_hint_for(self.limits)),
             );
-        if let Some(image) = &self.image {
-            body = body.child(
-                div()
-                    .debug_selector(|| "feedback-preview".into())
-                    .w_full()
-                    .child(
-                        img(image.preview.clone())
-                            .w_full()
-                            .max_h(px(160.))
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            );
+        let entity = cx.entity().downgrade();
+        if let Some(strip) = self.images.render(
+            busy,
+            std::rc::Rc::new(move |index, _, cx| {
+                let _ = entity.update(cx, |this, cx| this.remove_image_at(index, cx));
+            }),
+            cx,
+        ) {
+            body = body.child(strip);
         }
         if let Some(video) = &self.video {
-            body = body.child(
-                h_flex()
-                    .debug_selector(|| "feedback-video".into())
-                    .w_full()
-                    .flex_none()
-                    .gap_3()
-                    .items_center()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(Hsla {
-                        a: 1.,
-                        ..p.surface_raised
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .truncate()
-                                    .child(format!("Video attached: {}", video.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.text_muted)
-                                    .child(video.size_label()),
-                            ),
-                    )
-                    .child(
-                        Button::new("feedback-remove-video")
-                            .debug_selector(|| "feedback-remove-video".into())
-                            .small()
-                            .ghost()
-                            .disabled(matches!(
-                                self.state,
-                                SendState::Sending | SendState::Sent(_)
-                            ))
-                            .label("Remove video")
-                            .on_click(cx.listener(|this, _, _, cx| this.remove_video(cx))),
-                    ),
-            );
+            let entity = cx.entity().downgrade();
+            body = body.child(okilum_shell_kit::feedback_images::render_video_card(
+                video,
+                busy,
+                std::rc::Rc::new(move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| this.remove_video(cx));
+                }),
+                cx,
+            ));
         }
         if let Some(error) = &self.video_error {
             body = body.child(
@@ -1750,68 +1896,122 @@ impl Render for FeedbackView {
                     .child(error.clone()),
             );
         }
+        if let Some(error) = &self.export_error {
+            body = body.child(
+                div()
+                    .debug_selector(|| "feedback-export-error".into())
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child(error.clone()),
+            );
+        }
+        if let Some(note) = &self.export_note {
+            body = body.child(
+                div()
+                    .debug_selector(|| "feedback-export-note".into())
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child(note.clone()),
+            );
+        }
         let label = match self.state {
             SendState::Sending if self.video.is_some() => "Uploading video…",
             SendState::Sending => "Sending…",
             SendState::Failed(_) => "Retry",
             _ => "Send",
         };
-        v_flex()
-            .size_full()
+        let show_live_logs =
+            self.live_logs.read(cx).is_open() && window.bounds().size.width >= px(720.);
+        let form = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .gap_3()
             .child(body)
             .child(
                 h_flex()
                     .flex_shrink_0()
-                    .justify_end()
+                    .flex_wrap()
                     .gap_2()
                     .child(
-                        Button::new("feedback-copy")
-                            .debug_selector(|| "feedback-copy".into())
-                            .ghost()
-                            .disabled(busy)
-                            .label("Copy report")
-                            .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("feedback-export-report")
+                                    .debug_selector(|| "feedback-export-report".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Export report…")
+                                    .on_click(cx.listener(|this, _, _, cx| this.export_report(cx))),
+                            )
+                            .child(
+                                Button::new("feedback-open-folder")
+                                    .debug_selector(|| "feedback-open-folder".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Open Feedback Folder")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_feedback_folder(window, cx)
+                                    })),
+                            ),
                     )
                     .child(
-                        Button::new("feedback-cancel")
-                            .debug_selector(|| "feedback-cancel".into())
-                            .ghost()
-                            .disabled(
-                                self.send_abort
-                                    .as_ref()
-                                    .is_some_and(|abort| abort.is_aborted()),
+                        h_flex()
+                            .ml_auto()
+                            .gap_2()
+                            .child(
+                                Button::new("feedback-copy")
+                                    .debug_selector(|| "feedback-copy".into())
+                                    .ghost()
+                                    .disabled(busy)
+                                    .label("Copy report")
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                             )
-                            .label(
-                                if self
-                                    .send_abort
-                                    .as_ref()
-                                    .is_some_and(|abort| abort.is_aborted())
-                                {
-                                    "Cancelling…"
-                                } else if matches!(self.state, SendState::Sending) {
-                                    "Cancel sending"
-                                } else {
-                                    "Cancel"
-                                },
+                            .child(
+                                Button::new("feedback-cancel")
+                                    .debug_selector(|| "feedback-cancel".into())
+                                    .ghost()
+                                    .disabled(
+                                        self.send_abort
+                                            .as_ref()
+                                            .is_some_and(|abort| abort.is_aborted()),
+                                    )
+                                    .label(
+                                        if self
+                                            .send_abort
+                                            .as_ref()
+                                            .is_some_and(|abort| abort.is_aborted())
+                                        {
+                                            "Cancelling…"
+                                        } else if matches!(self.state, SendState::Sending) {
+                                            "Cancel sending"
+                                        } else {
+                                            "Cancel"
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if matches!(this.state, SendState::Sending) {
+                                            this.cancel_send(cx);
+                                        } else {
+                                            window.dispatch_action(Box::new(CloseFeedback), cx);
+                                        }
+                                    })),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if matches!(this.state, SendState::Sending) {
-                                    this.cancel_send(cx);
-                                } else {
-                                    window.dispatch_action(Box::new(CloseFeedback), cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("feedback-send")
-                            .debug_selector(|| "feedback-send".into())
-                            .primary()
-                            .disabled(self.busy() || self.attaching)
-                            .label(label)
-                            .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                            .child(
+                                Button::new("feedback-send")
+                                    .debug_selector(|| "feedback-send".into())
+                                    .primary()
+                                    .disabled(self.busy() || self.attaching)
+                                    .label(label)
+                                    .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
+                            ),
                     ),
-            )
+            );
+        h_flex()
+            .size_full()
+            .gap_4()
+            .child(form)
+            .when(show_live_logs, |row| row.child(self.live_logs.clone()))
             .into_any_element()
     }
 }
@@ -1945,7 +2145,7 @@ mod recovery_mounted_tests {
         );
         assert!(visual.did_prompt_for_paths(), "actual picker route reached");
         visual.simulate_path_prompt_response(|options| {
-            assert!(options.files && !options.directories && !options.multiple);
+            assert!(options.files && !options.directories && options.multiple == !video);
             Some(vec![path.to_owned()])
         });
         draw(visual);
@@ -2116,7 +2316,7 @@ mod recovery_mounted_tests {
             view.read_with(&feedback, |view, cx| {
                 assert!(!view.can_send(cx));
                 assert!(view.selection_limits_error(cx).unwrap().contains(reason));
-                assert!(view.image.is_some() && view.video.is_some());
+                assert!(!view.images.is_empty() && view.video.is_some());
             });
             click(&mut feedback, "feedback-send");
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -2237,7 +2437,7 @@ mod recovery_mounted_tests {
         let directory = view.read_with(visual, |view, _| {
             view.draft_store.as_ref().unwrap().directory.clone()
         });
-        model::draft::Store::load(directory).unwrap()
+        model::draft::load(directory).unwrap()
     }
 
     fn forget_closed_view(reader: &mut VisualTestContext, view: Entity<FeedbackView>) {
@@ -2300,8 +2500,8 @@ mod recovery_mounted_tests {
         draw(&mut feedback);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (_, recovered) = saved(&view, &feedback);
-        assert_eq!(recovered.text, "Keep this feedback Ω");
-        assert_eq!(recovered.video.as_ref(), Some(&selected));
+        assert_eq!(recovered.contents.text, "Keep this feedback Ω");
+        assert_eq!(recovered.contents.video.as_ref(), Some(&selected));
         assert!(recovered
             .status
             .contains("server may already have received"));
@@ -2382,7 +2582,10 @@ mod recovery_mounted_tests {
             1,
             "blocked Retry cannot call the provider"
         );
-        assert_eq!(saved(&view, &feedback).1.video.as_ref(), Some(&selected));
+        assert_eq!(
+            saved(&view, &feedback).1.contents.video.as_ref(),
+            Some(&selected)
+        );
         choose(&mut feedback, &path, true);
         let reselected = view.read_with(&feedback, |view, cx| {
             assert!(view.can_send(cx));
@@ -2447,7 +2650,7 @@ mod recovery_mounted_tests {
         click(&mut feedback, "feedback-send");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         click(&mut feedback, "feedback-remove-video");
-        assert!(saved(&view, &feedback).1.video.is_none());
+        assert!(saved(&view, &feedback).1.contents.video.is_none());
         click(&mut feedback, "feedback-send");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(feedback.debug_bounds("feedback-issue").is_some());
@@ -2489,7 +2692,7 @@ mod recovery_mounted_tests {
         click(&mut feedback, "feedback-reopen-draft-0");
         view.read_with(&feedback, |view, cx| {
             assert_eq!(view.unavailable_screenshot.as_ref(), Some(&identity));
-            assert!(view.image.is_none() && view.image_error.is_some());
+            assert!(view.images.is_empty() && view.image_error.is_some());
             assert!(!view.can_send(cx));
         });
         click(&mut feedback, "feedback-send");

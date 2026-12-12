@@ -1,0 +1,125 @@
+# #3800: one passive preview follows the pointer and flips at the window edges.
+appearance: light
+preferences:
+  note_open_mode: read
+  vault_open: current
+  recent_previews: false
+open: cedar.md
+ready_text: Cedar Cabin
+region: [0, 55, 680, 640]
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+  - path: orchard.md
+    kind: text
+    text: |
+      # Autumn Orchard
+
+      Crisp apples in the quiet meadow.
+  - path: cedar.md
+    kind: text
+    text: |
+      # Cedar Cabin
+
+      Warm hearth smoke in the valley.
+  - {path: annual/log-01.md, kind: text, text: "# Field Log 01"}
+  - {path: annual/log-02.md, kind: text, text: "# Field Log 02"}
+  - {path: annual/log-03.md, kind: text, text: "# Field Log 03"}
+  - {path: annual/log-04.md, kind: text, text: "# Field Log 04"}
+  - {path: annual/log-05.md, kind: text, text: "# Field Log 05"}
+  - {path: annual/log-06.md, kind: text, text: "# Field Log 06"}
+  - {path: annual/log-07.md, kind: text, text: "# Field Log 07"}
+  - {path: annual/log-08.md, kind: text, text: "# Field Log 08"}
+  - {path: annual/log-09.md, kind: text, text: "# Field Log 09"}
+  - {path: annual/log-10.md, kind: text, text: "# Field Log 10"}
+  - {path: annual/log-11.md, kind: text, text: "# Field Log 11"}
+  - path: annual/station.md
+    kind: text
+    text: |
+      # Southern Station
+
+      Lanterns mark the southern crossing.
+sidebar_state:
+  recent:
+    - [annual/log-01.md, 1795000299]
+    - [annual/log-02.md, 1795000298]
+    - [annual/log-03.md, 1795000297]
+    - [annual/log-04.md, 1795000296]
+    - [annual/log-05.md, 1795000295]
+    - [annual/log-06.md, 1795000294]
+    - [annual/log-07.md, 1795000293]
+    - [annual/log-08.md, 1795000292]
+    - [annual/log-09.md, 1795000291]
+    - [annual/log-10.md, 1795000290]
+    - [annual/log-11.md, 1795000289]
+    - [annual/station.md, 1795000280]
+companion_vault:
+  dir: coastal-vault
+  generate:
+    - path: .okilum/vault.json
+      kind: text
+      text: '{"version": 1, "name": "CoastalVault"}'
+    - path: field/harbor.md
+      kind: text
+      text: |
+        ---
+        source: https://example.org/coastal/reference/observatory/complete-raw-address-marker/annual/reports/final-page
+        ---
+        # Harbor Beacon
+
+        Distant foghorn over calm water.
+steps:
+  - id: read-cedar-first
+    wait: 2
+    text: Warm hearth smoke in the valley
+  - id: read-harbor-in-another-vault
+    open_args: ["--vault", "{companion}", "--note", "field/harbor.md"]
+    wait: 2
+    text: Distant foghorn over calm water
+  - id: read-orchard-last
+    open_args: ["--vault", "{vault}", "--note", "orchard.md"]
+    wait: 2
+    text: Crisp apples in the quiet meadow
+  - id: everywhere-opens-all-vaults
+    click_word: Everywhere
+    click_region: [750, 0, 616, 45]
+    wait: 1.5
+    region: [283, 150, 800, 400]
+    text_order: [Autumn Orchard, Harbor Beacon, Cedar Cabin]
+    layout:
+      - {a: Autumn, b: Harbor, axis: y, min: 1}
+      - {a: Harbor, b: Cedar, axis: y, min: 1}
+  - id: hover-recent-row
+    hover: [332, 217]
+    wait: 1.2
+    region: [339, 233, 350, 249]
+    text_order: [Distant foghorn, Harbor Beacon, CoastalVault, field, opened, example.org, final-page]
+    text_absent: [complete-raw-address-marker]
+  - id: flip-left
+    hover_direct: [1050, 217]
+    wait: 0.6
+    region: [696, 233, 349, 249]
+    text_order: [Distant foghorn, Harbor Beacon, CoastalVault, field, opened, example.org, final-page]
+    text_absent: [complete-raw-address-marker]
+  - id: previous-position-cleared
+    region: [339, 233, 350, 249]
+    text_absent: [Distant foghorn, example.org]
+  - id: row-still-visible
+    region: [298, 205, 770, 26]
+    text: [Harbor Beacon, CoastalVault]
+    text_absent: [Distant foghorn, example.org]
+  - id: flip-up
+    hover_word: Southern
+    hover_region: [296, 520, 770, 180]
+    wait: 1.2
+    region: [335, 370, 380, 250]
+    text_order: [Lanterns mark, Southern Station, annual, opened]
+    text_absent: [Distant foghorn]
+  - id: dismiss
+    hover: [1150, 600]
+    wait: 0.5
+    region: [300, 340, 760, 380]
+    text_absent: [Lanterns mark, Distant foghorn]

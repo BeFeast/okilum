@@ -127,6 +127,14 @@ pub(super) fn refused(reason: impl Into<String>) {
 
 #[cfg(target_os = "macos")]
 pub(super) fn report(kind: i32, reason: &str) {
+    if matches!(kind, 0 | 1) {
+        if let Some(trace) = TRACE.lock().unwrap().as_ref() {
+            trace.event(
+                "macos_update_discovery",
+                serde_json::json!({ "available": kind == 1 }),
+            );
+        }
+    }
     if kind == 2 {
         record("Sparkle error", reason);
     }
@@ -179,10 +187,15 @@ pub(super) fn show_ready(
     use std::rc::Rc;
     let restart = Rc::new(restart);
     window.defer(cx, move |window, cx| {
+        let message = if cfg!(target_os = "macos") {
+            super::install_on_quit::READY_MESSAGE
+        } else {
+            "Update ready"
+        };
         window.push_notification(
             Notification::new()
                 .id::<UpdateNotice>()
-                .message("Update ready")
+                .message(message)
                 .autohide(false)
                 .placement(gpui::Anchor::BottomRight)
                 .action(move |_, _, _| {

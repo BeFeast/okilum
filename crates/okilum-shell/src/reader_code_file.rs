@@ -144,7 +144,7 @@ impl Reader {
         if self.pane.editing.is_some() {
             return None;
         }
-        self.pane.file_preview.as_ref()?.code.clone()
+        self.pane.file_preview.as_ref()?.visible_code().cloned()
     }
     fn change_code_view(&self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(code) = self.read_code_view() {

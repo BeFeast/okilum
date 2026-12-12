@@ -1,17 +1,68 @@
 //! Code-block actions. Copy is distinct from Markdown selection/copy.
 use crate::prelude::*;
-use gpui_base::{text::CodeBlock, ElementExt as _, POPUP_PRIORITY};
+use gpui_base::{text::CodeBlock, POPUP_PRIORITY};
 use okilum_core::code_language;
 use okilum_shell_kit::file_glyph;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
+/// One active language card per rendered markdown surface.
+struct LanguageCardSession {
+    owner: Cell<Option<usize>>,
+    glyphs: RefCell<Vec<(usize, Bounds<Pixels>)>>,
+}
+
+fn language_card_session(window: &Window) -> Rc<LanguageCardSession> {
+    thread_local! {
+        static SESSIONS: RefCell<HashMap<EntityId, Rc<LanguageCardSession>>> = RefCell::new(HashMap::new());
+    }
+    let view = window.current_view();
+    SESSIONS.with(|sessions| {
+        sessions
+            .borrow_mut()
+            .entry(view)
+            .or_insert_with(|| {
+                Rc::new(LanguageCardSession {
+                    owner: Cell::new(None),
+                    glyphs: RefCell::new(Vec::new()),
+                })
+            })
+            .clone()
+    })
+}
+
+fn register_language_glyph(session: &LanguageCardSession, offset: usize, trigger: Bounds<Pixels>) {
+    let mut glyphs = session.glyphs.borrow_mut();
+    if let Some(entry) = glyphs.iter_mut().find(|(o, _)| *o == offset) {
+        *entry = (offset, trigger);
+    } else {
+        glyphs.push((offset, trigger));
+    }
+}
+
+fn foreign_glyph_hovered(
+    session: &LanguageCardSession,
+    offset: usize,
+    pointer: Point<Pixels>,
+) -> bool {
+    session
+        .glyphs
+        .borrow()
+        .iter()
+        .any(|(other, bounds)| *other != offset && bounds.contains(&pointer))
+}
 
 struct CopyState {
     value: SharedString,
     copied: bool,
     generation: u64,
-    language_hovered: bool,
-    /// Window bounds of the language glyph, filled during prepaint.
-    language_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    language_hover: Rc<Cell<LanguageHover>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LanguageHover {
+    card: Option<Bounds<Pixels>>,
+    pointer_exited: bool,
 }
 
 /// Where the language card sits so it stays off the code and the Copy control.
@@ -27,11 +78,11 @@ fn place_language_tooltip(
     viewport: Size<Pixels>,
     margin: Pixels,
     gap: Pixels,
-    height: Pixels,
+    card: Size<Pixels>,
     rem: Pixels,
 ) -> Option<TooltipPlace> {
     let above = trigger.top() - gap;
-    if above - height >= margin {
+    if above - card.height >= margin {
         return Some(TooltipPlace {
             anchor: Anchor::BottomRight,
             // Just past the glyph, so the card's right edge stays left of Copy.
@@ -42,14 +93,14 @@ fn place_language_tooltip(
     let right = trigger.right() + rem * 2.25 + px(4.);
     let right_space = viewport.width - right - margin;
     let below = trigger.bottom() + px(4.);
-    if right_space >= px(96.) && below + height <= viewport.height - margin {
+    if right_space >= card.width && below + card.height <= viewport.height - margin {
         return Some(TooltipPlace {
             anchor: Anchor::TopLeft,
             position: point(right, below),
         });
     }
     let left = trigger.left() - px(8.);
-    if left - margin >= px(96.) {
+    if left - margin >= card.width && below + card.height <= viewport.height - margin {
         return Some(TooltipPlace {
             anchor: Anchor::TopRight,
             position: point(left, below),
@@ -90,14 +141,14 @@ impl RenderOnce for CodeActions {
             value: value.clone(),
             copied: false,
             generation: 0,
-            language_hovered: false,
-            language_bounds: Rc::new(Cell::new(None)),
+            language_hover: Rc::default(),
         });
         if state.read(cx).value != value {
             state.update(cx, |s, _| {
                 s.value = value.clone();
                 s.copied = false;
                 s.generation += 1;
+                s.language_hover.set(LanguageHover::default());
             });
         }
         let copied = state.read(cx).copied;
@@ -107,7 +158,12 @@ impl RenderOnce for CodeActions {
             .gap_2()
             .ml_2()
             .when_some(language, |el, language| {
-                el.child(language_glyph(language, offset, &state, window, cx))
+                el.child(language_glyph(
+                    language,
+                    offset,
+                    state.read(cx).language_hover.clone(),
+                    cx,
+                ))
             })
             .tab_group()
             .child(
@@ -162,8 +218,7 @@ impl RenderOnce for CodeActions {
 fn language_glyph(
     language: SharedString,
     offset: usize,
-    state: &Entity<CopyState>,
-    window: &Window,
+    hover: Rc<Cell<LanguageHover>>,
     cx: &App,
 ) -> impl IntoElement {
     let badge = brand::reader_palette(cx).code_language;
@@ -172,34 +227,6 @@ fn language_glyph(
     let label: SharedString = name.to_owned().into();
     let extension = extension.map(ToOwned::to_owned);
     let icon = file_glyph::for_fence_language(&language);
-    let bounds = state.read(cx).language_bounds.clone();
-    let hovered = state.read(cx).language_hovered;
-    let trigger = bounds.get();
-    // The pointer is already updated on the frame that handles the move, so
-    // the card is in that frame instead of waiting for the next hover refresh.
-    let pointer_inside = trigger.is_some_and(|trigger| {
-        let pointer = window.mouse_position();
-        pointer.x >= trigger.left()
-            && pointer.x < trigger.right()
-            && pointer.y >= trigger.top()
-            && pointer.y < trigger.bottom()
-    });
-    let place = (hovered || pointer_inside)
-        .then_some(trigger)
-        .flatten()
-        .and_then(|trigger| {
-            let margin = px(4.) + window.client_inset().unwrap_or(px(0.));
-            place_language_tooltip(
-                trigger,
-                window.viewport_size(),
-                margin,
-                window.rem_size() * 0.5 + px(4.),
-                px(48.),
-                window.rem_size(),
-            )
-        });
-    let hover_state = state.clone();
-    let record = bounds.clone();
     h_flex()
         .id("reader-code-language")
         .role(accesskit::Role::Image)
@@ -211,22 +238,93 @@ fn language_glyph(
             glyph.rounded(px(4.)).bg(bg)
         })
         .child(icon.clone().with_size(px(14.)).text_color(color))
-        .on_hover(move |hovered, _, cx| {
-            hover_state.update(cx, |state, cx| {
-                if state.language_hovered != *hovered {
-                    state.language_hovered = *hovered;
-                    cx.notify();
-                }
-            });
-        })
-        .on_prepaint(move |glyph_bounds, _, _| {
-            record.set(Some(glyph_bounds));
-        })
-        .when_some(place, |glyph, place| {
-            glyph.child(language_tooltip(
-                offset, icon, color, label, extension, place, cx,
-            ))
-        })
+        .child(
+            canvas(
+                move |glyph, window, cx| {
+                    let session = language_card_session(window);
+                    let trigger = glyph.intersect(&window.content_mask().bounds);
+                    if !trigger.is_empty() {
+                        register_language_glyph(&session, offset, trigger);
+                    }
+                    let mut shown = hover.get();
+                    let pointer = window.mouse_position();
+                    let on_glyph = !trigger.is_empty() && trigger.contains(&pointer);
+                    let over_card = shown
+                        .card
+                        .is_some_and(|card| trigger.union(&card).contains(&pointer));
+                    let foreign_glyph = foreign_glyph_hovered(&session, offset, pointer);
+                    let wants = !trigger.is_empty()
+                        && (on_glyph || (!shown.pointer_exited && over_card && !foreign_glyph));
+                    if on_glyph {
+                        shown.pointer_exited = false;
+                        session.owner.set(Some(offset));
+                    }
+                    let show = wants && (on_glyph || session.owner.get() == Some(offset));
+                    let card = if show {
+                        draw_language_card(
+                            language_tooltip(offset, icon, color, label, extension, cx),
+                            glyph,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        if session.owner.get() == Some(offset) && !wants {
+                            session.owner.set(None);
+                        }
+                        None
+                    };
+                    hover.set(LanguageHover {
+                        pointer_exited: shown.pointer_exited,
+                        card,
+                    });
+                    (trigger, hover, session, offset)
+                },
+                |_, (trigger, hover, session, offset), window, _| {
+                    let shown = hover.get();
+                    let active = shown.card.map_or(trigger, |card| trigger.union(&card));
+                    let view = window.current_view();
+                    let state = hover.clone();
+                    let claim = session.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase.capture() {
+                            if !trigger.is_empty() && trigger.contains(&event.position) {
+                                claim.owner.set(Some(offset));
+                            }
+                            let state_now = state.get();
+                            state.set(LanguageHover {
+                                pointer_exited: false,
+                                ..state_now
+                            });
+                            if (!trigger.is_empty() && active.contains(&event.position))
+                                != state_now.card.is_some()
+                            {
+                                cx.notify(view);
+                            }
+                        }
+                    });
+                    let owner = session.clone();
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase.capture() {
+                            let shown = hover.get();
+                            hover.set(LanguageHover {
+                                card: None,
+                                pointer_exited: true,
+                            });
+                            if owner.owner.get() == Some(offset) {
+                                owner.owner.set(None);
+                            }
+                            if shown.card.is_some() {
+                                cx.notify(view);
+                            }
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
         .debug_selector(move || format!("reader-code-language-{offset}"))
 }
 
@@ -236,7 +334,6 @@ fn language_tooltip(
     color: Hsla,
     label: SharedString,
     extension: Option<String>,
-    place: TooltipPlace,
     cx: &App,
 ) -> impl IntoElement {
     let palette = brand::palette(cx);
@@ -245,7 +342,7 @@ fn language_tooltip(
         .and_then(|badge| badge.background)
         .unwrap_or(palette.surface_raised);
     let name = label.clone();
-    let card = h_flex()
+    h_flex()
         .id(SharedString::from(format!(
             "reader-code-language-tooltip-{offset}"
         )))
@@ -294,15 +391,46 @@ fn language_tooltip(
                             .child(format!(".{extension}")),
                     )
                 }),
-        );
-    deferred(
-        anchored()
-            .anchor(place.anchor)
-            .position(place.position)
-            .snap_to_window_with_margin(px(4.))
-            .child(card),
-    )
-    .with_priority(POPUP_PRIORITY + 1)
+        )
+}
+
+fn draw_language_card(
+    card: impl IntoElement,
+    trigger: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Bounds<Pixels>> {
+    // Measure outside the glyph's flex layout and use its current prepaint
+    // bounds for both hover and placement.
+    let mut card = card.into_any_element();
+    let measured = card.layout_as_root(
+        size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+        window,
+        cx,
+    );
+    let margin = px(4.) + window.client_inset().unwrap_or(px(0.));
+    let viewport = window.viewport_size();
+    let place = place_language_tooltip(
+        trigger,
+        viewport,
+        margin,
+        window.rem_size() * 0.5 + px(4.),
+        measured,
+        window.rem_size(),
+    )?;
+    let bounds = Bounds::from_anchor_and_size(place.anchor, place.position, measured);
+    let origin = point(
+        bounds
+            .left()
+            .clamp(
+                margin,
+                (viewport.width - margin - measured.width).max(margin),
+            )
+            .round(),
+        bounds.top().round(),
+    );
+    window.defer_draw(card, origin, POPUP_PRIORITY + 1, None);
+    Some(Bounds::new(origin, measured))
 }
 
 #[cfg(test)]
@@ -595,15 +723,29 @@ mod tests {
     fn language_tooltip_stays_off_the_glyph_and_the_copy_control() {
         let viewport = size(px(1366.), px(768.));
         let trigger = Bounds::new(point(px(940.), px(200.)), size(px(16.), px(16.)));
-        let place =
-            place_language_tooltip(trigger, viewport, px(4.), px(6.), px(48.), px(16.)).unwrap();
+        let place = place_language_tooltip(
+            trigger,
+            viewport,
+            px(4.),
+            px(6.),
+            size(px(96.), px(48.)),
+            px(16.),
+        )
+        .unwrap();
         assert_eq!(place.anchor, Anchor::BottomRight);
         assert!(place.position.y <= trigger.top());
         assert!(place.position.x <= trigger.right() + px(8.));
 
         let near_top = Bounds::new(point(px(940.), px(8.)), size(px(16.), px(16.)));
-        let place =
-            place_language_tooltip(near_top, viewport, px(4.), px(6.), px(48.), px(16.)).unwrap();
+        let place = place_language_tooltip(
+            near_top,
+            viewport,
+            px(4.),
+            px(6.),
+            size(px(96.), px(48.)),
+            px(16.),
+        )
+        .unwrap();
         assert_eq!(place.anchor, Anchor::TopLeft);
         assert!(place.position.x >= near_top.right() + px(16.) * 2.);
         assert!(place.position.y >= near_top.bottom());

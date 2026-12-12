@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Data {
+pub struct Data {
     pub install_id: uuid::Uuid,
     pub reporter_name: String,
 }
@@ -37,7 +37,7 @@ impl Data {
     }
 }
 
-pub(super) struct Store {
+pub struct Store {
     path: PathBuf,
     pub data: Data,
 }

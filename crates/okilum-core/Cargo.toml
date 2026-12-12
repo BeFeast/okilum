@@ -11,6 +11,7 @@ brain = []
 test-support = ["okilum-safe-write/test-support"]
 
 [dependencies]
+okilum-network-access = { path = "../okilum-network-access" }
 okilum-safe-write = { path = "../okilum-safe-write" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 anyhow.workspace = true

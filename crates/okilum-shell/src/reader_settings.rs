@@ -701,6 +701,7 @@ fn navigation_width(window: &Window) -> Pixels {
 struct Settings {
     caption: caption::Caption,
     vaults: Option<Entity<reader_settings_vaults::Vaults>>,
+    attachments: Option<Entity<okilum_shell_kit::attachment_settings::AttachmentFolderControl>>,
     _vaults_changes: Option<Subscription>,
     content_scroll: ScrollHandle,
     t3: Option<Entity<reader_t3_settings::T3Settings>>,
@@ -862,6 +863,7 @@ impl Settings {
                 cx.notify();
             }),
             vaults: None,
+            attachments: None,
             _vaults_changes: None,
             content_scroll: ScrollHandle::new(),
 
@@ -1976,6 +1978,7 @@ impl Settings {
                             },
                         )
                         .child(self.template_controls(cx))
+                        .children(self.attachments.clone())
                         .children(self.vault(cx).map(|reader| {
                             #[cfg(any(unix, windows))]
                             {
@@ -2163,8 +2166,11 @@ impl Settings {
                                 .selected(updater::mode() == mode)
                                 .on_click(move |_, _, cx| updater::set_mode(mode, cx))
                         })))
-                        .child(div().text_sm().text_color(p.text_muted)
-                            .child("Downloaded updates are installed only when you choose Restart now."))
+                        .child(div().text_sm().text_color(p.text_muted).child(if cfg!(target_os = "macos") {
+                            "Downloaded updates install when you quit Okilum. Restart now is available if you want the update immediately."
+                        } else {
+                            "Downloaded updates are installed only when you choose Restart now."
+                        }))
                         .when(cfg!(target_os = "linux"), |content| {
                             content.child(setting_row(
                                 "Fallback DNS for updates",
@@ -2419,6 +2425,15 @@ impl Render for Settings {
                 .and_then(|r| r.read(cx).session_directory.clone());
             self.t3 =
                 Some(cx.new(|cx| reader_t3_settings::T3Settings::new(project, state, window, cx)));
+        }
+        if self.section == Section::Vaults {
+            let root = self.vault(cx).map(|r| r.read(cx).vault_root.clone());
+            okilum_shell_kit::attachment_settings::AttachmentFolderControl::sync_slot(
+                &mut self.attachments,
+                root,
+                window,
+                cx,
+            );
         }
         if self.section == Section::Vaults && self.vaults.is_none() {
             let directory = self
@@ -3486,6 +3501,17 @@ mod tests {
         assert!(visual.debug_bounds("reminder-time").is_some());
         assert!(visual.debug_bounds("reminder-note").is_some());
         assert_eq!(current(visual), at(9, 0));
+
+        // Vault settings now scroll at the default window size.
+        let content = visual.debug_bounds("settings-content").unwrap();
+        let later = visual.debug_bounds("reminder-later").unwrap();
+        visual.simulate_event(gpui::ScrollWheelEvent {
+            position: content.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), content.center().y - later.center().y)),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
 
         // Positive control: "later" moves and is saved per vault.
         click(visual, "reminder-later");

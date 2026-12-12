@@ -220,6 +220,7 @@ jobs:
         with:
           name: macos-publication
           path: ${{ runner.temp }}/publish/*
+          # release-publish.yml fetches this Mac package for local beta and preview publication, including retries.
           retention-days: 7
 
       - name: Dispatch protected publication
@@ -280,6 +281,7 @@ jobs:
         with:
           name: macos-publication
           path: ${{ runner.temp }}/publish/*
+          # release-publish.yml fetches this hosted Mac handoff on a separate run, including retries.
           retention-days: 7
       - name: Dispatch protected hosted beta publication
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

@@ -2,6 +2,7 @@
 //! services (toasts and diagnostics trace) without depending on `Reader`
 //! (#3239, epic #3241).
 use gpui::{App, Global, Window};
+use okilum_network_access::NetworkAccess;
 use std::sync::Arc;
 
 pub type ToastErrorFn = fn(String, &mut Window, &mut App);
@@ -12,6 +13,7 @@ pub type DiagnosticsTraceFn = fn(&App) -> Option<DiagnosticsEventFn>;
 pub struct LogsHooks {
     pub release_version: &'static str,
     pub source_commit: &'static str,
+    pub access: fn(&App) -> NetworkAccess,
     pub toast_error: ToastErrorFn,
     pub toast_transient: ToastTransientFn,
     pub diagnostics_trace: DiagnosticsTraceFn,
@@ -51,4 +53,15 @@ pub(crate) fn toast_transient(message: impl Into<String>, window: &mut Window, c
 pub(crate) fn diagnostics_trace(cx: &App) -> Option<DiagnosticsEventFn> {
     cx.try_global::<LogsHooks>()
         .and_then(|hooks| (hooks.diagnostics_trace)(cx))
+}
+
+pub(crate) fn access(cx: &App) -> NetworkAccess {
+    cx.try_global::<LogsHooks>()
+        .map(|hooks| (hooks.access)(cx))
+        .unwrap_or_else(|| NetworkAccess::new(false))
+}
+
+pub fn suspend(cx: &mut App) {
+    crate::reader_log::remote::suspend(cx);
+    crate::reader_log::http::suspend(cx);
 }

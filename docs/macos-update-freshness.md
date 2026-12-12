@@ -2,15 +2,15 @@
 
 ## Current policy (#2467)
 
-[Update modes](update-modes.md) supersedes the download-consent and ordinary-Quit
-policy described in the historical lifecycle below. Background mode now downloads
-through the same custom silent driver and stops at Ready; Ask/Off require an
-explicit Download. An unconsumed Ready continuation is cancelled on ordinary Quit,
-including after extraction, rather than consumed for installation. Restart remains
-explicit and retains all signed freshness, replacement, editor/save and window
-restore guards. A refused termination after an already clicked Restart retains
-its existing guarded retry/Quit path (#1651); it already has installation consent.
-Sparkle's automatic installer remains disabled, because it bypasses Ready replies.
+[Update modes](update-modes.md) supersedes the download-consent policy described in
+the historical lifecycle below. Background mode downloads through the same custom
+silent driver and stops at Ready; Ask/Off require an explicit Download. After
+freshness, Okilum keeps Sparkle's Ready session open so the prepared installer
+can apply on ordinary Quit (#3805) and Cancel can still use `Skip`. Restart now remains
+optional and retains all signed freshness, replacement, editor/save and window
+restore guards for an immediate relaunch. A refused termination after an already
+clicked Restart retains its existing guarded retry/Quit path (#1651). Sparkle's
+automatic installer remains disabled, because it bypasses Ready replies.
 
 ## Historical behavior and approved lifecycle
 
@@ -29,10 +29,17 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
    Quit uses this same post-verification Rust protection/persistence boundary;
    only after it succeeds can AppKit accept termination without relaunching.
 3. Cancels ordinary AppKit termination during download/extraction/verification,
-   and rechecks a prepared update on ordinary Quit. This matters even with silent
-   automatic installation disabled: Sparkle installs prepared interactive updates
-   when the app exits. Other application delegate callbacks and existing
-   termination refusal are forwarded unchanged.
+   and rechecks a prepared update on ordinary Quit when install-on-quit is armed.
+   Other application delegate callbacks and existing termination refusal are
+   forwarded unchanged.
+   **Abnormal termination:** cooperative Quit runs the Rust editor guard before
+   Sparkle may replace the bundle. A crash, `kill`, force-quit, or logout that ends
+   the process without that guard can still let Sparkle install the prepared update
+   because the prepared installer observes process exit. Unsaved in-memory editor
+   buffers are not guaranteed to reach disk in that
+   case; recovery depends on the same draft/autosave paths Okilum already uses for
+   unexpected shutdown, not on the updater. Users who must not update until edits
+   are safe should keep the app open and resolve the Ready state explicitly.
 4. Cancels a superseded prepared installer using its public
    `SPUUserUpdateChoiceSkip` reply, waits for `didFinishUpdateCycleForUpdateCheck`,
    then starts a new Sparkle check synchronously inside that completion callback,
@@ -44,9 +51,9 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
 5. Cancels installation and reports an error if freshness cannot be established,
    the selected channel changes during verification, the eligible feed regresses,
    or the final editor guard refuses. It never deletes Sparkle caches or changes
-   source notes. A normal Quit that encounters a superseded update is refused
-   while Sparkle offers/downloads the replacement; it does not silently exit and
-   install the old archive.
+   source notes. Quit while install-on-quit is armed but the feed is superseded
+   cancels the staged build, downloads the newest eligible update in the
+   background, and re-arms install-on-quit for that build before Quit completes.
 
 The freshness probe is a controlled **metadata-only** `SPUUpdater`, not another
 installer. Its temporary bundle has a distinct installation identity but uses

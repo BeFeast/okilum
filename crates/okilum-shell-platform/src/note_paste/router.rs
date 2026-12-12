@@ -77,6 +77,8 @@ pub struct RouteContext<'a> {
     pub stamp: &'a str,
     /// Ask before copying a file larger than this (`None`: never ask).
     pub ask_above: Option<u64>,
+    /// Per-vault attachment folder override from Okilum Settings → Vaults (#3637).
+    pub attachment_folder: Option<&'a str>,
 }
 
 /// The path a paste took, for the log.
@@ -126,6 +128,7 @@ pub enum FollowUp {
         note_rel: String,
         stamp: String,
         image_options: super::image_import::Options,
+        attachment_folder: Option<String>,
         anchor: Anchor,
     },
     /// Download the remote images of pasted rich text into `folder`, then
@@ -170,6 +173,7 @@ pub struct RichJob {
     pub vault_root: PathBuf,
     pub note_rel: String,
     pub stamp: String,
+    pub attachment_folder: Option<String>,
 }
 
 #[derive(Debug)]
@@ -255,11 +259,19 @@ fn finish(mut routed: Routed, cx: &RouteContext) -> Routed {
             note_rel: note_rel.to_string(),
             stamp: cx.stamp.to_string(),
             image_options: cx.image_options,
+            attachment_folder: cx.attachment_folder.map(str::to_owned),
             anchor: Anchor::at(cx.source, at),
         });
         return routed;
     }
-    match attachments::save_pasted_image(cx.vault_root, note_rel, &image, cx.stamp) {
+    match attachments::save_pasted_image_with_folder(
+        cx.vault_root,
+        note_rel,
+        &image,
+        cx.stamp,
+        super::image_import::Options::disabled(),
+        cx.attachment_folder,
+    ) {
         Ok(saved) => {
             routed.saved_files.push(saved.path);
             routed.insert = Some(fit(&saved.embed, false, cx.source, selection(cx)));
@@ -408,6 +420,7 @@ fn route_once(board: &impl Pasteboard, cx: &RouteContext) -> Result<Routed, Offe
                 note_rel: note_rel.to_string(),
                 stamp: cx.stamp.to_string(),
                 image_options: cx.image_options,
+                attachment_folder: cx.attachment_folder.map(str::to_owned),
             },
             anchor: Anchor::at(cx.source, sel.start),
         });
@@ -474,12 +487,14 @@ fn route_once(board: &impl Pasteboard, cx: &RouteContext) -> Result<Routed, Offe
         if local_images {
             return Ok(background(html, base_url, plain.clone()));
         }
-        if let Some(rich) = rich_text(
+        if let Some(rich) = rich_text_with(
             converted,
             plain.as_deref(),
             cx.vault_root,
             note_rel,
             cx.stamp,
+            super::image_import::Options::disabled(),
+            cx.attachment_folder,
         ) {
             return Ok(rich_routed(rich, html.len(), convert_ms, &types, cx));
         }
@@ -548,7 +563,14 @@ fn route_once(board: &impl Pasteboard, cx: &RouteContext) -> Result<Routed, Offe
 /// Step 1: files linked in place or copied in the background.
 fn file_paste(paths: &[PathBuf], note_rel: &str, types: &[String], cx: &RouteContext) -> Routed {
     let mut routed = Routed::new(Route::Files, types);
-    let mut plan = files::plan(paths, cx.vault_root, note_rel, cx.stamp, cx.ask_above);
+    let mut plan = files::plan_with_folder(
+        paths,
+        cx.vault_root,
+        note_rel,
+        cx.stamp,
+        cx.ask_above,
+        cx.attachment_folder,
+    );
     plan.image_options = cx.image_options;
     if let Some(refusal) = plan.refusal.take() {
         routed = routed.notice(refusal, true);
@@ -792,6 +814,7 @@ pub fn rich_text(
         note_rel,
         stamp,
         super::image_import::Options::disabled(),
+        None,
     )
 }
 
@@ -802,6 +825,7 @@ fn rich_text_with(
     note_rel: &str,
     stamp: &str,
     options: super::image_import::Options,
+    attachment_folder: Option<&str>,
 ) -> Option<RichText> {
     let plain = plain.filter(|text| !text.trim().is_empty());
     // One line of code (a JetBrains `<pre>`, a page's one-command block):
@@ -845,10 +869,11 @@ fn rich_text_with(
     let mut operation = None;
     if !converted.assets.is_empty() {
         let admission = (|| -> anyhow::Result<_> {
-            let folder = attachments::attachment_folder(
+            let folder = attachments::attachment_folder_with_setting(
                 vault_root,
                 note_rel,
                 attachments::AttachmentKind::Image,
+                attachment_folder,
             )?;
             let lease = attachments::admit_folder(vault_root, &folder)?;
             operation = Some(lease.enter()?);
@@ -1180,6 +1205,7 @@ pub fn run_rich_job(job: RichJob) -> RichJobDone {
             &job.note_rel,
             &job.stamp,
             job.image_options,
+            job.attachment_folder.as_deref(),
         )
     };
     let convert_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1238,6 +1264,7 @@ mod tests {
             vault_root: note.vault.path().to_owned(),
             note_rel: "note.md".into(),
             stamp: "20261103".into(),
+            attachment_folder: None,
         };
         let authority = okilum_write_authority::Authority::for_root(note.vault.path()).unwrap();
         let hold = authority.begin_drain("rich-paste").unwrap();
@@ -1421,6 +1448,7 @@ mod tests {
                 note_rel: Some("Notes/n.md"),
                 stamp: "20261023120000",
                 ask_above: Some(100 * 1024 * 1024),
+                attachment_folder: None,
             }
         }
     }

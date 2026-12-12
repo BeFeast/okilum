@@ -1,7 +1,7 @@
 //! The Reader's toolbar menu and the normal vault opener.
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use okilum_shell_kit::recent_hover::{self, Hovered, Preview, BODY_SIZE};
+use okilum_shell_kit::recent_hover::{self, Hovered, Preview};
 use okilum_shell_kit::vault_switcher::{self, OpenVault, Vaults, MENU_LIMIT};
 use reader_recent::gallery;
 use std::{collections::HashMap, rc::Rc, sync::Arc};
@@ -147,13 +147,7 @@ fn populate(
             let Some((key, preview)) = previews.read(cx).get(path).cloned() else {
                 return Preview::Loading;
             };
-            match *preview {
-                gallery::Preview::Loading => Preview::Loading,
-                gallery::Preview::Unavailable(ref reason) => {
-                    Preview::Unavailable(reason.clone().into())
-                }
-                ref ready => Preview::Ready(gallery::thumbnail(ready, key, BODY_SIZE, cx)),
-            }
+            gallery::hover_preview(&preview, key, cx)
         });
         for entry in view.recent_vault_entries(true).into_iter().take(5) {
             let (reader, path) = (reader.clone(), entry.path.clone());
@@ -384,6 +378,8 @@ mod tests {
         let mut hover = |row: &'static str, shown: &str| {
             let row = visual.debug_bounds(row).expect("Recent row listed");
             visual.simulate_mouse_move(row.center(), None, Modifiers::default());
+            visual.run_until_parked();
+            visual.executor().advance_clock(Duration::from_millis(150));
             visual.run_until_parked();
             assert!(visual.debug_bounds("recent-hover-card").is_some());
             let states = ["recent-hover-loading", "recent-hover-unavailable"];

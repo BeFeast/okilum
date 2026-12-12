@@ -1,9 +1,9 @@
 //! Real, clipped Reader Markdown for Recent cards; no screenshots or source writes.
 //! Caller owns jobs, cancellation and cache eviction. Never call `load` in render.
 use crate::{markdown_plugins, reader_files, reader_fonts, reader_ui_state, MarkdownImage};
-use gpui::{div, prelude::*, px, rems, AnyElement, App, ElementId};
+use gpui::{div, prelude::*, px, rems, AnyElement, App, ElementId, SharedString};
 use gpui_component::{
-    text::{SelectionFormat, TextView},
+    text::{LinkPresentation, SelectionFormat, TextView},
     ActiveTheme as _,
 };
 use okilum_core::{
@@ -137,6 +137,7 @@ pub(crate) struct Prepared {
     revision: [u8; 32],
     document: ReaderDocument,
     pub(crate) partial: bool,
+    pub(super) source_url: Option<SharedString>,
 }
 impl Prepared {
     /// Key for the gallery's standard 144px-high preview.
@@ -224,6 +225,8 @@ pub(crate) fn load(root: &Path, relative: &str) -> anyhow::Result<Prepared> {
         resolved,
         revision,
         document,
+        source_url: okilum_core::properties::frontmatter_block(&text)
+            .and_then(okilum_shell_kit::recent_hover::source_url),
         partial: partial || clipped,
     })
 }
@@ -290,6 +293,10 @@ pub(crate) fn render(
     .font_family(reader_fonts::note(cx))
     .text_size(px(base))
     .text_color(cx.theme().foreground)
+    .link_presentation(|_| LinkPresentation {
+        inert: true,
+        ..Default::default()
+    })
     .selectable(false)
     .scrollable(false)
     .w_full();

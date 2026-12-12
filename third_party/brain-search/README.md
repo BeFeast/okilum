@@ -1,7 +1,7 @@
 # Vendored brain-search
 
 Source: [brain-gardener](https://git.oklabs.uk/BeFeast/brain-gardener),
-`crates/brain-search` at `4fc81b62302bf958d450b67469fbb692dc8f74f0`.
+`crates/brain-search` at `bf9e193e78b820c138c4411918de3533cdaf7bdb`.
 
 The Rust sources are byte-for-byte copies. The manifest spells out
 `edition = "2021"` and `license = "MIT"` from the upstream workspace.

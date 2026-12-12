@@ -25,7 +25,7 @@ pub(super) struct Blocks {
 /// Where a view row opens: its task, heading anchor, line, or the note.
 #[derive(Clone)]
 pub(super) struct OpenTarget {
-    path: String,
+    pub(super) path: String,
     line: Option<usize>,
     anchor: Option<String>,
     task: Option<IndexedTask>,
@@ -470,7 +470,13 @@ pub(super) fn install(view: TextView, reader: WeakEntity<Reader>) -> TextView {
             };
             if let Some(tree) = &block.tree {
                 return tree
-                    .render(&content.tree_expansion, &reference.nonce, &reader, cx)
+                    .render(
+                        &content.tree_expansion,
+                        &reference.nonce,
+                        &reader,
+                        &root,
+                        cx,
+                    )
                     .into_any_element();
             }
             render_block(block, &reference.nonce, reference.index, &reader, &root, cx)
@@ -573,7 +579,6 @@ impl RowRenderer<'_> {
             anchor: row.anchor.clone(),
             task: row.open_task.clone(),
         };
-        let open_tooltip = format!("Open {} — {}", row_source(&row.path, row.line), row.primary);
         let mut line = h_flex()
             .id(SharedString::from(format!(
                 "view-action-row-{nonce}-{block_ix}-{row_ix}"
@@ -653,7 +658,6 @@ impl RowRenderer<'_> {
                 .overflow_hidden()
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .tooltip(open_tooltip)
                 .accessibility_label(row.primary.clone())
                 .debug_selector(move || format!("view-action-open-{block_ix}-{row_ix}"))
                 .on_click(move |_, window, cx| {
@@ -726,6 +730,8 @@ impl RowRenderer<'_> {
             );
         }
 
+        let preview = reader_title_nav::Entry::file(&row.path, Vault::title_of(&row.path));
+        let line = reader_recent::list_hover(line, root, preview).segment(row_ix);
         if stacked && !row.meta.is_empty() {
             v_flex()
                 .w_full()

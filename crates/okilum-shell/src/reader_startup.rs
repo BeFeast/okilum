@@ -95,18 +95,20 @@ struct FallbackData {
     listing: Listing,
 }
 
-/// Startup history, restorable windows, and pre-resolved first window loaded
-/// off the main thread so disk I/O overlaps with platform initialization.
+/// Startup history and restorable windows loaded off the main thread so disk
+/// I/O overlaps with platform initialization. Saved target validation runs
+/// after the front window is visible (#3807).
 pub(crate) struct Preloaded {
     directory: Option<PathBuf>,
     restorable: Vec<(super::reader_open_windows::Window, bool)>,
-    first_resolved: Option<anyhow::Result<Opts>>,
-    names: Vec<(PathBuf, String)>,
     sync_names: Vec<(PathBuf, String)>,
     fallback: Option<FallbackData>,
 }
 
 fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
+    if let Ok(directory) = &directory {
+        reader_recent_vaults::prune_user_history(directory);
+    }
     let history = history(directory);
     let listing = history
         .as_ref()
@@ -164,7 +166,6 @@ fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
 fn load_startup_data(
     directory: Option<PathBuf>,
     diagnostics: Option<super::reader_diagnostics::Trace>,
-    resolve_base: Option<Opts>,
 ) -> Preloaded {
     let _phase = diagnostics
         .as_ref()
@@ -172,54 +173,23 @@ fn load_startup_data(
     let directory = directory
         .map(Ok)
         .unwrap_or_else(reader_history::state_directory);
-    // #3208: the user's own history drops folders nobody chose as a vault.
-    if let Ok(dir) = &directory {
-        if reader_recent_vaults::users_history(dir) {
-            if let Err(error) =
-                reader_recent_vaults::prune(dir, reader_recent_vaults::Places::current())
-            {
-                diagnostic_error!("Cannot tidy the recent vaults: {error:#}");
-            }
-        }
-    }
+    let selection_phase = diagnostics
+        .as_ref()
+        .map(|trace| trace.phase("startup_saved_window_selection"));
     let restorable = directory
         .as_deref()
         .map(|dir| restorable_windows(dir, super::reader_open_windows::load_session_windows(dir)))
         .unwrap_or_default();
-    let first_resolved = resolve_base.and_then(|mut base| {
-        let ((root, note), single_file) = restorable.last()?.clone();
-        if let Ok(dir) = &directory {
-            base.session_directory = Some(dir.clone());
-        }
-        let state = base.session_directory.clone();
-        Some(reader_open::resolve_sync(
-            Opts {
-                vault: Some(root),
-                note,
-                single_file,
-                restore_workspace: true,
-                ..base
-            },
-            state,
-        ))
-    });
+    drop(selection_phase);
     // Defer start-screen `check_all` (1.5 s timeout) and draft scans when restoring windows.
     if restorable.is_empty() {
         return Preloaded {
             directory: None,
             restorable,
-            first_resolved,
-            names: Vec::new(),
             sync_names: Vec::new(),
             fallback: Some(load_fallback_data(directory)),
         };
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let names = restorable
-        .iter()
-        .filter(|((r, _), _)| seen.insert(r.clone()))
-        .filter_map(|((r, _), _)| super::vault_name::read(r).map(|n| (r.clone(), n)))
-        .collect();
     let sync_names = directory
         .as_deref()
         .map(super::vault_name::read_sync_names)
@@ -227,8 +197,6 @@ fn load_startup_data(
     Preloaded {
         directory: directory.ok(),
         restorable,
-        first_resolved,
-        names,
         sync_names,
         fallback: None,
     }
@@ -236,11 +204,10 @@ fn load_startup_data(
 
 /// Preload startup history and resolve the first restorable window off the
 /// main thread while platform initialization runs.
-pub(crate) fn preload(mut opts: Opts) -> Preloaded {
-    opts.restore_workspace = true;
+pub(crate) fn preload(opts: Opts) -> Preloaded {
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
-    load_startup_data(directory, diagnostics, Some(opts))
+    load_startup_data(directory, diagnostics)
 }
 
 pub(crate) fn launch(opts: Opts, cx: &mut App) {
@@ -264,7 +231,7 @@ pub(crate) fn launch_with_preloaded(
                 Ok(data) => data,
                 Err(_) => {
                     cx.background_executor()
-                        .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                        .spawn(async move { load_startup_data(directory, diagnostics) })
                         .await
                 }
             },
@@ -273,21 +240,24 @@ pub(crate) fn launch_with_preloaded(
                     .spawn(async move {
                         handle
                             .join()
-                            .unwrap_or_else(|_| load_startup_data(directory, diagnostics, None))
+                            .unwrap_or_else(|_| load_startup_data(directory, diagnostics))
                     })
                     .await
             }
             None => {
                 cx.background_executor()
-                    .spawn(async move { load_startup_data(directory, diagnostics, None) })
+                    .spawn(async move { load_startup_data(directory, diagnostics) })
                     .await
             }
         };
         if !preloaded.restorable.is_empty() {
-            let (names, sync_names) = (preloaded.names, preloaded.sync_names);
-            let (restorable, first_resolved) = (preloaded.restorable, preloaded.first_resolved);
+            let sync_names = preloaded.sync_names;
+            let restorable = preloaded.restorable;
+            let names_roots: Vec<PathBuf> = restorable
+                .iter()
+                .map(|((root, _), _)| root.clone())
+                .collect();
             let restored = cx.update(|cx| {
-                super::vault_name::remember(names, cx);
                 super::vault_name::remember_sync(sync_names, cx);
                 if cx.global::<Startup>().superseded {
                     return None;
@@ -295,17 +265,25 @@ pub(crate) fn launch_with_preloaded(
                 if let Some(dir) = &preloaded.directory {
                     opts.session_directory = Some(dir.clone());
                 }
-                Some(restore_session_windows_with_first(
-                    restorable,
-                    first_resolved,
-                    opts.clone(),
-                    cx,
-                ))
+                Some(restore_session_windows(restorable, opts.clone(), cx))
             });
             let Some(restoring) = restored else {
                 return;
             };
             if restoring.await {
+                let names = cx.background_executor().spawn(async move {
+                    names_roots
+                        .into_iter()
+                        .filter_map(|root| super::vault_name::read(&root).map(|name| (root, name)))
+                        .collect::<Vec<_>>()
+                });
+                let names = names.await;
+                cx.update(|cx| super::vault_name::remember(names, cx));
+                if let Some(directory) = preloaded.directory {
+                    cx.background_executor()
+                        .spawn(async move { reader_recent_vaults::prune_user_history(&directory) })
+                        .detach();
+                }
                 return;
             }
             // No saved window could be opened: try the default, then the
@@ -504,7 +482,7 @@ fn restorable_windows(
             paths.entry(root.clone()).or_default().push(note.clone());
         }
     }
-    let roots = reader_path_moves::known_roots(Some(directory));
+    let roots = reader_path_moves::known_roots(Some(directory), true);
     let cutovers: std::collections::BTreeMap<_, _> = paths
         .keys()
         .filter_map(|root| {
@@ -517,7 +495,9 @@ fn restorable_windows(
     let plans: std::collections::BTreeMap<_, _> = paths
         .into_iter()
         .map(|(root, saved)| {
-            let plan = reader_path_moves::resolve(&root, Some(directory), saved, None);
+            let plan = okilum_shell_kit::reader_sidebar::moves::resolve_startup_selection(
+                &root, directory, saved,
+            );
             (root, plan)
         })
         .collect();
@@ -600,15 +580,6 @@ fn restore_session_windows(
     base: Opts,
     cx: &mut App,
 ) -> Task<bool> {
-    restore_session_windows_with_first(windows, None, base, cx)
-}
-
-fn restore_session_windows_with_first(
-    windows: Vec<(super::reader_open_windows::Window, bool)>,
-    mut first_resolved: Option<anyhow::Result<Opts>>,
-    base: Opts,
-    cx: &mut App,
-) -> Task<bool> {
     cx.spawn(async move |cx| {
         let mut opened = 0;
         let mut skipped = Vec::new();
@@ -636,7 +607,6 @@ fn restore_session_windows_with_first(
                     .then(|| reader_open::reader_of(&root, cx))
                     .flatten()
             }) {
-                let _ = first_resolved.take();
                 let duplicating = cx.update(|cx| {
                     reader_open::duplicate_window_behind(
                         source,
@@ -663,41 +633,82 @@ fn restore_session_windows_with_first(
                 }
                 continue;
             }
-            let resolved = match first_resolved.take() {
-                Some(resolved) => resolved,
-                None => {
-                    let opts = Opts {
-                        vault: Some(root.clone()),
-                        note,
-                        single_file,
-                        restore_workspace: true,
-                        ..base.clone()
-                    };
-                    let resolving = cx.update(|cx| reader_open::resolve(opts, cx));
+            let open_opts = Opts {
+                vault: Some(root.clone()),
+                note: note.clone(),
+                single_file,
+                restore_workspace: true,
+                frame_slot: Some(slot),
+                ..base.clone()
+            };
+            let is_front = front.is_none();
+            let handle = if is_front {
+                match cx.update(|cx| {
+                    reader_open::open_reader_window(open_opts.clone(), None, None, front, cx)
+                }) {
+                    Ok(handle) => {
+                        #[cfg(any(test, debug_assertions))]
+                        okilum_shell_kit::reader_startup_saved_target::test_record_front_window_opened();
+                        handle
+                    }
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        continue;
+                    }
+                }
+            } else {
+                let resolved = {
+                    let resolving = cx.update(|cx| reader_open::resolve(open_opts.clone(), cx));
                     resolving.await
+                };
+                let opts = match resolved {
+                    Ok(opts) => Opts {
+                        frame_slot: Some(slot),
+                        ..opts
+                    },
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        continue;
+                    }
+                };
+                match cx.update(|cx| reader_open::open_reader_window(opts, None, None, front, cx)) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
+                        skipped.push(root);
+                        continue;
+                    }
                 }
             };
-            let opts = match resolved {
-                Ok(opts) => Opts {
-                    frame_slot: Some(slot),
-                    ..opts
-                },
-                Err(error) => {
-                    diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
-                    skipped.push(root);
-                    continue;
-                }
-            };
-            let handle = match cx
-                .update(|cx| reader_open::open_reader_window(opts, None, None, front, cx))
-            {
-                Ok(handle) => handle,
-                Err(error) => {
-                    diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
-                    skipped.push(root);
-                    continue;
-                }
-            };
+            if is_front {
+                let validating =
+                    cx.update(|cx| reader_open::resolve_saved_startup_target(open_opts, cx));
+                let root_for_fail = root.clone();
+                cx.spawn(async move |cx| {
+                    if let Err(error) = validating.await {
+                        cx.update(|cx| {
+                            diagnostic_error!(
+                                "Cannot reopen {}: {error:#}",
+                                root_for_fail.display()
+                            );
+                            reader_open::show_error(error, cx);
+                            if cx.windows().contains(&handle) {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    super::reader_diagnostics::window_close_requested(
+                                        window,
+                                        cx,
+                                        "saved target validation failed",
+                                    );
+                                    window.remove_window();
+                                });
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
             opened += 1;
             // One window at a time: the next opens once this one has its
             // note, so restored windows never prepare at once. The front
@@ -2236,6 +2247,9 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir(&vault).unwrap();
         std::fs::write(vault.join("a.md"), "# Hello\n").unwrap();
+        let descriptor = okilum_core::vault_descriptor::path(&vault);
+        std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+        std::fs::write(descriptor, r#"{"name":"Saved vault"}"#).unwrap();
         std::fs::write(
             state.join("open-windows.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -2271,6 +2285,7 @@ mod tests {
         });
         cx.run_until_parked();
         let opened: Vec<_> = cx.update(|cx| {
+            assert_eq!(super::super::vault_name::shown(&vault, cx), "Saved vault");
             reader_open::readers(cx)
                 .into_iter()
                 .map(|r| r.read(cx).vault_root.clone())

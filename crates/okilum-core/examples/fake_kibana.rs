@@ -48,6 +48,8 @@ fn main() -> anyhow::Result<()> {
             "Scenario: sync | investigation | live | async | partial-id | partial | timeout | legacy | lower-bound | catalog-403 | catalog-404 | catalog-empty | catalog-malformed"
         ),
     };
+    let observe =
+        std::env::var_os("OKILUM_FAKE_KIBANA_LOG_REQUESTS").map(|_| log_request as fn(&str, &str));
     if mode == "live" {
         let [after_flag, after, for_flag, duration] =
             args.collect::<Vec<_>>().try_into().map_err(|_| {
@@ -62,7 +64,7 @@ fn main() -> anyhow::Result<()> {
         let after = after.parse::<u32>()?;
         let duration = duration.parse::<u32>()?;
         anyhow::ensure!(after > 0 && duration > 0, "Outage times must be positive");
-        let server = FakeKibana::start(&address, 603, scenario)?;
+        let server = FakeKibana::start_with_request_observer(&address, 603, scenario, observe)?;
         return run_live(
             &server,
             Duration::from_secs(after.into()),
@@ -70,7 +72,7 @@ fn main() -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(args.next().is_none(), "Unexpected argument");
-    let server = FakeKibana::start(&address, 603, scenario)?;
+    let server = FakeKibana::start_with_request_observer(&address, 603, scenario, observe)?;
     println!("Endpoint: {}\nIndex: remote-*:events\nTime: 2026-11-01T00:00:00Z to 2026-11-05T00:00:00Z\nAPI key: test-secret\nSynthetic only; adds one current and one late event every two seconds", server.endpoint);
     if mode == "investigation" {
         server.state.lock().unwrap().records = (0..603)
@@ -97,6 +99,15 @@ fn main() -> anyhow::Result<()> {
         server.add(make(next));
         next += 1;
     }
+}
+
+#[cfg(debug_assertions)]
+fn log_request(method: &str, path: &str) {
+    let arrival = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    println!("request {arrival} {method} {path}");
 }
 
 #[cfg(debug_assertions)]

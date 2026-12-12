@@ -1,7 +1,9 @@
 //! Read-only portfolio projection for the Projects picker.
 //!
-//! A goal promotes only the T3 projects its `t3:` list names. Automatic
-//! matching by folder or name is not part of this projection (#3593).
+//! A goal promotes the T3 projects its `t3:` list names. A goal without that
+//! list can also promote a workspace on this machine that lies inside its
+//! folder and inside no other goal's folder (rule A4,
+//! `docs/projects-picker-fallback.md`). There is no matching by name.
 use super::{catalog, picker::T3Entry, Kind, Manager, Project};
 use okilum_core::vault_descriptor::{self, Lifecycle};
 use serde::Deserialize;
@@ -13,7 +15,7 @@ use std::{
 const GOALS: &str = "state/dev/portfolio/goals.yaml";
 const FOLDER_PREFIX: &str = "portfolio-folder/";
 mod binding;
-pub use binding::ManagerBindingEdit;
+pub use binding::{ManagerBindingEdit, RetainedCreationScopeChanged, RetainedManagerCreation};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +63,10 @@ struct Goal {
     /// C4): deleted, not synced yet, or escaping. The goal promotes nothing.
     #[serde(skip)]
     missing: bool,
+    /// The canonical folder `vault:` resolves to inside the vault; the
+    /// containment side of rule A4.
+    #[serde(skip)]
+    real: Option<PathBuf>,
 }
 
 impl Portfolio {
@@ -78,10 +84,10 @@ impl Portfolio {
                 .filter(|(_, goal)| !goal.scratch && !goal.missing)
                 .map_or(Ok(None), |(slug, goal)| goal.manager(slug));
         }
-        match self.listed_by(entry, local_environment).as_slice() {
+        match self.candidates(entry, local_environment).as_slice() {
             [] => Ok(None),
             [slug] => self.projects[*slug].manager(slug),
-            _ => Err("More than one portfolio goal lists this T3 project."),
+            _ => Err("More than one portfolio goal lists or contains this T3 project."),
         }
     }
 
@@ -140,13 +146,20 @@ impl Portfolio {
             // of the folder (or its nearest existing ancestor) up to the vault
             // root, along the declared path and, when it resolves through a
             // symlink, along the real folder inside the vault as well.
+            // The real folder's own vault-relative path counts as well, so a
+            // symlink cannot hide a scratch folder behind a plain name.
             goal.scratch = relative.is_some_and(|relative| {
                 scratch_path(&relative.to_string_lossy())
                     || normal
                         .is_some_and(|relative| archived_in_vault(&vault.join(relative), vault))
-            }) || real
-                .as_deref()
-                .is_some_and(|folder| archived_in_vault(folder, root));
+            }) || real.as_deref().is_some_and(|folder| {
+                scratch_path(
+                    &folder
+                        .strip_prefix(root)
+                        .unwrap_or(folder)
+                        .to_string_lossy(),
+                ) || archived_in_vault(folder, root)
+            });
             goal.vault = real
                 .as_deref()
                 .map(|folder| vault.join(folder.strip_prefix(root).expect("checked above")));
@@ -157,6 +170,7 @@ impl Portfolio {
             });
             // C4: a declared folder that is not there is never taken as clean.
             goal.missing = explicit && real.is_none();
+            goal.real = real;
             if goal.title.is_none() {
                 goal.area = goal
                     .vault
@@ -176,7 +190,7 @@ impl Portfolio {
     ) -> Vec<T3Entry> {
         let listed: Vec<_> = entries
             .iter()
-            .map(|entry| self.listed_by(entry, local_environment))
+            .map(|entry| self.candidates(entry, local_environment))
             .collect();
         let bindings = assign(&listed);
         for entry in &mut entries {
@@ -221,6 +235,7 @@ impl Portfolio {
                 vault_name: None,
                 linked_vault_issue: None,
                 workspace_root: None,
+                local_workspace: None,
                 repository: None,
                 project: Project {
                     folder,
@@ -239,6 +254,52 @@ impl Portfolio {
             })
         }));
         entries
+    }
+
+    /// The goals `entry` may bind to: the goals whose `t3` list names it, or
+    /// when none does, the goals whose folder contains it (rule A4). The
+    /// caller binds only a single candidate.
+    fn candidates(&self, entry: &T3Entry, local_environment: Option<&str>) -> Vec<&str> {
+        let listed = self.listed_by(entry, local_environment);
+        if listed.is_empty() {
+            self.containing(entry, local_environment)
+        } else {
+            listed
+        }
+    }
+
+    /// Rule A4: the goals without a `t3` list whose canonical folder contains
+    /// the canonical workspace of a row from this machine, with no scratch or
+    /// archived folder in between. `local_workspace` is set only for such
+    /// rows; a linked row never matches here. This reads no file: the
+    /// evidence was gathered with the snapshot, off the UI thread.
+    fn containing(&self, entry: &T3Entry, local_environment: Option<&str>) -> Vec<&str> {
+        let Some(workspace) = entry.local_workspace.as_ref() else {
+            return Vec::new();
+        };
+        if entry.archived || entry.peer.is_some() {
+            return Vec::new();
+        }
+        self.projects
+            .iter()
+            .filter(|(_, goal)| {
+                !goal.scratch
+                    && !goal.missing
+                    && goal.t3.is_empty()
+                    && goal
+                        .env
+                        .as_deref()
+                        .is_none_or(|env| Some(env) == local_environment)
+                    && goal.real.as_deref().is_some_and(|folder| {
+                        workspace.path.starts_with(folder)
+                            && !workspace
+                                .excluded
+                                .iter()
+                                .any(|excluded| excluded.starts_with(folder))
+                    })
+            })
+            .map(|(key, _)| key.as_str())
+            .collect()
     }
 
     /// The goals whose `t3` list names `entry` (or its executor project). An
@@ -294,8 +355,9 @@ impl Goal {
 }
 
 /// The assignment rule (`docs/projects-picker.md`, "Assignment rule").
-/// `listed[i]` names the goals that list entry `i`. An entry listed by exactly
-/// one goal binds to it (A1); one listed by two or more binds to none (A2).
+/// `listed[i]` names the goals that list (or, by A4, contain) entry `i`. An
+/// entry with exactly one such goal binds to it (A1, A4); one with two or
+/// more binds to none (A2, and nested goal folders under A4).
 /// Returns, per goal, the entries it binds. Activity and input order never
 /// take part.
 fn assign<'a>(listed: &[Vec<&'a str>]) -> BTreeMap<&'a str, Vec<usize>> {
@@ -330,6 +392,52 @@ pub fn archived_workspace(root: &str, vault: Option<&catalog::ProjectVault>) -> 
             .is_some_and(|vault| archived_in_vault(&vault.folder, &vault.root))
 }
 
+/// Rule A4 evidence for a workspace on this machine, read off the UI thread
+/// with the picker snapshot and shared by the picker and Manager resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalWorkspace {
+    /// The canonical workspace directory, inside the canonical vault.
+    pub path: PathBuf,
+    /// `path` and its ancestors inside the vault that are scratch, archived
+    /// or read-only. A goal folder at or above one of them does not contain
+    /// the workspace.
+    pub excluded: Vec<PathBuf>,
+}
+
+impl LocalWorkspace {
+    /// The evidence for `workspace_root` now. `previous` is the evidence of
+    /// an earlier snapshot of the same row: kept only while the workspace
+    /// still resolves to the same directory, so a removed workspace or a
+    /// symlink retargeted elsewhere drops its binding on the next snapshot.
+    /// `None` for a relative, missing or out-of-vault workspace.
+    pub fn read(workspace_root: &str, vault: &Path, previous: Option<Self>) -> Option<Self> {
+        let path = Path::new(workspace_root)
+            .is_absolute()
+            .then(|| Path::new(workspace_root).canonicalize().ok())
+            .flatten()
+            .filter(|path| path.is_dir())?;
+        if let Some(previous) = previous.filter(|previous| previous.path == path) {
+            return Some(previous);
+        }
+        let root = vault.canonicalize().ok()?;
+        if !path.starts_with(&root) {
+            return None;
+        }
+        let excluded = path
+            .ancestors()
+            .take_while(|parent| parent.starts_with(&root))
+            .filter(|parent| {
+                parent
+                    .file_name()
+                    .is_some_and(|name| scratch_path(&name.to_string_lossy()))
+                    || archived_folder(parent)
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        Some(Self { path, excluded })
+    }
+}
+
 fn scratch_path(path: &str) -> bool {
     path.split(['/', '\\'])
         .any(|part| part == "qa-evidence" || part.starts_with("fixture-"))
@@ -341,12 +449,15 @@ fn archived_in_vault(folder: &Path, root: &Path) -> bool {
     folder
         .ancestors()
         .take_while(|parent| parent.starts_with(root))
-        .any(|parent| {
-            Lifecycle::load(parent) == Lifecycle::Archive
-                || vault_descriptor::read(parent).is_some_and(|value| {
-                    value["read_only"].as_bool() == Some(true)
-                        || value["lifecycle"]["state"].as_str() == Some("read_only")
-                })
+        .any(archived_folder)
+}
+
+/// Whether `folder` itself is archived or read-only.
+fn archived_folder(folder: &Path) -> bool {
+    Lifecycle::load(folder) == Lifecycle::Archive
+        || vault_descriptor::read(folder).is_some_and(|value| {
+            value["read_only"].as_bool() == Some(true)
+                || value["lifecycle"]["state"].as_str() == Some("read_only")
         })
 }
 
@@ -364,6 +475,7 @@ mod tests {
             vault_name: None,
             linked_vault_issue: None,
             workspace_root: Some(root.into()),
+            local_workspace: None,
             repository: None,
             project: Project {
                 folder: PathBuf::new(),

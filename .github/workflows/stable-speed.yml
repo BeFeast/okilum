@@ -115,5 +115,5 @@ jobs:
             ${{ runner.temp }}/speed/**/app.log
             ${{ runner.temp }}/speed/**/home/okilum/reader-diagnostic.log
             ${{ runner.temp }}/search.json
-          retention-days: 30
+          retention-days: 3
           if-no-files-found: warn

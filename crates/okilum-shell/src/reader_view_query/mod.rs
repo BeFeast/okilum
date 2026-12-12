@@ -383,6 +383,19 @@ pub(super) fn render(
         .w_full()
         .h_full()
         .max_w(px(reader_ui_state::note_column_width(cx)));
+    let hover = window.use_keyed_state(
+        ("linked-row-hover", content.text.entity_id()),
+        cx,
+        |_, cx| okilum_shell_kit::recent_hover::LinkedRow::new(cx),
+    );
+    let vault = vault_name::shown(&reader.vault_root, cx);
+    let card = okilum_shell_kit::recent_hover::LinkedRow::render(
+        &hover,
+        vault.into(),
+        reader_recent::gallery::hover_preview,
+        cx,
+    );
+    let home = content.home_links.is_some();
     let view = if let Some(links) = &content.home_links {
         reader_plugins(
             reader.vault_root.clone(),
@@ -396,6 +409,46 @@ pub(super) fn render(
     } else {
         actions::install(view, cx.weak_entity())
     };
+    let reader = cx.weak_entity();
+    let view = view.on_link_hover(move |url, active, position, window, cx| {
+        let _ = reader.update(cx, |reader, cx| {
+            let path = if home {
+                reader.track_pointer_link(url, active);
+                reader_hover::resolved_target(
+                    url,
+                    &reader.pane.prepared_links,
+                    &reader.pane.current_rel,
+                )
+                .map(|target| target.path)
+                .or_else(|| {
+                    let (path, _) = split_open_url(url.strip_prefix(WIKI_SCHEME)?);
+                    (!path.is_empty() && path != reader.pane.current_rel).then_some(path)
+                })
+            } else {
+                content
+                    .actions
+                    .open_target(url)
+                    .map(|target| target.path.clone())
+            };
+            if home && path.is_none() {
+                reader.hover_link(url, active, position, window, cx);
+            }
+            let entry = path.filter(|_| active).map(|path| {
+                let label = reader.note_label(&path);
+                reader.list_preview_entry(&path, label)
+            });
+            hover.update(cx, |hover, cx| {
+                hover.track(
+                    url.clone(),
+                    entry,
+                    &reader.vault_root,
+                    reader_recent::hover_load,
+                    window,
+                    cx,
+                );
+            });
+        });
+    });
     Some(
         h_flex()
             .debug_selector(|| "native-query-view".into())
@@ -404,6 +457,7 @@ pub(super) fn render(
             .overflow_hidden()
             .justify_center()
             .child(view)
+            .children(card)
             .into_any_element(),
     )
 }

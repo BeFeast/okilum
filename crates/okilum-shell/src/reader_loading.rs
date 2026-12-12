@@ -141,6 +141,8 @@ enum Event {
         index: Option<PathBuf>,
         titles: std::collections::HashMap<String, String>,
         path_moves: reader_path_moves::Plan,
+        /// Evaluated off the UI thread so ambiguous root EACCES checks never block GPUI.
+        root_unavailable: bool,
     },
     Failed(String, Option<PathBuf>),
 }
@@ -161,7 +163,7 @@ fn prepare_first_with_ui_notes(
     let directory = opts.session_directory.as_deref();
     let resolve_moves = |root: &Path, paths: Vec<String>| {
         let mut plan = reader_path_moves::resolve(root, directory, paths, None);
-        let mut known = reader_path_moves::known_roots(directory);
+        let mut known = reader_path_moves::known_roots(directory, opts.restore_workspace);
         known.extend(notes.keys().cloned());
         if let (Some(cutover), Some(directory)) = (
             reader_path_moves::Cutover::into_grove(root, &known),
@@ -1245,6 +1247,7 @@ fn prepare_rest_with_io_and_snapshot(
         let titles = snapshot.display_titles(&vault.notes);
         drop(title_phase);
         drop(publication_pins);
+        let root_unavailable = published.network_root_unavailable();
         return Ok(Event::Ready {
             move_snapshot: Box::new(snapshot),
             vault: published,
@@ -1254,6 +1257,7 @@ fn prepare_rest_with_io_and_snapshot(
             index: Some(base),
             titles,
             path_moves: Default::default(),
+            root_unavailable,
         });
     }
 }
@@ -3234,7 +3238,14 @@ impl Reader {
         };
         // GPUI's test scheduler times out a blocking wait at random; tests
         // keep the asynchronous publication they were written against.
-        if cfg!(test) {
+        // Restored macOS windows draw while their documents are prepared.
+        if cfg!(test)
+            || (cfg!(target_os = "macos")
+                && self
+                    .loading
+                    .as_ref()
+                    .is_some_and(|load| load.opts.frame_slot.is_some()))
+        {
             return;
         }
         let started = std::time::Instant::now();
@@ -3420,10 +3431,9 @@ impl Reader {
                 index,
                 titles,
                 path_moves,
+                root_unavailable,
             } => {
-                if self.loading.as_ref().unwrap().network
-                    && vault.unreadable.iter().any(|item| item.path == vault.root)
-                {
+                if self.loading.as_ref().unwrap().network && root_unavailable {
                     let load = self.loading.as_mut().unwrap();
                     load.active = false;
                     load.network_waiting = true;

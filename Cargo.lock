@@ -918,13 +918,13 @@ dependencies = [
 name = "brain-search"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "rust-stemmers",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
  "tantivy",
- "walkdir",
 ]
 
 [[package]]
@@ -6359,6 +6359,7 @@ dependencies = [
  "memmap2",
  "notify 8.2.2",
  "okilum-http",
+ "okilum-network-access",
  "okilum-safe-write",
  "okilum-write-authority",
  "palette",
@@ -6447,6 +6448,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "image",
+ "oklabs-feedback-client",
  "reqwest",
  "serde",
  "serde_json",
@@ -6582,6 +6584,7 @@ dependencies = [
  "okilum-safe-write",
  "okilum-shell-brain",
  "okilum-shell-editor",
+ "okilum-shell-feedback",
  "okilum-shell-kit",
  "okilum-shell-logs",
  "okilum-shell-platform",
@@ -6592,6 +6595,7 @@ dependencies = [
  "okilum-sync-controller",
  "okilum-t3",
  "okilum-write-authority",
+ "oklabs-feedback-client",
  "percent-encoding",
  "raw-window-handle",
  "regex",
@@ -6672,6 +6676,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "okilum-shell-feedback"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "image",
+ "okilum-http",
+ "oklabs-feedback-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "okilum-shell-kit"
 version = "0.1.0"
 dependencies = [
@@ -6688,6 +6713,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "okilum-core",
  "okilum-gpui",
+ "okilum-shell-feedback",
  "okilum-t3",
  "okilum-write-authority",
  "raw-window-handle",
@@ -6719,6 +6745,7 @@ dependencies = [
  "log",
  "okilum-core",
  "okilum-gpui",
+ "okilum-network-access",
  "okilum-shell-kit",
  "okilum-shell-platform",
  "okilum-shell-viewers",
@@ -7031,6 +7058,23 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oklabs-feedback-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

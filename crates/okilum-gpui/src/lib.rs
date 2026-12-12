@@ -70,3 +70,37 @@ pub mod __test_support {
         }
     }
 }
+
+/// Whether GPUI was compiled with its `test-support` feature.
+///
+/// GPUI defines `HitboxId::placeholder()` only with that feature. An inherent
+/// associated function shadows a trait one of the same name, so the call
+/// below resolves to GPUI's when it exists and to the fallback otherwise; the
+/// return type then tells which.
+pub fn gpui_test_support() -> bool {
+    use gpui::HitboxId;
+
+    struct Absent;
+    #[allow(dead_code)] // Unused whenever GPUI's own function exists.
+    trait Fallback {
+        fn placeholder() -> Absent;
+    }
+    impl Fallback for HitboxId {
+        fn placeholder() -> Absent {
+            Absent
+        }
+    }
+    trait Probe {
+        const PRESENT: bool;
+    }
+    impl Probe for HitboxId {
+        const PRESENT: bool = true;
+    }
+    impl Probe for Absent {
+        const PRESENT: bool = false;
+    }
+    fn present<T: Probe>(_: T) -> bool {
+        T::PRESENT
+    }
+    present(HitboxId::placeholder())
+}

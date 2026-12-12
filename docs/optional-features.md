@@ -58,6 +58,13 @@ sockets close, panel navigation is released, polling stops and late Sync results
 are discarded. Ordinary update checks and explicit remote document/link actions
 are independent core features and are unaffected.
 
+Kibana history, background reconciliation, Discover lookups, and HTTPS file
+polls use the Logs period. Turning Logs off stops the sessions and keeps the
+rows already on screen with the status “Logs turned off”. After turning Logs
+back on, explicitly Refresh or Apply in Kibana, or Start in HTTPS log files,
+to connect with the new period. An already issued HTTPS file read may finish,
+and its result is discarded.
+
 Regressions cover default/persisted choices, malformed storage preservation,
 failed-save local revocation, actual Settings clicks, lazy/disabled Projects with
 an enabled positive control (#1521), retained HTTP/native/Sync clients, RPC
@@ -97,6 +104,12 @@ on a worker without making network requests.
 “Turn on” saves the feature choice and reveals ⋯ → Logs. “Not now” is remembered
 in sidebar state for that vault. Vaults without saved sources have no Logs offer.
 
+Opening an `okilum://logs` link (saved Kibana source or Discover link) while Logs is
+off does not open the Logs view silently or fail (#3599): the window shows an inline
+“Logs is off” offer with “Turn on Logs” and “Not now”. “Turn on Logs” saves Logs on
+and opens the link's source with no other setup; “Not now” leaves the current note as
+it was.
+
 ## Contextual Sync offer (#3550)
 
 When Sync is off, a desktop Reader for a network or remote FUSE vault shows
@@ -105,3 +118,23 @@ mount detection. Either response is saved for that vault in application sidebar 
 “Set up Sync” opens the existing Sync settings entry and gives it the same
 first-use consent as choosing Sync from the Settings sidebar. The user still
 chooses whether to pair and which vaults to share in the existing setup.
+
+### Local destination for the copy (#3551)
+
+“Choose folder…” in the same offer opens “Local copy of this vault”. The
+person names a folder on this computer (default `~/Okilum/<vault folder>`;
+`~` is expanded). Okilum checks it off the UI thread as it is typed, with the
+rules in `okilum_core::local_copy`, and refuses:
+
+- a path that is not absolute, or `..` below its existing part;
+- the vault itself, a folder inside it (also through a symlink), or a folder
+  that contains it;
+- a folder on a network share or remote FUSE mount (the same detection the
+  Reader uses for network vaults);
+- a file, or an existing folder holding anything other than `.DS_Store`,
+  `Thumbs.db` or `desktop.ini`, since it may contain the person's files.
+
+An accepted folder enables Review, which shows “Copy from” and “Copy to”.
+This step is read-only: it never creates the folder or copies a note, and
+the offer stays until it is answered. The copy itself (#3552) must run the
+same check again right before writing.

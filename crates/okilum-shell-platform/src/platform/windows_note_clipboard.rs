@@ -251,6 +251,7 @@ mod provider {
         context: PasteContext,
         options: note_paste::image_import::Options,
         ask_above: Option<u64>,
+        attachment_folder: Option<String>,
     }
     type ReadSnapshot =
         Arc<dyn Fn(&ClipboardReadRequest, Instant) -> Result<Snapshot, Error> + Send + Sync>;
@@ -319,6 +320,9 @@ mod provider {
                 context: context.clone(),
                 options: okilum_shell_kit::reader_ui_state::image_import_options(cx),
                 ask_above: note_paste::ask_above_bytes(cx),
+                attachment_folder: okilum_shell_kit::reader_ui_state::attachment_folder(
+                    &self.root, cx,
+                ),
             });
             // Retain the editor's asynchronous request/cancellation/selection guard.
             None
@@ -386,6 +390,7 @@ mod provider {
                     note_rel: Some(&note),
                     stamp: &stamp,
                     ask_above: job.ask_above,
+                    attachment_folder: job.attachment_folder.as_deref(),
                 };
                 let mut routed = *route_snapshot_with(snapshot, &context, flavor_reader)
                     .inspect_err(|error| {

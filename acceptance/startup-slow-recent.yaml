@@ -1,0 +1,14 @@
+# A distant path in recent history must not delay the saved Reader.
+start_screen: true
+note: '# Saved Reader note'
+known_vaults:
+  - path: qa-evidence/stale-vault
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [300, 46, 760, 610]
+ready_text: Saved Reader note
+slow_recent_validation: qa-evidence/stale-vault
+steps:
+  - id: selected-note-restored
+    text: Saved Reader note

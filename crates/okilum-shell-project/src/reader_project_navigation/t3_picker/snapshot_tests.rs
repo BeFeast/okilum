@@ -7,6 +7,8 @@ use okilum_t3::stream::shell::Thread;
 use serde_json::json;
 use std::time::Instant;
 
+mod portfolio_fallback;
+
 const PROJECTS: usize = 41;
 const THREADS: usize = 800;
 const EVENTS: u32 = 40;
@@ -87,7 +89,13 @@ fn a_linked_workspace_can_draw_a_logo_from_its_local_vault_copy() {
         ..Default::default()
     };
 
-    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    let work = path_work(
+        &vault,
+        &[],
+        None,
+        &RowOrigin::Linked(peer.clone()),
+        &project,
+    );
     assert_eq!(
         work.entry.project.appearance.logo,
         Some(logo.canonicalize().unwrap())
@@ -96,7 +104,13 @@ fn a_linked_workspace_can_draw_a_logo_from_its_local_vault_copy() {
     let shared = scratch.path().join("shared.svg");
     std::fs::write(&shared, "<svg/>").unwrap();
     project.favicon_path = Some(shared.display().to_string());
-    let work = path_work(&vault, &[], None, Some(&peer), &project);
+    let work = path_work(
+        &vault,
+        &[],
+        None,
+        &RowOrigin::Linked(peer.clone()),
+        &project,
+    );
     assert!(work.entry.project.appearance.logo.is_none());
 }
 
@@ -117,7 +131,9 @@ async fn thread_updates_reuse_the_per_project_path_work(cx: &mut gpui::TestAppCo
                 None,
                 open.clone(),
                 $catalog,
-                None,
+                &RowOrigin::Primary {
+                    this_machine: false,
+                },
             )
             .await
         };
@@ -129,7 +145,9 @@ async fn thread_updates_reuse_the_per_project_path_work(cx: &mut gpui::TestAppCo
                 None,
                 open.clone(),
                 $catalog,
-                None,
+                &RowOrigin::Primary {
+                    this_machine: false,
+                },
                 $paths,
             )
             .await

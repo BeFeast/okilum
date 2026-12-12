@@ -494,6 +494,7 @@ impl Reader {
             }
         };
         let stamp = attachments::stamp_now();
+        let attachment_folder = crate::reader_ui_state::attachment_folder(&self.vault_root, cx);
         let context = RouteContext {
             // A plain file takes the paths as text.
             mode: if plain_file {
@@ -508,6 +509,7 @@ impl Reader {
             stamp: &stamp,
             image_options: crate::reader_ui_state::image_import_options(cx),
             ask_above: crate::note_paste::ask_above_bytes(cx),
+            attachment_folder: attachment_folder.as_deref(),
         };
         let started = std::time::Instant::now();
         match router::route(board, &context) {
@@ -723,15 +725,17 @@ impl Reader {
                 note_rel,
                 stamp,
                 image_options,
+                attachment_folder,
                 anchor,
             } => {
                 let work = move || {
-                    attachments::save_pasted_image_with(
+                    attachments::save_pasted_image_with_folder(
                         &vault_root,
                         &note_rel,
                         &image,
                         &stamp,
                         image_options,
+                        attachment_folder.as_deref(),
                     )
                     .map(|saved| (saved.embed, saved.paths))
                     .map_err(|error| error.user_text())
@@ -1816,6 +1820,7 @@ mod attachment_refresh_tests {
                         stamp: "1743".into(),
                         anchor,
                         image_options: options,
+                        attachment_folder: None,
                     }
                 } else {
                     let mut plan = files::plan(

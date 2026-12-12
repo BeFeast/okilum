@@ -405,7 +405,7 @@ The stage-1 code runs after the first frame, but it is proven per slice:
 |---|---|---|---|---|
 | Hosted runner, stable-speed (tiny note) | main `4ad0156c4` (pre-stage-1) | 320.0 / 323.5 ms | product 300 ✗, ceiling 1100 ✓ | baseline |
 | Hosted runner, stable-speed | each slice head | to fill | ≤ baseline + max(10 ms, 3%) | per slice |
-| Hosted runner, layout-vault probe | parent vs head | to fill | same | slice 6 |
+| Hosted runner, layout-vault probe (#3667, Now feed beside Tree: #3723 removed Areas) | parent `7c4ad2e94` (+ probe diagnostic) vs head `6484f15f9`, same product source, run 48719808440 | 521.5 / 552.2 vs 522.4 / 534.6 ms (+1.0 ms) | +15.6 ms allowed, ceiling 1100 ✓ | PASS (noise floor; per later slice) |
 | M4, 5 launches | Stable before / stage-1 build | to fill | after ≤ before | F-20 day |
 | Linux desktop, 5 launches | Stable before / stage-1 build | to fill | after ≤ before | F-20 day |
 

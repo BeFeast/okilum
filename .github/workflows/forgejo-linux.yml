@@ -173,6 +173,7 @@ jobs:
             dist/appimage/SHA256SUMS
             dist/appimage/provenance.json
             dist/appimage/bundled-libraries.txt
+          # AppImage acceptance can select an older producer run. The beta release also reads this payload.
           retention-days: 7
           if-no-files-found: error
       - name: Verify AppImage package
@@ -213,7 +214,7 @@ jobs:
         with:
           name: linux-appimage-evidence-${{ github.sha }}
           path: dist/appimage/evidence/
-          retention-days: 7
+          retention-days: 3
           if-no-files-found: warn
 
   linux:

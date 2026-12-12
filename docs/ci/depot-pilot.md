@@ -62,8 +62,11 @@ GitHub's five-Mac sub-cap; the Depot runner pool is separate.
    `OKILUM_DEPOT_PILOT_END` to UTC epoch seconds at most 14 days apart, and
    `OKILUM_DEPOT_PILOT_CAP_USD=500` (or the explicitly approved higher ceiling).
    Set `OKILUM_DEPOT_PILOT_ENABLED=true` only once the guard is reviewed and its
-   permissions/usage readback have been verified. Let the ordinary 5-minute tick
-   validate the guard first; no workflow dispatch is needed.
+   permissions/usage readback have been verified. The guard's 5-minute schedule
+   is off while the pilot is off (since 2026-12-11); restore
+   `schedule: - cron: '*/5 * * * *'` in `.forgejo/workflows/depot-pilot-guard.yml`
+   before enabling, and let the 5-minute tick validate the guard first. Until
+   then the guard runs only by manual dispatch.
 7. Once the paid pilot and its infrastructure changes are authorized, set
    **GitHub** repo variables
    `OKILUM_DEPOT_MACOS_RUNNER=depot-macos-15` and

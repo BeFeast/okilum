@@ -65,6 +65,7 @@ class Rig:
         isolated HOME so audio output can be verified without sound hardware."""
         self.root = root
         self.pointer = None
+        self.output_size = (width, 768)
         self.audio_capture = None
         self.run = Path(tempfile.mkdtemp(prefix='okime-'))
         cfg = root / 'home' / '.config'
@@ -219,6 +220,14 @@ class Rig:
         wlr = lambda *a: subprocess.run(['wlrctl', 'pointer', *map(str, a)], env=self.env, check=True)
         wlr('move', -10000, -10000)
         wlr('move', x, y)
+
+    def move_pointer_direct(self, x, y):
+        """Move to an output pixel without first passing through the top-left corner."""
+        if self.pointer is None:
+            raise ValueError('hover_direct requires rig.persistent_pointer')
+        now = int(time.monotonic() * 1000) & 0xffffffff
+        wayland_request(self.pointer, 4, 1, struct.pack('=IIIII', now, x, y, *self.output_size))
+        wayland_request(self.pointer, 4, 4)  # frame
 
     def click(self, x, y, hold=None):
         """A left click at output pixel (x, y), optionally with a modifier held."""

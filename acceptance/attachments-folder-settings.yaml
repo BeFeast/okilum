@@ -1,0 +1,85 @@
+# Issue #3637: Settings → Vaults shows an Attachments folder option with a
+# sensible default, saves new pasted attachments to the configured folder,
+# resolves the inserted embed, and leaves existing attachments untouched.
+generate:
+  - {path: attachments/existing.png, kind: png, color: "#20c060"}
+  - path: Notes/demo.md
+    kind: text
+    text: |
+      # Attachments test
+
+      ![[existing.png]]
+open: Notes/demo.md
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: vaults
+region: [0, 0, 1366, 768]
+ready_text: Attachments test
+steps:
+  - id: open-vault-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text: Vault colour
+  - id: scroll-to-attachments
+    scroll: [750, 420, 100]
+    wait: 0.5
+    text: Attachments folder
+    text_order: [Templates folder, Attachments folder, Default]
+    vault_files:
+      'attachments/existing.png': 1
+  - id: open-mode-menu
+    click_word: Default
+    click_region: [750, 150, 320, 480]
+    wait: 0.5
+    text: Vault folder
+  - id: pick-vault-folder
+    click_word: Vault
+    click_region: [700, 150, 360, 480]
+    wait: 0.5
+    text: Choose a folder inside this vault
+  - id: save-media-folder
+    keys: [a]
+    mods: [ctrl]
+    type: Media
+    keys_after_type: [Return]
+    wait: 0.6
+    text: Saving new attachments in Media
+  - id: close-settings
+    keys: [Escape]
+    wait: 0.8
+    text_absent: Okilum Settings
+  - id: open-image-menu
+    right_click: [450, 320]
+    wait: 0.5
+    text: Copy image
+  - id: copy-image
+    click: [495, 476]
+    wait: 0.6
+  - id: focus-reader
+    click: [933, 89]
+    wait: 0.8
+  - id: enter-source
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: existing.png
+  - id: move-to-end
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.3
+  - id: newline-before-paste
+    keys: [Return]
+    wait: 0.3
+  - id: paste-image
+    keys: [v]
+    mods: [ctrl]
+    wait: 1.5
+    text: Media/Pasted image
+    vault_files:
+      'attachments/existing.png': 1
+      'Media/Pasted image *': 1
+      'attachments/Pasted image *': 0

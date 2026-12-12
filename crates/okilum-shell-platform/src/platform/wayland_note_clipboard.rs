@@ -585,6 +585,7 @@ mod tests {
             note_rel: Some("note.md"),
             stamp: "20261026000000",
             ask_above: None,
+            attachment_folder: None,
         }
     }
 

@@ -2,6 +2,7 @@
 //! Snapshot reads run on the background executor. Render only draws the
 //! accepted [`okilum_core::now_feed::NowFeed`].
 mod actions;
+mod frame_probe;
 mod navigation;
 use super::*;
 use navigation::{Entry, Key, Navigation, RowId};
@@ -23,6 +24,8 @@ pub(super) struct Cache {
     role_names: BTreeMap<String, String>,
     freshness: Option<now_feed::SnapshotFreshness>,
     freshness_timer: Option<gpui::Task<()>>,
+    /// The vault whose first painted feed `frame_probe` already stamped.
+    frame_traced: Option<PathBuf>,
     warnings_open: bool,
     targets: okilum_core::now_actions::Targets,
     actions: actions::Actions,
@@ -326,6 +329,7 @@ impl Reader {
             navigation::entries(&presented.groups, &self.sidebar)
         };
         let toolbar = self.now_toolbar(format!("Feed · snapshot {stamp}"), true, cx);
+        self.trace_first_now_feed_frame(entries.len(), window, cx);
         self.now_feed.navigation.reconcile(
             entries
                 .iter()
@@ -624,6 +628,16 @@ impl Reader {
                 this.activate_feed_item(&open, window, cx);
             }),
             cx,
+            |row| match &item.open {
+                FeedOpen::Note(path) => reader_recent::list_hover(
+                    row,
+                    &self.vault_root,
+                    self.list_preview_entry(path, self.note_label(path)),
+                )
+                .segment(child_index)
+                .into_any_element(),
+                FeedOpen::Live(_) => row.into_any_element(),
+            },
         )
     }
 

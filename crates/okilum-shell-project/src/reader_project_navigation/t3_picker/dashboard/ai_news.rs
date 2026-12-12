@@ -3,7 +3,7 @@ use okilum_core::ai_news::Outcome;
 
 pub(super) type State = feed::State<Outcome>;
 
-pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
+pub(super) fn render<H: Host>(host: &H, state: &State, cx: &mut Context<H>) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     let status = |message: String| feed::status(message, &palette);
     let news = match state.outcome.as_ref() {
@@ -32,15 +32,14 @@ pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
     }
     let path = issue.path.clone();
     if news.highlights.is_empty() {
-        return div().child(
-            status(format!("AI-новости · {metadata} · главных новостей нет →"))
-                .id("ai-news-empty")
-                .cursor_pointer()
-                .hover(|row| row.text_color(palette.link))
-                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-                    open_note(host, &path, window, cx);
-                })),
-        );
+        let row = status(format!("AI-новости · {metadata} · главных новостей нет →"))
+            .id("ai-news-empty")
+            .cursor_pointer()
+            .hover(|row| row.text_color(palette.link))
+            .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                open_note(host, &path, window, cx);
+            }));
+        return div().child(host.dashboard_note_preview(row, &issue.path, "AI-новости".into()));
     }
     let primary = card("AI-новости", metadata, cx)
         .id("ai-news-issue")
@@ -63,48 +62,56 @@ pub(super) fn render<H: Host>(state: &State, cx: &mut Context<H>) -> gpui::Div {
         .on_click(cx.listener(move |host: &mut H, _, window, cx| {
             open_note(host, &path, window, cx);
         }));
-    v_flex().min_w_0().gap_1().child(primary).child(
-        h_flex()
-            .flex_wrap()
-            .gap_3()
-            .px_3()
-            .children(news.weekly.iter().map(|weekly| {
-                secondary(
-                    "ai-news-weekly".into(),
-                    format!("Неделя {}", weekly.period),
-                    &weekly.path,
-                    cx,
-                )
-            }))
-            .children(news.previous.iter().enumerate().map(|(index, previous)| {
-                secondary(
-                    format!("ai-news-previous-{index}"),
-                    previous.date.clone(),
-                    &previous.path,
-                    cx,
-                )
-            })),
-    )
+    v_flex()
+        .min_w_0()
+        .gap_1()
+        .child(host.dashboard_note_preview(primary, &issue.path, "AI-новости".into()))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .px_3()
+                .children(news.weekly.iter().map(|weekly| {
+                    secondary(
+                        host,
+                        "ai-news-weekly".into(),
+                        format!("Неделя {}", weekly.period),
+                        &weekly.path,
+                        cx,
+                    )
+                }))
+                .children(news.previous.iter().enumerate().map(|(index, previous)| {
+                    secondary(
+                        host,
+                        format!("ai-news-previous-{index}"),
+                        previous.date.clone(),
+                        &previous.path,
+                        cx,
+                    )
+                })),
+        )
 }
 
 fn secondary<H: Host>(
+    host: &H,
     id: String,
     label: String,
     path: &str,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let palette = okilum_shell_kit::brand::palette(cx);
-    let path = path.to_owned();
-    div()
+    let open_path = path.to_owned();
+    let row = div()
         .id(SharedString::from(id))
         .text_xs()
         .text_color(palette.text_muted)
         .cursor_pointer()
         .hover(|row| row.text_color(palette.link))
-        .child(label)
+        .child(label.clone())
         .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-            open_note(host, &path, window, cx);
-        }))
+            open_note(host, &open_path, window, cx);
+        }));
+    host.dashboard_note_preview(row, path, label)
 }
 
 fn open_note<H: Host>(host: &mut H, path: &str, window: &mut Window, cx: &mut Context<H>) {

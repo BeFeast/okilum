@@ -154,7 +154,8 @@ jobs:
           name: ${{ inputs.verify_only == 'true' && 'macos-verify' || 'macos-shipping' }}-${{ inputs.source }}-${{ inputs.build }}
           path: ${{ inputs.verify_only == 'true' && format('{0}/native-verify/*', runner.temp) || 'dist/shipping-download/*' }}
           if-no-files-found: error
-          retention-days: 7
+          # macos-release.yml waits up to 100 minutes for this hosted artifact and fetches it for beta.
+          retention-days: 3
       - name: Remove ephemeral signing material
         if: always()
         continue-on-error: true

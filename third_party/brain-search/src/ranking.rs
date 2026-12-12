@@ -1,5 +1,7 @@
 use std::sync::OnceLock;
 
+use tantivy::tokenizer::TextAnalyzer;
+
 use crate::analyzer::{analyze_query_terms, build_analyzer};
 
 const EQUIVALENT_TERMS: &[&str] = &[
@@ -112,6 +114,69 @@ pub(crate) fn document_factor(
     factor
 }
 
+pub(crate) fn title_factor(analyzer: &mut TextAnalyzer, title: &str, groups: &[Vec<&str>]) -> f32 {
+    let (main, qualifier) = title
+        .strip_suffix(')')
+        .and_then(|title| title.rsplit_once('('))
+        .unwrap_or((title, ""));
+    let title_terms = analyze_query_terms(analyzer, main);
+    let Some(lead) = title_terms.first() else {
+        return 1.0;
+    };
+    let matches =
+        |group: &[&str], terms: &[String]| terms.iter().any(|term| group.contains(&term.as_str()));
+    if groups.len() == 2 {
+        if groups[0][0] == lead {
+            return 1.4;
+        }
+        if groups[1][0] == lead {
+            return 1.2;
+        }
+    }
+    if groups.len() > 2
+        && groups
+            .iter()
+            .map(|group| group[0])
+            .find(|term| term.len() >= 3 && term.is_ascii())
+            == Some(lead.as_str())
+        && groups
+            .iter()
+            .any(|group| group[0].chars().any(|ch| ('а'..='я').contains(&ch)))
+        && groups
+            .iter()
+            .filter(|group| matches(group, &title_terms))
+            .count()
+            == 1
+    {
+        return 1.35;
+    }
+    // A qualifier often names a dependency. If that is the only part of
+    // the title that matches, prefer notes about the subject itself.
+    if !qualifier.is_empty() && groups.len() >= 2 {
+        let qualifier_terms = analyze_query_terms(analyzer, qualifier);
+        if groups.iter().all(|group| !matches(group, &title_terms))
+            && groups
+                .iter()
+                .filter(|group| matches(group, &qualifier_terms))
+                .count()
+                >= 2
+        {
+            return 0.8;
+        }
+    }
+    1.0
+}
+
+pub(crate) fn has_title_lead(
+    analyzer: &mut TextAnalyzer,
+    title: &str,
+    groups: &[Vec<&str>],
+) -> bool {
+    analyze_query_terms(analyzer, title)
+        .first()
+        .is_some_and(|lead| groups.iter().any(|group| group[0] == lead))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +199,30 @@ mod tests {
         assert_eq!(document_factor(note, "state", "", None, false), 1.0);
         assert!(document_factor(note, "state", "", None, true) > 1.0);
         assert!(document_factor("sources/report.md", "sources", "", None, true) < 1.0);
+    }
+
+    #[test]
+    fn titles_distinguish_a_subject_from_a_trailing_qualifier() {
+        let mut analyzer = build_analyzer();
+        let terms = analyze_query_terms(&mut analyzer, "stage piano");
+        let groups = term_groups(&terms, true);
+        assert!(title_factor(&mut analyzer, "Piano maintenance", &groups) > 1.0);
+        assert!(title_factor(&mut analyzer, "Set list (stage piano)", &groups) < 1.0);
+        assert_eq!(
+            title_factor(&mut analyzer, "Maintenance (piano)", &groups),
+            1.0
+        );
+    }
+
+    #[test]
+    fn mixed_language_lookup_uses_the_first_latin_subject() {
+        let mut analyzer = build_analyzer();
+        let terms = analyze_query_terms(&mut analyzer, "где каталог Aria в Render");
+        let groups = term_groups(&terms, true);
+        assert!(title_factor(&mut analyzer, "Aria documentation", &groups) > 1.0);
+        assert_eq!(
+            title_factor(&mut analyzer, "Render documentation", &groups),
+            1.0
+        );
     }
 }

@@ -78,4 +78,4 @@ jobs:
             ${{ env.PARAGRAPH_DIRECTION_EVIDENCE }}/*.log
             ${{ env.PARAGRAPH_DIRECTION_EVIDENCE }}/source.json
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3

@@ -179,7 +179,11 @@ impl Timing {
 }
 impl Worker {
     pub fn start() -> (Self, async_channel::Receiver<Update>) {
-        Self::spawn(Timing::default(), None)
+        Self::start_at_generation(0)
+    }
+    /// Replacing a worker keeps generation checks on older UI callbacks valid.
+    pub fn start_at_generation(generation: u64) -> (Self, async_channel::Receiver<Update>) {
+        Self::spawn(Timing::default(), None, generation)
     }
     pub fn diagnostics(&self) -> Arc<Mutex<super::result::ConnectionDetails>> {
         self.diagnostics.lock().unwrap().clone()
@@ -227,10 +231,11 @@ impl Worker {
     fn spawn(
         timing: Timing,
         endpoint: Option<url::Url>,
+        generation: u64,
     ) -> (Self, async_channel::Receiver<Update>) {
         let shared = Arc::new((
             Mutex::new(Mailbox {
-                generation: 0,
+                generation,
                 pending: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 closing: false,
@@ -241,7 +246,9 @@ impl Worker {
         let control = shared.clone();
         let diagnostics: Diagnostics = Default::default();
         let sink = diagnostics.clone();
+        let access = okilum_network_access::NetworkAccess::current();
         std::thread::spawn(move || {
+            let _permit = access.enter();
             let mut engine = Engine::new(timing, endpoint);
             engine.diagnostics = sink;
             engine.run(control, sender)

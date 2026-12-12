@@ -492,7 +492,7 @@ async fn refresh_machine<H: Host>(
             vaults.state.clone(),
             vaults.open.clone(),
             catalog,
-            Some(identity.clone()),
+            &RowOrigin::Linked(identity.clone()),
         )
         .await
     };

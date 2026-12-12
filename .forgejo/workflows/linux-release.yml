@@ -131,6 +131,7 @@ jobs:
           path: |
             dist/arch/*.pkg.tar.zst
             dist/arch/release-source.txt
+          # release-publish.yml fetches this Arch package on a separate run, including retries.
           retention-days: 7
 
       # Preview artifacts let native QA inspect UI before merge. They never
@@ -140,7 +141,7 @@ jobs:
         with:
           name: arch-qa
           path: dist/arch/*.pkg.tar.zst
-          retention-days: 7
+          retention-days: 3
 
   appimage-reuse:
     outputs:
@@ -178,6 +179,7 @@ jobs:
         with:
           name: appimage-publication
           path: dist/appimage-publication/
+          # release-publish.yml fetches this AppImage handoff on a separate run, including retries.
           retention-days: 7
       # Beta gate: publication (needs this job's success) requires the producer's
       # Ubuntu/Fedora smoke and disposable-key signing checks to have passed; a
