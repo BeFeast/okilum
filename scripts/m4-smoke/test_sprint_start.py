@@ -37,3 +37,19 @@ class SprintStartTest(unittest.TestCase):
                 patch.object(sprint_start, "isolated_process") as launch:
             self.assertIsNone(sprint_start.measure(Path("okilum"), Path(directory) / "first", "123"))
             launch.assert_not_called()
+
+    def test_appkit_prewarm_is_opt_in_and_requires_acknowledgement(self):
+        with patch.dict(sprint_start.os.environ, {"OKILUM_SPRINT_PREWARM_APPKIT": "1"}), \
+                patch.object(sprint_start.subprocess, "run") as run, patch("builtins.print") as output:
+            run.return_value.stdout = "build: 123\n"
+            sprint_start.warm(Path("okilum"), "123")
+            self.assertNotIn("OKILUM_SPRINT_PREWARM_APPKIT", run.call_args.kwargs["env"])
+            self.assertIn("headless prewarm: OK", output.call_args.args[0])
+
+            sprint_start.warm(Path("okilum"), "123", appkit=True)
+            self.assertEqual(run.call_args.kwargs["env"]["OKILUM_SPRINT_PREWARM_APPKIT"], "1")
+            self.assertIn("AppKit prewarm: unsupported", output.call_args.args[0])
+
+            run.return_value.stdout = "appkit-prewarm: ok\n"
+            sprint_start.warm(Path("okilum"), "123", appkit=True)
+            self.assertIn("AppKit prewarm: OK", output.call_args.args[0])

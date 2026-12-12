@@ -1,4 +1,6 @@
 #import <AppKit/AppKit.h>
+#include <os/signpost.h>
+#include <stdio.h>
 
 typedef void (*OkilumFolderOpen)(const char *url);
 static OkilumFolderOpen folderOpen;
@@ -84,4 +86,23 @@ void okilum_folder_service_install(OkilumFolderOpen vaultCallback, OkilumFolderO
     static OkilumFolderService *provider;
     if (!provider) provider = [OkilumFolderService new];
     [[NSApplication sharedApplication] setServicesProvider:provider];
+}
+
+int okilum_sprint_prewarm_appkit(void) {
+    @autoreleasepool {
+        os_log_t log = os_log_create("com.befeast.okilum", "startup");
+        os_signpost_id_t signpost = os_signpost_id_generate(log);
+        os_signpost_interval_begin(log, signpost, "AppKit prewarm");
+        NSApplication *app = [NSApplication sharedApplication];
+        if (![app setActivationPolicy:NSApplicationActivationPolicyProhibited]) {
+            os_signpost_interval_end(log, signpost, "AppKit prewarm", "activation policy failed");
+            return 1;
+        }
+        // Complete the same signed process's system check-in before the first
+        // Reader launch, without running the event loop or opening a window.
+        [app finishLaunching];
+        os_signpost_interval_end(log, signpost, "AppKit prewarm");
+        puts("appkit-prewarm: ok");
+        return 0;
+    }
 }

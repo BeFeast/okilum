@@ -1143,6 +1143,14 @@ pub fn run() {
             return;
         }
         Ok(reader_open::Command::BuildInfo) => {
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("OKILUM_SPRINT_PREWARM_APPKIT").as_deref() == Some("1".as_ref()) {
+                extern "C" {
+                    fn okilum_sprint_prewarm_appkit() -> std::ffi::c_int;
+                }
+                // SAFETY: The CLI runs on the main thread before GUI setup.
+                std::process::exit(unsafe { okilum_sprint_prewarm_appkit() });
+            }
             print!("{}", build_info::report());
             return;
         }

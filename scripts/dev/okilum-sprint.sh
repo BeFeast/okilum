@@ -991,7 +991,7 @@ if ! python3 "$start_probe" idle "$app"; then
 elif ! command -v machine-lease >/dev/null; then
     echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
 elif machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
-        --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" |
+        --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
         tee "$bootstrap/start-result"; then
     measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
     if [[ -n $measured ]]; then start_result=$measured; fi

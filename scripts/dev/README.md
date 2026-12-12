@@ -82,7 +82,9 @@ What it does:
    `--build-info` from temporary state. Both are headless, and Sprint logs
    their outcomes and durations. It
    then checks for at least 600 s of HID idle and acquires a focus
-   `machine-lease`. It rechecks HID idle before each of two launches.
+   `machine-lease`. Under that lease, Sprint prewarms AppKit in the signed
+   binary with activation prohibited and no window or event loop. It rechecks
+   HID idle before the AppKit prewarm and before each of two launches.
    Each uses a fresh temporary home, `OKILUM_STATE_DIR`, and a synthetic
    saved Reader session. Sprint launches the installed executable directly
    and terminates only the process it started. It reports

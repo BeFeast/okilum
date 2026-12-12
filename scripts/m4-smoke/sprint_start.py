@@ -50,8 +50,9 @@ def isolated_env(home, profile):
     return env
 
 
-def warm(executable, build):
-    print(f"Sprint headless prewarm started: {datetime.now(timezone.utc).isoformat(timespec='milliseconds')}",
+def warm(executable, build, *, appkit=False):
+    mode = "AppKit" if appkit else "headless"
+    print(f"Sprint {mode} prewarm started: {datetime.now(timezone.utc).isoformat(timespec='milliseconds')}",
           flush=True)
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="okilum-sprint-warm.") as directory:
@@ -59,13 +60,19 @@ def warm(executable, build):
         profile = home / "profile"
         profile.mkdir()
         try:
-            result = subprocess.run([str(executable), "--build-info"], env=isolated_env(home, profile),
+            env = isolated_env(home, profile)
+            if appkit:
+                env["OKILUM_SPRINT_PREWARM_APPKIT"] = "1"
+            result = subprocess.run([str(executable), "--build-info"], env=env,
                                     cwd=home, capture_output=True, text=True, timeout=30, check=True)
-            actual = parse_build_info(result.stdout).get("build")
-            outcome = "OK" if actual == build else "build mismatch"
+            if appkit:
+                outcome = "OK" if result.stdout.strip() == "appkit-prewarm: ok" else "unsupported"
+            else:
+                actual = parse_build_info(result.stdout).get("build")
+                outcome = "OK" if actual == build else "build mismatch"
         except (OSError, subprocess.SubprocessError) as error:
             outcome = type(error).__name__
-    print(f"Sprint headless prewarm: {outcome}, {(time.monotonic() - started) * 1000:.0f} ms", flush=True)
+    print(f"Sprint {mode} prewarm: {outcome}, {(time.monotonic() - started) * 1000:.0f} ms", flush=True)
 
 
 @contextmanager
@@ -173,10 +180,14 @@ if __name__ == "__main__":
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGHUP, stop)
-        build, threshold_arg = args
+        build, threshold_arg, *options = args
+        if options not in ([], ["--prewarm-appkit"]):
+            sys.exit("Expected optional --prewarm-appkit after the startup limit")
         threshold = float(threshold_arg)
         if not math.isfinite(threshold) or threshold <= 0:
             sys.exit("OKILUM_SPRINT_MAX_START_MS must be a positive finite number")
+        if options and idle():
+            warm(app / "Contents/MacOS/okilum", build, appkit=True)
         run(app, build, threshold)
     else:
         sys.exit(f"Unknown command: {action}")
