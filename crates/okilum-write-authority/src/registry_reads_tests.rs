@@ -264,7 +264,7 @@ fn scenario(seed: u64, totals: &mut Totals) {
             let summary = Summary::of(&binding);
             let concerning = physical_candidate(&ancestors, &binding.root_identity)
                 || (binding.root.starts_with(probe) && binding.root != *probe);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let concerning = concerning
                 || (ancestors[0].is_mount_source()
                     && binding.root_identity.is_mount_source()

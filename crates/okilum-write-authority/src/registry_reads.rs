@@ -47,9 +47,9 @@ impl Summary {
         Self {
             root: binding.root.clone(),
             object: binding.root_identity.1,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             mount_source: binding.root_identity.is_mount_source(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             mount_source: false,
         }
     }
