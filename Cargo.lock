@@ -6447,6 +6447,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "image",
+ "oklabs-feedback-client",
  "reqwest",
  "serde",
  "serde_json",
@@ -6593,6 +6594,7 @@ dependencies = [
  "okilum-sync-controller",
  "okilum-t3",
  "okilum-write-authority",
+ "oklabs-feedback-client",
  "percent-encoding",
  "raw-window-handle",
  "regex",
@@ -6678,9 +6680,19 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
+ "image",
+ "okilum-http",
+ "oklabs-feedback-client",
+ "reqwest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7043,6 +7055,23 @@ dependencies = [
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oklabs-feedback-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]

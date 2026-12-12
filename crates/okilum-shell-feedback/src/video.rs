@@ -2,11 +2,11 @@
 //! the file currently occupying its path; only explicit attachment can do that.
 use super::model;
 
-pub(super) fn duration_seconds(path: &std::path::Path) -> anyhow::Result<f64> {
+pub fn duration_seconds(path: &std::path::Path) -> anyhow::Result<f64> {
     crate::reader_media::duration_seconds(path, model::MAX_VIDEO)
 }
 
-pub(super) fn recovery_error(selected: Option<&model::Video>) -> Option<String> {
+pub fn recovery_error(selected: Option<&model::Video>) -> Option<String> {
     let selected = selected?;
     match model::video_file(&selected.path) {
         Ok(current) if current == *selected => None,
