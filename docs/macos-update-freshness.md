@@ -5,8 +5,8 @@
 [Update modes](update-modes.md) supersedes the download-consent policy described in
 the historical lifecycle below. Background mode downloads through the same custom
 silent driver and stops at Ready; Ask/Off require an explicit Download. After
-freshness, Ready consumes Sparkle's public `Dismiss` reply so the retained installer
-applies on ordinary Quit (#3805); Cancel still uses `Skip`. Restart now remains
+freshness, Okilum keeps Sparkle's Ready session open so the prepared installer
+can apply on ordinary Quit (#3805) and Cancel can still use `Skip`. Restart now remains
 optional and retains all signed freshness, replacement, editor/save and window
 restore guards for an immediate relaunch. A refused termination after an already
 clicked Restart retains its existing guarded retry/Quit path (#1651). Sparkle's
@@ -35,8 +35,8 @@ The production `TSUserDriver` in `crates/okilum-shell/src/updater/bridge.m` now:
    **Abnormal termination:** cooperative Quit runs the Rust editor guard before
    Sparkle may replace the bundle. A crash, `kill`, force-quit, or logout that ends
    the process without that guard can still let Sparkle install the prepared update
-   (`Dismiss` at Ready leaves the installer staged until Skip or successful guarded
-   Quit). Unsaved in-memory editor buffers are not guaranteed to reach disk in that
+   because the prepared installer observes process exit. Unsaved in-memory editor
+   buffers are not guaranteed to reach disk in that
    case; recovery depends on the same draft/autosave paths Okilum already uses for
    unexpected shutdown, not on the updater. Users who must not update until edits
    are safe should keep the app open and resolve the Ready state explicitly.

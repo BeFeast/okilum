@@ -361,6 +361,7 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 }
 - (void)updaterDidNotFindUpdate:(SPUUpdater *)updater {
     TSInstallRequested = NO;
+    TSQuitWhenReady = NO;
     TSEndRestartIntent(TSNothingNewer);
     TSSend(0, nil);
 }
@@ -369,11 +370,15 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
     // "No update" can also arrive as an error; it is not a failure.
     if ([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUNoUpdateError) {
         TSInstallRequested = NO;
+        TSQuitWhenReady = NO;
         TSEndRestartIntent(TSNothingNewer);
         TSSend(0, nil);
     } else {
         // A replacement scheduled by this cycle keeps the restart intent.
-        if (!TSRestartAfterCycle) TSEndRestartIntent(nil);
+        if (!TSRestartAfterCycle) {
+            TSQuitWhenReady = NO;
+            TSEndRestartIntent(nil);
+        }
         TSSend(2, error.localizedDescription);
     }
 }
@@ -808,7 +813,7 @@ bool okilum_updater_check(bool download, bool foreground) {
     // Refresh an armed download through the metadata probe. The installation
     // updater must keep its current session until Skip, Restart, or Quit.
     if (TSInstallOnQuitArmed && download && !foreground && !TSDriver.verifying
-        && !TSGuardRequested && !TSProbe.completion && !TSManualCheck && !TSDriver.quitReply) {
+        && !TSGuardRequested && !TSQuittingForInstall && !TSProbe.completion && !TSManualCheck && !TSDriver.quitReply) {
         NSUInteger generation = TSDriver.generation;
         TSManualCheck = YES;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -971,9 +976,12 @@ bool okilum_updater_finish_restart(void) {
         void (^quit)(BOOL) = TSDriver.quitReply;
         TSDriver.quitReply = nil;
         if (TSInstallOnQuitArmed) TSQuittingForInstall = YES;
+        NSUInteger generation = TSDriver.generation;
         // Release GPUI's mutable App borrow before AppKit synchronously sends
         // applicationWillTerminate (the same ordering as GPUI's normal Quit).
-        dispatch_async(dispatch_get_main_queue(), ^{ quit(YES); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (TSDriver.generation == generation) quit(YES);
+        });
         return true;
     }
     if (TSDriver.retryTermination) {

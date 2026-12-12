@@ -282,6 +282,7 @@ static void FinishComparison(void) {
 }
 @end
 @interface TestDriver : TSUserDriver
+@property(nonatomic) BOOL ordinaryQuitRequested;
 @end
 @implementation TestDriver
 - (void)showUpdaterError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
@@ -410,7 +411,7 @@ static void FinishComparison(void) {
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSCancel"] isEqualToString:@"armed"]) {
         reply(SPUUserUpdateChoiceDismiss);
-        if (!TSInstallOnQuitArmed || !okilum_updater_can_cancel()) exit(82);
+        if (!okilum_updater_can_cancel()) exit(82);
         Trace(@"cancel while armed clicked");
         okilum_updater_cancel();
         return;
@@ -435,9 +436,9 @@ static void FinishComparison(void) {
         return;
     }
     if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSQuit"] boolValue]) {
-        BOOL quitAlreadyRequested = TSQuitWhenReady;
         reply(SPUUserUpdateChoiceDismiss);
-        if (!quitAlreadyRequested) {
+        if (!self.ordinaryQuitRequested) {
+            self.ordinaryQuitRequested = YES;
             Trace(@"ordinary quit requested");
             [NSApp terminate:nil];
             Trace(@"ordinary quit returned to main queue");
