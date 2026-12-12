@@ -1554,3 +1554,58 @@ fn linked_delivery_candidate_requires_a_new_complete_mcp_user_message() {
         assert!(!linked_message_candidate(&history, &record), "{field}");
     }
 }
+
+#[test]
+fn linked_delivery_candidate_is_conservative_without_timeline_position_under_clock_skew() {
+    // 2026-12-12T10:00:00.000Z
+    let local_millis: u64 = 1_797_069_600_000;
+    let legacy = crate::chat::MessageRecord {
+        created_at_millis: local_millis,
+        message: OutgoingMessage::queue("manager", "duplicate text"),
+        receipt: None,
+        linked_scope: Some("test".into()),
+        after_position: None,
+    };
+    let item_at = |position: i64, updated_at: &str| {
+        json!({"items":[{
+            "type": "user_message",
+            "creationSource": "mcp",
+            "text": "duplicate text",
+            "textTruncated": false,
+            "position": position,
+            "messageId": "m",
+            "sourceThreadId": "manager",
+            "updatedAt": updated_at
+        }]})
+    };
+
+    // Without a server timeline position, remote timestamps cannot be compared
+    // safely against local created_at_millis: remote-ahead skew could match an
+    // older duplicate message, and remote-behind skew misses a real delivery.
+    // The check must stay conservative (false) in every timestamp direction.
+    for (label, updated_at) in [
+        ("remote clock ahead of local", "2026-12-12T10:02:00.000Z"),
+        ("remote clock equal to local", "2026-12-12T10:00:00.000Z"),
+        ("remote clock behind local", "2026-12-12T09:58:00.000Z"),
+    ] {
+        assert!(
+            !linked_message_candidate(&item_at(4, updated_at), &legacy),
+            "legacy record without after_position must stay conservative: {label}"
+        );
+    }
+
+    // With a server timeline position, position ordering is authoritative and
+    // unaffected by clock skew in either direction.
+    let positioned = crate::chat::MessageRecord {
+        after_position: Some(3),
+        ..legacy
+    };
+    assert!(
+        linked_message_candidate(&item_at(4, "2026-12-12T09:00:00.000Z"), &positioned),
+        "new timeline position matches even when remote clock is behind local"
+    );
+    assert!(
+        !linked_message_candidate(&item_at(3, "2026-12-12T11:00:00.000Z"), &positioned),
+        "older timeline position never matches even when remote clock is ahead of local"
+    );
+}
