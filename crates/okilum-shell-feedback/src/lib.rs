@@ -10,9 +10,12 @@ mod diagnostic_io;
 mod export;
 pub mod hooks;
 pub mod identity;
+pub mod images;
 pub mod live_logs;
 pub mod model;
 pub mod video;
+
+pub use image;
 
 /// The render-scale reading carried in feedback metadata (#3244).
 #[path = "render_snapshot.rs"]
@@ -27,7 +30,8 @@ use hooks::{reader_diagnostics, sprint};
 
 pub use export::{
     diagnostics_json, ensure_feedback_root, export_note, feedback_root, report_markdown,
-    verify_attachment_path, write_bundle, write_verify_manifest, BundleInput, ExportResult,
+    verify_attachment_path, verify_attachment_paths, write_bundle, write_verify_manifest,
+    BundleInput, ExportResult,
 };
 
 #[cfg(test)]

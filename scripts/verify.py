@@ -868,6 +868,142 @@ def check_feedback_export(path, rule, previous_report_dir=None, previous_diagnos
     return check, str(report_dir), diagnostics_text
 
 
+def start_feedback_intake(output):
+    """Local multipart feedback intake server for acceptance scenarios (#3801)."""
+    from email.parser import BytesParser
+    from email.policy import default as email_policy
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    request_file = output / 'intake-request.json'
+    screenshot_file = output / 'intake-screenshot.png'
+
+    def read_chunked(rfile):
+        chunks = []
+        while True:
+            line = rfile.readline()
+            if not line:
+                break
+            size = int(line.split(b';', 1)[0].strip(), 16)
+            if size == 0:
+                while True:
+                    trailer = rfile.readline()
+                    if not trailer or trailer in (b'\r\n', b'\n'):
+                        break
+                break
+            chunks.append(rfile.read(size))
+            rfile.readline()
+        return b''.join(chunks)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            ctype = self.headers.get('Content-Type', '')
+            if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
+                body = read_chunked(self.rfile)
+            else:
+                length = int(self.headers.get('Content-Length', '0'))
+                body = self.rfile.read(length)
+            msg = BytesParser(policy=email_policy).parsebytes(
+                f'Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n'.encode('latin-1') + body
+            )
+            fields = {}
+            screenshot_bytes = None
+            if msg.is_multipart():
+                for part in msg.iter_parts():
+                    name = part.get_param('name', header='content-disposition')
+                    if not name:
+                        continue
+                    payload = part.get_payload(decode=True) or b''
+                    if name == 'screenshot':
+                        screenshot_bytes = payload
+                    else:
+                        fields[name] = payload.decode('utf-8', 'replace')
+            if screenshot_bytes is not None:
+                screenshot_file.write_bytes(screenshot_bytes)
+            record = {
+                'path': self.path,
+                'fields': sorted(fields.keys()) + (['screenshot'] if screenshot_bytes is not None else []),
+                'text': fields.get('text', ''),
+                'kind': fields.get('kind', ''),
+                'screenshot_bytes': len(screenshot_bytes) if screenshot_bytes is not None else 0,
+                'screenshot_path': str(screenshot_file) if screenshot_bytes is not None else None,
+            }
+            tmp = request_file.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(record, indent=2), encoding='utf-8')
+            os.replace(tmp, request_file)
+            response = json.dumps({
+                'issue_number': 3801,
+                'issue_url': 'https://git.oklabs.uk/BeFeast/okilum/issues/3801',
+            }).encode('utf-8')
+            self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f'http://127.0.0.1:{server.server_address[1]}/api/feedback/okilum'
+    return server, endpoint
+
+
+def _count_color_pixels(image_path, rgb):
+    r, g, b = rgb
+    raw = capture(
+        'convert', str(image_path),
+        '-alpha', 'off',
+        '-fuzz', '8%',
+        '-fill', 'black', '+opaque', f'rgb({r},{g},{b})',
+        '-fill', 'white', '-opaque', f'rgb({r},{g},{b})',
+        '-format', '%[fx:round(mean*w*h)]',
+        'info:',
+    ).strip().splitlines()[-1]
+    return int(round(float(raw)))
+
+
+def check_feedback_intake(output, rule):
+    """Verify a Feedback submission received by the local fake intake server (#3801)."""
+    require(set(rule) <= {'text_contains', 'screenshot_present', 'screenshot_has_colors',
+                          'screenshot_absent_colors', 'wait'},
+            f'Unknown feedback_intake_check keys: {rule}')
+    request_file = output / 'intake-request.json'
+    deadline = time.monotonic() + float(rule.get('wait', 15))
+    while not request_file.is_file():
+        require(time.monotonic() < deadline, f'No feedback intake request recorded at {request_file}')
+        time.sleep(.2)
+    record = json.loads(request_file.read_text(encoding='utf-8'))
+    check = {
+        'fields': record.get('fields', []),
+        'text': record.get('text', ''),
+        'screenshot_bytes': record.get('screenshot_bytes', 0),
+    }
+    if 'text_contains' in rule:
+        needle = rule['text_contains']
+        check['text_contains'] = needle in record.get('text', '')
+        require(check['text_contains'], check)
+    if rule.get('screenshot_present'):
+        screenshot_path = Path(record['screenshot_path']) if record.get('screenshot_path') else None
+        require(screenshot_path is not None and screenshot_path.is_file() and record.get('screenshot_bytes', 0) > 0, check)
+        if 'screenshot_has_colors' in rule:
+            counts = {}
+            for rgb in rule['screenshot_has_colors']:
+                key = f'rgb({rgb[0]},{rgb[1]},{rgb[2]})'
+                counts[key] = _count_color_pixels(screenshot_path, rgb)
+                require(counts[key] >= 200, {**check, 'color_counts': counts, 'missing_color': key})
+            check['has_color_counts'] = counts
+        if 'screenshot_absent_colors' in rule:
+            counts = {}
+            for rgb in rule['screenshot_absent_colors']:
+                key = f'rgb({rgb[0]},{rgb[1]},{rgb[2]})'
+                counts[key] = _count_color_pixels(screenshot_path, rgb)
+                require(counts[key] == 0, {**check, 'absent_color_counts': counts, 'unexpected_color': key})
+            check['absent_color_counts'] = counts
+    return check
+
+
 def check_kibana_export(path, rule):
     """The `Export loaded JSONL` file (#3540): one line per loaded row, each a
     complete Elasticsearch hit identity plus its `_source`, nothing more."""
@@ -1629,6 +1765,8 @@ def run_app(args, scenario, output, result):
         proc = None
         t3 = None
         t3_opened_url = None
+        feedback_intake_server = None
+        feedback_intake_endpoint = None
         update_proxy = None
         side_procs = []
         dns_marker = None
@@ -1661,6 +1799,21 @@ def run_app(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_FEEDBACK_ATTACH'] = str(feedback_attach)
                 rig.env['OKILUM_VERIFY_FEEDBACK_MANIFEST'] = str(feedback_manifest)
                 rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
+            if scenario.get('feedback_intake'):
+                feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output)
+                result['feedback_intake_endpoint'] = feedback_intake_endpoint
+                rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
+                rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
+                intake_cfg = scenario['feedback_intake']
+                if isinstance(intake_cfg, dict) and intake_cfg.get('attach_images'):
+                    attach_paths = []
+                    for idx, spec in enumerate(intake_cfg['attach_images'], start=1):
+                        r, g, b = spec['color']
+                        w, h = spec.get('size', [160, 120])
+                        img_path = root / f'feedback-attach-{idx}.png'
+                        command('convert', '-size', f'{w}x{h}', f'xc:rgb({r},{g},{b})', str(img_path))
+                        attach_paths.append(str(img_path))
+                    rig.env['OKILUM_VERIFY_FEEDBACK_ATTACH'] = os.pathsep.join(attach_paths)
             fault = scenario.get('stall_appimage_update')
             if fault:
                 image = Path(rig.env['XDG_DATA_HOME']) / 'okilum/Okilum.AppImage'
@@ -1973,6 +2126,9 @@ def run_app(args, scenario, output, result):
                                 rig.env['OKILUM_STATE_DIR'] = str(state)
                                 if t3 is not None:
                                     rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
+                                if feedback_intake_endpoint is not None:
+                                    rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
+                                    rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
@@ -2202,6 +2358,11 @@ def run_app(args, scenario, output, result):
                                 previous_report_dir=feedback_last_report_dir,
                                 previous_diagnostics_log=feedback_last_diagnostics_log,
                             )
+                        if 'feedback_intake_check' in step:
+                            require(scenario.get('feedback_intake'),
+                                    'feedback_intake_check requires feedback_intake: true')
+                            check['feedback_intake_check'] = check_feedback_intake(
+                                output, step['feedback_intake_check'])
                         if 'vault_text' in step:
                             expected = step['vault_text']
                             if any('{t3_created_manager}' in source for source in expected.values()):
@@ -2386,6 +2547,9 @@ def run_app(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            if feedback_intake_server is not None:
+                feedback_intake_server.shutdown()
+                feedback_intake_server.server_close()
             if canary is not None:
                 result['canary_connections'] = canary.connections()
                 canary.close()

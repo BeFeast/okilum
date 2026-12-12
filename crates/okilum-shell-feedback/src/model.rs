@@ -519,10 +519,27 @@ pub type CancelSignal = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<(), futures_util::future::Aborted>>,
 >;
 
+/// Debug-only loopback intake override for `scripts/verify` (#3801).
+#[cfg(debug_assertions)]
+fn verify_endpoint() -> Option<String> {
+    let raw = std::env::var("OKILUM_VERIFY_FEEDBACK_ENDPOINT").ok()?;
+    let url = url::Url::parse(raw.trim()).ok()?;
+    let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    (url.scheme() == "http" && is_loopback).then(|| raw.trim().to_owned())
+}
+
 pub fn send(report: Report) -> Result<Receipt> {
+    #[cfg(debug_assertions)]
+    if let Some(endpoint) = verify_endpoint() {
+        return send_to_cancellable(&endpoint, &report, None);
+    }
     send_using(&TARGET.endpoint()?, FALLBACK_ENDPOINT, &report)
 }
 pub fn send_cancellable(report: Report, cancel: CancelSignal) -> Result<Receipt> {
+    #[cfg(debug_assertions)]
+    if let Some(endpoint) = verify_endpoint() {
+        return send_to_cancellable(&endpoint, &report, Some(cancel));
+    }
     send_using_cancellable(
         &TARGET.endpoint()?,
         FALLBACK_ENDPOINT,
@@ -842,11 +859,11 @@ pub fn video_hint_for(limits: Limits) -> String {
 
 pub fn screenshot_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Screenshot a window: ⇧⌘4, then Space. Paste or drop the image here."
+        "Up to 6 images. Screenshot a window: ⇧⌘4, then Space. Paste, drop or attach images here."
     } else if cfg!(windows) {
-        "Capture Okilum window attaches only this app's window. Or press Win+Shift+S, then paste or drop the image here."
+        "Up to 6 images. Capture Okilum window attaches only this app's window, or press Win+Shift+S and paste or drop images here."
     } else {
-        "GNOME screenshot: PrtSc. Paste or drop the image here."
+        "Up to 6 images. GNOME screenshot: PrtSc. Paste, drop or attach images here."
     }
 }
 

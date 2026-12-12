@@ -20,6 +20,7 @@ pub mod count_label;
 pub mod draft_storage;
 pub mod draft_title;
 pub mod draft_types;
+pub mod feedback_images;
 pub mod feedback_live_logs;
 pub mod file_glyph;
 pub mod font_role;

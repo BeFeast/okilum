@@ -19,17 +19,32 @@ pub fn ensure_feedback_root(config_base: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Debug-only harness attachment path (#3803).
+/// Debug-only harness attachment path(s) (#3803, #3801).
 #[cfg(debug_assertions)]
 pub fn verify_attachment_path() -> Option<PathBuf> {
+    verify_attachment_paths().into_iter().next()
+}
+
+#[cfg(debug_assertions)]
+pub fn verify_attachment_paths() -> Vec<PathBuf> {
     std::env::var_os("OKILUM_VERIFY_FEEDBACK_ATTACH")
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(not(debug_assertions))]
 pub fn verify_attachment_path() -> Option<PathBuf> {
     None
+}
+
+#[cfg(not(debug_assertions))]
+pub fn verify_attachment_paths() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 #[derive(Clone, Debug)]

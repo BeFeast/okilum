@@ -353,7 +353,7 @@ fn feedback_window_pastes_text_and_image_and_remove_omits_the_attachment(cx: &mu
         view.read_with(visual, |view, cx| {
             assert_eq!(view.text.read(cx).value(), "Report text");
             assert!(view.include_log);
-            assert!(view.image.is_none());
+            assert!(view.images.is_empty());
         });
         view.update(visual, |view, _| view.include_log = false);
         visual.update(|_, cx| {
@@ -401,12 +401,12 @@ fn picker_and_native_file_drop_attach_images_and_invalid_replacement_keeps_the_p
         visual.simulate_click(attach.center(), Modifiers::default());
         visual.run_until_parked();
         visual.simulate_path_prompt_response(|options| {
-            assert!(options.files && !options.directories && !options.multiple);
+            assert!(options.files && !options.directories && options.multiple);
             Some(vec![path.clone()])
         });
         visual.run_until_parked();
         assert!(
-            view.read_with(visual, |view, _| view.image.is_some()),
+            view.read_with(visual, |view, _| !view.images.is_empty()),
             "picker positive control"
         );
         view.update(visual, |view, cx| view.remove_image(cx));
@@ -419,7 +419,7 @@ fn picker_and_native_file_drop_attach_images_and_invalid_replacement_keeps_the_p
         visual.simulate_event(FileDropEvent::Submit { position: center });
         visual.run_until_parked();
         assert!(
-            view.read_with(visual, |view, _| view.image.is_some()),
+            view.read_with(visual, |view, _| !view.images.is_empty()),
             "native drop positive control"
         );
         view.update(visual, |view, cx| {
@@ -428,7 +428,7 @@ fn picker_and_native_file_drop_attach_images_and_invalid_replacement_keeps_the_p
         visual.run_until_parked();
         view.read_with(visual, |view, _| {
             assert!(view.image_error.is_some());
-            assert!(view.image.is_some());
+            assert!(!view.images.is_empty());
             assert!(!view.attaching);
         });
     });
@@ -507,7 +507,7 @@ fn dropped_video_goes_to_the_video_slot_beside_the_screenshot_and_remove_omits_i
                 view.video_error.is_none(),
                 "screenshot drop clears the old video reason"
             );
-            assert!(view.image.is_some() && view.video.is_some());
+            assert!(!view.images.is_empty() && view.video.is_some());
         });
         visual.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1343,7 +1343,7 @@ fn feedback1502_capture_targets_only_the_owner_window(cx: &mut TestAppContext) {
         // A TestPlatform window has no HWND: the click reaches the capture,
         // which fails visibly, attaches nothing and points to attaching.
         view.read_with(&feedback, |view, _| {
-            assert!(view.image.is_none() && !view.attaching);
+            assert!(view.images.is_empty() && !view.attaching);
             assert_eq!(
                 view.image_error.as_deref(),
                 Some(
