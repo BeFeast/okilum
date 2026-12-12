@@ -59,7 +59,9 @@ impl Worker {
     ) -> Result<(Self, async_channel::Receiver<Frame>)> {
         let (cancel, stop) = mpsc::channel();
         let (events, receiver) = async_channel::bounded(1);
+        let access = okilum_network_access::NetworkAccess::current();
         std::thread::Builder::new().name("https-log-follow".into()).spawn(move || {
+            let _permit = access.enter();
             let scope = uuid::Uuid::new_v4().to_string();
             let setup = || -> Result<_> { Ok((factory(&source.url)?, Assembler::new(source.name.clone().into(), scope)?)) };
             let (mut input, mut assembler) = match setup() {

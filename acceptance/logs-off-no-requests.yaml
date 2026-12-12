@@ -1,0 +1,76 @@
+# A saved Kibana source is following a fixed range. Turn Logs off through
+# Settings while it is following, then return to the same window. The
+# previously displayed rows remain and the server sees no further requests.
+note: |
+  # Logs Switch Fixture
+
+  The vault owns the synthetic Kibana source.
+region: [0, 0, 1366, 768]
+ready_text: owns the synthetic Kibana source
+appearance: light
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: features
+kibana:
+  scenario: live
+  # Keep the fixture connected and its rows stable throughout the switch.
+  outage_after: 3600
+  outage_for: 20
+  source:
+    columns: [service, details]
+steps:
+  - id: reader-window
+    mark_window: reader
+  - id: open-kibana
+    open_url: '{kibana_logs_url}'
+    text: Linked query and fixed time range loaded
+    wait: 3
+  - id: enter-key
+    click: [600, 83]
+    type: test-secret
+  - id: store-unavailable
+    click: [40, 198]
+    text: Secret Service
+    wait: 4
+  - id: history-loaded
+    click_word: Use
+    region: [0, 211, 355, 450]
+    click_region: [0, 0, 1366, 768]
+    text_order: [History loaded, Already indexed]
+    wait: 3
+  - id: start-consent
+    click_word: Start
+    click_region: [360, 180, 200, 36]
+    text: Following starts only after you choose
+  - id: following
+    mark_window: kibana
+    click_word: fixed
+    click_region: [850, 190, 516, 180]
+    region: [0, 211, 355, 450]
+    text_order: [Loaded 604 of 604, Already indexed]
+    wait: 3
+  - id: settings-features
+    focus_window: reader
+    keys: [comma]
+    mods: [ctrl]
+    # Let Sway finish resizing the newly opened Settings window before clicking.
+    wait: 8
+    region: [180, 45, 460, 80]
+    text: Features
+    pixels:
+      region: [1267, 375, 38, 24]
+      expression: 'r<0.16 && g>0.25 && g<0.65 && b>0.75 ? 1 : 0'
+      min: 220
+      max: 700
+  - id: turn-logs-off
+    click: [1285, 387]
+    wait: 0.8
+  - id: retained-rows-and-no-requests
+    focus_window: kibana
+    wait: 8
+    region: [0, 211, 355, 450]
+    text_order: [Logs turned off, Already indexed]
+    kibana_requests_while_off: 0

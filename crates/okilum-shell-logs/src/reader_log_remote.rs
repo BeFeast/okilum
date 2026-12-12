@@ -14,6 +14,7 @@ use guided::Guided;
 mod credentials;
 use okilum_core::log::saved_query::SavedQuery;
 use okilum_core::remote_log::link::RemoteLink;
+use okilum_network_access::NetworkAccess;
 use uuid::Uuid;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -27,10 +28,25 @@ struct Windows(std::collections::BTreeMap<WindowKey, WindowHandle<Root>>);
 impl Global for Windows {}
 
 enum OpenSource {
-    Select(Uuid),
+    Select(Uuid, NetworkAccess),
     Import(Box<Source>),
     Link(Box<RemoteLink>),
-    Investigation(Box<SavedQuery>),
+    Investigation(Box<SavedQuery>, NetworkAccess),
+}
+
+pub(crate) fn suspend(cx: &mut App) {
+    let windows: Vec<_> = cx
+        .try_global::<Windows>()
+        .into_iter()
+        .flat_map(|windows| windows.0.values().copied())
+        .collect();
+    for handle in windows {
+        let _ = handle.update(cx, |root, _, cx| {
+            if let Ok(panel) = root.view().clone().downcast::<Panel>() {
+                panel.update(cx, Panel::suspend);
+            }
+        });
+    }
 }
 
 pub fn show(vault: PathBuf, app_id: &'static str, cx: &mut App) {
@@ -100,7 +116,7 @@ fn show_inner(
             // saved investigations explicitly replace that source's query.
             if request
                 .as_ref()
-                .is_some_and(|request| !matches!(request, OpenSource::Select(_)))
+                .is_some_and(|request| !matches!(request, OpenSource::Select(..)))
             {
                 if let Ok(panel) = root.view().clone().downcast::<Panel>() {
                     panel.update(cx, |panel, cx| {
@@ -205,6 +221,7 @@ struct Panel {
     exporting: bool,
     message: String,
     error: Option<String>,
+    access: NetworkAccess,
     worker: Worker,
     _events: Task<()>,
     _load: Task<()>,
@@ -229,14 +246,8 @@ impl Panel {
         let filters = input("Discover filter objects as JSON", cx, window);
         let from = input("From: now-15m or RFC3339", cx, window);
         let to = input("To: now or RFC3339", cx, window);
-        let (worker, events) = Worker::start();
-        let _events = cx.spawn(async move |this, cx| {
-            while let Ok(reply) = events.recv().await {
-                if this.update(cx, |this, cx| this.receive(reply, cx)).is_err() {
-                    break;
-                }
-            }
-        });
+        let access = crate::hooks::access(cx);
+        let (worker, _events) = Self::start_worker(&access, 0, cx);
         let guided = Guided::new(window, cx);
         let mut panel = Self {
             credentials: Default::default(),
@@ -281,6 +292,7 @@ impl Panel {
              then Apply to load history. Start never runs automatically."
                 .into(),
             error: None,
+            access,
             worker,
             _events,
             _load: Task::ready(()),
@@ -288,6 +300,43 @@ impl Panel {
         };
         panel.reload_sources(cx);
         panel
+    }
+
+    fn start_worker(
+        access: &NetworkAccess,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> (Worker, Task<()>) {
+        let _permit = access.enter();
+        let (worker, events) = Worker::start_at_generation(generation);
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(reply) = events.recv().await {
+                if this.update(cx, |this, cx| this.receive(reply, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        (worker, task)
+    }
+
+    fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.stop();
+        self.guided.invalidate_counts();
+        self.guided.catalog_cache.clear();
+        self.guided.open_scope = None;
+        self.guided.connection = "Paused".into();
+        self.auth_error = false;
+        self.credentials.failure = None;
+        self.error = None;
+        self.message = "Logs turned off".into();
+        self.configure_server_counts(cx);
+        if let Some(view) = &self.view {
+            view.update(cx, |view, cx| {
+                view.investigation.live = false;
+                cx.notify();
+            });
+        }
+        cx.notify();
     }
 
     fn reload_sources(&mut self, cx: &mut Context<Self>) {
@@ -498,7 +547,6 @@ impl Panel {
     }
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop();
-        let requested_generation = self.generation;
         let source = match self.candidate(cx) {
             Ok(source) => source,
             Err(error) => {
@@ -507,7 +555,7 @@ impl Panel {
                 return;
             }
         };
-        self.submit_query(source, false, false, requested_generation, window, cx);
+        self.submit_query(source, false, false, window, cx);
     }
     fn replace_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.replace_key_with_storage(false, window, cx);
@@ -537,17 +585,26 @@ impl Panel {
         }
         self.credentials.retry_save = save;
         self.stop();
-        self.submit_query(source, true, false, self.generation, window, cx);
+        self.submit_query(source, true, false, window, cx);
     }
     fn submit_query(
         &mut self,
         source: Source,
         replacement: bool,
         credential_retry: bool,
-        requested_generation: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let access = crate::hooks::access(cx);
+        if !access.allowed() {
+            return;
+        }
+        if !self.access.allowed() {
+            self.generation += 1;
+            (self.worker, self._events) = Self::start_worker(&access, self.generation, cx);
+            self.access = access.clone();
+        }
+        let requested_generation = self.generation;
         self.requested = Some(source.clone());
         let definition = if replacement {
             None
@@ -624,13 +681,13 @@ impl Panel {
                     let selected = source.clone();
                     let client = cx
                         .background_executor()
-                        .spawn(async move {
+                        .spawn(okilum_network_access::scoped(access, async move {
                             remote_log::transport::Kibana::new(
                                 &selected,
                                 ApiKey::new(bytes)?,
                                 count_cancel,
                             )
-                        })
+                        }))
                         .await?;
                     return Ok((key, client));
                 }
@@ -656,9 +713,9 @@ impl Panel {
                 let selected = source.clone();
                 let client = cx
                     .background_executor()
-                    .spawn(async move {
+                    .spawn(okilum_network_access::scoped(access, async move {
                         remote_log::transport::Kibana::new(&selected, client_key, count_cancel)
-                    })
+                    }))
                     .await?;
                 Ok((key, client))
             }
@@ -749,7 +806,7 @@ impl Panel {
         self.proposal = None;
     }
     fn propose_start(&mut self, cx: &mut Context<Self>) {
-        if self.following || self.busy || self.credential_pending {
+        if !self.access.allowed() || self.following || self.busy || self.credential_pending {
             return;
         }
         let result = self
@@ -774,7 +831,7 @@ impl Panel {
     fn confirm_start(&mut self, rolling: bool, cx: &mut Context<Self>) {
         // A queued click from a dismissed/replaced disclosure is not consent
         // for a new session. Both choices consume the same pending proposal.
-        if self.following || self.busy || self.credential_pending {
+        if !self.access.allowed() || self.following || self.busy || self.credential_pending {
             return;
         }
         let Some(proposed) = self.proposal.take() else {
@@ -811,7 +868,8 @@ impl Panel {
         self.message = "Catching up — reconciling every page of the selected window".into();
     }
     fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
-        if update.generation != self.generation || self.credential_pending {
+        if !self.access.allowed() || update.generation != self.generation || self.credential_pending
+        {
             return;
         }
         let link_notice = std::mem::take(&mut self.link_notice);
@@ -1214,7 +1272,11 @@ impl Panel {
                         .debug_selector(|| "remote-refresh".into())
                         .small()
                         .label("Refresh")
-                        .disabled(self.draft.is_none() || self.busy)
+                        .disabled(
+                            !crate::hooks::access(cx).allowed()
+                                || self.draft.is_none()
+                                || self.busy,
+                        )
                         .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                 )
                 .child(
@@ -1244,6 +1306,9 @@ impl Panel {
                         )
                         .disabled(self.busy || !self.more)
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.access.allowed() || !this.more {
+                                return;
+                            }
                             this.busy = true;
                             this.generation = this.worker.more();
                             cx.notify();
@@ -1255,7 +1320,8 @@ impl Panel {
                         .small()
                         .label("Start applied query")
                         .disabled(
-                            self.applied.is_none()
+                            !self.access.allowed()
+                                || self.applied.is_none()
                                 || self.following
                                 || self.busy
                                 || self.credential_pending
@@ -1439,7 +1505,11 @@ impl Panel {
                     .text_color(brand::palette(cx).danger)
                     .child(error.clone())
             }))
-            .child(div().text_xs().child(self.message.clone()));
+            .child(div().text_xs().child(if crate::hooks::access(cx).allowed() {
+                self.message.clone()
+            } else {
+                "Logs turned off".to_owned()
+            }));
         header.into_any_element()
     }
 }
@@ -1450,7 +1520,10 @@ impl Panel {
             return;
         }
         match self.open_source.take() {
-            Some(OpenSource::Select(id)) => {
+            // These selections may wait for source storage before automatically applying.
+            Some(OpenSource::Select(_, access) | OpenSource::Investigation(_, access))
+                if !access.allowed() => {}
+            Some(OpenSource::Select(id, _)) => {
                 if let Some(source) = self.sources.iter().find(|source| source.id == id).cloned() {
                     self.select_source(source, window, cx);
                 } else {
@@ -1458,7 +1531,7 @@ impl Panel {
                 }
             }
             Some(OpenSource::Import(source)) => self.choose(*source, window, cx),
-            Some(OpenSource::Investigation(saved)) => {
+            Some(OpenSource::Investigation(saved, _)) => {
                 self.navigate(reader_log::view_stack::Navigation::Saved(saved), window, cx);
             }
             Some(OpenSource::Link(link)) => match link.source_with_state(&self.sources) {
