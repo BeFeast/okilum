@@ -14,10 +14,10 @@
     },
     {
       "path": "../patches/gpui-pre-linux/0003-x11-frame-after-input.diff",
-      "sha256": "89c2d906573742095f63499e15909d02c344ba7c68a6510b7bbf8beafa61c56f"
+      "sha256": "91e60833284380d2ef0642f89800fabf8d12fdc2f8df3dff0e52529aae21f90d"
     }
   ],
-  "tree_sha256": "2563120e1da25bd8be134bd7778924e4d2c8c773d6a1d04988c536b6a54cace9",
+  "tree_sha256": "f6e912e590b2581b9983aa7454b79d47f6ae7cfe4e9de8ac8dcd278bbac72d0a",
   "generated_path": "vendor/gpui-pre-linux-0.3.3",
   "changed_files": [
     "src/linux.rs",
