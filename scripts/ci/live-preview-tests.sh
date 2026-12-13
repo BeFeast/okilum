@@ -19,7 +19,7 @@ run_suite cargo test --locked -p okilum-core --lib source_classifier::
 run_suite cargo test --locked -p okilum-core --lib file_editor::
 run_suite cargo test --locked -p okilum-shell-text --lib source_presentation::
 run_suite cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --nocapture
-run_suite cargo test --locked -p okilum-shell --lib input_anchor_tests::
+run_suite cargo test --locked -p okilum-shell-text --lib input_anchor_tests::
 run_suite cargo test --locked -p okilum-shell --lib reader_editor::tables::grid::
 # Vendor workspace lock resolution follows vendor-tests.sh: patches add deps.
 # Built against the workspace's patched gpui-pre, as vendor-tests.sh does.

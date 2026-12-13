@@ -1560,7 +1560,7 @@ mod tests {
             assert!(i.layout_diagnostics().unwrap().projection_composes > 0);
         });
         // A distant visible edit exercises the 1 MiB anchor admission too.
-        use crate::input_anchor_tests::{assert_held, draw};
+        use okilum_shell_text::input_anchor_tests::{assert_held, draw};
         let at = input.read_with(visual, |i, _| i.cursor() - 1);
         input.update(visual, |i, cx| i.set_selected_range(at..at, cx));
         visual.run_until_parked();
@@ -2912,7 +2912,7 @@ mod tests {
     /// the rows above changed height and the view jumped on every Enter.
     #[gpui::test]
     fn enter_after_a_fence_below_rendered_blocks_keeps_the_view(cx: &mut TestAppContext) {
-        use crate::input_anchor_tests::{assert_held, draw};
+        use okilum_shell_text::input_anchor_tests::{assert_held, draw};
         let css: String = (0..60)
             .map(|i| format!("  .rule-{i} {{ padding: {i}px; }}\n"))
             .collect();

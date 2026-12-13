@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 223746,
+      "max_lines": 222090,
       "measured": {
-        "lines": 223546,
-        "commit": "Extract Quick Look and standalone code viewer tests (Refs #3241)",
+        "lines": 221890,
+        "commit": "Extract standalone editor and Markdown conformance tests (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 225343,
-        "reason": "Moved Quick Look and standalone code viewer tests to okilum-shell-viewers. Main 82562803d measured 225,143 lines; this branch measures 223,546 (-1,597). The limit leaves 200 lines of headroom."
+        "lowered_from": 223746,
+        "reason": "Moved editor viewport anchoring, source wrapping, and the shared Markdown conformance fixtures and ratchet to okilum-shell-text. The desktop Reader still runs the ratchet with its own plugins. Main fc3fe8e75 measured 223,546 lines; this branch measures 221,890 (-1,656). The limit leaves 200 lines of headroom."
       },
       "raised": [
         {
