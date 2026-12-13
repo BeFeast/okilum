@@ -1,15 +1,426 @@
 //! One-use fresh preparation intent. Creation is explicit, never on Settings open.
 //! An interrupted attempt remains recovery pending; it cannot regenerate identity.
-use crate::sidecar::{authority::Envelope, store::UnixStore, Binding};
+use crate::{
+    private,
+    sidecar::{authority::Envelope, store::UnixStore, Binding},
+};
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::{
     fs,
     os::unix::fs::MetadataExt,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::Instant,
 };
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Directory and `preparation.json` created; no runtime or identity yet.
+    #[default]
+    Intent,
+    /// Verified runtime binary copied and `provenance.json` written.
+    RuntimeStaged,
+    /// `syncthing generate` produced `config.xml`, `cert.pem`, and `key.pem`.
+    IdentityGenerated,
+    /// `config.xml` rewritten with private LAN defaults and ephemeral ports.
+    Configured,
+    /// `prepared-identity.json` and `runtime.json` written and verified.
+    ReceiptWritten,
+    /// First `Envelope` committed to `sidecar.json`.
+    Committed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intent {
+    pub schema: u32,
+    pub installation: Uuid,
+    pub instance: Uuid,
+    #[serde(default)]
+    pub stage: Stage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExistingState {
+    /// `state` does not exist yet: ready for a fresh preparation.
+    Absent,
+    /// `sidecar.json` exists: active or normal recovery path.
+    HasJournal,
+    /// Interrupted first preparation before the first Envelope commit, with
+    /// valid `preparation.json` (not `Committed`) and verified identity files.
+    Resumable(Intent),
+    /// Provably not-started, unrecoverable preparation: safe to set aside and
+    /// start fresh.
+    UnrecoverableNotStarted { reason: String },
+    /// Ambiguous or potentially started/active state without `sidecar.json`:
+    /// must never be resumed or set aside automatically.
+    RecoveryRequired { reason: String },
+}
+
+fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn private_dir_ok(m: &fs::Metadata) -> bool {
+    m.is_dir()
+        && !m.file_type().is_symlink()
+        && m.uid() == rustix::process::geteuid().as_raw()
+        && m.mode() & 0o7077 == 0
+}
+
+fn read_intent(state: &Path) -> Result<Intent> {
+    let intent: Intent = serde_json::from_slice(&private::read(&state.join("preparation.json"))?)
+        .context("invalid preparation intent")?;
+    ensure!(
+        intent.schema == 1 && !intent.installation.is_nil() && !intent.instance.is_nil(),
+        "invalid preparation intent fields"
+    );
+    Ok(intent)
+}
+
+/// Inspect an existing Sync state directory before Connect decides whether to
+/// prepare fresh, resume an interrupted preparation, set aside a provably
+/// not-started unrecoverable directory, or require manual recovery.
+pub fn inspect(state: &Path) -> Result<ExistingState> {
+    ensure!(plain_absolute(state), "plain absolute state root required");
+    let root_meta = match fs::symlink_metadata(state) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExistingState::Absent),
+        Err(e) => return Err(e.into()),
+    };
+    if !private_dir_ok(&root_meta) {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "state directory is not a private owned directory".into(),
+        });
+    }
+    let Ok(opened) = directory_at(state).and_then(|dir| Ok(dir.metadata()?)) else {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "state directory has a linked or inaccessible ancestor".into(),
+        });
+    };
+    if opened.dev() != root_meta.dev() || opened.ino() != root_meta.ino() {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "state directory changed during inspection".into(),
+        });
+    }
+    match fs::symlink_metadata(state.join("sidecar.json")) {
+        Ok(_) => return Ok(ExistingState::HasJournal),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Negative controls: any artifact that only exists after launch authority
+    // or daemon startup means the directory is NOT provably not-started.
+    for marker in ["update.json", "managed-launch", "native-upgrade"] {
+        match fs::symlink_metadata(state.join(marker)) {
+            Ok(_) => {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: format!("state contains {marker} without a journal"),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    match fs::symlink_metadata(state.join("data")) {
+        Ok(m) => {
+            if !private_dir_ok(&m) {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "data directory is not private owned".into(),
+                });
+            }
+            if fs::read_dir(state.join("data"))?.next().is_some() {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "data directory is not empty".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match fs::symlink_metadata(state.join("prepared-identity.json")) {
+        Ok(_) => {
+            let Ok(bytes) = private::read(&state.join("prepared-identity.json")) else {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "prepared identity receipt is unreadable".into(),
+                });
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "prepared identity receipt is invalid".into(),
+                });
+            };
+            if !value.is_object() {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "prepared identity receipt is invalid".into(),
+                });
+            }
+            if value.get("launch").is_some_and(|v| !v.is_null()) {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "preparation already pinned a managed launch".into(),
+                });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let intent = match fs::symlink_metadata(state.join("preparation.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if fs::read_dir(state)?.next().is_none() {
+                return Ok(ExistingState::UnrecoverableNotStarted {
+                    reason: "empty preparation directory".into(),
+                });
+            }
+            return Ok(ExistingState::RecoveryRequired {
+                reason: "state directory has no preparation intent".into(),
+            });
+        }
+        Err(e) => return Err(e.into()),
+        Ok(m) => {
+            if !m.is_file()
+                || m.file_type().is_symlink()
+                || m.uid() != rustix::process::geteuid().as_raw()
+                || m.mode() & 0o077 != 0
+            {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "preparation intent is not a private file".into(),
+                });
+            }
+            if m.len() == 0 {
+                let only_intent = fs::read_dir(state)?
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .len()
+                    == 1;
+                return if only_intent {
+                    Ok(ExistingState::UnrecoverableNotStarted {
+                        reason: "empty preparation intent".into(),
+                    })
+                } else {
+                    Ok(ExistingState::RecoveryRequired {
+                        reason: "empty preparation intent with leftover state".into(),
+                    })
+                };
+            }
+            let Ok(intent) = read_intent(state) else {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "preparation intent is unreadable".into(),
+                });
+            };
+            if intent.stage == Stage::Committed {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "committed preparation is missing its journal".into(),
+                });
+            }
+            intent
+        }
+    };
+    let config = state.join("config");
+    match fs::symlink_metadata(&config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingState::UnrecoverableNotStarted {
+                reason: "interrupted before identity generation".into(),
+            });
+        }
+        Err(e) => return Err(e.into()),
+        Ok(m) if !private_dir_ok(&m) => {
+            return Ok(ExistingState::RecoveryRequired {
+                reason: "config directory is not private owned".into(),
+            });
+        }
+        Ok(_) => {}
+    }
+    let mut all_present = true;
+    for name in ["config.xml", "cert.pem", "key.pem"] {
+        match fs::symlink_metadata(config.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => all_present = false,
+            Err(e) => return Err(e.into()),
+            Ok(m) => {
+                if !m.is_file()
+                    || m.file_type().is_symlink()
+                    || m.uid() != rustix::process::geteuid().as_raw()
+                {
+                    return Ok(ExistingState::RecoveryRequired {
+                        reason: format!("generated {name} is foreign or linked"),
+                    });
+                }
+                if m.len() == 0 {
+                    all_present = false;
+                }
+            }
+        }
+    }
+    if !all_present {
+        return Ok(ExistingState::UnrecoverableNotStarted {
+            reason: "interrupted before identity files were complete".into(),
+        });
+    }
+    let Ok(xml_bytes) = private::public_file(&config.join("config.xml")) else {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "generated config.xml is unreadable".into(),
+        });
+    };
+    let Ok(xml) = xmltree::Element::parse(xml_bytes.as_slice()) else {
+        return Ok(ExistingState::UnrecoverableNotStarted {
+            reason: "generated config.xml is truncated or invalid".into(),
+        });
+    };
+    let valid_structure = xml.name == "configuration"
+        && xml
+            .get_child("gui")
+            .and_then(|gui| gui.get_child("apikey"))
+            .and_then(xmltree::Element::get_text)
+            .is_some_and(|key| !key.is_empty())
+        && xml.get_child("options").is_some();
+    if !valid_structure {
+        return Ok(ExistingState::UnrecoverableNotStarted {
+            reason: "generated config.xml is incomplete".into(),
+        });
+    }
+    let has_user_folder = xml.children.iter().any(|node| {
+        matches!(
+            node,
+            xmltree::XMLNode::Element(el)
+                if el.name == "folder" && el.attributes.get("id").map(String::as_str) != Some("default")
+        )
+    });
+    if has_user_folder {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "config.xml contains configured vault folders".into(),
+        });
+    }
+    Ok(ExistingState::Resumable(intent))
+}
+
+/// Record monotonic progress in `preparation.json` for an active preparation.
+pub fn record_stage(state: &Path, installation: Uuid, instance: Uuid, stage: Stage) -> Result<()> {
+    ensure!(plain_absolute(state), "plain absolute state root required");
+    let root_meta = directory_at(state)?.metadata()?;
+    ensure!(
+        private_dir_ok(&root_meta),
+        "private owned state root required"
+    );
+    let current = read_intent(state)?;
+    ensure!(
+        current.installation == installation && current.instance == instance,
+        "preparation intent changed"
+    );
+    ensure!(
+        current.stage != Stage::Committed,
+        "committed preparation stage cannot be modified"
+    );
+    ensure!(stage >= current.stage, "preparation stage cannot regress");
+    if stage == current.stage {
+        return Ok(());
+    }
+    let updated = Intent {
+        schema: 1,
+        installation,
+        instance,
+        stage,
+    };
+    private::write(
+        &state.join("preparation.json"),
+        &serde_json::to_vec(&updated)?,
+    )?;
+    Ok(())
+}
+
+/// Complete a previously interrupted preparation whose identity files are
+/// intact, preserving its original installation/instance identifiers and
+/// committing the first Envelope.
+pub fn resume(
+    state: &Path,
+    expected: &Intent,
+    deadline: Instant,
+    complete: impl FnOnce(&Intent) -> Result<Binding>,
+) -> Result<Binding> {
+    resume_with_clock(state, expected, deadline, complete, Instant::now)
+}
+
+fn resume_with_clock(
+    state: &Path,
+    expected: &Intent,
+    deadline: Instant,
+    complete: impl FnOnce(&Intent) -> Result<Binding>,
+    mut now: impl FnMut() -> Instant,
+) -> Result<Binding> {
+    ensure!(now() < deadline, "preparation deadline elapsed");
+    ensure!(plain_absolute(state), "plain absolute state root required");
+    let root_fd = directory_at(state)?;
+    let opened = root_fd.metadata()?;
+    ensure!(private_dir_ok(&opened), "private owned state root required");
+    ensure!(
+        inspect(state)? == ExistingState::Resumable(expected.clone()),
+        "recovery pending: preparation state changed before resume"
+    );
+    ensure!(now() < deadline, "preparation deadline elapsed");
+    let binding = complete(expected)?;
+    ensure!(now() < deadline, "preparation deadline elapsed");
+    let m = directory_at(state)?.metadata()?;
+    ensure!(
+        m.dev() == opened.dev() && m.ino() == opened.ino(),
+        "recovery pending: preparation root replaced"
+    );
+    ensure!(private_dir_ok(&m), "private owned state root required");
+    ensure!(
+        binding.installation == expected.installation
+            && binding.instance == expected.instance
+            && Path::new(&binding.state_directory) == state
+            && binding.owner == rustix::process::geteuid().as_raw().to_string()
+            && !binding.device_identity.is_empty(),
+        "prepared binding changed"
+    );
+    let store = UnixStore::open_existing(state)?;
+    let mut tx = store.begin(deadline)?;
+    ensure!(
+        tx.current()?.is_none(),
+        "recovery pending: preparation already has authority"
+    );
+    ensure!(now() < deadline, "preparation deadline elapsed");
+    tx.commit(Envelope::first_with_launch(binding.clone()))?;
+    let _ = record_stage(
+        state,
+        expected.installation,
+        expected.instance,
+        Stage::Committed,
+    );
+    Ok(binding)
+}
+
+/// Move a provably not-started, unrecoverable preparation directory aside to
+/// `Sync.incomplete-<timestamp>` so a fresh preparation can start cleanly.
+pub fn set_aside_incomplete(state: &Path) -> Result<PathBuf> {
+    let status = inspect(state)?;
+    ensure!(
+        matches!(status, ExistingState::UnrecoverableNotStarted { .. }),
+        "refusing to set aside state that is not a provably not-started incomplete preparation"
+    );
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut aside = state.with_file_name(format!("Sync.incomplete-{ts}"));
+    if fs::symlink_metadata(&aside).is_ok() {
+        let mut found = None;
+        for suffix in 1..=100 {
+            let candidate = state.with_file_name(format!("Sync.incomplete-{ts}-{suffix}"));
+            if fs::symlink_metadata(&candidate).is_err() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        aside = found.context("too many incomplete Sync backups in this second")?;
+    }
+    fs::rename(state, &aside)?;
+    if let Some(parent) = state.parent() {
+        let _ = fs::File::open(parent).and_then(|f| f.sync_all());
+    }
+    Ok(aside)
+}
 
 fn directory_flags() -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
@@ -70,9 +481,13 @@ fn fresh_with_clock(
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?);
-    intent.write_all(&serde_json::to_vec(&serde_json::json!({
-        "schema": 1, "installation": installation, "instance": instance
-    }))?)?;
+    let initial = Intent {
+        schema: 1,
+        installation,
+        instance,
+        stage: Stage::Intent,
+    };
+    intent.write_all(&serde_json::to_vec(&initial)?)?;
     intent.sync_all()?;
     root_fd.sync_all()?;
     parent_fd.sync_all()?;
@@ -110,6 +525,7 @@ fn fresh_with_clock(
     // launch authority here would turn a timed-out attempt into a prepared one.
     ensure!(now() < deadline, "preparation deadline elapsed");
     tx.commit(Envelope::first_with_launch(binding.clone()))?;
+    let _ = record_stage(state, installation, instance, Stage::Committed);
     Ok(binding)
 }
 
@@ -294,6 +710,319 @@ mod tests {
         // Positive control: the real directory remains usable.
         let state = real.join("state");
         fresh(&state, soon(), |a, b| Ok(binding(&state, a, b)))?;
+        Ok(())
+    }
+
+    fn write_generated_identity(state: &Path, config_xml: &str) -> Result<()> {
+        let config = state.join("config");
+        fs::DirBuilder::new().mode(0o700).create(&config)?;
+        fs::write(config.join("config.xml"), config_xml)?;
+        fs::write(config.join("cert.pem"), b"fixture-certificate\n")?;
+        fs::write(config.join("key.pem"), b"fixture-private-key\n")?;
+        Ok(())
+    }
+
+    const RAW_CONFIG_XML: &str = r#"<configuration><folder id="default" path="/must-not-sync"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>fixture-key</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>"#;
+    const CONFIGURED_XML: &str = r#"<configuration><gui tls="false"><address>127.0.0.1:18384</address><apikey>fixture-key</apikey></gui><options><globalAnnounceEnabled>false</globalAnnounceEnabled><localAnnounceEnabled>true</localAnnounceEnabled><natEnabled>false</natEnabled><relaysEnabled>false</relaysEnabled><startBrowser>false</startBrowser><autoUpgradeIntervalH>0</autoUpgradeIntervalH><urAccepted>-1</urAccepted><crashReportingEnabled>false</crashReportingEnabled><listenAddress>tcp://0.0.0.0:22001</listenAddress></options></configuration>"#;
+
+    #[test]
+    fn interrupted_preparation_with_valid_config_resumes_to_envelope() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        for (name, stage_to_record, xml, legacy_intent) in [
+            (
+                "after-generate",
+                Some(Stage::IdentityGenerated),
+                RAW_CONFIG_XML,
+                false,
+            ),
+            (
+                "after-configure",
+                Some(Stage::Configured),
+                CONFIGURED_XML,
+                false,
+            ),
+            (
+                "after-receipt",
+                Some(Stage::ReceiptWritten),
+                CONFIGURED_XML,
+                false,
+            ),
+            ("legacy-no-stage", None, CONFIGURED_XML, true),
+        ] {
+            let state = root.join(name);
+            let mut captured = None;
+            let err = fresh(&state, soon(), |installation, instance| {
+                captured = Some((installation, instance));
+                write_generated_identity(&state, xml)?;
+                if let Some(stage) = stage_to_record {
+                    record_stage(&state, installation, instance, stage)?;
+                }
+                if legacy_intent {
+                    // Simulate pre-#3314 preparation.json without a "stage" field.
+                    fs::write(
+                        state.join("preparation.json"),
+                        serde_json::to_vec(&serde_json::json!({
+                            "schema": 1,
+                            "installation": installation,
+                            "instance": instance,
+                        }))?,
+                    )?;
+                }
+                anyhow::bail!("simulated crash before Envelope commit")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("simulated crash"), "{name}: {err}");
+            let (installation, instance) = captured.unwrap();
+            let inspected = inspect(&state)?;
+            let ExistingState::Resumable(intent) = inspected else {
+                panic!("{name}: expected Resumable, got {inspected:?}");
+            };
+            assert_eq!(intent.installation, installation);
+            assert_eq!(intent.instance, instance);
+            assert_eq!(
+                intent.stage,
+                stage_to_record.unwrap_or(Stage::Intent),
+                "{name}"
+            );
+            let cert_before = fs::read(state.join("config/cert.pem"))?;
+            let key_before = fs::read(state.join("config/key.pem"))?;
+
+            let resumed = resume(&state, &intent, soon(), |seen| {
+                assert_eq!(seen, &intent);
+                record_stage(
+                    &state,
+                    seen.installation,
+                    seen.instance,
+                    Stage::ReceiptWritten,
+                )?;
+                Ok(binding(&state, seen.installation, seen.instance))
+            })?;
+            assert_eq!(resumed.installation, installation);
+            assert_eq!(resumed.instance, instance);
+            assert_eq!(fs::read(state.join("config/cert.pem"))?, cert_before);
+            assert_eq!(fs::read(state.join("config/key.pem"))?, key_before);
+            assert_eq!(inspect(&state)?, ExistingState::HasJournal);
+            let store = UnixStore::open_existing(&state)?;
+            let tx = store.begin(soon())?;
+            let env = tx.current()?.expect("Envelope must be committed");
+            assert_eq!(env.binding(), &resumed);
+            assert_eq!(
+                env.launch_registration().unwrap().phase(),
+                crate::sidecar::authority::launch::Phase::Ready
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provably_not_started_unrecoverable_preparation_sets_aside_and_starts_fresh() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+
+        // 1. Empty directory (crash right after mkdir).
+        let empty = root.join("Sync-empty");
+        fs::DirBuilder::new().mode(0o700).create(&empty)?;
+        assert!(matches!(
+            inspect(&empty)?,
+            ExistingState::UnrecoverableNotStarted { .. }
+        ));
+        let aside1 = set_aside_incomplete(&empty)?;
+        assert!(aside1.is_dir());
+        assert!(!empty.exists());
+        fresh(&empty, soon(), |a, b| Ok(binding(&empty, a, b)))?;
+        assert_eq!(inspect(&empty)?, ExistingState::HasJournal);
+
+        // 2. Crashed after preparation.json with no config/.
+        let no_config = root.join("Sync-no-config");
+        assert!(fresh(&no_config, soon(), |_, _| anyhow::bail!("early fail")).is_err());
+        assert!(matches!(
+            inspect(&no_config)?,
+            ExistingState::UnrecoverableNotStarted { .. }
+        ));
+        let aside2 = set_aside_incomplete(&no_config)?;
+        assert!(aside2.is_dir());
+        assert!(!no_config.exists());
+        fresh(&no_config, soon(), |a, b| Ok(binding(&no_config, a, b)))?;
+
+        // 3. Partial identity files (config.xml exists, cert.pem/key.pem missing).
+        let partial = root.join("Sync-partial");
+        assert!(fresh(&partial, soon(), |_, _| {
+            let config = partial.join("config");
+            fs::DirBuilder::new().mode(0o700).create(&config)?;
+            fs::write(config.join("config.xml"), RAW_CONFIG_XML)?;
+            anyhow::bail!("partial generate")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&partial)?,
+            ExistingState::UnrecoverableNotStarted { .. }
+        ));
+        let aside3 = set_aside_incomplete(&partial)?;
+        assert!(aside3.is_dir());
+        assert_ne!(aside2, aside3, "same-second set-aside must not collide");
+        fresh(&partial, soon(), |a, b| Ok(binding(&partial, a, b)))?;
+
+        // 4. Corrupt/truncated config.xml alongside cert.pem/key.pem.
+        let corrupt = root.join("Sync-corrupt");
+        assert!(fresh(&corrupt, soon(), |_, _| {
+            write_generated_identity(&corrupt, "<configuration><gui")?;
+            anyhow::bail!("truncated config")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&corrupt)?,
+            ExistingState::UnrecoverableNotStarted { .. }
+        ));
+        let aside4 = set_aside_incomplete(&corrupt)?;
+        assert!(aside4.is_dir());
+        fresh(&corrupt, soon(), |a, b| Ok(binding(&corrupt, a, b)))?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_or_started_state_is_never_clobbered_or_resumed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+
+        // 1. Committed journal with missing config.xml must NEVER be set aside.
+        let active_no_cfg = root.join("active-no-cfg");
+        fresh(&active_no_cfg, soon(), |a, b| {
+            Ok(binding(&active_no_cfg, a, b))
+        })?;
+        assert_eq!(inspect(&active_no_cfg)?, ExistingState::HasJournal);
+        assert!(set_aside_incomplete(&active_no_cfg).is_err());
+        assert!(active_no_cfg.is_dir());
+
+        // 2. managed-launch present without sidecar.json -> RecoveryRequired, never set aside.
+        let with_launch = root.join("with-managed-launch");
+        assert!(fresh(&with_launch, soon(), |_, _| {
+            write_generated_identity(&with_launch, CONFIGURED_XML)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(with_launch.join("managed-launch"))?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&with_launch)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&with_launch).is_err());
+
+        // 3. Non-empty data/ without sidecar.json -> RecoveryRequired, never set aside.
+        let with_data = root.join("with-data");
+        assert!(fresh(&with_data, soon(), |_, _| {
+            let data = with_data.join("data");
+            fs::DirBuilder::new().mode(0o700).create(&data)?;
+            fs::write(data.join("index-v0.14.0.db"), b"db")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&with_data)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&with_data).is_err());
+
+        // 4. prepared-identity.json with launch: Some(...) -> RecoveryRequired.
+        let with_pinned = root.join("with-pinned");
+        assert!(fresh(&with_pinned, soon(), |_, _| {
+            write_generated_identity(&with_pinned, CONFIGURED_XML)?;
+            fs::write(
+                with_pinned.join("prepared-identity.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "identity": {
+                        "config_file": with_pinned.join("config/config.xml"),
+                        "device_id": "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+                        "certificate_hash": "0".repeat(64)
+                    },
+                    "launch": { "some": "reference" }
+                }))?,
+            )?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&with_pinned)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&with_pinned).is_err());
+
+        // 5. update.json present without sidecar.json -> RecoveryRequired.
+        let with_update = root.join("with-update");
+        assert!(fresh(&with_update, soon(), |_, _| {
+            fs::write(with_update.join("update.json"), b"{}")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&with_update)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&with_update).is_err());
+
+        // 6. preparation.json marked Committed without sidecar.json -> RecoveryRequired.
+        let committed_no_journal = root.join("committed-no-journal");
+        assert!(
+            fresh(&committed_no_journal, soon(), |installation, instance| {
+                write_generated_identity(&committed_no_journal, CONFIGURED_XML)?;
+                fs::write(
+                    committed_no_journal.join("preparation.json"),
+                    serde_json::to_vec(&Intent {
+                        schema: 1,
+                        installation,
+                        instance,
+                        stage: Stage::Committed,
+                    })?,
+                )?;
+                anyhow::bail!("stop")
+            })
+            .is_err()
+        );
+        assert!(matches!(
+            inspect(&committed_no_journal)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&committed_no_journal).is_err());
+
+        // 7. User vault folder in config.xml -> RecoveryRequired, never set aside or resumed.
+        let user_vault = root.join("user-vault");
+        assert!(fresh(&user_vault, soon(), |_, _| {
+            write_generated_identity(
+                &user_vault,
+                r#"<configuration><folder id="real-vault" path="/Users/me/Vault"/><gui tls="false"><address>127.0.0.1:18384</address><apikey>k</apikey></gui><options><listenAddress>tcp://0.0.0.0:22001</listenAddress></options></configuration>"#,
+            )?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&user_vault)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&user_vault).is_err());
+
+        // 8. Unknown files without preparation.json -> RecoveryRequired.
+        let unknown = root.join("unknown");
+        fs::DirBuilder::new().mode(0o700).create(&unknown)?;
+        fs::write(unknown.join("stranger.txt"), b"keep")?;
+        assert!(matches!(
+            inspect(&unknown)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&unknown).is_err());
+
+        // 9. Symlinked state directory -> RecoveryRequired.
+        let real = root.join("real-target");
+        fs::DirBuilder::new().mode(0o700).create(&real)?;
+        let link = root.join("linked-state");
+        symlink(&real, &link)?;
+        assert!(matches!(
+            inspect(&link)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        assert!(set_aside_incomplete(&link).is_err());
+
         Ok(())
     }
 }
