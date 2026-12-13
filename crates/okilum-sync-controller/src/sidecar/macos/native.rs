@@ -156,12 +156,7 @@ impl super::registration::RegistrationPort for RegistrationService {
         service_status(PLIST)
     }
     fn helper_running(&mut self, deadline: Instant) -> Result<bool> {
-        ensure!(Instant::now() < deadline, "registration deadline elapsed");
-        if super::health::account_helper_running()? {
-            return Ok(true);
-        }
-        super::inventory::require_fresh(deadline)?;
-        Ok(false)
+        super::health::account_helper_or_runtime_running(deadline)
     }
     fn register(&mut self, deadline: Instant) -> Result<()> {
         ensure!(
