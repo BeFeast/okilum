@@ -66,7 +66,7 @@ suite http-updates 180 cargo test --locked -p okilum-http --features updates --n
 # #2572: retain a separate non-empty verdict for unified Vaults and log sources.
 suite issue2572 120 cargo test --locked -p okilum-shell --lib issue2572_ -- --nocapture
 # #1587: preserve explicit non-empty classifier/tree/badge click evidence.
-suite issue1587 120 cargo test --locked -p okilum-shell --lib issue1587_ -- --nocapture
+suite issue1587 120 cargo test --locked -p okilum-shell -p okilum-shell-text --lib issue1587_ -- --nocapture
 suite issue1622 120 cargo test --locked -p okilum-shell --lib issue1622_ -- --nocapture
 # Keep an explicit non-empty Settings dismissal verdict ahead of the full shell.
 suite settings-2487 120 cargo test --locked -p okilum-shell --lib settings_2487_ -- --nocapture
