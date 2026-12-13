@@ -135,6 +135,19 @@ rules in `okilum_core::local_copy`, and refuses:
   `Thumbs.db` or `desktop.ini`, since it may contain the person's files.
 
 An accepted folder enables Review, which shows “Copy from” and “Copy to”.
-This step is read-only: it never creates the folder or copies a note, and
-the offer stays until it is answered. The copy itself (#3552) must run the
-same check again right before writing.
+Review is read-only. **Create copy** starts the operation after checking the
+paths again. The dialog reports files and bytes copied. **Cancel copy** stops
+at the next available point, after any outstanding file operation returns.
+A cancellation or source read error discards the staging files so **Retry copy**
+can start from the same review once the share is available. A destination that
+has changed can be reviewed again with **Back**.
+
+The copy retains regular files (including vault settings and attachments) and
+empty directories. It leaves behind OS litter and the source root's generated
+index, Syncthing marker and version cache. A link or special file stops the
+copy with its path so the user can resolve it. A new destination appears once
+the staged copy is complete. An existing empty destination keeps its folder
+and any OS litter. If something collides during publication into an existing
+folder, any complete entries already published stay in place and the dialog
+reports where to retry. Existing files are never replaced. The network vault
+remains open. Opening the local copy and connecting Sync are tracked in #3553.
