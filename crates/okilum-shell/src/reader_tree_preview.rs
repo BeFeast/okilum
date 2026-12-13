@@ -1,8 +1,7 @@
 //! Tree-owned file preview. Ordinary activation retains its separate navigation behavior.
 use super::*;
 
-#[path = "reader_quick_look.rs"]
-mod readonly;
+use okilum_shell_viewers::reader_quick_look as readonly;
 
 #[cfg(test)]
 type NativePresenter = Rc<dyn Fn(&Path) -> anyhow::Result<bool>>;
@@ -187,6 +186,9 @@ mod native {
 #[cfg(test)]
 #[path = "reader_tree_preview/keyboard_tests.rs"]
 mod keyboard_tests;
+
+#[cfg(test)]
+mod quick_look_tests;
 
 #[cfg(test)]
 mod tests {

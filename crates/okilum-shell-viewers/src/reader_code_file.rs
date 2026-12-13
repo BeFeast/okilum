@@ -29,7 +29,21 @@ mod find_tests;
 #[cfg(test)]
 mod fold_all_scroll_tests;
 #[cfg(test)]
+mod native_tests;
+#[cfg(test)]
+mod review_tests;
+#[cfg(test)]
 mod view_tests;
+
+/// Find in a code view takes precedence over the toolkit input binding.
+pub fn find_binding(context: &str) -> KeyBinding {
+    let key = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    KeyBinding::new(key, FindInNote, Some(context))
+}
 
 /// Bounded preview loading. JSON editing shares the 64 MiB source-tool budget
 /// (#2804); other code formats keep the smaller UI editing cap.

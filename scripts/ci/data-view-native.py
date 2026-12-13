@@ -56,7 +56,9 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     std::env::var("OKILUM_DATA_VIEW_NATIVE_CONTROL").is_ok_and(|value| value == name)
 }
 ''')
-    suite('data_view_2669_', 8)
+    suite('data_view_2669_', 3)
+    suite('data_view_2669_', 5, base=VIEWERS)
+    suite('code2771_', 1, base=VIEWERS)
     suite('data_table_2735_', 2)
     for regression in ('code2810_', *STRUCTURED_TREE_FILTERS):
         suite(regression, base=VIEWERS)
@@ -65,7 +67,6 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         'table2812_',
         'file2811_',
         'edit2803_',
-        'code2771_',
         'code2810_',
         'reader_viewer_chrome::',
         'reader_shortcuts::tests::markdown_copy_shortcut_has_no_reader_or_toolkit_collision',
@@ -85,7 +86,7 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         ('find', 'code2810_every_read_format_uses_header_field_and_unfolds_first_hit',
          'shared field', 'CODE2810_COMPILED_MISSING_HEADER_FIND_CONTROL_FIRED'),
     ]:
-        base = VIEWERS if control == 'find' else SHELL
+        base = SHELL if control == 'sort' else VIEWERS
         negative = run(*base, test, '--', '--nocapture', '--test-threads=1', control=control)
         assert negative.returncode != 0
         assert 'running 1 test' in negative.stdout
@@ -104,6 +105,6 @@ for filter_, marker in [
     ('code2810_', 'CODE2810_RESTORED_NATIVE_SUITE_PASS'),
 ]:
     suite(filter_)
-    if filter_ == 'code2810_':
+    if filter_ in ('code2810_', 'data_view_2669_'):
         suite(filter_, base=VIEWERS)
     print(marker, flush=True)
