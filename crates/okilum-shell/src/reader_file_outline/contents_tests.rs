@@ -453,7 +453,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
     view.read_with(visual, |v, _| {
         let doc = v.snapshot_for_test().doc.clone().unwrap();
         let row = v.snapshot_for_test().current.expect("a marked row");
-        let tree::Row::Node { index, .. } = v.snapshot_for_test().rows[row] else {
+        let tree::Row::Node { index, .. } = &v.snapshot_for_test().rows[row] else {
             panic!("node row")
         };
         assert_eq!(
