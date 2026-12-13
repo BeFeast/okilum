@@ -198,6 +198,7 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
                 use gpui_component::ActiveTheme as _;
                 reader_text_style(cx.theme())
             },
+            markdown_plugins,
             vault_name: |root, _| root.display().to_string(),
             home_directory: || None,
             code_font: |_| gpui::SharedString::from("monospace"),

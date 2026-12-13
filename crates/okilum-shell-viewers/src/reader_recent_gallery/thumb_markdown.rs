@@ -1,6 +1,6 @@
 //! Real, clipped Reader Markdown for Recent cards; no screenshots or source writes.
 //! Caller owns jobs, cancellation and cache eviction. Never call `load` in render.
-use crate::{markdown_plugins, reader_fonts, reader_ui_state, MarkdownImage};
+use crate::{hooks, reader_fonts, reader_ui_state, MarkdownImage};
 use gpui::{div, prelude::*, px, rems, AnyElement, App, ElementId, SharedString};
 use gpui_component::{
     text::{LinkPresentation, SelectionFormat, TextView},
@@ -282,7 +282,7 @@ pub(crate) fn render(
             px(base * factor)
         });
     style.root_list_indent = rems(0.6);
-    let view = markdown_plugins(
+    let view = (hooks::markdown_plugins(cx))(
         TextView::markdown(id, prepared.document.rendered.clone()),
         Arc::new(|_, _, _, _| {}),
         Arc::new(|_| Some(MarkdownImage::Unavailable)),

@@ -2,10 +2,14 @@
 //! (toasts, fonts, file actions, HEIC image sources, and macOS Quick Look
 //! thumbnail FFI) without depending on `Reader` (#3238, epic #3241).
 use gpui::{App, Global, ImageSource, SharedString, Window};
+use gpui_component::text::{SelectionFormat, TextView, TextViewStyle};
+use okilum_shell_text::markdown_style::{MarkdownImageResolver, MarkdownLinkHandler};
 use std::path::{Path, PathBuf};
 
 pub type CodeFontFn = fn(&App) -> SharedString;
 pub type NoteFontFn = fn(&App) -> SharedString;
+pub type MarkdownPluginsFn =
+    fn(TextView, MarkdownLinkHandler, MarkdownImageResolver, SelectionFormat) -> TextView;
 pub type ToastErrorFn = fn(String, &mut Window, &mut App);
 pub type ToastTransientFn = fn(String, &mut Window, &mut App);
 pub type ToastDuckdbErrorFn = fn(String, &mut Window, &mut App);
@@ -22,7 +26,8 @@ pub type StartThumbnailFn = fn(&Path) -> anyhow::Result<Box<dyn ThumbnailRequest
 
 pub struct ViewerHooks {
     pub code_font: CodeFontFn,
-    pub text_style: fn(&App) -> gpui_component::text::TextViewStyle,
+    pub text_style: fn(&App) -> TextViewStyle,
+    pub markdown_plugins: MarkdownPluginsFn,
     pub vault_name: fn(&Path, &App) -> String,
     pub home_directory: fn() -> Option<PathBuf>,
     pub note_font: NoteFontFn,
@@ -41,7 +46,11 @@ pub fn install(hooks: ViewerHooks, cx: &mut App) {
     cx.set_global(hooks);
 }
 
-pub(crate) fn text_style(cx: &App) -> gpui_component::text::TextViewStyle {
+pub(crate) fn markdown_plugins(cx: &App) -> MarkdownPluginsFn {
+    cx.global::<ViewerHooks>().markdown_plugins
+}
+
+pub(crate) fn text_style(cx: &App) -> TextViewStyle {
     (cx.global::<ViewerHooks>().text_style)(cx)
 }
 

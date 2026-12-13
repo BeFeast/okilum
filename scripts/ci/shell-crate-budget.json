@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 230077,
+      "max_lines": 230079,
       "measured": {
-        "lines": 229877,
+        "lines": 229879,
         "commit": "Extract Recent Gallery and its thumbnail adapters (Refs #3241)",
         "date": "2026-12-13",
         "lowered_from": 231761,
-        "reason": "Moved the Recent Gallery and its Markdown and code thumbnail adapters into okilum-shell-viewers. Main 1307d6577 measured 231,561 lines; this branch measures 229,877 (-1,684). The limit leaves 200 lines of headroom."
+        "reason": "Moved the Recent Gallery and its Markdown and code thumbnail adapters into okilum-shell-viewers. Main 1307d6577 measured 231,561 lines; this branch measures 229,879 (-1,682). The limit leaves 200 lines of headroom."
       },
       "raised": [
         {
