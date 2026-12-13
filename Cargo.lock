@@ -6671,6 +6671,7 @@ name = "okilum-shell-editor"
 version = "0.1.0"
 dependencies = [
  "okilum-core",
+ "serde_json",
  "unicode-width",
 ]
 

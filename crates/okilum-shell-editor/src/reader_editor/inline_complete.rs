@@ -1,7 +1,7 @@
 //! Shared, deterministic completion grammar and ranking (#1638).
 //! No filesystem or UI work: providers insert ordinary Markdown source.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::reader_editor) enum Kind {
+pub enum Kind {
     Note,
     Heading(String),
     Emoji,
@@ -12,19 +12,19 @@ pub(in crate::reader_editor) enum Kind {
 /// Lower is better. Path fragments match consecutive path segments by prefix;
 /// subsequences are a final fallback for all providers.
 #[cfg(test)]
-pub(super) fn score(query: &str, title: &str, path: &str) -> Option<u8> {
+fn score(query: &str, title: &str, path: &str) -> Option<u8> {
     Matcher::new(query).score(title, path)
 }
 
 /// Prepare the query once per search, rather than allocating query/path segment
 /// vectors for each note. Matching a path walks borrowed segment iterators.
-pub(super) struct Matcher<'a> {
+pub struct Matcher<'a> {
     query: &'a str,
     fragments: Vec<&'a str>,
 }
 
 impl<'a> Matcher<'a> {
-    pub(super) fn new(query: &'a str) -> Self {
+    pub fn new(query: &'a str) -> Self {
         let fragments = if query.trim_start_matches('/').contains('/') {
             query.trim_start_matches('/').split('/').collect()
         } else {
@@ -33,7 +33,7 @@ impl<'a> Matcher<'a> {
         Self { query, fragments }
     }
 
-    pub(super) fn score(&self, title: &str, path: &str) -> Option<u8> {
+    pub fn score(&self, title: &str, path: &str) -> Option<u8> {
         let query = self.query;
         if query.is_empty() || title == query {
             return Some(0);
@@ -83,7 +83,7 @@ impl<'a> Matcher<'a> {
 
 /// Syntactic trigger (provider, replacement start, query). The host validates
 /// complete Markdown context before publishing rows, including for a line tail.
-pub(super) fn trigger(line: &str, emoji: bool) -> Option<(Kind, usize, String)> {
+pub fn trigger(line: &str, emoji: bool) -> Option<(Kind, usize, String)> {
     if let Some(open) = line.rfind("[[") {
         let query = &line[open + 2..];
         if !query.contains(['[', ']', '|', '^']) && query.chars().count() <= 120 {
@@ -127,7 +127,7 @@ pub(super) fn trigger(line: &str, emoji: bool) -> Option<(Kind, usize, String)> 
 
 /// Backtick runs close only a run of the same length. Escaped backticks in
 /// prose are literal; backslashes inside code do not escape its delimiter.
-pub(super) fn in_inline_code(prefix: &str) -> bool {
+pub fn in_inline_code(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut delimiter = None;
     let mut at = 0;
@@ -156,7 +156,7 @@ pub(super) fn in_inline_code(prefix: &str) -> bool {
 /// stay authored; emoji consumes its optional closing colon. A fence language
 /// leaves the caret on the block's first line, opening an empty one when the
 /// fence is followed by its closer or ends the note (#2340).
-pub(super) fn replacement(
+pub fn replacement(
     text: &str,
     start: usize,
     caret: usize,
@@ -230,7 +230,7 @@ fn into_block(
     let closes = newline.is_some_and(|at| {
         let next = &text[at + 1..];
         let next = &next[..next.find('\n').unwrap_or(next.len())];
-        super::super::code_comforts::fence(next)
+        super::rope_text::fence_line(next)
             .is_some_and(|(ch, run, info)| ch == '`' && run >= 3 && info.is_empty())
     });
     match newline {
@@ -258,14 +258,14 @@ fn into_block(
 
 /// Keep every candidate selectable while painting at most one page. Keyboard
 /// movement brings the selected row into the same popup, including wraparound.
-pub(super) fn visible_rows(count: usize, selected: usize, limit: usize) -> std::ops::Range<usize> {
+pub fn visible_rows(count: usize, selected: usize, limit: usize) -> std::ops::Range<usize> {
     let end = count.min(selected.saturating_add(1).max(limit));
     end.saturating_sub(limit)..end
 }
 
 /// Disposable worker-only cache. Exact vault path, note path and the complete
 /// source revision form the key; neither filenames nor mtime alone identify it.
-pub(super) struct MetadataCache<R> {
+pub struct MetadataCache<R> {
     entries: std::collections::VecDeque<(std::path::PathBuf, String, R, Option<String>)>,
 }
 
@@ -278,14 +278,9 @@ impl<R> Default for MetadataCache<R> {
 }
 
 impl<R: PartialEq> MetadataCache<R> {
-    pub(super) const LIMIT: usize = 128;
+    const LIMIT: usize = 128;
 
-    pub(super) fn get(
-        &self,
-        root: &std::path::Path,
-        path: &str,
-        revision: &R,
-    ) -> Option<&Option<String>> {
+    pub fn get(&self, root: &std::path::Path, path: &str, revision: &R) -> Option<&Option<String>> {
         self.entries
             .iter()
             .rev()
@@ -293,7 +288,7 @@ impl<R: PartialEq> MetadataCache<R> {
             .map(|(_, _, _, value)| value)
     }
 
-    pub(super) fn insert(
+    pub fn insert(
         &mut self,
         root: &std::path::Path,
         path: &str,
@@ -310,7 +305,7 @@ impl<R: PartialEq> MetadataCache<R> {
     }
 }
 
-pub(super) const LANGUAGES: &[&str] = &[
+pub const LANGUAGES: &[&str] = &[
     "bash",
     "c",
     "cpp",
@@ -339,7 +334,7 @@ pub(super) const LANGUAGES: &[&str] = &[
     "xml",
     "yaml",
 ];
-pub(super) const EMOJI: &[(&str, &str)] = &[
+pub const EMOJI: &[(&str, &str)] = &[
     ("smile", "😄"),
     ("smiley", "😃"),
     ("grinning", "😀"),
@@ -377,7 +372,7 @@ pub(super) const EMOJI: &[(&str, &str)] = &[
     ("sunglasses", "😎"),
     ("ok_hand", "👌"),
 ];
-pub(super) const BLOCKS: &[(&str, &str)] = &[
+pub const BLOCKS: &[(&str, &str)] = &[
     ("heading", "## "),
     ("list", "- "),
     ("task", "- [ ] "),
@@ -521,6 +516,7 @@ mod tests {
     #[test]
     fn prepared_ranker_preserves_scores_and_measures_same_host_work() {
         use std::hint::black_box;
+        use std::io::Write as _;
         use std::time::Instant;
         let paths: Vec<_> = (0..5576)
             .map(|n| format!("library/group {}/observation {n:04} about biology", n % 73))
@@ -568,7 +564,8 @@ mod tests {
                 samples[variant].push(start.elapsed().as_secs_f64() * 1000.0);
             }
         }
-        diagnostic_println!(
+        let _ = writeln!(
+            std::io::stdout().lock(),
             "COMPLETION_RANK_AB {}",
             serde_json::json!({
                 "notes": paths.len(), "queries": queries, "boundary": "rank-score-only",

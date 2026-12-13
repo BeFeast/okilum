@@ -172,6 +172,20 @@ pub(crate) fn request_reader_close(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    #[test]
+    fn gui_flags_still_parse_as_a_launch() {
+        let parsed = parse_args(
+            ["--vault", "/notes", "--query", "fox", "--jump"].map(std::ffi::OsString::from),
+            crate::Opts::default(),
+        );
+        let Ok(Command::Launch(opts)) = parsed else {
+            panic!("expected a launch");
+        };
+        assert_eq!(opts.vault.as_deref(), Some(Path::new("/notes")));
+        assert_eq!(opts.query.as_deref(), Some("fox"));
+        assert!(opts.jump);
+    }
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {

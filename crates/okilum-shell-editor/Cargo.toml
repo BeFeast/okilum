@@ -13,3 +13,6 @@ publish = false
 [dependencies]
 okilum-core = { workspace = true, default-features = false }
 unicode-width = "=0.2.2"
+
+[dev-dependencies]
+serde_json = "1"

@@ -35,11 +35,11 @@ Prints one JSON line. Exit codes: 0 ok, 1 error or timeout, 2 usage,
 3 missing vault, 4 search miss.
 ";
 
-pub(crate) const EXIT_OK: i32 = 0;
-pub(crate) const EXIT_ERROR: i32 = 1;
-pub(crate) const EXIT_USAGE: i32 = 2;
-pub(crate) const EXIT_MISSING_VAULT: i32 = 3;
-pub(crate) const EXIT_SEARCH_MISS: i32 = 4;
+const EXIT_OK: i32 = 0;
+const EXIT_ERROR: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_MISSING_VAULT: i32 = 3;
+const EXIT_SEARCH_MISS: i32 = 4;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hit paths echoed in the report; the match itself uses every palette hit.
@@ -80,7 +80,7 @@ impl Outcome {
 
 /// `Some(exit code)` for `okilum probe vault|search …`; `None` leaves every
 /// other command line (including a folder named `probe`) to the launcher.
-pub(crate) fn entry() -> Option<i32> {
+pub fn entry() -> Option<i32> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     entry_with(&arguments)
 }
@@ -303,12 +303,12 @@ fn check(request: &Request, cancel: &AtomicBool) -> Outcome {
         return failure("index", &error);
     }
     // The palette's full-text query: default file filter, current inventory.
-    let inventory = okilum_shell_kit::quick_open::eligible_paths(&vault);
-    let hits = match super::reader_agent_search::AgentSearch::default().search(
+    let inventory = crate::quick_open::eligible_paths(&vault);
+    let hits = match crate::reader_agent_search::AgentSearch::default().search(
         &searcher,
         inventory.iter().map(String::as_str),
         query,
-        okilum_shell_kit::quick_open::QUERY_LIMIT,
+        crate::quick_open::QUERY_LIMIT,
     ) {
         Ok(hits) => hits,
         Err(error) => return failure("query", &error),
@@ -440,20 +440,6 @@ mod tests {
             assert!(!is_probe(&args(list)), "{list:?}");
             assert_eq!(entry_with(&args(list)), None, "{list:?}");
         }
-    }
-
-    #[test]
-    fn gui_flags_still_parse_as_a_launch() {
-        let parsed = super::super::reader_open::parse_args(
-            args(&["--vault", "/notes", "--query", "fox", "--jump"]),
-            super::super::Opts::default(),
-        );
-        let Ok(super::super::reader_open::Command::Launch(opts)) = parsed else {
-            panic!("expected a launch");
-        };
-        assert_eq!(opts.vault.as_deref(), Some(Path::new("/notes")));
-        assert_eq!(opts.query.as_deref(), Some("fox"));
-        assert!(opts.jump);
     }
 
     #[test]
