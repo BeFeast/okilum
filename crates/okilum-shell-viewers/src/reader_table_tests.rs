@@ -3,7 +3,7 @@
 #[path = "../../../vendor/gpui-component/crates/base/src/text/table_wrap.rs"]
 mod table_wrap;
 
-use super::*;
+use crate::prelude::*;
 use ::core::prelude::v1::test;
 
 #[gpui::test]

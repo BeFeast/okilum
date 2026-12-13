@@ -50,6 +50,7 @@ pub mod reader_projects_help;
 pub mod reader_recent_order;
 pub mod reader_recent_selection;
 pub mod reader_recent_vaults;
+pub mod reader_recovery_rows;
 pub mod reader_sidebar;
 pub mod reader_startup_saved_target;
 pub mod reader_sync_help;

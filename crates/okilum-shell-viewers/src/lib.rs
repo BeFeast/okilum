@@ -37,6 +37,8 @@ pub mod reader_segmented;
 pub mod reader_split;
 pub mod reader_status_line;
 pub mod reader_table_copy;
+#[cfg(test)]
+mod reader_table_tests;
 #[cfg(any(target_os = "macos", all(any(test, feature = "test-support"), unix)))]
 pub mod reader_thumbnail;
 pub mod reader_url;
