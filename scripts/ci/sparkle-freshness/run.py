@@ -25,6 +25,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 FRAMEWORK = ROOT / 'vendor/sparkle'
+# #3769 fixture commits: one the installed Sprint build contains, one it does not.
+OLDER_SOURCE = 'cfcebacb' + '0' * 32
+NEWER_SOURCE = '974b7217' + '8' * 32
 
 
 def remove_case(case, *, timeout=10, remove=shutil.rmtree,
@@ -242,7 +245,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             'standard-main': 'EXPECTED observer-incomplete/defaults-missing: Foundation refuses the main bundle id as a suite; never reproduction or CF-readback substitution',
             'explicit-suite-background': 'Regression must install admitted version 4 after observed group0->6 on the unchanged signed feed',
         }
-        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
+        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'older-source', 'newer-source', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
                          'eligibility-phase-background', 'eligibility-phase-foreground',
                          'eligibility-skip-background', 'eligibility-skip-foreground',
                          'eligibility-major-background', 'eligibility-major-foreground',
@@ -328,6 +331,11 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             }
             if scenario == 'restart-armed':
                 base_info['TSRestartArmed'] = True
+            # #3769: the running build is a local Sprint of a newer commit. It
+            # records the main commits it contains; a feed item from one of
+            # them is older code despite its higher build number.
+            if scenario in ('older-source', 'newer-source'):
+                base_info['OkilumSourceAncestors'] = [OLDER_SOURCE, '1' * 40]
             if scenario == 'quit-armed-background-newest':
                 base_info['TSArmedBackgroundNewest'] = True
 
@@ -390,18 +398,21 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     if compare and 'delta' in scenario and version == 4:
                         (case / 'delta4.zip').write_bytes((case / '4.zip').read_bytes())
                         context += f'<sparkle:deltas><enclosure url="{address}/delta4.zip" sparkle:version="4" sparkle:deltaFrom="1" sparkle:edSignature="{signature}" length="{(case / "4.zip").stat().st_size}" type="application/octet-stream"/></sparkle:deltas>'
+                    if scenario in ('older-source', 'newer-source'):
+                        source = OLDER_SOURCE.upper() if scenario == 'older-source' else NEWER_SOURCE
+                        context += f'<okilum:source> {source} </okilum:source>'
                     archive_name = '4-replaced.zip' if scenario.startswith('context-archive-') and path.name == 'pending.xml' and version == 4 else f'{version}.zip'
                     items.append(f'''<item><title>{version}</title><sparkle:channel>{channel}</sparkle:channel>{context}
 <enclosure url="{address}/{archive_name}" sparkle:version="{version}"
  sparkle:shortVersionString="0.1.{version}" sparkle:edSignature="{signature}"
  length="{(case / f'{version}.zip').stat().st_size}" type="application/octet-stream"/></item>''')
-                path.write_text('<?xml version="1.0"?><rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><title>Freshness test</title>' + ''.join(items) + '</channel></rss>')
+                path.write_text('<?xml version="1.0"?><rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:okilum="https://git.oklabs.uk/BeFeast/okilum/update-metadata"><channel><title>Freshness test</title>' + ''.join(items) + '</channel></rss>')
                 run(signer, '--ed-key-file', key, path, stdout=subprocess.DEVNULL)
 
             feed(case / 'appcast.xml', [(4, 'stable'), (2, 'stable')] if compare or rotates else [(2, 'stable')])
             initial_feed_hash = hashlib.sha256((case / 'appcast.xml').read_bytes()).hexdigest()
             newer = [(4, 'beta'), (3, 'stable'), (2, 'stable')]
-            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'cancel-armed', 'restart-armed', 'restart-newest', 'quit-newest', 'quit-armed-background-newest') else newer)
+            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'cancel-armed', 'restart-armed', 'restart-newest', 'quit-newest', 'quit-armed-background-newest', 'newer-source') else newer)
             if scenario == 'background-phase-unchanged':
                 feed(case / 'pending.xml', [(4, 'beta'), (2, 'stable')])
             if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
@@ -493,7 +504,23 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         rotation_results[scenario] = record
                         print(f'ROTATION {scenario}: {classification}; {rotation_result_label(rotation_evidence)}', flush=True)
                         continue
-                    same_version = scenario in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-armed')
+                    if scenario == 'older-source':
+                        # Refused at Sparkle's proceed decision: never offered,
+                        # downloaded, armed or installed; About reports current.
+                        wait_for(lambda: 'report 0 ' in trace.read_text(), process, output)
+                        time.sleep(3)  # detect a late download or installer
+                        callbacks = trace.read_text()
+                        assert 'proceed 2 NO error=OkilumUpdate/8' in callbacks, callbacks
+                        assert 'proceed 2 YES' not in callbacks and 'offer 2' not in callbacks, callbacks
+                        assert 'downloaded 2' not in callbacks and 'report 2 ' not in callbacks, callbacks
+                        assert not any('.zip' in r for r in requests), requests
+                        assert process.poll() is None, callbacks
+                        assert not receipt.exists(), callbacks
+                        assert plistlib.loads((app / 'Contents/Info.plist').read_bytes())['CFBundleVersion'] == '1'
+                        assert 'final editor guard boundary' not in callbacks and 'termination requested' not in callbacks
+                        print(f'PASS older source refused: {case_name}', flush=True)
+                        continue
+                    same_version = scenario in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-armed', 'newer-source')
                     expected = '2' if same_version else '3' if scenario == 'stable' else '4'
                     if scenario == 'termination-retry-guard-refusal':
                         wait_for(lambda: 'retry editor guard refused' in trace.read_text(), process, output)
@@ -678,6 +705,9 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     assert 'downloaded 2' in trace.read_text(), trace.read_text()
                     assert 'prepared 2' in trace.read_text(), trace.read_text()
                     assert 'published feed' in trace.read_text(), trace.read_text()
+                    if scenario == 'newer-source':
+                        # Positive control: a source outside the recorded ancestry installs.
+                        assert 'proceed 2 YES error=none/0' in trace.read_text(), trace.read_text()
                     assert sum('GET /appcast.xml' in r for r in requests) >= 2, requests
                     print(f'PASS Sparkle real lifecycle: {case_name}', flush=True)
                 except Exception as error:

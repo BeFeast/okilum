@@ -206,6 +206,17 @@ static void FinishComparison(void) {
 @interface TestUpdaterDelegate : TSUpdaterDelegate
 @end
 @implementation TestUpdaterDelegate
+- (BOOL)updater:(SPUUpdater *)updater shouldProceedWithUpdate:(SUAppcastItem *)item
+    updateCheck:(SPUUpdateCheck)check error:(NSError * __autoreleasing *)error {
+    NSError *refusal = nil;
+    // Negative controls compile this host against a bridge without the method.
+    BOOL proceed = ![TSUpdaterDelegate instancesRespondToSelector:_cmd]
+        || [super updater:updater shouldProceedWithUpdate:item updateCheck:check error:&refusal];
+    Trace([NSString stringWithFormat:@"proceed %@ %@ error=%@/%ld", item.versionString, proceed ? @"YES" : @"NO",
+           refusal.domain ?: @"none", (long)refusal.code]);
+    if (error) *error = refusal;
+    return proceed;
+}
 - (void)updater:(SPUUpdater *)updater didFindValidUpdate:(SUAppcastItem *)item {
     if (RotatesGroup()) {
         NSNumber *group = SnapshotNumber(GroupSnapshot(updater, @"source", @"admission"));

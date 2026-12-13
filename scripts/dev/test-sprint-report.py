@@ -56,6 +56,41 @@ class SprintTests(unittest.TestCase):
         self.assertEqual(next_build(appcast, 43983), (43983, 43981, 43981))
         self.assertEqual(next_build(appcast, 43984), (43984, 43981, 43981))
 
+    def test_source_ancestors_are_first_parent_main_commits_the_build_contains(self):
+        # #3769: the app refuses a beta built from any of these commits.
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            def git(*args):
+                return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                      cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            def commit(message):
+                git('commit', '-q', '--allow-empty', '-m', message)
+                return git('rev-parse', 'HEAD')
+            git('init', '-q', '-b', 'main')
+            first = commit('first')
+            git('switch', '-q', '-c', 'pr')
+            pr_commit = commit('pr work')
+            git('switch', '-q', 'main')
+            git('merge', '-q', '--no-ff', '-m', 'merge pr', 'pr')
+            merged = git('rev-parse', 'HEAD')
+            git('switch', '-q', '-c', 'feature')
+            feature = commit('feature work')
+            git('switch', '-q', 'main')
+            newer = commit('newer main')
+            git('update-ref', 'refs/remotes/origin/main', 'main')
+            ancestors = MODULE['source_ancestors']
+            # Main Sprint: strict first-parent ancestors; a beta of the same
+            # commit and the PR's own commits are not claimed.
+            self.assertEqual(ancestors(newer, cwd=repo), [merged, first])
+            self.assertNotIn(pr_commit, ancestors(newer, cwd=repo))
+            # Branch Sprint: main up to the fork point is contained, the newer
+            # main commit is not (its beta may still replace the branch build).
+            self.assertEqual(ancestors(feature, cwd=repo), [merged, first])
+            self.assertEqual(ancestors(newer, cwd=repo, limit=1), [merged])
+            git('switch', '-q', '--orphan', 'unrelated')
+            orphan = commit('unrelated root')
+            self.assertEqual(ancestors(orphan, cwd=repo), [])
+
     def test_failure_upload_is_bounded_redacted_and_returns_issue(self):
         context = dict(branch='fix/example', sha='abcd123456', root='/tmp/sprint', durations={'fetch': 2})
         log = MODULE['redact']('Authorization: Bearer private-token\nclipboard=private clipboard\nsecret=not-for-server\n')

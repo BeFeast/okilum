@@ -234,11 +234,40 @@ static NSSet<NSString *> *TSChannels(void) {
     return [NSUserDefaults.standardUserDefaults boolForKey:TSBetaKey]
         ? [NSSet setWithObjects:@"stable", @"beta", nil] : [NSSet setWithObject:@"stable"];
 }
+// #3769: a local Sprint build is numbered just above the published feed, so a
+// hosted beta of an OLDER main commit that finishes later carries a higher
+// build number. Sprint records the main commits its build already contains
+// (OkilumSourceAncestors); an offered item whose exact okilum:source is one of
+// them is older code whatever its version. Builds without the key (hosted
+// betas, whose feed order the publisher keeps monotonic) and items without a
+// source are unaffected. Sparkle still owns every other selection rule.
+static NSString *const TSAncestorsKey = @"OkilumSourceAncestors";
+static const NSInteger TSOlderSourceCode = 8;
+static BOOL TSOlderSource(NSBundle *host, SUAppcastItem *item) {
+    id source = item.propertiesDictionary[@"okilum:source"];
+    id ancestors = [host objectForInfoDictionaryKey:TSAncestorsKey];
+    if (![source isKindOfClass:NSString.class] || ![ancestors isKindOfClass:NSArray.class]) return NO;
+    NSString *commit = [source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    return commit.length == 40 && [ancestors containsObject:commit];
+}
+static NSError *TSOlderSourceError(void) {
+    return [NSError errorWithDomain:@"OkilumUpdate" code:TSOlderSourceCode userInfo:@{NSLocalizedDescriptionKey:
+        @"The offered update is built from older code than this build. Nothing was installed."}];
+}
+static BOOL TSIsOlderSourceError(NSError *error) {
+    return [error.domain isEqualToString:@"OkilumUpdate"] && error.code == TSOlderSourceCode;
+}
 static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^completion)(BOOL, NSError *)) {
     NSSet<NSString *> *channels = TSChannels();
     NSString *feed = TSUpdater.feedURL.absoluteString;
     TSAdmission *admission = TSDownloadedAdmission;
     [TSProbe check:TSUpdater channels:channels foreground:foreground completion:^(SUAppcastItem *selected, NSError *error) {
+        // Also covers an installer inherited from an earlier build: Sparkle
+        // resumes it without consulting shouldProceedWithUpdate.
+        if (TSOlderSource(TSUpdater.hostBundle, item)) {
+            completion(NO, TSOlderSourceError());
+            return;
+        }
         if (![channels isEqualToSet:TSChannels()] || ![feed isEqualToString:TSUpdater.feedURL.absoluteString])
             error = [NSError errorWithDomain:@"OkilumUpdate" code:5 userInfo:@{NSLocalizedDescriptionKey:@"The update channel changed during verification. Check again."}];
         if (admission && (![admission.feed isEqualToString:feed] || ![admission.channels isEqualToSet:channels]))
@@ -302,6 +331,14 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
     self.signedItems = TSSignedItems(appcast);
     self.feed = updater.feedURL.absoluteString;
     self.channels = TSChannels();
+}
+// Refused before the user driver is shown the item, so nothing is offered,
+// downloaded or armed; the cycle then reports "up to date" (#3769).
+- (BOOL)updater:(SPUUpdater *)updater shouldProceedWithUpdate:(SUAppcastItem *)item
+    updateCheck:(SPUUpdateCheck)check error:(NSError * __autoreleasing *)error {
+    if (!TSOlderSource(updater.hostBundle, item)) return YES;
+    if (error) *error = TSOlderSourceError();
+    return NO;
 }
 - (void)updater:(SPUUpdater *)updater didFindValidUpdate:(SUAppcastItem *)item {
     TSPendingAdmission = nil;
@@ -367,8 +404,10 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 }
 - (void)updater:(SPUUpdater *)updater didAbortWithError:(NSError *)error {
     if (TSCancelledCycle || TSScheduledCheckSkipped) return;
-    // "No update" can also arrive as an error; it is not a failure.
-    if ([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUNoUpdateError) {
+    // "No update" can also arrive as an error; it is not a failure. An older
+    // source refused at discovery means this build is already newer.
+    if (([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUNoUpdateError)
+        || TSIsOlderSourceError(error)) {
         TSInstallRequested = NO;
         TSQuitWhenReady = NO;
         TSEndRestartIntent(TSNothingNewer);
@@ -425,6 +464,14 @@ static TSTerminationDelegate *TSTermination;
     TSSend(0, nil); acknowledgement();
 }
 - (void)showUpdaterError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
+    if (TSIsOlderSourceError(error)) {
+        // Discovery refusal (#3769): nothing newer than this build.
+        TSInstallRequested = NO;
+        TSQuitWhenReady = NO;
+        TSEndRestartIntent(TSNothingNewer);
+        TSSend(0, nil); acknowledgement();
+        return;
+    }
     if (!TSCancelledCycle && !TSScheduledCheckSkipped) {
         if (!TSRestartAfterCycle) TSEndRestartIntent(nil);
         TSSend(2, error.localizedDescription);

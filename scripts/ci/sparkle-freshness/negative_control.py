@@ -7,14 +7,37 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 BASELINE = '2ad69383345eee330569070b935d242cad7b6b52'  # main before #2586
+OLDER_SOURCE_BASELINE = 'd59488c880be75ec9e5fe44605c6d76433aba3c0'  # main before #3769
+
+
+def baseline_bridge(commit):
+    if subprocess.run(['git', 'cat-file', '-e', commit], cwd=ROOT, stderr=subprocess.DEVNULL).returncode:
+        subprocess.run(['git', 'fetch', '--depth=1', 'origin', commit], cwd=ROOT, check=True)
+    return subprocess.check_output(['git', 'show', f'{commit}:crates/okilum-shell/src/updater/bridge.m'], cwd=ROOT)
+
+
+def older_source_control(bridge, evidence):
+    """#3769: before the ancestry guard, a newer Sprint build took an older-source beta."""
+    bridge.write_bytes(baseline_bridge(OLDER_SOURCE_BASELINE))
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('run.py')), sys.argv[1]],
+                            env={**os.environ, 'SPARKLE_SCENARIOS': 'older-source'}, cwd=ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (evidence / 'older-source-baseline-runner.log').write_text(result.stdout)
+    assert result.returncode != 0, 'Pre-fix bridge unexpectedly refused the older-source beta'
+    trace = (evidence / 'older-source.trace').read_text()
+    # A setup failure is not a reproduction: require the real offer and download.
+    for marker in ('proceed 2 YES error=none/0', 'offer 2', 'downloaded 2'):
+        assert marker in trace, trace
+    for path in list(evidence.iterdir()):
+        if not path.name.startswith('negative-control-'):
+            path.rename(path.with_name('negative-control-3769-' + path.name))
+    print('PASS negative control: pre-#3769 bridge downloaded a beta of an older source over a newer Sprint build', flush=True)
 
 
 def main():
     bridge = ROOT / 'crates/okilum-shell/src/updater/bridge.m'
     original = bridge.read_bytes()
-    if subprocess.run(['git', 'cat-file', '-e', BASELINE], cwd=ROOT, stderr=subprocess.DEVNULL).returncode:
-        subprocess.run(['git', 'fetch', '--depth=1', 'origin', BASELINE], cwd=ROOT, check=True)
-    baseline = subprocess.check_output(['git', 'show', f'{BASELINE}:crates/okilum-shell/src/updater/bridge.m'], cwd=ROOT)
+    baseline = baseline_bridge(BASELINE)
     evidence = Path(os.environ['RUNNER_TEMP']) / 'sparkle-freshness-evidence'
     try:
         bridge.write_bytes(baseline)
@@ -34,6 +57,7 @@ def main():
         for path in list(evidence.iterdir()):
             path.rename(path.with_name('negative-control-' + path.name))
         print('PASS negative control: real Sparkle Ready-verification click was silently discarded before #2586', flush=True)
+        older_source_control(bridge, evidence)
     finally:
         bridge.write_bytes(original)
 
