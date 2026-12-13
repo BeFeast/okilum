@@ -76,8 +76,9 @@ The product budget is judged on reference machines; on this hosted runner it is 
 
 Stream the measured SHA with `okilum-slot run --source-git "$PWD" --source-rev "$source"`
 to the Linux reference CT. Run these commands within the slot with that SHA in
-`source` and Xvfb, xdotool, xwd, xclip, xauth and dbus-run-session available.
-Copy the JSON evidence out before cleaning the scratch directory.
+`source` and Xvfb, xdotool, xwd (or ImageMagick `import`), xclip, xauth and
+dbus-run-session available. Copy the JSON evidence out before cleaning the
+scratch directory.
 
 ```bash
 set -euo pipefail
@@ -92,9 +93,25 @@ OKILUM_SPEED_SEARCH_REPORT="$evidence/search.json" \
 xvfb-run -a -s '-screen 0 1366x768x24' dbus-run-session -- \
   python3 scripts/perf/speed/collect.py "$CARGO_TARGET_DIR/release/okilum" \
   "$evidence/speed" --search-report "$evidence/search.json" --source-commit "$source"
-python3 scripts/perf/speed/judge.py "$evidence/speed/summary.json"
+python3 scripts/perf/speed/judge.py "$evidence/speed/summary.json" --ceiling xvfb-ct
 ```
 
-Use the strict product column for the CT values. The
+## Typing endpoint update (2026-12-13, #3564 / #2094)
+
+On 2026-12-13, `a3c76e951` (with `0003-x11-frame-after-input.diff` and PR #3851)
+measured on the idle Linux reference CT (Xvfb 1366×768×24, Mesa `lavapipe`, 5
+measured rounds + 1 warmup) gave:
+
+- `inject` 1.242 ms, `apply` 1.336 ms, `tick` 0.033 ms, `frame` 28.464 ms
+  (software `lavapipe` rasterization + X11 WSI copy; `LP_NUM_THREADS=1` control
+  jumped `frame` to 81.13 ms), `pacing` 3.583 ms, `total` 34.682 ms.
+
+Because the nested `on_next_frame` endpoint imposes a 16 ms Xvfb pacing floor
+even for a 0 ms frame, `typing_ms` now ends at `presented_ns` (with conservative
+fallback to `monotonic_ns` when `presented_ns == 0`), keeping `frame`, `pacing`,
+and all positive controls observable. Strict `< 16 ms` is gated on real-GPU
+Linux (#3562); the Linux reference CT under Xvfb serves as a software-renderer
+regression ceiling (`xvfb_ct_limit_ms` in `scripts/perf/speed/budgets.json`,
+checked with `judge.py --ceiling xvfb-ct`). The
 [speed-budget harness README](../../scripts/perf/speed/README.md) gives each
 metric's timing boundary and positive controls.

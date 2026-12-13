@@ -1,8 +1,10 @@
 """A missing mutation, a caret redraw or an empty burst cannot pass the collector."""
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import probe
 
@@ -35,6 +37,17 @@ class ProbeTests(unittest.TestCase):
             with log.open("a") as stream:
                 stream.write("[frame] t=150 draws=1 draw=1500\n" * 5)
             self.assertEqual(probe.draw_samples(log, 100, 200), [1.5] * 5)
+
+    def test_window_pixels_falls_back_to_imagemagick_import_when_xwd_absent(self):
+        payload = b"X" * 512
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/import" if name == "import" else None), \
+             mock.patch.object(probe, "command", return_value=payload) as cmd:
+            digest = probe.window_pixels("0x123", {"DISPLAY": ":99"})
+            self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+            cmd.assert_called_once_with("import", "-silent", "-window", "0x123", "xwd:-", env={"DISPLAY": ":99"})
+        with mock.patch("shutil.which", return_value=None):
+            with self.assertRaises(probe.NoEvidence):
+                probe.window_pixels("0x123", {"DISPLAY": ":99"})
 
 
 if __name__ == "__main__":

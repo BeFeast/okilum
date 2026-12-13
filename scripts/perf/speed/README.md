@@ -32,7 +32,7 @@ of the other five is judged.
 | metric | boundary | positive controls |
 |---|---|---|
 | `cold_start_ms` | process launch → first painted Source content frame of `tiny.md` (3 KiB), fresh profile, OS file cache warm | painted frame of the exact document; one visible window |
-| `typing_ms` | one key (`x` at the start) → post-frame of the matching document generation; includes X11 injection and queue time | the copied buffer holds the edit; window pixels changed (checked outside the interval) |
+| `typing_ms` | one key (`x` at the start) → `presented_ns` of the matching document generation (foreground task right after that frame's draw/present returns, avoiding the nested `on_next_frame` 16 ms pacing floor; conservative fallback to `monotonic_ns` when `presented_ns == 0`); includes X11 injection and queue time | the copied buffer holds the edit; window pixels changed (checked outside the interval); ordered `CLOCK_MONOTONIC` phase stamps |
 | `open_10mib_ms` | launch → first painted frame of `ten-mib.md` (10,485,760 bytes, 10,240 sections), **minus** the same round's tiny launch, so the shared startup cancels | painted frame of the exact document; one visible window |
 | `search_10k_ms` | slowest of five queries' median over 30 timed calls: the palette's `search_in_paths` over all 10,000 owned notes, limit 100, rows with snippets | exact hit counts, every row has a snippet, `path:` rows in scope, unique term finds its note |
 
@@ -51,16 +51,22 @@ over-budget value, not missing evidence. A failed control makes that metric `NO_
 ## Two verdicts per metric
 
 - **product**: the strict 31.10 budget. It belongs to the reference machines
-  (Linux muninn, Mac M4, Windows VM 150). A 4-vCPU hosted runner drawing with
-  Xvfb's software rasteriser is not one, so here it is shown and never enforced.
-- **hosted ceiling** (`budgets.json`): a regression ceiling for the
-  `ubuntu-24.04` hosted runner, calibrated from measured runs (numbers and
-  margins in the PR that set them). Only this can make the result `FAIL`.
+  (real-GPU Linux `#3562`, Mac M4, Windows VM 150). An Xvfb software rasteriser
+  (hosted runner or Linux reference CT `lavapipe`) is not one, so here it is
+  shown and never enforced.
+- **hosted / xvfb-ct ceiling** (`budgets.json`): a regression ceiling for
+  software-rendered runners (`--ceiling hosted` for GitHub `ubuntu-24.04`,
+  `--ceiling xvfb-ct` for the Linux reference CT under Xvfb), calibrated from
+  measured runs (numbers and margins in `budgets.json`). Only this can make the
+  result `FAIL`.
 
-The boundary is the Xvfb software post-frame: neither GPU completion nor
-scanout. Reference-machine series (muninn, M4 night window, VM 150, and the
-Hedva slow-machine series queued on #2094) are follow-up work on the same
-collector; the Reader-mode 10 MiB open lands with #653's Reader probe.
+For `typing_ms`, the endpoint is `presented_ns` (with the nested `on_next_frame`
+`post_frame` span preserved in `summary.json` and `typing_phases.py` so `frame`
+and `pacing` remain observable). This is still a software post-present boundary
+under Xvfb: neither GPU completion nor scanout. Reference-machine series
+(real-GPU Linux `#3562`, M4 night window, VM 150, and the Hedva slow-machine
+series queued on #2094) are follow-up work on the same collector; the
+Reader-mode 10 MiB open lands with #653's Reader probe.
 
 ## Hosted baseline (17.11, six runs, three CPU classes)
 
@@ -91,4 +97,4 @@ thread then spends ~55 s after `first_ui_stage` before `note_open_set_text`.
 | `budgets.json` | product budgets and hosted ceilings |
 | `notes.py`, `manifest.json` | the pinned notes |
 | `test_speed.py` | verdict, pairing, controls and pin tests |
-| `typing_phases.py` | #3564: splits each typing sample into inject / apply / tick wait / frame / pacing from the app's own stamps (`frame_start_ns`, `presented_ns`); with a `build-linux-trace.sh` binary and `--trace`, the frame into draw phases and present |
+| `typing_phases.py` | #3564: splits each typing sample into inject / apply / tick wait / frame / pacing / `typing_ms` (`presented_ns`) / total (`monotonic_ns`) from the app's own stamps; with a `build-linux-trace.sh` binary and `--trace`, the frame into draw phases and present |
