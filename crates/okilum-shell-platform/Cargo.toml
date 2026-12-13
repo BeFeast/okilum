@@ -37,6 +37,7 @@ okilum-http = { path = "../okilum-http" }
 okilum-paste = { path = "../okilum-paste" }
 okilum-pdf = { path = "../okilum-pdf" }
 okilum-shell-kit = { path = "../okilum-shell-kit" }
+okilum-t3 = { path = "../okilum-t3" }
 okilum-write-authority = { path = "../okilum-write-authority" }
 percent-encoding = "2"
 raw-window-handle = { version = "0.6", features = ["std"] }
@@ -80,6 +81,8 @@ x11rb = { version = "0.13.2", features = ["res"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# t3_sign_in_cli writes the T3 token as a login-keychain item (Security.framework).
+core-foundation-sys = "0.8"
 libc = "0.2"
 objc2 = "=0.6.4"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSFont", "NSFontDescriptor", "NSParagraphStyle", "NSTextList"] }

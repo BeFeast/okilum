@@ -1,12 +1,13 @@
 //! Settings-only caption. AppKit receives the original press synchronously;
 //! macOS 27.2 uses a scoped native-event workaround for its drag handoff.
-use super::*;
+use gpui::{div, prelude::*, px, App, Div, MouseButton, Window};
+use gpui_component::{button::Button, h_flex};
 
 #[cfg(any(target_os = "macos", test))]
 mod manual;
 
 #[derive(Default)]
-pub(super) struct Caption {
+pub struct Caption {
     #[cfg(target_os = "macos")]
     native: Option<manual::NativeDrag>,
     #[cfg(target_os = "macos")]
@@ -14,7 +15,7 @@ pub(super) struct Caption {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NativeAction {
+pub enum NativeAction {
     Move,
     DoubleClick,
 }
@@ -22,7 +23,7 @@ pub(super) enum NativeAction {
 fn native_action(action: NativeAction, window: &mut Window, cx: &mut App) {
     gpui_base::TextSelection::end(window, cx);
     cx.stop_active_drag(window);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if raw_window_handle::HasWindowHandle::window_handle(window).is_err() {
         // GPUI TestPlatform has no AppKit window and start_window_move panics.
         // Record only the actual dispatch point, never simulated window motion.
@@ -36,7 +37,7 @@ fn native_action(action: NativeAction, window: &mut Window, cx: &mut App) {
 }
 
 impl Caption {
-    pub(super) fn render(&mut self, close: Button, window: &mut Window, _: &mut App) -> Div {
+    pub fn render(&mut self, close: Button, window: &mut Window, _: &mut App) -> Div {
         #[cfg(not(target_os = "macos"))]
         let _ = window;
         #[cfg(target_os = "macos")]
@@ -88,13 +89,13 @@ impl Caption {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static REQUESTS: std::cell::RefCell<Vec<NativeAction>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
-pub(super) fn take_requests() -> Vec<NativeAction> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_requests() -> Vec<NativeAction> {
     REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()))
 }
 
@@ -102,6 +103,8 @@ pub(super) fn take_requests() -> Vec<NativeAction> {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    use gpui::{point, Context, Modifiers, MouseDownEvent, Render, TestAppContext};
+    use gpui_component::{button::ButtonVariants as _, Root, Sizable as _};
     use std::{cell::Cell, rc::Rc};
 
     struct Surface(Rc<Cell<usize>>, Caption);

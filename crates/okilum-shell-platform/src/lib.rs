@@ -53,6 +53,8 @@ pub mod reader_trash_fs;
 #[path = "reader_trash_fs_windows.rs"]
 pub mod reader_trash_fs;
 pub mod shortcut_toast;
+// `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
+pub mod t3_sign_in_cli;
 #[cfg(windows)]
 pub mod url_protocol;
 #[cfg(any(windows, test))]

@@ -28,6 +28,7 @@ pub mod reader_mermaid;
 pub mod reader_obsidian;
 pub mod reader_outline;
 pub mod reader_panes;
+pub mod reader_properties;
 pub mod reader_remote_markdown;
 pub mod reader_text_zoom;
 pub mod source_presentation;
