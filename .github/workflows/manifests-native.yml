@@ -100,7 +100,7 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/code-core-tests.txt"
             cargo test --locked -p okilum-core "$filter" -- --nocapture --test-threads=1
           done
-          filters=(reader_project_create::tests:: reader_service_storage::tests:: service2772_ code2771_ issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
+          filters=(reader_project_create::tests:: reader_service_storage::tests:: service2772_ issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
           # reader_settings_sync::tests is cfg(all(test, unix)); keep its
           # focused-field commit controls mandatory on Mac, never empty on Windows.
           if [[ "$RUNNER_OS" = macOS ]]; then
@@ -111,6 +111,9 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
+          cargo test --locked -p okilum-shell-viewers --lib code2771_ -- --list | tee "$RUNNER_TEMP/code-viewer-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/code-viewer-tests.txt"
+          cargo test --locked -p okilum-shell-viewers --lib code2771_ -- --nocapture --test-threads=1
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/manifests-check.py
           fi

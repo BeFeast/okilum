@@ -1,6 +1,5 @@
 //! A transient read-only surface: never enters the ordinary file-navigation path.
-use super::*;
-#[path = "reader_quick_look/media.rs"]
+use crate::prelude::*;
 mod media;
 
 // Pure cancellation authority; workers may finish a synchronous decoder call,
@@ -59,7 +58,7 @@ type Decoder = Rc<
 
 // One matching Tree-created entity consumes the offline decoder seam. Tests
 // still enter through the real Tree action, never replace the Reader route.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static NEXT_DECODER: std::cell::RefCell<Option<(PathBuf, Decoder)>> = const {
         std::cell::RefCell::new(None)
@@ -73,7 +72,7 @@ fn decoder() -> Decoder {
     })
 }
 
-pub(super) struct Preview {
+pub struct Preview {
     rel: String,
     selected: authority::Selection,
     authority: authority::Authority,
@@ -85,7 +84,7 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    pub(super) fn new(
+    pub fn new(
         root: PathBuf,
         rel: String,
         path: PathBuf,
@@ -93,7 +92,7 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> Self {
         let decoder = decoder();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let decoder = NEXT_DECODER.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.as_ref().is_some_and(|(expected, _)| expected == &path) {
@@ -209,7 +208,7 @@ impl Render for Preview {
                     .child(div().px_6().child(notice.clone()))
                     .child(
                         img(ImageSource::Render(image.clone()))
-                            .when(cfg!(test), |image| {
+                            .when(cfg!(any(test, feature = "test-support")), |image| {
                                 image.debug_selector(|| "quick-look-image".into())
                             })
                             .size_full()
@@ -230,7 +229,7 @@ impl Render for Preview {
                     .child(message.clone())
                     .child(
                         gpui_component::button::Button::new("quick-look-retry")
-                            .when(cfg!(test), |button| {
+                            .when(cfg!(any(test, feature = "test-support")), |button| {
                                 button.debug_selector(|| "quick-look-retry".into())
                             })
                             .label("Retry preview")
@@ -244,7 +243,7 @@ impl Render for Preview {
         };
         v_flex()
             .id("tree-readonly-quick-look")
-            .when(cfg!(test), |surface| {
+            .when(cfg!(any(test, feature = "test-support")), |surface| {
                 surface.debug_selector(|| "tree-readonly-quick-look".into())
             })
             .size_full()
@@ -346,6 +345,53 @@ fn load_media(
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    pub use super::media::Kind;
+    pub type DecodeResult = super::DecodeResult;
+    pub type Decoder = super::Decoder;
+
+    pub struct DecoderReset;
+
+    impl Drop for DecoderReset {
+        fn drop(&mut self) {
+            NEXT_DECODER.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    pub fn inject(path: PathBuf, decoder: Decoder) -> DecoderReset {
+        NEXT_DECODER.with(|slot| {
+            assert!(slot.borrow().is_none(), "one pending offline injection");
+            *slot.borrow_mut() = Some((path, decoder));
+        });
+        DecoderReset
+    }
+
+    pub fn decoder() -> Decoder {
+        super::decoder()
+    }
+
+    pub fn permits(ticket: &std::sync::atomic::AtomicBool) -> bool {
+        authority::Authority::permits(ticket)
+    }
+
+    pub fn selected_path(preview: &Preview) -> &Path {
+        preview.selected.path()
+    }
+
+    pub fn relative_path(preview: &Preview) -> &str {
+        &preview.rel
+    }
+
+    pub fn image_notice(preview: &Preview) -> Option<&str> {
+        match &preview.media {
+            MediaState::Image(_, notice) => Some(notice),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
-#[path = "reader_quick_look/tests.rs"]
 mod tests;

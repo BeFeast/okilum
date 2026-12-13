@@ -488,9 +488,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", FindInNote, Some("Reader > Input")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-f", FindInNote, Some(reader_code_file::KEY_CONTEXT)),
+        reader_code_file::find_binding(reader_code_file::KEY_CONTEXT),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-f", FindInNote, Some("ReaderCode > Input")),
+        reader_code_file::find_binding("ReaderCode > Input"),
         KeyBinding::new("ctrl-k", QuickOpen, Some("Reader > Input")),
         KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels > Input")),
         KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels")),
@@ -501,9 +501,9 @@ pub(super) fn bind_keys(cx: &mut App) {
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", FindInNote, Some("Reader > Input")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-f", FindInNote, Some(reader_code_file::KEY_CONTEXT)),
+        reader_code_file::find_binding(reader_code_file::KEY_CONTEXT),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-f", FindInNote, Some("ReaderCode > Input")),
+        reader_code_file::find_binding("ReaderCode > Input"),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-k", QuickOpen, ctx),
         #[cfg(target_os = "macos")]

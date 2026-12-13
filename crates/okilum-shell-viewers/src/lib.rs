@@ -29,6 +29,7 @@ pub mod reader_media;
 pub mod reader_pdf;
 pub mod reader_pin_row;
 pub mod reader_plain_text;
+pub mod reader_quick_look;
 pub mod reader_read_menu;
 pub mod reader_recent_gallery;
 pub mod reader_segmented;

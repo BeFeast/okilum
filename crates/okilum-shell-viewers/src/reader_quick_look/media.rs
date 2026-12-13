@@ -7,7 +7,7 @@ pub(super) const IMAGE_SIDE: u32 = 4096;
 pub(super) const IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub enum Kind {
     Image,
     Pdf,
 }
