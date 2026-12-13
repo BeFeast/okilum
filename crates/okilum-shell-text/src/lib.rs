@@ -34,6 +34,7 @@ pub mod reader_properties;
 pub mod reader_remote_markdown;
 pub mod reader_text_zoom;
 pub mod source_presentation;
+pub mod table_grid;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod input_anchor_tests;

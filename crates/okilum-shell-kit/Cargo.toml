@@ -22,6 +22,7 @@ test-support = []
 anyhow = "1"
 async-lock = "3"
 brain-search = { path = "../../third_party/brain-search" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-base = { path = "../../vendor/gpui-component/crates/base" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
@@ -32,6 +33,7 @@ rust-embed = { version = "8.12.0", features = ["debug-embed"] }
 okilum-core = { workspace = true, default-features = false }
 okilum-shell-feedback = { path = "../okilum-shell-feedback" }
 okilum-t3 = { path = "../okilum-t3" }
+okilum-write-authority = { path = "../okilum-write-authority" }
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
