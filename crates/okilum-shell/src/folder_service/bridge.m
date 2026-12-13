@@ -1,6 +1,10 @@
 #import <AppKit/AppKit.h>
+#include <mach/mach.h>
 #include <os/signpost.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
 
 typedef void (*OkilumFolderOpen)(const char *url);
 static OkilumFolderOpen folderOpen;
@@ -87,6 +91,28 @@ void okilum_folder_service_install(OkilumFolderOpen vaultCallback, OkilumFolderO
     [[NSApplication sharedApplication] setServicesProvider:provider];
 }
 
+static BOOL okilum_has_thread_named(const char *target) {
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+        return NO;
+    }
+    BOOL found = NO;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        if (!found) {
+            pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+            char name[64] = {0};
+            if (pt && pthread_getname_np(pt, name, sizeof(name)) == 0
+                && strcmp(name, target) == 0) {
+                found = YES;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
+    return found;
+}
+
 int okilum_sprint_prewarm_appkit(void) {
     @autoreleasepool {
         os_log_t log = os_log_create("com.befeast.okilum", "startup");
@@ -100,6 +126,14 @@ int okilum_sprint_prewarm_appkit(void) {
         // Complete the same signed process's system check-in before the first
         // Reader launch, without running the event loop or opening a window.
         [app finishLaunching];
+        // Wait for GPUI's background Metal pipeline compilation (started before
+        // this call) so the per-binary Metal shader cache is warm on first launch (#3814).
+        for (int attempt = 0; attempt < 400; attempt++) {
+            if (!okilum_has_thread_named("gpui-metal-pipelines")) {
+                break;
+            }
+            usleep(5000);
+        }
         os_signpost_interval_end(log, signpost, "AppKit prewarm");
         puts("appkit-prewarm: ok");
         return 0;
