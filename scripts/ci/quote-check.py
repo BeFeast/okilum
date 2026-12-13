@@ -9,8 +9,9 @@ COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
 PREFIX = 'reader_editor::format::key_tests::quote_2625_'
 
 
-def run(name, *args):
-    result = subprocess.run(COMMAND + [name, '--', *args], cwd=ROOT,
+def run(name, *args, include_editor=False):
+    packages = ['-p', 'okilum-shell-editor'] if include_editor else []
+    result = subprocess.run(COMMAND + packages + [name, '--', *args], cwd=ROOT,
                             capture_output=True, text=True, timeout=1200)
     print(result.stdout, end='', flush=True)
     print(result.stderr, end='', flush=True)
@@ -39,10 +40,10 @@ def main():
     finally:
         path.write_bytes(original)
         assert path.read_bytes() == original
-    inventory = run('quote_2625_', '--list')
+    inventory = run('quote_2625_', '--list', include_editor=True)
     assert inventory.returncode == 0
     assert len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M)) >= 5
-    assert run('quote_2625_', '--nocapture', '--test-threads=1').returncode == 0
+    assert run('quote_2625_', '--nocapture', '--test-threads=1', include_editor=True).returncode == 0
     print('QUOTE_RESTORED_PASS', flush=True)
 
 
