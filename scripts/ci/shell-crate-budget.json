@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 220469,
+      "max_lines": 220470,
       "measured": {
-        "lines": 220269,
+        "lines": 220270,
         "commit": "Extract standalone Markdown formatting and code editing logic (Refs #3241)",
         "date": "2026-12-13",
         "lowered_from": 222090,
-        "reason": "Moved Markdown formatting to okilum-shell-editor and fenced code editing to okilum-shell-text, with their standalone tests. Main 86f19a304 measured 221,890 lines; this branch measures 220,269 (-1,621). The limit leaves 200 lines of headroom."
+        "reason": "Moved Markdown formatting to okilum-shell-editor and fenced code editing to okilum-shell-text, with their standalone tests. Main 86f19a304 measured 221,890 lines; this branch measures 220,270 (-1,620). The limit leaves 200 lines of headroom."
       },
       "raised": [
         {

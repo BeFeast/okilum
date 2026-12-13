@@ -202,6 +202,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
     use gpui_component::input::{Redo, Undo};
 
     struct Note {
