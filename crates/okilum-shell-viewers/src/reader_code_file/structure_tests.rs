@@ -1,4 +1,4 @@
-//! Reader-hosted structure tests moved from reader_code_file/structure.rs (#3238).
+//! Standalone structure tests for `reader_code_file` (#3238, #3241).
 use super::*;
 use ::core::prelude::v1::test;
 
@@ -67,7 +67,7 @@ fn code2810_tree_value_and_match_styles_follow_light_dark_and_high_contrast(
 
 #[test]
 fn data_view_2669_minified_structure_folds_all_and_individual_nodes_across_pages() {
-    crate::source_presentation::code_languages::install();
+    okilum_shell_text::source_presentation::code_languages::install();
     let text = format!(
         "{{\"outer\":{{\"long\":\"{}\",\"inner\":{{\"answer\":42}}}},\"tail\":true}}",
         "x".repeat(100_000)

@@ -14,14 +14,12 @@ use okilum_t3::projects::Project;
 
 #[cfg(test)]
 use okilum_shell_project::reader_project_navigation::{
-    cached_project_icons, manager_gateway, merge_icon_links, refresh_project_icons,
-    save_project_icon, store_project_icons, t3_probe,
+    cached_project_icons, merge_icon_links, refresh_project_icons, save_project_icon,
+    store_project_icons, t3_probe,
 };
 #[cfg(test)]
 use okilum_t3::projects::icon::{Counterpart, ProjectIcon};
 
-#[cfg(test)]
-mod token_tests;
 #[cfg(test)]
 mod workspace_tests;
 

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 210832,
+      "max_lines": 209315,
       "measured": {
-        "lines": 210632,
-        "commit": "Extract recovery rows, manager helpers, templates, reminder prefs, and standalone tests (Refs #3241)",
+        "lines": 209115,
+        "commit": "Extract daily notes prefs, text ranges, rules notice, and standalone tests (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 212310,
-        "reason": "Moved pure recovery row presentation and pure layout unit tests to okilum-shell-kit, manager occlusion and link helpers/tests to okilum-shell-project, template preferences, reminder preferences, and standalone gutter geometry tests to okilum-shell-text, and table wrapping tests to okilum-shell-viewers. On 40ae04777, okilum-shell had 212,158 lines. This branch has 210,632 (-1,526), leaving 200 lines of headroom."
+        "lowered_from": 210832,
+        "reason": "Moved GPUI test teardown probes to okilum-shell-kit, saved-rules notice and standalone rules/token tests to okilum-shell-project, pure daily notes preferences/validation/summary helpers and tests, text_ranges, CRLF input tests, and standalone @-vault tests to okilum-shell-text, and standalone code-file structure tests to okilum-shell-viewers. On 304ca1bb8, okilum-shell had 210,632 lines. This branch has 209,115 (-1,517), leaving 200 lines of headroom."
       },
       "raised": [
         {

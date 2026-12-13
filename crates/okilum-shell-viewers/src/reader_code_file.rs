@@ -33,6 +33,8 @@ mod native_tests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
+mod structure_tests;
+#[cfg(test)]
 mod view_tests;
 
 /// Find in a code view takes precedence over the toolkit input binding.

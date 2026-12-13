@@ -11,14 +11,14 @@ fn floor_boundary(text: &str, offset: usize) -> usize {
 
 /// Last defensive boundary before handing a highlight to the platform shaper.
 /// Debug builds expose producer bugs; release builds discard/clip bad ranges.
-pub(super) fn safe_highlight(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+pub fn safe_highlight(text: &str, range: Range<usize>) -> Option<Range<usize>> {
     debug_assert!(range.start <= range.end);
     debug_assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
     let range = floor_boundary(text, range.start)..floor_boundary(text, range.end);
     (range.start < range.end).then_some(range)
 }
 
-pub(super) fn snippet(
+pub fn snippet(
     mut text: String,
     highlight: Option<Range<usize>>,
     limit: usize,

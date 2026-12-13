@@ -27,8 +27,6 @@ mod native_tests;
 mod review_tests;
 #[cfg(test)]
 mod schema_tests;
-#[cfg(test)]
-mod structure_tests;
 #[cfg(feature = "data-view-native-harness")]
 mod toolbar_native;
 #[cfg(test)]
