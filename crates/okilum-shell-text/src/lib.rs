@@ -30,16 +30,22 @@ pub mod reader_daily_notes;
 pub mod reader_document;
 pub mod reader_embeds;
 pub mod reader_fonts;
+pub mod reader_hover;
 pub mod reader_link_card;
 pub mod reader_mermaid;
 pub mod reader_obsidian;
 pub mod reader_outline;
 pub mod reader_panes;
 pub mod reader_properties;
+pub mod reader_reminder_menu;
 pub mod reader_reminder_settings;
 pub mod reader_remote_markdown;
+pub mod reader_tasks;
 pub mod reader_templates;
 pub mod reader_text_zoom;
+pub mod reader_timeline;
+pub mod reader_typed_view;
+pub mod reader_view_query_index;
 pub mod source_presentation;
 pub mod table_grid;
 pub mod text_ranges;
@@ -51,6 +57,8 @@ mod gutter_tests;
 pub mod input_anchor_tests;
 #[cfg(test)]
 mod input_frame_cost_tests;
+#[cfg(test)]
+mod input_navigation_tests;
 #[cfg(test)]
 mod input_newline_tests;
 #[cfg(test)]

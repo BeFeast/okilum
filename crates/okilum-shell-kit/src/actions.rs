@@ -43,3 +43,18 @@ pub const OPEN_IN_TERMINAL_KEY: &str = if cfg!(windows) {
 } else {
     "alt-cmd-t"
 };
+
+/// Tree shortcuts (#410) work while the folder tree has focus. Arrow keys
+/// keep their modifiers on macOS, so these strings are what a Mac reports.
+pub const TREE_EXPAND_SUBTREE_KEY: &str = "alt-right";
+pub const TREE_COLLAPSE_SUBTREE_KEY: &str = "alt-left";
+
+/// ⌘⇧E / Ctrl+Shift+E (#916). Letters keep shift on macOS (only shifted
+/// punctuation is rewritten, see `HIDDEN_FILES_KEY_MAC`), so one string fits.
+pub const LIVE_PREVIEW_KEY: &str = "secondary-shift-e";
+
+/// X11/Wayland may report the press either way: `.` with shift, or `>`.
+pub const HIDDEN_FILES_KEYS: [&str; 2] = ["ctrl-shift-.", "ctrl->"];
+/// macOS reports shifted punctuation as the shifted character with shift
+/// cleared, so `cmd-shift-.` never matches; ⇧⌘. arrives as `cmd->` (#395).
+pub const HIDDEN_FILES_KEY_MAC: &str = "cmd->";

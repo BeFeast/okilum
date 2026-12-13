@@ -11,7 +11,7 @@ mod actions;
 mod board;
 mod cards;
 mod graph;
-mod index;
+use okilum_shell_text::reader_view_query_index as index;
 mod markdown;
 mod set;
 mod timeline;

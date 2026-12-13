@@ -211,22 +211,13 @@ pub(crate) fn view_menu(cx: &App) -> Menu {
 }
 
 /// Tree shortcuts (#410) work while the folder tree has focus. Arrow keys
-/// keep their modifiers on macOS, so these strings are what a Mac reports;
-/// the tests below check that against the macOS key shape.
+/// keep their modifiers on macOS, so these strings are what a Mac reports.
 const TREE_KEYS: &str = "ReaderTree && !Input";
-pub(super) const TREE_EXPAND_SUBTREE_KEY: &str = "alt-right";
-pub(super) const TREE_COLLAPSE_SUBTREE_KEY: &str = "alt-left";
-
-/// ⌘⇧E / Ctrl+Shift+E (#916). Letters keep shift on macOS (only shifted
-/// punctuation is rewritten, see HIDDEN_FILES_KEY_MAC), so one string fits.
-pub(super) const LIVE_PREVIEW_KEY: &str = "secondary-shift-e";
-
-/// X11/Wayland may report the press either way: `.` with shift, or `>`.
-pub(super) const HIDDEN_FILES_KEYS: [&str; 2] = ["ctrl-shift-.", "ctrl->"];
-/// macOS reports shifted punctuation as the shifted character with shift
-/// cleared, so `cmd-shift-.` never matches; ⇧⌘. arrives as `cmd->` (#395).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) const HIDDEN_FILES_KEY_MAC: &str = "cmd->";
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+use okilum_shell_kit::actions::{
+    HIDDEN_FILES_KEYS, HIDDEN_FILES_KEY_MAC, LIVE_PREVIEW_KEY, TREE_COLLAPSE_SUBTREE_KEY,
+    TREE_EXPAND_SUBTREE_KEY,
+};
 
 pub(super) fn bind_keys(cx: &mut App) {
     reader_vaults::bind_keys(cx);
