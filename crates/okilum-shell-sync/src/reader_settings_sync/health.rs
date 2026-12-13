@@ -256,14 +256,15 @@ pub(super) fn check_managed() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
+/// Returns true if Fix finished a Stop and the connection is now offline.
+pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<bool> {
     #[cfg(not(any(test, feature = "test-support")))]
     if reader_history::isolated_state_directory().is_none()
         && okilum_sync_controller::sidecar::macos::bootstrap::resume_current_app_stop(
             super::native_signing_policy,
         )?
     {
-        return Ok(());
+        return Ok(true);
     }
     // A moved app first takes Sync with it; the repair below needs the
     // binding to name this bundle. Right after the move, restart at once: it
@@ -275,7 +276,10 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
         Some(Relocation::OtherCopy(helper)) => anyhow::bail!(
             "Sync belongs to the Okilum copy whose helper is {helper}; open that copy or remove it"
         ),
-        Some(Relocation::Relocated { .. }) => return restart_managed(),
+        Some(Relocation::Relocated { .. }) => {
+            restart_managed()?;
+            return Ok(false);
+        }
         Some(Relocation::NotNeeded) | None => {}
     }
     // Fix is explicit consent to refresh this computer's existing replica
@@ -295,12 +299,13 @@ pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
             controller.repair_transfer_identities(true)?;
             #[cfg(not(test))]
             if check_managed().is_err() {
-                return restart_managed();
+                restart_managed()?;
             }
-            return Ok(());
+            return Ok(false);
         }
     }
-    restart_managed()
+    restart_managed()?;
+    Ok(false)
 }
 
 #[cfg(all(target_os = "macos", not(any(test, feature = "test-support"))))]
