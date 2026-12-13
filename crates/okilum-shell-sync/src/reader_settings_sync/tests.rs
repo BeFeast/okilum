@@ -2967,3 +2967,71 @@ fn issue3764_read_only_archive_error_names_the_archive() {
         "This vault is a read-only archive and cannot be modified by Sync."
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn issue3328_foreign_bundle_owner_surfaces_path_and_reason() {
+    use okilum_sync_controller::sidecar::macos::bundle::{UntrustedBundleOwner, HELPER};
+
+    let error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app"),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    let message = user_error(&error);
+    assert_eq!(
+        message,
+        "Sync cannot use /Applications/Okilum.app because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account."
+    );
+    assert!(
+        !message.contains("Install a signed beta"),
+        "foreign owner must not generalize to signed-beta advice: {message}"
+    );
+
+    // Root-owned bundle with a foreign-owned helper inside it distinguishes the descendant entry.
+    let helper_error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app").join(HELPER),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    assert_eq!(
+        user_error(&helper_error),
+        format!(
+            "Sync cannot use /Applications/Okilum.app because {HELPER} inside it is owned by another user. Make the app bundle and its contents root-owned for everyone, or install a copy owned by this account."
+        )
+    );
+
+    // A folder name in the install path never hijacks another substring branch.
+    let tricky_path = PathBuf::from("/Users/admin/Sync is disabled/Okilum.app");
+    let tricky_error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: tricky_path.clone(),
+        entry_path: tricky_path.clone(),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    assert_eq!(
+        user_error(&tricky_error),
+        format!(
+            "Sync cannot use {} because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account.",
+            tricky_path.display()
+        )
+    );
+
+    // Negative controls: other bundle admission failures keep the signed-beta message.
+    for other in [
+        anyhow::anyhow!("bundle entry is writable by other users")
+            .context("macOS Sync connection setup failed"),
+        anyhow::anyhow!("code signing requirement failed")
+            .context("macOS Sync connection setup failed"),
+    ] {
+        assert_eq!(
+            user_error(&other),
+            "A verified Sync runtime is not available in this build. Install a signed beta that includes Sync and try again."
+        );
+    }
+}
