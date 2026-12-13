@@ -49,6 +49,8 @@ pub mod rotation;
 pub mod rules_reread;
 pub use rules_reread::RulesUnready;
 mod setup;
+#[cfg(test)]
+mod tests;
 #[cfg(native_manager)]
 pub mod threads;
 #[cfg(native_manager)]

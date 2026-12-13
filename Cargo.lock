@@ -6843,6 +6843,7 @@ dependencies = [
  "okilum-write-authority",
  "percent-encoding",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
