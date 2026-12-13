@@ -1125,6 +1125,9 @@ pub fn run() {
         Ok(reader_open::Command::BuildInfo) => {
             #[cfg(target_os = "macos")]
             if std::env::var_os("OKILUM_SPRINT_PREWARM_APPKIT").as_deref() == Some("1".as_ref()) {
+                // Start GPUI's background Metal device/pipeline build in parallel with AppKit
+                // check-in so the first Reader launch hits a warm Metal shader cache (#3814).
+                let _platform = platform::text_platform::application();
                 extern "C" {
                     fn okilum_sprint_prewarm_appkit() -> std::ffi::c_int;
                 }
