@@ -230,6 +230,95 @@ mod tests {
     }
 
     #[test]
+    fn issue3315_resumes_only_the_saved_stop_after_observed_exit() -> Result<()> {
+        use crate::sidecar::discovery::Discovered;
+
+        let (_dir, state, store, binding) = enrolled(true);
+        let enabled = saved(&store);
+        let scope = Scope {
+            installation: binding.installation,
+            instance: binding.instance,
+            generation: enabled.launch_registration().unwrap().generation(),
+        };
+        let (stopping, expected) = enabled.disable(scope)?;
+        store.begin(soon())?.commit(stopping.clone())?;
+
+        let replacement = Scope {
+            generation: Uuid::new_v4(),
+            ..expected.operation.scope.clone()
+        };
+        assert!(super::super::retirement::retire(
+            &store,
+            &stopping,
+            Discovered::Live(replacement.clone()),
+            soon(),
+            |_| panic!("a different generation must not receive the saved Stop"),
+            |_| panic!("a different live generation must not be ignored"),
+        )
+        .is_err());
+
+        store.publish_hint(
+            soon(),
+            &crate::sidecar::store::Hint::new(replacement.generation, 1)?,
+        )?;
+        let error = super::super::retirement::retire(
+            &store,
+            &stopping,
+            Discovered::Unreachable("wrong peer".into()),
+            soon(),
+            |_| panic!("no live supervisor to contact"),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(error.is::<super::super::retirement::StopExitUnconfirmed>());
+        assert_eq!(saved(&store), stopping);
+        store.clear_hint(soon())?;
+
+        for reason in [
+            "supervisor still present",
+            "runtime tree still present",
+            "observation unavailable",
+        ] {
+            let result = super::super::retirement::retire(
+                &store,
+                &stopping,
+                Discovered::Absent,
+                soon(),
+                |_| panic!("no live supervisor to contact"),
+                |token| {
+                    assert_eq!(token, &expected);
+                    anyhow::bail!("{reason}");
+                },
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.is::<super::super::retirement::StopExitUnconfirmed>(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(reason));
+            assert_eq!(saved(&store), stopping);
+        }
+
+        super::super::retirement::retire(
+            &store,
+            &stopping,
+            Discovered::Absent,
+            soon(),
+            |_| panic!("no live supervisor to contact"),
+            |token| {
+                assert_eq!(token, &expected);
+                Ok(())
+            },
+        )?;
+        assert_eq!(saved(&store).uninstall_stop()?, UninstallStop::Unregister);
+        let mut port = Fake::new(Status::Enabled, false, Retire::Absent);
+        stop(&state, &mut port, soon())?;
+        assert_eq!(port.calls, ["verify", "unregister_retired"]);
+
+        Ok(())
+    }
+
+    #[test]
     fn a_live_helper_is_stopped_and_retired_before_its_agent_is_unregistered() {
         let (_dir, state, store, binding) = enrolled(true);
         let mut port = Fake::new(Status::Enabled, true, Retire::Stops);

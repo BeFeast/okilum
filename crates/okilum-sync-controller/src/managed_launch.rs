@@ -44,6 +44,8 @@ use std::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::observe_stopped_tree;
+#[cfg(target_os = "macos")]
 pub use macos::{live_generation, NativeLaunch};
 
 #[cfg(target_os = "macos")]

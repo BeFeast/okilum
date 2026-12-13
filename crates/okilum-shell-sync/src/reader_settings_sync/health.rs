@@ -168,6 +168,18 @@ impl std::fmt::Display for RestUnavailable {
 #[cfg(any(target_os = "macos", test))]
 impl std::error::Error for RestUnavailable {}
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub(super) struct PendingStop;
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for PendingStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sync Stop was interrupted. Press Fix to finish stopping this connection.")
+    }
+}
+#[cfg(target_os = "macos")]
+impl std::error::Error for PendingStop {}
+
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
     match result {
@@ -179,6 +191,11 @@ pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
             down: false,
             unreachable: true,
         },
+        #[cfg(target_os = "macos")]
+        Err(error) if error.is::<PendingStop>() => Runtime {
+            down: true,
+            unreachable: false,
+        },
         // Lifecycle/inspection failures remain Settings diagnostics. They do not
         // establish either a stopped helper or an unreachable Sync REST service.
         _ => Runtime::default(),
@@ -187,17 +204,38 @@ pub(super) fn runtime(result: &anyhow::Result<()>) -> Runtime {
 
 #[cfg(all(target_os = "macos", not(test)))]
 pub(super) fn check_managed() -> anyhow::Result<()> {
-    if !managed_enabled() {
-        return Ok(());
-    }
     use okilum_sync_controller::{
         daemon,
         sidecar::{
+            authority::Reason,
             discovery,
             macos::{account_state_directory, health::account_helper_running},
+            store::UnixStore,
+            Intent,
         },
     };
+    if reader_history::isolated_state_directory().is_some() {
+        return Ok(());
+    }
     let state = account_state_directory()?;
+    let Ok(store) = UnixStore::open_existing(&state) else {
+        return Ok(());
+    };
+    {
+        let tx = store.begin(Instant::now() + Duration::from_secs(2))?;
+        let Some(saved) = tx.current()? else {
+            return Ok(());
+        };
+        if saved
+            .stop()
+            .is_some_and(|stop| stop.reason == Reason::Disable)
+        {
+            return Err(PendingStop.into());
+        }
+        if saved.intent() != Intent::Enabled {
+            return Ok(());
+        }
+    }
     // Health observes the launchd job independently of lifecycle authentication.
     // Sparkle may unlink a live old helper image while installing the new bundle;
     // failed code-path/Status inspection does not mean that helper stopped.
@@ -219,6 +257,14 @@ pub(super) fn check_managed() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn repair_or_restart(controller: &Controller) -> anyhow::Result<()> {
+    #[cfg(not(any(test, feature = "test-support")))]
+    if reader_history::isolated_state_directory().is_none()
+        && okilum_sync_controller::sidecar::macos::bootstrap::resume_current_app_stop(
+            super::native_signing_policy,
+        )?
+    {
+        return Ok(());
+    }
     // A moved app first takes Sync with it; the repair below needs the
     // binding to name this bundle. Right after the move, restart at once: it
     // first stops a runtime of the previous helper through its authenticated

@@ -522,10 +522,9 @@ pub fn stop_isolated_current_app(policy: SigningPolicy) -> Result<()> {
     Ok(())
 }
 
-/// Authenticated owned-tree Stop of the live claimed generation, captured
-/// supervisor exit, then the durable verified retirement. Resumes its own
-/// interrupted Disable; no missing hint, PID or absence grants this.
-fn retire_live_generation(
+/// Stop the claimed generation or finish its saved Disable after observing
+/// exit of the helper and its tree. The caller serializes native lifecycle work.
+fn retire_native_generation(
     store: &UnixStore,
     saved: &crate::sidecar::authority::Envelope,
     app: &Path,
@@ -534,10 +533,7 @@ fn retire_live_generation(
     deadline: Instant,
 ) -> Result<()> {
     use super::connection::NativeSupervisor;
-    use crate::sidecar::{
-        authority::{Reason, StopToken},
-        discovery::Discovered,
-    };
+
     let binding = saved.binding();
     let supervisor = NativeSupervisor::open(
         app,
@@ -547,40 +543,75 @@ fn retire_live_generation(
         policy.helper.clone(),
         std::time::Duration::from_secs(20),
     )?;
-    let Discovered::Live(scope) = supervisor.inspect_until(deadline)? else {
-        anyhow::bail!(
-            "existing native Sync helper needs verified recovery; no replacement was started"
-        );
+    // Preserve time for process observations when the old helper is unreachable.
+    let inspect_deadline = if saved.stop().is_some() {
+        deadline.min(Instant::now() + std::time::Duration::from_secs(2))
+    } else {
+        deadline
     };
-    let token = {
-        let mut tx = store.begin(deadline)?;
-        ensure!(
-            tx.current()? == Some(saved),
-            "native journal changed during upgrade inspection"
-        );
-        if let Some(operation) = saved.stop() {
-            ensure!(
-                operation.reason == Reason::Disable && operation.scope == scope,
-                "a different native operation needs recovery"
-            );
-            StopToken {
-                journal_epoch: saved.journal_epoch(),
-                operation: operation.clone(),
-            }
-        } else {
-            let (next, token) = saved.disable(scope)?;
-            tx.commit(next)?;
-            token
-        }
+    let peer = supervisor.inspect_until(inspect_deadline)?;
+    super::retirement::retire(
+        store,
+        saved,
+        peer,
+        deadline,
+        |token| supervisor.retire_for_upgrade(token),
+        |token| {
+            let state = Path::new(&binding.state_directory);
+            let reference = managed_launch_reference(state)?
+                .context("no pinned runtime launch receipt for this connection")?;
+            crate::managed_launch::observe_stopped_tree(
+                &reference,
+                &state.join("config"),
+                token.operation.scope.generation,
+                deadline,
+            )
+        },
+    )
+}
+
+/// Settings → Sync → Fix can finish the saved account Stop. It does not re-arm
+/// Sync. A later explicit Connect may start the next generation.
+pub fn resume_current_app_stop(policy: impl FnOnce() -> Result<SigningPolicy>) -> Result<bool> {
+    use crate::sidecar::authority::launch::UninstallStop;
+    if super::isolation::selected()?.is_some() {
+        return Ok(false);
+    }
+    let state = super::account_state_directory()?;
+    if !state.try_exists()? {
+        return Ok(false);
+    }
+    let store = UnixStore::open_existing(&state)?;
+    let read = |deadline| -> Result<_> { Ok(store.begin(deadline)?.current()?.cloned()) };
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let pending = |saved: &crate::sidecar::authority::Envelope| {
+        saved.native_launch_retired() || saved.stop().is_some()
     };
-    let proof = supervisor.retire_for_upgrade(&token)?;
-    let mut tx = store.begin(deadline)?;
-    let retired = tx
-        .current()?
-        .context("native stop journal missing")?
-        .complete_native_retirement(proof)?;
-    tx.commit(retired)?;
-    Ok(())
+    if !read(deadline)?.as_ref().is_some_and(pending) {
+        return Ok(false);
+    }
+    let lock_path = state.join("native-upgrade");
+    private::directory(&lock_path)?;
+    let _upgrade_lock = private::lock(&lock_path)?;
+    let saved = read(deadline)?.context("native stop journal missing")?;
+    if !pending(&saved) {
+        return Ok(false);
+    }
+    let outcome = saved.uninstall_stop()?;
+    let mut port = NativeUninstall {
+        policy: Some(policy),
+        signed: None,
+    };
+    use super::uninstall::Port as _;
+    port.verify_bundle(saved.binding())?;
+    match outcome {
+        UninstallStop::Retire => port.retire(&store, &saved, deadline)?,
+        UninstallStop::Unregister => (),
+        UninstallStop::NotLaunched => anyhow::bail!("pending Sync Stop has no claimed helper"),
+    }
+    port.verify_bundle(saved.binding())?;
+    port.unregister_retired(saved.binding(), deadline)?;
+    Ok(true)
 }
 
 /// Settings → Uninstall Okilum… (#588), the macOS counterpart of Windows
@@ -649,7 +680,7 @@ impl<F: FnOnce() -> Result<SigningPolicy>> super::uninstall::Port for NativeUnin
         deadline: Instant,
     ) -> Result<()> {
         let (app, executable, policy) = self.signed()?;
-        retire_live_generation(store, saved, app, executable, policy, deadline)
+        retire_native_generation(store, saved, app, executable, policy, deadline)
     }
     fn unregister_retired(&mut self, binding: &Binding, deadline: Instant) -> Result<()> {
         super::native::unregister_retired(binding, deadline)
@@ -871,7 +902,7 @@ fn prepare_launch_ownership(
         return Ok(());
     }
     if !saved.native_launch_retired() {
-        retire_live_generation(&store, &saved, app, executable, policy, deadline)?;
+        retire_native_generation(&store, &saved, app, executable, policy, deadline)?;
     }
     // The durable retirement can resume after interruption. No missing hint,
     // REST pause, process name or PID provides this permission.

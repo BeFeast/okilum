@@ -232,10 +232,79 @@ pub fn live_generation(home: &Path) -> Result<Generation> {
     Ok(receipt)
 }
 
+/// Observes the exact helper and its runtime group recorded during authenticated
+/// native launch. The caller must match this generation to an authorized Stop
+/// again at commit. Never signal any process or treat a missing receipt as exit.
+pub(crate) fn observe_stopped_tree(
+    reference: &Reference,
+    home: &Path,
+    generation: Uuid,
+    deadline: Instant,
+) -> Result<()> {
+    use rustix::{
+        io::Errno,
+        process::{test_kill_process, test_kill_process_group, Pid},
+    };
+    let binding = reference.load()?;
+    ensure!(binding.home == home, "native home binding changed");
+    let lock = lock_file(&reference.directory.join("process.lock"), false, false)
+        .context("the previous runtime launch lease could not be acquired")?;
+    ensure!(
+        okilum_write_authority::filesystem_identity::from_file(&lock)? == binding.process,
+        "native process lock changed"
+    );
+    let receipt: Generation = serde_json::from_slice(&private::read(
+        &reference.directory.join("generation.json"),
+    )?)?;
+    ensure!(
+        receipt.id == generation
+            && receipt.binding == binding.id
+            && receipt.executable_hash == binding.executable_hash
+            && receipt.pid != receipt.owner_pid
+            && receipt
+                .rest_start_time
+                .as_ref()
+                .is_some_and(|value| !value.is_empty()),
+        "runtime launch receipt does not match the saved Stop"
+    );
+    let pid = |value| Pid::from_raw(i32::try_from(value)?).context("invalid recorded process id");
+    let helper = pid(receipt.owner_pid)?;
+    let root = pid(receipt.pid)?;
+    // Refuse PID reuse too. Only ESRCH counts, including for the old group ID
+    // where an orphan could outlive both the helper and the runtime leader.
+    ensure!(
+        test_kill_process(helper) == Err(Errno::SRCH),
+        "the previous helper PID is still present or could not be observed"
+    );
+    ensure!(
+        test_kill_process(root) == Err(Errno::SRCH)
+            && test_kill_process_group(root) == Err(Errno::SRCH),
+        "the previous runtime process or process group has not been confirmed gone"
+    );
+    crate::sidecar::supervisor::process_group::scan::confirm_no_live_runtime(
+        &binding.executable,
+        deadline,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn retirement_inventory_detects_the_running_test_image() -> Result<()> {
+        let error = crate::sidecar::supervisor::process_group::scan::confirm_no_live_runtime(
+            &std::env::current_exe()?,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("live process still runs"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn darwin_listener_proof_requires_the_exact_owner_and_endpoint() -> Result<()> {

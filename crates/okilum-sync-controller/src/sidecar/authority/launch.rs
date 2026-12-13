@@ -35,8 +35,9 @@ struct Retired {
     operation: Uuid,
     stop_revision: u64,
 }
-/// Constructed by the native connection only after its signed Stop reply and
-/// captured kernel exit both succeed. Never reconstructed from PID or absence.
+/// Constructed after a signed Stop reply and captured kernel exit, or after
+/// revalidating a saved Stop and observing exit of the helper and owned tree
+/// identified by its pinned native launch receipt.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct VerifiedExit {
     binding: Binding,
@@ -44,7 +45,6 @@ pub(crate) struct VerifiedExit {
 }
 #[cfg(any(target_os = "macos", test))]
 impl VerifiedExit {
-    #[cfg(target_os = "macos")]
     pub(crate) fn after_native_stop(binding: Binding, token: super::StopToken) -> Self {
         Self { binding, token }
     }
