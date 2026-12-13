@@ -4388,9 +4388,12 @@ mod tests {
         ),
         ("crates/okilum-shell-kit/src/reader_history.rs", 4),
         ("crates/okilum-shell-kit/src/reader_layout.rs", 3),
-        // Two more: Create a new vault suggests ~/Documents in the save
+        // Derived cache base moved from reader_open.rs (#3824); covered by
+        // `roots()` via `reader_open::cache_base()`.
+        ("crates/okilum-shell-platform/src/reader_cache.rs", 4),
+        // Create a new vault suggests ~/Documents in the save
         // dialog (#1357); the user picks the folder, it is theirs.
-        ("crates/okilum-shell/src/reader_open.rs", 6),
+        ("crates/okilum-shell/src/reader_open.rs", 2),
         // Sync lives under the state root; its systemd unit is removed by
         // the sync controller (Linux part of #974).
         // Managed Sync units share a systemd base. Uninstall checks the same
