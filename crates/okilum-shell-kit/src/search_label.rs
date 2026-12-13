@@ -4,14 +4,14 @@ use gpui::*;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(super) struct SearchLabel {
+pub struct SearchLabel {
     text: SharedString,
     matches: Vec<Range<usize>>,
     mark: Hsla,
 }
 
 impl SearchLabel {
-    pub(super) fn new(text: String, matches: Vec<Range<usize>>, mark: Hsla) -> Self {
+    pub fn new(text: String, matches: Vec<Range<usize>>, mark: Hsla) -> Self {
         Self {
             text: text.into(),
             matches,
@@ -20,7 +20,7 @@ impl SearchLabel {
     }
 }
 
-pub(super) struct Layout {
+pub struct Layout {
     style: TextStyle,
     line_height: Pixels,
 }
@@ -180,7 +180,7 @@ mod tests {
     use super::*;
     use crate::vendor_bidi_geometry::Cell;
     use ::core::prelude::v1::test;
-    use gpui_component::ThemeMode;
+    use gpui_component::{Theme, ThemeMode};
 
     #[gpui::test]
     fn search_label_paints_matches_and_clips_without_marking_cut_text(cx: &mut TestAppContext) {
@@ -222,7 +222,12 @@ mod tests {
                     matches: std::iter::once(from..from + needle.len()).collect(),
                     width: 500.,
                 });
-                visual.update(|window, cx| crate::set_appearance(Some(mode), None, window, cx));
+                visual.update(|window, cx| {
+                    Theme::change(mode, Some(window), cx);
+                    crate::brand::apply_theme(cx);
+                    window.refresh();
+                    cx.refresh_windows();
+                });
                 visual.run_until_parked();
                 visual.update(|window, cx| window.draw(cx).clear(cx));
                 visual.update(|window, cx| {

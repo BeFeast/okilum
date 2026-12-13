@@ -56,6 +56,7 @@ pub mod reader_tree;
 pub mod reader_ui_state;
 pub mod reading_density;
 pub mod recent_hover;
+pub mod search_label;
 // #2755/#2770: the Settings window caption and its macOS drag workaround.
 pub mod settings_caption;
 pub mod settings_row;
@@ -90,3 +91,10 @@ pub(crate) mod prelude {
     pub(crate) use std::sync::Arc;
     pub(crate) use std::time::Duration;
 }
+
+// Search labels reuse the editor's glyph-cluster selection geometry. #780 owns
+// editor layout and geometry refinements.
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
+mod vendor_bidi_geometry;

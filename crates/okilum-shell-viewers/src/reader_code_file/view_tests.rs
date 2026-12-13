@@ -16,6 +16,11 @@ pub(super) fn fixture<'a>(
     cx.update(|cx| {
         crate::test_init(cx);
         bind_keys(cx);
+        cx.bind_keys([KeyBinding::new(
+            "escape",
+            Dismiss,
+            Some("ViewerFind > Input"),
+        )]);
     });
     let mut preview = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
@@ -26,6 +31,17 @@ pub(super) fn fixture<'a>(
     visual.simulate_resize(size(px(1100.), px(700.)));
     visual.run_until_parked();
     (preview.unwrap(), visual, temp)
+}
+
+pub(super) fn settle(visual: &mut VisualTestContext) {
+    for _ in 0..3 {
+        visual.run_until_parked();
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(70));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    visual.run_until_parked();
 }
 
 #[gpui::test]

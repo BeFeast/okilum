@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 226844,
+      "max_lines": 225343,
       "measured": {
-        "lines": 226644,
-        "commit": "Extract outline parser and standalone code viewer tests (Refs #3241)",
+        "lines": 225143,
+        "commit": "Extract search labels and standalone code find tests (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 228563,
-        "reason": "Moved the outline parser and standalone code viewer tests to okilum-shell-viewers. Main 1c068bc1b measured 228,363 lines; this branch measures 226,644 (-1,719). The limit leaves 200 lines of headroom."
+        "lowered_from": 226844,
+        "reason": "Moved search labels to okilum-shell-kit and standalone code Find tests to okilum-shell-viewers. Main 9a7a3f080 measured 226,644 lines; this branch measures 225,143 (-1,501). The limit leaves 200 lines of headroom."
       },
       "raised": [
         {

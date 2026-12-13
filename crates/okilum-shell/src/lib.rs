@@ -225,17 +225,11 @@ mod reader_untitled;
 mod reader_update_restart;
 mod reader_view_query;
 mod reader_welcome;
-mod search_label;
+use okilum_shell_kit::search_label;
 mod text_ranges;
 mod theme_picker;
 mod ui_zoom;
 mod updater;
-// Search labels reuse the editor's glyph-cluster selection geometry. Keep this
-// adapter unchanged here; #780 owns editor layout and geometry refinements.
-#[allow(dead_code)]
-#[rustfmt::skip]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod vendor_bidi_geometry;
 #[cfg(test)]
 #[allow(dead_code)]
 #[rustfmt::skip]
