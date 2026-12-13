@@ -1440,6 +1440,10 @@ pub fn run() {
         okilum_shell_viewers::hooks::install(
             okilum_shell_viewers::hooks::ViewerHooks {
                 code_font: reader_fonts::code,
+                text_style: reader_fonts::text_style,
+                markdown_plugins: reader_markdown::markdown_plugins,
+                vault_name: vault_name::shown,
+                home_directory: reader_untitled::home,
                 note_font: reader_fonts::note,
                 toast_error: |message, window, cx| reader_toast::error(message, window, cx),
                 toast_transient: |message, window, cx| reader_toast::transient(message, window, cx),

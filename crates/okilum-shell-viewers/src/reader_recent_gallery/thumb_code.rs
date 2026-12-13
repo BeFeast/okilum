@@ -1,5 +1,5 @@
 //! Bounded highlighted source cards. Gallery owns the sole worker and cache.
-use crate::{reader_code_file, reader_code_language, reader_files, reader_fonts, reader_ui_state};
+use crate::{reader_code_file, reader_code_language, reader_fonts, reader_ui_state};
 use gpui::{div, prelude::*, px, AnyElement, App, ElementId};
 use gpui_component::{highlighter::LanguageRegistry, text::TextView, ActiveTheme as _};
 use sha2::{Digest, Sha256};
@@ -132,7 +132,7 @@ mod policy {
 pub(crate) use policy::Key;
 
 #[derive(Clone)]
-pub(crate) struct Prepared {
+pub struct Prepared {
     root: PathBuf,
     relative: String,
     resolved: PathBuf,
@@ -184,14 +184,14 @@ pub(crate) fn load(root: &Path, relative: &str) -> anyhow::Result<Prepared> {
         "Invalid vault-relative source identity"
     );
     let root = root.canonicalize()?;
-    let resolved = reader_files::checked_path(&root, relative)?;
+    let resolved = okilum_shell_text::reader_document::checked_path(&root, relative)?;
     let metadata = std::fs::metadata(&resolved)?;
     anyhow::ensure!(metadata.is_file(), "Not a regular file");
     let before = stamp(&metadata)?;
     let source::Preview::Content { text, partial } = source::load(&resolved)? else {
         anyhow::bail!("Source encoding or binary content is unsupported");
     };
-    let after_path = reader_files::checked_path(&root, relative)?;
+    let after_path = okilum_shell_text::reader_document::checked_path(&root, relative)?;
     anyhow::ensure!(
         resolved == after_path && before == stamp(&std::fs::metadata(&after_path)?)?,
         "Source changed while preparing thumbnail"

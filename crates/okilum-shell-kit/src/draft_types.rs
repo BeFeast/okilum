@@ -32,6 +32,7 @@ gpui::actions!(
 
 /// Every draft document is named `Untitled.<extension>`.
 pub const STEM: &str = "Untitled";
+pub const DISCARD_LABEL: &str = "Discard draft…";
 pub const CHANGE_LABEL: &str = "Change type…";
 pub const NEW_LABEL: &str = "New draft of type…";
 #[cfg(any(windows, test))]

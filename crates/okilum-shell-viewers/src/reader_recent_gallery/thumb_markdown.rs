@@ -1,6 +1,6 @@
 //! Real, clipped Reader Markdown for Recent cards; no screenshots or source writes.
 //! Caller owns jobs, cancellation and cache eviction. Never call `load` in render.
-use crate::{markdown_plugins, reader_files, reader_fonts, reader_ui_state, MarkdownImage};
+use crate::{hooks, reader_fonts, reader_ui_state, MarkdownImage};
 use gpui::{div, prelude::*, px, rems, AnyElement, App, ElementId, SharedString};
 use gpui_component::{
     text::{LinkPresentation, SelectionFormat, TextView},
@@ -130,7 +130,7 @@ mod policy {
 pub(crate) use policy::Key;
 
 #[derive(Clone)]
-pub(crate) struct Prepared {
+pub struct Prepared {
     root: PathBuf,
     relative: String,
     resolved: PathBuf,
@@ -190,7 +190,7 @@ pub(crate) fn load(root: &Path, relative: &str) -> anyhow::Result<Prepared> {
         "Not a Markdown note"
     );
     let root = root.canonicalize()?;
-    let resolved = reader_files::checked_path(&root, relative)?;
+    let resolved = okilum_shell_text::reader_document::checked_path(&root, relative)?;
     let before = std::fs::metadata(&resolved)?;
     anyhow::ensure!(before.is_file(), "Not a regular file");
     let before_stamp = stamp(&before)?;
@@ -199,7 +199,7 @@ pub(crate) fn load(root: &Path, relative: &str) -> anyhow::Result<Prepared> {
     else {
         anyhow::bail!("Markdown source is not valid UTF-8 text");
     };
-    let after_path = reader_files::checked_path(&root, relative)?;
+    let after_path = okilum_shell_text::reader_document::checked_path(&root, relative)?;
     let after = std::fs::metadata(&after_path)?;
     anyhow::ensure!(
         resolved == after_path && before_stamp == stamp(&after)?,
@@ -282,7 +282,7 @@ pub(crate) fn render(
             px(base * factor)
         });
     style.root_list_indent = rems(0.6);
-    let view = markdown_plugins(
+    let view = (hooks::markdown_plugins(cx))(
         TextView::markdown(id, prepared.document.rendered.clone()),
         Arc::new(|_, _, _, _| {}),
         Arc::new(|_| Some(MarkdownImage::Unavailable)),
