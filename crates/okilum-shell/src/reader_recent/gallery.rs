@@ -1,4 +1,4 @@
-pub(super) use okilum_shell_viewers::reader_recent_gallery::*;
+pub(crate) use okilum_shell_viewers::reader_recent_gallery::*;
 
 #[cfg(test)]
 mod mounted_tests {

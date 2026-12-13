@@ -6,7 +6,7 @@ use okilum_core::file_editor::{FileEditor, Save};
 use std::fs;
 
 const UNDO_TIME: Duration = Duration::from_secs(20);
-use okilum_shell_kit::draft_types::DISCARD_LABEL as LABEL;
+pub(crate) use okilum_shell_kit::draft_types::DISCARD_LABEL as LABEL;
 
 #[derive(Default)]
 struct PendingDiscards(std::collections::HashSet<PathBuf>);
