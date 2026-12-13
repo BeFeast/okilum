@@ -23,11 +23,37 @@ dispatch `fast.yml` on main with `certification_source` set to the candidate SHA
 and wait for that source's full-suite result. Certification is on demand only:
 nothing certifies main automatically any more, and Beta never reads it.
 
-Speed budget (#2094): dispatch `.github/workflows/stable-speed.yml` on the GitHub
-mirror with `source` set to the candidate SHA and include its job-summary table
-in the Stable report. It is **report-only**: its result does not gate promotion
-(the `enforce` input stays off until Oleg decides otherwise). What it measures:
-`scripts/perf/speed/README.md`.
+Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
+GitHub mirror with `source` set to the candidate SHA, collect any available
+exact-source reference-machine reports (real-GPU Linux baseline:
+`docs/performance/stable-speed-2026-12-13-linux-gpu.md`; Xvfb CT series:
+`docs/performance/stable-speed-2026-12-04.md`), and consume them together with
+`scripts/perf/speed/consume.py --candidate-sha <full SHA> --report <label>:<profile>=<path> ...`
+to include the verdict table in the Stable report:
+
+- **Exact-source SHA matching:** every consumed report must carry a valid 40-char
+  `source_commit` equal to the candidate SHA. Reports from an older or newer
+  commit are rejected as `STALE` and never substituted; missing or malformed
+  provenance is `UNAVAILABLE`.
+- **Unavailable evidence:** absent reports, unreadable/corrupt JSON, failed
+  positive controls, or missing/non-finite metrics are surfaced explicitly as
+  `UNAVAILABLE` and never treated as a silent pass.
+- **Reference machines vs. runner-specific ceilings:** reference-machine reports
+  (`reference` profile) are judged against the strict product budgets
+  (`< 300 ms` cold start, `< 16 ms` typing to `presented_ns`, `< 1000 ms`
+  10 MiB open over tiny control, `< 100 ms` 10k-note search). Any breach on a
+  reference machine flags `P1_REGRESSION` and requires a P1 regression follow-up.
+  Software-rendered runners (`hosted` on GitHub `ubuntu-24.04` Xvfb, `xvfb-ct`
+  on the Linux reference CT) are judged only against their runner-specific
+  regression ceilings in `scripts/perf/speed/budgets.json` (`CEILING_FAIL`),
+  with strict product budgets shown as informational only.
+- **Report-only until authorized:** both `stable-speed.yml` (`enforce` off) and
+  `scripts/perf/speed/consume.py` (default exit `0` for every verdict) remain
+  **report-only** and do not block Stable promotion until Oleg explicitly
+  authorizes turning enforcement on here. Any future release or publishing
+  workflow change that wires `--enforce` must land as a PR with tests covering
+  exact-source SHA matching and missing/unavailable evidence. What it measures:
+  `scripts/perf/speed/README.md`.
 
 Since #2589 both certification jobs wait on a `bridge` runner while GitHub's
 dedicated `ubuntu-24.04` runners execute that source's own commands: `check`
