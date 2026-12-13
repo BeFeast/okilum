@@ -175,6 +175,7 @@ jobs:
           env DYLD_FRAMEWORK_PATH="$PWD/vendor/sparkle" cargo test --release --locked --target aarch64-apple-darwin -p okilum-shell reader_editor::tests -- --test-threads=1
           env DYLD_FRAMEWORK_PATH="$PWD/vendor/sparkle" cargo test --release --locked --target aarch64-apple-darwin -p okilum-shell reader_create::tests -- --test-threads=1
           env DYLD_FRAMEWORK_PATH="$PWD/vendor/sparkle" cargo test --release --locked --target aarch64-apple-darwin -p okilum-shell reader_move::tests -- --test-threads=1
+          cargo test --release --locked --target aarch64-apple-darwin -p okilum-shell-text --lib reader_move::tests:: -- --test-threads=1
           # Manual branch validation stress-repeats the real FSEvents test (#459).
           # Main releases retain a single run; failures are never retried away.
           replay_runs=1

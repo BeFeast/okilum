@@ -26,6 +26,8 @@ pub mod reader_find_field;
 pub mod reader_har;
 pub mod reader_html;
 pub mod reader_image;
+pub mod reader_image_actions;
+pub mod reader_image_metadata;
 pub mod reader_media;
 pub mod reader_pdf;
 pub mod reader_pin_row;

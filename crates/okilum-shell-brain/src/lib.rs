@@ -19,6 +19,8 @@ pub mod connectors;
 pub mod export;
 #[cfg(unix)]
 pub mod hooks;
+#[cfg(unix)]
+pub mod workspace_profile;
 
 /// Whether this build has the brain crate's `test-support` feature: true
 /// only in test builds. `okilum --build-info` reports it (#1043, #3236).
