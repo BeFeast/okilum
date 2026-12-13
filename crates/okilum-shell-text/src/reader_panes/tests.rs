@@ -496,14 +496,22 @@ mod file_documents {
             fixture.vault.root.join("hard.md"),
         )
         .unwrap();
-        for relative in ["alias.md", "hard.md"] {
-            let mut panes = Panes::new(fixture.read(relative));
-            assert!(matches!(
-                panes.claim_source_editor(panes.active(), &fixture.drafts),
-                Err(EditError::Open(_))
-            ));
-            assert!(panes.document(panes.active()).unwrap().editor().is_none());
-        }
+        // Inside-vault symlinks open with write-through binding (#3738),
+        // while hard links are still refused.
+        let mut alias_panes = Panes::new(fixture.read("alias.md"));
+        assert!(alias_panes
+            .claim_source_editor(alias_panes.active(), &fixture.drafts)
+            .is_ok());
+        let mut hard_panes = Panes::new(fixture.read("hard.md"));
+        assert!(matches!(
+            hard_panes.claim_source_editor(hard_panes.active(), &fixture.drafts),
+            Err(EditError::Open(_))
+        ));
+        assert!(hard_panes
+            .document(hard_panes.active())
+            .unwrap()
+            .editor()
+            .is_none());
         // An outside target may not even enter the document loader.
         let outside = fixture._directory.path().join("outside.md");
         std::fs::write(&outside, "# Outside must not change\n").unwrap();

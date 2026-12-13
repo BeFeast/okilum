@@ -237,13 +237,6 @@ impl Reader {
         let Some(state) = self.session_directory.clone() else {
             return;
         };
-        // The read-only notice from reopening the same link covers the Undo
-        // button. Its source editing guard still applies at the new path.
-        let linked_note =
-            self.link_notice.as_deref() == Some(okilum_core::note_symlink::INSIDE_READ_ONLY);
-        if linked_note {
-            self.link_notice = None;
-        }
         let reader = cx.weak_entity();
         self.invalidate_creation_undo(window, cx);
         self.move_notice_generation = self.move_notice_generation.wrapping_add(1);
@@ -280,12 +273,8 @@ impl Reader {
                     let reader = reader.clone();
                     let journal = journal.clone();
                     let state = state.clone();
-                    let undo = if linked_note {
-                        Button::new("undo-move").ghost().label("Undo")
-                    } else {
-                        reader_icon_button("undo-move", IconName::Undo2, "Undo", cx)
-                    };
-                    undo.debug_selector(|| "undo-move".into())
+                    reader_icon_button("undo-move", IconName::Undo2, "Undo", cx)
+                        .debug_selector(|| "undo-move".into())
                         .on_click(move |_, window, cx| {
                             let _ = reader.update(cx, |r, cx| {
                                 if r.renaming.is_some() {

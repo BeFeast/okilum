@@ -3,7 +3,7 @@ use super::*;
 use crate::platform::labels::Os;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-mod heic;
+use okilum_shell_platform::heic;
 mod json_associations;
 mod live;
 #[path = "reader_single_folder_watch.rs"]
@@ -27,13 +27,7 @@ pub(crate) enum FileAction {
 pub(crate) const TERMINAL_LABEL: &str = "Open in terminal";
 
 pub(crate) fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    let root = root.canonicalize()?;
-    let path = root.join(rel).canonicalize()?;
-    anyhow::ensure!(
-        path.starts_with(&root),
-        okilum_core::note_symlink::OUTSIDE_UNAVAILABLE
-    );
-    Ok(path)
+    okilum_shell_text::reader_document::checked_path(root, rel)
 }
 
 pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Window, cx: &mut App) {
