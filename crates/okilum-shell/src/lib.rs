@@ -61,7 +61,6 @@ mod reader_deep_link;
 mod reader_deleted_note;
 mod reader_delimited;
 mod reader_diagnostics;
-mod reader_document;
 mod reader_document_menu;
 mod reader_document_navigation;
 mod reader_drawing_edit;
@@ -112,7 +111,7 @@ mod reader_owned_windows;
 mod reader_pane;
 #[cfg(target_os = "linux")]
 mod reader_panel_resize;
-mod reader_panes;
+pub(crate) use okilum_shell_text::reader_panes;
 mod reader_path_moves;
 mod reader_pdf;
 mod reader_perf_probe;

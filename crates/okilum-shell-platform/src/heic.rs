@@ -5,16 +5,18 @@
 //! (bundled in the AppImage, from PATH otherwise) and Windows WIC through
 //! PowerShell/WPF, which needs Microsoft's HEIF and HEVC extensions (#2177).
 //! A missing decoder is reported in words the reader can act on.
-use super::*;
+use gpui::{App, Asset, Image, ImageCacheError, ImageFormat, RenderImage};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod primary;
 #[cfg(windows)]
 mod windows;
 
-pub(super) struct HeicImage;
+pub struct HeicImage;
 
 impl Asset for HeicImage {
     type Source = PathBuf;
@@ -83,7 +85,7 @@ impl std::fmt::Display for InvalidHeifHeader {
 impl std::error::Error for InvalidHeifHeader {}
 
 /// Only report authored diagnostics. The asset retains this error with its image.
-pub(super) fn preview_error_message(error: &anyhow::Error) -> Option<&'static str> {
+pub fn preview_error_message(error: &anyhow::Error) -> Option<&'static str> {
     if let Some(MissingDecoder(missing)) = error.downcast_ref::<MissingDecoder>() {
         return Some(missing_decoder_message(*missing));
     }
@@ -303,7 +305,7 @@ mod tests {
     use ::core::prelude::v1::test;
 
     const FIXTURE: &[u8] =
-        include_bytes!("../../../okilum-core/tests/fixtures/viewers/images/still.heic");
+        include_bytes!("../../okilum-core/tests/fixtures/viewers/images/still.heic");
 
     fn assert_still_pixels(png: &[u8]) {
         let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
@@ -386,14 +388,22 @@ mod tests {
 
     #[test]
     fn issue2177_missing_decoder_messages_name_the_component() {
-        let no_tool = anyhow::Error::new(MissingDecoder(Missing::LinuxTool)).into();
-        let damaged = anyhow::Error::new(InvalidHeifHeader).into();
-        let no_codec = anyhow::Error::new(MissingDecoder(Missing::LinuxCodec)).into();
-        let no_extensions = anyhow::Error::new(MissingDecoder(Missing::WindowsCodec)).into();
-        assert!(image_error_message(&no_codec).contains("libheif-plugin-libde265"));
-        assert_eq!(image_error_message(&damaged), INVALID_HEIF_HEADER);
-        assert!(image_error_message(&no_extensions).contains("HEVC Video Extensions"));
-        assert!(image_error_message(&no_tool).contains("heif-convert"));
+        let message = |error: anyhow::Error| {
+            let cache_error: ImageCacheError = error.into();
+            match &cache_error {
+                ImageCacheError::Other(inner) => preview_error_message(inner),
+                _ => None,
+            }
+            .expect("authored HEIC diagnostic")
+        };
+        let no_tool = anyhow::Error::new(MissingDecoder(Missing::LinuxTool));
+        let damaged = anyhow::Error::new(InvalidHeifHeader);
+        let no_codec = anyhow::Error::new(MissingDecoder(Missing::LinuxCodec));
+        let no_extensions = anyhow::Error::new(MissingDecoder(Missing::WindowsCodec));
+        assert!(message(no_codec).contains("libheif-plugin-libde265"));
+        assert_eq!(message(damaged), INVALID_HEIF_HEADER);
+        assert!(message(no_extensions).contains("HEVC Video Extensions"));
+        assert!(message(no_tool).contains("heif-convert"));
         assert!(linux_codec_missing(
             "Could not decode image: Unsupported feature: Unsupported codec\n"
         ));
@@ -420,7 +430,7 @@ mod tests {
         let path = directory.path().join("multiple.heic");
         std::fs::write(
             &path,
-            include_bytes!("../../../okilum-core/tests/fixtures/viewers/images/multiple.heic"),
+            include_bytes!("../../okilum-core/tests/fixtures/viewers/images/multiple.heic"),
         )
         .unwrap();
         let actual = image::load_from_memory(&decode(&path).unwrap())
@@ -434,9 +444,9 @@ mod tests {
     }
 
     const MULTIPLE: &[u8] =
-        include_bytes!("../../../okilum-core/tests/fixtures/viewers/images/multiple.heic");
+        include_bytes!("../../okilum-core/tests/fixtures/viewers/images/multiple.heic");
     const PRIMARY_SECOND: &[u8] =
-        include_bytes!("../../../okilum-core/tests/fixtures/viewers/images/primary-second.heic");
+        include_bytes!("../../okilum-core/tests/fixtures/viewers/images/primary-second.heic");
 
     fn changed_bytes(before: &[u8], after: &[u8]) -> Vec<usize> {
         assert_eq!(before.len(), after.len());

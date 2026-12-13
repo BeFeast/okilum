@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 238666,
+      "max_lines": 236701,
       "measured": {
-        "lines": 238466,
-        "commit": "Move gpu_warmup into okilum-shell-platform and reader_url into okilum-shell-viewers (Refs #3241)",
+        "lines": 236501,
+        "commit": "Move heic into okilum-shell-platform and reader_document/reader_panes into okilum-shell-text (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 241055,
-        "reason": "Moved the Linux GPU pipeline warm-up helper (gpu_warmup.rs + shaders, 1,293 lines) and cache_base into okilum-shell-platform, and the .url Internet Shortcut preview viewer (reader_url.rs, 1,236 lines) into okilum-shell-viewers (-2,539 net lines in okilum-shell/src). Main 942178432 measured 241,005; this branch measures 238,466. The limit leaves 200 lines of headroom for upcoming PRs."
+        "lowered_from": 238666,
+        "reason": "Moved the OS-native HEIC/HEIF decoder adapter (heic.rs, heic/primary.rs, heic/windows.rs, 934 lines) into okilum-shell-platform and the non-Reader pane document ownership model (reader_document.rs, reader_panes.rs, reader_panes/tests.rs, 1,013 lines) into okilum-shell-text, plus removed the stale INSIDE_READ_ONLY branch in reader_move.rs (-1,965 net lines in okilum-shell/src). Main ab67de325 measured 238,466; this branch measures 236,501. The limit leaves 200 lines of headroom for upcoming PRs."
       },
       "raised": [
         {

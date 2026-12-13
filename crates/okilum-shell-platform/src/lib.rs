@@ -24,6 +24,9 @@ pub mod child_dir;
 // #3563: Linux cold-start GPU pipeline warm-up helper.
 #[cfg(target_os = "linux")]
 pub mod gpu_warmup;
+// #2177: Read-only HEIC/HEIF decoding via OS-native bounded child decoders.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub mod heic;
 pub mod hooks;
 #[cfg(windows)]
 pub mod markdown_handler;
