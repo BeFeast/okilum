@@ -147,8 +147,8 @@ impl View {
                     // A visible writable editor owns its own text and observer.
                     // Re-attach only when the input itself changes; its text
                     // changes arrive through the subscription below.
-                    if self.input.is_none() || self.input == preview_input {
-                        self.attach(input, false, cx);
+                    if this.input.is_none() || this.input == preview_input {
+                        this.attach(input, false, cx);
                     }
                 })
             });
