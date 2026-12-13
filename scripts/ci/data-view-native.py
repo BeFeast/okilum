@@ -5,7 +5,9 @@ import pathlib
 import subprocess
 
 CONTROL = 'OKILUM_DATA_VIEW_NATIVE_CONTROL'
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--features', 'data-view-native-harness']
+SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--features', 'data-view-native-harness']
+VIEWERS = ['cargo', 'test', '--locked', '-p', 'okilum-shell-viewers', '--lib', '--features', 'data-view-native-harness']
+STRUCTURED_TREE_FILTERS = ('data2813_', 'xml2813_', 'toml2813_', 'yaml2813_', 'verdicts2813_', 'corpus2813_')
 
 
 def run(*args, control=None):
@@ -19,12 +21,12 @@ def run(*args, control=None):
     return result
 
 
-def suite(filter_, expected=None):
-    inventory = run(*BASE, filter_, '--', '--list')
+def suite(filter_, expected=None, *, base=SHELL):
+    inventory = run(*base, filter_, '--', '--list')
     assert inventory.returncode == 0
     names = [line for line in inventory.stdout.splitlines() if line.endswith(': test')]
     assert names and (expected is None or len(names) == expected), (filter_, names)
-    assert run(*BASE, filter_, '--', '--nocapture', '--test-threads=1').returncode == 0, filter_
+    assert run(*base, filter_, '--', '--nocapture', '--test-threads=1').returncode == 0, filter_
 
 
 # Compile the three controls together rather than rebuilding the large UI crate
@@ -56,6 +58,8 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
 ''')
     suite('data_view_2669_', 8)
     suite('data_table_2735_', 2)
+    for regression in ('code2810_', *STRUCTURED_TREE_FILTERS):
+        suite(regression, base=VIEWERS)
     # Keep the existing selection/edit/recovery/image coverage unchanged.
     for regression in [
         'table2812_',
@@ -67,12 +71,6 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         'reader_shortcuts::tests::markdown_copy_shortcut_has_no_reader_or_toolkit_collision',
         'reader_shortcuts::tests::listed_actions_are_bound_and_unique',
         'reader_shortcuts::tests::every_bound_reader_action_is_listed',
-        'data2813_',
-        'xml2813_',
-        'toml2813_',
-        'yaml2813_',
-        'verdicts2813_',
-        'corpus2813_',
         'reader_editor::mode_navigation_tests::',
         'reader_loading::quick_view_tests::window_mode_switch_keeps_typed_preview_entities_in_both_directions',
         'reader_files::tests::delimited_attachment_edit_saves_only_changed_bytes_and_conflicts_keep_drafts',
@@ -87,7 +85,8 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         ('find', 'code2810_every_read_format_uses_header_field_and_unfolds_first_hit',
          'shared field', 'CODE2810_COMPILED_MISSING_HEADER_FIND_CONTROL_FIRED'),
     ]:
-        negative = run(*BASE, test, '--', '--nocapture', '--test-threads=1', control=control)
+        base = VIEWERS if control == 'find' else SHELL
+        negative = run(*base, test, '--', '--nocapture', '--test-threads=1', control=control)
         assert negative.returncode != 0
         assert 'running 1 test' in negative.stdout
         assert 'test result: FAILED' in negative.stdout and 'panicked at' in negative.stdout
@@ -105,4 +104,6 @@ for filter_, marker in [
     ('code2810_', 'CODE2810_RESTORED_NATIVE_SUITE_PASS'),
 ]:
     suite(filter_)
+    if filter_ == 'code2810_':
+        suite(filter_, base=VIEWERS)
     print(marker, flush=True)

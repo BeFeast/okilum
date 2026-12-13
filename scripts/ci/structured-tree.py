@@ -11,14 +11,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/structured-tree-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell-viewers', '--lib',
         '--features', 'data-view-native-harness']
 if '--release' in sys.argv:
     BASE.append('--release')
-if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
 if '--shell-no-opt' in sys.argv:
-    BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
+    BASE.extend(['--config', 'profile.release.package.okilum-shell-viewers.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_TREE2813_CONTROL'}
 original = {}
 patches = []
@@ -104,7 +102,7 @@ try:
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
     binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell_viewers')
     for prefix in TESTS:
         result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
         assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix

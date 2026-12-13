@@ -23,6 +23,10 @@ use view::copy_text_node;
 pub use view::{bind_keys, Availability, View};
 
 #[cfg(test)]
+mod find_review_tests;
+#[cfg(test)]
+mod find_tests;
+#[cfg(test)]
 mod fold_all_scroll_tests;
 #[cfg(test)]
 mod view_tests;
