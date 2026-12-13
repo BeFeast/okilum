@@ -859,6 +859,7 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use gpui_component::input::Undo;
+    use okilum_shell_text::inline_completion::target_for;
 
     /// `|` is the caret.
     fn at(text: &str) -> (String, usize) {
