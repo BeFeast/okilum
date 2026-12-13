@@ -42,6 +42,10 @@ struct Service {
     binding: Binding,
     calls: Rc<Cell<usize>>,
     status: Rc<Cell<Status>>,
+    status_error: Rc<Cell<bool>>,
+    helper_running: Rc<Cell<Option<bool>>>,
+    helper_running_after_first: Rc<Cell<Option<bool>>>,
+    helper_checks: Rc<Cell<usize>>,
     change_on_second_status: Rc<Cell<bool>>,
     status_calls: Cell<usize>,
     before_register: Option<Box<dyn FnMut()>>,
@@ -53,11 +57,26 @@ struct Service {
 impl RegistrationPort for Service {
     fn status(&mut self, deadline: Instant) -> Result<Status> {
         let _tx = self.store.begin(deadline)?;
+        ensure!(
+            !self.status_error.get(),
+            "fixture native status unavailable"
+        );
         self.status_calls.set(self.status_calls.get() + 1);
         if self.change_on_second_status.get() && self.status_calls.get() == 2 {
             self.status.set(Status::Enabled);
         }
         Ok(self.status.get())
+    }
+    fn helper_running(&mut self, deadline: Instant) -> Result<bool> {
+        let _tx = self.store.begin(deadline)?;
+        let count = self.helper_checks.get() + 1;
+        self.helper_checks.set(count);
+        let state = if count > 1 && self.helper_running_after_first.get().is_some() {
+            self.helper_running_after_first.get()
+        } else {
+            self.helper_running.get()
+        };
+        state.context("fixture helper state uncertain")
     }
     fn register(&mut self, deadline: Instant) -> Result<()> {
         if let Some(other) = &mut self.before_register {
@@ -88,6 +107,10 @@ struct World {
     binding: Binding,
     calls: Rc<Cell<usize>>,
     status: Rc<Cell<Status>>,
+    status_error: Rc<Cell<bool>>,
+    helper_running: Rc<Cell<Option<bool>>>,
+    helper_running_after_first: Rc<Cell<Option<bool>>>,
+    helper_checks: Rc<Cell<usize>>,
     refuse: Rc<Cell<bool>>,
     change: Rc<Cell<bool>>,
     fail: Rc<Cell<bool>>,
@@ -122,6 +145,10 @@ impl World {
             binding,
             calls: Rc::new(Cell::new(0)),
             status: Rc::new(Cell::new(Status::NotRegistered)),
+            status_error: Rc::new(Cell::new(false)),
+            helper_running: Rc::new(Cell::new(Some(false))),
+            helper_running_after_first: Rc::new(Cell::new(None)),
+            helper_checks: Rc::new(Cell::new(0)),
             refuse: Rc::new(Cell::new(false)),
             change: Rc::new(Cell::new(false)),
             fail: Rc::new(Cell::new(false)),
@@ -143,6 +170,10 @@ impl World {
             binding: self.binding.clone(),
             calls: self.calls.clone(),
             status: self.status.clone(),
+            status_error: self.status_error.clone(),
+            helper_running: self.helper_running.clone(),
+            helper_running_after_first: self.helper_running_after_first.clone(),
+            helper_checks: self.helper_checks.clone(),
             status_calls: Cell::new(0),
             before_register: None,
             change_on_second_status: self.change.clone(),
@@ -480,4 +511,268 @@ fn never_registered_agent_reported_not_found_registers_once() {
         1,
         "NotFound must permit the one registration"
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod issue3313 {
+    use super::*;
+    use crate::{
+        daemon::DaemonIdentity,
+        sidecar::macos::connect::{
+            complete_explicit_connect, ConnectBudget, ConnectOutcome, ConnectRegistration, Readback,
+        },
+    };
+
+    struct ConnectAdapter<'a> {
+        guard: Guard,
+        on_wait: Option<Box<dyn FnMut() + 'a>>,
+    }
+    impl ConnectRegistration for ConnectAdapter<'_> {
+        fn register_prepared(&mut self) -> Result<ManagedStatus> {
+            self.guard.register_or_retry_prepared()
+        }
+        fn native_status(&mut self) -> Result<Status> {
+            self.guard.native_status()
+        }
+        fn managed_status(&mut self, deadline: Instant) -> ManagedStatus {
+            self.guard.status_until(deadline)
+        }
+        fn wait(&mut self) {
+            if let Some(cb) = &mut self.on_wait {
+                cb();
+            }
+        }
+    }
+
+    fn fixture_identity(world: &World) -> DaemonIdentity {
+        DaemonIdentity {
+            config_file: world._root.path().join("config.xml"),
+            device_id: world.binding.device_identity.clone(),
+            certificate_hash: "fixture-certificate".into(),
+        }
+    }
+
+    /// (a) Interrupted first Connect left `Phase::Dispatched` without a native
+    /// record (either crash before `register` or failed `register`). With both
+    /// the native record (`NotRegistered` / `NotFound`) and helper verified
+    /// absent, a new Connect retries with the exact same identity and
+    /// generation and reaches `Ready`.
+    #[test]
+    fn dispatched_with_absent_record_and_helper_retries_same_identity() -> Result<()> {
+        for (absent_status, register_failed_first) in [
+            (Status::NotRegistered, false),
+            (Status::NotFound, false),
+            (Status::NotRegistered, true),
+        ] {
+            let world = World::new(true);
+            let original_gen = generation(&world);
+            let original_epoch = world
+                .store
+                .begin(soon())?
+                .current()?
+                .unwrap()
+                .journal_epoch();
+            let original_binding = world.binding.clone();
+
+            if register_failed_first {
+                world.status.set(absent_status);
+                world.fail.set(true);
+                assert!(world.guard().register_or_retry_prepared().is_err());
+                assert_eq!(world.calls.get(), 1);
+                world.fail.set(false);
+            } else {
+                // Crash right after the Dispatched journal commit, before native register.
+                let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+                assert_eq!(world.calls.get(), 0);
+            }
+            assert_eq!(
+                world
+                    .store
+                    .begin(soon())?
+                    .current()?
+                    .unwrap()
+                    .launch_registration()
+                    .unwrap()
+                    .phase(),
+                Phase::Dispatched
+            );
+
+            // Retry Connect: native record is absent and helper is confirmed absent.
+            world.status.set(absent_status);
+            world.helper_running.set(Some(false));
+            world.claim.set(true);
+            let expected_calls = world.calls.get() + 1;
+            let mut adapter = ConnectAdapter {
+                guard: world.guard(),
+                on_wait: None,
+            };
+            let identity = fixture_identity(&world);
+            let budget = ConnectBudget::new(Duration::from_secs(2), Duration::from_secs(2))?;
+            let outcome =
+                complete_explicit_connect(&mut adapter, identity.clone(), budget, |_, _| {
+                    Ok(Readback::Verified)
+                })?;
+            let ConnectOutcome::Ready {
+                config_path,
+                device_id,
+            } = outcome
+            else {
+                panic!("retried Connect must reach Ready");
+            };
+            assert_eq!(config_path, identity.config_file);
+            assert_eq!(device_id, original_binding.device_identity);
+            assert_eq!(world.calls.get(), expected_calls);
+            assert!(
+                world.helper_checks.get() >= 1,
+                "retry must verify helper absence"
+            );
+
+            let final_envelope = world.store.begin(soon())?.current()?.unwrap().clone();
+            assert_eq!(final_envelope.binding(), &original_binding);
+            assert_eq!(final_envelope.journal_epoch(), original_epoch);
+            let launch = final_envelope.launch_registration().unwrap();
+            assert_eq!(launch.generation(), original_gen);
+            assert_eq!(launch.phase(), Phase::Claimed);
+        }
+        Ok(())
+    }
+
+    /// (b) `Dispatched` journal with an existing native record never duplicates
+    /// registration: `RequiresApproval` surfaces the expected system action,
+    /// and `Enabled` continues observing until the helper claims and answers.
+    #[test]
+    fn dispatched_with_existing_native_record_observes_or_shows_approval_without_duplicating(
+    ) -> Result<()> {
+        // Case 1: RequiresApproval -> surfaces ConnectOutcome::RequiresApproval without registering.
+        let world = World::new(true);
+        let original_gen = generation(&world);
+        let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+        let rev_before = world.store.begin(soon())?.current()?.unwrap().revision();
+        world.status.set(Status::RequiresApproval);
+        let mut adapter = ConnectAdapter {
+            guard: world.guard(),
+            on_wait: None,
+        };
+        let identity = fixture_identity(&world);
+        let budget = ConnectBudget::new(Duration::from_secs(2), Duration::from_secs(2))?;
+        let outcome = complete_explicit_connect(&mut adapter, identity.clone(), budget, |_, _| {
+            panic!("approval-pending Connect must not reach REST")
+        })?;
+        assert!(matches!(
+            outcome,
+            ConnectOutcome::RequiresApproval {
+                config_path,
+                device_id
+            } if config_path == identity.config_file && device_id == identity.device_id
+        ));
+        assert_eq!(world.calls.get(), 0, "must not duplicate native register");
+        assert_eq!(generation(&world), original_gen);
+        assert_eq!(
+            world.store.begin(soon())?.current()?.unwrap().revision(),
+            rev_before
+        );
+
+        // Case 2: Enabled -> continues observing until helper claims the same generation.
+        let world = World::new(true);
+        let original_gen = generation(&world);
+        let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+        world.status.set(Status::Enabled);
+        let store = world.store.clone();
+        let binding = world.binding.clone();
+        let live = world.live.clone();
+        let mut claimed_once = false;
+        let mut adapter = ConnectAdapter {
+            guard: world.guard(),
+            on_wait: Some(Box::new(move || {
+                if !claimed_once {
+                    claimed_once = true;
+                    let claimed = store.claim_launch(&binding, soon()).unwrap();
+                    assert_eq!(claimed, original_gen);
+                    *live.borrow_mut() = Some(Scope {
+                        installation: binding.installation,
+                        instance: binding.instance,
+                        generation: claimed,
+                    });
+                }
+            })),
+        };
+        let identity = fixture_identity(&world);
+        let outcome = complete_explicit_connect(&mut adapter, identity.clone(), budget, |_, _| {
+            Ok(Readback::Verified)
+        })?;
+        assert!(matches!(
+            outcome,
+            ConnectOutcome::Ready {
+                config_path,
+                device_id
+            } if config_path == identity.config_file && device_id == identity.device_id
+        ));
+        assert_eq!(world.calls.get(), 0, "must not duplicate native register");
+        assert_eq!(generation(&world), original_gen);
+        Ok(())
+    }
+
+    /// (c) Fail-closed negative controls: whenever native record status or
+    /// helper absence cannot be confirmed, Connect refuses to retry and makes
+    /// zero native register calls.
+    #[test]
+    fn dispatched_retry_fails_closed_when_absence_cannot_be_confirmed() -> Result<()> {
+        // 1. Helper is running despite NotRegistered.
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.status.set(Status::NotRegistered);
+            world.helper_running.set(Some(true));
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        // 2. Helper state check errors (uncertain).
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.status.set(Status::NotRegistered);
+            world.helper_running.set(None);
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        // 3. Native status query errors (uncertain).
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.status_error.set(true);
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        // 4. Helper appears between pre-dispatch check and register call.
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.status.set(Status::NotRegistered);
+            world.helper_running.set(Some(false));
+            world.helper_running_after_first.set(Some(true));
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        // 5. Claimed generation with NotRegistered must NEVER retry from absence.
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.store.claim_launch(&world.binding, soon())?;
+            world.status.set(Status::NotRegistered);
+            world.helper_running.set(Some(false));
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        // 6. Native record appears between initial check and register call.
+        {
+            let world = World::new(true);
+            let _dropped = world.store.dispatch_launch(&world.binding, soon())?;
+            world.status.set(Status::NotRegistered);
+            world.helper_running.set(Some(false));
+            world.change.set(true);
+            assert!(world.guard().register_or_retry_prepared().is_err());
+            assert_eq!(world.calls.get(), 0);
+        }
+        Ok(())
+    }
 }

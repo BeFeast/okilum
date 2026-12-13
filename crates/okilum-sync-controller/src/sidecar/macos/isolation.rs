@@ -284,6 +284,14 @@ impl super::registration::RegistrationPort for NativeLaunchPort {
             },
         )
     }
+    fn helper_running(&mut self, deadline: std::time::Instant) -> Result<bool> {
+        self.profile.verify()?;
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "QA dispatch deadline elapsed"
+        );
+        Ok(self.channel.is_some())
+    }
     fn register(&mut self, deadline: std::time::Instant) -> Result<()> {
         use crate::sidecar::{authority::launch::Phase, store::UnixStore, Intent};
         use std::{

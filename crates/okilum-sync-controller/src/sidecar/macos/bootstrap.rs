@@ -273,7 +273,7 @@ pub(crate) fn managed_transport_identity(state: &Path) -> Result<DaemonIdentity>
 
 impl ConnectRegistration for NativeRegistrationGuard {
     fn register_prepared(&mut self) -> Result<ManagedStatus> {
-        NativeRegistrationGuard::register_prepared(self)
+        NativeRegistrationGuard::register_or_retry_prepared(self)
     }
     fn native_status(&mut self) -> Result<Status> {
         NativeRegistrationGuard::native_status(self)
@@ -884,8 +884,14 @@ fn prepare_launch_ownership(
     managed_launch_reference(state)?;
     if saved
         .launch_registration()
-        .is_some_and(|launch| launch.phase() == Phase::Ready)
+        .is_some_and(|launch| matches!(launch.phase(), Phase::Ready | Phase::Dispatched))
     {
+        ensure!(
+            saved.intent() == crate::sidecar::Intent::Enabled
+                && saved.stop().is_none()
+                && saved.update().is_none(),
+            "native launch has a pending lifecycle operation; retain its existing generation"
+        );
         pin_launch_reference(state, &instance)?;
         return Ok(());
     }
