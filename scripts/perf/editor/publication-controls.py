@@ -42,7 +42,7 @@ def main():
         current = (root / editor).read_text()
         old = (dest / editor).read_text()
         if 'pub(crate) mod work;' not in old:
-            old = old.replace('mod block_context;', 'mod block_context;\n#[cfg(test)]\npub(crate) mod work;')
+            old = old.replace('mod code_comforts;', 'mod code_comforts;\n#[cfg(test)]\npub(crate) mod work;')
         meter = (root / editor.parent / 'reader_editor/work.rs').read_text()
         # Archived main retains its original allocator. Only the accounting
         # scopes/counters are overlaid; it need not depend on head's backend.
@@ -68,7 +68,7 @@ def main():
             if not re.match(r'\s*#\[cfg\(test\)\]\s*let _work = work::scope\(\);', old[boundary:]):
                 old = old[:boundary] + '\n            let _publication_control_work = work::scope();' + old[boundary:]
         if 'static LIVE_PREPARES:' not in old:
-            old = old.replace('mod block_context;', 'thread_local! { static LIVE_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }\nmod block_context;', 1)
+            old = old.replace('mod code_comforts;', 'thread_local! { static LIVE_PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }\nmod code_comforts;', 1)
             marker = '                *entry = (\n                    input,'
             if marker not in old:
                 raise RuntimeError('baseline prepared-cache probe boundary changed')

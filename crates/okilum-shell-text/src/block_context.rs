@@ -10,10 +10,10 @@ use std::{
 };
 
 type Footnotes = std::collections::HashMap<(usize, usize), String>;
-pub(super) type WorkerCache = Arc<Mutex<Vec<Arc<Footnotes>>>>;
+pub type WorkerCache = Arc<Mutex<Vec<Arc<Footnotes>>>>;
 
 #[derive(Clone, Default)]
-pub(super) struct BlockNote {
+pub struct BlockNote {
     text: Option<Text>,
     // All blocks/clones of this immutable revision share one extraction. A new
     // snapshot gets its own cell, including edits that only change definitions.
@@ -23,10 +23,10 @@ pub(super) struct BlockNote {
 
 impl BlockNote {
     #[cfg(test)]
-    pub(super) fn new(text: SharedString) -> Self {
+    fn new(text: SharedString) -> Self {
         Self::initial(text.to_string().into())
     }
-    pub(super) fn initial(text: Text) -> Self {
+    pub fn initial(text: Text) -> Self {
         Self {
             text: Some(text),
             definitions: Default::default(),
@@ -34,12 +34,12 @@ impl BlockNote {
         }
     }
 
-    pub(super) fn pending() -> Self {
+    pub fn pending() -> Self {
         // Pending context is explicitly unresolved. Never resolve a new revision
         // using an old definition, or flatten it while typing/painting.
         Self::default()
     }
-    pub(super) fn prepare(
+    pub fn prepare(
         text: Text,
         blocks: Vec<std::ops::Range<usize>>,
     ) -> (Text, SharedString, Arc<Footnotes>) {
@@ -53,7 +53,7 @@ impl BlockNote {
             .collect();
         (text, definitions, Arc::new(footnotes))
     }
-    pub(super) fn from_prepared(
+    pub fn from_prepared(
         (text, definitions, footnotes): (Text, SharedString, Arc<Footnotes>),
     ) -> Self {
         Self {
@@ -62,11 +62,7 @@ impl BlockNote {
             footnotes: Some(footnotes),
         }
     }
-    pub(super) fn block_footnotes(
-        &self,
-        source: &str,
-        range: std::ops::Range<usize>,
-    ) -> Option<String> {
+    pub fn block_footnotes(&self, source: &str, range: std::ops::Range<usize>) -> Option<String> {
         if !source.contains("[^") && !source.contains("^[") {
             return None;
         }
@@ -76,7 +72,7 @@ impl BlockNote {
         okilum_core::obsidian::block_footnotes(self.text.as_ref()?, range)
     }
 
-    pub(super) fn with_definitions(&self, block: String) -> SharedString {
+    pub fn with_definitions(&self, block: String) -> SharedString {
         // Full, collapsed and shortcut reference links/images all need '['.
         // Check only the rendered block, not the whole note. This deliberately
         // permits false positives (code/escaped brackets), never false negatives.

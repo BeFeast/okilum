@@ -1,5 +1,4 @@
 //! Reader source mode. No Brain enrollment or changes to the reader protocol.
-mod block_context;
 mod block_entry;
 mod code_comforts;
 mod code_operations;
@@ -54,7 +53,6 @@ pub(crate) fn set_edit_code_chrome_for_test(on: bool) {
 
 use super::*;
 use crate::platform::labels::Os;
-use block_context::BlockNote;
 pub(crate) use block_entry::OpenRenderedBlock;
 pub(crate) use external_edit::{OpenBlockExternally, StopBlockExternally};
 use gpui_component::input::clipboard::{ClipboardPasteEvent, ClipboardReadError, PasteMode};
@@ -63,6 +61,7 @@ use gpui_component::input::projection::{
     SourceProjection, SourceSnapshot, SourceStamp,
 };
 use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use okilum_shell_text::block_context::{self, BlockNote};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
 /// The editor «Open block in …» names (#1993).

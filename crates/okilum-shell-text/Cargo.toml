@@ -21,6 +21,7 @@ test-support = []
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-base = { path = "../../vendor/gpui-component/crates/base" }
@@ -50,6 +51,12 @@ unicode-segmentation = "1.12.0"
 unicode-width = "=0.2.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 okilum-write-authority = { path = "../okilum-write-authority", features = ["test-isolation"] }
