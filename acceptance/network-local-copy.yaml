@@ -47,3 +47,15 @@ steps:
       local-working-copy/scenario.md: 1
     vault_file_bytes:
       scenario.md: scenario.md
+  - id: open-without-sync
+    click: [880, 270]
+    wait: 5
+    region: [700, 90, 550, 360]
+    text: This note stays open
+    scratch_paths:
+      contains:
+        home/state/okilum/features.json: '"sync": false'
+      absent: [outside/local-working-copy/.stfolder]
+  - id: local-reader
+    region: [721, 0, 148, 45]
+    text: local-wo

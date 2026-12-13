@@ -41,6 +41,35 @@ fn opener(reader: WeakEntity<Reader>) -> OpenVault {
     Rc::new(move |root, cx| open(&reader, root, cx))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(super) fn open_local_working_copy(
+    root: PathBuf,
+    note: Option<String>,
+    session_directory: Option<PathBuf>,
+    setup_sync: bool,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let existing = reader_open::reader_of(&root, cx)
+        .and_then(|reader| reader.upgrade())
+        .map(|reader| reader.read(cx).reader_window);
+    let handle = if let Some(handle) = existing {
+        handle.update(cx, |_, window, _| window.activate_window())?;
+        handle
+    } else {
+        let opts = Opts {
+            vault: Some(root),
+            note,
+            session_directory,
+            ..Default::default()
+        };
+        reader_open::open_reader_window(opts, None, None, None, cx)?
+    };
+    if setup_sync {
+        handle.update(cx, |_, window, cx| reader_settings::show_sync(window, cx))?;
+    }
+    Ok(())
+}
+
 pub(super) fn show_all(reader: &Reader, window: &mut Window, cx: &mut Context<Reader>) {
     let (directory, current) = source(reader, cx);
     let model = Vaults::load(directory, current, vault_name::stored, vault_name::read, cx);

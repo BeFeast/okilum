@@ -1,0 +1,84 @@
+# Copy explicitly, then disconnect the network vault. Open the copy and
+# cancel Sync setup. The local note is still open and its bytes are retained.
+appearance: light
+features: {sync: false}
+network_vault: true
+rig:
+  floating: [1366, 768]
+  persistent_pointer: true
+note: |
+  # Network notebook
+
+  This note stays open.
+generate:
+  - path: .okilum/link-identity.json
+    kind: text
+    text: '{"version":1,"id":"8ff276c4-21c1-4ea6-a68d-54ebd8ea055a"}'
+snapshot_vault_files: [scenario.md, .okilum/link-identity.json]
+outside_note: |
+  # Existing local file
+ready_text: Network notebook
+region: [300, 90, 800, 540]
+wait_for_vault: 30
+steps:
+  - id: open-destination
+    click_word: Choose
+    click_region: [0, 640, 300, 128]
+    wait: 2
+    region: [365, 46, 560, 320]
+    text: Okilum will create this folder
+  - id: select-local-destination
+    keys: [a]
+    mods: [ctrl]
+    type: '{scratch}/outside/local-working-copy'
+    type_delay_ms: 5
+    wait: 1
+    region: [365, 46, 560, 320]
+    text: Okilum will create this folder
+  - id: review-before-copy
+    keys: [Return]
+    wait: 1
+    region: [365, 46, 560, 320]
+    text_order: [Copy from, Copy to, local-working-copy, Nothing has been copied]
+    outside_files:
+      local-working-copy/scenario.md: 0
+  - id: consent-and-copy
+    click: [838, 246]
+    wait: 2
+    region: [365, 46, 560, 320]
+    text_order: [local-working-copy, Local copy is ready]
+    outside_files:
+      local-working-copy/scenario.md: 1
+      local-working-copy/.okilum/link-identity.json: 1
+    vault_file_bytes:
+      scenario.md: scenario.md
+      .okilum/link-identity.json: .okilum/link-identity.json
+  - id: disconnect-after-copy
+    network_online: false
+    wait: 2
+    region: [365, 46, 560, 320]
+    text: Open and set up Sync
+  - id: opt-in-from-copy
+    click_word: Sync
+    click_region: [365, 46, 560, 320]
+    wait: 3
+    region: [190, 220, 545, 225]
+    text: I already have a pairing link
+  - id: close-sync-setup
+    keys: [Escape]
+    wait: 5
+    text: This note stays open
+    outside_files:
+      local-working-copy/scenario.md: 1
+      local-working-copy/.okilum/link-identity.json: 1
+    scratch_paths:
+      absent: [outside/local-working-copy/.stfolder]
+    outside_paths:
+      contains:
+        local-working-copy/scenario.md: This note stays open.
+        local-working-copy/.okilum/link-identity.json: '{"version":1,"id":"8ff276c4-21c1-4ea6-a68d-54ebd8ea055a"}'
+  - id: local-vault-remains-open
+    region: [0, 0, 1366, 125]
+    # The toolbar truncates long vault names.
+    text: local-working
+    text_absent: Network drive unavailable

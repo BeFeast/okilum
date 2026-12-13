@@ -3,11 +3,12 @@
 
 use super::{check_ignoring_stage, is_local_litter, is_remote, Destination};
 use anyhow::{bail, ensure, Context, Result};
+use okilum_write_authority::FolderIdentity;
 use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicU8, Ordering},
 };
 
@@ -71,9 +72,66 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// The directory published by this copy, and the link identity it carried.
+/// Checking the receipt only needs the local disk.
+#[derive(Clone, Debug)]
+pub struct VerifiedCopy {
+    path: PathBuf,
+    folder: FolderIdentity,
+    link_identity: Option<[u8; 32]>,
+}
+
+impl VerifiedCopy {
+    pub fn verify(&self) -> Result<PathBuf> {
+        self.verify_with_mount_probe(&is_remote)
+    }
+
+    pub fn verify_with_mount_probe(&self, remote: &dyn Fn(&Path) -> bool) -> Result<PathBuf> {
+        ensure!(
+            !remote(&self.path),
+            "The copy is no longer on a local drive."
+        );
+        let directory = PublishDirectory::open(&self.path)
+            .context("Cannot open the local copy. Check that its folder is still available.")?;
+        ensure!(
+            directory.identity()? == self.folder,
+            "This folder is no longer the one Okilum copied."
+        );
+        ensure!(
+            link_identity(&self.path)? == self.link_identity,
+            "The local copy's vault identity changed."
+        );
+        directory.validate(&self.path)?;
+        Ok(self.path.clone())
+    }
+}
+
+fn link_identity(root: &Path) -> Result<Option<[u8; 32]>> {
+    let relative = Path::new(crate::vault_link_identity::FILE);
+    let path = root.join(relative);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(None),
+        Ok(_) => {
+            crate::vault_mutation::validate_directories(root, Path::new(".okilum"), false)?;
+            let file = open_regular(&path)?;
+            let size = file.metadata()?.len();
+            Ok(Some(crate::change_detection::hash_reader(file, size)?))
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).context("Cannot check the copy's vault identity"),
+    }
+}
+
 /// Copy the reviewed paths. Re-check both paths and the destination's vacancy
 /// before staging and again before publishing.
-pub fn create(reviewed: &Destination, progress: &Progress) -> Result<()> {
+pub fn create(reviewed: &Destination, progress: &Progress) -> Result<VerifiedCopy> {
     create_with(reviewed, progress, &is_remote, || {})
 }
 
@@ -83,7 +141,7 @@ pub fn create_with_mount_probe(
     reviewed: &Destination,
     progress: &Progress,
     remote: &dyn Fn(&Path) -> bool,
-) -> Result<()> {
+) -> Result<VerifiedCopy> {
     create_with(reviewed, progress, remote, || {})
 }
 
@@ -109,7 +167,7 @@ fn create_with(
     progress: &Progress,
     remote: &dyn Fn(&Path) -> bool,
     mut after_file: impl FnMut(),
-) -> Result<()> {
+) -> Result<VerifiedCopy> {
     progress.check_cancel()?;
     recheck(reviewed, remote, None)?;
     let source_was_remote = remote(&reviewed.source);
@@ -194,16 +252,26 @@ fn create_with(
             .validate(&reviewed.source)
             .context("The source vault changed or disconnected. Reconnect it, then retry.")?;
         anchor_dir.validate(anchor)?;
+        let verified = VerifiedCopy {
+            path: reviewed.path.clone(),
+            folder: if reviewed.exists {
+                anchor_dir.identity()?
+            } else {
+                PublishDirectory::open(&contents)?.identity()?
+            },
+            link_identity: link_identity(&contents)?,
+        };
         progress.begin_publishing()?;
         if reviewed.exists {
-            publish_into_existing(&contents, &anchor_dir)
+            publish_into_existing(&contents, &anchor_dir)?;
         } else {
             let first = missing.components().next().context("Missing copy folder")?;
             let stage_tree = PublishDirectory::open(&tree)?;
             stage_tree
                 .rename(first.as_os_str(), &anchor_dir)
-                .context("Cannot publish the copy at the destination")
+                .context("Cannot publish the copy at the destination")?;
         }
+        Ok(verified)
     })();
 
     let staging_path = stage.path().to_owned();
@@ -220,7 +288,7 @@ fn create_with(
         Err(error) => {
             let path = crate::vault::display_path(&staging_path);
             match result {
-                Ok(()) => bail!(
+                Ok(_) => bail!(
                     "The copy is ready, but temporary folder {path} could not be removed: {error}"
                 ),
                 Err(copy_error) => {
@@ -315,6 +383,10 @@ impl PublishDirectory {
             .context("The destination folder changed")
     }
 
+    fn identity(&self) -> Result<FolderIdentity> {
+        FolderIdentity::from_file(&self.0.file)
+    }
+
     fn rename(&self, name: &OsStr, destination: &Self) -> Result<()> {
         use rustix::fs::{renameat_with, RenameFlags};
         renameat_with(
@@ -342,6 +414,10 @@ impl PublishDirectory {
     fn validate(&self, path: &Path) -> Result<()> {
         ensure!(self.0.path() == path, "The destination folder changed");
         Ok(())
+    }
+
+    fn identity(&self) -> Result<FolderIdentity> {
+        self.0.folder_identity()
     }
 
     fn rename(&self, name: &OsStr, destination: &Self) -> Result<()> {
@@ -390,6 +466,8 @@ mod tests {
 
     const NOTE: &[u8] = b"# Network note\r\n";
     const ATTACHMENT: &[u8] = &[0, 0xff, 19, 0];
+    const LINK_IDENTITY: &[u8] =
+        br#"{"version":1,"id":"8ff276c4-21c1-4ea6-a68d-54ebd8ea055a","future":true}"#;
 
     impl Fixture {
         fn new() -> Self {
@@ -472,6 +550,46 @@ mod tests {
         assert_eq!(fs::read(target.join(".DS_Store")).unwrap(), b"existing");
         assert_eq!(fs::read(f.source.join(".DS_Store")).unwrap(), b"remote");
         Fixture::assert_no_stage(&target);
+    }
+
+    #[test]
+    fn the_published_copy_verifies_without_the_network_source() {
+        for existing in [false, true] {
+            let f = Fixture::new();
+            let link_identity = Path::new(crate::vault_link_identity::FILE);
+            fs::create_dir(f.source.join(".okilum")).unwrap();
+            fs::write(f.source.join(link_identity), LINK_IDENTITY).unwrap();
+            let target = f.root.join("local");
+            if existing {
+                fs::create_dir(&target).unwrap();
+            }
+            let reviewed = f.reviewed("local");
+            let copy =
+                create_with_mount_probe(&reviewed, &Progress::default(), &local_mount).unwrap();
+            fs::rename(&f.source, f.root.join("offline")).unwrap();
+
+            assert_eq!(copy.verify_with_mount_probe(&local_mount).unwrap(), target);
+            assert_eq!(fs::read(target.join(link_identity)).unwrap(), LINK_IDENTITY);
+            assert!(copy.verify_with_mount_probe(&|_| true).is_err());
+            fs::write(target.join(link_identity), b"changed").unwrap();
+            assert!(copy.verify_with_mount_probe(&local_mount).is_err());
+            fs::write(target.join(link_identity), LINK_IDENTITY).unwrap();
+            fs::rename(&target, f.root.join("original")).unwrap();
+            fs::create_dir_all(target.join(".okilum")).unwrap();
+            fs::write(target.join(link_identity), LINK_IDENTITY).unwrap();
+            assert!(copy.verify_with_mount_probe(&local_mount).is_err());
+        }
+    }
+
+    #[test]
+    fn a_copy_without_link_identity_can_open_offline_without_creating_one() {
+        let f = Fixture::new();
+        let copy =
+            create_with_mount_probe(&f.reviewed("local"), &Progress::default(), &local_mount)
+                .unwrap();
+        fs::rename(&f.source, f.root.join("offline")).unwrap();
+        let target = copy.verify_with_mount_probe(&local_mount).unwrap();
+        assert!(!target.join(".okilum").exists());
     }
 
     #[test]
