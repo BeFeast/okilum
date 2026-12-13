@@ -14,7 +14,7 @@ generate)
     test ! -e "$3/fixture-fired" || exit 3
     /bin/echo fired > "$3/fixture-fired"
     /bin/cat > "$3/config.xml" <<'XML'
-<configuration><folder id="default" path="/must-not-sync"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>isolated-fixture-key</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>
+<configuration><folder id="default" path="~/Sync"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>isolated-fixture-key</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>
 XML
     /bin/echo fixture-certificate > "$3/cert.pem"
     /bin/echo fixture-private-key > "$3/key.pem"
@@ -297,7 +297,7 @@ fn resume_payload_preserves_configured_ports_and_fills_missing_receipt_and_envel
             instance,
             preparation::Stage::IdentityGenerated,
         )?;
-        let _reserved = configure_generated_config(&config.join("config.xml"))?;
+        let _reserved = configure_generated_config(&config.join("config.xml"), None)?;
         preparation::record_stage(
             &state,
             installation,

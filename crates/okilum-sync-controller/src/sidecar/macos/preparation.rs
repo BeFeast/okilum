@@ -176,6 +176,68 @@ fn is_syncthing_generate_temp(name: &str) -> bool {
         .is_some_and(|suffix| suffix.len() == 9 && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
+fn is_generated_default_folder_path(path: &str) -> bool {
+    if path == "~/Sync" {
+        return true;
+    }
+    let candidate = Path::new(path);
+    if let Some(home) = std::env::var_os("HOME") {
+        if candidate == Path::new(&home).join("Sync") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = super::account_home() {
+        if candidate == home.join("Sync") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true only when any `<folder>` elements in `xml` are positively
+/// identified as Syncthing's unconfigured generated default folder (never an
+/// arbitrary user vault path, and never permitted at `Stage::Configured`+).
+pub(crate) fn folders_safe_for_stage(xml: &xmltree::Element, stage: Stage) -> bool {
+    let folders: Vec<&xmltree::Element> = xml
+        .children
+        .iter()
+        .filter_map(|node| match node {
+            xmltree::XMLNode::Element(el) if el.name == "folder" => Some(el),
+            _ => None,
+        })
+        .collect();
+    if folders.is_empty() {
+        return true;
+    }
+    if stage >= Stage::Configured {
+        return false;
+    }
+    if folders.len() != 1 {
+        return false;
+    }
+    let folder = folders[0];
+    let is_default_id = folder.attributes.get("id").map(String::as_str) == Some("default");
+    let is_default_path = folder
+        .attributes
+        .get("path")
+        .map(String::as_str)
+        .is_some_and(is_generated_default_folder_path);
+    let raw_gui_address = xml
+        .get_child("gui")
+        .and_then(|gui| gui.get_child("address"))
+        .and_then(xmltree::Element::get_text)
+        .as_deref()
+        == Some("127.0.0.1:8384");
+    let raw_listen_address = xml
+        .get_child("options")
+        .and_then(|opts| opts.get_child("listenAddress"))
+        .and_then(xmltree::Element::get_text)
+        .as_deref()
+        == Some("default");
+    is_default_id && is_default_path && raw_gui_address && raw_listen_address
+}
+
 fn read_intent(state: &Path) -> Result<Intent> {
     let intent: Intent = serde_json::from_slice(&private::read(&state.join("preparation.json"))?)
         .context("invalid preparation intent")?;
@@ -432,16 +494,9 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
             reason: "generated config.xml is missing required fields".into(),
         });
     }
-    let has_user_folder = xml.children.iter().any(|node| {
-        matches!(
-            node,
-            xmltree::XMLNode::Element(el)
-                if el.name == "folder" && el.attributes.get("id").map(String::as_str) != Some("default")
-        )
-    });
-    if has_user_folder {
+    if !folders_safe_for_stage(&xml, intent.stage) {
         return Ok(ExistingState::RecoveryRequired {
-            reason: "config.xml contains configured vault folders".into(),
+            reason: "config.xml contains configured or unexpected vault folders".into(),
         });
     }
     Ok(ExistingState::Resumable(intent))
@@ -893,7 +948,7 @@ mod tests {
         Ok(())
     }
 
-    const RAW_CONFIG_XML: &str = r#"<configuration><folder id="default" path="/must-not-sync"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>fixture-key</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>"#;
+    const RAW_CONFIG_XML: &str = r#"<configuration><folder id="default" path="~/Sync"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>fixture-key</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>"#;
     const CONFIGURED_XML: &str = r#"<configuration><gui tls="false"><address>127.0.0.1:18384</address><apikey>fixture-key</apikey></gui><options><globalAnnounceEnabled>false</globalAnnounceEnabled><localAnnounceEnabled>true</localAnnounceEnabled><natEnabled>false</natEnabled><relaysEnabled>false</relaysEnabled><startBrowser>false</startBrowser><autoUpgradeIntervalH>0</autoUpgradeIntervalH><urAccepted>-1</urAccepted><crashReportingEnabled>false</crashReportingEnabled><listenAddress>tcp://0.0.0.0:22001</listenAddress></options></configuration>"#;
 
     #[test]
@@ -1196,6 +1251,58 @@ mod tests {
         {
             let lock = PreparationLock::acquire(&user_vault, soon())?;
             assert!(set_aside_incomplete(&user_vault, &lock).is_err());
+        }
+
+        // 7b. Folder named "default" at Stage::Configured (even with intact identity files)
+        // contradicts Stage::Configured because configuration strips all folders -> RecoveryRequired.
+        let default_at_configured = root.join("default-at-configured");
+        assert!(fresh(&default_at_configured, soon(), |installation, instance| {
+            write_generated_identity(
+                &default_at_configured,
+                r#"<configuration><folder id="default" path="/Users/me/Vault"/><gui tls="false"><address>127.0.0.1:18384</address><apikey>k</apikey></gui><options><listenAddress>tcp://0.0.0.0:22001</listenAddress></options></configuration>"#,
+            )?;
+            record_stage(
+                &default_at_configured,
+                installation,
+                instance,
+                Stage::Configured,
+            )?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&default_at_configured)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&default_at_configured, soon())?;
+            assert!(set_aside_incomplete(&default_at_configured, &lock).is_err());
+        }
+
+        // 7c. Folder named "default" pointing at a user vault path even at Stage::IdentityGenerated
+        // must never be stripped or resumed -> RecoveryRequired.
+        let default_user_path_early = root.join("default-user-path-early");
+        assert!(fresh(&default_user_path_early, soon(), |installation, instance| {
+            write_generated_identity(
+                &default_user_path_early,
+                r#"<configuration><folder id="default" path="/Users/me/Vault"/><gui tls="false"><address>127.0.0.1:8384</address><apikey>k</apikey></gui><options><listenAddress>default</listenAddress></options></configuration>"#,
+            )?;
+            record_stage(
+                &default_user_path_early,
+                installation,
+                instance,
+                Stage::IdentityGenerated,
+            )?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&default_user_path_early)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&default_user_path_early, soon())?;
+            assert!(set_aside_incomplete(&default_user_path_early, &lock).is_err());
         }
 
         // 8. Combined negative control: user vault config + missing key.pem -> RecoveryRequired.

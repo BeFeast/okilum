@@ -529,21 +529,23 @@ fn is_configured_lan_xml(xml: &xmltree::Element) -> bool {
             .is_some_and(|addr| addr.port() != 0)
 }
 
-fn configure_generated_config(config_file: &Path) -> Result<Option<(TcpListener, TcpListener)>> {
+fn configure_generated_config(
+    config_file: &Path,
+    stage: Option<preparation::Stage>,
+) -> Result<Option<(TcpListener, TcpListener)>> {
     let mut xml = xmltree::Element::parse(private::read(config_file)?.as_slice())?;
-    let has_user_folder = xml.children.iter().any(|n| {
-        matches!(
-            n,
-            xmltree::XMLNode::Element(e)
-                if e.name == "folder" && e.attributes.get("id").map(String::as_str) != Some("default")
-        )
-    });
-    ensure!(
-        !has_user_folder,
-        "refusing to rewrite configuration with existing vault folders"
-    );
     if is_configured_lan_xml(&xml) {
         return Ok(None);
+    }
+    if let Some(recorded) = stage {
+        ensure!(
+            recorded < preparation::Stage::Configured,
+            "configured config.xml unexpectedly changed or contains folders"
+        );
+        ensure!(
+            preparation::folders_safe_for_stage(&xml, recorded),
+            "refusing to rewrite configuration with existing or unexpected vault folders"
+        );
     }
     // These are newly generated defaults only. No existing config is rewritten.
     xml.children
@@ -662,7 +664,7 @@ fn prepare_payload_with_intent(
     ensure_identity_permissions(&config)?;
     record(preparation::Stage::IdentityGenerated)?;
     let config_file = config.join("config.xml");
-    let reserved = configure_generated_config(&config_file)?;
+    let reserved = configure_generated_config(&config_file, None)?;
     record(preparation::Stage::Configured)?;
     let identity = finalize_identity_and_selection(
         state,
@@ -699,7 +701,7 @@ fn resume_payload(
     ensure_identity_permissions(&config)?;
     record(preparation::Stage::IdentityGenerated)?;
     let config_file = config.join("config.xml");
-    let reserved = configure_generated_config(&config_file)?;
+    let reserved = configure_generated_config(&config_file, Some(intent.stage))?;
     record(preparation::Stage::Configured)?;
     let identity = finalize_identity_and_selection(
         state,
