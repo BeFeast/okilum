@@ -1,6 +1,6 @@
-//! Integration coverage for Find in a mounted Reader.
 use super::view_tests::settle;
 use super::*;
+use ::core::prelude::v1::test;
 use std::sync::atomic::Ordering;
 
 #[gpui::test]

@@ -1,6 +1,6 @@
-//! Integration coverage for Find in a mounted Reader.
 use super::view_tests::settle;
 use super::*;
+use ::core::prelude::v1::test;
 
 #[gpui::test]
 fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut TestAppContext) {
