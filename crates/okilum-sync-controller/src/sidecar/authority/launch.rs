@@ -1,7 +1,10 @@
 //! One-use macOS registration and daemon launch authority. Durable uncertainty
-//! sacrifices availability, never grants another launch. There is deliberately
-//! no retry from absence. Native package upgrades can grant a new generation
-//! only after an authenticated owned-tree Stop and captured kernel exit.
+//! sacrifices availability, never grants another launch. An unconfirmed
+//! `Dispatched` generation may retry native registration with the same
+//! generation and identity only after verifying that both the native service
+//! record and the helper are absent; a `Claimed` generation never retries from
+//! absence and can grant a new generation only after an authenticated
+//! owned-tree Stop and captured kernel exit.
 use super::{Envelope, Intent};
 use crate::sidecar::{
     store::{StateDir, Store},
@@ -325,6 +328,26 @@ impl<D: StateDir> Store<D> {
         // The lock drops before the effect; the launched helper needs it to claim.
         Ok(Dispatch { generation })
     }
+    /// Retry an unconfirmed `Dispatched` registration with the exact same
+    /// generation and binding. Callers must serialize lifecycle mutations and
+    /// verify that both the native service record and the helper are absent
+    /// before and after this commit. Never re-arms a `Claimed` generation.
+    #[cfg(any(unix, test))]
+    pub(crate) fn retry_dispatched_launch(
+        &self,
+        binding: &Binding,
+        deadline: Instant,
+    ) -> Result<Dispatch> {
+        let mut tx = self.begin(deadline)?;
+        let saved = tx
+            .current()?
+            .context("recovery pending: missing launch journal")?;
+        let next = saved.advance_launch(Phase::Dispatched, Phase::Dispatched, binding)?;
+        let generation = next.launch.as_ref().unwrap().generation;
+        tx.commit(next)?;
+        // The lock drops before the effect; the launched helper needs it to claim.
+        Ok(Dispatch { generation })
+    }
     /// The returned generation is usable only by THIS successful call. Reopening
     /// a consumed record after a failed flush does not reconstruct permission.
     pub fn claim_launch(&self, binding: &Binding, deadline: Instant) -> Result<Uuid> {
@@ -488,6 +511,38 @@ mod tests {
                 binding: foreign,
                 token
             })
+            .is_err());
+        Ok(())
+    }
+    #[test]
+    fn retry_dispatched_preserves_generation_and_rejects_ready_claimed_or_disabled() -> Result<()> {
+        let original = claimed();
+        let binding = original.binding.clone();
+        let ready = Envelope::first_with_launch(binding.clone());
+        let gen = ready.launch_registration().unwrap().generation();
+        // Ready cannot use the Dispatched->Dispatched retry transition.
+        assert!(ready
+            .advance_launch(Phase::Dispatched, Phase::Dispatched, &binding)
+            .is_err());
+        let dispatched = ready.advance_launch(Phase::Ready, Phase::Dispatched, &binding)?;
+        let retried = dispatched.advance_launch(Phase::Dispatched, Phase::Dispatched, &binding)?;
+        Envelope::check_successor(&Stored::Current(dispatched.clone()), &retried)?;
+        assert_eq!(retried.binding, dispatched.binding);
+        assert_eq!(retried.journal_epoch, dispatched.journal_epoch);
+        assert_eq!(retried.launch_registration().unwrap().generation(), gen);
+        assert_eq!(
+            retried.launch_registration().unwrap().phase(),
+            Phase::Dispatched
+        );
+        // Disabled Dispatched cannot retry.
+        let disabled = dispatched.set_intent(Intent::Disabled)?;
+        assert!(disabled
+            .advance_launch(Phase::Dispatched, Phase::Dispatched, &binding)
+            .is_err());
+        // Claimed can never retry from absence.
+        let claimed_env = retried.advance_launch(Phase::Dispatched, Phase::Claimed, &binding)?;
+        assert!(claimed_env
+            .advance_launch(Phase::Dispatched, Phase::Dispatched, &binding)
             .is_err());
         Ok(())
     }

@@ -155,6 +155,9 @@ impl super::registration::RegistrationPort for RegistrationService {
         ensure!(Instant::now() < deadline, "registration deadline elapsed");
         service_status(PLIST)
     }
+    fn helper_running(&mut self, deadline: Instant) -> Result<bool> {
+        super::health::account_helper_or_runtime_running(deadline)
+    }
     fn register(&mut self, deadline: Instant) -> Result<()> {
         ensure!(
             okilum_sync::NetworkAccess::current().allowed(),

@@ -284,6 +284,23 @@ impl super::registration::RegistrationPort for NativeLaunchPort {
             },
         )
     }
+    fn helper_running(&mut self, deadline: std::time::Instant) -> Result<bool> {
+        self.profile.verify()?;
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "QA dispatch deadline elapsed"
+        );
+        if self.channel.is_some() {
+            return Ok(true);
+        }
+        // A reopened isolated port starts with `channel: None` even when a
+        // previous Connect spawned a helper that has not yet claimed. Until
+        // helper absence can be independently established, fail closed and
+        // preserve one-use dispatch.
+        anyhow::bail!(
+            "recovery pending: isolated Sync helper absence cannot be independently verified"
+        )
+    }
     fn register(&mut self, deadline: std::time::Instant) -> Result<()> {
         use crate::sidecar::{authority::launch::Phase, store::UnixStore, Intent};
         use std::{
@@ -422,10 +439,15 @@ mod tests {
                 assert!(store.dispatch_launch(&binding, deadline).is_err());
                 let mut reopened = NativeLaunchPort::new(profile.clone());
                 assert_eq!(reopened.status(deadline)?, Status::NotRegistered);
+                // Reopened isolated ports have `channel: None` and cannot
+                // independently prove helper absence, so retry must fail closed.
+                assert!(reopened.helper_running(deadline).is_err());
                 // A disposable child exercises the real port's spawn/channel effect;
                 // signed parent/helper authentication has separate native controls.
                 port.register(deadline)?;
                 assert!(port.channel.is_some());
+                assert!(port.helper_running(deadline)?);
+                assert!(reopened.helper_running(deadline).is_err());
                 assert_eq!(port.status(deadline)?, Status::Enabled);
                 Ok(generation)
             })?;
@@ -436,6 +458,71 @@ mod tests {
         );
         assert!(store.claim_launch(&binding, deadline).is_err());
         assert!(store.dispatch_launch(&binding, deadline).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reopened_isolated_guard_refuses_dispatched_retry_without_spawning_second_helper(
+    ) -> Result<()> {
+        use crate::sidecar::{
+            authority::Envelope,
+            discovery::Discovered,
+            macos::registration::{RegistrationGuard, RegistrationProof},
+            store::UnixStore,
+            Binding,
+        };
+        use std::time::{Duration, Instant};
+
+        struct OkProof;
+        impl RegistrationProof for OkProof {
+            fn verify(&self, _: &Binding, _: Instant) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&self, _: &Binding, _: Instant) -> Result<Discovered> {
+                Ok(Discovered::Absent)
+            }
+        }
+
+        let temporary = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let root = temporary.path().join("qa");
+        private::directory(&root)?;
+        let profile = Profile::prepare(
+            &root,
+            &root.join("home"),
+            &root.join("reader"),
+            &temporary.path().join("account"),
+        )?;
+        private::directory(&profile.state())?;
+        let store = UnixStore::open_existing(&profile.state())?;
+        let binding = Binding {
+            installation: Uuid::new_v4(),
+            instance: Uuid::new_v4(),
+            owner: rustix::process::geteuid().as_raw().to_string(),
+            supervisor: "/usr/bin/true".into(),
+            state_directory: profile.state().to_str().unwrap().into(),
+            device_identity: "fixture-device".into(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        store
+            .begin(deadline)?
+            .commit(Envelope::first_with_launch(binding.clone()))?;
+        let _dispatched = store.dispatch_launch(&binding, deadline)?;
+        let rev_before = store.begin(deadline)?.current()?.unwrap().revision();
+
+        let mut reopened = RegistrationGuard::new(
+            binding,
+            store.clone(),
+            OkProof,
+            NativeLaunchPort::new(profile),
+            Duration::from_secs(5),
+        )?;
+        assert!(reopened.register_or_retry_prepared().is_err());
+        assert_eq!(
+            store.begin(deadline)?.current()?.unwrap().revision(),
+            rev_before,
+            "reopened isolated guard must fail closed without retrying dispatch"
+        );
         Ok(())
     }
 
