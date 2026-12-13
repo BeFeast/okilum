@@ -1854,7 +1854,12 @@ pub(crate) fn uninstall_from_settings(window: &mut gpui::Window, cx: &mut gpui::
                             diagnostic_error!(
                                 "Okilum uninstall cancelled, Sync could not be stopped: {error:#}"
                             );
-                            anyhow::anyhow!(SYNC_STOP_FAILED)
+                            use okilum_sync_controller::sidecar::macos::StopExitUnconfirmed;
+                            if error.is::<StopExitUnconfirmed>() {
+                                anyhow::anyhow!("{StopExitUnconfirmed} Nothing was removed.")
+                            } else {
+                                anyhow::anyhow!(SYNC_STOP_FAILED)
+                            }
                         })?;
                         if let Some(path) = hotkey.as_deref() {
                             okilum_draft_shortcut::unregister_for_uninstall(path)?;

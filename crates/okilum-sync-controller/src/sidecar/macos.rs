@@ -31,6 +31,10 @@ pub mod relocation;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod replaced;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod retirement;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+pub use retirement::StopExitUnconfirmed;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub(crate) mod uninstall;
 pub const PLIST: &str = "com.befeast.okilum.sync.plist";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1369,9 +1369,8 @@ fn perform_with_locations(
         };
         guard.check()?;
         #[cfg(target_os = "macos")]
-        if matches!(operation, Operation::Restart) {
-            health::repair_or_restart(&controller)?;
-        }
+        let stop_finished =
+            matches!(operation, Operation::Restart) && health::repair_or_restart(&controller)?;
         #[cfg(any(target_os = "macos", windows))]
         let operation = route_existing_share(&controller, operation)?;
         #[cfg(any(target_os = "macos", windows))]
@@ -1529,6 +1528,8 @@ fn perform_with_locations(
             }
             Operation::Remove(device) => controller.remove_computer(&device)?,
             Operation::Retention(path, days) => controller.set_history_retention(&path, days)?,
+            #[cfg(target_os = "macos")]
+            Operation::Restart if stop_finished => controller.snapshot()?,
             #[cfg(target_os = "macos")]
             Operation::Restart => controller.refresh()?,
             // Repair already ran. The snapshot is the same read as Settings refresh.
@@ -1697,6 +1698,16 @@ const ARCHIVE_REFUSAL: &str = "This vault is a read-only archive: ";
 const UNVERIFIABLE_REFUSAL: &str =
     "Vault writes are blocked because the lifecycle cannot be verified: ";
 fn user_error(error: &anyhow::Error) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use okilum_sync_controller::sidecar::macos::StopExitUnconfirmed;
+        if error.is::<StopExitUnconfirmed>() {
+            return StopExitUnconfirmed.to_string();
+        }
+        if error.is::<health::PendingStop>() {
+            return health::PendingStop.to_string();
+        }
+    }
     #[cfg(target_os = "linux")]
     if error.is::<legacy::PreviousConnection>() {
         return legacy::MESSAGE.into();

@@ -1,7 +1,6 @@
 use super::*;
 use ::core::prelude::v1::test;
-use fixture::assert_one_row_header;
-use okilum_t3::{chat::Conversation, ServerIdentity};
+use okilum_t3::chat::Conversation;
 
 // Deliberately outside cfg(native_manager): the old Windows MCP fallback must
 // fail this regression instead of silently excluding its entire test module.
@@ -502,6 +501,9 @@ fn rotation_deactivates_the_cached_manager_before_polling_its_replacement(cx: &m
 #[cfg(not(target_os = "macos"))]
 #[gpui::test]
 fn mounted_manager_has_one_compact_header_with_status_menu_and_open(cx: &mut TestAppContext) {
+    use fixture::assert_one_row_header;
+    use okilum_t3::ServerIdentity;
+
     cx.update(crate::test_init);
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
