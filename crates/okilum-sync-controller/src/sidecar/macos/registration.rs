@@ -275,15 +275,8 @@ mod native {
             }
         }
         fn helper_running(&mut self, deadline: Instant) -> Result<bool> {
-            ensure!(Instant::now() < deadline, "registration deadline elapsed");
             match self {
-                Self::Account(_) => {
-                    if super::super::health::account_helper_running()? {
-                        return Ok(true);
-                    }
-                    super::super::inventory::require_fresh(deadline)?;
-                    Ok(false)
-                }
+                Self::Account(port) => port.helper_running(deadline),
                 Self::Isolated(port) => port.helper_running(deadline),
             }
         }
