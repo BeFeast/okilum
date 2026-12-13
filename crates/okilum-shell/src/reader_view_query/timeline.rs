@@ -2,31 +2,8 @@ use super::{
     actions::{ActionRow, DisplayGroup, RowRenderer},
     *,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
-use serde_json::Value;
+pub(super) use okilum_shell_text::reader_view_query_actions::TimelineDate as Date;
 use std::cmp::Reverse;
-
-pub(super) struct Date {
-    instant: NaiveDateTime,
-    label: String,
-}
-
-impl Date {
-    pub(super) fn from_value(value: &Value) -> Option<Self> {
-        let value = value.as_str()?;
-        if let Ok(stamp) = DateTime::parse_from_rfc3339(value) {
-            return Some(Self {
-                instant: stamp.naive_utc(),
-                label: stamp.format("%F\n%T %:z").to_string(),
-            });
-        }
-        let day = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-        Some(Self {
-            instant: day.and_time(NaiveTime::MIN),
-            label: day.to_string(),
-        })
-    }
-}
 
 pub(super) fn sort(rows: &mut [ActionRow]) {
     // Keep the query order for ties and show undated rows at the end of their lane.

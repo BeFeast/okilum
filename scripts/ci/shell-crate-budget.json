@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 206061,
+      "max_lines": 204469,
       "measured": {
-        "lines": 205861,
-        "commit": "Extract image actions, image metadata, move, trash, shortcuts, diagnostics, and workspace profile helpers (Refs #3241)",
+        "lines": 204269,
+        "commit": "Extract view query, file action, code operation, move picker, tree rules, link navigation, and recent clear helpers (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 207670,
-        "reason": "Moved pure image action types/menu/prepare helpers and tests plus image metadata lookup/size helpers and tests to okilum-shell-viewers; moved pure rename/move message, confirmation, and link-review helpers and tests plus shortcut formatting/keycap/filter helpers and tests to okilum-shell-text; moved pure trash wording, path-matching, and foreign-vault notice helpers and tests to okilum-shell-platform; moved pure unreadable-item diagnostics helpers and tests to okilum-shell-kit; moved pure managed-workspace profile/connection-attempt helpers and tests to okilum-shell-brain. On 4a4e65da2, okilum-shell had 207,470 lines. This branch has 205,861 (-1,609), leaving 200 lines of headroom."
+        "lowered_from": 206061,
+        "reason": "Moved pure declarative view query Markdown rendering, graph building/rendering, set-action planning, and row/timeline/thread helpers and tests plus move-picker helpers, agent-rules shim discovery, and ambiguous-link wording helpers and tests to okilum-shell-text; moved pure file-action/deep-link/HEIC/preview-error/metadata helpers and tests plus code-operation validation and language-picker helpers and tests to okilum-shell-viewers; moved pure clear-recents command matching helper and test to okilum-shell-kit. On a3c76e951, okilum-shell had 205,861 lines. This branch has 204,269 (-1,592), leaving 200 lines of headroom."
       },
       "raised": [
         {

@@ -17,11 +17,13 @@ pub mod reader_archive;
 pub mod reader_audio;
 pub mod reader_canvas;
 pub mod reader_code_file;
+pub mod reader_code_operations;
 pub mod reader_delimited;
 pub mod reader_drawing;
 pub mod reader_drawing_edit;
 pub mod reader_file_copy;
 pub mod reader_file_outline;
+pub mod reader_files;
 pub mod reader_find_field;
 pub mod reader_har;
 pub mod reader_html;
@@ -163,36 +165,6 @@ pub(crate) mod reader_toast {
         cx: &mut gpui::App,
     ) {
         crate::hooks::toast_duckdb_error(message, window, cx);
-    }
-}
-
-pub(crate) mod reader_files {
-    use gpui::{App, ImageSource, Window};
-    use std::path::{Path, PathBuf};
-
-    #[derive(Clone, Copy)]
-    pub(crate) enum FileAction {
-        Open,
-    }
-
-    pub(crate) fn checked_path(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-        crate::checked_path(root, rel)
-    }
-
-    pub(crate) fn run(
-        action: FileAction,
-        root: &Path,
-        rel: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        match action {
-            FileAction::Open => crate::hooks::open_file(root, rel, window, cx),
-        }
-    }
-
-    pub(crate) fn image_source(path: PathBuf, cx: &App) -> ImageSource {
-        crate::hooks::image_source(path, cx)
     }
 }
 

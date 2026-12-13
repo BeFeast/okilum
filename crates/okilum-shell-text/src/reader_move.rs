@@ -129,6 +129,39 @@ pub fn needs_move_confirmation(preview: &Preview) -> bool {
     preview.link.is_some() || (preview.directory.is_none() && preview.affected_paths().len() > 20)
 }
 
+pub fn folder_label(path: &str) -> String {
+    if path.is_empty() {
+        "Vault root".into()
+    } else {
+        path.replace('/', " › ")
+    }
+}
+
+pub fn valid_destination(from: &str, folder: &str) -> bool {
+    !from.is_empty()
+        && !Path::new(folder).starts_with(from)
+        && Path::new(from).parent().unwrap_or(Path::new("")) != Path::new(folder)
+}
+
+pub fn move_error(error: &anyhow::Error) -> &'static str {
+    let text = format!("{error:#}");
+    if let Some(message) = okilum_shell_kit::reader_diagnostics::cloud_file_operation_notice(&text)
+    {
+        return message;
+    }
+    if text.contains("exist") || text.contains("occupied") {
+        "This folder already contains that name."
+    } else if text.contains("read-only") {
+        "This vault is read-only."
+    } else if text.contains("unsaved") || text.contains("draft") {
+        "Save or recover unsaved edits first."
+    } else if text.contains("operation") {
+        "Finish the current operation first."
+    } else {
+        "Cannot move this item here. Choose another folder or try again."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +291,15 @@ mod tests {
         assert!(source.contains(&"Folder › Section 0 › _index".to_owned()));
         let unique: std::collections::BTreeSet<_> = lines.iter().collect();
         assert_eq!(unique.len(), lines.len());
+    }
+
+    #[test]
+    fn destinations_exclude_self_descendants_and_current_parent() {
+        assert!(!valid_destination("Source", "Source"));
+        assert!(!valid_destination("Source", "Source/Child"));
+        assert!(!valid_destination("Source/Note.md", "Source"));
+        assert!(!valid_destination("Note.md", ""));
+        assert!(valid_destination("Source", "Source archive"));
+        assert!(valid_destination("Source/Note.md", ""));
     }
 }
