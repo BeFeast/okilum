@@ -163,8 +163,6 @@ mod vault_name;
 mod version_info;
 use reader_link_navigation::handle_link;
 #[cfg(test)]
-mod input_navigation_tests;
-#[cfg(test)]
 mod reader_agent_imports_tests;
 #[cfg(test)]
 mod reader_agent_language_tests;
@@ -1809,9 +1807,6 @@ pub fn run() {
         }
     });
 }
-
-#[cfg(test)]
-mod hidden_files_shortcut_tests;
 
 #[cfg(test)]
 mod document_link_landing_tests;

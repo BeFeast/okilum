@@ -1,3 +1,5 @@
+//! Pure view-query projection index loading and incremental updates extracted
+//! from `okilum-shell::reader_view_query::index` (epic #3241).
 use anyhow::Context as _;
 use okilum_core::{
     records::{area_home, FieldSchema, Projection},
@@ -6,16 +8,16 @@ use okilum_core::{
 };
 use std::sync::Arc;
 
-pub(crate) type Index = Arc<Published>;
+pub type Index = Arc<Published>;
 
 #[derive(Clone)]
-pub(crate) struct Published {
+pub struct Published {
     pub projection: Result<Arc<Projection>, String>,
     home_fallback: Option<Arc<Projection>>,
 }
 
 impl Published {
-    pub(super) fn home_projection(&self) -> Result<&Projection, &str> {
+    pub fn home_projection(&self) -> Result<&Projection, &str> {
         self.projection
             .as_deref()
             .or_else(|error| self.home_fallback.as_deref().ok_or(error.as_str()))
@@ -23,7 +25,7 @@ impl Published {
 }
 
 /// The same accepted Markdown source bank used by the Reader and Now.
-pub(crate) fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
+pub fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
     let projection = FieldSchema::load_with_folders(&vault.root, vault.folders())
         .context("Could not load the view field contract in @Schema")
         .map(|schema| Arc::new(Projection::from_snapshot(Arc::new(schema), snapshot)))
@@ -38,7 +40,7 @@ pub(crate) fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
     })
 }
 
-pub(crate) fn update(
+pub fn update(
     previous: Option<Index>,
     vault: &Vault,
     snapshot: &Snapshot,

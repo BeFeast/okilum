@@ -51,6 +51,7 @@ pub mod reader_recent_order;
 pub mod reader_recent_selection;
 pub mod reader_recent_vaults;
 pub mod reader_recovery_rows;
+pub mod reader_right_panel;
 pub mod reader_sidebar;
 pub mod reader_startup_saved_target;
 pub mod reader_sync_help;
@@ -69,6 +70,8 @@ pub mod vault_name;
 pub mod vault_switcher;
 pub mod window_state;
 
+#[cfg(test)]
+mod hidden_files_shortcut_tests;
 #[cfg(test)]
 mod issue1669_test_teardown_tests;
 #[cfg(any(test, feature = "test-support"))]
