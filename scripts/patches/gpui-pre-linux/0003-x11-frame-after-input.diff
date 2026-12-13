@@ -25,7 +25,7 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
              for event in events.into_iter() {
                  let mut state = self.0.borrow_mut();
                  if !state.has_xim() {
-@@ -722,9 +725,55 @@
+@@ -722,9 +725,69 @@
                  }
              }
          }
@@ -60,9 +60,12 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
 +                };
 +                let now = Instant::now();
 +                let last_present_finished = window.window.state.borrow().last_present_finished;
-+                if input_frame_deadline.is_some_and(|deadline| now < deadline)
-+                    || last_present_finished.is_some_and(|last| now - last < *refresh_rate)
-+                {
++                if Self::should_defer_input_frame(
++                    now,
++                    *input_frame_deadline,
++                    last_present_finished,
++                    *refresh_rate,
++                ) {
 +                    continue;
 +                }
 +                // This frame takes the place of the upcoming timer frame.
@@ -78,10 +81,21 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
 +        }
 +    }
 +
++    fn should_defer_input_frame(
++        now: Instant,
++        input_frame_deadline: Option<Instant>,
++        last_present_finished: Option<Instant>,
++        refresh_rate: Duration,
++    ) -> bool {
++        input_frame_deadline.is_some_and(|deadline| now < deadline)
++            || last_present_finished
++                .is_some_and(|last| now.saturating_duration_since(last) < refresh_rate)
++    }
++
      pub fn enable_ime(&self) {
          let mut state = self.0.borrow_mut();
          if !state.has_xim() {
-@@ -1902,6 +1951,7 @@
+@@ -1902,6 +1965,7 @@
                  Some(RefreshState::PeriodicRefresh {
                      refresh_rate,
                      event_loop_token,
@@ -89,7 +103,7 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
                  }),
              ) => {
                  self.loop_handle.remove(event_loop_token);
-@@ -1915,6 +1965,7 @@
+@@ -1915,6 +1979,7 @@
                  window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                      refresh_rate,
                      event_loop_token,
@@ -97,7 +111,7 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
                  });
              }
              (true, None) => {
-@@ -1961,6 +2012,7 @@
+@@ -1961,6 +2026,7 @@
                  window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
                      refresh_rate,
                      event_loop_token,
@@ -105,7 +119,7 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
                  });
              }
          }
-@@ -1979,6 +2031,21 @@
+@@ -1979,6 +2045,21 @@
                          let mut state = client.0.borrow_mut();
                          let xcb_connection = state.xcb_connection.clone();
                          if let Some(window) = state.windows.get_mut(&x_window) {
@@ -127,6 +141,43 @@ diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
                              let force_render = std::mem::take(
                                  &mut window.window.state.borrow_mut().force_render_after_recovery,
                              );
+@@ -3111,4 +3192,36 @@
+         // Assert pressing space while on the Czech layout still types a space.
+         assert_eq!(key_event_state.key_get_utf8(space), " ");
+     }
++
++    #[test]
++    fn should_defer_input_frame_handles_backward_clock_step() {
++        let now = Instant::now();
++        let refresh_rate = Duration::from_millis(16);
++
++        // A backward clock step (last_present_finished > now) saturates to zero and defers.
++        assert!(X11Client::should_defer_input_frame(
++            now,
++            None,
++            Some(now + Duration::from_millis(5)),
++            refresh_rate,
++        ));
++        assert!(X11Client::should_defer_input_frame(
++            now + Duration::from_millis(5),
++            None,
++            Some(now),
++            refresh_rate,
++        ));
++        assert!(!X11Client::should_defer_input_frame(
++            now + refresh_rate,
++            None,
++            Some(now),
++            refresh_rate,
++        ));
++        assert!(X11Client::should_defer_input_frame(
++            now,
++            Some(now + refresh_rate),
++            None,
++            refresh_rate,
++        ));
++    }
+ }
 diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
