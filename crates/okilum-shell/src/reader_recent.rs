@@ -2,8 +2,6 @@
 use super::*;
 
 pub(super) mod gallery;
-mod thumb_code;
-mod thumb_markdown;
 
 use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
 use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
@@ -218,18 +216,6 @@ mod lifecycle {
             _ => false,
         }
     }
-    pub(super) fn columns(viewport: f32) -> usize {
-        (((viewport.min(800.) - 32. + 12.) / 252.).floor() as usize).max(1)
-    }
-    pub(super) fn step(key: &str, columns: usize) -> Option<isize> {
-        match key {
-            "left" => Some(-1),
-            "right" => Some(1),
-            "up" => Some(-(columns.max(1) as isize)),
-            "down" => Some(columns.max(1) as isize),
-            _ => None,
-        }
-    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -242,14 +228,6 @@ mod lifecycle {
             assert!(!same_inventory(Some(&first), Some(&accepted)));
             assert!(!same_inventory(Some(&first), None));
             assert!(same_inventory::<Vec<&str>>(None, None));
-        }
-        #[test]
-        fn arrows_follow_actual_gallery_columns_without_capturing_text() {
-            assert_eq!((columns(1600.), columns(600.), columns(300.)), (3, 2, 1));
-            assert_eq!(step("down", columns(600.)), Some(2));
-            assert_eq!(step("up", columns(300.)), Some(-1));
-            assert_eq!(step("left", 3), Some(-1));
-            assert_eq!(step("a", 3), None);
         }
     }
 }
@@ -771,11 +749,11 @@ impl Reader {
                             return;
                         };
                         let columns = if reader_ui_state::recent_previews(cx) {
-                            lifecycle::columns(f32::from(window.viewport_size().width))
+                            gallery::columns(f32::from(window.viewport_size().width))
                         } else {
                             1
                         };
-                        if let Some(delta) = lifecycle::step(key, columns) {
+                        if let Some(delta) = gallery::arrow_delta(key, columns) {
                             view.update(cx, |view, cx| view.step(delta, cx));
                             cx.stop_propagation();
                         } else if key == "enter" {

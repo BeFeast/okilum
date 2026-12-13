@@ -385,6 +385,9 @@ pub(crate) fn test_init(cx: &mut App) {
     okilum_shell_viewers::hooks::install(
         okilum_shell_viewers::hooks::ViewerHooks {
             code_font: crate::reader_fonts::code,
+            text_style: crate::reader_fonts::text_style,
+            vault_name: crate::vault_name::shown,
+            home_directory: crate::reader_untitled::home,
             note_font: crate::reader_fonts::note,
             toast_error: |message, window, cx| crate::reader_toast::error(message, window, cx),
             toast_transient: |message, window, cx| {

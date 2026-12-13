@@ -29,6 +29,7 @@ pub mod reader_pdf;
 pub mod reader_pin_row;
 pub mod reader_plain_text;
 pub mod reader_read_menu;
+pub mod reader_recent_gallery;
 pub mod reader_segmented;
 pub mod reader_split;
 pub mod reader_status_line;
@@ -123,6 +124,10 @@ pub(crate) mod reader_editor {
 }
 
 pub(crate) mod reader_fonts {
+    pub(crate) fn text_style(cx: &gpui::App) -> gpui_component::text::TextViewStyle {
+        crate::hooks::text_style(cx)
+    }
+
     pub(crate) fn code(cx: &gpui::App) -> gpui::SharedString {
         crate::hooks::code_font(cx)
     }
@@ -189,6 +194,12 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
     okilum_shell_kit::test_support::init(cx);
     hooks::install(
         hooks::ViewerHooks {
+            text_style: |cx| {
+                use gpui_component::ActiveTheme as _;
+                reader_text_style(cx.theme())
+            },
+            vault_name: |root, _| root.display().to_string(),
+            home_directory: || None,
             code_font: |_| gpui::SharedString::from("monospace"),
             note_font: |_| gpui::SharedString::from("sans-serif"),
             toast_error: |_, _, _| {},

@@ -22,6 +22,9 @@ pub type StartThumbnailFn = fn(&Path) -> anyhow::Result<Box<dyn ThumbnailRequest
 
 pub struct ViewerHooks {
     pub code_font: CodeFontFn,
+    pub text_style: fn(&App) -> gpui_component::text::TextViewStyle,
+    pub vault_name: fn(&Path, &App) -> String,
+    pub home_directory: fn() -> Option<PathBuf>,
     pub note_font: NoteFontFn,
     pub toast_error: ToastErrorFn,
     pub toast_transient: ToastTransientFn,
@@ -36,6 +39,18 @@ impl Global for ViewerHooks {}
 /// Register app-level hooks once at startup (and in `test_init`).
 pub fn install(hooks: ViewerHooks, cx: &mut App) {
     cx.set_global(hooks);
+}
+
+pub(crate) fn text_style(cx: &App) -> gpui_component::text::TextViewStyle {
+    (cx.global::<ViewerHooks>().text_style)(cx)
+}
+
+pub(crate) fn vault_name(root: &Path, cx: &App) -> String {
+    (cx.global::<ViewerHooks>().vault_name)(root, cx)
+}
+
+pub(crate) fn home_directory(cx: &App) -> Option<PathBuf> {
+    (cx.global::<ViewerHooks>().home_directory)()
 }
 
 pub(crate) fn code_font(cx: &App) -> SharedString {
