@@ -25,9 +25,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 FRAMEWORK = ROOT / 'vendor/sparkle'
-# #3769 fixture commits: one the installed Sprint build contains, one it does not.
-OLDER_SOURCE = 'cfcebacb' + '0' * 32
-NEWER_SOURCE = '974b7217' + '8' * 32
 
 
 def remove_case(case, *, timeout=10, remove=shutil.rmtree,
@@ -258,6 +255,9 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
         cases += [(production_config_scenario, 'explicit-suite')]
         cases += [(name, defaults) for name in ordinary_scenarios
                   for defaults in ('standard-main', 'explicit-suite')]
+        # #3769 fixture commits: one the installed Sprint build contains, one it does not.
+        OLDER_SOURCE = 'cfcebacb' + '0' * 32
+        NEWER_SOURCE = '974b7217' + '8' * 32
         requested = os.environ.get('SPARKLE_SCENARIOS')
         if requested:
             selected = set(requested.split(','))

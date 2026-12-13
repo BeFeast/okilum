@@ -1,5 +1,6 @@
 """Check the actual shipping template and Sprint's plist transformation."""
 from pathlib import Path
+import os
 import plistlib
 import subprocess
 import tempfile
@@ -58,8 +59,10 @@ class DocumentTypesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
             (stage / 'Contents').mkdir()
+            older = ['a' * 40, 'b' * 40]
             subprocess.run(['python3', '-', str(stage), 'test-source', '28469'], input=program,
-                           text=True, cwd=ROOT, check=True)
+                           text=True, cwd=ROOT, check=True,
+                           env={**os.environ, 'OKILUM_SOURCE_ANCESTORS': '\n'.join(older)})
             info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
         self.assert_drop_types(info, 'Alternate')
         self.assert_folder_service(info, 'Okilum')
@@ -68,6 +71,8 @@ class DocumentTypesTests(unittest.TestCase):
         # The build number comes from the update feed at build time (#2589), not a constant.
         self.assertEqual(info['CFBundleVersion'], '28469')
         self.assertEqual(info['CFBundleShortVersionString'], '0.1.28469')
+        # #3769: the updater refuses a higher-numbered beta of these commits.
+        self.assertEqual(info['OkilumSourceAncestors'], older)
 
 
 if __name__ == '__main__':

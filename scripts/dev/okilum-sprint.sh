@@ -918,10 +918,10 @@ python3 scripts/pdfium-setup.py mac-arm64 "$bundle_stage/Contents/Frameworks" "$
 codesign --force --options runtime --sign "$SPRINT_IDENTITY" "$bundle_stage/Contents/Frameworks/libpdfium.dylib"
 # Reuse the canonical bundle/Info.plist template from build-macos-ci.sh.
 ancestors=$(python3 "$reporter" --source-ancestors "$sha")
-python3 - "$bundle_stage" "$sha" "$build" "$ancestors" <<'PY'
-import pathlib, plistlib, sys
+OKILUM_SOURCE_ANCESTORS="$ancestors" python3 - "$bundle_stage" "$sha" "$build" <<'PY'
+import os, pathlib, plistlib, sys
 stage, sha, build = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-ancestors = sys.argv[4].split()
+ancestors = os.environ.get('OKILUM_SOURCE_ANCESTORS', '').split()
 source = pathlib.Path('scripts/build-macos-ci.sh').read_text()
 template = source.split('cat >"$APP/Contents/Info.plist" <<PLIST\n', 1)[1].split('\nPLIST\n', 1)[0]
 for key, value in {'BUNDLE_ID':'com.befeast.okilum', 'DISPLAY_VERSION':'0.1.' + build,
