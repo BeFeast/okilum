@@ -12,6 +12,7 @@ mod diagnostic_io;
 
 pub mod contents_tree;
 pub mod hooks;
+pub mod outline_parser;
 pub mod reader_archive;
 pub mod reader_audio;
 pub mod reader_canvas;

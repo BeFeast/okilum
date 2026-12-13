@@ -6,14 +6,14 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
-pub(super) const MAX_BYTES: usize = 256 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 1000;
 const MAX_NODES: usize = 50_000;
 const MAX_DEPTH: usize = 64;
 const BUDGET: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
-pub(super) struct Entry {
+pub struct Entry {
     pub label: String,
     pub line: usize,
     pub parent: Option<usize>,
@@ -22,26 +22,22 @@ pub(super) struct Entry {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Outline {
+pub struct Outline {
     pub entries: Vec<Entry>,
 }
 
-pub(super) fn supported(language: &str) -> bool {
+pub fn supported(language: &str) -> bool {
     matches!(language, "yaml" | "json" | "toml" | "rust" | "python")
 }
 
 /// No unbounded reads, custom parser, error UI or dependency on a theme/App.
 /// An incomplete syntax tree can still contribute correctly located entries.
-pub(super) fn parse(language: &str, source: &str) -> Outline {
+pub fn parse(language: &str, source: &str) -> Outline {
     parse_with_clock(language, source, Instant::now)
 }
 
 // Tests control elapsed time without disabling either production bound.
-pub(super) fn parse_with_clock(
-    language: &str,
-    source: &str,
-    mut now: impl FnMut() -> Instant,
-) -> Outline {
+fn parse_with_clock(language: &str, source: &str, mut now: impl FnMut() -> Instant) -> Outline {
     if !supported(language) || source.len() > MAX_BYTES {
         return Outline::default();
     }
@@ -218,3 +214,6 @@ impl Outline {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,11 @@ pub use structure::Structure;
 use view::copy_text_node;
 pub use view::{bind_keys, Availability, View};
 
+#[cfg(test)]
+mod fold_all_scroll_tests;
+#[cfg(test)]
+mod view_tests;
+
 /// Bounded preview loading. JSON editing shares the 64 MiB source-tool budget
 /// (#2804); other code formats keep the smaller UI editing cap.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;

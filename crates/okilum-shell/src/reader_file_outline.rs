@@ -9,9 +9,8 @@ use std::{
 };
 #[path = "reader_file_outline/edit.rs"]
 mod edit;
-#[path = "reader_file_outline/parse.rs"]
-mod parse;
 pub(crate) use okilum_shell_viewers::contents_tree as tree;
+use okilum_shell_viewers::outline_parser as parse;
 
 /// Release a whole tree (or its rows) on a worker: dropping one walks every
 /// node, which is file-sized work the UI thread must not do (#2814).

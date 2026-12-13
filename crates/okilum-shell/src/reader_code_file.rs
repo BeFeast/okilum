@@ -18,8 +18,6 @@ mod find_review_tests;
 #[cfg(test)]
 mod find_tests;
 #[cfg(test)]
-mod fold_all_scroll_tests;
-#[cfg(test)]
 mod loading_tests;
 #[cfg(feature = "data-view-native-harness")]
 pub(crate) mod native_harness;
