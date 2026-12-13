@@ -7,14 +7,14 @@
 //! Applying them reproduces the result byte for byte; Undo restores the
 //! original byte for byte; bytes between edits are never rewritten.
 
-use super::model;
+use okilum_core::code_operations as model;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Each edit is one native replacement with its own wrap/highlight update, so
 /// a long list costs more than one large replacement. Neighbouring edits are
 /// merged until at most this many remain.
-pub(super) const MAX_EDITS: usize = 32;
+const MAX_EDITS: usize = 32;
 /// The line diff is a refinement; on a pathological input the worker stops
 /// refining at this deadline and keeps the (still exact) coarser edits.
 const DIFF_DEADLINE: Duration = Duration::from_millis(150);
@@ -26,7 +26,7 @@ const MAX_DIFF_WORK: usize = 1 << 30;
 
 /// Exact replacements of `old` (ranges of `old`, sorted, disjoint) whose
 /// application yields `new`. `None` only on cancellation.
-pub(super) fn source_edits(
+pub fn source_edits(
     old: &str,
     new: &str,
     control: &model::Control,
@@ -163,7 +163,7 @@ fn coalesce(
 }
 
 /// `edits` of `old` as one replacement of the span they cover.
-pub(super) fn merged(old: &str, edits: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+pub fn merged(old: &str, edits: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
     if edits.len() < 2 {
         return edits;
     }
@@ -180,7 +180,7 @@ pub(super) fn merged(old: &str, edits: Vec<(Range<usize>, String)>) -> Vec<(Rang
 
 /// A source offset of the original text carried through `edits`: before an
 /// edit it stays, inside one it moves to that edit's start, after it shifts.
-pub(super) fn map_offset(edits: &[(Range<usize>, String)], offset: usize) -> usize {
+pub fn map_offset(edits: &[(Range<usize>, String)], offset: usize) -> usize {
     let mut delta = 0isize;
     for (range, text) in edits {
         if offset < range.start || (offset == range.start && range.is_empty()) {
@@ -195,7 +195,7 @@ pub(super) fn map_offset(edits: &[(Range<usize>, String)], offset: usize) -> usi
 }
 
 #[cfg(test)]
-pub(super) fn apply(old: &str, edits: &[(Range<usize>, String)]) -> String {
+fn apply(old: &str, edits: &[(Range<usize>, String)]) -> String {
     let mut out = String::with_capacity(old.len());
     let mut at = 0;
     for (range, text) in edits {

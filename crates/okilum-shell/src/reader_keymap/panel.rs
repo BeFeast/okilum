@@ -1,4 +1,8 @@
 use super::*;
+use keymap::{
+    adopt, conflicts, context, ensure_rows, global_context, key_label, normalize_key, put, read,
+    save, set_recording, target_args, Document, Keymap, Override, Row,
+};
 
 struct Pending {
     owner: WindowId,
@@ -210,12 +214,12 @@ impl KeyboardSettings {
                 return;
             }
         }
-        if let Err(error) = compile(&document, &state.defaults, cx) {
+        if let Err(error) = state.validate(&document, cx) {
             self.error = Some(error.to_string());
             cx.notify();
             return;
         }
-        let expected = state.seen.clone();
+        let expected = state.seen().clone();
         self.saving = true;
         self.error = None;
         self.status = None;

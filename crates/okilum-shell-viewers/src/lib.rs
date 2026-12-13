@@ -10,6 +10,7 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+pub mod contents_tree;
 pub mod hooks;
 pub mod reader_archive;
 pub mod reader_audio;

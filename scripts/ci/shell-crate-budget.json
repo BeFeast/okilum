@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 233468,
+      "max_lines": 231761,
       "measured": {
-        "lines": 233268,
-        "commit": "Extract shell probes and inline completion (Refs #3241)",
+        "lines": 231561,
+        "commit": "Extract keymap and source view helpers (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 235101,
-        "reason": "Moved the headless vault/search CLI and the large-note performance probe into okilum-shell-kit, and the inline completion providers into okilum-shell-editor. The GUI launch parser test stays with the parser. Main 44b07ff07 measured 234,901 lines; this branch measures 233,268 (-1,633). The limit leaves 200 lines of headroom."
+        "lowered_from": 233468,
+        "reason": "Moved the keymap engine into okilum-shell-platform, Contents tree into okilum-shell-viewers, and source edit calculation into okilum-shell-editor. Main 206f7b5a5 measured 233,268 lines; this branch measures 231,561 (-1,707). The limit leaves 200 lines of headroom."
       },
       "raised": [
         {

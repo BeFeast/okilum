@@ -2,9 +2,9 @@
 //! gain write authority; every accepted edit uses the normal source Undo/save.
 use super::*;
 pub(super) mod file_chrome;
-mod source_edits;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use okilum_core::code_operations as model;
+use okilum_shell_editor::reader_editor::source_edits;
 use std::{
     ops::Range,
     time::{Duration, Instant},
