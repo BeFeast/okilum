@@ -80,6 +80,11 @@ pub fn connect_current_app(
         "Connect requires its signed installed app"
     );
     let state = super::active_state_directory()?;
+    let parent = state.parent().context("state parent missing")?;
+    private::directory(parent)?;
+    // Serialize classification, set-aside, preparation/resume, and Envelope
+    // publication under one lock outside the movable state root (#3314).
+    let prep_lock = preparation::PreparationLock::acquire(&state, deadline)?;
     let (binding, identity) = match preparation::inspect(&state)? {
         preparation::ExistingState::HasJournal => {
             // No inference from a missing endpoint, config, or interrupted intent.
@@ -100,11 +105,11 @@ pub fn connect_current_app(
             (binding, saved.identity)
         }
         preparation::ExistingState::Absent => {
-            prepare_fresh(&state, app, executable, &policy, deadline)?
+            prepare_fresh(&state, app, executable, &policy, deadline, &prep_lock)?
         }
-        preparation::ExistingState::Resumable(intent) => {
-            resume_incomplete(&state, &intent, app, executable, &policy, deadline)?
-        }
+        preparation::ExistingState::Resumable(intent) => resume_incomplete(
+            &state, &intent, app, executable, &policy, deadline, &prep_lock,
+        )?,
         preparation::ExistingState::UnrecoverableNotStarted { .. } => {
             // A provably not-started, unrecoverable preparation can be kept
             // aside for diagnosis and prepared from scratch (#2589, #3314).
@@ -113,13 +118,14 @@ pub fn connect_current_app(
                 "recovery pending: incomplete isolated preparation"
             );
             require_fresh_scope(deadline)?;
-            preparation::set_aside_incomplete(&state)?;
-            prepare_fresh(&state, app, executable, &policy, deadline)?
+            preparation::set_aside_incomplete(&state, &prep_lock)?;
+            prepare_fresh(&state, app, executable, &policy, deadline, &prep_lock)?
         }
         preparation::ExistingState::RecoveryRequired { reason } => {
             anyhow::bail!("recovery pending: {reason}");
         }
     };
+    drop(prep_lock);
     let store = UnixStore::open_existing(&state)?;
     let selection = store
         .read_selection(deadline)?
@@ -255,6 +261,7 @@ fn prepare_fresh(
     executable: &str,
     policy: &SigningPolicy,
     deadline: Instant,
+    prep_lock: &preparation::PreparationLock,
 ) -> Result<(Binding, DaemonIdentity)> {
     require_fresh_scope(deadline)?;
     // Independent package verification precedes identity generation: no fake Binding.
@@ -269,30 +276,31 @@ fn prepare_fresh(
     let parent = state.parent().context("state parent missing")?;
     private::directory(parent)?;
     let mut identity = None;
-    let binding = preparation::fresh(state, deadline, |installation, instance| {
-        let prepared = prepare_payload_with_intent(
-            state,
-            &source,
-            &digest,
-            &provenance,
-            deadline,
-            Some((installation, instance)),
-        )?;
-        let binding = bind_prepared_bundle(
-            state,
-            app,
-            executable,
-            policy,
-            installation,
-            instance,
-            &prepared,
-            &digest,
-            &provenance,
-            deadline,
-        )?;
-        identity = Some(prepared);
-        Ok(binding)
-    })?;
+    let binding =
+        preparation::fresh_with_lock(state, deadline, prep_lock, |installation, instance| {
+            let prepared = prepare_payload_with_intent(
+                state,
+                &source,
+                &digest,
+                &provenance,
+                deadline,
+                Some((installation, instance)),
+            )?;
+            let binding = bind_prepared_bundle(
+                state,
+                app,
+                executable,
+                policy,
+                installation,
+                instance,
+                &prepared,
+                &digest,
+                &provenance,
+                deadline,
+            )?;
+            identity = Some(prepared);
+            Ok(binding)
+        })?;
     Ok((binding, identity.context("prepared identity unavailable")?))
 }
 
@@ -303,6 +311,7 @@ fn resume_incomplete(
     executable: &str,
     policy: &SigningPolicy,
     deadline: Instant,
+    prep_lock: &preparation::PreparationLock,
 ) -> Result<(Binding, DaemonIdentity)> {
     require_fresh_scope(deadline)?;
     let (source, digest, provenance) = bundle::trusted_preparation_runtime(
@@ -314,7 +323,7 @@ fn resume_incomplete(
     )?;
     ensure!(Instant::now() < deadline, "preparation deadline elapsed");
     let mut identity = None;
-    let binding = preparation::resume(state, intent, deadline, |intent| {
+    let binding = preparation::resume(state, intent, deadline, prep_lock, |intent| {
         let prepared = resume_payload(state, intent, &source, &digest, &provenance, deadline)?;
         let binding = bind_prepared_bundle(
             state,

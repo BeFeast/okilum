@@ -1,6 +1,7 @@
 //! One-use fresh preparation intent. Creation is explicit, never on Settings open.
 //! An interrupted attempt remains recovery pending; it cannot regenerate identity.
 use crate::{
+    daemon::DaemonIdentity,
     private,
     sidecar::{authority::Envelope, store::UnixStore, Binding},
 };
@@ -8,12 +9,108 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::{
-    fs,
+    ffi::OsString,
+    fs::{self, TryLockError},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectReceipt {
+    identity: DaemonIdentity,
+    #[serde(default)]
+    launch: Option<serde_json::Value>,
+}
+
+/// Exclusive lock stored in `state.parent()` (outside the movable `state` root)
+/// so classification, set-aside rename, preparation, and Envelope publication
+/// are serialized across threads and processes.
+#[derive(Debug)]
+pub struct PreparationLock {
+    file: fs::File,
+    parent_dev: u64,
+    parent_ino: u64,
+    state_name: OsString,
+}
+
+impl PreparationLock {
+    pub fn acquire(state: &Path, deadline: Instant) -> Result<Self> {
+        ensure!(plain_absolute(state), "plain absolute state root required");
+        let parent = state.parent().context("missing state parent")?;
+        let state_name = state
+            .file_name()
+            .context("missing state name")?
+            .to_os_string();
+        let state_label = state_name
+            .to_str()
+            .context("state directory name must be UTF-8")?;
+        ensure!(
+            !state_label.is_empty() && !state_label.contains('/') && !state_label.contains('\0'),
+            "invalid state directory name"
+        );
+        let parent_fd = directory_at(parent)?;
+        let parent_meta = parent_fd.metadata()?;
+        let lock_name = format!(".{state_label}.prepare.lock");
+        use rustix::fs::{openat, Mode, OFlags};
+        let file = fs::File::from(openat(
+            &parent_fd,
+            lock_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let lock_meta = file.metadata()?;
+        ensure!(
+            lock_meta.is_file()
+                && !lock_meta.file_type().is_symlink()
+                && lock_meta.uid() == rustix::process::geteuid().as_raw()
+                && lock_meta.mode() & 0o077 == 0,
+            "private owned preparation lock required"
+        );
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self {
+                        file,
+                        parent_dev: parent_meta.dev(),
+                        parent_ino: parent_meta.ino(),
+                        state_name,
+                    });
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!left.is_zero(), "Sync preparation is already in progress");
+                    std::thread::sleep(left.min(Duration::from_millis(2)));
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
+    pub(crate) fn verify_covers(&self, state: &Path) -> Result<()> {
+        ensure!(plain_absolute(state), "plain absolute state root required");
+        let parent = state.parent().context("missing state parent")?;
+        let name = state.file_name().context("missing state name")?;
+        ensure!(
+            name == self.state_name,
+            "preparation lock does not cover this state directory"
+        );
+        let parent_meta = directory_at(parent)?.metadata()?;
+        ensure!(
+            parent_meta.dev() == self.parent_dev && parent_meta.ino() == self.parent_ino,
+            "preparation lock parent directory changed"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for PreparationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +169,11 @@ fn private_dir_ok(m: &fs::Metadata) -> bool {
         && !m.file_type().is_symlink()
         && m.uid() == rustix::process::geteuid().as_raw()
         && m.mode() & 0o7077 == 0
+}
+
+fn is_syncthing_generate_temp(name: &str) -> bool {
+    name.strip_prefix(".syncthing.tmp.")
+        .is_some_and(|suffix| suffix.len() == 9 && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn read_intent(state: &Path) -> Result<Intent> {
@@ -143,32 +245,47 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let mut has_receipt = false;
     match fs::symlink_metadata(state.join("prepared-identity.json")) {
         Ok(_) => {
+            has_receipt = true;
             let Ok(bytes) = private::read(&state.join("prepared-identity.json")) else {
                 return Ok(ExistingState::RecoveryRequired {
                     reason: "prepared identity receipt is unreadable".into(),
                 });
             };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            let Ok(receipt) = serde_json::from_slice::<InspectReceipt>(&bytes) else {
                 return Ok(ExistingState::RecoveryRequired {
-                    reason: "prepared identity receipt is invalid".into(),
+                    reason: "prepared identity receipt is structurally invalid".into(),
                 });
             };
-            if !value.is_object() {
-                return Ok(ExistingState::RecoveryRequired {
-                    reason: "prepared identity receipt is invalid".into(),
-                });
-            }
-            if value.get("launch").is_some_and(|v| !v.is_null()) {
+            if receipt.launch.is_some() {
                 return Ok(ExistingState::RecoveryRequired {
                     reason: "preparation already pinned a managed launch".into(),
+                });
+            }
+            let valid_receipt = !receipt.identity.device_id.is_empty()
+                && receipt.identity.config_file == state.join("config/config.xml")
+                && receipt.identity.certificate_hash.len() == 64
+                && receipt
+                    .identity
+                    .certificate_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit());
+            if !valid_receipt {
+                return Ok(ExistingState::RecoveryRequired {
+                    reason: "prepared identity receipt has invalid fields".into(),
                 });
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let has_selection = match fs::symlink_metadata(state.join("runtime.json")) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
     let intent = match fs::symlink_metadata(state.join("preparation.json")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if fs::read_dir(state)?.next().is_none() {
@@ -219,12 +336,20 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
             intent
         }
     };
+    let can_set_aside_pre_generation =
+        !has_receipt && !has_selection && intent.stage < Stage::IdentityGenerated;
     let config = state.join("config");
     match fs::symlink_metadata(&config) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ExistingState::UnrecoverableNotStarted {
-                reason: "interrupted before identity generation".into(),
-            });
+            return if can_set_aside_pre_generation {
+                Ok(ExistingState::UnrecoverableNotStarted {
+                    reason: "interrupted before identity generation".into(),
+                })
+            } else {
+                Ok(ExistingState::RecoveryRequired {
+                    reason: "config directory missing after identity or receipt stage".into(),
+                })
+            };
         }
         Err(e) => return Err(e.into()),
         Ok(m) if !private_dir_ok(&m) => {
@@ -234,12 +359,16 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
         }
         Ok(_) => {}
     }
-    let mut all_present = true;
+    let mut present_count = 0usize;
+    let mut all_valid_files = true;
     for name in ["config.xml", "cert.pem", "key.pem"] {
         match fs::symlink_metadata(config.join(name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => all_present = false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_valid_files = false;
+            }
             Err(e) => return Err(e.into()),
             Ok(m) => {
+                present_count += 1;
                 if !m.is_file()
                     || m.file_type().is_symlink()
                     || m.uid() != rustix::process::geteuid().as_raw()
@@ -249,14 +378,36 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
                     });
                 }
                 if m.len() == 0 {
-                    all_present = false;
+                    all_valid_files = false;
                 }
             }
         }
     }
-    if !all_present {
-        return Ok(ExistingState::UnrecoverableNotStarted {
-            reason: "interrupted before identity files were complete".into(),
+    if present_count == 0 {
+        let only_temp_files = fs::read_dir(&config)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .iter()
+            .all(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_syncthing_generate_temp)
+            });
+        return if can_set_aside_pre_generation && only_temp_files {
+            Ok(ExistingState::UnrecoverableNotStarted {
+                reason: "interrupted before identity files were created".into(),
+            })
+        } else {
+            Ok(ExistingState::RecoveryRequired {
+                reason: "config directory has unexpected contents or inconsistent stage".into(),
+            })
+        };
+    }
+    // Fail closed once any identity file exists: never classify partial,
+    // malformed, or missing-key identity state as safe to rename and regenerate.
+    if !all_valid_files {
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "partial or empty identity files require recovery".into(),
         });
     }
     let Ok(xml_bytes) = private::public_file(&config.join("config.xml")) else {
@@ -265,8 +416,8 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
         });
     };
     let Ok(xml) = xmltree::Element::parse(xml_bytes.as_slice()) else {
-        return Ok(ExistingState::UnrecoverableNotStarted {
-            reason: "generated config.xml is truncated or invalid".into(),
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "generated config.xml is malformed".into(),
         });
     };
     let valid_structure = xml.name == "configuration"
@@ -277,8 +428,8 @@ pub fn inspect(state: &Path) -> Result<ExistingState> {
             .is_some_and(|key| !key.is_empty())
         && xml.get_child("options").is_some();
     if !valid_structure {
-        return Ok(ExistingState::UnrecoverableNotStarted {
-            reason: "generated config.xml is incomplete".into(),
+        return Ok(ExistingState::RecoveryRequired {
+            reason: "generated config.xml is missing required fields".into(),
         });
     }
     let has_user_folder = xml.children.iter().any(|node| {
@@ -332,13 +483,16 @@ pub fn record_stage(state: &Path, installation: Uuid, instance: Uuid, stage: Sta
 
 /// Complete a previously interrupted preparation whose identity files are
 /// intact, preserving its original installation/instance identifiers and
-/// committing the first Envelope.
+/// committing the first Envelope. Callers must hold [`PreparationLock`] from
+/// before [`inspect`] through this call.
 pub fn resume(
     state: &Path,
     expected: &Intent,
     deadline: Instant,
+    lock: &PreparationLock,
     complete: impl FnOnce(&Intent) -> Result<Binding>,
 ) -> Result<Binding> {
+    lock.verify_covers(state)?;
     resume_with_clock(state, expected, deadline, complete, Instant::now)
 }
 
@@ -394,7 +548,10 @@ fn resume_with_clock(
 
 /// Move a provably not-started, unrecoverable preparation directory aside to
 /// `Sync.incomplete-<timestamp>` so a fresh preparation can start cleanly.
-pub fn set_aside_incomplete(state: &Path) -> Result<PathBuf> {
+/// Callers must hold [`PreparationLock`] across [`inspect`], this call, and
+/// any follow-up [`fresh_with_lock`].
+pub fn set_aside_incomplete(state: &Path, lock: &PreparationLock) -> Result<PathBuf> {
+    lock.verify_covers(state)?;
     let status = inspect(state)?;
     ensure!(
         matches!(status, ExistingState::UnrecoverableNotStarted { .. }),
@@ -446,6 +603,20 @@ pub fn fresh(
     deadline: Instant,
     prepare: impl FnOnce(Uuid, Uuid) -> Result<Binding>,
 ) -> Result<Binding> {
+    let lock = PreparationLock::acquire(state, deadline)?;
+    fresh_with_lock(state, deadline, &lock, prepare)
+}
+
+/// Same as [`fresh`], using an already-held [`PreparationLock`] so a caller
+/// can serialize [`inspect`], [`set_aside_incomplete`], and fresh creation
+/// under a single uninterrupted lock.
+pub fn fresh_with_lock(
+    state: &Path,
+    deadline: Instant,
+    lock: &PreparationLock,
+    prepare: impl FnOnce(Uuid, Uuid) -> Result<Binding>,
+) -> Result<Binding> {
+    lock.verify_covers(state)?;
     fresh_with_clock(state, deadline, prepare, Instant::now)
 }
 
@@ -788,7 +959,8 @@ mod tests {
             let cert_before = fs::read(state.join("config/cert.pem"))?;
             let key_before = fs::read(state.join("config/key.pem"))?;
 
-            let resumed = resume(&state, &intent, soon(), |seen| {
+            let lock = PreparationLock::acquire(&state, soon())?;
+            let resumed = resume(&state, &intent, soon(), &lock, |seen| {
                 assert_eq!(seen, &intent);
                 record_stage(
                     &state,
@@ -798,6 +970,7 @@ mod tests {
                 )?;
                 Ok(binding(&state, seen.installation, seen.instance))
             })?;
+            drop(lock);
             assert_eq!(resumed.installation, installation);
             assert_eq!(resumed.instance, instance);
             assert_eq!(fs::read(state.join("config/cert.pem"))?, cert_before);
@@ -823,60 +996,62 @@ mod tests {
         // 1. Empty directory (crash right after mkdir).
         let empty = root.join("Sync-empty");
         fs::DirBuilder::new().mode(0o700).create(&empty)?;
-        assert!(matches!(
-            inspect(&empty)?,
-            ExistingState::UnrecoverableNotStarted { .. }
-        ));
-        let aside1 = set_aside_incomplete(&empty)?;
-        assert!(aside1.is_dir());
-        assert!(!empty.exists());
-        fresh(&empty, soon(), |a, b| Ok(binding(&empty, a, b)))?;
-        assert_eq!(inspect(&empty)?, ExistingState::HasJournal);
+        {
+            let lock = PreparationLock::acquire(&empty, soon())?;
+            assert!(matches!(
+                inspect(&empty)?,
+                ExistingState::UnrecoverableNotStarted { .. }
+            ));
+            let aside1 = set_aside_incomplete(&empty, &lock)?;
+            assert!(aside1.is_dir());
+            assert!(!empty.exists());
+            fresh_with_lock(&empty, soon(), &lock, |a, b| Ok(binding(&empty, a, b)))?;
+            assert_eq!(inspect(&empty)?, ExistingState::HasJournal);
+        }
 
         // 2. Crashed after preparation.json with no config/.
         let no_config = root.join("Sync-no-config");
         assert!(fresh(&no_config, soon(), |_, _| anyhow::bail!("early fail")).is_err());
-        assert!(matches!(
-            inspect(&no_config)?,
-            ExistingState::UnrecoverableNotStarted { .. }
-        ));
-        let aside2 = set_aside_incomplete(&no_config)?;
-        assert!(aside2.is_dir());
-        assert!(!no_config.exists());
-        fresh(&no_config, soon(), |a, b| Ok(binding(&no_config, a, b)))?;
+        let aside2 = {
+            let lock = PreparationLock::acquire(&no_config, soon())?;
+            assert!(matches!(
+                inspect(&no_config)?,
+                ExistingState::UnrecoverableNotStarted { .. }
+            ));
+            let aside = set_aside_incomplete(&no_config, &lock)?;
+            assert!(aside.is_dir());
+            assert!(!no_config.exists());
+            fresh_with_lock(&no_config, soon(), &lock, |a, b| {
+                Ok(binding(&no_config, a, b))
+            })?;
+            aside
+        };
 
-        // 3. Partial identity files (config.xml exists, cert.pem/key.pem missing).
-        let partial = root.join("Sync-partial");
-        assert!(fresh(&partial, soon(), |_, _| {
-            let config = partial.join("config");
+        // 3. Crashed at RuntimeStaged with empty config/ (or only .syncthing.tmp.*).
+        let pre_generate = root.join("Sync-pre-generate");
+        assert!(fresh(&pre_generate, soon(), |installation, instance| {
+            let config = pre_generate.join("config");
             fs::DirBuilder::new().mode(0o700).create(&config)?;
-            fs::write(config.join("config.xml"), RAW_CONFIG_XML)?;
-            anyhow::bail!("partial generate")
+            fs::write(config.join(".syncthing.tmp.123456789"), b"partial")?;
+            record_stage(&pre_generate, installation, instance, Stage::RuntimeStaged)?;
+            anyhow::bail!("crashed before generate wrote identity files")
         })
         .is_err());
-        assert!(matches!(
-            inspect(&partial)?,
-            ExistingState::UnrecoverableNotStarted { .. }
-        ));
-        let aside3 = set_aside_incomplete(&partial)?;
+        let aside3 = {
+            let lock = PreparationLock::acquire(&pre_generate, soon())?;
+            assert!(matches!(
+                inspect(&pre_generate)?,
+                ExistingState::UnrecoverableNotStarted { .. }
+            ));
+            let aside = set_aside_incomplete(&pre_generate, &lock)?;
+            assert!(aside.is_dir());
+            assert_ne!(aside2, aside, "same-second set-aside must not collide");
+            fresh_with_lock(&pre_generate, soon(), &lock, |a, b| {
+                Ok(binding(&pre_generate, a, b))
+            })?;
+            aside
+        };
         assert!(aside3.is_dir());
-        assert_ne!(aside2, aside3, "same-second set-aside must not collide");
-        fresh(&partial, soon(), |a, b| Ok(binding(&partial, a, b)))?;
-
-        // 4. Corrupt/truncated config.xml alongside cert.pem/key.pem.
-        let corrupt = root.join("Sync-corrupt");
-        assert!(fresh(&corrupt, soon(), |_, _| {
-            write_generated_identity(&corrupt, "<configuration><gui")?;
-            anyhow::bail!("truncated config")
-        })
-        .is_err());
-        assert!(matches!(
-            inspect(&corrupt)?,
-            ExistingState::UnrecoverableNotStarted { .. }
-        ));
-        let aside4 = set_aside_incomplete(&corrupt)?;
-        assert!(aside4.is_dir());
-        fresh(&corrupt, soon(), |a, b| Ok(binding(&corrupt, a, b)))?;
         Ok(())
     }
 
@@ -891,7 +1066,10 @@ mod tests {
             Ok(binding(&active_no_cfg, a, b))
         })?;
         assert_eq!(inspect(&active_no_cfg)?, ExistingState::HasJournal);
-        assert!(set_aside_incomplete(&active_no_cfg).is_err());
+        {
+            let lock = PreparationLock::acquire(&active_no_cfg, soon())?;
+            assert!(set_aside_incomplete(&active_no_cfg, &lock).is_err());
+        }
         assert!(active_no_cfg.is_dir());
 
         // 2. managed-launch present without sidecar.json -> RecoveryRequired, never set aside.
@@ -908,7 +1086,10 @@ mod tests {
             inspect(&with_launch)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&with_launch).is_err());
+        {
+            let lock = PreparationLock::acquire(&with_launch, soon())?;
+            assert!(set_aside_incomplete(&with_launch, &lock).is_err());
+        }
 
         // 3. Non-empty data/ without sidecar.json -> RecoveryRequired, never set aside.
         let with_data = root.join("with-data");
@@ -923,15 +1104,18 @@ mod tests {
             inspect(&with_data)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&with_data).is_err());
+        {
+            let lock = PreparationLock::acquire(&with_data, soon())?;
+            assert!(set_aside_incomplete(&with_data, &lock).is_err());
+        }
 
         // 4. prepared-identity.json with launch: Some(...) -> RecoveryRequired.
         let with_pinned = root.join("with-pinned");
         assert!(fresh(&with_pinned, soon(), |_, _| {
             write_generated_identity(&with_pinned, CONFIGURED_XML)?;
-            fs::write(
-                with_pinned.join("prepared-identity.json"),
-                serde_json::to_vec(&serde_json::json!({
+            private::write(
+                &with_pinned.join("prepared-identity.json"),
+                &serde_json::to_vec(&serde_json::json!({
                     "identity": {
                         "config_file": with_pinned.join("config/config.xml"),
                         "device_id": "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
@@ -947,7 +1131,10 @@ mod tests {
             inspect(&with_pinned)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&with_pinned).is_err());
+        {
+            let lock = PreparationLock::acquire(&with_pinned, soon())?;
+            assert!(set_aside_incomplete(&with_pinned, &lock).is_err());
+        }
 
         // 5. update.json present without sidecar.json -> RecoveryRequired.
         let with_update = root.join("with-update");
@@ -960,16 +1147,19 @@ mod tests {
             inspect(&with_update)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&with_update).is_err());
+        {
+            let lock = PreparationLock::acquire(&with_update, soon())?;
+            assert!(set_aside_incomplete(&with_update, &lock).is_err());
+        }
 
         // 6. preparation.json marked Committed without sidecar.json -> RecoveryRequired.
         let committed_no_journal = root.join("committed-no-journal");
         assert!(
             fresh(&committed_no_journal, soon(), |installation, instance| {
                 write_generated_identity(&committed_no_journal, CONFIGURED_XML)?;
-                fs::write(
-                    committed_no_journal.join("preparation.json"),
-                    serde_json::to_vec(&Intent {
+                private::write(
+                    &committed_no_journal.join("preparation.json"),
+                    &serde_json::to_vec(&Intent {
                         schema: 1,
                         installation,
                         instance,
@@ -984,7 +1174,10 @@ mod tests {
             inspect(&committed_no_journal)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&committed_no_journal).is_err());
+        {
+            let lock = PreparationLock::acquire(&committed_no_journal, soon())?;
+            assert!(set_aside_incomplete(&committed_no_journal, &lock).is_err());
+        }
 
         // 7. User vault folder in config.xml -> RecoveryRequired, never set aside or resumed.
         let user_vault = root.join("user-vault");
@@ -1000,9 +1193,107 @@ mod tests {
             inspect(&user_vault)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&user_vault).is_err());
+        {
+            let lock = PreparationLock::acquire(&user_vault, soon())?;
+            assert!(set_aside_incomplete(&user_vault, &lock).is_err());
+        }
 
-        // 8. Unknown files without preparation.json -> RecoveryRequired.
+        // 8. Combined negative control: user vault config + missing key.pem -> RecoveryRequired.
+        let vault_missing_key = root.join("vault-missing-key");
+        assert!(fresh(&vault_missing_key, soon(), |_, _| {
+            let config = vault_missing_key.join("config");
+            fs::DirBuilder::new().mode(0o700).create(&config)?;
+            fs::write(
+                config.join("config.xml"),
+                r#"<configuration><folder id="real-vault" path="/Users/me/Vault"/><gui tls="false"><address>127.0.0.1:18384</address><apikey>k</apikey></gui><options><listenAddress>tcp://0.0.0.0:22001</listenAddress></options></configuration>"#,
+            )?;
+            fs::write(config.join("cert.pem"), b"fixture-certificate\n")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&vault_missing_key)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&vault_missing_key, soon())?;
+            assert!(set_aside_incomplete(&vault_missing_key, &lock).is_err());
+        }
+
+        // 9. Malformed XML -> RecoveryRequired (fail closed, never set aside).
+        let malformed_xml = root.join("malformed-xml");
+        assert!(fresh(&malformed_xml, soon(), |_, _| {
+            write_generated_identity(&malformed_xml, "<configuration><gui")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&malformed_xml)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&malformed_xml, soon())?;
+            assert!(set_aside_incomplete(&malformed_xml, &lock).is_err());
+        }
+
+        // 10. Missing required XML fields (no apikey / no options) -> RecoveryRequired.
+        let missing_xml_fields = root.join("missing-xml-fields");
+        assert!(fresh(&missing_xml_fields, soon(), |_, _| {
+            write_generated_identity(&missing_xml_fields, "<configuration><gui/></configuration>")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&missing_xml_fields)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&missing_xml_fields, soon())?;
+            assert!(set_aside_incomplete(&missing_xml_fields, &lock).is_err());
+        }
+
+        // 11. Structurally invalid receipt ({}) + missing config -> RecoveryRequired.
+        let invalid_receipt = root.join("invalid-receipt");
+        assert!(fresh(&invalid_receipt, soon(), |_, _| {
+            private::write(&invalid_receipt.join("prepared-identity.json"), b"{}")?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&invalid_receipt)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&invalid_receipt, soon())?;
+            assert!(set_aside_incomplete(&invalid_receipt, &lock).is_err());
+        }
+
+        // 12. Valid receipt + missing config -> RecoveryRequired.
+        let receipt_no_config = root.join("receipt-no-config");
+        assert!(fresh(&receipt_no_config, soon(), |_, _| {
+            private::write(
+                &receipt_no_config.join("prepared-identity.json"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "identity": {
+                        "config_file": receipt_no_config.join("config/config.xml"),
+                        "device_id": "AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+                        "certificate_hash": "0".repeat(64)
+                    }
+                }))?,
+            )?;
+            anyhow::bail!("stop")
+        })
+        .is_err());
+        assert!(matches!(
+            inspect(&receipt_no_config)?,
+            ExistingState::RecoveryRequired { .. }
+        ));
+        {
+            let lock = PreparationLock::acquire(&receipt_no_config, soon())?;
+            assert!(set_aside_incomplete(&receipt_no_config, &lock).is_err());
+        }
+
+        // 13. Unknown files without preparation.json -> RecoveryRequired.
         let unknown = root.join("unknown");
         fs::DirBuilder::new().mode(0o700).create(&unknown)?;
         fs::write(unknown.join("stranger.txt"), b"keep")?;
@@ -1010,9 +1301,12 @@ mod tests {
             inspect(&unknown)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&unknown).is_err());
+        {
+            let lock = PreparationLock::acquire(&unknown, soon())?;
+            assert!(set_aside_incomplete(&unknown, &lock).is_err());
+        }
 
-        // 9. Symlinked state directory -> RecoveryRequired.
+        // 14. Symlinked state directory -> RecoveryRequired.
         let real = root.join("real-target");
         fs::DirBuilder::new().mode(0o700).create(&real)?;
         let link = root.join("linked-state");
@@ -1021,8 +1315,181 @@ mod tests {
             inspect(&link)?,
             ExistingState::RecoveryRequired { .. }
         ));
-        assert!(set_aside_incomplete(&link).is_err());
+        {
+            let lock = PreparationLock::acquire(&link, soon())?;
+            assert!(set_aside_incomplete(&link, &lock).is_err());
+        }
 
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_connect_on_resumable_root_is_serialized_without_overlapping_writes() -> Result<()>
+    {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+        let root = tempfile::tempdir()?;
+        let state = root.path().canonicalize()?.join("Sync");
+        let mut expected_ids = None;
+        assert!(fresh(&state, soon(), |installation, instance| {
+            expected_ids = Some((installation, instance));
+            write_generated_identity(&state, CONFIGURED_XML)?;
+            record_stage(&state, installation, instance, Stage::Configured)?;
+            anyhow::bail!("interrupted before commit")
+        })
+        .is_err());
+        let (installation, instance) = expected_ids.unwrap();
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let state_a = state.clone();
+        let writes_a = writes.clone();
+        let thread_a = std::thread::spawn(move || -> Result<Binding> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let lock = PreparationLock::acquire(&state_a, deadline)?;
+            let ExistingState::Resumable(intent) = inspect(&state_a)? else {
+                anyhow::bail!("thread A expected Resumable");
+            };
+            resume(&state_a, &intent, deadline, &lock, |seen| {
+                writes_a.fetch_add(1, Ordering::SeqCst);
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                record_stage(
+                    &state_a,
+                    seen.installation,
+                    seen.instance,
+                    Stage::ReceiptWritten,
+                )?;
+                Ok(binding(&state_a, seen.installation, seen.instance))
+            })
+        });
+
+        // Wait until thread A is inside resume's callback holding PreparationLock.
+        entered_rx.recv().unwrap();
+
+        // While thread A holds the lock, a short-deadline acquire must fail as busy.
+        assert!(
+            PreparationLock::acquire(&state, Instant::now() + Duration::from_millis(20))
+                .unwrap_err()
+                .to_string()
+                .contains("already in progress")
+        );
+
+        let state_b = state.clone();
+        let writes_b = writes.clone();
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let thread_b = std::thread::spawn(move || -> Result<(ExistingState, Binding)> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            b_started_tx.send(()).unwrap();
+            let _lock = PreparationLock::acquire(&state_b, deadline)?;
+            let observed = inspect(&state_b)?;
+            match observed {
+                ExistingState::HasJournal => {
+                    let store = UnixStore::open_existing(&state_b)?;
+                    let tx = store.begin(deadline)?;
+                    let b = tx.current()?.context("journal missing")?.binding().clone();
+                    Ok((observed, b))
+                }
+                other => {
+                    writes_b.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("thread B must observe HasJournal after A, got {other:?}")
+                }
+            }
+        });
+
+        b_started_rx.recv().unwrap();
+        // Give thread B a moment to contend on the lock while A is still paused.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+        // Allow thread A to finish and release PreparationLock.
+        release_tx.send(()).unwrap();
+
+        let binding_a = thread_a.join().unwrap()?;
+        let (observed_b, binding_b) = thread_b.join().unwrap()?;
+        assert_eq!(observed_b, ExistingState::HasJournal);
+        assert_eq!(binding_a, binding_b);
+        assert_eq!(binding_a.installation, installation);
+        assert_eq!(binding_a.instance, instance);
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            1,
+            "second Connect must never perform preparation writes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_set_aside_cannot_move_replacement_sync_root() -> Result<()> {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir()?;
+        let root_path = root.path().canonicalize()?;
+        let state = root_path.join("Sync");
+        assert!(fresh(&state, soon(), |_, _| anyhow::bail!("early fail")).is_err());
+
+        let (moved_tx, moved_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+
+        let state_a = state.clone();
+        let thread_a = std::thread::spawn(move || -> Result<Binding> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let lock = PreparationLock::acquire(&state_a, deadline)?;
+            assert!(matches!(
+                inspect(&state_a)?,
+                ExistingState::UnrecoverableNotStarted { .. }
+            ));
+            let _aside = set_aside_incomplete(&state_a, &lock)?;
+            moved_tx.send(()).unwrap();
+            finish_rx.recv().unwrap();
+            fresh_with_lock(&state_a, deadline, &lock, |a, b| {
+                Ok(binding(&state_a, a, b))
+            })
+        });
+
+        moved_rx.recv().unwrap();
+
+        let state_b = state.clone();
+        let (b_started_tx, b_started_rx) = mpsc::channel();
+        let thread_b = std::thread::spawn(move || -> Result<ExistingState> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            b_started_tx.send(()).unwrap();
+            let lock = PreparationLock::acquire(&state_b, deadline)?;
+            let observed = inspect(&state_b)?;
+            assert!(
+                set_aside_incomplete(&state_b, &lock).is_err(),
+                "concurrent waiter must not set aside the replacement Sync root"
+            );
+            Ok(observed)
+        });
+
+        b_started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        finish_tx.send(()).unwrap();
+
+        let replacement = thread_a.join().unwrap()?;
+        let observed_b = thread_b.join().unwrap()?;
+        assert_eq!(observed_b, ExistingState::HasJournal);
+
+        // Exactly one Sync.incomplete-* backup exists and the replacement root is intact.
+        let incomplete_dirs: Vec<_> = fs::read_dir(&root_path)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("Sync.incomplete-"))
+            })
+            .collect();
+        assert_eq!(incomplete_dirs.len(), 1);
+        let store = UnixStore::open_existing(&state)?;
+        assert_eq!(
+            store.begin(soon())?.current()?.unwrap().binding(),
+            &replacement
+        );
         Ok(())
     }
 }

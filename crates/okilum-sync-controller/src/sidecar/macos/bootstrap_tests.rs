@@ -222,7 +222,8 @@ fn resume_payload_completes_interrupted_generate_without_regenerating_identity()
     };
 
     let mut resumed_identity = None;
-    let binding = preparation::resume(&state, &intent, deadline, |seen| {
+    let prep_lock = preparation::PreparationLock::acquire(&state, deadline)?;
+    let binding = preparation::resume(&state, &intent, deadline, &prep_lock, |seen| {
         let identity = resume_payload(
             &state,
             seen,
@@ -242,6 +243,7 @@ fn resume_payload_completes_interrupted_generate_without_regenerating_identity()
         resumed_identity = Some(identity);
         Ok(binding)
     })?;
+    drop(prep_lock);
     let identity = resumed_identity.unwrap();
     assert_eq!(fs::read(state.join("config/cert.pem"))?, cert_before);
     assert_eq!(fs::read(state.join("config/key.pem"))?, key_before);
@@ -314,7 +316,8 @@ fn resume_payload_preserves_configured_ports_and_fills_missing_receipt_and_envel
     assert_eq!(intent.stage, preparation::Stage::Configured);
 
     let mut resumed_identity = None;
-    let binding = preparation::resume(&state, &intent, deadline, |seen| {
+    let prep_lock = preparation::PreparationLock::acquire(&state, deadline)?;
+    let binding = preparation::resume(&state, &intent, deadline, &prep_lock, |seen| {
         let identity = resume_payload(
             &state,
             seen,
@@ -334,6 +337,7 @@ fn resume_payload_preserves_configured_ports_and_fills_missing_receipt_and_envel
         resumed_identity = Some(identity);
         Ok(binding)
     })?;
+    drop(prep_lock);
     assert_eq!(
         fs::read(state.join("config/config.xml"))?,
         config_before,
