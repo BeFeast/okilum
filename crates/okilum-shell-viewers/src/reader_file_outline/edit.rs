@@ -5,7 +5,8 @@
 //! does not parse, the rows stay, the heading says «Last valid text», and a
 //! click lands where the node went through the edits made since.
 use super::*;
-use crate::reader_editor::FileChrome;
+use crate::reader_code_file::document::JsonError;
+use gpui_component::input::projection::SourceSnapshot;
 use gpui_component::input::projection::{SourceMutation, SourceStamp};
 use std::time::Instant;
 
@@ -14,6 +15,17 @@ const EDIT_DEBOUNCE: Duration = Duration::from_millis(120);
 /// A diff for a jump through edits never takes longer than this; on the
 /// deadline it is coarser, never wrong.
 const MAP_DEADLINE: Duration = Duration::from_millis(250);
+
+/// The one strict verdict for an immutable editable revision. Contents can
+/// consume this same snapshot/verdict; no value tree or flattened copy is kept
+/// beside the editor, and no second validity model is inferred from a grammar.
+pub struct JsonSnapshot {
+    pub source: SourceSnapshot,
+    pub verdict: Result<Result<(), okilum_core::code_operations::Invalid>, String>,
+    pub diagnostic: Option<JsonError>,
+}
+
+type JsonSnapshots = (Option<Arc<JsonSnapshot>>, Option<Arc<JsonSnapshot>>);
 
 pub(super) struct EditSource {
     pub(super) input: Entity<EditorState>,
@@ -35,22 +47,11 @@ pub(super) struct EditSource {
 }
 
 impl View {
-    /// The edit language Contents reads, or `None` for the private outline
-    /// (Rust, Python, `.jsonc`) and for notes.
-    pub(super) fn edit_contents_language(reader: &Reader) -> Option<&'static str> {
-        reader.pane.file_preview.as_ref()?;
-        let rel = reader.selected_file();
-        let ext = Path::new(rel).extension()?.to_str()?.to_ascii_lowercase();
-        if ext == "json" {
-            return Some("json");
-        }
-        reader_code_file::language(rel).filter(|l| matches!(*l, "yaml" | "toml" | "xml"))
-    }
-
-    pub(super) fn bind_edit(
+    pub fn bind_edit<T: 'static>(
         &mut self,
         input: Entity<EditorState>,
-        chrome: Option<Entity<FileChrome>>,
+        chrome: Option<Entity<T>>,
+        snapshots: fn(&T) -> JsonSnapshots,
         language: &'static str,
         file: String,
         cx: &mut Context<Self>,
@@ -80,7 +81,9 @@ impl View {
         self.snapshot.follow_caret = false;
         self.snapshot.reveal = None;
         let observer = match &chrome {
-            Some(chrome) => cx.observe(chrome, |this, chrome, cx| this.edit_verdict(&chrome, cx)),
+            Some(chrome) => cx.observe(chrome, move |this, chrome, cx| {
+                this.edit_verdict(snapshots(chrome.read(cx)), cx);
+            }),
             // Every text revision, Reload's `set_value` included (it emits
             // no Change).
             None => cx.subscribe(&input, |this, _, _: &SourceMutation, cx| {
@@ -103,18 +106,14 @@ impl View {
             self.apply_source(file, ContentsSource::Loading, cx);
         }
         match chrome {
-            Some(chrome) => self.edit_verdict(&chrome, cx),
+            Some(chrome) => self.edit_verdict(snapshots(chrome.read(cx)), cx),
             None => self.schedule_edit_parse(false, cx),
         }
     }
 
     /// JSON: the edit buffer's strict verdict decides; the tree is built
     /// from the last valid revision only when that revision changes.
-    fn edit_verdict(&mut self, chrome: &Entity<FileChrome>, cx: &mut Context<Self>) {
-        let (last, current) = {
-            let chrome = chrome.read(cx);
-            (chrome.last_valid.clone(), chrome.current.clone())
-        };
+    fn edit_verdict(&mut self, (last, current): JsonSnapshots, cx: &mut Context<Self>) {
         let Some(edit) = self.snapshot.edit.as_mut() else {
             return;
         };

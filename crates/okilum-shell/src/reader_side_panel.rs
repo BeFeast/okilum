@@ -35,7 +35,7 @@ impl SidePanel {
 
     fn new(reader: &Entity<Reader>, left: bool, cx: &mut Context<Self>) -> Self {
         let file_outline =
-            (!left).then(|| cx.new(|_| reader_right_panel::file_outline::View::new()));
+            (!left).then(|| cx.new(|_| reader_right_panel::file_outline::View::default()));
         let outline_observer = file_outline
             .as_ref()
             .map(|outline| cx.observe(outline, |_, _, cx| cx.notify()));
@@ -114,7 +114,7 @@ impl Render for SidePanel {
                     reader_right_panel::render_file(reader, outline, cx)
                 } else {
                     if let Some(outline) = &self.file_outline {
-                        reader_right_panel::file_outline::View::bind(outline, reader, cx);
+                        reader_right_panel::file_outline::bind(outline, reader, cx);
                     }
                     reader.render_right_panel(cx)
                 }

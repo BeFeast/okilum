@@ -2,7 +2,9 @@
 //! states and navigation in every view.
 use super::*;
 use ::core::prelude::v1::test;
-use reader_code_file::View as CodeView;
+use gpui_component::input::EditorState;
+use okilum_shell_viewers::reader_file_outline::test_support::SnapshotState;
+use reader_code_file::{document::Document, View as CodeView};
 
 fn doc(text: &str) -> Arc<Document> {
     crate::source_presentation::code_languages::install();
@@ -116,8 +118,8 @@ fn code(
 }
 
 fn shown(view: &View) -> Vec<String> {
-    let doc = view.snapshot.doc.clone().expect("snapshot rows");
-    labels(&doc, &view.snapshot.rows)
+    let doc = view.snapshot_for_test().doc.clone().expect("snapshot rows");
+    labels(&doc, view.snapshot_for_test().rows)
 }
 
 #[gpui::test]
@@ -180,7 +182,7 @@ fn contents2814_json_rows_states_and_table_columns(cx: &mut TestAppContext) {
                 );
                 view.read_with(visual, |v, _| {
                     assert_eq!(
-                        v.snapshot.state,
+                        v.snapshot_for_test().state,
                         SnapshotState::Invalid("No outline: the file is not valid JSON.")
                     )
                 });
@@ -201,86 +203,13 @@ fn contents2814_json_rows_states_and_table_columns(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn contents2814_rows_and_their_document_change_together(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
-    let (view, visual) = cx.add_window_view(|_, _| View::new());
-    let first = doc("{\"a\":1,\"b\":2}");
-    view.update(visual, |v, cx| {
-        v.snapshot.active = true;
-        v.apply_source("a.json".into(), ContentsSource::Ready(first), cx);
-    });
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| assert_eq!(shown(v), ["a 1", "b 2"]));
-    // A rebuilt document whose rows have not been computed yet.
-    let second = doc("{\"new\":{\"x\":1},\"a\":1,\"b\":2}");
-    view.update(visual, |v, cx| {
-        v.apply_source("a.json".into(), ContentsSource::Ready(second), cx);
-        assert_eq!(shown(v), ["a 1", "b 2"], "old rows keep their own document");
-    });
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(shown(v), ["new 1 key", "  x 1", "a 1", "b 2"])
-    });
-}
-
-#[gpui::test]
-fn contents2814_reading_timer_restarts_for_each_file(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
-    let (view, visual) = cx.add_window_view(|_, _| View::new());
-    view.update(visual, |v, cx| {
-        v.snapshot.active = true;
-        v.apply_source("a.json".into(), ContentsSource::Loading, cx);
-    });
-    visual.executor().advance_clock(Duration::from_millis(200));
-    visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        v.apply_source("b.json".into(), ContentsSource::Loading, cx)
-    });
-    visual.executor().advance_clock(Duration::from_millis(150));
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(!v.has_entries(), "b.json has waited only 150 ms")
-    });
-    visual.executor().advance_clock(Duration::from_millis(200));
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(v.has_entries(), "b.json after its own 300 ms")
-    });
-}
-
-#[gpui::test]
-fn contents2814_reading_line_waits_300_ms(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
-    let (view, visual) = cx.add_window_view(|_, _| View::new());
-    view.update(visual, |v, cx| {
-        v.snapshot.active = true;
-        v.apply_source("a.json".into(), ContentsSource::Loading, cx);
-        assert!(!v.has_entries(), "nothing before 300 ms");
-    });
-    visual.executor().advance_clock(Duration::from_millis(250));
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(!v.has_entries(), "still nothing at 250 ms")
-    });
-    visual.executor().advance_clock(Duration::from_millis(100));
-    visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(
-            v.has_entries(),
-            "heading and «Reading structure…» after about 300 ms"
-        );
-        assert_eq!(v.snapshot.state, SnapshotState::Loading { shown: true });
-    });
-}
-
-#[gpui::test]
 fn contents2814_click_goes_to_the_node_in_every_view_without_switching(cx: &mut TestAppContext) {
     let source = "{\n  \"a\": {\n    \"b\": {\n      \"c\": 1\n    }\n  },\n  \"z\": 2\n}\n";
     let (reader, visual, _root) = reader_with(cx, &[("nav.json", source)], "nav.json");
     let view = outline(&reader, visual);
     let code = code(&reader, visual);
     let c = view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
         (0..doc.structure.len())
             .find(|&i| doc.key_text(i) == Some("c"))
             .unwrap()
@@ -288,7 +217,7 @@ fn contents2814_click_goes_to_the_node_in_every_view_without_switching(cx: &mut 
     for target in [CodeView::Raw, CodeView::Tree, CodeView::Formatted] {
         code.update_in(visual, |p, w, cx| p.set_view(target, w, cx));
         settle(visual);
-        view.update_in(visual, |v, w, cx| v.jump_snapshot(c, w, cx));
+        view.update_in(visual, |v, w, cx| v.jump_snapshot_for_test(c, w, cx));
         settle(visual);
         code.read_with(visual, |p, cx| {
             assert_eq!(p.active_view(), target, "the click never switches the view");
@@ -316,9 +245,13 @@ fn contents2814_open_rows_survive_view_switch_and_panel_close(cx: &mut TestAppCo
     let (reader, visual, _root) = reader_with(cx, &[("keep.json", source)], "keep.json");
     let view = outline(&reader, visual);
     let row = view.read_with(visual, |v, _| {
-        find_row(v.snapshot.doc.as_ref().unwrap(), &v.snapshot.rows, "c")
+        find_row(
+            v.snapshot_for_test().doc.as_ref().unwrap(),
+            v.snapshot_for_test().rows,
+            "c",
+        )
     });
-    view.update(visual, |v, cx| v.toggle_snapshot_row(&row, cx));
+    view.update(visual, |v, cx| v.toggle_snapshot_row_for_test(&row, cx));
     settle(visual);
     let has_d = |visual: &mut VisualTestContext| {
         view.read_with(visual, |v, _| shown(v).iter().any(|r| r.trim() == "d 1"))
@@ -508,19 +441,19 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
     // Where you are: the viewer's top line is in «accounts»; the mark sits on it.
     let code = code(&reader, visual);
     let accounts = view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
         (0..doc.structure.len())
             .find(|&i| doc.key_text(i) == Some("accounts"))
             .unwrap()
     });
-    view.update_in(visual, |v, w, cx| v.jump_snapshot(accounts, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_snapshot_for_test(accounts, w, cx));
     settle(visual);
     visual.update(|w, cx| w.draw(cx).clear(cx));
     settle(visual);
     view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
-        let row = v.snapshot.current.expect("a marked row");
-        let tree::Row::Node { index, .. } = &v.snapshot.rows[row] else {
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
+        let row = v.snapshot_for_test().current.expect("a marked row");
+        let tree::Row::Node { index, .. } = &v.snapshot_for_test().rows[row] else {
             panic!("node row")
         };
         assert_eq!(
@@ -557,7 +490,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
     settle(visual);
     view.read_with(visual, |v, _| {
         assert_eq!(
-            v.snapshot.state,
+            v.snapshot_for_test().state,
             SnapshotState::Invalid("No outline: the file is not valid YAML.")
         )
     });
@@ -565,7 +498,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
     settle(visual);
     view.read_with(visual, |v, _| {
         assert_eq!(
-            v.snapshot.state,
+            v.snapshot_for_test().state,
             SnapshotState::Ready,
             "TOML has no verdict"
         );
@@ -579,7 +512,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
 /// The document index of top-level key `key`.
 fn key_index(view: &Entity<View>, visual: &VisualTestContext, key: &str) -> usize {
     view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
         (0..doc.structure.len())
             .find(|&i| doc.key_text(i) == Some(key))
             .unwrap()
@@ -587,13 +520,13 @@ fn key_index(view: &Entity<View>, visual: &VisualTestContext, key: &str) -> usiz
 }
 
 fn where_you_are(view: &Entity<View>, visual: &mut VisualTestContext, index: usize) -> tree::Row {
-    view.update_in(visual, |v, w, cx| v.jump_snapshot(index, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_snapshot_for_test(index, w, cx));
     settle(visual);
     visual.update(|w, cx| w.draw(cx).clear(cx));
     settle(visual);
     view.read_with(visual, |v, _| {
-        let row = v.snapshot.current.expect("a marked row");
-        v.snapshot.rows[row].clone()
+        let row = v.snapshot_for_test().current.expect("a marked row");
+        v.snapshot_for_test().rows[row].clone()
     })
 }
 
@@ -605,7 +538,7 @@ fn contents2814_where_you_are_inside_a_closed_group_marks_the_group(cx: &mut Tes
     let k050 = key_index(&view, visual, "k050");
     view.read_with(visual, |v, _| {
         assert!(
-            v.snapshot
+            v.snapshot_for_test()
                 .rows
                 .iter()
                 .all(|row| matches!(row, tree::Row::Group { parent: 0, .. })),
@@ -624,8 +557,8 @@ fn contents2814_where_you_are_inside_a_closed_group_marks_the_group(cx: &mut Tes
     };
     assert_eq!((first, last), (100, 199));
     // Opened, the group lists the node itself, and the node takes the mark.
-    let group = view.read_with(visual, |v, _| v.snapshot.rows[0].clone());
-    view.update(visual, |v, cx| v.toggle_snapshot_row(&group, cx));
+    let group = view.read_with(visual, |v, _| v.snapshot_for_test().rows[0].clone());
+    view.update(visual, |v, cx| v.toggle_snapshot_row_for_test(&group, cx));
     settle(visual);
     let tree::Row::Node { index, .. } = scrolled_to(&view, &code, visual, 50) else {
         panic!("k050 is listed once its group is open")
@@ -654,15 +587,15 @@ fn contents2814_a_newer_parse_costs_viewport_samples_no_child_walk(cx: &mut Test
     let shown_doc = doc(&text);
     assert!(!Arc::ptr_eq(&raw, &shown_doc));
     let before = view.update(visual, |v, cx| {
-        v.snapshot.doc = Some(shown_doc.clone());
-        let before = v.snapshot.current;
+        v.replace_document_for_test(shown_doc.clone());
+        let before = v.snapshot_for_test().current;
         raw.child_steps
             .store(0, std::sync::atomic::Ordering::Relaxed);
         shown_doc
             .child_steps
             .store(0, std::sync::atomic::Ordering::Relaxed);
         for _ in 0..30 {
-            v.sync_current(cx);
+            v.sync_for_test(cx);
         }
         before
     });
@@ -673,7 +606,8 @@ fn contents2814_a_newer_parse_costs_viewport_samples_no_child_walk(cx: &mut Test
     assert_eq!(steps, 0, "30 viewport samples walked {steps} children");
     view.read_with(visual, |v, _| {
         assert_eq!(
-            v.snapshot.current, before,
+            v.snapshot_for_test().current,
+            before,
             "the mark waits for the new rows"
         )
     });
@@ -686,16 +620,16 @@ fn paint(visual: &mut VisualTestContext) {
 
 fn marked(view: &Entity<View>, visual: &VisualTestContext) -> tree::Row {
     view.read_with(visual, |v, _| {
-        let row = v.snapshot.current.expect("a marked row");
-        v.snapshot.rows[row].clone()
+        let row = v.snapshot_for_test().current.expect("a marked row");
+        v.snapshot_for_test().rows[row].clone()
     })
 }
 
 fn marked_key(view: &Entity<View>, visual: &VisualTestContext) -> String {
     view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
-        let row = v.snapshot.current.expect("a marked row");
-        match &v.snapshot.rows[row] {
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
+        let row = v.snapshot_for_test().current.expect("a marked row");
+        match &v.snapshot_for_test().rows[row] {
             tree::Row::Node { index, .. } => doc.key_text(*index).unwrap_or("").to_owned(),
             tree::Row::Group { .. } => "<group>".to_owned(),
         }
@@ -755,7 +689,7 @@ fn caret_fixture() -> String {
 
 fn node_start(view: &Entity<View>, visual: &VisualTestContext, key: &str) -> usize {
     view.read_with(visual, |v, _| {
-        let doc = v.snapshot.doc.clone().unwrap();
+        let doc = v.snapshot_for_test().doc.clone().unwrap();
         let index = (0..doc.structure.len())
             .find(|&i| doc.key_text(i) == Some(key))
             .unwrap();
@@ -791,10 +725,10 @@ fn contents2814_a_caret_move_opens_the_path_and_scrolling_never_opens(cx: &mut T
     assert!(listed(&view, visual, "target"), "the caret opened big");
     assert_eq!(marked_key(&view, visual), "target");
     view.read_with(visual, |v, _| {
-        let row = v.snapshot.current.unwrap();
+        let row = v.snapshot_for_test().current.unwrap();
         // In pixels: the whole row lies inside the viewport.
-        let top = v.list.logical_scroll_top();
-        let height = v.list.viewport_bounds().size.height.as_f32();
+        let top = v.list_for_test().logical_scroll_top();
+        let height = v.list_for_test().viewport_bounds().size.height.as_f32();
         let row_height = OUTLINE_ROW_HEIGHT;
         let viewport_top = top.item_ix as f32 * row_height + top.offset_in_item.as_f32();
         let (row_top, row_bottom) = (row as f32 * row_height, (row + 1) as f32 * row_height);
@@ -857,9 +791,13 @@ fn contents2814_find_hits_and_tree_selection_become_where_you_are(cx: &mut TestA
     assert_eq!(marked_key(&view, visual), "target");
     // Tree: close big in Contents, then a Find hit selects a Tree row.
     let big = view.read_with(visual, |v, _| {
-        find_row(&v.snapshot.doc.clone().unwrap(), &v.snapshot.rows, "big")
+        find_row(
+            &v.snapshot_for_test().doc.clone().unwrap(),
+            v.snapshot_for_test().rows,
+            "big",
+        )
     });
-    view.update(visual, |v, cx| v.toggle_snapshot_row(&big, cx));
+    view.update(visual, |v, cx| v.toggle_snapshot_row_for_test(&big, cx));
     settle(visual);
     assert!(!listed(&view, visual, "c07"), "positive: big closed again");
     code.update_in(visual, |p, w, cx| p.set_view(CodeView::Tree, w, cx));
@@ -870,7 +808,7 @@ fn contents2814_find_hits_and_tree_selection_become_where_you_are(cx: &mut TestA
     assert_eq!(marked_key(&view, visual), "c07");
     // A click in Contents selects the Tree row, and the mark follows it.
     let c12 = key_index(&view, visual, "c12");
-    view.update_in(visual, |v, w, cx| v.jump_snapshot(c12, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_snapshot_for_test(c12, w, cx));
     settle(visual);
     paint(visual);
     code.read_with(visual, |p, _| {
@@ -1029,13 +967,13 @@ fn contents2814_a_reveal_through_a_huge_container_costs_the_ui_thread_no_child_w
     let code = code(&reader, visual);
     paint(visual);
     let start = node_start(&view, visual, "k49990");
-    view.update(visual, |v, _| v.snapshot.ui_child_steps = 0);
+    view.update(visual, |v, _| v.reset_child_steps_for_test());
     let input = code.read_with(visual, |p, _| p.input().unwrap());
     input.update(visual, |input, cx| {
         input.set_selected_range(start..start, cx)
     });
     paint(visual);
-    let steps = view.read_with(visual, |v, _| v.snapshot.ui_child_steps);
+    let steps = view.read_with(visual, |v, _| v.snapshot_for_test().ui_child_steps);
     assert_eq!(
         steps, 0,
         "«where you are» samples walked {steps} children on the UI thread"
@@ -1131,16 +1069,20 @@ fn contents2814_edit_follows_each_parse_keeps_open_rows_and_the_last_valid_text(
     let input = edit_mode(&reader, visual);
     view.read_with(visual, |v, _| {
         assert!(
-            v.snapshot.edit.is_some(),
+            v.snapshot_for_test().editing,
             "positive: Contents reads the edit buffer"
         );
         assert_eq!(shown(v), ["big 30 keys", "z 2"]);
     });
     // Open «big» in Contents; the next parses keep it open.
     let big_row = view.read_with(visual, |v, _| {
-        find_row(&v.snapshot.doc.clone().unwrap(), &v.snapshot.rows, "big")
+        find_row(
+            &v.snapshot_for_test().doc.clone().unwrap(),
+            v.snapshot_for_test().rows,
+            "big",
+        )
     });
-    view.update(visual, |v, cx| v.toggle_snapshot_row(&big_row, cx));
+    view.update(visual, |v, cx| v.toggle_snapshot_row_for_test(&big_row, cx));
     settle(visual);
     assert!(listed(&view, visual, "b07"), "positive: big opened");
     // A successful parse adds the typed key; open rows stay open.
@@ -1183,7 +1125,7 @@ fn contents2814_edit_follows_each_parse_keeps_open_rows_and_the_last_valid_text(
     type_at(&input, visual, 0..0, "\n\n\n");
     type_at(&input, visual, 2..2, "  ");
     let z = key_index(&view, visual, "z");
-    view.update_in(visual, |v, w, cx| v.jump_snapshot(z, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_snapshot_for_test(z, w, cx));
     settle(visual);
     let text = editor_text(&input, visual);
     let expected = text.find("\"z\"").unwrap();
@@ -1249,22 +1191,6 @@ fn contents2814_edit_yaml_is_stale_while_invalid_and_toml_keeps_tolerant_rows(
     });
 }
 
-#[test]
-fn contents2814_offsets_map_through_line_edits() {
-    let old = "a\nb\nkey: 1\nc\n";
-    let new = "x\ny\na\nb\n  key: 1\nc\n";
-    let key = old.find("key").unwrap();
-    // The line with «key» changed (indented): the start of its replacement.
-    assert_eq!(edit::map_offset(old, new, key), new.find("  key").unwrap());
-    let c = old.find('c').unwrap();
-    assert_eq!(
-        edit::map_offset(old, new, c),
-        new.find('c').unwrap(),
-        "unchanged line keeps its column"
-    );
-    assert_eq!(edit::map_offset(old, old, 3), 3);
-}
-
 #[gpui::test]
 fn contents2814_edit_reload_with_other_content_refreshes_contents_and_clears_the_warning(
     cx: &mut TestAppContext,
@@ -1326,7 +1252,7 @@ fn contents2814_edit_never_releases_a_tree_on_the_ui_thread(cx: &mut TestAppCont
 
 fn columns(view: &Entity<View>, visual: &VisualTestContext) -> Vec<String> {
     view.read_with(visual, |v, _| {
-        v.snapshot
+        v.snapshot_for_test()
             .columns
             .as_ref()
             .map_or_else(Vec::new, |c| c.names.iter().map(|n| n.0.clone()).collect())
@@ -1335,7 +1261,7 @@ fn columns(view: &Entity<View>, visual: &VisualTestContext) -> Vec<String> {
 
 fn column_tooltips(view: &Entity<View>, visual: &VisualTestContext) -> Vec<String> {
     view.read_with(visual, |v, _| {
-        v.snapshot
+        v.snapshot_for_test()
             .columns
             .as_ref()
             .map_or_else(Vec::new, |c| c.names.iter().map(|n| n.1.clone()).collect())
@@ -1343,7 +1269,9 @@ fn column_tooltips(view: &Entity<View>, visual: &VisualTestContext) -> Vec<Strin
 }
 
 fn column_mark(view: &Entity<View>, visual: &VisualTestContext) -> Option<usize> {
-    view.read_with(visual, |v, _| v.snapshot.columns.as_ref()?.current)
+    view.read_with(visual, |v, _| {
+        v.snapshot_for_test().columns.as_ref()?.current
+    })
 }
 
 fn table(
@@ -1390,7 +1318,7 @@ fn contents2814_csv_and_tsv_list_their_columns_and_follow_the_selected_cell(
         "the selected cell's column"
     );
     // A click: the selection moves into that column, same row.
-    view.update_in(visual, |v, w, cx| v.jump_column(3, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_column_for_test(3, w, cx));
     settle(visual);
     table.read_with(visual, |t, _| {
         assert_eq!(t.selection_for_tests(), Some((2, 3)))
@@ -1434,7 +1362,7 @@ fn contents2814_a_wide_table_without_a_header_scrolls_sideways_to_the_column(
     table.update_in(visual, |t, w, cx| t.select_for_tests(1, 0, w, cx));
     settle(visual);
     let (before, _) = table.read_with(visual, |t, _| t.horizontal_for_tests());
-    view.update_in(visual, |v, w, cx| v.jump_column(200, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_column_for_test(200, w, cx));
     settle(visual);
     paint(visual);
     table.read_with(visual, |t, _| {
@@ -1482,7 +1410,10 @@ fn contents2814_a_json_array_lists_columns_only_in_table(cx: &mut TestAppContext
     settle(visual);
     paint(visual);
     view.read_with(visual, |v, _| {
-        assert!(v.snapshot.columns.is_none(), "Tree lists keys and items");
+        assert!(
+            v.snapshot_for_test().columns.is_none(),
+            "Tree lists keys and items"
+        );
         assert_eq!(shown(v)[0], "0 2 keys");
     });
     code.update_in(visual, |p, w, cx| p.set_view(CodeView::Table, w, cx));
@@ -1593,10 +1524,10 @@ fn contents2814_entering_edit_drops_the_column_list(cx: &mut TestAppContext) {
     edit_mode(&reader, visual);
     view.read_with(visual, |v, _| {
         assert!(
-            v.snapshot.columns.is_none(),
+            v.snapshot_for_test().columns.is_none(),
             "Edit shows the buffer's outline"
         );
-        assert!(v.snapshot.edit.is_some());
+        assert!(v.snapshot_for_test().editing);
         assert_eq!(shown(v)[0], "0 2 keys");
     });
 }
@@ -1618,7 +1549,7 @@ fn contents2814_a_column_click_after_a_find_with_no_rows_selects_nothing(cx: &mu
     });
     settle(visual);
     paint(visual);
-    view.update_in(visual, |v, w, cx| v.jump_column(2, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_column_for_test(2, w, cx));
     settle(visual);
     table.read_with(visual, |t, _| {
         assert_eq!(t.selection_for_tests(), None, "no row to select")
@@ -1631,7 +1562,7 @@ fn contents2814_a_column_click_after_a_find_with_no_rows_selects_nothing(cx: &mu
     });
     settle(visual);
     paint(visual);
-    view.update_in(visual, |v, w, cx| v.jump_column(2, w, cx));
+    view.update_in(visual, |v, w, cx| v.jump_column_for_test(2, w, cx));
     settle(visual);
     table.read_with(visual, |t, _| {
         assert_eq!(t.selection_for_tests(), Some((1, 2)))

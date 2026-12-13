@@ -14,7 +14,7 @@ pub(super) fn render_file(
     outline: Entity<file_outline::View>,
     cx: &mut Context<Reader>,
 ) -> AnyElement {
-    file_outline::View::bind(&outline, reader, cx);
+    file_outline::bind(&outline, reader, cx);
     let p = brand::palette(cx);
     let faint = brand::reader_palette(cx).text_faint;
     let section = |icon: &'static str, label: String| {

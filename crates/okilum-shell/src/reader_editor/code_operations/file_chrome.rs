@@ -7,15 +7,7 @@ use crate::reader_viewer_chrome::{LiveSlot, ViewerAction, ViewerChrome, ViewerVi
 use gpui::Action as _;
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{button::DropdownButton, input::InputState, menu::PopupMenu};
-
-/// The one strict verdict for an immutable editable revision. Contents can
-/// consume this same snapshot/verdict; no value tree or flattened copy is kept
-/// beside the editor, and no second validity model is inferred from a grammar.
-pub(crate) struct JsonSnapshot {
-    pub(crate) source: SourceSnapshot,
-    pub(crate) verdict: Result<Result<(), model::Invalid>, String>,
-    pub(crate) diagnostic: Option<JsonError>,
-}
+use okilum_shell_viewers::reader_file_outline::JsonSnapshot;
 
 pub(crate) struct FileChrome {
     reader: WeakEntity<Reader>,
