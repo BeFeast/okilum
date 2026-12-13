@@ -219,7 +219,7 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use crate::prelude::*;
+        use super::*;
         use ::core::prelude::v1::test;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 

@@ -76,7 +76,7 @@ suite issue1588 120 cargo test --locked -p okilum-shell --lib issue1588_ -- --no
 suite board-waiting 120 cargo test --locked -p okilum-t3 board::waiting::tests:: -- --nocapture
 # #2497: explicit non-empty performance/cache and picker verdicts.
 suite manager-performance 120 cargo test --locked -p okilum-shell --lib project::performance::tests:: -- --nocapture
-suite board-model-interactions 120 cargo test --locked -p okilum-shell --lib project::models::interaction_tests:: -- --nocapture
+suite board-model-interactions 120 cargo test --locked -p okilum-shell-project --lib project::models::interaction_tests:: -- --nocapture
 suite board-peek-model 120 cargo test --locked -p okilum-t3 peek_2531_ -- --nocapture
 # Run the source/input acceptance groups independently, so an unrelated native
 # task abort cannot hide their verdict behind an unfinished full shell binary.
@@ -93,7 +93,7 @@ suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --li
 # #3517: the outline GPUI Reader tests run in their own integration harness.
 suite reader-outline-tests-draft-1320 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_outline reader_outline::tests::draft_1320_ -- --nocapture
 # #2518: explicit non-empty real-socket/paint timing regression before shell-full.
-suite manager-ttfm 120 cargo test --locked -p okilum-shell --lib manager_ttfm_ -- --nocapture
+suite manager-ttfm 120 cargo test --locked -p okilum-shell-project --lib manager_ttfm_ -- --nocapture
 # #2045: require the native retention and restore regressions.
 suite issue2045 120 cargo test --locked -p okilum-shell --lib issue2045_ -- --nocapture
 # #2568: Restore of an archived old path names a possible rename and waits for confirmation.
