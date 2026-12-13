@@ -14,6 +14,8 @@ mod diagnostic_io;
 pub mod hooks;
 pub mod project;
 pub mod project_terminal;
+pub mod reader_manager_links;
+pub mod reader_manager_occlusion;
 pub mod reader_manager_start;
 pub mod reader_project_create;
 pub mod reader_project_navigation;
@@ -131,15 +133,6 @@ pub(crate) mod reader_diagnostics {
             return Some(local.0.clone());
         }
         crate::hooks::diagnostics_trace(cx).map(|sink| Trace { sink })
-    }
-}
-
-pub(crate) mod reader_manager_links {
-    /// An http(s) URL the system browser may open; anything else is refused.
-    pub(crate) fn external_url(raw: &str) -> Option<url::Url> {
-        url::Url::parse(raw)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
     }
 }
 

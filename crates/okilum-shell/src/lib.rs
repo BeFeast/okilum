@@ -194,8 +194,6 @@ mod reader_scroll_geometry_tests;
 #[cfg(any(unix, windows))]
 mod reader_source_history;
 mod reader_startup;
-#[cfg(test)]
-mod reader_table_tests;
 mod reader_task_actions;
 mod reader_tasks;
 #[cfg(any(unix, windows))]
