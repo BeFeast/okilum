@@ -84,9 +84,14 @@ func focusAndResize(pid: pid_t, width: Double, height: Double) {
 }
 
 func sendKey(code: UInt16, cmd: Bool) {
-    let flags: CGEventFlags = cmd ? .maskCommand : []
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
+    let src = CGEventSource(stateID: .hidSystemState)
+    let flags: CGEventFlags = cmd ? CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x000008) : []
+    if cmd, let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: true) {
+        cmdDown.flags = flags
+        cmdDown.post(tap: .cghidEventTap)
+    }
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else {
         fputs("failed to create CGEvent\n", stderr)
         exit(2)
     }
@@ -94,6 +99,10 @@ func sendKey(code: UInt16, cmd: Bool) {
     up.flags = flags
     down.post(tap: .cghidEventTap)
     up.post(tap: .cghidEventTap)
+    if cmd, let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: false) {
+        cmdUp.flags = []
+        cmdUp.post(tap: .cghidEventTap)
+    }
 }
 
 func pixelHash(path: String) {
@@ -207,8 +216,10 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
     home = base / "home"
     state = home / "okilum"
     vault = base / "notes"
-    state.mkdir(parents=True)
-    vault.mkdir()
+    state.mkdir(parents=True, mode=0o700)
+    os.chmod(home, 0o700)
+    os.chmod(state, 0o700)
+    vault.mkdir(mode=0o700)
     source = fixtures.notes()[name] if source is None else source
     (vault / name).write_bytes(source)
     layout = {"note": name, "source": True, "live_preview": live}
@@ -307,16 +318,33 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
 
         # Positive control 2: copied editor buffer holds the edit.
         subprocess.run(["pbcopy"], input=b"", check=True, timeout=5)
-        subprocess.run([str(helper), "key", "0", "cmd"], check=True, timeout=5)   # Cmd+A
-        time.sleep(0.05)
-        subprocess.run([str(helper), "key", "8", "cmd"], check=True, timeout=5)   # Cmd+C
+        osascript = subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to keystroke "a" using command down',
+             "-e", "delay 0.08",
+             "-e", 'tell application "System Events" to keystroke "c" using command down'],
+            capture_output=True, text=True, timeout=5,
+        )
+        if osascript.returncode != 0:
+            subprocess.run([str(helper), "key", "0", "cmd"], check=True, timeout=5)
+            time.sleep(0.08)
+            subprocess.run([str(helper), "key", "8", "cmd"], check=True, timeout=5)
+
+        expected = source + b"\n" if raw_tail else b"x" + source
+        last_copied = [b""]
 
         def buffer_changed():
             copied = subprocess.run(["pbpaste"], capture_output=True, timeout=2)
-            expected = source + b"\n" if raw_tail else b"x" + source
+            last_copied[0] = copied.stdout
             return copied.returncode == 0 and copied.stdout == expected
 
-        probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
+        try:
+            probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
+        except NoEvidence as exc:
+            preview = repr(last_copied[0][:80])
+            raise NoEvidence(
+                f"{exc} (got {len(last_copied[0])} B vs expected {len(expected)} B, head={preview})"
+            ) from exc
         proof = {
             "scenario": f"{'live' if live else 'source'}:{name}", "rep": rep,
             "opened": opened, "edited": edited, "pixels_changed": True,
