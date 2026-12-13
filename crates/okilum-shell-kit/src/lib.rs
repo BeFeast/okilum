@@ -48,6 +48,7 @@ pub mod reader_layout;
 pub mod reader_open_windows;
 pub mod reader_perf_probe;
 pub mod reader_projects_help;
+pub mod reader_recent_clear;
 pub mod reader_recent_order;
 pub mod reader_recent_selection;
 pub mod reader_recent_vaults;

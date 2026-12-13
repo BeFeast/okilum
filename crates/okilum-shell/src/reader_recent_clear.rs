@@ -23,13 +23,7 @@ struct Cleared {
 
 /// The palette's «Clear recent notes» command is offered for these typed
 /// words, from «clear» on: a shorter query is looking for a note.
-pub(super) fn command_matches(query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    query.starts_with("clear")
-        && ["clear recent notes", "clear recents"]
-            .iter()
-            .any(|command| command.starts_with(&query))
-}
+pub(super) use okilum_shell_kit::reader_recent_clear::command_matches;
 
 impl Reader {
     /// Something that «Clear recent notes» would remove.
@@ -140,34 +134,5 @@ impl Reader {
         self.recent_switcher.restore_history(cleared.documents);
         self.save_sidebar(cx);
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::command_matches;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn the_command_answers_to_its_name_not_to_a_prefix_of_a_note() {
-        for query in [
-            "clear",
-            "Clear rec",
-            "clear recent notes",
-            " clear recents ",
-        ] {
-            assert!(command_matches(query), "{query}");
-        }
-        for query in [
-            "",
-            "c",
-            "cl",
-            "recent",
-            "clearance",
-            "clear notes",
-            "clear x",
-        ] {
-            assert!(!command_matches(query), "{query}");
-        }
     }
 }

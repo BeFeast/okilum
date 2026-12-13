@@ -68,7 +68,7 @@ jobs:
           # #1271: Enter opens and Esc cancels the link confirmation.
           @('okilum-shell', 'reader_open::entry_tests::link_confirmation_answers_enter_and_escape'),
           # #1391: «Copy absolute path» copies C:\..., not the verbatim \\?\C:\... form.
-          @('okilum-shell', 'reader_files::tests::copy_absolute_path_is_the_plain_path_of_the_file')
+          @('okilum-shell-viewers', 'reader_files::tests::copy_absolute_path_is_the_plain_path_of_the_file')
         )) {
           $pkg = $entry[0]
           $test = $entry[1]

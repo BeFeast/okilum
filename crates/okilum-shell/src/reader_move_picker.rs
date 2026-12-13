@@ -48,18 +48,7 @@ impl Render for TreeDrag {
     }
 }
 
-fn folder_label(path: &str) -> String {
-    if path.is_empty() {
-        "Vault root".into()
-    } else {
-        path.replace('/', " › ")
-    }
-}
-fn valid_destination(from: &str, folder: &str) -> bool {
-    !from.is_empty()
-        && !Path::new(folder).starts_with(from)
-        && Path::new(from).parent().unwrap_or(Path::new("")) != Path::new(folder)
-}
+use okilum_shell_text::reader_move::{folder_label, move_error, valid_destination};
 
 /// A folder row (or the Folders header for vault root) is the only drop target.
 pub(super) fn drop_target(
@@ -112,23 +101,6 @@ pub(super) fn draggable(
     row.on_drag(TreeDrag { root, from, label }, |drag, _, _, cx| {
         cx.new(|_| drag.clone())
     })
-}
-fn move_error(error: &anyhow::Error) -> &'static str {
-    let text = format!("{error:#}");
-    if let Some(message) = reader_diagnostics::cloud_file_operation_notice(&text) {
-        return message;
-    }
-    if text.contains("exist") || text.contains("occupied") {
-        "This folder already contains that name."
-    } else if text.contains("read-only") {
-        "This vault is read-only."
-    } else if text.contains("unsaved") || text.contains("draft") {
-        "Save or recover unsaved edits first."
-    } else if text.contains("operation") {
-        "Finish the current operation first."
-    } else {
-        "Cannot move this item here. Choose another folder or try again."
-    }
 }
 
 #[derive(Default)]
@@ -558,16 +530,6 @@ impl Render for FolderPicker {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-
-    #[test]
-    fn destinations_exclude_self_descendants_and_current_parent() {
-        assert!(!valid_destination("Source", "Source"));
-        assert!(!valid_destination("Source", "Source/Child"));
-        assert!(!valid_destination("Source/Note.md", "Source"));
-        assert!(!valid_destination("Note.md", ""));
-        assert!(valid_destination("Source", "Source archive"));
-        assert!(valid_destination("Source/Note.md", ""));
-    }
 
     #[gpui::test]
     fn picker_and_tree_drop_use_link_move_and_exact_undo(cx: &mut TestAppContext) {
