@@ -857,6 +857,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
     use gpui_component::input::Undo;
 
     /// `|` is the caret.
