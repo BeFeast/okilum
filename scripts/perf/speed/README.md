@@ -88,13 +88,46 @@ at the product budget, so that metric reports FAIL until the open is fixed.
 In the diagnostic log the worker has the note's source after ~1 s; the UI
 thread then spends ~55 s after `first_ui_stage` before `note_open_set_text`.
 
+## Consuming exact-source reports for Stable (#3561)
+
+Stable promotion consumes one or more exact-source reports (`summary.json` from
+`collect.py` or `report.json` from `judge.py`) for a candidate SHA via
+`consume.py`:
+
+```sh
+python3 scripts/perf/speed/consume.py \
+  --candidate-sha <40-char candidate sha> \
+  --report linux-gpu:reference=/path/to/linux-gpu-summary.json \
+  --report hosted=/path/to/hosted-summary.json \
+  --report linux-ct:xvfb-ct=/path/to/ct-summary.json
+```
+
+Rules enforced by `consume.py`:
+
+- **Exact-source SHA matching:** every report must carry a valid 40-char hex
+  `source_commit` matching `--candidate-sha` (case-insensitive). A different
+  commit is rejected as `STALE`; missing or invalid provenance is `UNAVAILABLE`.
+- **Unavailable evidence:** zero reports, missing files, corrupt JSON, or any
+  metric without finite `measured` samples produces `UNAVAILABLE` (never a
+  silent pass).
+- **Profiles:** `reference` judges against the strict `product_budget_ms`
+  thresholds and flags breaches as `P1_REGRESSION`. `hosted` and `xvfb-ct`
+  judge only against their runner-specific ceilings (`CEILING_FAIL`), keeping
+  strict product budgets informational.
+- **Report-only default:** without `--enforce`, `consume.py` exits `0` for every
+  verdict so Stable promotion is never blocked until Oleg authorizes enforcement
+  in `docs/releases.md`. With `--enforce`, exit codes are `0` (`PASS`), `1`
+  (`P1_REGRESSION` / `CEILING_FAIL`), or `2` (`STALE` / `UNAVAILABLE`).
+
 ## Files
 
 | file | what |
 |---|---|
 | `collect.py` | runs the app rounds, reads the search JSON, writes `summary.json` |
 | `judge.py` | verdict, Markdown table, exit code (`--enforce`) |
+| `consume.py` | #3561: exact-source Stable report consumer (`reference`, `hosted`, `xvfb-ct`), report-only by default |
 | `budgets.json` | product budgets and hosted ceilings |
 | `notes.py`, `manifest.json` | the pinned notes |
 | `test_speed.py` | verdict, pairing, controls and pin tests |
+| `test_consume.py` | #3561: exact-source SHA, unavailable evidence, P1 vs ceiling, and report-only CLI tests |
 | `typing_phases.py` | #3564: splits each typing sample into inject / apply / tick wait / frame / pacing / `typing_ms` (`presented_ns`) / total (`monotonic_ns`) from the app's own stamps; with a `build-linux-trace.sh` binary and `--trace`, the frame into draw phases and present |
