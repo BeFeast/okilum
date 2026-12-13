@@ -279,3 +279,37 @@ running with About retry still enabled. The existing cancellation cases addition
 assert no retained retry, readiness, guard request or termination approval after
 Cancel. A GPUI regression draws and clicks the actual restored About action.
 These checks require normal hosted CI; they were not executed locally.
+
+
+## Older source behind a higher build number (#3769)
+
+A local Sprint build takes the next number above the published appcast. A
+hosted beta whose build number (`5000 + run number`) was reserved earlier, for
+an older main commit, can publish after that Sprint with a higher number, and
+Sparkle would then install older code over the newer Sprint build.
+
+The publisher cannot see what Sprint installed on a particular Mac, and
+refusing every superseded beta at publication would starve the beta channel
+while main keeps moving (`publication.snapshot_run`). So the installed build
+decides. Sprint writes `OkilumSourceAncestors` into `Info.plist`: the
+first-parent main commits its source contains, newest 256, excluding the
+source itself. The bridge refuses an appcast item whose `okilum:source` is in
+that list:
+
+- at discovery, through Sparkle's public `shouldProceedWithUpdate`
+  delegate method: the item is not offered or downloaded, and About reports
+  up to date (`OkilumUpdate/8` maps to the no-update path);
+- at Ready/Restart/Quit verification (`TSCheckFreshness`), because Sparkle
+  resumes an installer inherited from an earlier build without asking
+  `shouldProceedWithUpdate`. The prepared installer is cancelled with Skip.
+
+Builds without the key (hosted betas, whose feed order the publisher already
+keeps monotonic) and items without `okilum:source` behave as before. A beta
+of the same commit, or of a main commit newer than the Sprint's fork point,
+still installs. Sparkle owns all other selection.
+
+Hosted regressions: `older-source` installs version 1 with the fixture commit
+in its ancestry and offers version 2 built from it (uppercase, padded, to
+exercise normalization): no offer, no archive request, `report 0`, version 1
+still installed. `newer-source` is the positive control with a source outside
+the ancestry: the same lifecycle as `unchanged` installs version 2.

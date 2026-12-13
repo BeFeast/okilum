@@ -27,6 +27,12 @@ What it does:
 2. **Build number:** one above the newest of the appcast, installed bundle,
    and last local reservation. Without the feed, set `OKILUM_SPRINT_BUILD`
    to a number above them. Sprint records the reservation under its build lock.
+   A hosted beta already in flight for an older main commit can still finish
+   later with a higher number (#3769). Sprint therefore writes the main
+   commits the build contains (`OkilumSourceAncestors`, first-parent, newest
+   256) into `Info.plist`, and the app refuses an update whose
+   `okilum:source` is one of them. A beta of the same commit or of a newer
+   main commit still replaces the Sprint build.
 3. Waits for the shared Mac heavy-build lock, then builds the `sprint` profile
    at normal priority, adds the Sync helper and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).

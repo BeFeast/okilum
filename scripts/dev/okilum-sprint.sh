@@ -83,6 +83,26 @@ def next_build(appcast, minimum=1):
     return max(max(builds) + 1, minimum), max(builds), max(betas) if betas else 0
 
 
+# Main commits the build contains, newest first (#3769). A hosted beta of an
+# older main commit can finish after this Sprint with a higher build number;
+# the app refuses an update whose okilum:source is in this list. Bounded so
+# Info.plist stays small (far more merges than one hosted beta stays in flight).
+ANCESTOR_LIMIT = 256
+
+
+def source_ancestors(sha, main_ref='refs/remotes/origin/main', limit=ANCESTOR_LIMIT, cwd=None):
+    def git(*args):
+        return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.split()
+    try:
+        base = git('merge-base', sha, main_ref)[0]
+    except (subprocess.CalledProcessError, IndexError):
+        return []  # no shared main history: no ancestry claim
+    # First-parent main only: published betas are built from main tips. The
+    # build's own commit stays allowed (a hosted beta of the same source).
+    commits = git('rev-list', '--first-parent', f'--max-count={limit + 1}', base)
+    return [commit for commit in commits if commit != sha][:limit]
+
+
 def registered_copies(dump, bundle_id, keep):
     """Bundles `lsregister -dump` lists for bundle_id other than keep (or inside it)."""
     keep = os.path.normpath(keep)
@@ -344,6 +364,7 @@ def main():
     parser.add_argument('--trim-target')
     parser.add_argument('--next-build', action='store_true', help='appcast on stdin')
     parser.add_argument('--minimum-build', type=int, default=1)
+    parser.add_argument('--source-ancestors', metavar='SHA', help='main commits the build contains')
     parser.add_argument('--registered-copies', nargs=2, metavar=('BUNDLE_ID', 'KEEP'), help='dump on stdin')
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     args = parser.parse_args()
@@ -358,6 +379,9 @@ def main():
         return
     if args.next_build:
         print(*next_build(sys.stdin.buffer.read(), args.minimum_build))
+        return
+    if args.source_ancestors:
+        print(*source_ancestors(args.source_ancestors), sep='\n')
         return
     if args.registered_copies:
         for copy in registered_copies(sys.stdin.read(), *args.registered_copies):
@@ -893,9 +917,11 @@ python3 scripts/third-party-notices.py --stage "$bundle_stage/Contents/Resources
 python3 scripts/pdfium-setup.py mac-arm64 "$bundle_stage/Contents/Frameworks" "$bundle_stage/Contents/Resources/Licenses/PDFium"
 codesign --force --options runtime --sign "$SPRINT_IDENTITY" "$bundle_stage/Contents/Frameworks/libpdfium.dylib"
 # Reuse the canonical bundle/Info.plist template from build-macos-ci.sh.
-python3 - "$bundle_stage" "$sha" "$build" <<'PY'
-import pathlib, plistlib, sys
+ancestors=$(python3 "$reporter" --source-ancestors "$sha")
+OKILUM_SOURCE_ANCESTORS="$ancestors" python3 - "$bundle_stage" "$sha" "$build" <<'PY'
+import os, pathlib, plistlib, sys
 stage, sha, build = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+ancestors = os.environ.get('OKILUM_SOURCE_ANCESTORS', '').split()
 source = pathlib.Path('scripts/build-macos-ci.sh').read_text()
 template = source.split('cat >"$APP/Contents/Info.plist" <<PLIST\n', 1)[1].split('\nPLIST\n', 1)[0]
 for key, value in {'BUNDLE_ID':'com.befeast.okilum', 'DISPLAY_VERSION':'0.1.' + build,
@@ -903,6 +929,8 @@ for key, value in {'BUNDLE_ID':'com.befeast.okilum', 'DISPLAY_VERSION':'0.1.' + 
                    'SPARKLE_PUBLIC_ED_KEY':'TH/Jc6vRfSSFtR3R2rLqBGBnFylMUWdKJ6dr18Ys8CY='}.items():
     template = template.replace('$' + key, value)
 info = plistlib.loads(template.encode())
+# The updater refuses a newer-numbered beta of these older commits (#3769).
+info['OkilumSourceAncestors'] = ancestors
 (stage / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
 PY
 # No LaunchServices environment injection; the launcher sets process env.
