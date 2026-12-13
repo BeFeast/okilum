@@ -165,8 +165,6 @@ use reader_link_navigation::handle_link;
 #[cfg(test)]
 mod input_navigation_tests;
 #[cfg(test)]
-mod input_newline_tests;
-#[cfg(test)]
 mod reader_agent_imports_tests;
 #[cfg(test)]
 mod reader_agent_language_tests;
@@ -218,7 +216,7 @@ mod reader_update_restart;
 mod reader_view_query;
 mod reader_welcome;
 use okilum_shell_kit::search_label;
-mod text_ranges;
+use okilum_shell_text::text_ranges;
 mod theme_picker;
 mod ui_zoom;
 mod updater;
@@ -1851,9 +1849,6 @@ mod issue2957_tests;
 
 #[cfg(test)]
 mod issue2957_focus_kept_tests;
-
-#[cfg(test)]
-mod issue1669_test_teardown_tests;
 
 #[cfg(test)]
 mod action_inventory_tests;

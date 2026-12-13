@@ -26,6 +26,7 @@ pub mod reader_agent_language;
 pub mod reader_agents_context;
 pub mod reader_code;
 pub mod reader_code_language;
+pub mod reader_daily_notes;
 pub mod reader_document;
 pub mod reader_embeds;
 pub mod reader_fonts;
@@ -41,6 +42,7 @@ pub mod reader_templates;
 pub mod reader_text_zoom;
 pub mod source_presentation;
 pub mod table_grid;
+pub mod text_ranges;
 pub mod writing_modes;
 
 #[cfg(test)]
@@ -49,6 +51,10 @@ mod gutter_tests;
 pub mod input_anchor_tests;
 #[cfg(test)]
 mod input_frame_cost_tests;
+#[cfg(test)]
+mod input_newline_tests;
+#[cfg(test)]
+mod issue2821_tests;
 #[cfg(test)]
 mod issue3073_tests;
 #[cfg(any(test, feature = "test-support"))]

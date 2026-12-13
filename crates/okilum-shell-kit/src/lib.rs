@@ -69,6 +69,8 @@ pub mod vault_name;
 pub mod vault_switcher;
 pub mod window_state;
 
+#[cfg(test)]
+mod issue1669_test_teardown_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(test)]

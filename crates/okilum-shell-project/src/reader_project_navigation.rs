@@ -14,6 +14,9 @@ use okilum_t3::projects::{
 
 pub mod t3_picker;
 
+#[cfg(test)]
+mod token_tests;
+
 pub type Gateways = std::collections::BTreeMap<String, Arc<dyn okilum_t3::ManagerGateway>>;
 
 /// Local metadata and logo paths are available before any network operation.

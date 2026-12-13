@@ -11,8 +11,6 @@ pub(crate) mod agent_skills;
 pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
 pub(crate) mod performance;
-#[cfg(test)]
-pub(crate) mod rules_reread;
 
 #[cfg(all(test, native_manager))]
 mod panel_tests;

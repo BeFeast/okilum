@@ -1,5 +1,6 @@
 //! #1592: rules scope from the Rules stack, readiness without a connection,
 //! and the connected send path through the fake T3 gateway.
+use super::super::fixture;
 use super::*;
 use ::core::prelude::v1::test;
 use std::collections::BTreeSet;
@@ -58,7 +59,6 @@ fn scope_is_the_rules_stack_plus_agent_files_inside_the_project() {
 
 #[test]
 fn notice_says_rules_load_at_start_and_never_claims_delivery_offline() {
-    use crate::reader_agents_offer::rules_notice;
     let connected = rules_notice("Dev/Areas/demo/CLAUDE.md", None, false);
     assert!(connected.starts_with("CLAUDE.md saved."));
     assert!(connected.contains("reads its rules only when it starts"));
