@@ -19,7 +19,7 @@ use super::lists;
 use super::*;
 use gpui_component::input::{Enter, Indent, IndentInline, Outdent, OutdentInline};
 pub(super) use okilum_shell_text::code_comforts::{
-    block_at, blocks, fence, typed_hook, Block, Indentation,
+    block_at, blocks, typed_hook, Block, Indentation,
 };
 use okilum_shell_text::code_comforts::{enter, indent, toggle_comment};
 use std::ops::Range;

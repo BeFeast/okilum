@@ -11,8 +11,10 @@
 mod diagnostic_io;
 
 pub mod block_context;
+pub mod block_entry;
 pub mod code_comforts;
 pub mod encoding_notice;
+pub mod external_edit;
 pub mod extra_blank_line_hints;
 pub mod hooks;
 pub mod inline_completion;
@@ -37,6 +39,7 @@ pub mod reader_remote_markdown;
 pub mod reader_text_zoom;
 pub mod source_presentation;
 pub mod table_grid;
+pub mod writing_modes;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod input_anchor_tests;
