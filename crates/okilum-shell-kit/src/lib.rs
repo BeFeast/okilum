@@ -54,6 +54,7 @@ pub mod reader_startup_saved_target;
 pub mod reader_sync_help;
 pub mod reader_tree;
 pub mod reader_ui_state;
+pub mod reader_welcome;
 pub mod reading_density;
 pub mod recent_hover;
 pub mod search_label;
@@ -62,6 +63,7 @@ pub mod settings_caption;
 pub mod settings_row;
 pub mod ui_zoom;
 pub mod ui_zoom_diagnostics;
+pub mod vault_name;
 pub mod vault_switcher;
 pub mod window_state;
 
