@@ -1,0 +1,49 @@
+# A note makes no favicon request until its web hover card is shown.
+# Two different links to the same origin share the successful icon.
+appearance: light
+preferences:
+  note_open_mode: read
+  full_note_width: true
+rig:
+  persistent_pointer: true
+favicon_canary: true
+region: [280, 100, 1078, 660]
+note: |
+  # Link hover cards
+
+  | Kind | Link |
+  | ---- | ---- |
+  | Audio | [Chime](assets/Chime-with-an-exceptionally-long-name-for-the-Reader-link-card.wav) |
+  | Missing | [Gone](assets/missing.wav) |
+  | Web | [Upstream]({canary_url}/private?token=fixture) |
+  | Web | [Docs]({canary_url}/another) |
+ready_text: Link hover cards
+wait_for_vault: 20
+steps:
+  - id: opened-note
+    canary_connections: 0
+  - id: hover-first-link
+    hover_direct: [730, 309]
+    wait: 1.2
+    region: [751, 364, 318, 75]
+    text: [Open link, Copy URL]
+    pixels: &favicon
+      region: [740, 354, 65, 60]
+      expression: r<0.05 && g>0.80 && g<0.95 && b<0.05
+      min: 200
+      max: 410
+  - id: loaded-once
+    canary_connections: 1
+  - id: leave-card
+    hover_direct: [1180, 560]
+    wait: 0.5
+    text_absent: Copy URL
+  - id: hover-another-link-to-same-origin
+    hover_direct: [678, 341]
+    wait: 1.2
+    region: [699, 396, 318, 75]
+    text: [Open link, Copy URL]
+    pixels:
+      <<: *favicon
+      region: [688, 386, 65, 60]
+    canary_connections: 1

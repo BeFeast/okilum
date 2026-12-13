@@ -6902,6 +6902,7 @@ dependencies = [
  "merman",
  "okilum-core",
  "okilum-gpui",
+ "okilum-http",
  "okilum-shell-editor",
  "okilum-shell-kit",
  "okilum-shell-platform",

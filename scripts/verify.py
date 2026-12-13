@@ -711,7 +711,8 @@ class NetworkCanary:
     """Loopback listener for `network_canary: true`; fixtures point URLs at it
     via `{canary_url}`, and every accepted TCP connection counts as a fetch."""
 
-    def __init__(self):
+    def __init__(self, favicon=False):
+        self.favicon = favicon
         self.sock = socket.create_server(('127.0.0.1', 0))
         self.url = f'http://127.0.0.1:{self.sock.getsockname()[1]}'
         self.lock = threading.Lock()
@@ -735,7 +736,24 @@ class NetworkCanary:
                 return
             with self.lock:
                 self.count += 1
-            connection.close()
+            with connection:
+                if self.favicon:
+                    try:
+                        connection.settimeout(1)
+                        with connection.makefile('rb') as request:
+                            if request.readline(4096).startswith(b'GET /favicon.ico '):
+                                while request.readline(4096).strip():
+                                    pass
+                                # A solid green square makes the actual icon easy to assert.
+                                pixels = bytes((0, 224, 0)) * (16 * 16)
+                                bmp = struct.pack('<2sIHHI', b'BM', 54 + len(pixels), 0, 0, 54)
+                                bmp += struct.pack('<IiiHHIIIIII', 40, 16, 16, 1, 24, 0,
+                                                   len(pixels), 0, 0, 0, 0) + pixels
+                                headers = (f'HTTP/1.1 200 OK\r\nContent-Type: image/bmp\r\n'
+                                           f'Content-Length: {len(bmp)}\r\nConnection: close\r\n\r\n')
+                                connection.sendall(headers.encode('ascii') + bmp)
+                    except OSError:
+                        pass
 
     def connections(self):
         with self.lock:
@@ -1565,10 +1583,14 @@ def run_app(args, scenario, output, result):
             vault.mkdir()
         else:
             shutil.copytree(args.scratch_vault, vault)
+        canary = NetworkCanary(favicon=scenario.get('favicon_canary', False)) if (
+            scenario.get('network_canary') or scenario.get('favicon_canary')) else None
         if 'note' in scenario:
-            (vault / 'scenario.md').write_text(scenario['note'])
+            note = scenario['note']
+            if canary is not None:
+                note = note.replace('{canary_url}', canary.url)
+            (vault / 'scenario.md').write_text(note)
         copy_vault_fixture(vault, scenario.get('vault'))
-        canary = NetworkCanary() if scenario.get('network_canary') else None
         generate = scenario.get('generate', ())
         if canary is not None:
             result['canary_control'] = 1
@@ -1884,6 +1906,8 @@ def run_app(args, scenario, output, result):
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
                     launch_env = {**rig.env, **appimage_env, **slow_io_env}
+                    launch_env['OKILUM_VERIFY_FAVICON_ORIGIN'] = (
+                        canary.url if scenario.get('favicon_canary') else '')
                     if scenario.get('network_vault'):
                         launch_env['OKILUM_VERIFY_NETWORK_VAULT'] = str(vault)
                     if appimage:
@@ -2194,7 +2218,7 @@ def run_app(args, scenario, output, result):
                             if step.get('declared_tree_roots'):
                                 check_declared_tree_roots(vault, check['text'], check)
                         if 'canary_connections' in step:
-                            require(canary is not None, 'canary_connections needs network_canary: true')
+                            require(canary is not None, 'canary_connections needs network_canary or favicon_canary')
                             check['canary_connections'] = canary.connections()
                             require(check['canary_connections'] == step['canary_connections'], check)
                         if 't3_opened_url' in step:

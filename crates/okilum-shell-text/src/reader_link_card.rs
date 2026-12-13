@@ -1,10 +1,12 @@
-//! Custom-drawn Reader link hover cards (#3806). Metadata comes from prepared
-//! link state only; painting never reads from disk.
+//! Custom-drawn Reader link hover cards (#3806). Painting uses prepared link
+//! state and cached favicons without disk or network I/O.
 use crate::{prelude::*, prepared_links::external_tooltip};
 use gpui_base::{ElementExt as _, POPUP_PRIORITY};
 use okilum_core::document_links::{self, prepared::LinkState};
 use okilum_shell_kit::{brand, lucide, recent_hover};
 use std::collections::BTreeMap;
+
+mod favicon;
 
 const SHOW_DELAY: Duration = Duration::from_millis(150);
 const LEAVE_DELAY: Duration = Duration::from_millis(300);
@@ -102,6 +104,8 @@ impl Hover {
                 hover.visible = visible;
                 if !visible {
                     hover.url = None;
+                } else if let Some(url) = hover.url.as_deref() {
+                    favicon::request(url, cx);
                 }
                 cx.notify();
             });
@@ -314,6 +318,18 @@ fn paint(
             .text_color(theme.muted_foreground)
             .child(value)
     };
+    let icon = if let Some(image) = favicon::cached(&model.copy, cx) {
+        img(image)
+            .size(px(20.))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element()
+    } else {
+        Icon::default()
+            .path(model.icon.clone())
+            .with_size(px(20.))
+            .text_color(theme.foreground)
+            .into_any_element()
+    };
     let copy_value = model.copy.clone();
     let button = |id, label| Button::new(id).xsmall().ghost().label(label);
     let card = v_flex()
@@ -343,12 +359,7 @@ fn paint(
                         .size(icon_size)
                         .rounded(px(6.))
                         .bg(chip_bg)
-                        .child(
-                            Icon::default()
-                                .path(model.icon.clone())
-                                .with_size(px(20.))
-                                .text_color(theme.foreground),
-                        ),
+                        .child(icon),
                 )
                 .child(
                     v_flex()

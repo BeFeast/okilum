@@ -6,9 +6,9 @@
 //! Derived metadata and thumbnails live in the app cache directory outside the
 //! vault so they remain rebuildable from canonical `.url` files.
 use crate::prelude::*;
+use okilum_http::resolve_public_host;
 use sha2::{Digest, Sha256};
 use std::io::Read as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_URL_FILE_BYTES: u64 = 64 * 1024;
@@ -193,97 +193,6 @@ impl FetchPolicy {
     }
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr, allow_loopback: bool) -> bool {
-    if ip.is_loopback() {
-        return !allow_loopback;
-    }
-    let [a, b, ..] = ip.octets();
-    ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || (a == 0)
-        || (a == 100 && (64..128).contains(&b))
-        || (a == 192 && b == 0)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a >= 240)
-}
-
-fn is_disallowed_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
-    if ip.is_loopback() {
-        return !allow_loopback;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4, allow_loopback);
-    }
-    let first = ip.segments()[0];
-    ip.is_unspecified()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-}
-
-fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4, allow_loopback),
-        IpAddr::V6(v6) => is_disallowed_ipv6(v6, allow_loopback),
-    }
-}
-
-pub(crate) fn validate_and_resolve(
-    url: &url::Url,
-    policy: FetchPolicy,
-) -> anyhow::Result<Vec<SocketAddr>> {
-    anyhow::ensure!(
-        matches!(url.scheme(), "http" | "https"),
-        "Unsupported URL scheme"
-    );
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow::anyhow!("Missing port"))?;
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => {
-            anyhow::ensure!(
-                !is_disallowed_ipv4(ip, policy.allow_loopback),
-                "Blocked non-public IP address"
-            );
-            Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)])
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            anyhow::ensure!(
-                !is_disallowed_ipv6(ip, policy.allow_loopback),
-                "Blocked non-public IP address"
-            );
-            Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)])
-        }
-        Some(url::Host::Domain(domain)) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            let is_localhost = lower == "localhost" || lower.ends_with(".localhost");
-            if is_localhost && !policy.allow_loopback {
-                anyhow::bail!("Blocked localhost host");
-            }
-            if lower.ends_with(".local") || lower.ends_with(".internal") {
-                anyhow::bail!("Blocked local network host");
-            }
-            let addrs: Vec<SocketAddr> = (domain, port)
-                .to_socket_addrs()
-                .map_err(|e| anyhow::anyhow!("DNS resolution failed: {e}"))?
-                .collect();
-            anyhow::ensure!(!addrs.is_empty(), "No addresses resolved for host");
-            for addr in &addrs {
-                anyhow::ensure!(
-                    !is_disallowed_ip(addr.ip(), policy.allow_loopback),
-                    "Blocked non-public resolved address"
-                );
-            }
-            Ok(addrs)
-        }
-        None => anyhow::bail!("URL has no host"),
-    }
-}
-
 struct BoundedResponse {
     final_url: url::Url,
     content_type: Option<String>,
@@ -299,7 +208,7 @@ fn fetch_bounded(
 ) -> anyhow::Result<BoundedResponse> {
     let mut current = start_url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let addrs = validate_and_resolve(&current, policy)?;
+        let addrs = resolve_public_host(&current, policy.allow_loopback)?;
         let mut builder = okilum_http::per_request_builder(
             okilum_shell_platform::hooks::release_version(),
             timeout,
@@ -1033,7 +942,7 @@ mod tests {
         ] {
             let parsed = url::Url::parse(blocked).unwrap();
             assert!(
-                validate_and_resolve(&parsed, prod).is_err(),
+                resolve_public_host(&parsed, prod.allow_loopback).is_err(),
                 "must block {blocked}"
             );
         }
