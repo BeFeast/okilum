@@ -1,23 +1,23 @@
 //! Non-modal tools belong to the window that opened them (#1582).
-use super::*;
+use crate::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 /// A tool's own close procedure (save, blur, veto); it removes the window
 /// itself when the close may go ahead.
-pub(crate) type CloseTool = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+pub type CloseTool = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Default)]
 struct Owners(HashMap<WindowId, (AnyWindowHandle, AnyWindowHandle, CloseTool)>);
 impl Global for Owners {}
 
 /// Commands invoked in Settings/Feedback still belong to their main window.
-pub(crate) fn owner(window: AnyWindowHandle, cx: &App) -> AnyWindowHandle {
+pub fn owner(window: AnyWindowHandle, cx: &App) -> AnyWindowHandle {
     cx.try_global::<Owners>()
         .and_then(|owners| owners.0.get(&window.window_id()))
         .map_or(window, |(owner, _, _)| *owner)
 }
 
-pub(crate) fn options(
+pub fn options(
     owner: Option<AnyWindowHandle>,
     preferred: Size<Pixels>,
     minimum: Size<Pixels>,
@@ -67,7 +67,7 @@ pub(crate) fn options(
 
 /// Register only after opening succeeds. Closing a tool never closes its owner;
 /// closing an owner also removes its tools from GPUI, not just the native WM.
-pub(crate) fn register(
+pub fn register(
     owner: Option<AnyWindowHandle>,
     tool: AnyWindowHandle,
     close: CloseTool,
@@ -103,7 +103,7 @@ fn close_orphans(cx: &mut App) {
     // vetoes (for example unsaved Feedback) stays open on its own.
     for (tool, procedure) in close {
         let _ = tool.update(cx, |_, window, cx| {
-            reader_diagnostics::window_close_requested(window, cx, "owner window closed");
+            crate::hooks::window_close_requested(window, cx, "owner window closed");
             procedure(window, cx);
         });
     }
@@ -112,7 +112,7 @@ fn close_orphans(cx: &mut App) {
 /// Windows needs an explicit non-modal HWND owner; macOS needs a child-window
 /// relationship rather than GPUI Floating's application-wide floating level.
 /// Linux Floating already requests a transient parent from the compositor.
-pub(crate) fn attach(owner: Option<AnyWindowHandle>, tool: &Window, cx: &mut App) {
+pub fn attach(owner: Option<AnyWindowHandle>, tool: &Window, cx: &mut App) {
     let Some(owner) = owner else { return };
     if let Err(error) = owner
         .update(cx, |_, owner, _| native::attach(owner, tool))
@@ -219,7 +219,7 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use crate::prelude::*;
         use ::core::prelude::v1::test;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 

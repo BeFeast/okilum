@@ -47,6 +47,7 @@ pub mod reader_capture;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;
 pub mod reader_keymap;
+pub mod reader_owned_windows;
 pub mod reader_ssh_askpass;
 #[cfg(unix)]
 pub mod reader_trash_fs;

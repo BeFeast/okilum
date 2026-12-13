@@ -151,12 +151,14 @@ jobs:
       shell: pwsh
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $list = & cargo test --locked -p okilum-shell --lib owned_ -- --list
+        $list = & cargo test --locked -p okilum-shell-platform --lib reader_owned_windows:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
         if (-not ($list | Select-String 'windows_owned_tool_.*: test$')) {
           Write-Error 'Native HWND ownership regression did not match'; exit 1
         }
+        cargo test --locked -p okilum-shell-platform --lib reader_owned_windows:: -- --nocapture --test-threads=1
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         cargo test --locked -p okilum-shell --lib owned_ -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 

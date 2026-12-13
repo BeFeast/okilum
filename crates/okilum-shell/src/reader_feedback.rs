@@ -135,7 +135,7 @@ fn metadata(window: &Window, cx: &App) -> Metadata {
         }
         .into(),
         // #3244: GPUI render scale, UI zoom and the native window/layer scales.
-        render: crate::ui_zoom_diagnostics::snapshot(window, cx),
+        render: okilum_shell_kit::ui_zoom_diagnostics::snapshot(window, cx),
     }
 }
 // Prefer the backing scale of this actual AppKit window, not the main screen

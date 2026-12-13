@@ -6888,6 +6888,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "base64 0.22.1",
+ "futures",
  "gpui-base",
  "gpui-component",
  "gpui-pre-wgpu",

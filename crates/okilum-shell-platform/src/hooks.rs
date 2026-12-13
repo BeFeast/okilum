@@ -9,39 +9,27 @@ type ToastErrorFn = fn(String, &mut Window, &mut App);
 type CheckedPathFn = fn(&Path, &str) -> anyhow::Result<PathBuf>;
 type PrepareOpenNoteFn = fn(&Path, &str, &mut App) -> anyhow::Result<Option<usize>>;
 type ShortcutFn = fn(&dyn Action, &App) -> Option<String>;
+type WindowCloseFn = fn(&Window, &mut App, &'static str);
 type HintFn = fn(&str, &dyn Action, &App) -> SharedString;
 
 static RELEASE_VERSION: OnceLock<&'static str> = OnceLock::new();
 
-struct PlatformHooks {
-    toast_error: ToastErrorFn,
-    checked_path: CheckedPathFn,
-    prepare_open_note: PrepareOpenNoteFn,
-    shortcut: ShortcutFn,
-    hint: HintFn,
+pub struct PlatformHooks {
+    pub toast_error: ToastErrorFn,
+    pub checked_path: CheckedPathFn,
+    pub prepare_open_note: PrepareOpenNoteFn,
+    pub shortcut: ShortcutFn,
+    pub hint: HintFn,
+    pub window_close_requested: WindowCloseFn,
 }
 
 impl Global for PlatformHooks {}
 
 /// Register app-level hooks once at startup (and in `test_init`).
-pub fn install(
-    release_version: &'static str,
-    toast_error: ToastErrorFn,
-    checked_path: CheckedPathFn,
-    prepare_open_note: PrepareOpenNoteFn,
-    shortcut: ShortcutFn,
-    hint: HintFn,
-    cx: &mut App,
-) {
+pub fn install(release_version: &'static str, hooks: PlatformHooks, cx: &mut App) {
     let _ = RELEASE_VERSION.set(release_version);
     let _ = crate::pdf_engine::configure_library_location(crate::pdf_engine::LIBRARY_LOCATION);
-    cx.set_global(PlatformHooks {
-        toast_error,
-        checked_path,
-        prepare_open_note,
-        shortcut,
-        hint,
-    });
+    cx.set_global(hooks);
 }
 
 pub fn release_version() -> &'static str {
@@ -84,4 +72,10 @@ pub(crate) fn hint(label: &str, action: &dyn Action, cx: &App) -> SharedString {
     cx.try_global::<PlatformHooks>()
         .map(|hooks| (hooks.hint)(label, action, cx))
         .unwrap_or_else(|| label.to_owned().into())
+}
+
+pub(crate) fn window_close_requested(window: &Window, cx: &mut App, origin: &'static str) {
+    if let Some(hooks) = cx.try_global::<PlatformHooks>() {
+        (hooks.window_close_requested)(window, cx, origin);
+    }
 }

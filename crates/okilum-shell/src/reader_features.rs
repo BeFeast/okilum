@@ -364,11 +364,14 @@ pub(crate) fn test_init(cx: &mut App) {
     crate::reader_toast::init(cx);
     okilum_shell_platform::hooks::install(
         env!("OKILUM_RELEASE_VERSION"),
-        crate::reader_toast::error,
-        crate::reader_files::checked_path,
-        crate::open_in::prepare_open_note,
-        crate::reader_shortcuts::shortcut,
-        crate::reader_shortcuts::hint,
+        okilum_shell_platform::hooks::PlatformHooks {
+            toast_error: crate::reader_toast::error,
+            checked_path: crate::reader_files::checked_path,
+            prepare_open_note: crate::open_in::prepare_open_note,
+            shortcut: crate::reader_shortcuts::shortcut,
+            hint: crate::reader_shortcuts::hint,
+            window_close_requested: crate::reader_diagnostics::window_close_requested,
+        },
         cx,
     );
     okilum_shell_text::hooks::install(

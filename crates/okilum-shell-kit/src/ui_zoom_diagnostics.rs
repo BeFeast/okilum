@@ -6,11 +6,11 @@
 //! whether the window had a screen when read (GPUI's Mac backend assumes 2.0
 //! when it has none), the window frame, and the layer's contents scale, size
 //! and drawable size. It is read-only and never changes a scale.
-use super::*;
+use gpui::{App, Global, Window};
 
-pub(crate) use okilum_shell_feedback::ui_zoom_diagnostics::Snapshot;
+use okilum_shell_feedback::ui_zoom_diagnostics::Snapshot;
 
-pub(crate) fn snapshot(window: &Window, cx: &App) -> Snapshot {
+pub fn snapshot(window: &Window, cx: &App) -> Snapshot {
     let viewport = window.viewport_size();
     let mut snapshot = Snapshot {
         render_scale: window.scale_factor(),
@@ -55,17 +55,15 @@ pub(crate) fn note(reason: &'static str, window: &Window, cx: &mut App) {
         return;
     }
     logged.0.insert(id, key);
-    if let Some(trace) = reader_diagnostics::trace(cx) {
-        trace.event_now(
-            "ui_scale",
-            serde_json::json!({
-                "reason": reason,
-                "window": format!("{id:?}"),
-                "scale": snapshot,
-            }),
-        );
+    if let Some(sink) = cx.try_global::<ScaleSink>() {
+        (sink.0)(reason, id, snapshot, cx);
     }
 }
+
+pub type ScaleEvent = fn(&'static str, gpui::WindowId, Snapshot, &App);
+
+pub(crate) struct ScaleSink(pub ScaleEvent);
+impl Global for ScaleSink {}
 
 /// The last logged scale-relevant reading per window.
 #[derive(Default)]
@@ -161,7 +159,10 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
+    use crate::reader_ui_state;
     use ::core::prelude::v1::test;
+    use gpui_component::Root;
 
     struct Content;
     impl Render for Content {
@@ -180,7 +181,11 @@ mod tests {
         assert!(!drawable_matches((800., 600.), 1., (1600., 1200.)));
     }
 
-    /// Restore, zoom and reset each leave one `ui_scale` line with GPUI's
+    #[derive(Default)]
+    struct ScaleEvents(std::cell::RefCell<Vec<(&'static str, Snapshot)>>);
+    impl Global for ScaleEvents {}
+
+    /// Restore, zoom and reset each emit one scale event with GPUI's
     /// render scale; repeated identical bounds readings do not.
     #[gpui::test]
     fn zoom_restore_and_reset_are_logged_with_the_render_scale(cx: &mut TestAppContext) {
@@ -194,11 +199,17 @@ mod tests {
         .unwrap();
         cx.update(|cx| {
             crate::test_init(cx);
-            cx.set_global(reader_diagnostics::LaunchTrace(
-                reader_diagnostics::Trace::new(Some(state.clone()), None),
-            ));
+            cx.set_global(ScaleEvents::default());
             reader_ui_state::install(&state, cx);
-            crate::ui_zoom::init(cx);
+            crate::ui_zoom::init(
+                |reason, _, snapshot, cx| {
+                    cx.global::<ScaleEvents>()
+                        .0
+                        .borrow_mut()
+                        .push((reason, snapshot));
+                },
+                cx,
+            );
         });
         let (_, visual) = cx.add_window_view(|window, cx| {
             let content = cx.new(|_| Content);
@@ -212,40 +223,30 @@ mod tests {
             reader_ui_state::set_ui_zoom(1., cx);
         });
         visual.run_until_parked();
-        let lines = reader_diagnostics::logged(&state, "ui_scale");
-        let reasons: Vec<_> = lines
-            .iter()
-            .map(|line| line["details"]["reason"].as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            reasons.first().map(String::as_str),
-            Some("open"),
-            "{reasons:?}"
-        );
-        assert_eq!(
-            reasons.last().map(String::as_str),
-            Some("zoom"),
-            "{reasons:?}"
-        );
+        let events = visual.update(|_, cx| cx.global::<ScaleEvents>().0.borrow().clone());
+        let reasons: Vec<_> = events.iter().map(|(reason, _)| *reason).collect();
+        assert_eq!(reasons.first().copied(), Some("open"), "{reasons:?}");
+        assert_eq!(reasons.last().copied(), Some("zoom"), "{reasons:?}");
         assert!(
-            !reasons.iter().any(|reason| reason == "bounds"),
+            !reasons.contains(&"bounds"),
             "identical bounds readings are not logged: {reasons:?}"
         );
-        let scale = |line: &serde_json::Value, key: &str| line["details"]["scale"][key].as_f64();
-        let open = &lines[0];
-        assert_eq!(scale(open, "ui_zoom"), Some(1.5));
-        assert_eq!(scale(open, "render_scale"), Some((os * 1.5) as f64));
-        let reset = lines.last().unwrap();
-        assert_eq!(scale(reset, "ui_zoom"), Some(1.));
-        assert_eq!(scale(reset, "render_scale"), Some(os as f64));
+        let open = &events[0].1;
+        assert_eq!(open.ui_zoom, 1.5);
+        assert_eq!(open.render_scale, os * 1.5);
+        let reset = &events.last().unwrap().1;
+        assert_eq!(reset.ui_zoom, 1.);
+        assert_eq!(reset.render_scale, os);
         // A changed scale is logged even from a bounds callback.
         visual.update(|window, cx| {
             window.set_scale_factor(os * 2.);
             note("bounds", window, cx);
         });
-        let lines = reader_diagnostics::logged(&state, "ui_scale");
-        let last = lines.last().unwrap();
-        assert_eq!(last["details"]["reason"], "bounds");
-        assert_eq!(scale(last, "render_scale"), Some((os * 2.) as f64));
+        visual.update(|_, cx| {
+            let events = cx.global::<ScaleEvents>().0.borrow();
+            let (reason, snapshot) = events.last().unwrap();
+            assert_eq!(*reason, "bounds");
+            assert_eq!(snapshot.render_scale, os * 2.);
+        });
     }
 }

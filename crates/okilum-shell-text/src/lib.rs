@@ -23,6 +23,7 @@ pub mod reader_code;
 pub mod reader_code_language;
 pub mod reader_document;
 pub mod reader_embeds;
+pub mod reader_fonts;
 pub mod reader_link_card;
 pub mod reader_mermaid;
 pub mod reader_obsidian;
