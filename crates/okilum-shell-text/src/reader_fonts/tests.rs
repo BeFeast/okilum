@@ -77,7 +77,7 @@ fn document_fonts_persist_and_missing_fonts_fall_back_without_rewriting(cx: &mut
             assert!(fonts.catalog.get().is_none());
             assert!(fonts.pending.take().is_none());
         }
-        let style = reader_text_zoom::document_style(cx);
+        let style = document_style(cx);
         assert_eq!(
             style.inline_code_font_family.as_deref(),
             Some(brand::SANS_FONT)

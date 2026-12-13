@@ -1,12 +1,13 @@
 //! Document typography. The application chrome keeps the branded UI font.
-use super::*;
+use crate::prelude::*;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use okilum_shell_kit::settings_row::setting_row;
 use std::cell::{Cell, OnceCell};
 
 #[cfg(test)]
 mod list_layout_tests;
 
-pub(crate) use okilum_shell_kit::font_role::Role;
+pub use okilum_shell_kit::font_role::Role;
 
 const LAZY_CATALOG: bool = cfg!(target_os = "macos");
 
@@ -65,7 +66,7 @@ fn resolve_lazy<'a>(
 
 /// Overlap CoreText enumeration with the rest of startup only when saved
 /// preferences need a system family. Bundled selections never wait for it.
-pub(crate) fn prepare_catalog(cx: &mut App) {
+pub fn prepare_catalog(cx: &mut App) {
     if LAZY_CATALOG
         && [Role::Note, Role::Code]
             .into_iter()
@@ -85,7 +86,7 @@ pub(crate) fn prepare_catalog(cx: &mut App) {
 
 /// Keep eager enumeration after font registration on Linux and Windows.
 /// On macOS, only a system selection or the Settings picker needs the list.
-pub(crate) fn install(cx: &mut App) {
+pub fn install(cx: &mut App) {
     if !cx.has_global::<DocumentFonts>() {
         cx.set_global(DocumentFonts::default());
     }
@@ -94,7 +95,7 @@ pub(crate) fn install(cx: &mut App) {
     }
 }
 
-pub(crate) fn family(role: Role, cx: &App) -> SharedString {
+pub fn family(role: Role, cx: &App) -> SharedString {
     let Some(fonts) = cx.try_global::<DocumentFonts>() else {
         return role.default_family().into();
     };
@@ -105,11 +106,11 @@ pub(crate) fn family(role: Role, cx: &App) -> SharedString {
         fonts.catalog(cx).resolve(selected, role)
     }
 }
-pub(crate) fn note(cx: &App) -> SharedString {
+pub fn note(cx: &App) -> SharedString {
     family(Role::Note, cx)
 }
 /// Document styles shared by notes, rendered Live blocks and hover previews.
-pub(crate) fn text_style(cx: &App) -> TextViewStyle {
+pub fn text_style(cx: &App) -> TextViewStyle {
     let mut style = reader_text_style(cx.theme());
     // Match the existing nested-list step, once before the outer marker (#2239).
     style.root_list_indent = rems(1.);
@@ -117,7 +118,13 @@ pub(crate) fn text_style(cx: &App) -> TextViewStyle {
     style.code_block.text.font_family = Some(code(cx));
     style
 }
-pub(crate) fn code(cx: &App) -> SharedString {
+/// Scale fenced code with the document's configured text size and zoom.
+pub fn document_style(cx: &App) -> TextViewStyle {
+    let mut style = text_style(cx);
+    style.code_block.text.font_size = Some(reader_text_zoom::code_block_font_size(cx).into());
+    style
+}
+pub fn code(cx: &App) -> SharedString {
     family(Role::Code, cx)
 }
 
@@ -141,7 +148,7 @@ impl SelectItem for FontItem {
 type Choice = SelectState<SearchableVec<FontItem>>;
 
 #[derive(Default)]
-pub(crate) struct Picker {
+pub struct Picker {
     choices: Option<[Entity<Choice>; 2]>,
     subscriptions: Vec<Subscription>,
 }
@@ -220,7 +227,7 @@ impl Render for Picker {
                     ),
                 ]
                 .map(|(role, label, help, id)| {
-                    reader_settings::setting_row(
+                    setting_row(
                         label,
                         help,
                         div().debug_selector(move || id.into()).child(

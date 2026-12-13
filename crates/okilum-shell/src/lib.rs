@@ -74,7 +74,7 @@ mod reader_feedback;
 mod reader_file_copy;
 mod reader_files;
 mod reader_find_field;
-mod reader_fonts;
+use okilum_shell_text::reader_fonts;
 mod reader_har;
 #[cfg(target_os = "linux")]
 mod reader_header_cache;
@@ -108,7 +108,7 @@ mod reader_open;
 mod reader_open_drafts;
 mod reader_open_windows;
 mod reader_outline;
-mod reader_owned_windows;
+use okilum_shell_platform::reader_owned_windows;
 mod reader_pane;
 #[cfg(target_os = "linux")]
 mod reader_panel_resize;
@@ -229,7 +229,6 @@ mod search_label;
 mod text_ranges;
 mod theme_picker;
 mod ui_zoom;
-mod ui_zoom_diagnostics;
 mod updater;
 // Search labels reuse the editor's glyph-cluster selection geometry. Keep this
 // adapter unchanged here; #780 owns editor layout and geometry refinements.
@@ -1419,11 +1418,14 @@ pub fn run() {
         okilum_shell_platform::shortcut_toast::install(reader_shortcuts::action_label, cx);
         okilum_shell_platform::hooks::install(
             env!("OKILUM_RELEASE_VERSION"),
-            reader_toast::error,
-            reader_files::checked_path,
-            open_in::prepare_open_note,
-            reader_shortcuts::shortcut,
-            reader_shortcuts::hint,
+            okilum_shell_platform::hooks::PlatformHooks {
+                toast_error: reader_toast::error,
+                checked_path: reader_files::checked_path,
+                prepare_open_note: open_in::prepare_open_note,
+                shortcut: reader_shortcuts::shortcut,
+                hint: reader_shortcuts::hint,
+                window_close_requested: reader_diagnostics::window_close_requested,
+            },
             cx,
         );
         okilum_shell_text::hooks::install(

@@ -58,7 +58,9 @@ pub mod reading_density;
 pub mod recent_hover;
 // #2755/#2770: the Settings window caption and its macOS drag workaround.
 pub mod settings_caption;
+pub mod settings_row;
 pub mod ui_zoom;
+pub mod ui_zoom_diagnostics;
 pub mod vault_switcher;
 pub mod window_state;
 

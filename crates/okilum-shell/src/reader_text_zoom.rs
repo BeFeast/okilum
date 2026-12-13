@@ -8,7 +8,7 @@ use super::*;
 use gpui::{DispatchPhase, InteractiveElement, PinchEvent};
 
 pub(crate) use okilum_shell_text::reader_text_zoom::{
-    code_block_font_size, modifier, parse_percent, step, wheel_delta, Reset, ZoomIn, ZoomOut,
+    modifier, parse_percent, step, wheel_delta, Reset, ZoomIn, ZoomOut,
 };
 
 /// The overlay stays this long after the last change, hover or exact entry.
@@ -18,8 +18,7 @@ const HUD_TIMEOUT: Duration = Duration::from_secs(3);
 /// (Settings text size times zoom), the same ratio Live Preview and code files
 /// use. Inline code inherits the surrounding text size.
 pub(super) fn document_style(cx: &App) -> TextViewStyle {
-    let mut style = reader_fonts::text_style(cx);
-    style.code_block.text.font_size = Some(code_block_font_size(cx).into());
+    let style = okilum_shell_text::reader_fonts::document_style(cx);
     #[cfg(test)]
     CODE_STYLES.with(|styles| {
         if let Some(styles) = styles.borrow_mut().as_mut() {
