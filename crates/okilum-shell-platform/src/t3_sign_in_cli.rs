@@ -52,7 +52,7 @@ struct Request {
 
 /// `Some(exit code)` when argv is `okilum t3-sign-in …`; `None` leaves every
 /// other command line to the ordinary launcher.
-pub(crate) fn entry() -> Option<i32> {
+pub fn entry() -> Option<i32> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().as_deref() != Some(std::ffi::OsStr::new("t3-sign-in")) {
         return None;

@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use okilum_core::log::source_link;
 
-mod caption;
+use okilum_shell_kit::settings_caption as caption;
 
 gpui::actions!(okilum_settings, [OpenSettings, CloseSettings]);
 

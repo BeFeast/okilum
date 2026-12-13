@@ -37,6 +37,7 @@ pub mod project_avatar;
 pub mod project_icon_dialog;
 pub mod projects_picker;
 pub mod quick_open;
+pub mod reader_agent_search;
 pub mod reader_chrome;
 pub mod reader_help_assets;
 pub mod reader_history;
@@ -53,6 +54,8 @@ pub mod reader_tree;
 pub mod reader_ui_state;
 pub mod reading_density;
 pub mod recent_hover;
+// #2755/#2770: the Settings window caption and its macOS drag workaround.
+pub mod settings_caption;
 pub mod ui_zoom;
 pub mod vault_switcher;
 pub mod window_state;

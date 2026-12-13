@@ -18,27 +18,27 @@ use okilum_core::{agent_search, quick_open::FileFilter, SearchHit, Searcher};
 /// Store in the search palette, independently of Tree's hidden-file setting and
 /// the optional Agents executor module. Explicit palette open must call `open`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AgentSearch {
+pub struct AgentSearch {
     filter: FileFilter,
 }
 
 impl AgentSearch {
-    pub(crate) fn open(&mut self) {
+    pub fn open(&mut self) {
         self.filter = FileFilter::Default;
     }
 
     /// Returns whether callers must invalidate/reissue the current query.
-    pub(crate) fn set_filter(&mut self, filter: FileFilter) -> bool {
+    pub fn set_filter(&mut self, filter: FileFilter) -> bool {
         let changed = self.filter != filter;
         self.filter = filter;
         changed
     }
 
-    pub(crate) fn filter(self) -> FileFilter {
+    pub fn filter(self) -> FileFilter {
         self.filter
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self.filter {
             FileFilter::Default => "Files",
             FileFilter::AgentFiles => "Agent files",
@@ -47,7 +47,7 @@ impl AgentSearch {
 
     /// Run off the UI thread with current canonical inventory paths. Keep the
     /// returned hit path for navigation; duplicate titles are not identities.
-    pub(crate) fn search<'a>(
+    pub fn search<'a>(
         self,
         searcher: &Searcher,
         inventory: impl IntoIterator<Item = &'a str>,
@@ -62,7 +62,7 @@ impl AgentSearch {
 /// Revisions must come from the provider's monotonic inventory generation, not
 /// from completion order. Titles never participate in source identity.
 #[derive(Debug)]
-pub(crate) struct ProviderInventory {
+pub struct ProviderInventory {
     root: std::path::PathBuf,
     revision: Option<u64>,
     paths: std::sync::Arc<Vec<String>>,
@@ -71,14 +71,14 @@ pub(crate) struct ProviderInventory {
 /// Immutable worker input and publication guard. The caller additionally guards
 /// its query generation/open state; this guard covers provider refresh and scope.
 #[derive(Clone, Debug)]
-pub(crate) struct InventorySnapshot {
+pub struct InventorySnapshot {
     root: std::path::PathBuf,
     paths: std::sync::Arc<Vec<String>>,
     scope: AgentSearch,
 }
 
 impl ProviderInventory {
-    pub(crate) fn new(root: std::path::PathBuf) -> Self {
+    pub fn new(root: std::path::PathBuf) -> Self {
         Self {
             root,
             revision: None,
@@ -89,11 +89,7 @@ impl ProviderInventory {
     /// Publish a complete inventory; ignore late or duplicate provider results.
     /// A newer revision invalidates workers even when only source contents changed.
     /// Return true to queue a replacement query without resetting the filter.
-    pub(crate) fn refresh<'a>(
-        &mut self,
-        revision: u64,
-        paths: impl IntoIterator<Item = &'a str>,
-    ) -> bool {
+    pub fn refresh<'a>(&mut self, revision: u64, paths: impl IntoIterator<Item = &'a str>) -> bool {
         if self.revision.is_some_and(|current| revision <= current) {
             return false;
         }
@@ -105,7 +101,7 @@ impl ProviderInventory {
         true
     }
 
-    pub(crate) fn snapshot(&self, scope: AgentSearch) -> InventorySnapshot {
+    pub fn snapshot(&self, scope: AgentSearch) -> InventorySnapshot {
         InventorySnapshot {
             root: self.root.clone(),
             paths: self.paths.clone(),
@@ -114,7 +110,7 @@ impl ProviderInventory {
     }
 
     /// Check on the UI thread before publishing rows, snippets or held Enter.
-    pub(crate) fn accepts(&self, snapshot: &InventorySnapshot, scope: AgentSearch) -> bool {
+    pub fn accepts(&self, snapshot: &InventorySnapshot, scope: AgentSearch) -> bool {
         self.revision.is_some()
             && self.root == snapshot.root
             && std::sync::Arc::ptr_eq(&self.paths, &snapshot.paths)
@@ -124,7 +120,7 @@ impl ProviderInventory {
 
 impl InventorySnapshot {
     /// Exact paths for the name provider; apply before ranking or top-N.
-    pub(crate) fn admits(&self, path: &str) -> bool {
+    pub fn admits(&self, path: &str) -> bool {
         self.scope.filter.admits(path)
             && self
                 .paths
@@ -132,7 +128,7 @@ impl InventorySnapshot {
                 .is_ok()
     }
 
-    pub(crate) fn search(
+    pub fn search(
         &self,
         searcher: &Searcher,
         query: &str,
@@ -148,7 +144,7 @@ impl InventorySnapshot {
 
     /// Reconcile the selected canonical path after re-ranking. A removed path
     /// clears selection; a same-title or same-basename neighbour cannot inherit it.
-    pub(crate) fn selection(&self, selected: Option<&str>, rows: &[SearchHit]) -> Option<usize> {
+    pub fn selection(&self, selected: Option<&str>, rows: &[SearchHit]) -> Option<usize> {
         let selected = selected.filter(|path| self.admits(path))?;
         rows.iter().position(|row| row.path == selected)
     }

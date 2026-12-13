@@ -39,6 +39,8 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
 tempfile = "3"
+# reader_properties reads the local UTC offset once, before threads start.
+time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
 tree-sitter = "0.26"
 tree-sitter-mermaid = "=0.2.0"
 tree-sitter-xml = "=0.7.0"

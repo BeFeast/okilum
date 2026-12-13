@@ -40,6 +40,8 @@ unicode-segmentation = "1.12.0"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# window_state/macos.rs and settings_caption read native window handles.
+raw-window-handle = { version = "0.6", features = ["std"] }
 
 [dev-dependencies]
 # Private writer state and temp directory per test process (#3271).
@@ -57,9 +59,10 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # window_state/macos.rs reads AppKit frames and screens (#2708); same pins as
 # the app crate, which already has them in the graph.
+# settings_caption/manual.rs: the macOS 27.2 Settings drag workaround (#2770).
+block2 = "=0.6.2"
 objc2 = "=0.6.4"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "objc2-core-foundation"] }
-raw-window-handle = { version = "0.6", features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSProcessInfo", "objc2-core-foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 dirs = "6"
