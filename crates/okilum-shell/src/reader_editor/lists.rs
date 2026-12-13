@@ -18,10 +18,10 @@ use super::*;
 use gpui_component::input::{Backspace, Enter, Indent, IndentInline, Outdent, OutdentInline};
 #[cfg(test)]
 pub(crate) use okilum_shell_editor::reader_editor::lists::apply;
-pub(crate) use okilum_shell_editor::reader_editor::lists::{
-    bom, in_code, line_at, line_end, line_start, map_offset, Edit, Line, ListEdit, SCAN_LINES,
-};
 use okilum_shell_editor::reader_editor::lists::{enter_text, indent_text, revert_text, Revert};
+pub(crate) use okilum_shell_editor::reader_editor::lists::{
+    in_code, line_end, line_start, map_offset, ListEdit,
+};
 
 /// The revert of the last continuation, valid while the source and caret are
 /// exactly as that continuation left them.

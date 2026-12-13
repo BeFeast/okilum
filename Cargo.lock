@@ -6673,6 +6673,7 @@ dependencies = [
  "okilum-core",
  "serde_json",
  "similar",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
@@ -6897,6 +6898,7 @@ dependencies = [
  "merman",
  "okilum-core",
  "okilum-gpui",
+ "okilum-shell-editor",
  "okilum-shell-kit",
  "okilum-shell-platform",
  "okilum-t3",
