@@ -163,15 +163,11 @@ mod vault_name;
 mod version_info;
 use reader_link_navigation::handle_link;
 #[cfg(test)]
-mod input_anchor_tests;
-#[cfg(test)]
 mod input_frame_cost_tests;
 #[cfg(test)]
 mod input_navigation_tests;
 #[cfg(test)]
 mod input_newline_tests;
-#[cfg(test)]
-mod issue3073_tests;
 #[cfg(test)]
 mod reader_agent_imports_tests;
 #[cfg(test)]

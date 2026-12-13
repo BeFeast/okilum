@@ -34,6 +34,13 @@ pub mod reader_remote_markdown;
 pub mod reader_text_zoom;
 pub mod source_presentation;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod input_anchor_tests;
+#[cfg(test)]
+mod issue3073_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod reader_markdown_conformance_tests;
+
 #[cfg(test)]
 use okilum_shell_kit::test_support::init as test_init;
 

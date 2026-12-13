@@ -87,7 +87,7 @@ suite direct-origin-tests 120 cargo test --locked -p okilum-sync-controller --li
 suite source-presentation 120 cargo test --locked -p okilum-shell-text --lib source_presentation:: -- --nocapture
 # Match hosted concurrency rather than starting a native fixture per heavy CPU.
 suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --nocapture --test-threads=4
-suite input-anchor-tests 120 cargo test --locked -p okilum-shell --lib input_anchor_tests:: -- --nocapture
+suite input-anchor-tests 120 cargo test --locked -p okilum-shell-text --lib input_anchor_tests:: -- --nocapture
 suite reader-editor-tables-grid 120 cargo test --locked -p okilum-shell --lib reader_editor::tables::grid:: -- --nocapture
 suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --lib reader_editor::lists::key_tests:: -- --nocapture
 # #3517: the outline GPUI Reader tests run in their own integration harness.
