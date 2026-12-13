@@ -6892,11 +6892,13 @@ dependencies = [
  "anyhow",
  "async-channel",
  "base64 0.22.1",
+ "chrono",
  "futures",
  "gpui-base",
  "gpui-component",
  "gpui-pre-wgpu",
  "image",
+ "libc",
  "merman",
  "okilum-core",
  "okilum-gpui",
@@ -6922,6 +6924,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

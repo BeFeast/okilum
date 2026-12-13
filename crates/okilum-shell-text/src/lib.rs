@@ -10,10 +10,12 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+pub mod block_context;
 pub mod code_comforts;
 pub mod encoding_notice;
 pub mod extra_blank_line_hints;
 pub mod hooks;
+pub mod inline_completion;
 pub mod markdown_style;
 pub mod math_layout;
 pub mod prepared_links;
@@ -38,6 +40,8 @@ pub mod table_grid;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod input_anchor_tests;
+#[cfg(test)]
+mod input_frame_cost_tests;
 #[cfg(test)]
 mod issue3073_tests;
 #[cfg(any(test, feature = "test-support"))]

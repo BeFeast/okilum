@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 215710,
+      "max_lines": 213976,
       "measured": {
-        "lines": 215510,
-        "commit": "Move the File Contents view to the viewers crate (Refs #3241)",
+        "lines": 213776,
+        "commit": "Extract standalone editor text logic and tests (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 217344,
-        "reason": "Moved the File Contents view and five standalone regressions to okilum-shell-viewers. On b614d0e3f, okilum-shell had 217,144 lines. This branch has 215,510 (-1,634), leaving 200 lines of headroom."
+        "lowered_from": 215710,
+        "reason": "Moved inline completion logic, Live Preview block context, and editor frame-cost tests to okilum-shell-text. On 15e9099f3, okilum-shell had 215,510 lines. This branch has 213,776 (-1,734), leaving 200 lines of headroom."
       },
       "raised": [
         {
