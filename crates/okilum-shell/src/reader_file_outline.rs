@@ -11,8 +11,7 @@ use std::{
 mod edit;
 #[path = "reader_file_outline/parse.rs"]
 mod parse;
-#[path = "reader_file_outline/tree.rs"]
-pub(crate) mod tree;
+pub(crate) use okilum_shell_viewers::contents_tree as tree;
 
 /// Release a whole tree (or its rows) on a worker: dropping one walks every
 /// node, which is file-sized work the UI thread must not do (#2814).

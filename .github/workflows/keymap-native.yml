@@ -86,12 +86,15 @@ jobs:
             OKILUM_WINDOWS_ICON="$(cygpath -w "$PWD/target/windows-dist/okilum.ico")"
             export OKILUM_WINDOWS_ICON
           fi
-          filters=(keymap_2626_ issue2798_)
-          for filter in "${filters[@]}"; do
-            cargo test --locked -p okilum-shell --lib "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
-            grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
-            cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
-          done
+          run_filter() {
+            local package="$1" filter="$2"
+            cargo test --locked -p "$package" --lib "$filter" -- --list | tee "$RUNNER_TEMP/keymap-tests.txt"
+            grep -q ': test$' "$RUNNER_TEMP/keymap-tests.txt"
+            cargo test --locked -p "$package" --lib "$filter" -- --nocapture --test-threads=1
+          }
+          run_filter okilum-shell-platform keymap_2626_
+          run_filter okilum-shell keymap_2626_
+          run_filter okilum-shell issue2798_
           python3 scripts/ci/settings-navigation-check.py
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/keymap-check.py

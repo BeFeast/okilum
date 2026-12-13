@@ -14,12 +14,12 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/contents-tree-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '-p', 'okilum-shell-viewers',
+        '--lib', '--features', 'okilum-shell/data-view-native-harness']
+if '--linux-sprint' in sys.argv:
+    BASE[-1] += ',okilum-shell/linux-sprint'
 if '--release' in sys.argv:
     BASE.append('--release')
-if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_CONTENTS2814_CONTROL'}
@@ -44,18 +44,20 @@ def run(label, args, control=None):
     print(label, p.returncode, p.stdout[-3500:], flush=True)
     return p
 
-CONTROLS = [
+TREE_CONTROLS = [
  ('open-all-depths', 'contents2814_two_levels_open_counts_short_values_and_plain_ordinals'),
  ('bracket-ordinals', 'contents2814_two_levels_open_counts_short_values_and_plain_ordinals'),
  ('no-groups', 'contents2814_groups_of_100_and_10000_with_a_bounded_click'),
  ('index-keyed', 'contents2814_expansion_is_keyed_by_path_and_survives_a_rebuild'),
+ ('labels-walk-children', 'contents2814_group_labels_cost_no_child_walk'),
+ ('group-children-open', 'contents2814_children_of_an_opened_group_start_closed'),
+ ('shared-duplicate-key', 'contents2814_repeated_keys_open_and_close_independently'),
+]
+CONTROLS = [
  ('reading-immediate', 'contents2814_reading_line_waits_300_ms'),
  ('click-switches-view', 'contents2814_click_goes_to_the_node_in_every_view_without_switching'),
  ('forget-on-close', 'contents2814_open_rows_survive_view_switch_and_panel_close'),
  ('table-no-columns', 'contents2814_json_rows_states_and_table_columns'),
- ('labels-walk-children', 'contents2814_group_labels_cost_no_child_walk'),
- ('group-children-open', 'contents2814_children_of_an_opened_group_start_closed'),
- ('shared-duplicate-key', 'contents2814_repeated_keys_open_and_close_independently'),
  ('swap-doc-early', 'contents2814_rows_and_their_document_change_together'),
  ('timer-survives-switch', 'contents2814_reading_timer_restarts_for_each_file'),
  ('click-by-index', 'contents2814_a_click_on_old_rows_reaches_the_same_node_in_a_newer_document'),
@@ -96,28 +98,33 @@ CONTROLS = [
  ('column-no-rows-select', 'contents2814_a_column_click_after_a_find_with_no_rows_selects_nothing'),
  ('column-tooltip-cut', 'contents2814_long_headers_sharing_a_prefix_keep_full_names_in_the_tooltip'),
 ]
-TESTS = ['contents2814_', 'linked2885_']
-CONTROL_FN = """#[cfg(test)]
+SUITES = {
+    'okilum_shell': (['contents2814_', 'linked2885_'], CONTROLS),
+    'okilum_shell_viewers': (['contents2814_'], TREE_CONTROLS),
+}
+CONTROL_FN = """mod diagnostic_io;
+
+#[cfg(test)]
 fn contents2814_control(name: &str) -> bool {
     std::env::var("OKILUM_CONTENTS2814_CONTROL").is_ok_and(|v| v == name)
 }
-fn main() {"""
+"""
 try:
-    edit('main.rs', 'fn main() {', CONTROL_FN)
+    edit('lib.rs', 'mod diagnostic_io;', CONTROL_FN.rstrip())
     edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
 pub(crate) fn contents2814_control(name: &str) -> bool {
     std::env::var("OKILUM_CONTENTS2814_CONTROL").is_ok_and(|v| v == name)
 }
 pub mod hooks;''', crate='okilum-shell-viewers')
-    tree = 'reader_file_outline/tree.rs'
+    tree = 'contents_tree.rs'
     edit(tree, 'children > 0 && children <= OPEN_CHILDREN && doc.structure[index].depth <= OPEN_DEPTH',
-         'children > 0 && (crate::contents2814_control("open-all-depths") || children <= OPEN_CHILDREN && doc.structure[index].depth <= OPEN_DEPTH)')
-    edit(tree, '(None, Some(n)) => n.to_string(),', '(None, Some(n)) => if crate::contents2814_control("bracket-ordinals") { format!("[{n}]") } else { n.to_string() },')
-    edit(tree, '} else if count > GROUP {', '} else if count > GROUP && !crate::contents2814_control("no-groups") {')
-    edit(tree, '            let segment = match (doc.key_text(child), doc.array_ordinal(child)) {\n', '            let segment = match (doc.key_text(child), doc.array_ordinal(child)) {\n                _ if crate::contents2814_control("index-keyed") => format!("@{child}"),\n')
-    edit(tree, '                    let segment = if *n == 0 {', '                    let segment = if *n == 0 || crate::contents2814_control("shared-duplicate-key") {')
-    edit(tree, 'default_open: !grouped && default_open(doc, index),', 'default_open: (!grouped || crate::contents2814_control("group-children-open")) && default_open(doc, index),')
-    edit(tree, '    if doc.key_text(first_index).is_some() {', '    let first_index = if crate::contents2814_control("labels-walk-children") { doc.children(doc.parent(first_index).unwrap()).nth(first).unwrap() } else { first_index };\n    if doc.key_text(first_index).is_some() {')
+         'children > 0 && (crate::contents2814_control("open-all-depths") || children <= OPEN_CHILDREN && doc.structure[index].depth <= OPEN_DEPTH)', crate='okilum-shell-viewers')
+    edit(tree, '(None, Some(n)) => n.to_string(),', '(None, Some(n)) => if crate::contents2814_control("bracket-ordinals") { format!("[{n}]") } else { n.to_string() },', crate='okilum-shell-viewers')
+    edit(tree, '} else if count > GROUP {', '} else if count > GROUP && !crate::contents2814_control("no-groups") {', crate='okilum-shell-viewers')
+    edit(tree, '            let segment = match (doc.key_text(child), doc.array_ordinal(child)) {\n', '            let segment = match (doc.key_text(child), doc.array_ordinal(child)) {\n                _ if crate::contents2814_control("index-keyed") => format!("@{child}"),\n', crate='okilum-shell-viewers')
+    edit(tree, '                    let segment = if *n == 0 {', '                    let segment = if *n == 0 || crate::contents2814_control("shared-duplicate-key") {', crate='okilum-shell-viewers')
+    edit(tree, 'default_open: !grouped && default_open(doc, index),', 'default_open: (!grouped || crate::contents2814_control("group-children-open")) && default_open(doc, index),', crate='okilum-shell-viewers')
+    edit(tree, '    if doc.key_text(first_index).is_some() {', '    let first_index = if crate::contents2814_control("labels-walk-children") { doc.children(doc.parent(first_index).unwrap()).nth(first).unwrap() } else { first_index };\n    if doc.key_text(first_index).is_some() {', crate='okilum-shell-viewers')
     view = 'reader_file_outline.rs'
     edit(view, '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n', '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n        if crate::contents2814_control("no-current-mark") {\n            return None;\n        }\n')
     edit(view, '            if !Arc::ptr_eq(&raw, &doc) {\n                return self.snapshot.current;\n            }\n', '            if !Arc::ptr_eq(&raw, &doc) {\n                if crate::contents2814_control("remap-every-sample") {\n                    let node = code.read(cx).contents_whereabouts(cx).and_then(|w| w.top_node)?;\n                    raw.node_in(node, &doc)?;\n                }\n                return self.snapshot.current;\n            }\n')
@@ -170,16 +177,21 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
-    for prefix in TESTS:
-        result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
-        assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix
-    for control, test in CONTROLS:
-        result = run(control, [binary, test, '--test-threads=1'], control)
-        assert (result.returncode != 0 and 'running 1 test' in result.stdout
-                and 'test result: FAILED' in result.stdout and 'panicked at' in result.stdout), control
-        print('CONTENTS2814_COMPILED_NEGATIVE_FIRED', control, flush=True)
+    binaries = {
+        row['target']['name']: row['executable']
+        for row in rows if row.get('reason') == 'compiler-artifact' and row.get('executable')
+        and row.get('profile', {}).get('test') and row['target']['name'] in SUITES
+    }
+    for target, (prefixes, controls) in SUITES.items():
+        binary = binaries[target]
+        for prefix in prefixes:
+            result = run(f'positive-{target}-{prefix}', [binary, prefix, '--test-threads=1'])
+            assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), (target, prefix)
+        for control, test in controls:
+            result = run(control, [binary, test, '--test-threads=1'], control)
+            assert (result.returncode != 0 and 'running 1 test' in result.stdout
+                    and 'test result: FAILED' in result.stdout and 'panicked at' in result.stdout), control
+            print('CONTENTS2814_COMPILED_NEGATIVE_FIRED', control, flush=True)
 finally:
     for p, data in original.items():
         p.write_bytes(data)

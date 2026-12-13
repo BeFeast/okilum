@@ -1,6 +1,7 @@
 use super::*;
 use ::core::prelude::v1::test;
 use gpui::TestAppContext;
+use keymap::{adopt, context, key_label, Document, Keymap, Override};
 
 gpui::actions!(keymap_fixture, [First, Second]);
 
@@ -100,156 +101,6 @@ fn quote_2625_editor_binding_can_be_disabled_rebound_and_reset(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn keymap_2626_overrides_null_aliases_and_multiple_bindings_preserve_other_contexts(
-    cx: &mut TestAppContext,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    cx.update(|cx| {
-        setup(cx, &path);
-        adopt(
-            Ok(Some(bytes(vec![
-                override_for("ReadMode", "f9", Some(Second::name_for_type())),
-                override_for("ReadMode", "f11", Some(Second::name_for_type())),
-                override_for("Editor", "f10", None),
-            ]))),
-            cx,
-        );
-        assert_eq!(
-            actions("f9", &["ReaderRead"], cx)[0],
-            Second::name_for_type()
-        );
-        assert_eq!(
-            actions("f11", &["ReaderRead"], cx)[0],
-            Second::name_for_type()
-        );
-        assert!(actions("f10", &["ReaderSource", "Input"], cx).is_empty());
-        assert_eq!(
-            actions("f8", &["ReaderRead"], cx)[0],
-            First::name_for_type()
-        );
-        assert!(actions("f9", &["ReaderSource", "Input"], cx).is_empty());
-        adopt(Ok(None), cx);
-        assert_eq!(
-            actions("f9", &["ReaderRead"], cx)[0],
-            First::name_for_type()
-        );
-        assert_eq!(
-            actions("f10", &["ReaderSource", "Input"], cx)[0],
-            First::name_for_type()
-        );
-    });
-}
-
-#[gpui::test]
-fn keymap_2626_invalid_reload_retains_last_good_bindings_and_visible_error(
-    cx: &mut TestAppContext,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    cx.update(|cx| {
-        setup(cx, &path);
-        let good = bytes(vec![override_for(
-            "Global",
-            "f8",
-            Some(Second::name_for_type()),
-        )]);
-        adopt(Ok(Some(good)), cx);
-        for bad in [
-            b"{".to_vec(),
-            bytes(vec![override_for("Global", "f8", Some("unknown::Action"))]),
-            bytes(vec![override_for(
-                "Global",
-                "",
-                Some(First::name_for_type()),
-            )]),
-            bytes(vec![override_for(
-                "Reader &&",
-                "f8",
-                Some(First::name_for_type()),
-            )]),
-            bytes(vec![
-                override_for("Global", "f8", None),
-                override_for("Global", "f8", Some(First::name_for_type())),
-            ]),
-        ] {
-            std::fs::write(&path, &bad).unwrap();
-            adopt(read(&path), cx);
-            assert!(cx
-                .global::<Keymap>()
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("last working"));
-            assert_eq!(
-                actions("f8", &["ReaderRead"], cx)[0],
-                Second::name_for_type()
-            );
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                bad,
-                "invalid authored configuration stays intact"
-            );
-        }
-        std::fs::remove_file(&path).unwrap();
-        adopt(read(&path), cx);
-        assert!(cx.global::<Keymap>().error.is_none());
-        assert_eq!(
-            actions("f8", &["ReaderRead"], cx)[0],
-            First::name_for_type()
-        );
-    });
-}
-
-#[gpui::test]
-fn keymap_2626_external_file_changes_reload_without_restart(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    cx.update(|cx| {
-        setup(cx, &path);
-        poll_file(path.clone(), cx);
-    });
-    let (_, visual) = cx.add_window_view(|_, _| gpui::Empty);
-    visual.run_until_parked();
-    std::fs::write(
-        &path,
-        bytes(vec![override_for(
-            "Global",
-            "f8",
-            Some(Second::name_for_type()),
-        )]),
-    )
-    .unwrap();
-    visual.executor().advance_clock(Duration::from_secs(1));
-    visual.run_until_parked();
-    visual.update(|_, cx| {
-        assert_eq!(
-            actions("f8", &["ReaderRead"], cx)[0],
-            Second::name_for_type()
-        )
-    });
-    std::fs::write(&path, b"{").unwrap();
-    visual.executor().advance_clock(Duration::from_secs(1));
-    visual.run_until_parked();
-    visual.update(|_, cx| {
-        assert!(cx.global::<Keymap>().error.is_some());
-        assert_eq!(
-            actions("f8", &["ReaderRead"], cx)[0],
-            Second::name_for_type()
-        );
-    });
-    std::fs::remove_file(&path).unwrap();
-    visual.executor().advance_clock(Duration::from_secs(1));
-    visual.run_until_parked();
-    visual.update(|_, cx| {
-        assert_eq!(
-            actions("f8", &["ReaderRead"], cx)[0],
-            First::name_for_type()
-        )
-    });
-}
-
-#[gpui::test]
 fn keymap_2626_context_menu_hints_and_parameterized_input_actions_follow_overrides(
     cx: &mut TestAppContext,
 ) {
@@ -310,80 +161,6 @@ fn keymap_2626_context_menu_hints_and_parameterized_input_actions_follow_overrid
             enter.shift && !enter.secondary,
             "parameterized input semantics survive remapping"
         );
-    });
-}
-
-#[test]
-fn keymap_2626_atomic_save_refuses_external_edits_and_round_trips_null() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    let document = Document {
-        version: 1,
-        bindings: vec![override_for("Editor", "f8", None)],
-    };
-    let initial = save(&path, &None, &document).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Document>(&initial).unwrap(),
-        document
-    );
-    let external = b"{\"version\":1,\"bindings\":[],\"unfinished\":true}";
-    std::fs::write(&path, external).unwrap();
-    assert!(save(&path, &Some(initial), &Document::default()).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), external);
-}
-
-#[test]
-fn keymap_2626_concurrent_settings_saves_preserve_the_first_accepted_revision() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let jobs: Vec<_> = ["f6", "f7"]
-        .into_iter()
-        .map(|key| {
-            let path = path.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let document = Document {
-                    version: 1,
-                    bindings: vec![override_for("Global", key, None)],
-                };
-                barrier.wait();
-                save(&path, &None, &document).ok()
-            })
-        })
-        .collect();
-    let accepted: Vec<_> = jobs
-        .into_iter()
-        .filter_map(|job| job.join().unwrap())
-        .collect();
-    assert_eq!(
-        accepted.len(),
-        1,
-        "only one Settings window can replace the absent revision"
-    );
-    assert_eq!(std::fs::read(path).unwrap(), accepted[0]);
-}
-
-#[gpui::test]
-fn keymap_2626_conflicts_distinguish_same_disjoint_and_global_contexts(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    cx.update(|cx| {
-        setup(cx, &path);
-        let row = Row {
-            action: Second::name_for_type().into(),
-            args: None,
-            label: "Second".into(),
-            context: context("ReadMode").unwrap().unwrap(),
-            keys: Vec::new(),
-            defaults: Vec::new(),
-            changed: false,
-        };
-        assert!(!conflicts(&row, "f9", cx).0.is_empty());
-        assert_eq!(conflicts(&row, "f10", cx), (Vec::new(), Vec::new()));
-        let (same, warnings) = conflicts(&row, "f8", cx);
-        assert!(same.is_empty());
-        assert!(warnings.iter().any(|v| v.contains("shadowed")));
     });
 }
 
@@ -522,39 +299,6 @@ fn code2809_view_and_bracket_bindings_keep_source_editing_context_and_follow_ove
         assert_eq!(
             actions("f7", &["ReaderCode"], cx)[0],
             ShowTree::name_for_type()
-        );
-    });
-}
-
-#[gpui::test]
-fn prepared_install_applies_overrides_immediately_and_builds_rows_lazily(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("keymap.json");
-    std::fs::write(
-        &path,
-        bytes(vec![override_for(
-            "Global",
-            "f8",
-            Some(Second::name_for_type()),
-        )]),
-    )
-    .unwrap();
-    let prepared = Prepared::load(Some(path));
-    cx.update(|cx| {
-        cx.bind_keys([KeyBinding::new("f8", First, None)]);
-        install_prepared(prepared, false, cx);
-        assert_eq!(actions("f8", &[], cx), vec![Second::name_for_type()]);
-        assert!(
-            cx.global::<Keymap>().rows.is_empty(),
-            "UI rows stay empty until Settings → Keyboard requests them"
-        );
-        ensure_rows(cx);
-        assert!(
-            cx.global::<Keymap>()
-                .rows
-                .iter()
-                .any(|row| row.action == Second::name_for_type() && row.changed),
-            "lazy rows include adopted overrides"
         );
     });
 }

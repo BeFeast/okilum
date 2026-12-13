@@ -12,6 +12,7 @@ publish = false
 
 [dependencies]
 okilum-core = { workspace = true, default-features = false }
+similar = { version = "=2.7.0", default-features = false }
 unicode-width = "=0.2.2"
 
 [dev-dependencies]
