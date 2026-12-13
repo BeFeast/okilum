@@ -13,7 +13,7 @@ of four kinds, four 8-column tables of 250 rows, 200 image references to 20 PNGs
 SHA-256) and `Small.md`, the control note. Each run gets its own HOME, XDG and state
 directories, index and vault copy; Xvfb starts when no `DISPLAY` is set.
 
-The Reader probe (`crates/okilum-shell/src/reader_perf_probe.rs`) does nothing unless
+The Reader probe (`crates/okilum-shell-kit/src/reader_perf_probe.rs`) does nothing unless
 `OKILUM_READER_PERF_PROBE` names a report file. After the first frame with the note's blocks
 it scrolls 240 frames of 96 px, opens four far «On this page» rows (50 %, 95 %, 25 %, 75 %)
 as a click does and holds each for 8 frames, writes JSON and quits. Frame time is the Reader's

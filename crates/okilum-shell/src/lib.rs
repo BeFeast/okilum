@@ -114,7 +114,7 @@ mod reader_panel_resize;
 pub(crate) use okilum_shell_text::reader_panes;
 mod reader_path_moves;
 mod reader_pdf;
-mod reader_perf_probe;
+use okilum_shell_kit::reader_perf_probe;
 mod reader_pin_row;
 mod reader_project_create;
 mod reader_project_navigation;
@@ -140,7 +140,7 @@ mod reader_window_view;
 // One module for Linux and macOS: an `include!` wrapper made every name in
 // it macro-expanded on macOS only, so `use super::*` plus an explicit
 // `use ::core::prelude::v1::test` was E0659-ambiguous there (#2589).
-mod headless_probe;
+use okilum_shell_kit::headless_probe;
 mod reader_keymap;
 mod reader_now_feed;
 mod reader_now_waiting;

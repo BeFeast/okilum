@@ -15,9 +15,9 @@ use gpui_base::text::layout_counters::{self, LayoutCounts};
 use std::{path::PathBuf, time::Instant};
 
 /// Environment variable naming the JSON report the probe writes.
-pub(crate) const ENV: &str = "OKILUM_READER_PERF_PROBE";
+pub const ENV: &str = "OKILUM_READER_PERF_PROBE";
 /// Pixels per scripted scroll step: about one mouse-wheel notch.
-pub(crate) const STEP: Pixels = px(96.);
+pub const STEP: Pixels = px(96.);
 /// Frames after the first document paint that are not timed.
 const SETTLE_FRAMES: usize = 3;
 const SCROLL_FRAMES: usize = 240;
@@ -29,13 +29,13 @@ const FRAMES_PER_JUMP: usize = 8;
 /// paint callbacks, then a quiet settle. Every frame painted and all text
 /// layout work in that window are counted, so a decoration that caused an
 /// extra repaint or layout pass shows up in the counts.
-pub(crate) const TIMED_STEPS: usize = 120;
-pub(crate) const TIMED_INTERVAL_MS: u64 = 16;
-pub(crate) const TIMED_SETTLE_MS: u64 = 1000;
+pub const TIMED_STEPS: usize = 120;
+pub const TIMED_INTERVAL_MS: u64 = 16;
+pub const TIMED_SETTLE_MS: u64 = 1000;
 
 /// What the Reader does before its next frame.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Step {
+pub enum Step {
     /// Nothing; the probe is finished or still waiting for the document.
     Idle,
     /// Scroll the document by this distance.
@@ -69,7 +69,7 @@ enum Phase {
     Done,
 }
 
-pub(crate) struct Probe {
+pub struct Probe {
     output: PathBuf,
     phase: Phase,
     render_started: Option<Instant>,
@@ -95,7 +95,7 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    pub(crate) fn from_env() -> Option<Self> {
+    pub fn from_env() -> Option<Self> {
         let output = std::env::var_os(ENV).filter(|value| !value.is_empty())?;
         Some(Self::new(PathBuf::from(output)))
     }
@@ -125,7 +125,7 @@ impl Probe {
 
     /// Ends the timed phase once its last step has settled; the Reader then
     /// writes the report and quits.
-    pub(crate) fn finish_timed(&mut self) {
+    pub fn finish_timed(&mut self) {
         if self.phase == Phase::Timed {
             self.timed_layout = layout_counters::snapshot().since(self.phase_layout_start);
             self.phase = Phase::Done;
@@ -133,7 +133,7 @@ impl Probe {
     }
 
     /// Called at the start of `Reader::render`.
-    pub(crate) fn render_started(&mut self) {
+    pub fn render_started(&mut self) {
         self.render_started = Some(Instant::now());
     }
 
@@ -141,7 +141,7 @@ impl Probe {
     /// block count (0 until it is ready), `top` the first visible block and
     /// `outline` the targets of the «On this page» rows; `elapsed_ms` is the
     /// launch clock. Returns what to do before the next frame.
-    pub(crate) fn painted(
+    pub fn painted(
         &mut self,
         blocks: usize,
         top: usize,
@@ -244,7 +244,7 @@ impl Probe {
     /// Write the JSON report. Positive controls let the harness reject a run
     /// that never painted the document, never moved it or never jumped.
     /// `theme` names the live theme, mode and syntax palette of the run.
-    pub(crate) fn write_report(
+    pub fn write_report(
         &self,
         outline_rows: usize,
         theme: serde_json::Value,

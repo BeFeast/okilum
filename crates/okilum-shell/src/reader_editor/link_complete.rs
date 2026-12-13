@@ -20,13 +20,12 @@
 //! macOS, where Ctrl+Space usually switches the input source), with every
 //! language (#2340); the same key reopens a list Escape closed.
 use super::ime_guard::Trigger;
-#[path = "inline_complete.rs"]
-mod providers;
 use super::lists::{self, Edit};
 use super::*;
 use gpui_component::input::projection::SourceStamp;
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, RopeExt as _};
 use okilum_core::vault::warm::SourceRevision;
+use okilum_shell_editor::reader_editor::inline_complete as providers;
 use providers::Kind;
 use std::ops::Range;
 
