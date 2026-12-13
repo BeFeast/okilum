@@ -29,6 +29,7 @@ mod desktop_app_menu;
 mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
+use okilum_shell_kit::headless_probe;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
 #[cfg(target_os = "linux")]
 use okilum_shell_platform::gpu_warmup;
@@ -140,7 +141,6 @@ mod reader_window_view;
 // One module for Linux and macOS: an `include!` wrapper made every name in
 // it macro-expanded on macOS only, so `use super::*` plus an explicit
 // `use ::core::prelude::v1::test` was E0659-ambiguous there (#2589).
-use okilum_shell_kit::headless_probe;
 mod reader_keymap;
 mod reader_now_feed;
 mod reader_now_waiting;

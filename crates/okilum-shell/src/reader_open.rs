@@ -176,7 +176,7 @@ mod tests {
     fn gui_flags_still_parse_as_a_launch() {
         let parsed = parse_args(
             ["--vault", "/notes", "--query", "fox", "--jump"].map(std::ffi::OsString::from),
-            Opts::default(),
+            crate::Opts::default(),
         );
         let Ok(Command::Launch(opts)) = parsed else {
             panic!("expected a launch");
