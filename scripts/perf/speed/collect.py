@@ -8,8 +8,11 @@ interleaved rounds, the first one a warmup; each round launches:
 
 - ``tiny.md`` (3 KiB) in Source: ``cold_start_ms`` = process launch to the first
   painted content frame of the note (fresh profile, OS file cache warm), and
-  ``typing_ms`` = one key to the post-frame of its exact document generation,
-  with the changed buffer and window pixels verified outside the interval;
+  ``typing_ms`` = one key to ``presented_ns`` of its exact document generation
+  (foreground task right after that frame's draw/present returns, avoiding the
+  nested ``on_next_frame`` 16 ms pacing floor; conservative fallback to
+  ``monotonic_ns`` when ``presented_ns == 0``), with the changed buffer and
+  window pixels verified outside the interval;
 - ``ten-mib.md`` (10 MiB) in Source: launch to its first painted content frame.
   ``open_10mib_ms`` = that minus the same round's tiny launch, so the startup
   shared by both launches cancels out and the note's own open cost remains.
@@ -37,6 +40,7 @@ sys.path.insert(0, str(HERE.parent / "editor"))
 import ab  # noqa: E402  (hardware receipt only)
 import notes  # noqa: E402
 import probe  # noqa: E402
+import typing_phases  # noqa: E402
 
 ROUNDS = 6  # round 0 is the warmup
 DEADLINE_SECONDS = 900
@@ -74,10 +78,11 @@ def search_metric(report):
 
 def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
     """Interleaved tiny/10 MiB launches. Returns (metrics, evidence, errors)."""
-    raw = {"cold_start_ms": [], "typing_ms": [], "open_10mib_ms": [], "open_10mib_absolute_ms": []}
+    raw = {"cold_start_ms": [], "typing_ms": [], "typing_post_frame_ms": [],
+           "open_10mib_ms": [], "open_10mib_absolute_ms": []}
     evidence, errors = [], {}
     for rnd in range(ROUNDS):
-        tiny = big = None
+        tiny = big = typing_sample = None
         if "tiny" not in errors:
             try:
                 tiny, proof = run_once(binary, out / "tiny" / f"round{rnd}", notes.SMALL, False, rnd,
@@ -86,6 +91,12 @@ def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
                 evidence.append(proof)
             except (probe.NoEvidence, OSError, ValueError, KeyError) as error:
                 errors["tiny"] = f"round {rnd}: {error}"
+            else:
+                if "typing" not in errors:
+                    try:
+                        typing_sample = typing_phases.typing_ms(proof["edited"], proof["sent_ns"])
+                    except (probe.NoEvidence, ValueError, KeyError, TypeError) as error:
+                        errors["typing"] = f"round {rnd}: {error}"
         if "large" not in errors:
             try:
                 big, proof = run_once(binary, out / "ten-mib" / f"round{rnd}", notes.LARGE, False, rnd,
@@ -95,23 +106,29 @@ def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
                 evidence.append(proof)
             except (probe.NoEvidence, OSError, ValueError, KeyError) as error:
                 errors["large"] = f"round {rnd}: {error}"
-        print(f"round {rnd}{' warmup' if rnd == 0 else ''}: tiny={tiny} ten-mib={big}", flush=True)
+        print(f"round {rnd}{' warmup' if rnd == 0 else ''}: tiny={tiny} typing_ms={typing_sample} ten-mib={big}",
+              flush=True)
         if rnd == 0:
             continue
         if tiny:
             raw["cold_start_ms"].append(tiny["open_first_ms"])
-            raw["typing_ms"].append(tiny["input_frame_ms"])
+            if typing_sample is not None:
+                raw["typing_ms"].append(typing_sample)
+                raw["typing_post_frame_ms"].append(tiny["input_frame_ms"])
         if tiny and big:
             raw["open_10mib_absolute_ms"].append(big["open_first_ms"])
             raw["open_10mib_ms"].append(big["open_first_ms"] - tiny["open_first_ms"])
     metrics = {}
-    reasons = {"cold_start_ms": errors.get("tiny"), "typing_ms": errors.get("tiny"),
+    reasons = {"cold_start_ms": errors.get("tiny"),
+               "typing_ms": errors.get("tiny") or errors.get("typing"),
                "open_10mib_ms": errors.get("tiny") or errors.get("large")}
     for name in APP_METRICS:
         if reasons[name] or len(raw[name]) != ROUNDS - 1:
             metrics[name] = {"status": "no_evidence", "reason": reasons[name] or "missing rounds"}
         else:
             metrics[name] = dict(stats(raw[name]), status="measured")
+    if metrics["typing_ms"]["status"] == "measured":
+        metrics["typing_ms"]["post_frame"] = stats(raw["typing_post_frame_ms"])
     if metrics["open_10mib_ms"]["status"] == "measured":
         metrics["open_10mib_ms"]["absolute"] = stats(raw["open_10mib_absolute_ms"])
     return metrics, evidence, errors
@@ -140,7 +157,7 @@ def main(argv=None):
     summary = {"schema": 1, "source_commit": args.source_commit,
                "binary": {"path": str(binary), "sha256": sha256(binary)},
                "host": ab.hardware(), "platform": "linux-x11-xvfb",
-               "boundary": "Xvfb software post-frame (no GPU completion or scanout)",
+               "boundary": "Xvfb software post-present for typing_ms (presented_ns), post-frame for cold_start/open (no GPU completion or scanout)",
                "rounds": {"warmup": 1, "measured": ROUNDS - 1}, "metrics": {}, "evidence": []}
     started = time.monotonic()
     try:

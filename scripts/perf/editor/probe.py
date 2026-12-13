@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -62,7 +63,12 @@ def frame_event(log, purpose, after_ns=0):
 
 
 def window_pixels(win, env, snapshot=None):
-    data = command("xwd", "-silent", "-id", win, env=env)
+    if shutil.which("xwd"):
+        data = command("xwd", "-silent", "-id", win, env=env)
+    elif shutil.which("import"):
+        data = command("import", "-silent", "-window", win, "xwd:-", env=env)
+    else:
+        raise NoEvidence("neither xwd nor ImageMagick import is installed")
     if len(data) < 256:
         raise NoEvidence("empty window capture")
     if snapshot is not None:
