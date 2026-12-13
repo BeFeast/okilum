@@ -486,64 +486,6 @@ pub fn open_with_mounted_header(
     true
 }
 
-#[cfg(test)]
-mod picker_reference_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-
-    #[test]
-    fn reference_catalog_has_distinct_accounts_supported_options_and_a_prompt_only_claude_value() {
-        let catalog = picker_reference_catalog();
-        assert_eq!(catalog.providers.len(), 6);
-        let snapshot = okilum_t3::models::Snapshot {
-            target: okilum_t3::models::Target {
-                thread_id: "qa".into(),
-                project_id: "qa".into(),
-            },
-            catalog,
-            configuration: ThreadConfiguration {
-                thread_id: "qa".into(),
-                model_selection: ModelSelection {
-                    instance_id: "codex".into(),
-                    model: "gpt-6-astra".into(),
-                    options: vec![],
-                },
-                runtime_mode: "full-access".into(),
-                interaction_mode: "default".into(),
-            },
-        };
-        let current = &snapshot.configuration.model_selection;
-        let controls = snapshot.option_controls(current);
-        assert_eq!(controls[0].label, "Reasoning");
-        assert!(controls[0]
-            .choices
-            .iter()
-            .any(|choice| choice.is_default && choice.label == "Medium"));
-        assert!(controls[0]
-            .choices
-            .iter()
-            .all(|choice| !choice.prompt_injected));
-        assert_eq!(controls[1].label, "Fast");
-        let claude = ModelSelection {
-            instance_id: "claude-primary".into(),
-            model: "claude-opus-5-5".into(),
-            options: vec![],
-        };
-        assert!(snapshot.option_controls(&claude)[0]
-            .choices
-            .iter()
-            .any(|choice| choice.prompt_injected && choice.label == "Ultracode"));
-        assert_eq!(
-            snapshot.model_info(current).unwrap().display_name(),
-            "GPT-6 Astra"
-        );
-        assert_ne!(
-            snapshot.catalog.providers[1].provider_instance_id,
-            snapshot.catalog.providers[2].provider_instance_id
-        );
-    }
-}
-
 /// #2748: identity, section tabs, status and actions share one 40 px header
 /// row. Every visible control stays inside it, vertically centred, in order,
 /// without overlap or clipping; section content starts directly below it.
@@ -642,4 +584,62 @@ pub fn assert_one_row_header(
         "section content starts directly below the single header row at {width}px"
     );
     shown("project-open-t3")
+}
+
+#[cfg(test)]
+mod picker_reference_tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn reference_catalog_has_distinct_accounts_supported_options_and_a_prompt_only_claude_value() {
+        let catalog = picker_reference_catalog();
+        assert_eq!(catalog.providers.len(), 6);
+        let snapshot = okilum_t3::models::Snapshot {
+            target: okilum_t3::models::Target {
+                thread_id: "qa".into(),
+                project_id: "qa".into(),
+            },
+            catalog,
+            configuration: ThreadConfiguration {
+                thread_id: "qa".into(),
+                model_selection: ModelSelection {
+                    instance_id: "codex".into(),
+                    model: "gpt-6-astra".into(),
+                    options: vec![],
+                },
+                runtime_mode: "full-access".into(),
+                interaction_mode: "default".into(),
+            },
+        };
+        let current = &snapshot.configuration.model_selection;
+        let controls = snapshot.option_controls(current);
+        assert_eq!(controls[0].label, "Reasoning");
+        assert!(controls[0]
+            .choices
+            .iter()
+            .any(|choice| choice.is_default && choice.label == "Medium"));
+        assert!(controls[0]
+            .choices
+            .iter()
+            .all(|choice| !choice.prompt_injected));
+        assert_eq!(controls[1].label, "Fast");
+        let claude = ModelSelection {
+            instance_id: "claude-primary".into(),
+            model: "claude-opus-5-5".into(),
+            options: vec![],
+        };
+        assert!(snapshot.option_controls(&claude)[0]
+            .choices
+            .iter()
+            .any(|choice| choice.prompt_injected && choice.label == "Ultracode"));
+        assert_eq!(
+            snapshot.model_info(current).unwrap().display_name(),
+            "GPT-6 Astra"
+        );
+        assert_ne!(
+            snapshot.catalog.providers[1].provider_instance_id,
+            snapshot.catalog.providers[2].provider_instance_id
+        );
+    }
 }
