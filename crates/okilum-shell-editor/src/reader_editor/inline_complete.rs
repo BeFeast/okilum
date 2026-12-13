@@ -516,6 +516,7 @@ mod tests {
     #[test]
     fn prepared_ranker_preserves_scores_and_measures_same_host_work() {
         use std::hint::black_box;
+        use std::io::Write as _;
         use std::time::Instant;
         let paths: Vec<_> = (0..5576)
             .map(|n| format!("library/group {}/observation {n:04} about biology", n % 73))
@@ -563,7 +564,8 @@ mod tests {
                 samples[variant].push(start.elapsed().as_secs_f64() * 1000.0);
             }
         }
-        diagnostic_println!(
+        let _ = writeln!(
+            std::io::stdout().lock(),
             "COMPLETION_RANK_AB {}",
             serde_json::json!({
                 "notes": paths.len(), "queries": queries, "boundary": "rank-score-only",
