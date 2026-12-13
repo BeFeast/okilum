@@ -68,8 +68,15 @@ func listWindows(pid: pid_t) -> [UInt32] {
 }
 
 func focusAndResize(pid: pid_t, width: Double, height: Double) {
-    if let app = NSRunningApplication(processIdentifier: pid) {
-        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    let deadline = Date().addingTimeInterval(2.0)
+    while Date() < deadline {
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            if app.isActive {
+                break
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.02)
     }
     let axApp = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
@@ -97,12 +104,14 @@ func sendKey(code: UInt16, cmd: Bool) {
     }
     down.flags = flags
     up.flags = flags
+    let sentNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     down.post(tap: .cghidEventTap)
     up.post(tap: .cghidEventTap)
     if cmd, let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: false) {
         cmdUp.flags = []
         cmdUp.post(tap: .cghidEventTap)
     }
+    print(sentNs)
 }
 
 func pixelHash(path: String) {
@@ -294,9 +303,20 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
         subprocess.run([str(helper), "key", "125" if raw_tail else "126", "cmd"], check=True, timeout=5)
         time.sleep(0.15)
         before_edit = _window_pixels(helper, win, base / "edit-before.png")
-        sent_ns = time.monotonic_ns()
-        # kVK_Return = 36, kVK_ANSI_X = 7
-        subprocess.run([str(helper), "key", "36" if raw_tail else "7"], check=True, timeout=5)
+        before_call_ns = time.monotonic_ns()
+        # kVK_Return = 36, kVK_ANSI_X = 7; helper prints CLOCK_UPTIME_RAW ns right before CGEvent.post
+        # so Swift dyld launch (~70 ms) is excluded while full HID -> WindowServer -> AppKit -> GPUI is included.
+        key_res = subprocess.run(
+            [str(helper), "key", "36" if raw_tail else "7"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        after_call_ns = time.monotonic_ns()
+        try:
+            sent_ns = int(key_res.stdout.strip())
+        except ValueError as exc:
+            raise NoEvidence(f"invalid sent_ns from mac helper: {key_res.stdout!r}") from exc
+        if not (before_call_ns <= sent_ns <= after_call_ns):
+            raise NoEvidence(f"helper sent_ns {sent_ns} outside [{before_call_ns}, {after_call_ns}]")
         edited = probe.wait_for(
             lambda: probe.frame_event(log, "edit", sent_ns), proc, deadline,
             "matching mutation/content frame",
