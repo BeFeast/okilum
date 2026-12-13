@@ -21,6 +21,7 @@ pub mod reader_delimited;
 pub mod reader_drawing;
 pub mod reader_drawing_edit;
 pub mod reader_file_copy;
+pub mod reader_file_outline;
 pub mod reader_find_field;
 pub mod reader_har;
 pub mod reader_html;

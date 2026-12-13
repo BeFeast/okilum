@@ -54,12 +54,9 @@ TREE_CONTROLS = [
  ('shared-duplicate-key', 'contents2814_repeated_keys_open_and_close_independently'),
 ]
 CONTROLS = [
- ('reading-immediate', 'contents2814_reading_line_waits_300_ms'),
  ('click-switches-view', 'contents2814_click_goes_to_the_node_in_every_view_without_switching'),
  ('forget-on-close', 'contents2814_open_rows_survive_view_switch_and_panel_close'),
  ('table-no-columns', 'contents2814_json_rows_states_and_table_columns'),
- ('swap-doc-early', 'contents2814_rows_and_their_document_change_together'),
- ('timer-survives-switch', 'contents2814_reading_timer_restarts_for_each_file'),
  ('click-by-index', 'contents2814_a_click_on_old_rows_reaches_the_same_node_in_a_newer_document'),
  ('linked-from-everywhere', 'linked2885_data_files_hide_linked_from_and_notes_keep_it'),
  ('hide-linked-backlinks', 'linked2905_a_linked_data_file_keeps_linked_from'),
@@ -85,7 +82,6 @@ CONTROLS = [
  ('edit-unmapped-jump', 'contents2814_edit_follows_each_parse_keeps_open_rows_and_the_last_valid_text'),
  ('edit-forget-open', 'contents2814_edit_follows_each_parse_keeps_open_rows_and_the_last_valid_text'),
  ('yaml-no-verdict', 'contents2814_edit_yaml_is_stale_while_invalid_and_toml_keeps_tolerant_rows'),
- ('map-unchanged', 'contents2814_offsets_map_through_line_edits'),
  ('edit-no-whereabouts', 'contents2814_edit_follows_each_parse_keeps_open_rows_and_the_last_valid_text'),
  ('reload-change-only', 'contents2814_edit_reload_with_other_content_refreshes_contents_and_clears_the_warning'),
  ('drop-on-ui', 'contents2814_edit_never_releases_a_tree_on_the_ui_thread'),
@@ -98,9 +94,15 @@ CONTROLS = [
  ('column-no-rows-select', 'contents2814_a_column_click_after_a_find_with_no_rows_selects_nothing'),
  ('column-tooltip-cut', 'contents2814_long_headers_sharing_a_prefix_keep_full_names_in_the_tooltip'),
 ]
+VIEW_CONTROLS = [
+ ('reading-immediate', 'contents2814_reading_line_waits_300_ms'),
+ ('swap-doc-early', 'contents2814_rows_and_their_document_change_together'),
+ ('timer-survives-switch', 'contents2814_reading_timer_restarts_for_each_file'),
+ ('map-unchanged', 'contents2814_offsets_map_through_line_edits'),
+]
 SUITES = {
     'okilum_shell': (['contents2814_', 'linked2885_'], CONTROLS),
-    'okilum_shell_viewers': (['contents2814_'], TREE_CONTROLS),
+    'okilum_shell_viewers': (['contents2814_'], TREE_CONTROLS + VIEW_CONTROLS),
 }
 CONTROL_FN = """mod diagnostic_io;
 
@@ -125,32 +127,35 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     edit(tree, '                    let segment = if *n == 0 {', '                    let segment = if *n == 0 || crate::contents2814_control("shared-duplicate-key") {', crate='okilum-shell-viewers')
     edit(tree, 'default_open: !grouped && default_open(doc, index),', 'default_open: (!grouped || crate::contents2814_control("group-children-open")) && default_open(doc, index),', crate='okilum-shell-viewers')
     edit(tree, '    if doc.key_text(first_index).is_some() {', '    let first_index = if crate::contents2814_control("labels-walk-children") { doc.children(doc.parent(first_index).unwrap()).nth(first).unwrap() } else { first_index };\n    if doc.key_text(first_index).is_some() {', crate='okilum-shell-viewers')
+    def edit_view(name, old, new):
+        edit(name, old, new, crate='okilum-shell-viewers')
+
     view = 'reader_file_outline.rs'
-    edit(view, '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n', '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n        if crate::contents2814_control("no-current-mark") {\n            return None;\n        }\n')
-    edit(view, '            if !Arc::ptr_eq(&raw, &doc) {\n                return self.snapshot.current;\n            }\n', '            if !Arc::ptr_eq(&raw, &doc) {\n                if crate::contents2814_control("remap-every-sample") {\n                    let node = code.read(cx).contents_whereabouts(cx).and_then(|w| w.top_node)?;\n                    raw.node_in(node, &doc)?;\n                }\n                return self.snapshot.current;\n            }\n')
-    edit(view, '        let groups = self.snapshot.groups.get(&parent)?;', '        if crate::contents2814_control("groups-unmarked") {\n            return None;\n        }\n        let groups = self.snapshot.groups.get(&parent)?;')
-    edit(view, '                self.snapshot.follow_caret = true;\n', '                self.snapshot.follow_caret = !crate::contents2814_control("caret-never-leads");\n')
-    edit(view, '                self.snapshot.reveal = None;\n            }\n            _ => {}', '                self.snapshot.reveal = if crate::contents2814_control("scroll-opens") { now.top_node.map(|node| (node, false)) } else { None };\n            }\n            _ => {}')
-    edit(view, '                        tree::open_path(&doc, node, &mut expansion);', '                        if !crate::contents2814_control("no-path-open") {\n                            tree::open_path(&doc, node, &mut expansion);\n                        }')
-    edit(view, '                    && now.caret_node.is_some() =>\n', '                    && now.caret_node.is_some()\n                    && (before.top == now.top || !crate::contents2814_control("scroll-wins")) =>\n')
-    edit(view, '                        && now.caret == Some((now.page, 0))\n                        && before.jumps == now.jumps) =>', '                        && (crate::contents2814_control("page-caret-ignored") || now.caret == Some((now.page, 0)) && !crate::contents2814_control("page-jump-is-caret"))\n                        && (before.jumps == now.jumps || crate::contents2814_control("page-caret-ignored"))) =>')
-    edit(view, 'Some(before) if before.top != now.top && before.settled && now.settled => {', 'Some(before) if before.top != now.top && (crate::contents2814_control("scroll-before-landed") || before.settled && now.settled) && (!crate::contents2814_control("caret-sticks") || !self.snapshot.follow_caret) => {')
-    edit(view, '                self.rebuild_rows_revealing(Some(node), cx);', '                if crate::contents2814_control("reveal-on-ui") {\n                    tree::open_path(&doc, node, self.expansion());\n                }\n                self.rebuild_rows_revealing(Some(node), cx);')
-    edit(view, '            .zip(Self::edit_contents_language(reader))', '            .zip(Self::edit_contents_language(reader).filter(|_| !crate::contents2814_control("edit-reads-viewer")))')
-    edit(view, '        let (line, message) = self.snapshot.edit.as_ref()?.stale.as_ref()?;', '        if crate::contents2814_control("edit-no-stale") {\n            return None;\n        }\n        let (line, message) = self.snapshot.edit.as_ref()?.stale.as_ref()?;')
+    edit_view(view, '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n', '    fn snapshot_current(&mut self, cx: &mut Context<Self>) -> Option<usize> {\n        if crate::contents2814_control("no-current-mark") {\n            return None;\n        }\n')
+    edit_view(view, '            if !Arc::ptr_eq(&raw, &doc) {\n                return self.snapshot.current;\n            }\n', '            if !Arc::ptr_eq(&raw, &doc) {\n                if crate::contents2814_control("remap-every-sample") {\n                    let node = code.read(cx).contents_whereabouts(cx).and_then(|w| w.top_node)?;\n                    raw.node_in(node, &doc)?;\n                }\n                return self.snapshot.current;\n            }\n')
+    edit_view(view, '        let groups = self.snapshot.groups.get(&parent)?;', '        if crate::contents2814_control("groups-unmarked") {\n            return None;\n        }\n        let groups = self.snapshot.groups.get(&parent)?;')
+    edit_view(view, '                self.snapshot.follow_caret = true;\n', '                self.snapshot.follow_caret = !crate::contents2814_control("caret-never-leads");\n')
+    edit_view(view, '                self.snapshot.reveal = None;\n            }\n            _ => {}', '                self.snapshot.reveal = if crate::contents2814_control("scroll-opens") { now.top_node.map(|node| (node, false)) } else { None };\n            }\n            _ => {}')
+    edit_view(view, '                        tree::open_path(&doc, node, &mut expansion);', '                        if !crate::contents2814_control("no-path-open") {\n                            tree::open_path(&doc, node, &mut expansion);\n                        }')
+    edit_view(view, '                    && now.caret_node.is_some() =>\n', '                    && now.caret_node.is_some()\n                    && (before.top == now.top || !crate::contents2814_control("scroll-wins")) =>\n')
+    edit_view(view, '                        && now.caret == Some((now.page, 0))\n                        && before.jumps == now.jumps) =>', '                        && (crate::contents2814_control("page-caret-ignored") || now.caret == Some((now.page, 0)) && !crate::contents2814_control("page-jump-is-caret"))\n                        && (before.jumps == now.jumps || crate::contents2814_control("page-caret-ignored"))) =>')
+    edit_view(view, 'Some(before) if before.top != now.top && before.settled && now.settled => {', 'Some(before) if before.top != now.top && (crate::contents2814_control("scroll-before-landed") || before.settled && now.settled) && (!crate::contents2814_control("caret-sticks") || !self.snapshot.follow_caret) => {')
+    edit_view(view, '                self.rebuild_rows_revealing(Some(node), cx);', '                if crate::contents2814_control("reveal-on-ui") {\n                    tree::open_path(&doc, node, self.expansion());\n                }\n                self.rebuild_rows_revealing(Some(node), cx);')
+    edit(view, '.zip(edit_contents_language(reader))', '.zip(edit_contents_language(reader).filter(|_| !crate::contents2814_control("edit-reads-viewer")))')
+    edit_view(view, '        let (line, message) = self.snapshot.edit.as_ref()?.stale.as_ref()?;', '        if crate::contents2814_control("edit-no-stale") {\n            return None;\n        }\n        let (line, message) = self.snapshot.edit.as_ref()?.stale.as_ref()?;')
     ed = 'reader_file_outline/edit.rs'
-    edit(ed, '        self.snapshot.columns = None;\n        self.snapshot.active = true;', '        if !crate::contents2814_control("edit-keeps-columns") {\n            self.snapshot.columns = None;\n        }\n        self.snapshot.active = true;')
-    edit(ed, '        let edit = self.snapshot.edit.as_ref()?;\n        let (built, stamp) = edit.built.as_ref()?;', '        let edit = self.snapshot.edit.as_ref()?;\n        if crate::contents2814_control("edit-no-whereabouts") {\n            return None;\n        }\n        let (built, stamp) = edit.built.as_ref()?;')
-    edit(ed, '        if current {', '        if current || crate::contents2814_control("edit-unmapped-jump") {')
-    edit(ed, '        retire(edit.built.replace((doc.clone(), stamp)), cx);', '        retire(edit.built.replace((doc.clone(), stamp)), cx);\n        if crate::contents2814_control("edit-forget-open") {\n            *self.expansion() = Default::default();\n        }')
-    edit(ed, 'cx.subscribe(&input, |this, _, _: &SourceMutation, cx| {', 'cx.subscribe(&input, |this, _, event: &SourceMutation, cx| {\n                if crate::contents2814_control("reload-change-only") && matches!(event.reason, gpui_component::input::projection::SourceMutationReason::Reset) {\n                    return;\n                }')
-    edit(view, "fn retire<T: Send + 'static>(value: T, cx: &App) {\n", "fn retire<T: Send + 'static>(value: T, cx: &App) {\n    if crate::contents2814_control(\"drop-on-ui\") {\n        drop(value);\n        return;\n    }\n")
-    edit(ed, '                if let Some(error) = &doc.invalid {', '                if let Some(error) = doc.invalid.as_ref().filter(|_| !crate::contents2814_control("yaml-no-verdict")) {')
-    edit(ed, '    if old == new {', '    if old == new || crate::contents2814_control("map-unchanged") {')
-    edit(view, 'cx.background_executor().timer(READING_DELAY).await;', 'if !crate::contents2814_control("reading-immediate") {\n                                cx.background_executor().timer(READING_DELAY).await;\n                            }')
-    edit(view, 'let expansions = std::mem::take(&mut self.snapshot.expansions);', 'let expansions = if crate::contents2814_control("forget-on-close") { Default::default() } else { std::mem::take(&mut self.snapshot.expansions) };')
-    edit(view, '                    retire(self.snapshot.pending.replace(doc), cx);', '                    if crate::contents2814_control("swap-doc-early") {\n                        self.snapshot.doc = Some(doc.clone());\n                    }\n                    retire(self.snapshot.pending.replace(doc), cx);')
-    edit(view, '            self.snapshot.reading = None;\n            self.snapshot.state = SnapshotState::Absent;\n            self.list.reset(0);', '            if !crate::contents2814_control("timer-survives-switch") {\n                self.snapshot.reading = None;\n                self.snapshot.state = SnapshotState::Absent;\n            }\n            self.list.reset(0);')
+    edit_view(ed, '        self.snapshot.columns = None;\n        self.snapshot.active = true;', '        if !crate::contents2814_control("edit-keeps-columns") {\n            self.snapshot.columns = None;\n        }\n        self.snapshot.active = true;')
+    edit_view(ed, '        let edit = self.snapshot.edit.as_ref()?;\n        let (built, stamp) = edit.built.as_ref()?;', '        let edit = self.snapshot.edit.as_ref()?;\n        if crate::contents2814_control("edit-no-whereabouts") {\n            return None;\n        }\n        let (built, stamp) = edit.built.as_ref()?;')
+    edit_view(ed, '        if current {', '        if current || crate::contents2814_control("edit-unmapped-jump") {')
+    edit_view(ed, '        retire(edit.built.replace((doc.clone(), stamp)), cx);', '        retire(edit.built.replace((doc.clone(), stamp)), cx);\n        if crate::contents2814_control("edit-forget-open") {\n            *self.expansion() = Default::default();\n        }')
+    edit_view(ed, 'cx.subscribe(&input, |this, _, _: &SourceMutation, cx| {', 'cx.subscribe(&input, |this, _, event: &SourceMutation, cx| {\n                if crate::contents2814_control("reload-change-only") && matches!(event.reason, gpui_component::input::projection::SourceMutationReason::Reset) {\n                    return;\n                }')
+    edit_view(view, "fn retire<T: Send + 'static>(value: T, cx: &App) {\n", "fn retire<T: Send + 'static>(value: T, cx: &App) {\n    if crate::contents2814_control(\"drop-on-ui\") {\n        drop(value);\n        return;\n    }\n")
+    edit_view(ed, '                if let Some(error) = &doc.invalid {', '                if let Some(error) = doc.invalid.as_ref().filter(|_| !crate::contents2814_control("yaml-no-verdict")) {')
+    edit_view(ed, '    if old == new {', '    if old == new || crate::contents2814_control("map-unchanged") {')
+    edit_view(view, 'cx.background_executor().timer(READING_DELAY).await;', 'if !crate::contents2814_control("reading-immediate") {\n                                cx.background_executor().timer(READING_DELAY).await;\n                            }')
+    edit_view(view, 'let expansions = std::mem::take(&mut self.snapshot.expansions);', 'let expansions = if crate::contents2814_control("forget-on-close") { Default::default() } else { std::mem::take(&mut self.snapshot.expansions) };')
+    edit_view(view, '                    retire(self.snapshot.pending.replace(doc), cx);', '                    if crate::contents2814_control("swap-doc-early") {\n                        self.snapshot.doc = Some(doc.clone());\n                    }\n                    retire(self.snapshot.pending.replace(doc), cx);')
+    edit_view(view, '            self.snapshot.reading = None;\n            self.snapshot.state = SnapshotState::Absent;\n            self.list.reset(0);', '            if !crate::contents2814_control("timer-survives-switch") {\n                self.snapshot.reading = None;\n                self.snapshot.state = SnapshotState::Absent;\n            }\n            self.list.reset(0);')
     edit('reader_right_panel.rs', 'let service = service_file(reader) && reader.pane.backlinks.is_empty();', 'let service = service_file(reader) && (reader.pane.backlinks.is_empty() || crate::contents2814_control("hide-linked-backlinks"));')
     edit('reader_right_panel.rs', '    reader.pane.file_preview.as_ref().is_some_and(|preview| {', '    !crate::contents2814_control("linked-from-everywhere") && reader.pane.file_preview.as_ref().is_some_and(|preview| {')
     code = 'reader_code_file/contents.rs'
@@ -162,7 +167,7 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     edit(code, '        let index = if Arc::ptr_eq(&raw, rows) {', '        let index = if Arc::ptr_eq(&raw, rows) || crate::contents2814_control("click-by-index") {', crate='okilum-shell-viewers')
     edit(code, '            View::Tree => {\n                self.structure.reveal_node(index, &active);', '            View::Tree => {\n                if crate::contents2814_control("click-switches-view") {\n                    self.apply_view(View::Raw, window, cx);\n                }\n                self.structure.reveal_node(index, &active);', crate='okilum-shell-viewers')
     edit(code, '        self.table.clone().filter(|_| self.view == View::Table)', '        self.table.clone().filter(|_| self.view == View::Table && !crate::contents2814_control("table-no-columns"))', crate='okilum-shell-viewers')
-    edit(view, '            (None, Some(_)) => {\n                self.snapshot.columns = None;', '            (None, Some(_)) => {\n                if crate::contents2814_control("columns-stay") {\n                    return;\n                }\n                self.snapshot.columns = None;')
+    edit_view(view, '            (None, Some(_)) => {\n                self.snapshot.columns = None;', '            (None, Some(_)) => {\n                if crate::contents2814_control("columns-stay") {\n                    return;\n                }\n                self.snapshot.columns = None;')
     dl = 'reader_delimited/chrome.rs'
     edit(dl, '        self.end.map(|cell| cell.column)\n    }', '        self.end.map(|cell| cell.column).filter(|_| !crate::contents2814_control("columns-no-mark"))\n    }', crate='okilum-shell-viewers')
     edit(dl, '            .unwrap_or(first);', '            .unwrap_or(first);\n        let row = if crate::contents2814_control("column-jump-row") { first } else { row };', crate='okilum-shell-viewers')

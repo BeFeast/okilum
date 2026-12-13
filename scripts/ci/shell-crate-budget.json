@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 217344,
+      "max_lines": 215710,
       "measured": {
-        "lines": 217144,
-        "commit": "Move standalone ProjectView tests to the project crate (Refs #3241)",
+        "lines": 215510,
+        "commit": "Move the File Contents view to the viewers crate (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 218924,
-        "reason": "Moved 19 standalone ProjectView regressions to okilum-shell-project. Main a32ee6b49 measured 218,724 lines. This branch measures 217,144 (-1,580), leaving 200 lines of headroom."
+        "lowered_from": 217344,
+        "reason": "Moved the File Contents view and five standalone regressions to okilum-shell-viewers. On b614d0e3f, okilum-shell had 217,144 lines. This branch has 215,510 (-1,634), leaving 200 lines of headroom."
       },
       "raised": [
         {

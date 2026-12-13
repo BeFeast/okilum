@@ -1,148 +1,5 @@
 use super::*;
 use ::core::prelude::v1::test;
-use gpui_component::input::{Editor, Position};
-
-struct Surface {
-    input: Entity<EditorState>,
-    outline: Entity<View>,
-}
-impl Render for Surface {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .size_full()
-            .child(
-                div()
-                    .debug_selector(|| "outline-editor-viewport".into())
-                    .w(px(500.))
-                    .h_full()
-                    .child(Editor::new(&self.input).readonly(true).size_full()),
-            )
-            .child(
-                div()
-                    .w(px(280.))
-                    .h_full()
-                    .relative()
-                    .child(self.outline.clone())
-                    .child(View::track_viewport({
-                        let outline = self.outline.downgrade();
-                        move |_| outline.upgrade()
-                    })),
-            )
-    }
-}
-
-#[gpui::test]
-fn expanding_clicking_and_scrolling_use_the_real_editor_lines(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        // Scrollbar fade/width animations use wall time and independently ask
-        // for frames. This viewport/idle regression uses the real reduced-motion
-        // setting so those decorative animations cannot decide its result.
-        cx.set_reduce_motion(true);
-    });
-    let source = format!(
-        "first:\n  child: true\n{}second:\n  value: true\n{}",
-        "# padding\n".repeat(100),
-        "# tail\n".repeat(100)
-    );
-    let mut entities = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let input = cx.new(|cx| {
-            let mut input = EditorState::new(window, cx)
-                .soft_wrap(false)
-                .line_number(true);
-            input.set_value(source, window, cx);
-            input
-        });
-        let outline = cx.new(|_| View::new());
-        outline.update(cx, |view, cx| {
-            // The outline stays idle until a supported file is actually bound.
-            assert!(view.task.is_none());
-            assert!(!view.has_entries());
-            view.language = Some("yaml");
-            view.attach(Some(input.clone()), true, cx);
-        });
-        entities = Some((input.clone(), outline.clone()));
-        let surface = cx.new(|_| Surface { input, outline });
-        Root::new(surface, window, cx)
-    });
-    let (input, outline) = entities.unwrap();
-    visual.simulate_resize(size(px(900.), px(450.)));
-    visual.run_until_parked();
-    visual.executor().advance_clock(Duration::from_millis(130));
-    visual.run_until_parked();
-    outline.read_with(visual, |view, _| {
-        assert_eq!(view.visible, vec![0, 2]);
-        assert_eq!(view.data.entries[2].line, 102);
-    });
-    let expand = visual
-        .debug_bounds("file-outline-toggle-0")
-        .expect("a real expandable parent");
-    visual.simulate_click(expand.center(), Modifiers::default());
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("file-outline-row-1").is_some());
-    let second = visual
-        .debug_bounds("file-outline-text-2")
-        .expect("a real row click target");
-    visual.simulate_click(second.center(), Modifiers::default());
-    visual.run_until_parked();
-    // As in the cached Markdown panel regression, the test platform needs an
-    // explicit display frame. Paint publishes the viewport; observers then run.
-    let frame = |visual: &mut VisualTestContext| {
-        // Deliver the finite post-layout callbacks as a real platform would.
-        for _ in 0..2 {
-            visual.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
-            });
-            visual.run_until_parked();
-        }
-        visual.run_until_parked();
-    };
-    frame(visual);
-    input.read_with(visual, |input, _| {
-        assert_eq!(input.top_visible_line(), Some(102))
-    });
-    outline.read_with(visual, |view, _| assert_eq!(view.current, Some(2)));
-    // A real wheel scroll is independent of the outline's jump API and caret.
-    let editor = visual.debug_bounds("outline-editor-viewport").unwrap();
-    visual.simulate_event(ScrollWheelEvent {
-        position: editor.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
-        ..Default::default()
-    });
-    visual.run_until_parked();
-    frame(visual);
-    input.read_with(visual, |input, _| {
-        assert!((2..102).contains(&input.top_visible_line().unwrap()))
-    });
-    outline.read_with(visual, |view, _| assert_eq!(view.current, Some(1)));
-    input.read_with(visual, |input, _| {
-        assert_eq!(input.cursor_position(), Position::default())
-    });
-    // Frame demand must drain once the viewport settles. Deliver callbacks
-    // without forcing extra paints (as the platform's idle frame loop does).
-    let fired = std::rc::Rc::new(std::cell::Cell::new(false));
-    visual.update(|window, cx| {
-        let fired = fired.clone();
-        window.on_next_frame(move |_, _| fired.set(true));
-        assert_eq!(
-            window.simulate_next_frame(cx),
-            1,
-            "callback probe positive control"
-        );
-    });
-    assert!(fired.get());
-    for _ in 0..2 {
-        assert_eq!(
-            visual.update(|window, cx| window.simulate_next_frame(cx)),
-            0,
-            "no outline frame callbacks at idle"
-        );
-        visual.run_until_parked();
-    }
-    outline.read_with(visual, |view, _| assert!(!view.sample_pending));
-}
 
 #[gpui::test]
 fn file_panel_tracks_pretty_raw_and_hides_contents_without_hiding_backlinks(
@@ -207,8 +64,11 @@ fn file_panel_tracks_pretty_raw_and_hides_contents_without_hiding_backlinks(
     // #2814: a JSON file reads its rows from the viewer's tree, in every view.
     let rows = |visual: &mut VisualTestContext| {
         outline.read_with(visual, |view, _| {
-            assert!(view.snapshot.active, "JSON in Read uses the viewer's tree");
-            view.snapshot.rows.len()
+            assert!(
+                view.snapshot_for_test().active,
+                "JSON in Read uses the viewer's tree"
+            );
+            view.snapshot_for_test().rows.len()
         })
     };
     let pretty_rows = rows(visual);
@@ -249,10 +109,10 @@ fn file_panel_tracks_pretty_raw_and_hides_contents_without_hiding_backlinks(
     // from a 32 KiB fragment.
     assert!(visual.debug_bounds("file-contents-heading").is_some());
     outline.read_with(visual, |view, _| {
-        let doc = view.snapshot.doc.clone().unwrap();
+        let doc = view.snapshot_for_test().doc.clone().unwrap();
         assert!(doc.pages.len() > 1, "positive: paged");
         let keys: Vec<_> = view
-            .snapshot
+            .snapshot_for_test()
             .rows
             .iter()
             .map(|row| match *row {
@@ -332,7 +192,7 @@ fn cached_panel_tracks_preview_and_source_without_changing_selection(cx: &mut Te
         reader.toggle_source(window, cx)
     });
     settle(visual);
-    let input = outline.read_with(visual, |view, _| view.input.clone().unwrap());
+    let input = outline.read_with(visual, |view, _| view.input_for_test().unwrap());
     reader.read_with(visual, |reader, _| {
         assert_eq!(
             Some(input.clone()),
@@ -352,13 +212,15 @@ fn cached_panel_tracks_preview_and_source_without_changing_selection(cx: &mut Te
     // The strict surface regression above clicks the real row. A cached
     // subtree intentionally has no debug bounds on reused frames; invoke
     // its same jump action here without invalidating the cache for a probe.
-    outline.update_in(visual, |view, window, cx| view.jump(2, window, cx));
+    outline.update_in(visual, |view, window, cx| view.jump_for_test(2, window, cx));
     settle(visual);
     assert_eq!(
         input.read_with(visual, |input, _| input.top_visible_line()),
         Some(102)
     );
-    outline.read_with(visual, |view, _| assert_eq!(view.current, Some(2)));
+    outline.read_with(visual, |view, _| {
+        assert_eq!(view.current_for_test(), Some(2))
+    });
     let viewport = visual.debug_bounds("reader-document").unwrap();
     visual.simulate_event(ScrollWheelEvent {
         position: viewport.center(),
@@ -381,15 +243,23 @@ fn cached_panel_tracks_preview_and_source_without_changing_selection(cx: &mut Te
         );
     });
     outline.read_with(visual, |view, _| {
-        assert_eq!(view.current, Some(0), "collapsed child maps to parent");
-        assert!(!view.sample_pending);
+        assert_eq!(
+            view.current_for_test(),
+            Some(0),
+            "collapsed child maps to parent"
+        );
+        assert!(!view.sample_pending_for_test());
     });
-    outline.update(visual, |view, cx| view.toggle(0, cx));
+    outline.update(visual, |view, cx| view.toggle_for_test(0, cx));
     settle(visual);
-    outline.read_with(visual, |view, _| assert_eq!(view.current, Some(1)));
-    outline.update(visual, |view, cx| view.toggle(0, cx));
+    outline.read_with(visual, |view, _| {
+        assert_eq!(view.current_for_test(), Some(1))
+    });
+    outline.update(visual, |view, cx| view.toggle_for_test(0, cx));
     settle(visual);
-    outline.read_with(visual, |view, _| assert_eq!(view.current, Some(0)));
+    outline.read_with(visual, |view, _| {
+        assert_eq!(view.current_for_test(), Some(0))
+    });
     assert_eq!(
         std::fs::read_to_string(root.path().join("config.py")).unwrap(),
         source
