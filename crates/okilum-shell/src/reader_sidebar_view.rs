@@ -1448,6 +1448,9 @@ impl Reader {
         {
             return None;
         }
+        let note = self.selected_file();
+        let note = (!note.is_empty()).then(|| note.to_owned());
+        let session_directory = self.session_directory.clone();
         Some(
             v_flex()
                 .id("network-sync-offer")
@@ -1476,6 +1479,15 @@ impl Reader {
                         .child(okilum_shell_kit::local_copy_dialog::offer_button(
                             self.vault_root.clone(),
                             crate::reader_untitled::home(),
+                            Rc::new(move |root, setup_sync, cx| {
+                                crate::reader_vaults::open_local_working_copy(
+                                    root,
+                                    note.clone(),
+                                    session_directory.clone(),
+                                    setup_sync,
+                                    cx,
+                                )
+                            }),
                         ))
                         .child(
                             Button::new("network-sync-dismiss")

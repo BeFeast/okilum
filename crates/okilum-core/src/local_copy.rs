@@ -17,7 +17,7 @@
 //! a link into the vault is recognised as the vault.
 
 mod operation;
-pub use operation::{create, create_with_mount_probe, Cancelled, Progress};
+pub use operation::{create, create_with_mount_probe, Cancelled, Progress, VerifiedCopy};
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

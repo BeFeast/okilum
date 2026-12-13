@@ -763,14 +763,45 @@ fn issue2043_two_managed_instances_preview_union_preservation_and_bidirectional_
     let vault = &vault;
     let a = source.connect()?;
     let b = target.connect()?;
+    // The destination starts as a network snapshot and is copied with the
+    // same receipt the Reader uses. The share can disappear before the paired
+    // computer holding the working copy opens the first-merge review.
+    let network = root.path().join("network");
+    fs::rename(&here, &network)?;
+    let link_identity = okilum_core::vault_link_identity::for_copy(&there)?;
+    let identity_file = okilum_core::vault_link_identity::FILE;
+    fs::create_dir(network.join(".okilum"))?;
+    fs::copy(there.join(identity_file), network.join(identity_file))?;
+    let reviewed = okilum_core::local_copy::check(&network, &here)?;
+    let copy = okilum_core::local_copy::create(&reviewed, &Default::default())?;
+    fs::rename(&network, root.path().join("offline"))?;
+    assert_eq!(copy.verify()?, here);
+    assert_eq!(
+        okilum_core::vault_link_identity::read(&here)?.as_deref(),
+        Some(link_identity.as_str())
+    );
     let before = (first_sync_files(&here)?, first_sync_files(&there)?);
     assert!(
         second.attach(peer, vault, &here).is_err(),
         "ordinary non-empty attach must still require preview consent"
     );
+    let abandoned = second.preview_remote_vault(peer, vault, &here)?;
+    drop(abandoned);
+    assert!(second.pending_first_sync()?.is_empty());
+    assert!(b.folder(vault).is_err());
+    assert_eq!(copy.verify()?, here);
+    assert_eq!(
+        (first_sync_files(&here)?, first_sync_files(&there)?),
+        before
+    );
+    #[cfg(feature = "first-sync-fixture")]
+    assert_eq!(
+        okilum_sync_controller::direct::inventory::merge::fixture::expire_inspections(&first),
+        1
+    );
     let preview = second.preview_remote_vault(peer, vault, &here)?;
     let plan = preview.plan().clone();
-    assert_eq!(plan.count(Kind::Equal), 1);
+    assert_eq!(plan.count(Kind::Equal), 2);
     assert_eq!(plan.count(Kind::OnlyHere), 1);
     assert_eq!(plan.count(Kind::OnlyThere), 1);
     assert_eq!(plan.count(Kind::Different), 2);
@@ -923,7 +954,8 @@ fn issue2043_two_managed_instances_preview_union_preservation_and_bidirectional_
     println!("FIRST_SYNC_EXPIRED_REVIEW_PASS: unchanged complete facts reopened at confirmation");
     let merged = first_sync_files(&here)?;
     assert_eq!(merged, first_sync_files(&there)?);
-    assert_eq!(merged.len(), 7);
+    assert_eq!(merged.len(), 8);
+    assert_eq!(merged.get(identity_file), before.0.get(identity_file));
     assert_eq!(
         merged
             .keys()

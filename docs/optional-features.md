@@ -149,5 +149,19 @@ copy with its path so the user can resolve it. A new destination appears once
 the staged copy is complete. An existing empty destination keeps its folder
 and any OS litter. If something collides during publication into an existing
 folder, any complete entries already published stay in place and the dialog
-reports where to retry. Existing files are never replaced. The network vault
-remains open. Opening the local copy and connecting Sync are tracked in #3553.
+reports where to retry. Existing files are never replaced.
+
+### Open the copy and set up Sync (#3553)
+
+After the copy completes, **Open local copy** opens it in its own Reader
+window. **Open and set up Sync** opens the same local vault and its regular Sync
+settings. Both actions verify the published folder and the preserved link
+identity on disk, so the network vault can already be offline. Closing the
+dialog or Settings keeps the local files, and the copy can be reopened from
+the vault switcher after its first open.
+
+To connect the copy to a vault another computer already shares, choose
+**I already have a pairing link**, complete pairing, then choose the copied
+folder shown in the copy confirmation. The normal first-Sync review is required
+for the non-empty folder. Previewing or leaving the review keeps both copies as
+they were. The copy dialog does not pair a computer or share a folder.
