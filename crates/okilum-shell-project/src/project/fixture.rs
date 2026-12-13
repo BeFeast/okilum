@@ -543,3 +543,103 @@ mod picker_reference_tests {
         );
     }
 }
+
+/// #2748: identity, section tabs, status and actions share one 40 px header
+/// row. Every visible control stays inside it, vertically centred, in order,
+/// without overlap or clipping; section content starts directly below it.
+/// Returns whether Open in T3 is a visible header action.
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_one_row_header(
+    mut bounds_for: impl FnMut(&'static str) -> Option<Bounds<Pixels>>,
+    width: f32,
+) -> bool {
+    let header = bounds_for("project-chat-header").expect("one Manager header row");
+    // A mounted panel may draw a 1 px edge border beside the header.
+    assert!(
+        (header.size.width - px(width)).abs() <= px(1.),
+        "header spans the panel at {width}px: {header:?}"
+    );
+    assert_eq!(header.size.height, px(40.), "one compact row at {width}px");
+    let mut present = Vec::new();
+    let mut previous = header.left();
+    for selector in [
+        "project-manager-title",
+        "project-section-picker",
+        "project-section-label-Chat",
+        "project-section-label-Rules",
+        "project-section-label-Skills",
+        "project-chat-status-dot",
+        "project-chat-status",
+        "project-connection-menu",
+        "project-open-t3",
+    ] {
+        let Some(bounds) = bounds_for(selector) else {
+            continue;
+        };
+        assert!(
+            bounds.top() >= header.top() && bounds.bottom() <= header.bottom(),
+            "{selector} shares the header row at {width}px: {bounds:?} in {header:?}"
+        );
+        assert!(
+            (bounds.center().y - header.center().y).abs() <= px(1.),
+            "{selector} is vertically centred at {width}px: {bounds:?} in {header:?}"
+        );
+        assert!(
+            bounds.left() >= previous && bounds.right() <= header.right(),
+            "{selector} keeps its order without overlap or clipping at {width}px: {bounds:?} in {header:?}"
+        );
+        previous = bounds.right();
+        present.push((selector, bounds));
+    }
+    let shown = |selector: &str| present.iter().any(|(name, _)| *name == selector);
+    let tabs = [
+        "project-section-label-Chat",
+        "project-section-label-Rules",
+        "project-section-label-Skills",
+    ];
+    if shown("project-section-picker") {
+        assert!(
+            tabs.iter().all(|tab| !shown(tab)),
+            "the section menu replaces the tabs at {width}px"
+        );
+    } else {
+        for tab in tabs {
+            assert!(shown(tab), "{tab} is visible at {width}px");
+        }
+    }
+    assert!(
+        shown("project-connection-menu"),
+        "the Manager menu is visible at {width}px"
+    );
+    assert!(
+        shown("project-chat-status") != shown("project-chat-status-dot"),
+        "connection status is shown exactly once, as a label or its dot, at {width}px"
+    );
+    if width >= 560. {
+        for selector in [
+            "project-manager-title",
+            "project-section-label-Chat",
+            "project-chat-status",
+            "project-open-t3",
+        ] {
+            assert!(shown(selector), "{selector} fits the row at {width}px");
+        }
+    }
+    let (_, first) = present.first().unwrap();
+    let (_, last) = present.last().unwrap();
+    assert!(
+        (first.left() - header.left() - px(design::INSET)).abs() <= px(1.),
+        "row starts at the inset at {width}px: {first:?}"
+    );
+    assert!(
+        (header.right() - last.right() - px(design::INSET)).abs() <= px(1.),
+        "row ends at the inset at {width}px: {last:?}"
+    );
+    let content = bounds_for("project-panel-content").expect("section content");
+    assert_eq!(
+        content.top(),
+        header.bottom(),
+        "section content starts directly below the single header row at {width}px"
+    );
+    shown("project-open-t3")
+}
