@@ -1,0 +1,262 @@
+//! Pure rename/move message, confirmation, and unresolved-link review helpers
+//! below the okilum app crate (epic #3241).
+use okilum_core::link_rewrite::Preview;
+use std::path::Path;
+
+pub fn display_name(path: &str) -> String {
+    let path = Path::new(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.strip_suffix(".md").unwrap_or(&name).to_owned()
+}
+
+pub fn move_message(from: &str, to: &str, links: Option<&Preview>) -> String {
+    let mut message = if Path::new(from).parent() == Path::new(to).parent() {
+        format!(
+            "Renamed to {}",
+            if links.is_some_and(|p| p.directory.is_some()) {
+                Path::new(to)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                display_name(to)
+            }
+        )
+    } else {
+        let parent = Path::new(to).parent().unwrap_or(Path::new(""));
+        let folder = if parent.as_os_str().is_empty() {
+            "Home".into()
+        } else {
+            parent
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let notes = links
+            .filter(|preview| preview.directory.is_some())
+            .map(|preview| {
+                preview
+                    .editor_paths()
+                    .iter()
+                    .filter(|path| {
+                        Path::new(path).starts_with(from)
+                            && Path::new(path)
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if notes > 0 {
+            format!(
+                "Moved {notes} {}",
+                if notes == 1 { "note" } else { "notes" }
+            )
+        } else {
+            format!("Moved to {folder}")
+        }
+    };
+    if let Some(links) = links.filter(|p| !p.changes.is_empty()) {
+        message.push_str(&format!(
+            " · updated {} {}",
+            links.changes.len(),
+            if links.changes.len() == 1 {
+                "link"
+            } else {
+                "links"
+            }
+        ));
+    }
+    message
+}
+
+/// Notes whose links stayed unchanged, listed once each with folder context.
+/// Repeated unresolved occurrences in one note collapse into one line.
+/// `moved` names notes at their post-move paths, for feedback shown after the
+/// move applied; the pre-move review keeps the source paths.
+pub fn link_review_names(preview: &Preview, moved: bool) -> Vec<String> {
+    let paths: std::collections::BTreeSet<_> = preview
+        .skipped
+        .iter()
+        .map(|s| &s.path)
+        .chain(preview.skipped_files.iter().map(|s| &s.path))
+        .map(|path| {
+            if moved {
+                okilum_core::link_rewrite::moved_path(path, &preview.from, &preview.to)
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    paths
+        .iter()
+        .map(|path| {
+            Path::new(path)
+                .with_extension("")
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" › ")
+        })
+        .collect()
+}
+
+/// Result-toast disclosure, shown only after the move applied.
+pub fn move_link_review(preview: &Preview) -> Option<String> {
+    let names = link_review_names(preview, true);
+    (!names.is_empty()).then(|| {
+        format!(
+            "Some links could not be updated. Review these notes:\n{}",
+            names.join("\n")
+        )
+    })
+}
+
+pub fn undo_message(from: &str, to: &str) -> &'static str {
+    if Path::new(from).parent() == Path::new(to).parent() {
+        "Rename undone"
+    } else {
+        "Move undone"
+    }
+}
+
+pub fn needs_move_confirmation(preview: &Preview) -> bool {
+    // Unresolved links are information, not writes to approve (#722): note
+    // renames and folder moves apply at once with the journal and Undo. Only a
+    // large rewrite of other notes' links keeps its explicit review.
+    preview.link.is_some() || (preview.directory.is_none() && preview.affected_paths().len() > 20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn move_feedback_omits_empty_counts_and_keeps_real_updates() {
+        assert_eq!(undo_message("Source", "Target/Source"), "Move undone");
+        assert_eq!(
+            undo_message("Folder/Old.md", "Folder/New.md"),
+            "Rename undone"
+        );
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("Folder")).unwrap();
+        std::fs::write(root.path().join("Start.md"), "Body").unwrap();
+        let empty = Preview::prepare(root.path(), "Start.md", "Folder/Next.md").unwrap();
+        assert!(!needs_move_confirmation(&empty));
+        let rename = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
+        assert!(!needs_move_confirmation(&rename));
+        assert_eq!(
+            move_message("Start.md", "Folder/Next.md", Some(&empty)),
+            "Moved to Folder"
+        );
+        assert_eq!(
+            move_message("Folder/Start.md", "Next.md", None),
+            "Moved to Home"
+        );
+        assert_eq!(move_message("Start.md", "Next.md", None), "Renamed to Next");
+        assert_eq!(
+            move_message("Nested/Start.md", "Nested/Next.md", None),
+            "Renamed to Next"
+        );
+        std::fs::write(root.path().join("Ref.md"), "[[Start]]").unwrap();
+        let linked = Preview::prepare(root.path(), "Start.md", "Folder/Next.md").unwrap();
+        assert!(!needs_move_confirmation(&linked));
+        assert_eq!(
+            move_message("Start.md", "Folder/Next.md", Some(&linked)),
+            "Moved to Folder · updated 1 link"
+        );
+    }
+
+    #[test]
+    fn confirmation_is_reserved_for_large_actual_changes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Start.md"), "# Heading").unwrap();
+        for index in 0..19 {
+            std::fs::write(root.path().join(format!("Ref {index}.md")), "[[Start]]").unwrap();
+        }
+        let small = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
+        assert_eq!(small.affected_paths().len(), 20);
+        assert!(!needs_move_confirmation(&small));
+        std::fs::write(root.path().join("Another.md"), "[[Start]]").unwrap();
+        let large = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
+        assert_eq!(large.affected_paths().len(), 21);
+        assert!(needs_move_confirmation(&large));
+        for index in 0..19 {
+            std::fs::remove_file(root.path().join(format!("Ref {index}.md"))).unwrap();
+        }
+        std::fs::write(root.path().join("Another.md"), "[[No such note]]").unwrap();
+        let unresolved = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
+        assert!(!unresolved.skipped.is_empty());
+        assert!(!needs_move_confirmation(&unresolved));
+        assert_eq!(
+            move_link_review(&unresolved).unwrap(),
+            "Some links could not be updated. Review these notes:\nAnother"
+        );
+        // Repeated unresolved occurrences are one human note name, not nine rows.
+        std::fs::write(root.path().join("Start.md"), "[[Missing]]\n".repeat(9)).unwrap();
+        let repeated = Preview::prepare(root.path(), "Start.md", "Next.md").unwrap();
+        assert_eq!(
+            repeated
+                .skipped
+                .iter()
+                .filter(|s| s.path == "Start.md")
+                .count(),
+            9
+        );
+        assert!(!needs_move_confirmation(&repeated));
+        let review = move_link_review(&repeated).unwrap();
+        // The toast follows the applied rename; the pre-move review names the source.
+        assert_eq!(review.lines().filter(|line| *line == "Next").count(), 1);
+        assert!(!review.lines().any(|line| line == "Start"), "{review}");
+        assert_eq!(
+            link_review_names(&repeated, false)
+                .iter()
+                .filter(|name| *name == "Start")
+                .count(),
+            1
+        );
+        assert!(!review.contains("link unchanged"));
+    }
+
+    #[test]
+    fn folder_move_with_unresolved_index_links_applies_with_one_review_line_per_note() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("Target")).unwrap();
+        for index in 0..23 {
+            let folder = root.path().join(format!("Folder/Section {index}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("_index.md"),
+                "[[Missing note]]\n[[Missing note]]",
+            )
+            .unwrap();
+        }
+        let preview = Preview::prepare(root.path(), "Folder", "Target/Folder").unwrap();
+        assert!(preview.directory.is_some());
+        assert!(!preview.skipped.is_empty());
+        assert!(!needs_move_confirmation(&preview));
+        assert_eq!(
+            move_message("Folder", "Target/Folder", Some(&preview)),
+            "Moved 23 notes"
+        );
+        let review = move_link_review(&preview).unwrap();
+        assert!(!review.contains("link unchanged"));
+        let lines: Vec<_> = review.lines().skip(1).collect();
+        assert_eq!(lines.len(), 23, "{review}");
+        assert!(
+            lines.contains(&"Target › Folder › Section 0 › _index"),
+            "toast names notes where they are now: {review}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.starts_with("Folder ›")),
+            "{review}"
+        );
+        let source = link_review_names(&preview, false);
+        assert!(source.contains(&"Folder › Section 0 › _index".to_owned()));
+        let unique: std::collections::BTreeSet<_> = lines.iter().collect();
+        assert_eq!(unique.len(), lines.len());
+    }
+}

@@ -476,42 +476,9 @@ struct DiagnosticDisclosure {
     copied: bool,
 }
 
-fn item_summary(item: &okilum_core::vault::UnreadableEntry) -> Option<&'static str> {
-    if okilum_core::vault::is_note_encoding_diagnostic(item.operation, &item.error)
-        || okilum_core::vault::is_cloud_placeholder_diagnostic(item.operation, &item.error)
-    {
-        return None;
-    }
-    Some(if item.operation.contains("search") {
-        match item.operation {
-            "persist search cache" => "Search data could not be saved.",
-            "prepare search (unavailable)" => "Content search is unavailable.",
-            _ => "Saved search data could not be reused.",
-        }
-    } else if item.operation.starts_with("watch vault") {
-        "Automatic refresh is unavailable. Retry to check for changes."
-    } else {
-        match item.operation {
-            "decode note" => "This note’s text encoding could not be read.",
-            "read note" => "This note could not be read.",
-            "list siblings" => "This folder could not be listed.",
-            _ => "This item could not be read.",
-        }
-    })
-}
-
-pub(super) fn needs_attention(item: &okilum_core::vault::UnreadableEntry) -> bool {
-    item_summary(item).is_some()
-}
-
-pub(super) fn cloud_status(count: usize) -> Option<String> {
-    (count > 0).then(|| {
-        format!(
-            "{count} file{} still in iCloud",
-            if count == 1 { "" } else { "s" }
-        )
-    })
-}
+pub(super) use okilum_shell_kit::reader_diagnostics::{
+    cloud_file_operation_notice, cloud_status, item_summary, needs_attention,
+};
 
 impl Reader {
     pub(super) fn show_unreadable_items(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,6 +691,49 @@ impl Reader {
     }
 }
 
+/// File-operation diagnostics share the same root and writer as startup reports.
+impl Reader {
+    pub(super) fn trace_file_operation(
+        &self,
+        operation: &'static str,
+        outcome: &'static str,
+        path: &str,
+        reason: Option<&str>,
+        cx: &App,
+    ) {
+        if let Some(trace) = self
+            .loading
+            .as_ref()
+            .and_then(|l| l.opts.diagnostics.clone())
+            .or_else(|| trace(cx))
+        {
+            trace.event(
+                "file_operation",
+                serde_json::json!({
+                    "operation": operation, "outcome": outcome, "path": path, "reason": reason,
+                }),
+            );
+        }
+    }
+
+    pub(super) fn file_operation_blocked(
+        &mut self,
+        operation: &'static str,
+        path: &str,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let reason = if self.read_only {
+            "This window is read-only."
+        } else {
+            reason
+        };
+        self.trace_file_operation(operation, "blocked", path, Some(reason), cx);
+        self.link_notice = Some(reason.to_owned().into());
+        cx.notify();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     struct CloseSurface;
@@ -910,27 +920,6 @@ mod tests {
     }
 
     #[test]
-    fn encoding_damage_is_inline_even_with_legacy_cached_diagnostics() {
-        use okilum_core::vault::{UnreadableEntry, DECODE_NOTE};
-        for (operation, error) in [
-            (DECODE_NOTE, "invalid UTF-8"),
-            ("previous scan", "decode note: invalid UTF-8"),
-            ("previous scan", "previous scan: decode note: invalid UTF-8"),
-        ] {
-            assert!(!needs_attention(&UnreadableEntry {
-                path: "synthetic/Damaged.md".into(),
-                operation,
-                error: error.into()
-            }));
-        }
-        assert!(needs_attention(&UnreadableEntry {
-            path: "synthetic/Unavailable.md".into(),
-            operation: "previous scan",
-            error: "read note: Permission denied".into()
-        }));
-    }
-
-    #[test]
     fn first_paint_markers_are_scoped_to_each_resolved_vault() {
         let base = std::env::temp_dir().join(format!("okilum-root-trace-{}", uuid::Uuid::new_v4()));
         let first = base.join("first");
@@ -1058,111 +1047,5 @@ mod tests {
             b"canonical body"
         );
         std::fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn cloud_placeholder_diagnostics_never_map_to_attention_rows() {
-        use okilum_core::vault::{UnreadableEntry, CLOUD_PLACEHOLDER};
-        for (operation, error) in [
-            (CLOUD_PLACEHOLDER, "not downloaded"),
-            ("read note", "iCloud placeholder is not downloaded"),
-            (
-                "previous scan",
-                "read note: iCloud placeholder is not downloaded",
-            ),
-        ] {
-            let item = UnreadableEntry {
-                path: "synthetic/Pending.md".into(),
-                operation,
-                error: error.into(),
-            };
-            assert_eq!(item_summary(&item), None);
-            assert!(!needs_attention(&item));
-        }
-        let failed = UnreadableEntry {
-            path: "synthetic/Pending.md".into(),
-            operation: "read note",
-            error: "Permission denied".into(),
-        };
-        assert_eq!(item_summary(&failed), Some("This note could not be read."));
-        assert!(
-            needs_attention(&failed),
-            "real I/O failures still have an attention row"
-        );
-        assert_eq!(cloud_status(0), None);
-        assert_eq!(cloud_status(1).as_deref(), Some("1 file still in iCloud"));
-        assert_eq!(cloud_status(2).as_deref(), Some("2 files still in iCloud"));
-    }
-}
-
-/// File-operation diagnostics share the same root and writer as startup reports.
-impl Reader {
-    pub(super) fn trace_file_operation(
-        &self,
-        operation: &'static str,
-        outcome: &'static str,
-        path: &str,
-        reason: Option<&str>,
-        cx: &App,
-    ) {
-        if let Some(trace) = self
-            .loading
-            .as_ref()
-            .and_then(|l| l.opts.diagnostics.clone())
-            .or_else(|| trace(cx))
-        {
-            trace.event(
-                "file_operation",
-                serde_json::json!({
-                    "operation": operation, "outcome": outcome, "path": path, "reason": reason,
-                }),
-            );
-        }
-    }
-
-    pub(super) fn file_operation_blocked(
-        &mut self,
-        operation: &'static str,
-        path: &str,
-        reason: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let reason = if self.read_only {
-            "This window is read-only."
-        } else {
-            reason
-        };
-        self.trace_file_operation(operation, "blocked", path, Some(reason), cx);
-        self.link_notice = Some(reason.to_owned().into());
-        cx.notify();
-    }
-}
-
-pub(super) fn cloud_file_operation_notice(error: &str) -> Option<&'static str> {
-    (error.contains("iCloud placeholder") || error.contains("cloud placeholder is not downloaded"))
-        .then_some("Download this note from iCloud first.")
-}
-
-#[cfg(test)]
-mod file_operation_tests {
-    use super::*;
-    use ::core::prelude::v1::test;
-    #[test]
-    fn cloud_notice_requires_a_placeholder_failure() {
-        assert_eq!(
-            cloud_file_operation_notice(
-                "The moved note is an iCloud placeholder; download it first"
-            ),
-            Some("Download this note from iCloud first.")
-        );
-        assert_eq!(
-            cloud_file_operation_notice("read note: iCloud placeholder is not downloaded"),
-            Some("Download this note from iCloud first.")
-        );
-        assert_eq!(cloud_file_operation_notice("Permission denied"), None);
-        assert_eq!(
-            cloud_file_operation_notice("Destination already exists"),
-            None
-        );
     }
 }

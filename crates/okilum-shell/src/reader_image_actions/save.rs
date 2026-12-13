@@ -3,6 +3,7 @@
 use super::*;
 use anyhow::{Context as _, Result};
 use okilum_core::note_files::PreparedCopy;
+use std::io::Read as _;
 
 #[cfg(test)]
 thread_local! {
