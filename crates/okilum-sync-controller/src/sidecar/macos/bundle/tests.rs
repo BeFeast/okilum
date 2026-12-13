@@ -350,3 +350,62 @@ fn preparation_runtime_authenticates_without_private_state_or_binding() -> Resul
     run(&current)?; // Positive control after restoring exactly the trusted bytes.
     Ok(())
 }
+
+#[test]
+fn issue3328_foreign_owner_error_names_bundle_path_and_install_requirement() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let owner_uid = fs::symlink_metadata(&fixture.app)?.uid();
+    assert_ne!(
+        owner_uid, 0,
+        "test fixture must be non-root owned to exercise foreign-owner admission"
+    );
+    let other_uid = if owner_uid == 501 { 502 } else { 501 };
+    let error = inspect_entry_for_uid(&fixture.app, Path::new(HELPER), false, other_uid)
+        .expect_err("bundle owned by another non-root user must still be rejected");
+    let typed = error
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("foreign-owner rejection must return UntrustedBundleOwner");
+    assert_eq!(typed.bundle_path, fixture.app);
+    assert_eq!(typed.owner_uid, owner_uid);
+    assert_eq!(typed.current_uid, other_uid);
+    let text = error.to_string();
+    assert!(
+        text.contains(&fixture.app.display().to_string()),
+        "foreign-owner error must include the bundle install path: {text}"
+    );
+    assert!(
+        text.contains("root-owned") && text.contains("this account"),
+        "foreign-owner error must explain root-owned vs current-account requirement: {text}"
+    );
+
+    // Shared /Applications install owned by admin UID 501 opened by regular user UID 502.
+    let shared_path = Path::new("/Applications/Okilum.app");
+    let shared_err = check_entry_owner(shared_path, 501, 502)
+        .expect_err("admin-owned shared install must still be rejected for another user");
+    let shared_typed = shared_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("expected UntrustedBundleOwner");
+    assert_eq!(shared_typed.bundle_path, shared_path);
+    assert!(check_entry_owner(shared_path, 0, 502).is_ok());
+    assert!(check_entry_owner(shared_path, 502, 502).is_ok());
+
+    // Negative controls: world-writable and signature failures stay distinct.
+    let helper = fixture.app.join(HELPER);
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o777))?;
+    let writable_err = inspect_entry(&fixture.app, Path::new(HELPER), false)
+        .expect_err("world-writable helper must be rejected");
+    assert!(writable_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .is_none());
+    assert!(writable_err.to_string().contains("writable by other users"));
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+
+    let guard = fixture.guard()?;
+    *fixture.signatures.refusal.borrow_mut() = Some(fixture.app.clone());
+    let sig_err = guard
+        .verify(&fixture.binding)
+        .expect_err("unsigned/refused bundle must be rejected");
+    assert!(sig_err.downcast_ref::<UntrustedBundleOwner>().is_none());
+    assert!(sig_err.to_string().contains("injected signature refusal"));
+    Ok(())
+}

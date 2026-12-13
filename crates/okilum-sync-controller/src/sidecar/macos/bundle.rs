@@ -20,6 +20,50 @@ fn trusted_owner(owner: u32, current: u32) -> bool {
     owner == 0 || owner == current
 }
 
+/// Sync refuses to trust an app bundle owned by another non-root account even
+/// when its signature is valid and it is not group/world-writable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedBundleOwner {
+    pub bundle_path: PathBuf,
+    pub owner_uid: u32,
+    pub current_uid: u32,
+}
+
+impl UntrustedBundleOwner {
+    pub fn user_message(&self) -> String {
+        format!(
+            "Sync cannot use {} because it is owned by another user. Make it root-owned for everyone, or install a copy owned by this account.",
+            self.bundle_path.display()
+        )
+    }
+}
+
+impl std::fmt::Display for UntrustedBundleOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bundle at {} is owned by another user (uid {}, current uid {}); Sync requires a root-owned install for everyone or a copy owned by this account",
+            self.bundle_path.display(),
+            self.owner_uid,
+            self.current_uid,
+        )
+    }
+}
+
+impl std::error::Error for UntrustedBundleOwner {}
+
+fn check_entry_owner(root: &Path, owner_uid: u32, current_uid: u32) -> Result<()> {
+    if trusted_owner(owner_uid, current_uid) {
+        return Ok(());
+    }
+    Err(UntrustedBundleOwner {
+        bundle_path: root.to_path_buf(),
+        owner_uid,
+        current_uid,
+    }
+    .into())
+}
+
 /// No permissive default: production must evaluate the supplied requirement
 /// with Security.framework. Tests inject a recording/refusing verifier.
 pub trait SignatureVerifier {
@@ -186,6 +230,20 @@ impl SignatureVerifier for NativeSignature {
 mod tests;
 
 fn inspect_entry(root: &Path, relative: &Path, directory: bool) -> Result<()> {
+    inspect_entry_for_uid(
+        root,
+        relative,
+        directory,
+        rustix::process::geteuid().as_raw(),
+    )
+}
+
+fn inspect_entry_for_uid(
+    root: &Path,
+    relative: &Path,
+    directory: bool,
+    current_uid: u32,
+) -> Result<()> {
     let mut path = root.to_path_buf();
     let check = |path: &Path, directory: bool| -> Result<()> {
         let m = fs::symlink_metadata(path)?;
@@ -193,10 +251,7 @@ fn inspect_entry(root: &Path, relative: &Path, directory: bool) -> Result<()> {
             !m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
             "bundle entry is missing, linked or has the wrong type"
         );
-        ensure!(
-            trusted_owner(m.uid(), rustix::process::geteuid().as_raw()),
-            "bundle entry belongs to another user"
-        );
+        check_entry_owner(root, m.uid(), current_uid)?;
         ensure!(
             m.mode() & 0o022 == 0,
             "bundle entry is writable by other users"

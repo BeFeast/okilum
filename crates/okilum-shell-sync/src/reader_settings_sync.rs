@@ -1708,6 +1708,12 @@ fn user_error(error: &anyhow::Error) -> String {
             return health::PendingStop.to_string();
         }
     }
+    #[cfg(any(target_os = "macos", all(unix, test)))]
+    if let Some(owner) = error.chain().find_map(|cause| {
+        cause.downcast_ref::<okilum_sync_controller::sidecar::macos::bundle::UntrustedBundleOwner>()
+    }) {
+        return owner.user_message();
+    }
     #[cfg(target_os = "linux")]
     if error.is::<legacy::PreviousConnection>() {
         return legacy::MESSAGE.into();
