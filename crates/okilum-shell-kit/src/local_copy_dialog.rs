@@ -1,25 +1,30 @@
-//! «Choose local folder…» from the network vault Sync offer (#3551, #2091):
-//! the person names where a working copy would go, Okilum checks the folder
-//! as they type and then shows the source and destination for confirmation.
-//!
-//! This step is read-only. The check runs off the UI thread (a stalled share
-//! must not freeze the window) and never creates the folder; copying is
-//! #3552 and connecting the copy is #3553. The rules are in
-//! [`okilum_core::local_copy`].
-use gpui::*;
+//! Review and explicitly create a local working copy of a network vault.
+use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
     v_flex, Disableable as _, Sizable as _, WindowExt,
 };
-use okilum_core::local_copy::{Destination, Refusal};
-use std::path::{Path, PathBuf};
+use okilum_core::local_copy::{self, Cancelled, Destination, Progress, Refusal};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 enum Verdict {
     Checking,
     Accepted(Destination),
     Refused(String),
+}
+
+enum CopyState {
+    Review,
+    Running(Arc<Progress>),
+    Cancelled,
+    Failed(String),
+    Complete,
 }
 
 struct LocalCopy {
@@ -31,6 +36,7 @@ struct LocalCopy {
     generation: u64,
     /// The confirmation preview, after «Review».
     preview: Option<Destination>,
+    copy: CopyState,
     _input_events: Subscription,
 }
 
@@ -57,20 +63,36 @@ fn suggested(source: &Path, home: Option<&Path>) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn rig_mount() -> Option<PathBuf> {
+    // The verify rig cannot mount a share; treat this folder as one.
+    let mount = PathBuf::from(std::env::var_os("OKILUM_VERIFY_REMOTE_MOUNT")?);
+    Some(mount.canonicalize().unwrap_or(mount))
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn remote_in_rig(path: &Path, mount: &Path) -> bool {
+    path.starts_with(mount)
+        || okilum_core::watch::is_network_root(path)
+        || okilum_core::watch::is_remote_fuse_root(path)
+}
+
 fn check(source: &Path, destination: &Path) -> Result<Destination, Refusal> {
     #[cfg(all(target_os = "linux", debug_assertions))]
-    if let Some(mount) = std::env::var_os("OKILUM_VERIFY_REMOTE_MOUNT") {
-        // The verify rig cannot mount a share; treat this folder as one.
-        let mount = Path::new(&mount)
-            .canonicalize()
-            .unwrap_or_else(|_| mount.into());
-        return okilum_core::local_copy::check_with(source, destination, &|path| {
-            path.starts_with(&mount)
-                || okilum_core::watch::is_network_root(path)
-                || okilum_core::watch::is_remote_fuse_root(path)
+    if let Some(mount) = rig_mount() {
+        return local_copy::check_with(source, destination, &|path| remote_in_rig(path, &mount));
+    }
+    local_copy::check(source, destination)
+}
+
+fn copy(destination: &Destination, progress: &Progress) -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if let Some(mount) = rig_mount() {
+        return local_copy::create_with_mount_probe(destination, progress, &|path| {
+            remote_in_rig(path, &mount)
         });
     }
-    okilum_core::local_copy::check(source, destination)
+    local_copy::create(destination, progress)
 }
 
 impl LocalCopy {
@@ -99,6 +121,7 @@ impl LocalCopy {
             verdict: Verdict::Checking,
             generation: 0,
             preview: None,
+            copy: CopyState::Review,
             _input_events: input_events,
         };
         this.recheck(cx);
@@ -130,10 +153,75 @@ impl LocalCopy {
     }
 
     fn review(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Verdict::Accepted(destination) = &self.verdict {
+        if let (None, Verdict::Accepted(destination)) = (&self.preview, &self.verdict) {
             self.preview = Some(destination.clone());
             cx.notify();
         }
+    }
+
+    fn start_copy(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.copy, CopyState::Running(_) | CopyState::Complete) {
+            return;
+        }
+        let Some(destination) = self.preview.clone() else {
+            return;
+        };
+        let progress = Arc::new(Progress::default());
+        self.copy = CopyState::Running(progress.clone());
+        let worker = cx.background_spawn(async move { copy(&destination, &progress) });
+        cx.spawn(async move |this, cx| {
+            let result = worker.await;
+            this.update(cx, |this, cx| {
+                this.copy = match result {
+                    Ok(()) => CopyState::Complete,
+                    Err(error) if error.is::<Cancelled>() => CopyState::Cancelled,
+                    Err(error) => {
+                        CopyState::Failed(okilum_core::vault::display_error(&format!("{error:#}")))
+                    }
+                };
+                cx.notify();
+            })
+        })
+        .detach();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    let running = matches!(this.copy, CopyState::Running(_));
+                    if running {
+                        cx.notify();
+                    }
+                    running
+                })
+                .ok()
+                != Some(true)
+            {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel(&self, cx: &mut Context<Self>) -> bool {
+        if let CopyState::Running(progress) = &self.copy {
+            progress.cancel();
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview = None;
+        self.copy = CopyState::Review;
+        self.recheck(cx);
+        self.input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
     }
 
     fn render_choose(&self, cx: &mut Context<Self>) -> Div {
@@ -185,6 +273,40 @@ impl LocalCopy {
 
     fn render_preview(&self, destination: &Destination, cx: &mut Context<Self>) -> Div {
         let palette = crate::brand::palette(cx);
+        let (status, primary, secondary) = match &self.copy {
+            CopyState::Review => (
+                "Nothing has been copied yet.".into(),
+                "Create copy",
+                Some("Back"),
+            ),
+            CopyState::Running(progress) => {
+                let (files, bytes) = progress.copied();
+                if progress.is_publishing() {
+                    ("Finishing the copy…".into(), "Finishing…", None)
+                } else if progress.is_cancelling() {
+                    (
+                        "Cancelling… Waiting for the current file operation.".into(),
+                        "Cancelling…",
+                        None,
+                    )
+                } else {
+                    (
+                        format!("Copying… {files} files, {bytes} bytes copied"),
+                        "Cancel copy",
+                        None,
+                    )
+                }
+            }
+            CopyState::Cancelled => (
+                "Copy cancelled. You can retry in this folder.".into(),
+                "Retry copy",
+                Some("Back"),
+            ),
+            CopyState::Failed(reason) => (reason.clone(), "Retry copy", Some("Back")),
+            CopyState::Complete => ("Local copy is ready.".into(), "Done", None),
+        };
+        let busy =
+            matches!(&self.copy, CopyState::Running(p) if p.is_cancelling() || p.is_publishing());
         v_flex()
             .debug_selector(|| "local-copy-preview".into())
             .gap_2()
@@ -196,30 +318,48 @@ impl LocalCopy {
                     .child(div().child(okilum_core::vault::display_path(&destination.path))),
             )
             .child(
-                div().text_color(palette.text_muted).child(
-                    "Nothing has been copied yet. Copying is not available in this version.",
-                ),
+                div()
+                    .text_color(if matches!(self.copy, CopyState::Failed(_)) {
+                        palette.danger
+                    } else {
+                        palette.text_muted
+                    })
+                    .child(status),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .justify_end()
+                    .when_some(secondary, |row, label| {
+                        row.child(
+                            Button::new("local-copy-back")
+                                .ghost()
+                                .label(label)
+                                .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                        )
+                    })
                     .child(
-                        Button::new("local-copy-back")
-                            .ghost()
-                            .label("Back")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview = None;
-                                this.recheck(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("local-copy-close")
+                        Button::new("local-copy-action")
                             .primary()
-                            .label("Close")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                            .label(primary)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| match this.copy {
+                                CopyState::Running(_) => {
+                                    this.cancel(cx);
+                                }
+                                CopyState::Complete => window.close_dialog(cx),
+                                _ => this.start_copy(cx),
+                            })),
                     ),
             )
+    }
+}
+
+impl Drop for LocalCopy {
+    fn drop(&mut self) {
+        if let CopyState::Running(progress) = &self.copy {
+            progress.cancel();
+        }
     }
 }
 
@@ -239,8 +379,7 @@ impl Render for LocalCopy {
     }
 }
 
-/// «Choose folder…» in the network vault Sync offer. Read-only until the
-/// copy exists (#3552), so the offer stays until it is answered.
+/// «Choose folder…» in the network vault Sync offer.
 pub fn offer_button(source: PathBuf, home: Option<PathBuf>) -> Button {
     Button::new("network-sync-local-folder")
         .small()
@@ -254,17 +393,21 @@ pub fn offer_button(source: PathBuf, home: Option<PathBuf>) -> Button {
 pub fn open(source: PathBuf, home: Option<PathBuf>, window: &mut Window, cx: &mut App) {
     let panel = cx.new(|cx| LocalCopy::new(source, home, window, cx));
     let input = panel.read(cx).input.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let active = matches!(panel.read(cx).copy, CopyState::Running(_));
         let confirm = panel.clone();
+        let cancel = panel.clone();
         dialog
             .title("Local copy of this vault")
             .width(px(520.))
-            // Enter means Review while choosing; it closes only the preview.
+            .overlay_closable(false)
+            .close_button(!active)
+            .on_cancel(move |_, _, cx| cancel.update(cx, |this, cx| this.cancel(cx)))
+            // Enter in the input means Review. Copying has its own consent button.
             .on_ok(move |_, window, cx| {
                 confirm.update(cx, |this, cx| {
-                    let previewing = this.preview.is_some();
                     this.review(window, cx);
-                    previewing
+                    false
                 })
             })
             .child(panel.clone())

@@ -1,9 +1,8 @@
 //! Local destination for a network vault's working copy (#3551, #2091).
 //!
 //! Before anything is copied, the person names a folder on this computer and
-//! Okilum checks it. This module only reads the file system: it never creates
-//! the folder and never copies a note. The copy (#3552) must check again
-//! right before it writes, because the folder can change in between.
+//! Okilum checks it. Destination validation is read-only. Explicit copy
+//! consent invokes the staged operation, which checks the paths again.
 //!
 //! A destination is refused when it
 //! - is not a full path, or names `..` below its existing part;
@@ -16,6 +15,9 @@
 //! A missing folder is accepted when its nearest existing parent is a local
 //! folder; the copy creates it. Symlinks are resolved through that parent, so
 //! a link into the vault is recognised as the vault.
+
+mod operation;
+pub use operation::{create, create_with_mount_probe, Cancelled, Progress};
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -73,16 +75,24 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl std::error::Error for Refusal {}
+
 /// Files an operating system leaves in any folder it has shown. A folder
 /// holding only these is treated as empty.
 const SYSTEM_LITTER: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
 
+fn is_local_litter(name: &std::ffi::OsStr) -> bool {
+    SYSTEM_LITTER.iter().any(|litter| name == *litter)
+}
+
+fn is_remote(path: &Path) -> bool {
+    crate::watch::is_network_root(path) || crate::watch::is_remote_fuse_root(path)
+}
+
 /// Check `destination` for a working copy of the vault at `source`, with the
 /// platform's own network and remote FUSE detection.
 pub fn check(source: &Path, destination: &Path) -> Result<Destination, Refusal> {
-    check_with(source, destination, &|path| {
-        crate::watch::is_network_root(path) || crate::watch::is_remote_fuse_root(path)
-    })
+    check_with(source, destination, &is_remote)
 }
 
 /// [`check`] with the remote-mount probe supplied, so the rule can be tested
@@ -91,6 +101,15 @@ pub fn check_with(
     source: &Path,
     destination: &Path,
     remote: &dyn Fn(&Path) -> bool,
+) -> Result<Destination, Refusal> {
+    check_ignoring_stage(source, destination, remote, None)
+}
+
+fn check_ignoring_stage(
+    source: &Path,
+    destination: &Path,
+    remote: &dyn Fn(&Path) -> bool,
+    staging_name: Option<&std::ffi::OsStr>,
 ) -> Result<Destination, Refusal> {
     if destination.as_os_str().is_empty() {
         return Err(Refusal::Empty);
@@ -155,7 +174,7 @@ pub fn check_with(
         for entry in entries {
             let entry = entry.map_err(|error| Refusal::Unreadable(error.to_string()))?;
             let name = entry.file_name();
-            if !SYSTEM_LITTER.iter().any(|litter| name == *litter) {
+            if staging_name != Some(name.as_os_str()) && !is_local_litter(&name) {
                 return Err(Refusal::NotEmpty);
             }
         }
