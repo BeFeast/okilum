@@ -2971,10 +2971,11 @@ fn issue3764_read_only_archive_error_names_the_archive() {
 #[cfg(unix)]
 #[test]
 fn issue3328_foreign_bundle_owner_surfaces_path_and_reason() {
-    use okilum_sync_controller::sidecar::macos::bundle::UntrustedBundleOwner;
+    use okilum_sync_controller::sidecar::macos::bundle::{UntrustedBundleOwner, HELPER};
 
     let error = anyhow::Error::new(UntrustedBundleOwner {
         bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app"),
         owner_uid: 501,
         current_uid: 502,
     })
@@ -2989,10 +2990,26 @@ fn issue3328_foreign_bundle_owner_surfaces_path_and_reason() {
         "foreign owner must not generalize to signed-beta advice: {message}"
     );
 
+    // Root-owned bundle with a foreign-owned helper inside it distinguishes the descendant entry.
+    let helper_error = anyhow::Error::new(UntrustedBundleOwner {
+        bundle_path: PathBuf::from("/Applications/Okilum.app"),
+        entry_path: PathBuf::from("/Applications/Okilum.app").join(HELPER),
+        owner_uid: 501,
+        current_uid: 502,
+    })
+    .context("macOS Sync connection setup failed");
+    assert_eq!(
+        user_error(&helper_error),
+        format!(
+            "Sync cannot use /Applications/Okilum.app because {HELPER} inside it is owned by another user. Make the app bundle and its contents root-owned for everyone, or install a copy owned by this account."
+        )
+    );
+
     // A folder name in the install path never hijacks another substring branch.
     let tricky_path = PathBuf::from("/Users/admin/Sync is disabled/Okilum.app");
     let tricky_error = anyhow::Error::new(UntrustedBundleOwner {
         bundle_path: tricky_path.clone(),
+        entry_path: tricky_path.clone(),
         owner_uid: 501,
         current_uid: 502,
     })

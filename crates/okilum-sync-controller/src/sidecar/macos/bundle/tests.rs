@@ -354,20 +354,18 @@ fn preparation_runtime_authenticates_without_private_state_or_binding() -> Resul
 #[test]
 fn issue3328_foreign_owner_error_names_bundle_path_and_install_requirement() -> Result<()> {
     let fixture = Fixture::new()?;
-    let owner_uid = fs::symlink_metadata(&fixture.app)?.uid();
-    assert_ne!(
-        owner_uid, 0,
-        "test fixture must be non-root owned to exercise foreign-owner admission"
-    );
-    let other_uid = if owner_uid == 501 { 502 } else { 501 };
-    let error = inspect_entry_for_uid(&fixture.app, Path::new(HELPER), false, other_uid)
+    let helper = fixture.app.join(HELPER);
+
+    // Whole bundle owned by admin UID 501 opened by regular user UID 502 (independent of runner UID).
+    let error = inspect_entry_with_owner(&fixture.app, Path::new(HELPER), false, 502, |_, _| 501)
         .expect_err("bundle owned by another non-root user must still be rejected");
     let typed = error
         .downcast_ref::<UntrustedBundleOwner>()
         .expect("foreign-owner rejection must return UntrustedBundleOwner");
     assert_eq!(typed.bundle_path, fixture.app);
-    assert_eq!(typed.owner_uid, owner_uid);
-    assert_eq!(typed.current_uid, other_uid);
+    assert_eq!(typed.entry_path, fixture.app);
+    assert_eq!(typed.owner_uid, 501);
+    assert_eq!(typed.current_uid, 502);
     let text = error.to_string();
     assert!(
         text.contains(&fixture.app.display().to_string()),
@@ -378,19 +376,44 @@ fn issue3328_foreign_owner_error_names_bundle_path_and_install_requirement() -> 
         "foreign-owner error must explain root-owned vs current-account requirement: {text}"
     );
 
+    // Root-owned bundle with a helper owned by another non-root user names the descendant entry.
+    let descendant_err =
+        inspect_entry_with_owner(&fixture.app, Path::new(HELPER), false, 502, |path, _| {
+            if path == helper {
+                501
+            } else {
+                0
+            }
+        })
+        .expect_err("foreign-owned helper inside root-owned bundle must be rejected");
+    let descendant_typed = descendant_err
+        .downcast_ref::<UntrustedBundleOwner>()
+        .expect("foreign-owned descendant must return UntrustedBundleOwner");
+    assert_eq!(descendant_typed.bundle_path, fixture.app);
+    assert_eq!(descendant_typed.entry_path, helper);
+    assert_eq!(descendant_typed.owner_uid, 501);
+    assert_eq!(descendant_typed.current_uid, 502);
+    let descendant_msg = descendant_typed.user_message();
+    assert!(
+        descendant_msg.contains(&fixture.app.display().to_string())
+            && descendant_msg.contains(HELPER)
+            && descendant_msg.contains("inside it is owned by another user"),
+        "descendant owner error must distinguish entry from bundle root: {descendant_msg}"
+    );
+
     // Shared /Applications install owned by admin UID 501 opened by regular user UID 502.
     let shared_path = Path::new("/Applications/Okilum.app");
-    let shared_err = check_entry_owner(shared_path, 501, 502)
+    let shared_err = check_entry_owner(shared_path, shared_path, 501, 502)
         .expect_err("admin-owned shared install must still be rejected for another user");
     let shared_typed = shared_err
         .downcast_ref::<UntrustedBundleOwner>()
         .expect("expected UntrustedBundleOwner");
     assert_eq!(shared_typed.bundle_path, shared_path);
-    assert!(check_entry_owner(shared_path, 0, 502).is_ok());
-    assert!(check_entry_owner(shared_path, 502, 502).is_ok());
+    assert_eq!(shared_typed.entry_path, shared_path);
+    assert!(check_entry_owner(shared_path, shared_path, 0, 502).is_ok());
+    assert!(check_entry_owner(shared_path, shared_path, 502, 502).is_ok());
 
-    // Negative controls: world-writable and signature failures stay distinct.
-    let helper = fixture.app.join(HELPER);
+    // Negative controls: real filesystem world-writable and signature failures stay distinct.
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o777))?;
     let writable_err = inspect_entry(&fixture.app, Path::new(HELPER), false)
         .expect_err("world-writable helper must be rejected");
