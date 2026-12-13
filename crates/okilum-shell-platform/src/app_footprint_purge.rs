@@ -727,7 +727,7 @@ pub fn purge_with_after_purge(
     state: Option<&Path>,
     temp: &Path,
     documents: &Path,
-    after_purge: &[PathBuf],
+    after_purge: impl FnOnce() -> Vec<PathBuf>,
 ) -> Report {
     purge_planned_with_after_purge(
         &Plan::remove_all(roots),
@@ -863,7 +863,7 @@ pub fn purge_planned_with_after_purge(
     state: Option<&Path>,
     temp: &Path,
     documents: &Path,
-    after_purge: &[PathBuf],
+    after_purge: impl FnOnce() -> Vec<PathBuf>,
 ) -> Report {
     let report = purge_and_settle(plan, state, temp, documents, after_purge);
     #[cfg(any(test, feature = "test-support"))]
@@ -878,7 +878,7 @@ fn purge_and_settle(
     state: Option<&Path>,
     temp: &Path,
     documents: &Path,
-    after_purge: &[PathBuf],
+    after_purge: impl FnOnce() -> Vec<PathBuf>,
 ) -> Report {
     let mut report = Report::default();
     let vaults = state.map(recorded_vaults).unwrap_or_default();
@@ -889,7 +889,8 @@ fn purge_and_settle(
     }
     let sessions = search_sessions(temp);
     let export = documents.join(DRAFT_EXPORT_FOLDER);
-    let refused = export_refused(&export, plan, &sessions, after_purge);
+    let later = after_purge();
+    let refused = export_refused(&export, plan, &sessions, &later);
     // Roots and sessions emptied around the drafts folder (with their resolved
     // form), or (linked) left whole for it; removed at the end when nothing
     // else is left in them.
@@ -1152,11 +1153,11 @@ mod tests {
     use ::core::prelude::v1::test;
 
     fn purge(roots: &[PathBuf], state: Option<&Path>, temp: &Path, documents: &Path) -> Report {
-        purge_with_after_purge(roots, state, temp, documents, &[])
+        purge_with_after_purge(roots, state, temp, documents, Vec::new)
     }
 
     fn purge_planned(plan: &Plan, state: Option<&Path>, temp: &Path, documents: &Path) -> Report {
-        purge_planned_with_after_purge(plan, state, temp, documents, &[])
+        purge_planned_with_after_purge(plan, state, temp, documents, Vec::new)
     }
 
     fn write(path: &Path, text: &str) {
@@ -1965,6 +1966,47 @@ mod tests {
             export_refused(&elsewhere, &plan, &[], std::slice::from_ref(&caches)),
             None
         );
+    }
+
+    /// #3307 / #3861: a later-removal target (e.g. a macOS Library/Caches
+    /// folder) that appears during the vault/guard scans must be seen at the
+    /// export refusal check, so the journal stays rather than exporting into a
+    /// folder that post-quit cleanup will delete.
+    #[test]
+    fn exports_never_go_into_a_later_removal_target_created_during_guard_scan() {
+        let fixture = DraftFixture::new();
+        let caches_dir = fixture.base.join("Library/Caches");
+        std::fs::create_dir_all(&caches_dir).unwrap();
+        let later_target = caches_dir.join("com.befeast.okilum");
+        let documents = later_target.join("Documents");
+        let target_for_hook = later_target.clone();
+        set_purge_hook(Some(Box::new(move |event, _| {
+            if event == "guarded" {
+                std::fs::create_dir_all(&target_for_hook).unwrap();
+            }
+        })));
+        let plan = Plan::remove_all(std::slice::from_ref(&fixture.state));
+        let report = purge_planned_with_after_purge(
+            &plan,
+            Some(&fixture.state),
+            &fixture.base.join("tmp"),
+            &documents,
+            || {
+                std::fs::read_dir(&caches_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name().is_some_and(|name| {
+                            name.to_string_lossy().starts_with("com.befeast.okilum")
+                        })
+                    })
+                    .collect()
+            },
+        );
+        set_purge_hook(None);
+        fixture.assert_kept(&report, "uninstall removes");
     }
 
     #[test]

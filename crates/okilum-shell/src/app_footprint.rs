@@ -217,7 +217,7 @@ pub(crate) fn purge_planned(
     temp: &Path,
     documents: &Path,
 ) -> Report {
-    purge_planned_with_after_purge(plan, state, temp, documents, &after_purge_targets())
+    purge_planned_with_after_purge(plan, state, temp, documents, after_purge_targets)
 }
 /// A crashed or killed run leaves its search session behind (~100 MB each).
 /// Sweep the ones older than a day at startup; a live session is recent.
