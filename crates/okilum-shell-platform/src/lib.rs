@@ -10,6 +10,9 @@
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
 
+// #974, #3307: pure uninstall purge and unsaved-draft settlement engine.
+pub mod app_footprint_purge;
+
 // #3473: the Hyprland New draft binding in the user's compositor config.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_hyprland;

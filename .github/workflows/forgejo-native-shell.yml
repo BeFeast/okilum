@@ -134,8 +134,11 @@ jobs:
       run: |
         # #3109: the Velopack hook stops Sync first and keeps Okilum\Sync on NTFS.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $list = & cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --list
+        $shellList = & cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $platformList = & cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --list
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $list = @($shellList) + @($platformList)
         $list
         # FIX FIRST on #3112: junctions, 8.3 names and dangling links are resolved or refused.
         foreach ($name in @(
@@ -151,6 +154,8 @@ jobs:
             Write-Error "Windows uninstall control $name was not discovered"; exit 1
           }
         }
+        cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --nocapture --test-threads=1
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
