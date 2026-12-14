@@ -137,6 +137,10 @@ enum LastResult {
         folder: PathBuf,
         pages: usize,
     },
+    CompressNoSavings {
+        original_bytes: u64,
+        candidate_bytes: u64,
+    },
     Pdfs {
         files: Vec<WrittenPdf>,
         incomplete: Option<String>,
@@ -557,6 +561,13 @@ impl PdfAppView {
                     Ok(ToolOutcome::PagesExported { folder, pages }) => {
                         LastResult::PagesExported { folder, pages }
                     }
+                    Ok(ToolOutcome::CompressNoSavings {
+                        original_bytes,
+                        candidate_bytes,
+                    }) => LastResult::CompressNoSavings {
+                        original_bytes,
+                        candidate_bytes,
+                    },
                     Ok(ToolOutcome::PdfWritten { published, summary }) => LastResult::Pdfs {
                         files: vec![WrittenPdf {
                             published,
@@ -1532,10 +1543,37 @@ impl PdfAppView {
             .gap(px(12.))
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0x57606a))
-                    .child("Tools"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x57606a))
+                            .child("Tools"),
+                    )
+                    .child(
+                        div()
+                            .id("tool-tab-compress")
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if tool == ToolId::Compress {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0x57606a)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.selected_tool != ToolId::Compress {
+                                    this.owner_password_entry.clear();
+                                    this.replace_original = false;
+                                }
+                                this.selected_tool = ToolId::Compress;
+                                cx.notify();
+                            }))
+                            .child("Compress"),
+                    ),
             )
             .child(tabs)
             .child(
@@ -1918,6 +1956,23 @@ impl PdfAppView {
                         ))
                         .into_any_element()
                 }
+                LastResult::CompressNoSavings {
+                    original_bytes,
+                    candidate_bytes,
+                } => div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(0xf6f8fa))
+                    .border_1()
+                    .border_color(rgb(0xd0d7de))
+                    .text_xs()
+                    .text_color(rgb(0x1f2328))
+                    .child(format!(
+                        "No savings: already optimized ({} → {}). No copy created.",
+                        crate::tools::compress::format_bytes(*original_bytes),
+                        crate::tools::compress::format_bytes(*candidate_bytes),
+                    ))
+                    .into_any_element(),
                 LastResult::Pdfs { files, incomplete } => {
                     let mut results = div().flex().flex_col().gap(px(8.));
                     if let Some(message) = incomplete {

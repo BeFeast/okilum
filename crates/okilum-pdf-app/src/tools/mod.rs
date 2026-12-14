@@ -2,6 +2,7 @@
 //!
 //! Ready tools run end to end on the background job queue.
 
+pub mod compress;
 pub mod create;
 pub mod forms;
 
@@ -27,6 +28,7 @@ pub enum ToolId {
     FillForms,
     CreateFromImages,
     ExportPng,
+    Compress,
 }
 
 impl ToolId {
@@ -46,6 +48,7 @@ impl ToolId {
             Self::RemovePassword => "Remove Password",
             Self::FillForms => "Fill Forms",
             Self::CreateFromImages => "Create from Images",
+            Self::Compress => "Compress PDF",
         }
     }
 
@@ -56,6 +59,7 @@ impl ToolId {
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
             Self::CreateFromImages => "Create",
+            Self::Compress => "Compress",
         }
     }
 
@@ -71,6 +75,9 @@ impl ToolId {
             }
             Self::FillForms => "Fill AcroForm fields and optionally flatten them into the page.",
             Self::CreateFromImages => "Combine JPEG, PNG, or WebP images and blank pages.",
+            Self::Compress => {
+                "Losslessly compress streams into a smaller sibling copy without altering structure."
+            }
         }
     }
 
@@ -82,6 +89,7 @@ impl ToolId {
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
+            Self::Compress => "Compress Copy",
         }
     }
 
@@ -100,6 +108,7 @@ impl ToolId {
             }
             Self::PageOps => preview_pdf_target(source, "merged"),
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
+            Self::Compress => preview_pdf_target(source, "compressed"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::CreateFromImages => {
                 let target = create::output_target();
@@ -147,6 +156,10 @@ pub enum ToolOutcome {
         folder: PathBuf,
         pages: usize,
     },
+    CompressNoSavings {
+        original_bytes: u64,
+        candidate_bytes: u64,
+    },
     PdfWritten {
         published: PublishedOutput,
         summary: String,
@@ -173,6 +186,7 @@ pub enum ToolError {
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
     Create(okilum_pdf::ops::create::CreateError),
+    Compress(okilum_pdf::ops::compress::CompressError),
     Output(OutputError),
     PageOp(PageOpError),
     Replace(okilum_pdf::replace::ReplaceError),
@@ -234,6 +248,16 @@ impl std::fmt::Display for ToolError {
             Self::Replace(error) => write!(f, "Could not replace original: {error}"),
             Self::PageSelection(message) => f.write_str(message),
             Self::Create(error) => write!(f, "{error}"),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Cancelled) => {
+                f.write_str("Operation cancelled.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Encrypted) => f.write_str(
+                "Cannot compress an encrypted PDF. Run Unlock first and compress the unlocked copy.",
+            ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Signed) => f.write_str(
+                "Cannot compress a signed PDF because rewriting it would invalidate its signature.",
+            ),
+            Self::Compress(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -267,6 +291,7 @@ pub fn run_tool(
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
+        ToolId::Compress => compress::run(input, progress, cancel),
     }
 }
 
