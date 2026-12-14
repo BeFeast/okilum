@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 204469,
+      "max_lines": 202177,
       "measured": {
-        "lines": 204269,
-        "commit": "Extract view query, file action, code operation, move picker, tree rules, link navigation, and recent clear helpers (Refs #3241)",
+        "lines": 201977,
+        "commit": "Extract app_footprint purge and draft-settlement engine into okilum-shell-platform (Refs #3241)",
         "date": "2026-12-13",
-        "lowered_from": 206061,
-        "reason": "Moved pure declarative view query Markdown rendering, graph building/rendering, set-action planning, and row/timeline/thread helpers and tests plus move-picker helpers, agent-rules shim discovery, and ambiguous-link wording helpers and tests to okilum-shell-text; moved pure file-action/deep-link/HEIC/preview-error/metadata helpers and tests plus code-operation validation and language-picker helpers and tests to okilum-shell-viewers; moved pure clear-recents command matching helper and test to okilum-shell-kit. On a3c76e951, okilum-shell had 205,861 lines. This branch has 204,269 (-1,592), leaving 200 lines of headroom."
+        "lowered_from": 204469,
+        "reason": "Moved pure uninstall purge planning, root emptying, durable unsaved-draft export/settlement, and kept-drafts notice formatting plus 37 pure unit tests from crates/okilum-shell/src/app_footprint.rs to crates/okilum-shell-platform/src/app_footprint_purge.rs. On 27297294c, okilum-shell had 204,272 lines. This branch has 201,977 (-2,295), leaving 200 lines of headroom."
       },
       "raised": [
         {
