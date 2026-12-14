@@ -954,8 +954,10 @@ static void TSAbandonPreparing(void) {
         quit(NO);
     }
     // Extraction offers no cancellation callback. If Ready was already
-    // presented, Skip now; otherwise showReady... does it when it arrives.
+    // presented, Skip now; otherwise drop any pending Quit waiter so Cmd+Q
+    // is not deadlocked if the stuck cycle never finishes (#3708).
     if (TSDriver.restartReply) [TSDriver cancel];
+    else TSQuitAfterCycle = nil;
 }
 
 void okilum_updater_abandon_preparing(void) {
