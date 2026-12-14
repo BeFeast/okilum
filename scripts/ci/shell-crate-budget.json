@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 189513,
+      "max_lines": 187004,
       "measured": {
-        "lines": 189313,
-        "commit": "Extract Workspace, declarative view query UI, Settings helpers, toast core, paste upload, and explicit missing-note resolution into split shell crates (Refs #3241)",
+        "lines": 186804,
+        "commit": "Extract right panel UI, title nav UI, daily notes UI, tree breadcrumbs, pin row, reading controls, Now feed navigation/waiting UI, open drafts UI, contextual offers UI, and sidebar actions into split shell crates (Refs #3241)",
         "date": "2026-12-14",
-        "lowered_from": 192614,
-        "reason": "Moved Workspace shell view (crates/okilum-shell/src/workspace.rs -> okilum-shell-brain/src/workspace.rs), declarative view query action blocks/board/cards/timeline/tree UI (reader_view_query/{actions,board,cards,markdown,timeline,tree}.rs -> okilum-shell-text/src/reader_view_query_ui.rs), Settings pure widgets/Section/navigation width (reader_settings.rs -> okilum-shell-kit/src/reader_settings.rs), bottom toast overlay and saved-attachments receipt (reader_toast.rs + reader_toast/saved_files.rs -> okilum-shell-platform/src/reader_toast.rs), paste upload tracker/runner (reader_editor/paste_upload.rs -> okilum-shell-platform/src/reader_paste_upload.rs), and explicit missing-note resolution (reader_open/missing_note.rs -> okilum-shell-platform/src/path_resolution.rs). On 06f7fb82b, okilum-shell had 192,414 lines. This branch has 189,313 (-3,101), leaving 200 lines of headroom."
+        "lowered_from": 189513,
+        "reason": "Moved right-panel Properties/Contents/Linked-from UI (reader_right_panel.rs + backlink_occurrence -> okilum-shell-text/src/reader_right_panel_ui.rs), title-bar navigation state/rendering (reader_title_nav.rs -> okilum-shell-text/src/reader_title_nav.rs), daily notes dialogs and Settings controls (reader_daily_notes.rs -> okilum-shell-text/src/reader_daily_notes_ui.rs), sidebar header actions/keys/menu items (reader_sidebar_view.rs -> okilum-shell-text/src/reader_sidebar_actions.rs), tree header and scroll breadcrumbs (reader_tree_breadcrumbs.rs + toolbar_text_width -> okilum-shell-kit/src/{reader_tree_breadcrumbs,reader_chrome}.rs), reading controls (reader_reading_controls.rs -> okilum-shell-kit/src/reader_reading_controls.rs), Now feed keyboard navigation and Waiting section UI (reader_now_feed/navigation.rs + reader_now_waiting.rs -> okilum-shell-kit/src/{now_feed_navigation,now_waiting_ui}.rs), Open/Drafts and contextual offers UI plus archive lookup banner (reader_open_drafts.rs + reader_agents_offer.rs + reader_archive_vault.rs -> okilum-shell-kit/src/{reader_open_drafts_ui,reader_offers_ui,reader_archive_vault}.rs), and pin row strip UI (reader_pin_row.rs -> okilum-shell-viewers/src/reader_pin_row.rs). On 825dccf63, okilum-shell had 189,313 lines. This branch has 186,804 (-2,509), leaving 200 lines of headroom."
       },
       "raised": [
         {

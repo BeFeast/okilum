@@ -122,7 +122,7 @@ mod reader_project_navigation;
 pub(crate) use okilum_shell_text::reader_properties;
 mod reader_publication;
 mod reader_read_menu;
-mod reader_reading_controls;
+pub(crate) use okilum_shell_kit::reader_reading_controls;
 #[cfg(any(unix, windows))]
 mod reader_recovery;
 mod reader_replay;
@@ -214,7 +214,7 @@ mod reader_update_restart;
 mod reader_view_query;
 mod reader_welcome;
 use okilum_shell_kit::search_label;
-use okilum_shell_text::text_ranges;
+use okilum_shell_text::reader_right_panel_ui::OUTLINE_ROW_HEIGHT;
 mod theme_picker;
 mod ui_zoom;
 mod updater;
@@ -240,8 +240,8 @@ use reader_agent_document::agent_publication_is_current;
 #[cfg(test)]
 use reader_document_navigation::{reader_landing_state, ReaderLanding};
 use reader_markdown::{
-    backlink_occurrence, markdown_plugins, note_outline, reader_plugins, reader_plugins_at,
-    reader_text_style, MarkdownImage, MarkdownScope,
+    markdown_plugins, note_outline, reader_plugins, reader_plugins_at, reader_text_style,
+    MarkdownImage, MarkdownScope,
 };
 #[cfg(test)]
 use reader_sidebar_view::{
@@ -256,7 +256,7 @@ use reader_sidebar_view::{
 use reader_window_view::reader_more_menu;
 use reader_window_view::{
     header_controls, note_gutter, preserve_reader_selection, reader_icon_button,
-    reader_titlebar_options, READER_HEADER_HEIGHT, READER_SIDE_PADDING, READER_SLIDERS_ICON,
+    reader_titlebar_options, READER_HEADER_HEIGHT, READER_SIDE_PADDING,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -862,12 +862,8 @@ impl Reader {
     }
 }
 
-/// Height of one «On this page» row: the 13 px chrome text line plus 3 px above and below (#1004).
-const OUTLINE_ROW_HEIGHT: f32 = 27.;
-/// Vertical padding of the «On this page» list, above and below the rows (`py_1`).
-const OUTLINE_PADDING_Y: f32 = 4.;
-/// Places shown per linking note before «Show N more» (#394).
-const BACKLINK_PLACES_SHOWN: usize = 3;
+#[cfg(test)]
+use reader_markdown::backlink_occurrence;
 
 #[cfg(test)]
 use okilum_shell_kit::quick_open::display_title;
@@ -882,29 +878,7 @@ fn display_title_bytes(head: &[u8]) -> Option<String> {
     okilum_core::note_title::from_bytes(head)
 }
 
-// Below this width the icon remains; only its shortcut hint is hidden.
-fn toolbar_text_width(text: &str, weight: FontWeight, window: &Window) -> f32 {
-    let mut font = window.text_style().font();
-    font.weight = weight;
-    let run = gpui::TextRun {
-        len: text.len(),
-        font,
-        color: gpui::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_line(
-            text.to_owned().into(),
-            px(brand::READER_CHROME_FONT_SIZE),
-            &[run],
-            None,
-        )
-        .width()
-        .as_f32()
-}
+use okilum_shell_kit::reader_chrome::toolbar_text_width;
 
 #[cfg(test)]
 mod agent_publication_tests;

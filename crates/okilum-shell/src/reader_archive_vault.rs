@@ -466,43 +466,30 @@ impl Reader {
         let notice = self.archive_lookup_notice.as_ref()?;
         let fallback = notice.path_map.clone();
         let message = notice.message.clone();
+        let open_reader = cx.entity().downgrade();
+        let dismiss_reader = cx.entity().downgrade();
+        let fallback_vault_name = fallback.as_ref().map(|f| f.vault_name.clone());
+        let on_open_path_map: Option<okilum_shell_kit::reader_archive_vault::BannerAction> =
+            fallback.map(|fallback| {
+                Rc::new(move |cx: &mut App| {
+                    let _ = open_reader.update(cx, |this, cx| {
+                        this.open_archive_path_map(fallback.clone(), cx);
+                    });
+                }) as okilum_shell_kit::reader_archive_vault::BannerAction
+            });
         Some(
-            h_flex()
-                .debug_selector(|| "archive-lookup-notice".into())
-                .px_4()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(brand::palette(cx).border_subtle)
-                .bg(cx.theme().secondary)
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(div().flex_1().min_w_0().child(message))
-                .when_some(fallback, |row, fallback| {
-                    let label = open_path_map_label(&fallback.vault_name);
-                    row.child(
-                        Button::new("archive-open-path-map")
-                            .debug_selector(|| "archive-open-path-map".into())
-                            .small()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_archive_path_map(fallback.clone(), cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("archive-notice-dismiss")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.archive_lookup_notice = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
+            okilum_shell_kit::reader_archive_vault::render_archive_lookup_banner(
+                message,
+                fallback_vault_name,
+                on_open_path_map,
+                Rc::new(move |cx| {
+                    let _ = dismiss_reader.update(cx, |this, cx| {
+                        this.archive_lookup_notice = None;
+                        cx.notify();
+                    });
+                }),
+                cx,
+            ),
         )
     }
 }

@@ -197,50 +197,30 @@ impl Reader {
             } else {
                 return None;
             };
-        Some(
-            h_flex()
-                .id(id)
-                .debug_selector(move || id.into())
-                .w_full()
-                .h(px(32.))
-                .px_2()
-                .gap_1()
-                .items_center()
-                .bg(cx.theme().sidebar)
-                .child(
-                    div()
-                        .id(label_id)
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .truncate()
-                        .child(question)
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(hint).build(window, cx)
-                        }),
-                )
-                .child(
-                    Button::new(enable_id)
-                        .debug_selector(move || enable_id.into())
-                        .ghost()
-                        .small()
-                        .label(action)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.enable_contextual_offer(feature, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(dismiss_id)
-                        .debug_selector(move || dismiss_id.into())
-                        .ghost()
-                        .small()
-                        .label("Not now")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.answer_contextual_offer(feature, cx);
-                        })),
-                )
-                .into_any_element(),
-        )
+        let enable_reader = cx.entity().downgrade();
+        let dismiss_reader = cx.entity().downgrade();
+        Some(okilum_shell_kit::reader_offers_ui::render_contextual_offer(
+            okilum_shell_kit::reader_offers_ui::ContextualOfferProps {
+                id,
+                label_id,
+                enable_id,
+                dismiss_id,
+                question,
+                action,
+                hint,
+                on_enable: Rc::new(move |window, cx| {
+                    let _ = enable_reader.update(cx, |this, cx| {
+                        this.enable_contextual_offer(feature, window, cx);
+                    });
+                }),
+                on_dismiss: Rc::new(move |cx| {
+                    let _ = dismiss_reader.update(cx, |this, cx| {
+                        this.answer_contextual_offer(feature, cx);
+                    });
+                }),
+            },
+            cx,
+        ))
     }
 
     /// Whether a save of this absolute path belongs to the open project's
@@ -364,37 +344,15 @@ impl Reader {
             Err(project::RulesUnready::Offline) => Some(("Connect", "rules-refresh-connect")),
             Err(project::RulesUnready::NoManager) => None,
         };
-        h_flex()
-            .id("rules-refresh-offer")
-            .debug_selector(|| "rules-refresh-offer".into())
-            .w_full()
-            .px_2()
-            .gap_1()
-            .items_center()
-            .child(
-                div()
-                    .id("rules-refresh-label")
-                    .debug_selector(|| "rules-refresh-label".into())
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .whitespace_normal()
-                    .child(label),
-            )
-            .when_some(action, |view, (label, id)| {
-                view.child(
-                    Button::new(id)
-                        .debug_selector(move || id.into())
-                        .ghost()
-                        .small()
-                        .label(label)
-                        .disabled(ui.busy || (acknowledged && !pending))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.send_rules_offer(window, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
+        let reader = cx.entity().downgrade();
+        okilum_shell_kit::reader_offers_ui::render_rules_offer(
+            label,
+            action,
+            ui.busy || (acknowledged && !pending),
+            Rc::new(move |window, cx| {
+                let _ = reader.update(cx, |this, cx| this.send_rules_offer(window, cx));
+            }),
+        )
     }
 
     fn send_rules_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -537,51 +495,21 @@ impl Reader {
         if !self.show_logs_link_offer(cx) {
             return None;
         }
-        Some(
-            h_flex()
-                .id("logs-link-offer")
-                .debug_selector(|| "logs-link-offer".into())
-                .w_full()
-                .flex_none()
-                .px_4()
-                .py_2()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(brand::palette(cx).border_subtle)
-                .bg(cx.theme().secondary)
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(
-                    div()
-                        .id("logs-link-offer-label")
-                        .debug_selector(|| "logs-link-offer-label".into())
-                        .flex_1()
-                        .min_w_0()
-                        .child("Logs is off. Turn on Logs to open this link."),
-                )
-                .child(
-                    Button::new("logs-link-offer-enable")
-                        .debug_selector(|| "logs-link-offer-enable".into())
-                        .primary()
-                        .small()
-                        .label("Turn on Logs")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.accept_logs_link_offer(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("logs-link-offer-dismiss")
-                        .debug_selector(|| "logs-link-offer-dismiss".into())
-                        .ghost()
-                        .small()
-                        .label("Not now")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismiss_logs_link_offer(cx);
-                        })),
-                )
-                .into_any_element(),
-        )
+        let enable_reader = cx.entity().downgrade();
+        let dismiss_reader = cx.entity().downgrade();
+        Some(okilum_shell_kit::reader_offers_ui::render_logs_link_offer(
+            Rc::new(move |window, cx| {
+                let _ = enable_reader.update(cx, |this, cx| {
+                    this.accept_logs_link_offer(window, cx);
+                });
+            }),
+            Rc::new(move |cx| {
+                let _ = dismiss_reader.update(cx, |this, cx| {
+                    this.dismiss_logs_link_offer(cx);
+                });
+            }),
+            cx,
+        ))
     }
 
     fn accept_logs_link_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {

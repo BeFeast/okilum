@@ -86,16 +86,7 @@ pub(super) fn feed_id(row: &waiting::Row) -> String {
     format!("{:?}", (&row.source, &row.request_id))
 }
 
-/// One presented Waiting row; `open` names the exact target of a click.
-struct WaitingRow {
-    selector: &'static str,
-    id: String,
-    title: String,
-    secondary: String,
-    tooltip: String,
-    warning: bool,
-    open: Option<(Source, Option<String>)>,
-}
+use okilum_shell_kit::now_waiting_ui::{self as ui, WaitingRow};
 
 impl Reader {
     /// Render-time start of Now's first Waiting read for this vault (#3492):
@@ -281,81 +272,6 @@ impl Reader {
         (title, secondary)
     }
 
-    fn waiting_row(&self, row: WaitingRow, cx: &mut Context<Self>) -> AnyElement {
-        let WaitingRow {
-            selector,
-            id,
-            title,
-            secondary,
-            tooltip,
-            warning,
-            open,
-        } = row;
-        let tokens = brand::palette(cx);
-        let hover = brand::reader_palette(cx).hover;
-        let reader = cx.entity().downgrade();
-        v_flex()
-            .id(SharedString::from(id))
-            .debug_selector(move || selector.into())
-            .w_full()
-            .min_w_0()
-            .px_3()
-            .py_1()
-            .rounded(px(3.))
-            .tooltip(move |window, cx| {
-                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(if warning {
-                                tokens.warning
-                            } else {
-                                tokens.accent
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(title),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(px(10.))
-                    .text_color(if warning {
-                        tokens.warning
-                    } else {
-                        tokens.text_muted
-                    })
-                    .child(secondary),
-            )
-            .when_some(open, |row, (source, request)| {
-                row.cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            this.open_waiting(&source, request.as_deref(), window, cx);
-                        });
-                    })
-            })
-            .into_any_element()
-    }
-
     /// Waiting rows with the projects in progress first, in Now's activity
     /// order; questions of parked or dormant projects stay listed, after the
     /// rest. Stable sorts keep each project's own question order.
@@ -397,16 +313,7 @@ impl Reader {
         } else if !waiting.checking() && view.sources == 0 {
             status.push("No project has a manager thread".to_owned());
         }
-        let tokens = brand::palette(cx);
-        let mut body = v_flex().w_full().min_w_0().pb_1().child(
-            div()
-                .debug_selector(|| "now-waiting-status".into())
-                .px_3()
-                .pb_1()
-                .text_size(px(10.))
-                .text_color(tokens.text_muted)
-                .child(status.join(" · ")),
-        );
+        let mut rows = Vec::new();
         for row in &view.rows {
             let selector = if row.stale {
                 "now-waiting-stale-row"
@@ -423,36 +330,30 @@ impl Reader {
                 row.source.project_id,
                 row.request_id,
             );
-            body = body.child(self.waiting_row(
-                WaitingRow {
-                    selector,
-                    id: format!(
-                        "now-waiting-{}-{}",
-                        row.source.folder.display(),
-                        row.request_id
-                    ),
-                    title,
-                    secondary,
-                    tooltip,
-                    warning: false,
-                    open: Some((row.source.clone(), Some(row.request_id.clone()))),
-                },
-                cx,
-            ));
+            rows.push(WaitingRow {
+                selector,
+                id: format!(
+                    "now-waiting-{}-{}",
+                    row.source.folder.display(),
+                    row.request_id
+                ),
+                title,
+                secondary,
+                tooltip,
+                warning: false,
+                open: Some((row.source.clone(), Some(row.request_id.clone()))),
+            });
         }
         for (source, count) in &view.omitted {
-            body = body.child(self.waiting_row(
-                WaitingRow {
-                    selector: "now-waiting-omitted",
-                    id: format!("now-waiting-omitted-{}", source.folder.display()),
-                    title: format!("+{count} more in {}", self.waiting_title(&source.folder)),
-                    secondary: "Open the manager thread for the rest".into(),
-                    tooltip: self.waiting_location(&source.folder),
-                    warning: false,
-                    open: Some((source.clone(), None)),
-                },
-                cx,
-            ));
+            rows.push(WaitingRow {
+                selector: "now-waiting-omitted",
+                id: format!("now-waiting-omitted-{}", source.folder.display()),
+                title: format!("+{count} more in {}", self.waiting_title(&source.folder)),
+                secondary: "Open the manager thread for the rest".into(),
+                tooltip: self.waiting_location(&source.folder),
+                warning: false,
+                open: Some((source.clone(), None)),
+            });
         }
         for unavailable in &view.unavailable {
             let secondary = match unavailable.observed_at {
@@ -463,48 +364,35 @@ impl Reader {
                 ),
                 None => format!("Unavailable · {}", unavailable.problem),
             };
-            body = body.child(self.waiting_row(
-                WaitingRow {
-                    selector: "now-waiting-unavailable",
-                    id: format!("now-waiting-unavailable-{}", unavailable.folder.display()),
-                    title: self.waiting_title(&unavailable.folder),
-                    secondary,
-                    tooltip: format!(
-                        "{}\n{}",
-                        self.waiting_location(&unavailable.folder),
-                        unavailable.problem
-                    ),
-                    warning: true,
-                    open: None,
-                },
-                cx,
-            ));
+            rows.push(WaitingRow {
+                selector: "now-waiting-unavailable",
+                id: format!("now-waiting-unavailable-{}", unavailable.folder.display()),
+                title: self.waiting_title(&unavailable.folder),
+                secondary,
+                tooltip: format!(
+                    "{}\n{}",
+                    self.waiting_location(&unavailable.folder),
+                    unavailable.problem
+                ),
+                warning: true,
+                open: None,
+            });
         }
         let count = view.rows.len() + view.omitted.iter().map(|(_, n)| n).sum::<usize>();
-        Some(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .child(self.now_heading(
-                    "waiting".into(),
-                    "WAITING FOR ME".into(),
-                    count,
-                    false,
-                    cx,
-                ))
-                .when(!self.sidebar.now_collapsed.contains("waiting"), |section| {
-                    section.child(
-                        div()
-                            .id("now-waiting-scroll")
-                            .min_h_0()
-                            .max_h(px(180.))
-                            .overflow_y_scroll()
-                            .child(body),
-                    )
-                })
-                .into_any_element(),
-        )
+        let heading = self.now_heading("waiting".into(), "WAITING FOR ME".into(), count, false, cx);
+        let reader = cx.entity().downgrade();
+        Some(ui::render_waiting_section(
+            heading,
+            self.sidebar.now_collapsed.contains("waiting"),
+            status.join(" · "),
+            rows,
+            Rc::new(move |source, request, window, cx| {
+                let _ = reader.update(cx, |this, cx| {
+                    this.open_waiting(&source, request.as_deref(), window, cx);
+                });
+            }),
+            cx,
+        ))
     }
 
     /// Live manager questions and unreadable sources for the unified feed.

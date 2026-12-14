@@ -26,8 +26,6 @@ pub(crate) fn reader_titlebar_options() -> TitlebarOptions {
     }
 }
 
-pub(super) const READER_SLIDERS_ICON: &str = "icons/sliders.svg";
-
 pub(super) use okilum_shell_kit::reader_chrome::{
     header_controls, preserve_reader_selection, reader_icon_button,
 };
