@@ -23,11 +23,12 @@ use image::imageops::{resize, FilterType};
 use image::{
     DynamicImage, ExtendedColorType, GrayImage, ImageFormat, ImageReader, Limits, RgbImage,
 };
-use lopdf::content::Content;
+use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Target effective image resolution (DPI) for lossy scan compression (#3884).
@@ -41,6 +42,7 @@ const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CTM_STACK_DEPTH: usize = 128;
 const MAX_FORM_RECURSION_DEPTH: usize = 8;
+const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 10_000;
 
 /// Summary of image XObjects inspected during lossy scan compression.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -636,6 +638,57 @@ struct PlacementScan {
     unmeasured: BTreeSet<ObjectId>,
 }
 
+enum CachedForm {
+    Parsed {
+        content: Rc<Content>,
+        decoded_len: usize,
+    },
+    ParseFailed,
+}
+
+#[derive(Default)]
+struct FormWalkCache {
+    forms: BTreeMap<ObjectId, CachedForm>,
+    scanned_form_resources: BTreeSet<ObjectId>,
+}
+
+struct PageWalkBudget {
+    remaining_content_bytes: usize,
+    remaining_form_invocations: usize,
+    charged_forms: BTreeSet<ObjectId>,
+    failed_forms: BTreeSet<ObjectId>,
+    invocations_exhausted: bool,
+}
+
+impl PageWalkBudget {
+    fn new(content_limit: usize, max_form_invocations: usize) -> Self {
+        Self {
+            remaining_content_bytes: content_limit,
+            remaining_form_invocations: max_form_invocations,
+            charged_forms: BTreeSet::new(),
+            failed_forms: BTreeSet::new(),
+            invocations_exhausted: false,
+        }
+    }
+}
+
+fn mark_form_unmeasured(
+    doc: &Document,
+    form_id: ObjectId,
+    inherited_resources: bool,
+    form_resources: &Dictionary,
+    unmeasured: &mut BTreeSet<ObjectId>,
+) {
+    mark_reachable_images_unmeasured(doc, &Object::Reference(form_id), unmeasured);
+    if inherited_resources {
+        mark_reachable_images_unmeasured(
+            doc,
+            &Object::Dictionary(form_resources.clone()),
+            unmeasured,
+        );
+    }
+}
+
 fn is_image_xobject(doc: &Document, id: ObjectId) -> bool {
     matches!(
         doc.objects.get(&id),
@@ -735,18 +788,34 @@ fn collect_image_placements(
     doc: &Document,
     cancel: &AtomicBool,
 ) -> Result<PlacementScan, CompressError> {
-    collect_image_placements_with_limit(doc, MAX_CONTENT_STREAM_BYTES, cancel)
+    collect_image_placements_with_limits(
+        doc,
+        MAX_CONTENT_STREAM_BYTES,
+        MAX_FORM_INVOCATIONS_PER_PAGE,
+        cancel,
+    )
 }
 
+#[cfg(test)]
 fn collect_image_placements_with_limit(
     doc: &Document,
     content_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<PlacementScan, CompressError> {
+    collect_image_placements_with_limits(doc, content_limit, MAX_FORM_INVOCATIONS_PER_PAGE, cancel)
+}
+
+fn collect_image_placements_with_limits(
+    doc: &Document,
+    content_limit: usize,
+    max_form_invocations: usize,
     cancel: &AtomicBool,
 ) -> Result<PlacementScan, CompressError> {
     let mut scan = PlacementScan {
         placements: BTreeMap::new(),
         unmeasured: BTreeSet::new(),
     };
+    let mut cache = FormWalkCache::default();
 
     // Any image referenced from AcroForm (e.g., widget appearance streams /AP
     // or /DR) is outside page content streams and must stay untouched.
@@ -793,7 +862,10 @@ fn collect_image_placements_with_limit(
         if !page_dict.has(b"Contents") {
             continue;
         }
-        let Some(content_bytes) = collect_page_content_bytes(doc, page_dict, content_limit) else {
+        let mut page_budget = PageWalkBudget::new(content_limit, max_form_invocations);
+        let Some(content_bytes) =
+            collect_page_content_bytes(doc, page_dict, page_budget.remaining_content_bytes)
+        else {
             mark_reachable_images_unmeasured(
                 doc,
                 &Object::Dictionary(resources.clone()),
@@ -801,16 +873,29 @@ fn collect_image_placements_with_limit(
             );
             continue;
         };
-        if !walk_content_stream(
+        page_budget.remaining_content_bytes = page_budget
+            .remaining_content_bytes
+            .saturating_sub(content_bytes.len());
+        let Ok(page_content) = Content::decode(&content_bytes) else {
+            mark_reachable_images_unmeasured(
+                doc,
+                &Object::Dictionary(resources.clone()),
+                &mut scan.unmeasured,
+            );
+            continue;
+        };
+        if !walk_operations(
             doc,
-            &content_bytes,
+            &page_content.operations,
             resources,
             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             user_unit,
             0,
-            content_limit,
+            &mut page_budget,
+            &mut cache,
             &mut scan,
-        ) {
+            cancel,
+        )? {
             mark_reachable_images_unmeasured(
                 doc,
                 &Object::Dictionary(resources.clone()),
@@ -883,29 +968,28 @@ fn stream_decoded_bytes(stream: &Stream, limit: usize) -> Option<Vec<u8>> {
     }
 }
 
-/// Returns `true` if the stream was completely and reliably walked, or `false`
-/// if parsing failed or a graphics-state limit overflowed (caller must mark
-/// reachable images from `resources` as unmeasured).
+/// Returns `Ok(true)` if the operations were completely and reliably walked,
+/// or `Ok(false)` if a graphics-state limit or page Form invocation cap
+/// overflowed (caller must mark reachable images from `resources` as unmeasured).
 #[allow(clippy::too_many_arguments)]
-fn walk_content_stream(
+fn walk_operations(
     doc: &Document,
-    content_bytes: &[u8],
+    operations: &[Operation],
     resources: &Dictionary,
     initial_ctm: [f64; 6],
     user_unit: f64,
     depth: usize,
-    content_limit: usize,
+    page_budget: &mut PageWalkBudget,
+    cache: &mut FormWalkCache,
     scan: &mut PlacementScan,
-) -> bool {
-    let Ok(content) = Content::decode(content_bytes) else {
-        return false;
-    };
+    cancel: &AtomicBool,
+) -> Result<bool, CompressError> {
     let mut stack = vec![initial_ctm];
-    for op in &content.operations {
+    for op in operations {
         match op.operator.as_str() {
             "q" => {
                 if stack.len() >= MAX_CTM_STACK_DEPTH {
-                    return false;
+                    return Ok(false);
                 }
                 if let Some(&top) = stack.last() {
                     stack.push(top);
@@ -918,7 +1002,7 @@ fn walk_content_stream(
             }
             "cm" => {
                 if op.operands.len() != 6 {
-                    return false;
+                    return Ok(false);
                 }
                 let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
                     object_as_f64(&op.operands[0]),
@@ -928,10 +1012,10 @@ fn walk_content_stream(
                     object_as_f64(&op.operands[4]),
                     object_as_f64(&op.operands[5]),
                 ) else {
-                    return false;
+                    return Ok(false);
                 };
                 if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
-                    return false;
+                    return Ok(false);
                 }
                 if let Some(top) = stack.last_mut() {
                     *top = multiply_matrix([a, b, c, d, e, f], *top);
@@ -981,7 +1065,7 @@ fn walk_content_stream(
                         }
                     }
                     Ok(Object::Name(subtype)) if subtype == b"Form" => {
-                        let form_resources = xobj_stream
+                        let own_resources = xobj_stream
                             .dict
                             .get(b"Resources")
                             .ok()
@@ -989,17 +1073,46 @@ fn walk_content_stream(
                             .and_then(|o| match o {
                                 Object::Dictionary(d) => Some(d),
                                 _ => None,
-                            })
-                            .unwrap_or(resources);
-                        mark_unwalked_resource_images(doc, form_resources, &mut scan.unmeasured);
+                            });
+                        let form_resources = own_resources.unwrap_or(resources);
+                        if let Some(own_res) = own_resources {
+                            if cache.scanned_form_resources.insert(*xobj_id) {
+                                mark_unwalked_resource_images(doc, own_res, &mut scan.unmeasured);
+                            }
+                        }
+
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(CompressError::Cancelled);
+                        }
+
+                        if page_budget.remaining_form_invocations == 0 {
+                            page_budget.invocations_exhausted = true;
+                            return Ok(false);
+                        }
+                        page_budget.remaining_form_invocations -= 1;
+
                         if depth >= MAX_FORM_RECURSION_DEPTH {
-                            mark_reachable_images_unmeasured(
+                            mark_form_unmeasured(
                                 doc,
-                                &Object::Reference(*xobj_id),
+                                *xobj_id,
+                                own_resources.is_none(),
+                                form_resources,
                                 &mut scan.unmeasured,
                             );
                             continue;
                         }
+
+                        if page_budget.failed_forms.contains(xobj_id) {
+                            if own_resources.is_none() {
+                                mark_reachable_images_unmeasured(
+                                    doc,
+                                    &Object::Dictionary(form_resources.clone()),
+                                    &mut scan.unmeasured,
+                                );
+                            }
+                            continue;
+                        }
+
                         let form_matrix = match xobj_stream.dict.get(b"Matrix") {
                             Err(_) => Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
                             Ok(m_obj) => resolve_object(doc, m_obj).and_then(|o| match o {
@@ -1018,35 +1131,114 @@ fn walk_content_stream(
                             }),
                         };
                         let Some(form_matrix) = form_matrix else {
-                            mark_reachable_images_unmeasured(
+                            mark_form_unmeasured(
                                 doc,
-                                &Object::Reference(*xobj_id),
+                                *xobj_id,
+                                own_resources.is_none(),
+                                form_resources,
                                 &mut scan.unmeasured,
                             );
                             continue;
                         };
-                        let Some(form_bytes) = stream_decoded_bytes(xobj_stream, content_limit)
-                        else {
-                            mark_reachable_images_unmeasured(
-                                doc,
-                                &Object::Reference(*xobj_id),
-                                &mut scan.unmeasured,
-                            );
-                            continue;
+
+                        let form_content = match cache.forms.get(xobj_id) {
+                            Some(CachedForm::Parsed {
+                                content,
+                                decoded_len,
+                            }) => {
+                                if page_budget.charged_forms.insert(*xobj_id) {
+                                    if *decoded_len > page_budget.remaining_content_bytes {
+                                        page_budget.failed_forms.insert(*xobj_id);
+                                        mark_form_unmeasured(
+                                            doc,
+                                            *xobj_id,
+                                            own_resources.is_none(),
+                                            form_resources,
+                                            &mut scan.unmeasured,
+                                        );
+                                        continue;
+                                    }
+                                    page_budget.remaining_content_bytes -= *decoded_len;
+                                }
+                                Rc::clone(content)
+                            }
+                            Some(CachedForm::ParseFailed) => {
+                                mark_form_unmeasured(
+                                    doc,
+                                    *xobj_id,
+                                    own_resources.is_none(),
+                                    form_resources,
+                                    &mut scan.unmeasured,
+                                );
+                                continue;
+                            }
+                            None => {
+                                let Some(form_bytes) = stream_decoded_bytes(
+                                    xobj_stream,
+                                    page_budget.remaining_content_bytes,
+                                ) else {
+                                    page_budget.failed_forms.insert(*xobj_id);
+                                    mark_form_unmeasured(
+                                        doc,
+                                        *xobj_id,
+                                        own_resources.is_none(),
+                                        form_resources,
+                                        &mut scan.unmeasured,
+                                    );
+                                    continue;
+                                };
+                                let decoded_len = form_bytes.len();
+                                page_budget.remaining_content_bytes = page_budget
+                                    .remaining_content_bytes
+                                    .saturating_sub(decoded_len);
+                                page_budget.charged_forms.insert(*xobj_id);
+                                match Content::decode(&form_bytes) {
+                                    Ok(parsed) => {
+                                        let content = Rc::new(parsed);
+                                        cache.forms.insert(
+                                            *xobj_id,
+                                            CachedForm::Parsed {
+                                                content: Rc::clone(&content),
+                                                decoded_len,
+                                            },
+                                        );
+                                        content
+                                    }
+                                    Err(_) => {
+                                        cache.forms.insert(*xobj_id, CachedForm::ParseFailed);
+                                        mark_form_unmeasured(
+                                            doc,
+                                            *xobj_id,
+                                            own_resources.is_none(),
+                                            form_resources,
+                                            &mut scan.unmeasured,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                         };
-                        if !walk_content_stream(
+
+                        if !walk_operations(
                             doc,
-                            &form_bytes,
+                            &form_content.operations,
                             form_resources,
                             multiply_matrix(form_matrix, ctm),
                             user_unit,
                             depth + 1,
-                            content_limit,
+                            page_budget,
+                            cache,
                             scan,
-                        ) {
-                            mark_reachable_images_unmeasured(
+                            cancel,
+                        )? {
+                            if page_budget.invocations_exhausted {
+                                return Ok(false);
+                            }
+                            mark_form_unmeasured(
                                 doc,
-                                &Object::Reference(*xobj_id),
+                                *xobj_id,
+                                own_resources.is_none(),
+                                form_resources,
                                 &mut scan.unmeasured,
                             );
                         }
@@ -1057,7 +1249,7 @@ fn walk_content_stream(
             _ => {}
         }
     }
-    true
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1856,5 +2048,361 @@ mod tests {
             scan.unmeasured.contains(&deep_img_id),
             "deep form image must be unmeasured"
         );
+    }
+
+    #[test]
+    fn scan_fanout_form_tree_finishes_fast_and_marks_images_unmeasured() {
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        let raw = make_textured_rgb_pixels(600, 800, 31);
+        let mut img_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 800,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            raw,
+        );
+        img_stream.compress().unwrap();
+        let leaf_img_id = doc.add_object(img_stream);
+
+        // 8-level Form tree (within MAX_FORM_RECURSION_DEPTH = 8) where each level
+        // draws its child k = 10 times -> 10^8 theoretical leaf invocations.
+        let mut leaf_form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 216.into(), 288.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImLeaf" => leaf_img_id },
+                },
+            },
+            b"q 216 0 0 288 0 0 cm /ImLeaf Do Q".to_vec(),
+        );
+        leaf_form.compress().unwrap();
+        let mut cur_form = doc.add_object(leaf_form);
+
+        let fanout_ops = "/F Do\n".repeat(10).into_bytes();
+        for _ in 1..MAX_FORM_RECURSION_DEPTH {
+            let mut form_stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 216.into(), 288.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "F" => cur_form },
+                    },
+                },
+                fanout_ops.clone(),
+            );
+            form_stream.compress().unwrap();
+            cur_form = doc.add_object(form_stream);
+        }
+
+        let mut page_content = Stream::new(dictionary! {}, fanout_ops);
+        page_content.compress().unwrap();
+        let content_id = doc.add_object(page_content);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "F" => cur_form },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let started = std::time::Instant::now();
+        let scan = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "fan-out Form tree took {elapsed:?}, expected < 2s"
+        );
+        assert!(
+            scan.unmeasured.contains(&leaf_img_id),
+            "fan-out Form tree leaf image must be marked unmeasured"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("Fanout.pdf");
+        let mut original = Vec::new();
+        doc.save_to(&mut original).unwrap();
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_scan_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+                .expect("fan-out PDF should return NoSavings rather than failing");
+        assert!(matches!(
+            outcome,
+            ScanCompressOutcome::NoSavings {
+                images: ScanImageReport {
+                    total_images: 1,
+                    recompressed_images: 0,
+                    unchanged_images: 1,
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn scan_nested_form_measures_largest_ctm_and_compresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("NestedForm.pdf");
+
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        let raw = make_textured_rgb_pixels(600, 800, 37);
+        let mut img_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 800,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            raw,
+        );
+        img_stream.compress().unwrap();
+        let img_id = doc.add_object(img_stream);
+
+        let inner_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 108.into(), 144.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImNested" => img_id },
+                },
+            },
+            b"q 108 0 0 144 0 0 cm /ImNested Do Q".to_vec(),
+        ));
+        let outer_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 108.into(), 144.into()],
+                "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 0.into(), 0.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Inner" => inner_form_id },
+                },
+            },
+            b"/Inner Do".to_vec(),
+        ));
+        // Invoked twice with different CTMs: 0.5x => 1.5x2 in, 1.0x => 3x4 in (largest wins).
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 0.5 0 0 0.5 72 500 cm /Outer Do Q\nq 1 0 0 1 200 300 cm /Outer Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Outer" => outer_form_id },
+            },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let scan = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
+        assert!(!scan.unmeasured.contains(&img_id));
+        let size = scan.placements.get(&img_id).unwrap();
+        assert!((size.width - 3.0).abs() < 1e-6);
+        assert!((size.height - 4.0).abs() < 1e-6);
+
+        let mut original = Vec::new();
+        doc.save_to(&mut original).unwrap();
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_scan_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+                .expect("nested form scan compression should succeed");
+        let ScanCompressOutcome::Compressed {
+            published, images, ..
+        } = outcome
+        else {
+            panic!("expected Compressed, got {outcome:?}");
+        };
+        assert_eq!(images.total_images, 1);
+        assert_eq!(images.recompressed_images, 1);
+        assert_eq!(images.unchanged_images, 0);
+
+        let reopened = Document::load_mem(&std::fs::read(&published.path).unwrap()).unwrap();
+        let Object::Stream(reopened_img) = reopened.objects.get(&img_id).unwrap() else {
+            panic!("nested image missing");
+        };
+        assert_eq!(
+            reopened_img.dict.get(b"Width").unwrap().as_i64().unwrap(),
+            450
+        );
+        assert_eq!(
+            reopened_img.dict.get(b"Height").unwrap().as_i64().unwrap(),
+            600
+        );
+    }
+
+    #[test]
+    fn scan_shares_page_content_budget_and_caches_repeated_forms() {
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        let make_img = |doc: &mut Document| {
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 600,
+                    "Height" => 600,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                vec![0u8; 600 * 600 * 3],
+            ))
+        };
+        let img1_id = make_img(&mut doc);
+        let img2_id = make_img(&mut doc);
+        let img_cached_id = make_img(&mut doc);
+
+        let pad_2k = " ".repeat(2048);
+        let form1_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 144.into(), 144.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Im1" => img1_id },
+                },
+            },
+            format!("{pad_2k}q 144 0 0 144 0 0 cm /Im1 Do Q").into_bytes(),
+        ));
+        let form2_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 144.into(), 144.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Im2" => img2_id },
+                },
+            },
+            format!("{pad_2k}q 144 0 0 144 0 0 cm /Im2 Do Q").into_bytes(),
+        ));
+        let cached_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImCached" => img_cached_id },
+                },
+            },
+            format!("{pad_2k}q 1 0 0 1 0 0 cm /ImCached Do Q").into_bytes(),
+        ));
+
+        // Page 1: ~2 KiB page content + ~2 KiB Form1 fits in 5 KiB; Form2 pushes total
+        // past 5 KiB, so Im1 is measured and Im2 is marked unmeasured.
+        let page1_content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            format!("{pad_2k}/F1 Do\n/F2 Do").into_bytes(),
+        ));
+        let page1_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "F1" => form1_id,
+                    "F2" => form2_id,
+                },
+            },
+            "Contents" => page1_content_id,
+        });
+
+        // Page 2: invokes the same ~2 KiB Form 10 times with different CTMs. Without
+        // per-Form caching, 10 * 2 KiB = 20 KiB would exceed the 5 KiB budget; with
+        // caching it is decoded and charged once and the largest CTM (720 pt = 10 in) wins.
+        let mut page2_ops = String::new();
+        for step in 1..=10 {
+            let scale = step * 72;
+            page2_ops.push_str(&format!("q {scale} 0 0 {scale} 0 0 cm /FC Do Q\n"));
+        }
+        let page2_content_id = doc.add_object(Stream::new(dictionary! {}, page2_ops.into_bytes()));
+        let page2_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "FC" => cached_form_id },
+            },
+            "Contents" => page2_content_id,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page1_id), Object::Reference(page2_id)],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let scan =
+            collect_image_placements_with_limit(&doc, 5 * 1024, &AtomicBool::new(false)).unwrap();
+        assert!(!scan.unmeasured.contains(&img1_id));
+        let size1 = scan.placements.get(&img1_id).unwrap();
+        assert!((size1.width - 2.0).abs() < 1e-6);
+        assert!(
+            scan.unmeasured.contains(&img2_id),
+            "Form exceeding shared page content budget must mark its images unmeasured"
+        );
+        assert!(
+            !scan.unmeasured.contains(&img_cached_id),
+            "cached Form invoked 10 times must stay within shared page content budget"
+        );
+        let size_cached = scan.placements.get(&img_cached_id).unwrap();
+        assert!((size_cached.width - 10.0).abs() < 1e-6);
+        assert!((size_cached.height - 10.0).abs() < 1e-6);
     }
 }
