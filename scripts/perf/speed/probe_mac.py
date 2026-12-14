@@ -67,16 +67,32 @@ func listWindows(pid: pid_t) -> [UInt32] {
     return result
 }
 
-func focusAndResize(pid: pid_t, width: Double, height: Double) {
-    let deadline = Date().addingTimeInterval(2.0)
-    while Date() < deadline {
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-            if app.isActive {
-                break
-            }
+func windowOrigin(pid: pid_t) -> CGPoint? {
+    guard let list = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements],
+        kCGNullWindowID
+    ) as? [[String: Any]] else {
+        return nil
+    }
+    for info in list {
+        guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner == pid,
+              let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+              let bounds = info[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double,
+              let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double,
+              let h = bounds["Height"] as? Double,
+              w > 100.0 && h > 100.0 else {
+            continue
         }
-        Thread.sleep(forTimeInterval: 0.02)
+        return CGPoint(x: x, y: y)
+    }
+    return nil
+}
+
+func focusAndResize(pid: pid_t, width: Double, height: Double) {
+    if let app = NSRunningApplication(processIdentifier: pid) {
+        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
     }
     let axApp = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
@@ -87,6 +103,21 @@ func focusAndResize(pid: pid_t, width: Double, height: Double) {
             AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, axSize)
         }
         AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+    }
+    Thread.sleep(forTimeInterval: 0.08)
+    // Click directly at the Source editor BOF inside the window so macOS makes
+    // this standalone binary's window key and focuses the editor deterministically.
+    if let origin = windowOrigin(pid: pid) {
+        let pt = CGPoint(x: origin.x + 361.0, y: origin.y + 112.0)
+        let src = CGEventSource(stateID: .privateState)
+        if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left),
+           let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+            move.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.02)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
     }
 }
 
