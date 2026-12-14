@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 179433,
+      "max_lines": 178478,
       "measured": {
-        "lines": 179233,
-        "commit": "Extract Settings UI, Tasks list UI, code file chrome UI, file right-panel UI, empty-vault/surface UI, sidebar item menus, Now workbench UI, and startup history data into split shell crates (Refs #3241)",
+        "lines": 178278,
+        "commit": "Extract loading status, Quick Open result row and panel, Settings Updates section and update status row, note hover preview, link completion list, move preview sheet, split panes, Recent gallery frame, and pure diagnostic trace tests into split shell crates (Refs #3241)",
         "date": "2026-12-14",
-        "lowered_from": 181701,
-        "reason": "Moved Settings section views and controls (reader_settings.rs -> okilum-shell-kit/src/reader_settings_ui.rs), Tasks list rendering (reader_tasks.rs -> okilum-shell-text/src/reader_tasks_ui.rs), empty-vault start page and document surface layout wrappers (reader_document_menu.rs -> okilum-shell-text/src/reader_empty_vault_ui.rs), sidebar action mapping and item context menu builders (reader_sidebar_view.rs -> okilum-shell-text/src/reader_sidebar_menu.rs), Now/Tree workbench clock, manifest discovery, index updates, and GPUI widgets (reader_workbench.rs -> okilum-shell-text/src/now_workbench_ui.rs), code-operation file chrome controls and repair preview sheet (reader_editor/code_operations/file_chrome.rs -> okilum-shell-viewers/src/file_chrome_ui.rs), file right-panel layout (reader_right_panel.rs -> okilum-shell-viewers/src/reader_right_panel_file.rs), and startup history/window reconciliation data helpers (reader_startup.rs + reader_loading.rs + reader_path_moves.rs -> okilum-shell-viewers/src/reader_startup_data.rs). On c4a1425df, okilum-shell had 181,824 lines. This branch has 179,233 (-2,591), leaving 200 lines of headroom."
+        "lowered_from": 179433,
+        "reason": "Moved the toolbar loading strip (reader_loading.rs -> okilum-shell-text/src/reader_loading_ui.rs), the rename/move link-update sheet (reader_move.rs -> okilum-shell-text/src/reader_move_preview_ui.rs), the note hover preview frame (reader_hover.rs -> okilum-shell-text/src/reader_hover_preview_ui.rs), the inline completion list (reader_editor/link_complete.rs -> okilum-shell-text/src/inline_completion_ui.rs), the split pane layout and inactive pane (reader_pane.rs -> okilum-shell-text/src/reader_split_ui.rs), the Settings Updates section and update status row (reader_settings.rs -> okilum-shell-kit/src/reader_settings_updates_ui.rs), the Quick Open result row and panel frame (quick_open.rs -> okilum-shell-kit/src/quick_open_results_ui.rs), the Recent gallery frame (reader_recent.rs -> okilum-shell-kit/src/recent_gallery_ui.rs), and the pure diagnostic_trace tests (reader_diagnostics.rs -> okilum-shell-platform/src/diagnostic_trace.rs). On dc6e33df4, okilum-shell had 179,239 lines. This branch has 178,278 (-961), leaving 200 lines of headroom."
       },
       "raised": [
         {

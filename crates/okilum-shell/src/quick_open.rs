@@ -11,16 +11,16 @@ use okilum_core::search_snippet::PlainSnippet;
 use okilum_core::SearchHit;
 use okilum_shell_kit::layout_search::{self, LayoutSearch};
 use okilum_shell_kit::quick_open::{
-    assemble_items, eligible_paths, exact_note_fragment, filtered_entries, label_matches, matching,
+    assemble_items, eligible_paths, exact_note_fragment, filtered_entries, matching,
     next_section_item, palette_footer, palette_key, palette_lines, render_all_projects_row,
     render_command_row, render_hint_line, render_note_row, render_project_row,
-    render_section_header, result_folder, result_snippet, result_title, visible_context,
-    visible_snippet, Line, LineState, PaletteCommandContext, PINNED_SHOWN, PROJECTS_SHOWN,
-    QUERY_LIMIT,
+    render_section_header, result_folder, result_snippet, result_title, Line, LineState,
+    PaletteCommandContext, PINNED_SHOWN, PROJECTS_SHOWN, QUERY_LIMIT,
 };
 pub(super) use okilum_shell_kit::quick_open::{
     drawing_title, result_location, PaletteItem, PaletteSection, Sections,
 };
+use okilum_shell_kit::quick_open_results_ui as quick_open_ui;
 
 gpui::actions!(
     quick_open,
@@ -929,23 +929,29 @@ impl Reader {
             } else {
                 result_location(&vault_name, &hit.path)
             };
-            let label = |value: String| {
-                let ranges = if full_text {
-                    label_matches(&value, &query)
-                } else {
-                    vec![]
-                };
-                search_label::SearchLabel::new(value, ranges, mark)
-            };
             let entity = entity.clone();
             let root = root.clone();
             let entry = self.list_preview_entry(&hit.path, hit.title.clone());
-            let row = v_flex()
-                .id(("quick-open-result", row))
-                .debug_selector(move || format!("quick-open-result-{row}"))
-                .cursor_pointer()
-                .hover(|row| row.bg(selected_bg))
-                .on_click(move |_, window, cx| {
+            let row = quick_open_ui::file_result(
+                quick_open_ui::FileResult {
+                    row,
+                    selected: ix == selected,
+                    title: hit.title.clone(),
+                    location,
+                    snippet: snippets.get(row).filter(|s| {
+                        (full_text || hit.display_snippet.is_some())
+                            && (!s.text.is_empty()
+                                || s.hidden_match.is_some()
+                                || s.property_match.is_some()
+                                || s.name_match.is_some())
+                    }),
+                    full_text,
+                    query: &query,
+                    selected_bg,
+                    muted,
+                    mark,
+                },
+                move |_, window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         if this.quick_open.open
                             && this.quick_open.generation == generation
@@ -956,90 +962,8 @@ impl Reader {
                             this.open_quick_open_row(row, window, cx);
                         }
                     });
-                })
-                .w_full()
-                .flex_none()
-                .px_3()
-                .py_1()
-                .when(ix == selected, |row| row.bg(selected_bg))
-                .child(
-                    div()
-                        .text_sm()
-                        .line_height(px(20.))
-                        .flex_none()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(label(hit.title.clone())),
-                )
-                .when(!location.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .flex_none()
-                            .text_color(muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(label(location)),
-                    )
-                })
-                .when_some(
-                    snippets.get(row).filter(|s| {
-                        (full_text || hit.display_snippet.is_some())
-                            && (!s.text.is_empty()
-                                || s.hidden_match.is_some()
-                                || s.property_match.is_some()
-                                || s.name_match.is_some())
-                    }),
-                    |row_el, snippet| {
-                        let snippet = visible_snippet(snippet);
-                        let mut row_el = row_el.when(!snippet.text.is_empty(), |row_el| {
-                            row_el.child(
-                                div()
-                                    .id(("quick-open-snippet", row))
-                                    .debug_selector(move || format!("quick-open-snippet-{row}"))
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .flex_none()
-                                    .text_color(muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(search_label::SearchLabel::new(
-                                        snippet.text.clone(),
-                                        snippet.highlights.clone(),
-                                        mark,
-                                    )),
-                            )
-                        });
-                        for reason in [
-                            snippet.property_match.as_ref(),
-                            snippet.hidden_match.as_ref(),
-                            snippet.name_match.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            let reason = visible_context(reason);
-                            row_el = row_el.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .line_height(px(18.))
-                                    .flex_none()
-                                    .text_color(muted)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(search_label::SearchLabel::new(
-                                        reason.text.clone(),
-                                        reason.highlights.clone(),
-                                        mark,
-                                    )),
-                            );
-                        }
-                        row_el
-                    },
-                );
+                },
+            );
             reader_recent::list_hover(row, &self.vault_root, entry)
                 .escape_dismissible(&self.preview_escape)
                 .into_any_element()
@@ -1187,14 +1111,6 @@ impl Reader {
                 && self.quick_open.scope.filter() != FileFilter::AgentFiles
                 && reader_features::enabled(reader_features::Feature::Agents, cx)
         });
-        let list = v_flex()
-            .id("quick-open-results")
-            .debug_selector(|| "quick-open-results".to_string())
-            .w_full()
-            .overflow_y_scroll()
-            .children(children)
-            .track_scroll(&self.quick_open.scroll)
-            .h(px(if t3_error.is_some() { 330. } else { 352. }));
         let footer = palette_footer(
             &self.quick_open.message,
             full_text,
@@ -1202,27 +1118,27 @@ impl Reader {
             rows.len(),
             &items,
         );
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .pt(px(56.))
-            .child(
-                v_flex()
-                    .id("quick-open")
-                    .key_context("QuickOpen")
-                    .occlude()
-                    .w(px(640.))
-                    .max_w_full()
-                    .h(px(456.))
-                    .rounded(px(12.))
-                    .bg(palette.surface)
-                    .text_color(palette.text)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
+        let hint = if layout {
+            reader_shortcuts::hint("Search", &QuickOpen, cx)
+        } else if full_text {
+            reader_shortcuts::hint("Search contents", &FullTextSearch, cx)
+        } else {
+            reader_shortcuts::hint("Quick open", &QuickOpen, cx)
+        };
+        let chip = (!layout).then(|| self.render_agent_files_chip(cx));
+        quick_open_ui::panel(
+            quick_open_ui::Panel {
+                hint,
+                chip,
+                input: &self.quick_open.input,
+                t3_error: t3_error.map(|reason| format!("T3 unavailable · {reason}")),
+                children,
+                scroll: &self.quick_open.scroll,
+                footer,
+                muted,
+            },
+            |panel| {
+                panel
                     .on_action(cx.listener(|this, _: &PaletteNextSection, _, cx| {
                         this.cycle_palette_section(1, cx)
                     }))
@@ -1241,49 +1157,9 @@ impl Reader {
                     .on_action(cx.listener(|this, _: &PaletteFiles, _, cx| {
                         this.jump_palette_section(PaletteSection::Files, cx)
                     }))
-                    .child(
-                        h_flex()
-                            .px_3()
-                            .py_2()
-                            .gap_2()
-                            .text_sm()
-                            .child(div().flex_1().min_w_0().child(if layout {
-                                reader_shortcuts::hint("Search", &QuickOpen, cx)
-                            } else if full_text {
-                                reader_shortcuts::hint("Search contents", &FullTextSearch, cx)
-                            } else {
-                                reader_shortcuts::hint("Quick open", &QuickOpen, cx)
-                            }))
-                            .when(!layout, |header| {
-                                header.child(self.render_agent_files_chip(cx))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .px_3()
-                            .child(Input::new(&self.quick_open.input).cleanable(true)),
-                    )
-                    .when_some(t3_error, |panel, reason| {
-                        panel.child(
-                            div()
-                                .px_3()
-                                .pt_1()
-                                .text_xs()
-                                .truncate()
-                                .text_color(muted)
-                                .child(format!("T3 unavailable · {reason}")),
-                        )
-                    })
-                    .child(list)
-                    .child(
-                        div()
-                            .px_3()
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child(footer),
-                    ),
-            )
-            .into_any_element()
+            },
+            cx,
+        )
     }
 }
 

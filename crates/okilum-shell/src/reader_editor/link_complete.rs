@@ -24,11 +24,14 @@ use super::*;
 use gpui_component::input::projection::SourceStamp;
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, RopeExt as _};
 use okilum_shell_editor::reader_editor::inline_complete as providers;
+#[cfg(test)]
+use okilum_shell_text::inline_completion::MAX_ROWS;
 use okilum_shell_text::inline_completion::{
     apply_metadata, catalog, completion, enrich_bound, is_complete_language, line_query,
     link_query, load_metadata, publish, Enriched, HeadingSource, Index, LinkQuery, MetadataPage,
-    MetadataRevision, Open, PreferredRow, RowIntent, MAX_ROWS,
+    MetadataRevision, Open, PreferredRow, RowIntent,
 };
+use okilum_shell_text::inline_completion_ui as completion_ui;
 use providers::Kind;
 use std::ops::Range;
 
@@ -759,98 +762,15 @@ impl Reader {
         let open = self.pane.editing.as_ref()?.link_complete.open.as_ref()?;
         let state = input.read(cx);
         let caret = state.range_to_bounds(&(open.query.caret..open.query.caret))?;
-        let p = brand::palette(cx);
-        let visible = providers::visible_rows(open.items.len(), open.selected, MAX_ROWS);
-        let rows = open
-            .items
-            .iter()
-            .enumerate()
-            .skip(visible.start)
-            .take(visible.len())
-            .map(|(i, item)| {
-                let selected = i == open.selected;
-                let intent = RowIntent {
-                    query: open.query.clone(),
-                    source: state.source_stamp(),
-                    path: item.path.clone(),
-                    target: item.target.clone(),
-                };
-                h_flex()
-                    .id(("link-complete-row", i))
-                    .debug_selector(move || format!("link-complete-{i}"))
-                    .h(px(28.))
-                    .px_2()
-                    .gap_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |row| row.bg(p.selected))
-                    .hover(move |row| row.bg(p.selected))
-                    .child(
-                        Icon::new(IconName::FileText)
-                            .small()
-                            .text_color(p.text_muted),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(220.))
-                            .text_ellipsis()
-                            .child(item.title.clone()),
-                    )
-                    .when(!item.folder.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .text_color(p.text_muted)
-                                .child(item.folder.replace('/', " › ")),
-                        )
-                    })
-                    .children(item.badge.as_ref().map(|kind| {
-                        let tones = [p.info, p.success, p.warning, p.accent];
-                        let tone =
-                            tones[kind.bytes().fold(0usize, |n, b| n.wrapping_add(b as usize))
-                                % tones.len()];
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .bg(tone.opacity(0.10))
-                            .text_color(tone)
-                            .child(kind.clone())
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.link_complete_accept_row(&intent, window, cx);
-                        }),
-                    )
-            });
-        Some(
-            deferred(
-                anchored()
-                    .position(point(caret.left(), caret.bottom() + px(4.)))
-                    .snap_to_window_with_margin(px(12.))
-                    .child(
-                        v_flex()
-                            .id("link-complete")
-                            .debug_selector(|| "link-complete".into())
-                            .occlude()
-                            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                            .w(px(360.))
-                            .p_1()
-                            .rounded_lg()
-                            .shadow_lg()
-                            .bg(p.surface)
-                            .text_color(p.text)
-                            .text_size(px(13.))
-                            .children(rows),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        Some(completion_ui::render_link_complete(
+            open,
+            state.source_stamp(),
+            caret,
+            Rc::new(cx.listener(|this, intent: &RowIntent, window, cx| {
+                this.link_complete_accept_row(intent, window, cx);
+            })),
+            cx,
+        ))
     }
 }
 
@@ -1260,14 +1180,15 @@ mod tests {
             "[[road|",
             "Enter waits without a newline"
         );
-        assert!(note.reader.read_with(visual, |r, _| r
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .link_complete
-            .accept_pending
-            .is_some()));
+        assert!(note.reader.read_with(visual, |r, _| {
+            r.pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .link_complete
+                .accept_pending
+                .is_some()
+        }));
         release.send(()).unwrap();
         visual.run_until_parked();
         assert_eq!(shown(&note, visual), "[[Archive/Roadmap]]|");

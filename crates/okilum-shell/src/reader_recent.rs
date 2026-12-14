@@ -6,6 +6,7 @@ pub(super) mod gallery;
 use okilum_shell_kit::reader_recent_order::{draft_row, with_history_times};
 use okilum_shell_kit::reader_recent_order::{merge, note_title, outside_history_rows};
 use okilum_shell_kit::reader_recent_order::{outside_row as external_entry, RECENT_GALLERY_LIMIT};
+use okilum_shell_kit::recent_gallery_ui;
 const MRU_LIMIT: usize = 100;
 const HOLD_DELAY: Duration = Duration::from_millis(200);
 
@@ -697,24 +698,45 @@ impl Reader {
         let Some(session) = &self.recent_switcher.gallery else {
             return div().into_any_element();
         };
-        let palette = brand::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(64.))
-            .child(
-                v_flex()
-                    .id("recent-gallery-overlay")
-                    .debug_selector(|| "recent-gallery-overlay".into())
-                    .occlude()
-                    .w(px(800.))
-                    .max_w_full()
-                    .rounded(px(12.))
-                    .shadow_lg()
-                    .bg(palette.surface)
+        let vault_only = self.recent_switcher.gallery_vault_only;
+        recent_gallery_ui::gallery(
+            recent_gallery_ui::Gallery {
+                title: if vault_only {
+                    format!(
+                        "Opened files in {}",
+                        vault_name::shown(&self.vault_root, cx)
+                    )
+                } else {
+                    "Recent (all vaults)".to_owned()
+                },
+                on_all_vaults: vault_only.then(|| {
+                    Rc::new(cx.listener(|this, _, window, cx| {
+                        this.show_recent_gallery(false, window, cx);
+                    })) as recent_gallery_ui::Click
+                }),
+                archived: self
+                    .session_directory
+                    .clone()
+                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty())
+                    .map(|session| {
+                        reader_untitled::archive::menu(
+                            Button::new("recent-archived-drafts").small().ghost(),
+                            session,
+                            &self.recent_switcher.archived_drafts,
+                        )
+                        .into_any_element()
+                    }),
+                mode: self.render_recent_gallery_mode(cx).into_any_element(),
+                on_new_untitled: Rc::new(
+                    cx.listener(|this, _, window, cx| this.new_untitled(window, cx)),
+                ),
+                input: &session.input,
+                loading: self.quick_open.inventory.is_none() && !self.single_file,
+                view: (self.quick_open.inventory.is_some() || self.single_file)
+                    .then(|| session.view.clone().into_any_element()),
+            },
+            |overlay| {
+                overlay
                     .on_mouse_down_out(
                         cx.listener(|this, _, window, cx| this.close_recent_gallery(window, cx)),
                     )
@@ -764,78 +786,9 @@ impl Reader {
                             cx.stop_propagation();
                         }
                     }))
-                    .child(
-                        h_flex()
-                            .p_4()
-                            .pb_0()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .debug_selector(|| "recent-gallery-title".into())
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(if self.recent_switcher.gallery_vault_only {
-                                        format!(
-                                            "Opened files in {}",
-                                            vault_name::shown(&self.vault_root, cx)
-                                        )
-                                    } else {
-                                        "Recent (all vaults)".to_owned()
-                                    }),
-                            )
-                            .when(self.recent_switcher.gallery_vault_only, |row| {
-                                row.child(
-                                    Button::new("recent-gallery-all-vaults")
-                                        .small()
-                                        .ghost()
-                                        .label("All vaults")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.show_recent_gallery(false, window, cx);
-                                        })),
-                                )
-                            })
-                            .when_some(
-                                self.session_directory
-                                    .clone()
-                                    .filter(|_| !self.recent_switcher.archived_drafts.is_empty()),
-                                |row, session| {
-                                    row.child(reader_untitled::archive::menu(
-                                        Button::new("recent-archived-drafts").small().ghost(),
-                                        session,
-                                        &self.recent_switcher.archived_drafts,
-                                    ))
-                                },
-                            )
-                            .child(div().flex_1())
-                            .child(self.render_recent_gallery_mode(cx))
-                            .child(
-                                Button::new("recent-gallery-new-untitled")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .label("New scratch")
-                                    .tooltip_with_action("New scratch", &NewUntitled, None)
-                                    .debug_selector(|| "recent-gallery-new-untitled".into())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_untitled(window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(div().p_4().child(
-                        Input::new(&session.input).prefix(Icon::new(IconName::Search).small()),
-                    ))
-                    .when(
-                        self.quick_open.inventory.is_none() && !self.single_file,
-                        |view| view.child(div().p_4().child("Recent files are loading…")),
-                    )
-                    .when(
-                        self.quick_open.inventory.is_some() || self.single_file,
-                        |view| view.child(session.view.clone()),
-                    ),
-            )
-            .into_any_element()
+            },
+            cx,
+        )
     }
 
     /// Persisted toggle between scaled-down preview cards and a compact list (#3434).

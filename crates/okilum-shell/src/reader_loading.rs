@@ -10,12 +10,7 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 /// How long a history write waits out another window's write before the
 /// failure is shown (#1325); writes take milliseconds.
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
-/// Plain-words description of the network polling fallback (#516). The
-/// bounds are `okilum_core::watch::{MIN,MAX}_POLL_INTERVAL`.
-const NETWORK_POLL_TOOLTIP: &str =
-    "This vault is on a network drive. Okilum checks it for changes \
-     from other devices every 10 seconds to 5 minutes, depending on the drive's speed. \
-     Rescan checks now.";
+use okilum_shell_text::reader_loading_ui as loading_ui;
 
 pub(super) struct SessionRecord {
     pub(super) root: PathBuf,
@@ -640,7 +635,7 @@ fn prepare_first_existing_document(
                                 return Ok((
                                     rel,
                                     prepared_links::PreparedDocument::unavailable(reason),
-                                ))
+                                ));
                             }
                             None => return Err(error),
                         },
@@ -3643,7 +3638,6 @@ impl Reader {
         // docs/design/reader.md §Status text: idle states say nothing; only
         // active loading and failures are visible.
         let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
         let issue_count = self
             .vault
             .unreadable
@@ -3666,7 +3660,44 @@ impl Reader {
         let network_poll_unavailable = self.loading.as_ref().is_some_and(|load| {
             !load.active && load.phase == "Ready" && load.network_poll_unavailable
         });
-        h_flex()
+        let rescan = self
+            .loading
+            .as_ref()
+            .filter(|load| {
+                !load.active
+                    && !load.network_waiting
+                    && (load.network
+                        || load.limited_external_refresh
+                        || load
+                            .warnings
+                            .iter()
+                            .any(|warning| warning.operation.starts_with("watch vault")))
+            })
+            .map(|load| {
+                load.network
+                    && !load
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.operation.starts_with("watch vault"))
+            });
+        let phase = self
+            .loading
+            .as_ref()
+            .filter(|load| {
+                if load.active {
+                    load.show_progress || load.network_waiting
+                } else {
+                    load.phase != "Ready"
+                }
+            })
+            .map(|load| loading_ui::Phase {
+                active: load.active,
+                warm: load.warm,
+                network_waiting: load.network_waiting,
+                phase: load.phase.clone(),
+                replaced_root: load.replaced_root.is_some(),
+            });
+        let view = h_flex()
             .id("reader-loading")
             .flex_shrink(1.)
             .min_w_0()
@@ -3707,164 +3738,34 @@ impl Reader {
                     };
                     view
                 },
-            )
-            .when(issue_count > 0 && !network_waiting, |view| {
-                view.child(
-                    Button::new("reader-unreadable-items")
-                        .ghost()
-                        .small()
-                        .label(if issue_count == 1 {
-                            "1 item unreadable".to_string()
-                        } else {
-                            format!("{issue_count} items unreadable")
-                        })
-                        .tooltip("Show items needing attention")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_unreadable_items(window, cx);
-                        })),
-                )
-            })
-            .when(warning_count > 0 && !network_waiting, |view| {
-                view.child(
-                    Button::new("reader-preparation-warnings")
-                        .ghost()
-                        .small()
-                        .label(format!(
-                            "{warning_count} warning{}",
-                            if warning_count == 1 { "" } else { "s" }
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_unreadable_items(window, cx)
-                        })),
-                )
-            })
-            .when(
-                self.loading.as_ref().is_some_and(|load| {
-                    !load.active
-                        && !load.network_waiting
-                        && (load.network
-                            || load.limited_external_refresh
-                            || load
-                                .warnings
-                                .iter()
-                                .any(|warning| warning.operation.starts_with("watch vault")))
-                }),
-                |view| {
-                    // A network root is polled (#516); remote FUSE and a failed
-                    // watcher registration still depend on Rescan alone.
-                    let polled = self.loading.as_ref().is_some_and(|load| {
-                        load.network
-                            && !load
-                                .warnings
-                                .iter()
-                                .any(|warning| warning.operation.starts_with("watch vault"))
-                    });
-                    let (status, action, tooltip) = if network_poll_unavailable {
-                        (
-                            "Network drive unavailable",
-                            "Retry",
-                            "Showing last loaded content. Retry checks the network drive now.",
-                        )
-                    } else if polled {
-                        ("Periodic refresh", "Rescan", NETWORK_POLL_TOOLTIP)
-                    } else {
-                        (
-                            "Auto-refresh limited",
-                            "Rescan",
-                            "Changes from other devices may need Rescan.",
-                        )
-                    };
-                    view.child(div().text_color(muted).child(status))
-                        .child(
-                            Button::new("rescan-network-vault")
-                                .debug_selector(|| "rescan-network-vault".into())
-                                .small()
-                                .label(action)
-                                .tooltip(tooltip)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.refresh_inventory_with_read(
-                                        okilum_core::Changes::default(),
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                },
-            )
-            .when_some(
-                self.loading.as_ref().filter(|load| {
-                    if load.active {
-                        load.show_progress || load.network_waiting
-                    } else {
-                        load.phase != "Ready"
-                    }
-                }),
-                |view, load| {
-                    view.when(load.active && !load.warm, |view| {
-                        view.child(
-                            gpui_component::spinner::Spinner::new()
-                                .xsmall()
-                                .color(muted),
-                        )
-                    })
-                    .child({
-                        // Error chains can be long; keep Retry and the header
-                        // controls reachable and show the full text on hover.
-                        let failed = !load.active && !load.phase.contains("cancelled");
-                        let phase = if load.network_waiting && load.active {
-                            "Vault location is not responding — showing last loaded content"
-                                .to_string()
-                        } else {
-                            load.phase.clone()
-                        };
-                        div()
-                            .id("reader-loading-phase")
-                            .debug_selector(|| "reader-loading-phase".into())
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_color(if failed { danger } else { muted })
-                            .child(phase.clone())
-                            .tooltip(move |window, cx| {
-                                gpui_component::tooltip::Tooltip::new(phase.clone())
-                                    .build(window, cx)
-                            })
-                    })
-                    .when(load.active && !load.warm, |view| {
-                        view.child(
-                            Button::new("cancel-reader-loading")
-                                .label("Cancel")
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.cancel_loading(cx))),
-                        )
-                    })
-                    .when(
-                        (!load.active && load.phase != "Ready") || load.network_waiting,
-                        |view| {
-                            view.child(
-                                Button::new("retry-reader-loading")
-                                    .label(if load.replaced_root.is_some() {
-                                        "Re-attach folder"
-                                    } else {
-                                        "Retry"
-                                    })
-                                    .small()
-                                    .when(load.replaced_root.is_some(), |button| {
-                                        button.tooltip(
-                                            "The vault folder was re-created at the same path, \
-                                             for example by Sync. Re-attach it to save notes again.",
-                                        )
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.retry_loading(window, cx)
-                                    })),
-                            )
-                        },
-                    )
-                },
-            )
+            );
+        loading_ui::render_loading_status(
+            view,
+            loading_ui::LoadingStatus {
+                issue_count,
+                warning_count,
+                network_waiting,
+                network_poll_unavailable,
+                rescan,
+                phase,
+                on_show_unreadable: Rc::new(cx.listener(|this, _, window, cx| {
+                    this.show_unreadable_items(window, cx);
+                })),
+                on_rescan: Rc::new(cx.listener(|this, _, window, cx| {
+                    this.refresh_inventory_with_read(
+                        okilum_core::Changes::default(),
+                        true,
+                        window,
+                        cx,
+                    );
+                })),
+                on_cancel: Rc::new(cx.listener(|this, _, _, cx| this.cancel_loading(cx))),
+                on_retry: Rc::new(
+                    cx.listener(|this, _, window, cx| this.retry_loading(window, cx)),
+                ),
+            },
+            cx,
+        )
     }
 }
 

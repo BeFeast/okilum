@@ -1,0 +1,178 @@
+//! Reader toolbar loading strip: unreadable items, preparation warnings,
+//! network refresh, the loading phase, Cancel and Retry (epic #3241). The app
+//! crate keeps the Reader state that decides what is shown and the handlers.
+use crate::prelude::*;
+use std::rc::Rc;
+
+/// Plain-words description of the network polling fallback (#516). The
+/// bounds are `okilum_core::watch::{MIN,MAX}_POLL_INTERVAL`.
+const NETWORK_POLL_TOOLTIP: &str =
+    "This vault is on a network drive. Okilum checks it for changes \
+     from other devices every 10 seconds to 5 minutes, depending on the drive's speed. \
+     Rescan checks now.";
+
+pub type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The loading phase line, present only while it should be visible.
+pub struct Phase {
+    pub active: bool,
+    pub warm: bool,
+    pub network_waiting: bool,
+    pub phase: String,
+    pub replaced_root: bool,
+}
+
+pub struct LoadingStatus {
+    pub issue_count: usize,
+    pub warning_count: usize,
+    pub network_waiting: bool,
+    pub network_poll_unavailable: bool,
+    /// `Some(polled)` when the Rescan control is offered.
+    pub rescan: Option<bool>,
+    pub phase: Option<Phase>,
+    pub on_show_unreadable: Click,
+    pub on_rescan: Click,
+    pub on_cancel: Click,
+    pub on_retry: Click,
+}
+
+fn click(on: &Click) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let on = on.clone();
+    move |event, window, cx| on(event, window, cx)
+}
+
+/// docs/design/reader.md §Status text: idle states say nothing; only
+/// active loading and failures are visible.
+pub fn render_loading_status(
+    view: Stateful<Div>,
+    status: LoadingStatus,
+    cx: &App,
+) -> Stateful<Div> {
+    let muted = cx.theme().muted_foreground;
+    let danger = cx.theme().danger;
+    let LoadingStatus {
+        issue_count,
+        warning_count,
+        network_waiting,
+        network_poll_unavailable,
+        rescan,
+        phase,
+        on_show_unreadable,
+        on_rescan,
+        on_cancel,
+        on_retry,
+    } = status;
+    view.when(issue_count > 0 && !network_waiting, |view| {
+        view.child(
+            Button::new("reader-unreadable-items")
+                .ghost()
+                .small()
+                .label(if issue_count == 1 {
+                    "1 item unreadable".to_string()
+                } else {
+                    format!("{issue_count} items unreadable")
+                })
+                .tooltip("Show items needing attention")
+                .on_click(click(&on_show_unreadable)),
+        )
+    })
+    .when(warning_count > 0 && !network_waiting, |view| {
+        view.child(
+            Button::new("reader-preparation-warnings")
+                .ghost()
+                .small()
+                .label(format!(
+                    "{warning_count} warning{}",
+                    if warning_count == 1 { "" } else { "s" }
+                ))
+                .on_click(click(&on_show_unreadable)),
+        )
+    })
+    .when_some(rescan, |view, polled| {
+        // A network root is polled (#516); remote FUSE and a failed
+        // watcher registration still depend on Rescan alone.
+        let (status, action, tooltip) = if network_poll_unavailable {
+            (
+                "Network drive unavailable",
+                "Retry",
+                "Showing last loaded content. Retry checks the network drive now.",
+            )
+        } else if polled {
+            ("Periodic refresh", "Rescan", NETWORK_POLL_TOOLTIP)
+        } else {
+            (
+                "Auto-refresh limited",
+                "Rescan",
+                "Changes from other devices may need Rescan.",
+            )
+        };
+        view.child(div().text_color(muted).child(status)).child(
+            Button::new("rescan-network-vault")
+                .debug_selector(|| "rescan-network-vault".into())
+                .small()
+                .label(action)
+                .tooltip(tooltip)
+                .on_click(click(&on_rescan)),
+        )
+    })
+    .when_some(phase, |view, load| {
+        view.when(load.active && !load.warm, |view| {
+            view.child(
+                gpui_component::spinner::Spinner::new()
+                    .xsmall()
+                    .color(muted),
+            )
+        })
+        .child({
+            // Error chains can be long; keep Retry and the header
+            // controls reachable and show the full text on hover.
+            let failed = !load.active && !load.phase.contains("cancelled");
+            let phase = if load.network_waiting && load.active {
+                "Vault location is not responding — showing last loaded content".to_string()
+            } else {
+                load.phase.clone()
+            };
+            div()
+                .id("reader-loading-phase")
+                .debug_selector(|| "reader-loading-phase".into())
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(if failed { danger } else { muted })
+                .child(phase.clone())
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(phase.clone()).build(window, cx)
+                })
+        })
+        .when(load.active && !load.warm, |view| {
+            view.child(
+                Button::new("cancel-reader-loading")
+                    .label("Cancel")
+                    .small()
+                    .on_click(click(&on_cancel)),
+            )
+        })
+        .when(
+            (!load.active && load.phase != "Ready") || load.network_waiting,
+            |view| {
+                view.child(
+                    Button::new("retry-reader-loading")
+                        .label(if load.replaced_root {
+                            "Re-attach folder"
+                        } else {
+                            "Retry"
+                        })
+                        .small()
+                        .when(load.replaced_root, |button| {
+                            button.tooltip(
+                                "The vault folder was re-created at the same path, \
+                                 for example by Sync. Re-attach it to save notes again.",
+                            )
+                        })
+                        .on_click(click(&on_retry)),
+                )
+            },
+        )
+    })
+}

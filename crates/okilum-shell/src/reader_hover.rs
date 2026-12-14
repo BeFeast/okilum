@@ -1,6 +1,5 @@
 //! A transient, target-bound preview. Hover never changes reading history or focus.
 use super::*;
-use gpui_base::ElementExt as _;
 use okilum_core::document_links;
 #[cfg(test)]
 use okilum_core::document_links::prepared::LinkStatus;
@@ -8,6 +7,7 @@ use okilum_shell_text::reader_hover::command;
 pub(super) use okilum_shell_text::reader_hover::{link_presentation, resolved_target, Target};
 #[cfg(any(unix, windows))]
 pub(super) use okilum_shell_text::reader_hover::{missing_cards, missing_note_target};
+use okilum_shell_text::reader_hover_preview_ui as hover_ui;
 
 #[derive(Default)]
 pub(super) struct HoverPreview {
@@ -399,7 +399,6 @@ impl Reader {
             return None;
         }
         let target = h.target.clone()?;
-        let palette = brand::palette(cx);
         let size = window.viewport_size();
         let width = px(520.).min((size.width - px(24.)).max(px(120.)));
         let height =
@@ -444,109 +443,49 @@ impl Reader {
                 )
                 .into_any_element()
         };
-        let bounds = h.bounds.clone();
-        Some(
-            anchored()
-                .position(h.anchor + point(px(12.), px(18.)))
-                .snap_to_window_with_margin(px(12.))
-                .child(
-                    v_flex()
-                        .id("note-hover-preview")
-                        .debug_selector(|| "note-hover-preview".into())
-                        .occlude()
-                        .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                        .relative()
-                        .child(
-                            canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
-                                .absolute()
-                                .inset_0(),
-                        )
-                        .w(width)
-                        .h(height)
-                        .rounded_lg()
-                        .overflow_hidden()
-                        .bg(palette.surface)
-                        .text_color(palette.text)
-                        .border_1()
-                        .border_color(palette.border)
-                        .shadow_lg()
-                        .on_hover(cx.listener(|this, active, _, cx| {
-                            this.pane.hover_preview.over_preview = *active;
-                            if !active {
-                                this.defer_hover_close(cx);
-                            }
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .id("note-hover-header")
-                                .debug_selector(|| "note-hover-header".into())
-                                .flex_none()
-                                .min_h(px(44.))
-                                .text_sm()
-                                .px_3()
-                                .py_2()
-                                .gap_2()
-                                .border_b_1()
-                                .border_color(palette.border)
-                                .child(
-                                    div()
-                                        .debug_selector(|| "note-hover-title".into())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(title),
-                                )
-                                .when(h.missing, |row| {
-                                    #[cfg(any(unix, windows))]
-                                    let row = {
-                                        let source = h.source.clone().unwrap_or_default();
-                                        row.child(
-                                            Button::new("create-hover-note")
-                                                .debug_selector(|| "create-hover-note".into())
-                                                .label("Create note")
-                                                .small()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.create_missing_note(
-                                                            &source, window, cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                    };
-                                    row
-                                })
-                                .when(!h.missing, |row| {
-                                    row.child(
-                                        Button::new("open-hover-note")
-                                            .debug_selector(|| "open-hover-note".into())
-                                            .label("↗")
-                                            .ghost()
-                                            .small()
-                                            .tooltip("Open note")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.clear_hover(cx);
-                                                if this.quick_open.open {
-                                                    this.close_quick_open(window, cx);
-                                                }
-                                                this.open_note_at(
-                                                    &target.path,
-                                                    None,
-                                                    target.heading.as_deref(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                }),
-                        )
-                        .child(body),
-                )
-                .into_any_element(),
-        )
+        #[cfg(any(unix, windows))]
+        let create = h.missing.then(|| {
+            let source = h.source.clone().unwrap_or_default();
+            Button::new("create-hover-note")
+                .debug_selector(|| "create-hover-note".into())
+                .label("Create note")
+                .small()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.create_missing_note(&source, window, cx);
+                }))
+                .into_any_element()
+        });
+        #[cfg(not(any(unix, windows)))]
+        let create = None;
+        let on_open: Option<hover_ui::Click> = (!h.missing).then(|| {
+            Rc::new(cx.listener(move |this, _, window, cx| {
+                this.clear_hover(cx);
+                if this.quick_open.open {
+                    this.close_quick_open(window, cx);
+                }
+                this.open_note_at(&target.path, None, target.heading.as_deref(), window, cx);
+            })) as hover_ui::Click
+        });
+        Some(hover_ui::render_hover_preview(
+            hover_ui::HoverPreviewProps {
+                anchor: h.anchor,
+                width,
+                height,
+                bounds: h.bounds.clone(),
+                title,
+                missing: h.missing,
+                create,
+                on_open,
+                on_hover: Rc::new(cx.listener(|this, active: &bool, _, cx| {
+                    this.pane.hover_preview.over_preview = *active;
+                    if !active {
+                        this.defer_hover_close(cx);
+                    }
+                })),
+                body,
+            },
+            cx,
+        ))
     }
 }
 

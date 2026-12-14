@@ -1,9 +1,7 @@
 //! Explicit, lazily opened user settings. No vault scans or startup reads.
 use super::*;
 use gpui_component::{
-    button::ButtonGroup,
     color_picker::{ColorPickerEvent, ColorPickerState},
-    switch::Switch,
     WindowExt,
 };
 use okilum_core::log::source_link;
@@ -268,6 +266,7 @@ use okilum_shell_kit::reader_settings::{
 };
 use okilum_shell_kit::reader_settings::{Section, INBOX_HELP};
 use okilum_shell_kit::reader_settings_ui as ui;
+use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
 pub(super) use okilum_shell_kit::settings_row::setting_row;
 struct Settings {
     caption: caption::Caption,
@@ -1087,194 +1086,70 @@ impl Settings {
                 )
             }
             Section::Updates => {
-                let content =
-                    content.child(div().text_sm().text_color(p.text_muted).child(format!(
-                        "Version {}{} · Build {} · Channel: {}",
-                        env!("OKILUM_RELEASE_VERSION"),
-                        crate::version_info::package_part(),
-                        env!("OKILUM_BUILD_VERSION"),
-                        match self.preview_channel() {
-                            Some(true) => "Beta",
-                            Some(false) => "Stable",
-                            None => updater::channel(),
+                let version_line = format!(
+                    "Version {}{} · Build {} · Channel: {}",
+                    env!("OKILUM_RELEASE_VERSION"),
+                    crate::version_info::package_part(),
+                    env!("OKILUM_BUILD_VERSION"),
+                    match self.preview_channel() {
+                        Some(true) => "Beta",
+                        Some(false) => "Stable",
+                        None => updater::channel(),
+                    }
+                );
+                let controls =
+                    (self.preview_channel().is_some() || updater::available()).then(|| {
+                        let beta = self.preview_channel().or_else(|| match updater::channel() {
+                            "Beta" => Some(true),
+                            "Stable" => Some(false),
+                            _ => None,
+                        });
+                        updates_ui::UpdateControls {
+                            beta,
+                            in_flight: updater::status::in_flight(),
+                            action_label: updater::action_label(),
+                            on_channel: Rc::new(cx.listener(|this, value: &bool, _, cx| {
+                                this.select_update_channel(*value, cx);
+                            })),
+                            on_check: Rc::new(cx.listener(|this, _, _, cx| {
+                                if this.preview_channel().is_none() {
+                                    updater::activate(cx);
+                                } else {
+                                    this.preview_check(cx);
+                                }
+                            })),
+                            modes: updater::Mode::ALL
+                                .map(|mode| updates_ui::ModeChoice {
+                                    key: format!("{mode:?}"),
+                                    label: mode.label(),
+                                    selected: updater::mode() == mode,
+                                    on_select: Rc::new(move |cx| updater::set_mode(mode, cx)),
+                                })
+                                .into(),
+                            // The Fallback DNS row exists only on Linux; other
+                            // targets never read the preference.
+                            fallback_dns: cfg!(target_os = "linux")
+                                && updater::fallback_dns_enabled(),
+                            on_fallback_dns: Rc::new(|value, cx| {
+                                updater::set_fallback_dns_enabled(value, cx)
+                            }),
+                            status_row: update_status_row("settings", cx),
                         }
-                    )));
-                if self.preview_channel().is_some() || updater::available() {
-                    let beta = self.preview_channel().or_else(|| match updater::channel() {
-                        "Beta" => Some(true),
-                        "Stable" => Some(false),
-                        _ => None,
                     });
-                    content
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    ButtonGroup::new("settings-update-channel")
-                                        .flex_none()
-                                        .children(
-                                            [
-                                                (
-                                                    "settings-stable",
-                                                    "Stable",
-                                                    false,
-                                                    "icons/channel-stable.svg",
-                                                ),
-                                                (
-                                                    "settings-beta",
-                                                    "Beta",
-                                                    true,
-                                                    "icons/channel-beta.svg",
-                                                ),
-                                            ]
-                                            .map(
-                                                |(id, label, value, icon)| {
-                                                    let selected = beta == Some(value);
-                                                    Button::new(id)
-                                                        .ghost()
-                                                        .debug_selector(move || id.into())
-                                                        .label(label)
-                                                        .icon(Icon::default().path(icon))
-                                                        .selected(selected)
-                                                        .disabled(updater::status::in_flight())
-                                                        .when(selected, |button| button.primary())
-                                                        .tooltip(if value {
-                                                            "Beta: preview new features and fixes"
-                                                        } else {
-                                                            "Stable: receive approved releases"
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.select_update_channel(
-                                                                    value, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("settings-check-updates")
-                                        .debug_selector(|| "settings-check-updates".into())
-                                        .flex_none()
-                                        .icon(IconName::RotateCw)
-                                        .ghost()
-                                        .accessibility_label(updater::action_label())
-                                        .tooltip(updater::action_label())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.preview_channel().is_none() {
-                                                updater::activate(cx);
-                                            } else {
-                                                this.preview_check(cx);
-                                            }
-                                        })),
-                                ),
-                        )
-                        .child(v_flex().gap_2().children(updater::Mode::ALL.map(|mode| {
-                            Button::new(SharedString::from(format!("settings-update-mode-{mode:?}")))
-                                .debug_selector(move || format!("settings-update-mode-{mode:?}"))
-                                .ghost()
-                                .label(mode.label())
-                                .selected(updater::mode() == mode)
-                                .on_click(move |_, _, cx| updater::set_mode(mode, cx))
-                        })))
-                        .child(div().text_sm().text_color(p.text_muted).child(if cfg!(target_os = "macos") {
-                            "Downloaded updates install when you quit Okilum. Restart now is available if you want the update immediately."
-                        } else {
-                            "Downloaded updates are installed only when you choose Restart now."
-                        }))
-                        .when(cfg!(target_os = "linux"), |content| {
-                            content.child(setting_row(
-                                "Fallback DNS for updates",
-                                "Use DNS-over-HTTPS (Cloudflare 1.1.1.1 / Google dns.google) if the system resolver cannot resolve updates.befeast.com.",
-                                div()
-                                    .debug_selector(|| "settings-update-fallback-dns-control".into())
-                                    .child(
-                                        Switch::new("settings-update-fallback-dns")
-                                            .accessibility_label("Fallback DNS for updates")
-                                            .checked(updater::fallback_dns_enabled())
-                                            .on_click(|value, _, cx| {
-                                                updater::set_fallback_dns_enabled(*value, cx)
-                                            }),
-                                    ),
-                                cx,
-                            ))
-                        })
-                        .children(update_status_row("settings", cx))
-                        .child(div().text_sm().text_color(p.text_muted).child(match beta {
-                            Some(true) => "Beta selected — preview new features and fixes.",
-                            Some(false) => "Stable selected — receive approved releases.",
-                            None => "Connect and check for updates to determine the channel, or choose one above.",
-                        }))
-                        .into_any_element()
-                } else {
-                    let _ = window;
-                    let repair = updater::repair_needed();
-                    let message = if repair.is_some() {
-                        "Updates are paused: Okilum's update helper needs repair. Every recovery file was kept and Okilum retries automatically. Choose Retry now, or reinstall Okilum from Releases if this persists."
-                    } else if cfg!(target_os = "linux") {
-                        "Updates are managed by your system package manager."
-                    } else if cfg!(target_os = "windows") {
-                        "Download a new Windows ZIP from Releases to update."
-                    } else {
-                        "Automatic updates are available in the installed release build."
-                    };
-                    content
-                        .child(message)
-                        .when_some(repair.clone(), |content, detail| {
-                            content.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!("Diagnostic: {detail}")),
-                            )
-                        })
-                        .child(
-                            h_flex().flex_wrap().gap_2()
-                                .when(repair.is_some(), |row| {
-                                    row.child(
-                                        Button::new("settings-repair-updates")
-                                            .debug_selector(|| "settings-repair-updates".into())
-                                            .flex_none()
-                                            .icon(IconName::RotateCw)
-                                            .label("Retry now")
-                                            .ghost()
-                                            .tooltip("Retry repairing the update helper")
-                                            .on_click(|_, _, cx| {
-                                                updater::retry_repair();
-                                                cx.refresh_windows();
-                                            }),
-                                    )
-                                })
-                                .when(cfg!(target_os = "linux"), |row| {
-                                    row.child(
-                                        Button::new("settings-linux-channels")
-                                            .flex_none()
-                                            .icon(IconName::Settings2)
-                                            .ghost()
-                                            .accessibility_label("Repository setup")
-                                            .tooltip("Configure the Stable or Beta package repository")
-                                            .on_click(|_, _, cx| {
-                                                cx.open_url("https://github.com/BeFeast/okilum/blob/main/docs/linux-releases.md")
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new("settings-releases")
-                                        .flex_none()
-                                        .icon(IconName::ExternalLink)
-                                        .ghost()
-                                        .accessibility_label("Release notes")
-                                        .tooltip("Release notes")
-                                        .on_click(|_, _, cx| {
-                                            cx.open_url("https://git.oklabs.uk/BeFeast/okilum/releases")
-                                        }),
-                                ),
-                        )
-                        .into_any_element()
-                }
+                let repair = controls.is_none().then(updater::repair_needed).flatten();
+                updates_ui::updates_section(
+                    content,
+                    updates_ui::UpdatesSection {
+                        version_line,
+                        controls,
+                        repair,
+                        on_retry_repair: Rc::new(|cx| {
+                            updater::retry_repair();
+                            cx.refresh_windows();
+                        }),
+                    },
+                    cx,
+                )
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Section::Sync => div()
@@ -1600,108 +1475,27 @@ pub(crate) fn render_update_status(
         std::time::SystemTime::now(),
     )?;
     let progress = updater::status::progress(&status);
-    let p = brand::palette(cx);
     let available = matches!(status, updater::status::CheckStatus::Available(_));
     let retry = updater::status::can_retry(&status);
-    Some(
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .child(
-                div()
-                    .debug_selector(move || format!("{id}-update-status"))
-                    .min_w_0()
-                    .max_w_full()
-                    .whitespace_normal()
-                    .text_size(px(13.))
-                    .text_color(p.text)
-                    .child(line),
-            )
-            .when_some(progress, |row, progress| {
-                row.child(
-                    gpui_base::Progress::new(SharedString::from(format!("{id}-update-progress")))
-                        .debug_selector(move || format!("{id}-update-progress"))
-                        .accessibility_label("Update progress")
-                        .value(f32::from(progress.percent.unwrap_or(0)))
-                        .indeterminate(progress.percent.is_none())
-                        .w(px(200.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(p.surface_raised)
-                        .child(if let Some(percent) = progress.percent {
-                            div()
-                                .h_full()
-                                .w(gpui::relative(f32::from(percent) / 100.))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .into_any_element()
-                        } else {
-                            let fill = div().size_full().rounded_full().bg(p.accent);
-                            if cx.reduce_motion() {
-                                fill.opacity(0.45).into_any_element()
-                            } else {
-                                fill.with_animation(
-                                    SharedString::from(format!("{id}-update-indeterminate")),
-                                    Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                                    |fill, t| fill.opacity(0.25 + 0.5 * (1. - (2. * t - 1.).abs())),
-                                )
-                                .into_any_element()
-                            }
-                        }),
-                )
-                .when(progress.restart, |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("{id}-restart-update")))
-                            .debug_selector(move || format!("{id}-restart-update"))
-                            .small()
-                            .label("Restart now")
-                            .on_click(move |_, _, cx| restart(cx)),
-                    )
-                })
-            })
-            .when(
-                matches!(status, updater::status::CheckStatus::Downloading(_))
-                    || updater::can_cancel_update(),
-                |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("{id}-cancel-update")))
-                            .debug_selector(move || format!("{id}-cancel-update"))
-                            .ghost()
-                            .small()
-                            .label("Cancel update")
-                            .on_click(|_, _, _| updater::cancel_update()),
-                    )
-                },
-            )
-            .when(retry, |row| {
-                row.child(
-                    Button::new(SharedString::from(format!("{id}-retry-update")))
-                        .debug_selector(move || format!("{id}-retry-update"))
-                        .ghost()
-                        .small()
-                        .label("Retry")
-                        .on_click(|_, _, cx| {
-                            updater::check();
-                            cx.refresh_windows();
-                        }),
-                )
-            })
-            .when(available, |row| {
-                row.child(
-                    Button::new(SharedString::from(format!("{id}-install-update")))
-                        .ghost()
-                        .small()
-                        .debug_selector(move || format!("{id}-install-update"))
-                        .label("Download update")
-                        .on_click(|_, _, _| updater::install_update()),
-                )
-            })
-            .into_any_element(),
-    )
+    Some(updates_ui::update_status(
+        id,
+        updates_ui::UpdateStatus {
+            line,
+            progress: progress.map(|progress| (progress.percent, progress.restart)),
+            cancel: matches!(status, updater::status::CheckStatus::Downloading(_))
+                || updater::can_cancel_update(),
+            retry,
+            available,
+            on_restart: restart,
+            on_cancel: std::rc::Rc::new(|_| updater::cancel_update()),
+            on_retry: std::rc::Rc::new(|cx| {
+                updater::check();
+                cx.refresh_windows();
+            }),
+            on_install: std::rc::Rc::new(|_| updater::install_update()),
+        },
+        cx,
+    ))
 }
 
 #[cfg(test)]
