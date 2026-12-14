@@ -215,19 +215,27 @@ file_identity_sh() {
     done
     printf '%s %s %s %s\n' "$1" "$2" "$_fi_ns" "$6"
 }
-extract_json_sha256_sh() {
-    _ej_raw=$(tr -d '\n\r\t ' < "$1" 2>/dev/null) || return 1
-    case $_ej_raw in
-        *'"sha256":"'*) ;;
-        *) return 1 ;;
-    esac
-    _ej_after=${_ej_raw#*'"sha256":"'}
-    case $_ej_after in
-        *'"sha256":"'*) return 1 ;;
-    esac
-    _ej_val=${_ej_after%%'"'*}
-    is_hex64 "$_ej_val" || return 1
-    printf '%s\n' "$_ej_val"
+verify_expected_json_sh() {
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+for k in ("platform", "channel", "version", "source", "filename", "sha256", "key", "fingerprint", "provenance_sha256"):
+    if not isinstance(data.get(k), str):
+        sys.exit(1)
+for k in ("schema", "build", "size"):
+    v = data.get(k)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        sys.exit(1)
+if data["sha256"] != sys.argv[2]:
+    sys.exit(1)
+PY
 }
 clear_incoming_build_record_sh() {
     test "${1##*/}" = Okilum.AppImage || return 0
@@ -740,8 +748,7 @@ if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
 fi
 if test -e "$best_stage/expected.json" || test -L "$best_stage/expected.json"; then
     if ! is_owned_regular_file "$best_stage/expected.json" ||
-        ! _json_sha=$(extract_json_sha256_sh "$best_stage/expected.json") ||
-        test "$_json_sha" != "$_exp_sha"; then
+        ! verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha"; then
         release_locks
         printf '%s\n' "Completed update metadata receipt is unsafe or conflicts with checksum receipt" >&2
         exit 1
@@ -1339,7 +1346,7 @@ fn read_sha256_file(path: &Path) -> Result<Option<String>> {
                 meta.is_file()
                     && meta.nlink() == 1
                     && meta.uid() == unsafe { libc::geteuid() }
-                    && meta.mode() & 0o777 == 0o600,
+                    && meta.mode() & 0o7777 == 0o600,
                 "Refusing unsafe checksum file: {}",
                 path.display()
             );
@@ -3171,21 +3178,43 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         );
         fs::remove_file(stage.join("expected.json")).unwrap();
 
-        // 1c. Non-0600 digest file must fail closed in Rust (parity with launcher).
-        fs::set_permissions(
-            stage.join("expected-sha256"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        assert!(
-            restore_previous_update(&image).is_err(),
-            "Rust must require exact 0600 mode on digest receipts"
-        );
+        // 1c. Non-0600 digest file (including special mode bits like sticky 0o1600)
+        // must fail closed in Rust (parity with launcher).
+        for bad_mode in [0o700, 0o1600] {
+            fs::set_permissions(
+                stage.join("expected-sha256"),
+                fs::Permissions::from_mode(bad_mode),
+            )
+            .unwrap();
+            assert!(
+                restore_previous_update(&image).is_err(),
+                "Rust must require exact 0600 mode on digest receipts (mode={bad_mode:o})"
+            );
+        }
         fs::set_permissions(
             stage.join("expected-sha256"),
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
+
+        // 1d. Incomplete or malformed expected.json must fail closed identically in
+        // BOTH Rust and launcher.
+        for bad_json in [
+            format!(r#"{{"sha256":"{v2_sha}"}}"#),
+            format!(r#"{{"sha256":"{v2_sha}", broken"#),
+        ] {
+            fs::write(stage.join("expected.json"), bad_json.as_bytes()).unwrap();
+            assert!(
+                restore_previous_update(&image).is_err(),
+                "Rust must reject incomplete/malformed expected.json: {bad_json}"
+            );
+            let out = Command::new(&launcher).arg(RESTORE_FLAG).output().unwrap();
+            assert!(
+                !out.status.success(),
+                "launcher must reject incomplete/malformed expected.json: {bad_json}"
+            );
+        }
+        fs::remove_file(stage.join("expected.json")).unwrap();
 
         // 2 & 5. Backup with drifted inode (same bytes matching previous-sha256,
         // different inode from stale previous-build-record): launcher must still

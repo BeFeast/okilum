@@ -190,6 +190,15 @@ fn verified_running_matches(image: &Path, build: u64, current: &fs::Metadata) ->
         })
 }
 
+fn running_identity_verified(image: &Path, build: u64, current: &fs::Metadata) -> bool {
+    let current_identity = identity(current);
+    verified_running_matches(image, build, current)
+        || read_build_record(&incoming_build_record(image), &current_identity) == Some(build)
+        || fs::metadata("/proc/self/exe")
+            .ok()
+            .is_some_and(|exe| same_file(&exe, current))
+}
+
 /// Record the build now running from `running` when it is our managed image
 /// (an applied update, or an ordinary managed launch). Anything else is ignored.
 /// Acquires the install and update locks and only writes when the current inode
@@ -211,14 +220,7 @@ pub fn record_running(home: &Path, running: &Path, build: u64) -> Result<()> {
     };
     let current = regular(&image)?;
     owned(&image)?;
-    let current_identity = identity(&current);
-    let matches_verified = verified_running_matches(&image, build, &current);
-    let matches_incoming =
-        read_build_record(&incoming_build_record(&image), &current_identity) == Some(build);
-    let matches_self_exe = fs::metadata("/proc/self/exe")
-        .ok()
-        .is_some_and(|exe| same_file(&exe, &current));
-    if !matches_verified && !matches_incoming && !matches_self_exe {
+    if !running_identity_verified(&image, build, &current) {
         return Ok(());
     }
     if committed_build(&image) != Some(build)
@@ -358,6 +360,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
                         if regular(&image).is_ok_and(|current| {
                             same_file(&current, &metadata)
                                 && identity(&current) == identity(&metadata)
+                                && running_identity_verified(&image, build, &current)
                         }) {
                             let _ = write_build(&image, build, &image);
                         }
@@ -437,6 +440,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         None
     };
     let mut preserve_installed = false;
+    let adopting_unowned = running_managed && missing(&marker(&image));
     if image.symlink_metadata().is_ok() {
         regular(&image)?;
         // Running a manually downloaded image at the final path is an explicit
@@ -503,11 +507,14 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     if replace {
         write_build(&image, build, &image)?;
     } else if record_managed {
-        let same_as_launch = migrated.is_some()
+        let verified_managed = adopting_unowned
+            || migrated.is_some()
             || regular(&image).is_ok_and(|current| {
-                same_file(&current, &metadata) && identity(&current) == identity(&metadata)
+                same_file(&current, &metadata)
+                    && identity(&current) == identity(&metadata)
+                    && running_identity_verified(&image, build, &current)
             });
-        if same_as_launch {
+        if verified_managed {
             write_build(&image, build, &image)?;
         }
     }
@@ -1437,6 +1444,7 @@ mod tests {
                 fs::remove_file(&old).unwrap();
                 executable(&image, b"previous");
                 fs::write(marker(&image), OWNER).unwrap();
+                write_build(&image, 10, &image).unwrap();
                 (&image, 10)
             }
             "foreign-link" => {
@@ -1707,6 +1715,46 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             recorded_build(&image),
             None,
             "stale record_running must not stamp build 7600 onto an unrecorded replacement inode"
+        );
+    }
+
+    #[test]
+    fn managed_install_does_not_stamp_stale_build_onto_already_replaced_image() {
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // Replace managed image BEFORE install() enters (unrecorded replacement inode).
+        let unrecorded = home.path().join(".local/share/okilum/tmp-replaced");
+        executable(&unrecorded, b"manual-unrecorded");
+        fs::rename(&unrecorded, &image).unwrap();
+        assert_eq!(recorded_build(&image), None);
+
+        // Stale managed process calling install(home, &image, 7600) must NOT stamp
+        // its old build onto the already-replaced unrecorded inode.
+        assert_eq!(install(home.path(), &image, 7600).unwrap(), image);
+        assert_eq!(
+            recorded_build(&image),
+            None,
+            "running_managed install must not stamp stale build onto an already-replaced image"
+        );
+
+        // Same check on the external_launcher early-return route.
+        let applications = home.path().join(".local/share/applications");
+        fs::create_dir_all(&applications).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Okilum\nExec=env DESKTOPINTEGRATION=1 '{}' %u\nTryExec={}\nX-AppImage-Name=Okilum\n",
+            image.display(),
+            image.display()
+        );
+        fs::write(applications.join("gearlever_okilum.desktop"), &entry).unwrap();
+        assert_eq!(install(home.path(), &image, 7600).unwrap(), image);
+        assert_eq!(
+            recorded_build(&image),
+            None,
+            "external_launcher install must not stamp stale build onto an already-replaced image"
         );
     }
 }
