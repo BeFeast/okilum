@@ -1,0 +1,298 @@
+"""Forgejo beta prerelease pruning after `release.py publish`, and promotion of a pruned build."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release
+
+SPARKLE = release.release_notes.SPARKLE
+SOURCE = '1' * 40
+
+
+def appcast(*items):
+    """items: (build, channel), newest first, as the real feed orders them."""
+    body = ''.join(f'<item><title>Okilum 0.1.{build}</title><sparkle:version>{build}</sparkle:version>'
+                   f'<sparkle:channel>{channel}</sparkle:channel>'
+                   f'<okilum:source>{SOURCE}</okilum:source></item>' for build, channel in items)
+    return (f'<?xml version="1.0" encoding="utf-8"?><rss xmlns:sparkle="{SPARKLE.strip("{}")}" '
+            f'xmlns:okilum="{release.release_notes.OKILUM.strip("{}")}" version="2.0">'
+            f'<channel><title>Okilum updates</title>{body}</channel></rss>').encode()
+
+
+def beta(build, prerelease=True, **extra):
+    return dict({'id': 100_000 + build, 'tag_name': f'macos-stable-{build}', 'prerelease': prerelease,
+                 'draft': False, 'assets': []}, **extra)
+
+
+class FakeForgejo:
+    """Forgejo releases API: paginated list, release DELETE, tag lookup, PATCH."""
+
+    def __init__(self, releases, page_cap=50, fail=None):
+        self.releases = list(releases)
+        self.page_cap = page_cap
+        self.fail = fail or {}
+        self.log = []
+
+    def call(self, method, path, body=None, content_type='application/json', raw=False):
+        self.log.append((method, path))
+        if '/tags' in path and not path.startswith('/releases/tags/'):
+            raise AssertionError(f'git tag API must never be called: {method} {path}')
+        failure = self.fail.get((method, path.split('?')[0]))
+        if failure is not None:
+            raise failure
+        if method == 'GET' and path.startswith('/releases?'):
+            query = urllib.parse.parse_qs(path.split('?', 1)[1])
+            page, limit = int(query['page'][0]), min(int(query['limit'][0]), self.page_cap)
+            # Forgejo returns newest first by creation, not by build number.
+            return self.releases[(page - 1) * limit:page * limit]
+        if method == 'DELETE' and path.startswith('/releases/') and '/assets/' not in path:
+            ident = int(path.rsplit('/', 1)[1])
+            self.releases = [r for r in self.releases if r['id'] != ident]
+            return None
+        if method == 'PATCH':
+            ident = int(path.rsplit('/', 1)[1])
+            next(r for r in self.releases if r['id'] == ident).update(body)
+            return None
+        raise AssertionError((method, path))
+
+    def release(self, tag):
+        return next((r for r in self.releases if r['tag_name'] == tag), None)
+
+    def upload(self, release, name, data):
+        release['assets'].append({'id': len(self.log), 'name': name, 'data': data})
+
+    def download(self, tag, name):
+        return next(a['data'] for a in self.release(tag)['assets'] if a['name'] == name)
+
+    def tags(self):
+        return sorted(r['tag_name'] for r in self.releases)
+
+
+class FakeR2:
+    def __init__(self, objects=None, fail=None):
+        self.objects = dict(objects or {})
+        self.fail = fail
+
+    def call(self, method, key, data=b'', content_type=None, cache=None):
+        if self.fail is not None:
+            raise self.fail
+        if method != 'GET':
+            raise AssertionError(method)
+        return self.objects.get(key)
+
+    def put(self, key, data, content_type, cache=None):
+        self.objects[key] = data
+
+
+def prune(forgejo, r2, current, **kwargs):
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+        deleted = release.prune_releases(forgejo, r2, 'okilum', current, **kwargs)
+    return deleted, stderr.getvalue()
+
+
+def builds(tags):
+    return sorted(int(tag.rsplit('-', 1)[1]) for tag in tags if release.BUILD_TAG.fullmatch(tag))
+
+
+class PlanTests(unittest.TestCase):
+    def test_order_is_numeric_not_string(self):
+        # As strings, '9999' > '10010' and '998' > '10000'; numerically they are the oldest.
+        releases = [beta(b) for b in (998, 9999, 10000, 10005, 10010)]
+        doomed, kept = release.plan_prune(releases, current=10010, stable=10010, keep=3)
+        self.assertEqual(sorted(r['tag_name'] for r in doomed), ['macos-stable-998', 'macos-stable-9999'])
+        self.assertEqual(kept, {10000, 10005, 10010})
+
+    def test_current_and_builds_from_stable_up_are_kept_beyond_the_limit(self):
+        releases = [beta(b) for b in range(100, 140)]
+        doomed, kept = release.plan_prune(releases, current=101, stable=105, keep=30)
+        self.assertEqual(kept, {101} | set(range(105, 140)))
+        self.assertEqual(sorted(int(r['tag_name'][13:]) for r in doomed), [100, 102, 103, 104])
+
+    def test_only_published_numeric_prereleases_are_candidates(self):
+        releases = [beta(b) for b in range(1, 6)] + [
+            beta(0, prerelease=False),                           # promoted Stable
+            {'id': 1, 'tag_name': 'macos-stable', 'prerelease': False},   # feed release
+            {'id': 2, 'tag_name': 'macos-stable', 'prerelease': True},
+            {'id': 3, 'tag_name': 'macos-stable-12-rc', 'prerelease': True},
+            {'id': 4, 'tag_name': 'v0.1.3', 'prerelease': True},
+            {'id': 5, 'tag_name': 'windows-stable-1', 'prerelease': True},
+            beta(-1, draft=True) | {'tag_name': 'macos-stable-7'},  # drafts are left alone
+        ]
+        doomed, _ = release.plan_prune(releases, current=5, stable=5, keep=1)
+        self.assertEqual(sorted(r['tag_name'] for r in doomed),
+                         ['macos-stable-1', 'macos-stable-2', 'macos-stable-3', 'macos-stable-4'])
+
+
+class PruneTests(unittest.TestCase):
+    def setUp(self):
+        # 120 betas over three pages, 9 promoted Stables, the feed release and unrelated tags,
+        # in Forgejo's creation order (newest first).
+        self.unrelated = [{'id': 1, 'tag_name': 'macos-stable', 'prerelease': False, 'draft': False},
+                          {'id': 2, 'tag_name': 'okilum-pdf-v1.2.0', 'prerelease': True, 'draft': False},
+                          {'id': 3, 'tag_name': 'linux-beta', 'prerelease': True, 'draft': False}]
+        self.promoted = [beta(b, prerelease=False) for b in range(1000, 1090, 10)]
+        betas = [beta(b) for b in range(1000, 1120) if b % 10]
+        self.forgejo = FakeForgejo(sorted(betas + self.promoted, key=lambda r: -r['id']) + self.unrelated)
+        self.r2 = FakeR2({'okilum/appcast.xml': appcast((1119, 'beta'), (1050, 'stable'), (1040, 'stable'))})
+
+    def test_keeps_newest_thirty_promoted_stables_and_unrelated_tags(self):
+        self.r2.objects['okilum/appcast.xml'] = appcast((1119, 'beta'), (1100, 'stable'))
+        deleted, _ = prune(self.forgejo, self.r2, 1119)
+        tags = self.forgejo.tags()
+        kept_betas = [b for b in builds(tags) if b % 10]
+        self.assertEqual(len(kept_betas), 30)
+        self.assertEqual(min(kept_betas), max(b for b in range(1000, 1120) if b % 10) - 32)
+        for entry in self.promoted + self.unrelated:
+            self.assertIn(entry['tag_name'], tags)
+        self.assertEqual(len(deleted), 108 - 30)
+        # Three full pages plus the empty one ended the listing.
+        self.assertEqual([p for m, p in self.forgejo.log if m == 'GET'],
+                         [f'/releases?page={n}&limit=50' for n in (1, 2, 3, 4)])
+        self.assertTrue(all(m in ('GET', 'DELETE') for m, _ in self.forgejo.log))
+
+    def test_current_build_and_builds_newer_than_stable_are_kept(self):
+        self.forgejo.releases.append(beta(990))
+        deleted, warning = prune(self.forgejo, self.r2, 990)
+        kept = builds(self.forgejo.tags())
+        self.assertIn(990, kept)
+        self.assertTrue(all(b in kept for b in range(1050, 1120) if b % 10 or b <= 1080))
+        self.assertTrue(all(b not in kept for b in range(1001, 1050) if b % 10))
+        self.assertIn('more than 30', warning)
+        self.assertEqual(len(deleted), 45)
+
+    def test_no_stable_in_the_feed_prunes_nothing(self):
+        self.r2.objects['okilum/appcast.xml'] = appcast((1119, 'beta'))
+        before = self.forgejo.tags()
+        deleted, warning = prune(self.forgejo, self.r2, 1119)
+        self.assertEqual((deleted, self.forgejo.tags()), ([], before))
+        self.assertIn('no Stable build', warning)
+        self.assertEqual(self.forgejo.log, [])
+
+    def test_dry_run_lists_without_deleting(self):
+        before = self.forgejo.tags()
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            deleted = release.prune_releases(self.forgejo, self.r2, 'okilum', 1119, dry_run=True)
+        self.assertEqual(self.forgejo.tags(), before)
+        self.assertTrue(deleted)
+        self.assertNotIn('DELETE', [m for m, _ in self.forgejo.log])
+        self.assertIn('Would delete Forgejo release macos-stable-1001', stdout.getvalue())
+
+    def test_errors_are_swallowed(self):
+        failures = {
+            'listing': (self.forgejo, {('GET', '/releases'): OSError('connection reset')}),
+            'delete exits': (self.forgejo, {('DELETE', '/releases/101001'): SystemExit('DELETE: 500')}),
+        }
+        for name, (forgejo, fail) in failures.items():
+            with self.subTest(name):
+                forgejo.fail, forgejo.log = fail, []
+                _, warning = prune(forgejo, self.r2, 1119)
+                self.assertIn('pruning Forgejo releases stopped', warning)
+        with self.subTest('R2 unreachable'):
+            _, warning = prune(self.forgejo, FakeR2(fail=SystemExit('R2 GET: 503')), 1119)
+            self.assertIn('R2 GET: 503', warning)
+        with self.subTest('unreadable appcast'):
+            _, warning = prune(self.forgejo, FakeR2({'okilum/appcast.xml': b'<rss'}), 1119)
+            self.assertIn('pruning Forgejo releases stopped', warning)
+
+
+class PublishTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / 'Okilum.zip').write_bytes(b'zip')
+        notes = self.root / 'notes.json'
+        notes.write_text(json.dumps(dict(build=2000, source=SOURCE, platform='macos', channel='beta',
+                                         previous_build=1999, previous_source='0' * 40, items=[])))
+        environ = patch.dict(os.environ, {'OKILUM_RELEASE_NOTES': str(notes)})
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop(release.PRUNE_DRY_RUN_ENV, None)
+        self.r2 = FakeR2({'okilum/appcast.xml': appcast(*[(b, 'beta') for b in range(1999, 1949, -1)],
+                                                         (1949, 'stable'))})
+
+    def args(self, **extra):
+        return types.SimpleNamespace(app='okilum', archive=str(self.root / 'Okilum.zip'), dmg=None,
+                                     build=2000, short_version='0.1.2000', source=SOURCE, tree='2' * 40,
+                                     signature='sig', channel='beta', **extra)
+
+    def publish(self, forgejo, args):
+        forgejo.call_real = forgejo.call
+
+        def call(method, path, body=None, content_type='application/json', raw=False):
+            if method == 'POST' and path == '/releases':
+                created = beta(int(body['tag_name'].rsplit('-', 1)[1]), prerelease=body['prerelease'])
+                created.update(target_commitish=body['target_commitish'], body=body['body'])
+                forgejo.releases.insert(0, created)
+                return created
+            return forgejo.call_real(method, path, body, content_type, raw)
+
+        forgejo.call = call
+        with patch.object(release, 'Forgejo', return_value=forgejo), \
+                patch.object(release, 'R2', return_value=self.r2), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            release.publish(args)
+
+    def test_publish_prunes_after_success(self):
+        forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
+        self.publish(forgejo, self.args())
+        kept = builds(forgejo.tags())
+        self.assertEqual(kept, list(range(1949, 2001)))  # 2000 + everything from Stable 1949 up
+        self.assertIn('okilum/2000/Okilum.zip', self.r2.objects)
+
+    def test_publish_dry_run_flag_and_env_delete_nothing(self):
+        for args, env in ((self.args(prune_dry_run=True), {}), (self.args(), {release.PRUNE_DRY_RUN_ENV: '1'})):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                self.r2.objects['okilum/appcast.xml'] = appcast((1949, 'stable'))
+                forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
+                self.publish(forgejo, args)
+                self.assertEqual(len(builds(forgejo.tags())), 101)
+                self.assertNotIn('DELETE', [m for m, _ in forgejo.log])
+
+    def test_pruning_failure_never_fails_publish(self):
+        forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)],
+                              fail={('GET', '/releases'): SystemExit('GET /releases: 502')})
+        self.publish(forgejo, self.args())
+        self.assertIn('okilum/macos/beta/latest.zip', self.r2.objects)
+        self.assertIn('okilum/appcast.xml', self.r2.objects)
+
+
+class PromotePrunedBuildTests(unittest.TestCase):
+    def test_promoting_a_pruned_build_succeeds_from_r2(self):
+        r2 = FakeR2({'okilum/appcast.xml': appcast((2000, 'beta'), (1500, 'beta'), (1400, 'stable'))})
+        forgejo = FakeForgejo([beta(2000), beta(1400, prerelease=False)])  # 1500 was pruned
+        stderr = io.StringIO()
+        with patch.object(release, 'Forgejo', return_value=forgejo), \
+                patch.object(release, 'R2', return_value=r2), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            release.promote(types.SimpleNamespace(app='okilum', build=1500))
+        items = ET.fromstring(r2.objects['okilum/appcast.xml']).findall('./channel/item')
+        channels = {i.findtext(SPARKLE + 'version'): i.findtext(SPARKLE + 'channel') for i in items}
+        self.assertEqual(channels['1500'], 'stable')
+        self.assertNotIn('PATCH', [m for m, _ in forgejo.log])
+        self.assertIn('macos-stable-1500 is absent', stderr.getvalue())
+
+    def test_promoting_an_existing_build_still_marks_it_promoted(self):
+        r2 = FakeR2({'okilum/appcast.xml': appcast((2000, 'beta'), (1400, 'stable'))})
+        forgejo = FakeForgejo([beta(2000), beta(1400, prerelease=False)])
+        with patch.object(release, 'Forgejo', return_value=forgejo), \
+                patch.object(release, 'R2', return_value=r2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            release.promote(types.SimpleNamespace(app='okilum', build=2000))
+        self.assertIs(forgejo.release('macos-stable-2000')['prerelease'], False)
+
+
+if __name__ == '__main__':
+    unittest.main()

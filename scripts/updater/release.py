@@ -12,6 +12,12 @@ https://updates.befeast.com, one folder per app: `<app>/appcast.xml` and
 has a `macos-stable` release (Okilum's feed up to build 5873), the appcast is
 mirrored there too.
 
+After each publication the Forgejo beta prereleases are pruned (best effort):
+the newest 30 `macos-stable-<build>` prereleases stay, as do the build being
+published, the current Stable build and every build newer than it, every
+non-prerelease and every other tag. R2 keeps every build; git tags are never
+deleted. `--prune-dry-run` or OKILUM_FORGEJO_PRUNE_DRY_RUN=1 only lists them.
+
 Environment: FORGEJO_TOKEN, GITHUB_REPOSITORY (owner/repo, set by Actions),
 FORGEJO_URL (defaults to the LAN address the macOS runner already uses),
 R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY.
@@ -23,6 +29,7 @@ import hmac
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -37,6 +44,9 @@ FEED_TAG = 'macos-stable'
 BUCKET = 'befeast-updates'
 PUBLIC = 'https://updates.befeast.com'
 HERE = pathlib.Path(__file__).parent
+KEEP_BETAS = 30
+BUILD_TAG = re.compile(r'macos-stable-([0-9]+)')
+PRUNE_DRY_RUN_ENV = 'OKILUM_FORGEJO_PRUNE_DRY_RUN'
 sys.path.insert(0, str(HERE.parent / 'releases'))
 import catalog
 import release_notes
@@ -256,19 +266,99 @@ def publish(a):
         r2.put('okilum/macos/beta/latest.zip', data, 'application/zip', 'no-cache')
         if dmg is not None:
             r2.put('okilum/macos/beta/Okilum.dmg', image, 'application/x-apple-diskimage', 'no-cache')
+    dry_run = getattr(a, 'prune_dry_run', False) or os.environ.get(PRUNE_DRY_RUN_ENV) == '1'
+    prune_releases(forgejo, r2, a.app, a.build, dry_run=dry_run)
+
+
+def warn(message):
+    print(f'warning: {message}', file=sys.stderr)
+
+
+def list_releases(forgejo, limit=50):
+    """Every release of the repository, page by page until an empty page."""
+    releases = []
+    for page in range(1, 10_000):
+        batch = forgejo.call('GET', f'/releases?page={page}&limit={limit}')
+        if not batch:
+            return releases
+        releases.extend(batch)
+    raise RuntimeError('Forgejo release pagination did not end')
+
+
+def newest_stable(appcast):
+    """The newest build the appcast offers on the Stable channel, or None."""
+    sparkle = release_notes.SPARKLE
+    builds = [int(item.findtext(sparkle + 'version'))
+              for item in ET.fromstring(appcast).findall('./channel/item')
+              if item.findtext(sparkle + 'channel') == 'stable']
+    return max(builds, default=None)
+
+
+def plan_prune(releases, current, stable, keep=KEEP_BETAS):
+    """Split published `macos-stable-<build>` prereleases into (delete, kept builds).
+
+    Anything else (the `macos-stable` feed, promoted releases, drafts, other
+    tags) is never a candidate. Among the prereleases the newest `keep` by
+    numeric build stay, plus the build being published and every build at or
+    above the current Stable: promotion may still fall back to any of them.
+    """
+    betas = []
+    for release in releases:
+        match = BUILD_TAG.fullmatch(release.get('tag_name') or '')
+        if match and release.get('prerelease') is True and not release.get('draft'):
+            betas.append((int(match.group(1)), release))
+    betas.sort(key=lambda entry: entry[0], reverse=True)
+    kept = {build for build, _ in betas[:keep]}
+    kept |= {build for build, _ in betas if build == current or build >= stable}
+    return [release for build, release in betas if build not in kept], kept
+
+
+def prune_releases(forgejo, r2, app, current, *, dry_run=False, keep=KEEP_BETAS):
+    """Delete old Forgejo beta prereleases; never raises, never touches git tags.
+
+    Returns the releases that were (or, in a dry run, would be) deleted.
+    """
+    deleted = []
+    try:
+        appcast = r2.call('GET', f'{app}/appcast.xml')
+        stable = newest_stable(appcast) if appcast is not None else None
+        if stable is None:
+            warn('no Stable build in the appcast; Forgejo releases are not pruned')
+            return deleted
+        doomed, kept = plan_prune(list_releases(forgejo), current, stable, keep)
+        if len(kept) > keep:
+            warn(f'keeping {len(kept)} Forgejo beta prereleases (more than {keep}): '
+                 f'build {current} and builds from Stable {stable} up are never pruned')
+        for release in doomed:
+            if dry_run:
+                print(f'Would delete Forgejo release {release["tag_name"]} (id {release["id"]})')
+                deleted.append(release)
+                continue
+            # The release DELETE keeps the git tag (Forgejo delTag=false); the tag API is never called.
+            forgejo.call('DELETE', f'/releases/{release["id"]}')
+            print(f'Deleted Forgejo release {release["tag_name"]} (id {release["id"]})')
+            deleted.append(release)
+    except (Exception, SystemExit) as error:
+        warn(f'pruning Forgejo releases stopped: {error}')
+    return deleted
 
 
 def update_forgejo_notes(forgejo, build, notes, *, promoted=False):
     """Update only an existing release; never create or re-upload on promotion."""
     release = forgejo.release(f'macos-stable-{build}')
-    if release is not None:
-        changes = {'prerelease': False} if promoted else {}
-        if notes is not None:
-            if notes['build'] != build or notes['platform'] != 'macos' or notes['channel'] != 'stable':
-                raise ValueError('Stable notes do not belong to this Forgejo release')
-            changes['body'] = release_notes.forgejo_body(notes, release.get('body') or '')
-        if changes:
-            forgejo.call('PATCH', f'/releases/{release["id"]}', changes)
+    if release is None:
+        # Old beta prereleases are pruned after each publication; the build
+        # itself is in R2, so promotion goes on without the Forgejo notes.
+        warn(f'Forgejo release macos-stable-{build} is absent (pruned or never created); '
+             'Stable promotion continues without Forgejo notes')
+        return
+    changes = {'prerelease': False} if promoted else {}
+    if notes is not None:
+        if notes['build'] != build or notes['platform'] != 'macos' or notes['channel'] != 'stable':
+            raise ValueError('Stable notes do not belong to this Forgejo release')
+        changes['body'] = release_notes.forgejo_body(notes, release.get('body') or '')
+    if changes:
+        forgejo.call('PATCH', f'/releases/{release["id"]}', changes)
 
 
 def promote(a):
@@ -291,6 +381,8 @@ def main():
         a.add_argument(name, required=True)
     a.add_argument('--build', type=int, required=True)
     a.add_argument('--channel', choices=('beta', 'stable'), required=True)
+    a.add_argument('--prune-dry-run', action='store_true',
+                   help=f'only list the Forgejo beta prereleases pruning would delete (or {PRUNE_DRY_RUN_ENV}=1)')
     a = sub.add_parser('promote')
     a.add_argument('--build', type=int, required=True)
     args = p.parse_args()
