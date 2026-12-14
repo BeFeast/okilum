@@ -104,6 +104,91 @@ def published_build(store, platform):
     return max((int(item.findtext(version)) for item in channel.findall('item')), default=0)
 
 
+def published_feed_head(store, platform):
+    """Return the highest-versioned published item {'build', 'source'} for `platform`, or None.
+
+    On macOS, Sparkle serves both `beta` and `stable` items on the beta channel, so
+    we inspect the highest-versioned item across all channels in `okilum/appcast.xml`
+    and fail closed if its `okilum:source` metadata is missing or malformed (#3769).
+    """
+    if platform == 'macos':
+        current = store.call('GET', 'okilum/appcast.xml')
+        if current is not None:
+            channel = ET.fromstring(current).find('channel')
+            if channel is None:
+                raise ValueError('Invalid macOS appcast')
+            items = channel.findall('item')
+            if not items:
+                return None
+            version_tag = release_notes.SPARKLE + 'version'
+            source_tag = release_notes.OKILUM + 'source'
+
+            def item_build(item):
+                raw_ver = (item.findtext(version_tag) or '').strip()
+                if not re.fullmatch('[1-9][0-9]*', raw_ver):
+                    raise ValueError('Invalid macOS appcast item version')
+                return int(raw_ver)
+
+            newest = max(items, key=item_build)
+            head_source = (newest.findtext(source_tag) or '').strip()
+            if not re.fullmatch('[0-9a-f]{40}', head_source):
+                raise ValueError('Published macOS appcast head is missing valid okilum:source metadata')
+            return {'build': item_build(newest), 'source': head_source}
+    return release_notes.predecessor(store, platform)
+
+
+def check_beta_source_advances(store, platform, build, source):
+    """Guard against publishing an older or diverged commit over a newer beta (#3769).
+
+    Returns True if `source` may advance (or resume) the beta feed, False if a
+    newer or identical commit is already published and this run should skip
+    cleanly. Raises ValueError (fail closed) on missing/invalid metadata,
+    diverged history, or unreadable git ancestry.
+    """
+    previous = published_feed_head(store, platform)
+    if previous is None:
+        return True
+    prev_source = (previous.get('source') or '').strip()
+    prev_build = previous.get('build')
+    if not re.fullmatch('[0-9a-f]{40}', prev_source) or type(prev_build) is not int or prev_build < 1:
+        raise ValueError(f'Invalid published {platform} beta head metadata')
+    if not re.fullmatch('[0-9a-f]{40}', source or ''):
+        raise ValueError(f'Candidate {platform} beta source is not a full commit SHA: {source!r}')
+    if prev_source == source:
+        if prev_build == build:
+            return True  # Resuming interrupted publication of the exact same build (#1559).
+        print(f'{platform} beta source {source[:8]} already published at build {prev_build}: skipping build {build}')
+        return False
+    forward = subprocess.run(['git', 'merge-base', '--is-ancestor', prev_source, source],
+                             capture_output=True, text=True, timeout=30)
+    if forward.returncode == 0:
+        return True
+    if forward.returncode != 1:
+        detail = (getattr(forward, 'stderr', '') or '').strip() or f'exit {forward.returncode}'
+        raise ValueError(
+            f'Cannot verify git ancestry from published {platform} beta {prev_source[:8]} '
+            f'to {source[:8]}: {detail}'
+        )
+    reverse = subprocess.run(['git', 'merge-base', '--is-ancestor', source, prev_source],
+                             capture_output=True, text=True, timeout=30)
+    if reverse.returncode == 0:
+        print(
+            f'Newer {platform} beta source {prev_source[:8]} (build {prev_build}) already published; '
+            f'skipping older source {source[:8]} (build {build})'
+        )
+        return False
+    if reverse.returncode == 1:
+        raise ValueError(
+            f'Candidate {platform} beta source {source[:8]} (build {build}) has diverged from '
+            f'published source {prev_source[:8]} (build {prev_build}); refusing to overwrite feed'
+        )
+    detail = (getattr(reverse, 'stderr', '') or '').strip() or f'exit {reverse.returncode}'
+    raise ValueError(
+        f'Cannot verify reverse git ancestry from {source[:8]} to published {platform} beta '
+        f'{prev_source[:8]}: {detail}'
+    )
+
+
 SOURCE_FILE = 'release-source.txt'
 # The artifact folder each build writes SOURCE_FILE into (see the release workflows).
 SOURCE_FOLDER = {'linux': 'arch', 'windows': 'windows'}
@@ -274,15 +359,13 @@ def publish(client, platform, run_id):
                 raise ValueError('Hourly artifact source differs from the requested source')
             import hourly_beta
             # Beta has no certification gate (Oleg 05.11); the pin must still
-            # be first-parent main and must not move the feed backwards.
+            # be first-parent main.
             hourly_beta.main_source(source)
-            previous = release_notes.predecessor(R2(), platform)
-            if previous and previous['source'] != source:
-                relation = subprocess.run(['git', 'merge-base', '--is-ancestor', previous['source'], source],
-                                          capture_output=True, timeout=30)
-                if relation.returncode != 0:
-                    print('Newer beta source already published: nothing changed')
-                    return
+        # Every beta promotion (push, schedule, workflow_dispatch, hourly) must advance
+        # commit ancestry rather than relying on build numbers alone (#3769).
+        if not archive_only and not preview and not preview_inputs(run).get('resign_build'):
+            if not check_beta_source_advances(R2(), platform, build, source):
+                return
         # Capture the same-platform beta predecessor before ANY publisher writes.
         # Sidecars never alter descriptor, artifact, signing or promotion contracts.
         notes = (release_notes.prepare_preview(R2(), preview, build, source) if preview
