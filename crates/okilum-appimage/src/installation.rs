@@ -440,7 +440,6 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         None
     };
     let mut preserve_installed = false;
-    let adopting_unowned = running_managed && missing(&marker(&image));
     if image.symlink_metadata().is_ok() {
         regular(&image)?;
         // Running a manually downloaded image at the final path is an explicit
@@ -504,19 +503,15 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     }
     // Ownership is explicit, independent of the changing update payload hash.
     write_owner(&image)?;
-    if replace {
-        write_build(&image, build, &image)?;
-    } else if record_managed {
-        let verified_managed = adopting_unowned
-            || migrated.is_some()
-            || regular(&image).is_ok_and(|current| {
+    if replace
+        || (record_managed
+            && regular(&image).is_ok_and(|current| {
                 same_file(&current, &metadata)
                     && identity(&current) == identity(&metadata)
                     && running_identity_verified(&image, build, &current)
-            });
-        if verified_managed {
-            write_build(&image, build, &image)?;
-        }
+            }))
+    {
+        write_build(&image, build, &image)?;
     }
     if !foreign_launcher {
         crate::recovery::write_launcher(&launcher, &image)?;
@@ -1039,6 +1034,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (image, command) = paths(home.path()).unwrap();
         executable(&image, b"7963");
+        let image_meta = regular(&image).unwrap();
+        note_verified_running(&image, 7963, image_meta.dev(), image_meta.ino());
         let wrapper = b"#!/bin/sh\nexec \"$HOME/.local/share/okilum/Okilum.AppImage\" \"$@\"\n";
         executable(&command, wrapper);
         assert_eq!(install(home.path(), &image, 7963).unwrap(), image);
@@ -1402,6 +1399,7 @@ mod tests {
         let Ok(case) = std::env::var("OKILUM_XDG_TEST_CASE") else {
             for case in [
                 "running-legacy",
+                "stale-migration",
                 "older-download",
                 "stale-command",
                 "foreign",
@@ -1439,7 +1437,17 @@ mod tests {
                 write_build(&old, 11, &old).unwrap();
                 (&download, 11)
             }
-            "running-legacy" => (&old, 10), // Installed before build records.
+            "running-legacy" => {
+                let old_meta = regular(&old).unwrap();
+                note_verified_running(&image, 10, old_meta.dev(), old_meta.ino());
+                (&old, 10)
+            }
+            "stale-migration" => {
+                // Replacement at `old` carries its own build record (11); a stale
+                // process (10) migrating it must preserve 11 and never stamp 10.
+                write_build(&old, 11, &old).unwrap();
+                (&old, 11)
+            }
             "stale-command" => {
                 fs::remove_file(&old).unwrap();
                 executable(&image, b"previous");

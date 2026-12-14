@@ -219,9 +219,18 @@ verify_expected_json_sh() {
     command -v python3 >/dev/null 2>&1 || return 1
     python3 - "$1" "$2" <<'PY'
 import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def no_const(_):
+    raise ValueError("non-json constant")
 try:
     with open(sys.argv[1], "rb") as f:
-        data = json.load(f)
+        data = json.load(f, object_pairs_hook=no_dups, parse_constant=no_const)
 except Exception:
     sys.exit(1)
 if not isinstance(data, dict):
@@ -231,7 +240,7 @@ for k in ("platform", "channel", "version", "source", "filename", "sha256", "key
         sys.exit(1)
 for k in ("schema", "build", "size"):
     v = data.get(k)
-    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > (1 << 64) - 1:
         sys.exit(1)
 if data["sha256"] != sys.argv[2]:
     sys.exit(1)
@@ -3197,21 +3206,33 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         )
         .unwrap();
 
-        // 1d. Incomplete or malformed expected.json must fail closed identically in
-        // BOTH Rust and launcher.
+        // 1d. Incomplete, malformed, duplicate-key, NaN, or u64-overflow expected.json
+        // must fail closed identically in BOTH Rust and launcher.
+        let valid_json = serde_json::to_string(&test_release(&v2_sha)).unwrap();
+        let dup_sha_json = valid_json.replacen(
+            &format!(r#""sha256":"{v2_sha}""#),
+            &format!(r#""sha256":"{}","sha256":"{v2_sha}""#, "f".repeat(64)),
+            1,
+        );
+        let nan_build_json = valid_json.replacen(r#""build":5011"#, r#""build":NaN"#, 1);
+        let overflow_build_json =
+            valid_json.replacen(r#""build":5011"#, r#""build":18446744073709551616"#, 1);
         for bad_json in [
             format!(r#"{{"sha256":"{v2_sha}"}}"#),
             format!(r#"{{"sha256":"{v2_sha}", broken"#),
+            dup_sha_json,
+            nan_build_json,
+            overflow_build_json,
         ] {
             fs::write(stage.join("expected.json"), bad_json.as_bytes()).unwrap();
             assert!(
                 restore_previous_update(&image).is_err(),
-                "Rust must reject incomplete/malformed expected.json: {bad_json}"
+                "Rust must reject invalid expected.json: {bad_json}"
             );
             let out = Command::new(&launcher).arg(RESTORE_FLAG).output().unwrap();
             assert!(
                 !out.status.success(),
-                "launcher must reject incomplete/malformed expected.json: {bad_json}"
+                "launcher must reject invalid expected.json: {bad_json}"
             );
         }
         fs::remove_file(stage.join("expected.json")).unwrap();
