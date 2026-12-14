@@ -1,6 +1,7 @@
 # Wayland keyboard events before keymap initialization (#3904)
 
-Proposed core `gpui-pre-linux` patch — pending Oleg's approval.
+Approved by Oleg on 2026-12-15 (local core GPUI patch `0004` in
+`gpui-pre-linux` only; no upstream issue or PR).
 
 ## Problem
 

@@ -230,6 +230,7 @@ Word geometry:
 - Approved (Oleg, 2026-11-12 approach, implementation started 2026-11-22, #2848): application UI scale on `gpui-pre` (`Window::set_ui_scale`, logical viewport and pointer coordinates divided by the zoom, outgoing native rectangles multiplied back); see `docs/upstream/gpui-pre-ui-scale.md`.
 - Approved (Oleg, 2026-11-24, #3261): `gpui-pre-linux` Wayland `set_client_inset` also sends the new xdg window geometry, so a floating client-decorated window does not keep the old inset's outline after a UI zoom change; see `docs/upstream/gpui-pre-linux-client-inset-geometry.md`.
 - Approved (Oleg, 2026-11-28): defer macOS launch work in `gpui-pre-macos` (keyboard layout, wake observer and pasteboards, plus cached OS version) and move Metal device selection to the existing pipeline thread in `gpui-pre-apple`; see `docs/upstream/gpui-pre-macos-launch-preinit.md`.
+- Approved (Oleg, 2026-12-15, #3904): `gpui-pre-linux` Wayland `wl_keyboard` `Modifiers` and `Key` handlers return early when `keymap_state` is `None` instead of panicking on unwrap; see `docs/upstream/gpui-pre-linux-wayland-keyboard-before-keymap.md`.
 - Keep the patch set small and upstream it to `longbridge/gpui-kit`.
 
 ### Tests and measurements
