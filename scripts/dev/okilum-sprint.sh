@@ -12,6 +12,7 @@ started=$SECONDS
 stage=preflight
 stage_started=$SECONDS
 lock_owned=0
+target_lock_owned=0
 heavy_build_active=0
 restore_on_failure=0
 swap_state=none
@@ -144,15 +145,36 @@ def registered_copies(dump, bundle_id, keep, owned_roots=None, exact_paths=None)
     return copies
 
 
-def verify_bundle_id(bundle_path, expected_id):
+def bundle_id_status(bundle_path, expected_id):
     plist_path = Path(bundle_path) / 'Contents/Info.plist'
     if not plist_path.is_file():
-        return False
+        return 'incomplete'
     try:
         info = plistlib.loads(plist_path.read_bytes())
     except (OSError, ValueError, plistlib.InvalidFileException):
+        return 'incomplete'
+    actual = info.get('CFBundleIdentifier')
+    if actual == expected_id:
+        return 'match'
+    return 'mismatch'
+
+
+def verify_bundle_id(bundle_path, expected_id):
+    return bundle_id_status(bundle_path, expected_id) == 'match'
+
+
+def legacy_backup_matches_target(root, target):
+    ctx_path = Path(root) / 'sprint-context.json'
+    if not ctx_path.is_file():
         return False
-    return info.get('CFBundleIdentifier') == expected_id
+    try:
+        ctx = json.loads(ctx_path.read_text())
+    except (OSError, ValueError):
+        return False
+    recorded = ctx.get('app')
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    return canonical_target(recorded) == canonical_target(target)
 
 
 def path_inode(path):
@@ -176,9 +198,21 @@ def write_swap_state_file(state_file, target, phase, had_previous, staged, backu
             pass
     prev_ino = existing.get('previous_ino', '')
     staged_ino = existing.get('staged_ino', '')
+    conf_backup = existing.get('confirmed_backup', '')
+    conf_backup_ino = existing.get('confirmed_backup_ino', '')
+    # Validate any previously recorded confirmed backup is still at the same inode.
+    if conf_backup and conf_backup_ino:
+        if path_inode(conf_backup) != conf_backup_ino:
+            conf_backup = ''
+            conf_backup_ino = ''
     if phase in ('exchanging', 'moving_to_backup'):
         prev_ino = path_inode(target)
         staged_ino = path_inode(staged)
+    if phase in ('unconfirmed', 'deferred_launch_confirm') and not conf_backup_ino and backup:
+        b_ino = path_inode(backup)
+        if b_ino:
+            conf_backup = os.path.normpath(backup)
+            conf_backup_ino = b_ino
     payload = {
         'target': canon,
         'phase': phase,
@@ -187,6 +221,8 @@ def write_swap_state_file(state_file, target, phase, had_previous, staged, backu
         'staged_ino': staged_ino,
         'staged': os.path.normpath(staged) if staged else '',
         'backup': os.path.normpath(backup) if backup else '',
+        'confirmed_backup': conf_backup,
+        'confirmed_backup_ino': conf_backup_ino,
     }
     tmp = state_path.with_suffix('.json.tmp.' + str(os.getpid()))
     tmp.write_text(json.dumps(payload, sort_keys=True) + '\n')
@@ -514,6 +550,8 @@ def main():
     parser.add_argument('--canonical-target', metavar='APP')
     parser.add_argument('--inode', metavar='PATH')
     parser.add_argument('--swap-state', nargs='+')
+    parser.add_argument('--bundle-id-status', nargs=2, metavar=('APP', 'BUNDLE_ID'))
+    parser.add_argument('--legacy-backup-matches', nargs=2, metavar=('ROOT', 'TARGET'))
     parser.add_argument('--verify-bundle-id', nargs=2, metavar=('APP', 'BUNDLE_ID'))
     parser.add_argument('--atomic-swap', nargs=2, metavar=('FIRST', 'SECOND'))
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
@@ -538,7 +576,9 @@ def main():
             return
         if action == 'read' and len(args.swap_state) == 3:
             data = read_swap_state_file(args.swap_state[1], args.swap_state[2])
-            print(f"{data.get('phase', 'none')}\t{1 if data.get('had_previous') else 0}\t{data.get('previous_ino', '')}\t{data.get('staged_ino', '')}")
+            print(f"{data.get('phase', 'none')}\t{1 if data.get('had_previous') else 0}\t"
+                  f"{data.get('previous_ino', '')}\t{data.get('staged_ino', '')}\t"
+                  f"{data.get('confirmed_backup_ino', '')}")
             return
         if action == 'clear' and len(args.swap_state) == 2:
             try:
@@ -547,6 +587,11 @@ def main():
                 pass
             return
         raise SystemExit(2)
+    if args.bundle_id_status:
+        print(bundle_id_status(*args.bundle_id_status))
+        return
+    if args.legacy_backup_matches:
+        raise SystemExit(0 if legacy_backup_matches_target(*args.legacy_backup_matches) else 1)
     if args.verify_bundle_id:
         raise SystemExit(0 if verify_bundle_id(*args.verify_bundle_id) else 1)
     if args.atomic_swap:
@@ -637,6 +682,8 @@ set_stage() {
 }
 restore_sprint_app() {
     local restore_src='' swap_rc=0 state=${swap_state:-}
+    reconcile_exchanging_state || true
+    state=${swap_state:-}
     if (( ! restore_on_failure )); then
         return 0
     fi
@@ -686,6 +733,34 @@ restore_sprint_app() {
     swap_state=none
     echo 'Rejected Sprint installation removed; previous app restored when available.'
 }
+reconcile_exchanging_state() {
+    local state_line phase prev_ino conf_ino _ cur_staged_ino
+    [[ -n ${swap_state_file:-} && -f $swap_state_file && -n ${reporter:-} && -f $reporter ]] || return 0
+    state_line=$(python3 "$reporter" --swap-state read "$swap_state_file" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
+    IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
+    if [[ $phase == exchanging && -n $prev_ino && -n ${staged_next:-} && -e $staged_next ]]; then
+        cur_staged_ino=$(python3 "$reporter" --inode "$staged_next" 2>/dev/null || true)
+        if [[ $cur_staged_ino == "$prev_ino" ]]; then
+            swap_state=exchanged
+            restore_on_failure=1
+            if [[ -n $conf_ino && -n ${backup:-} && $(python3 "$reporter" --inode "$backup" 2>/dev/null || true) == "$conf_ino" ]]; then
+                restore_bundle_from_path "$staged_next" "interrupted exchange on exit"
+                write_swap_state deferred_launch_confirm 1 || true
+                restore_on_failure=0
+                swap_state=none
+                return 0
+            fi
+        fi
+    fi
+}
+staged_next_holds_previous_bundle() {
+    local state_line phase prev_ino conf_ino _ cur_staged_ino
+    [[ -n ${staged_next:-} && -e $staged_next && -n ${swap_state_file:-} && -f $swap_state_file && -n ${reporter:-} && -f $reporter ]] || return 1
+    state_line=$(python3 "$reporter" --swap-state read "$swap_state_file" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
+    IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
+    cur_staged_ino=$(python3 "$reporter" --inode "$staged_next" 2>/dev/null || true)
+    [[ -n $cur_staged_ino && ( ( $phase == exchanging && -n $prev_ino && $cur_staged_ino == "$prev_ino" ) || ( -n $conf_ino && $cur_staged_ino == "$conf_ino" ) ) ]]
+}
 target_work_dir_for() {
     local candidate=${1%/} parent key
     parent=${candidate%/*}
@@ -700,8 +775,8 @@ init_swap_paths() {
     swap_state_file="$app_work_dir/swap-state.json"
     sprint_manifest="${root:-}/$STAGE_DIR/sprint-created-bundles.txt"
     legacy_backup=''
-    if [[ $app == "$HOME/Applications/Okilum.app" || $app == "/Applications/Okilum.app" ]]; then
-        legacy_backup="${root:-}/$STAGE_DIR/previous-Okilum.app"
+    if [[ -n ${root:-} ]] && python3 "$reporter" --legacy-backup-matches "$root" "$app" 2>/dev/null; then
+        legacy_backup="$root/$STAGE_DIR/previous-Okilum.app"
     fi
 }
 record_sprint_bundle() {
@@ -711,6 +786,17 @@ record_sprint_bundle() {
     if [[ ! -f $sprint_manifest ]] || ! grep -qxF "$path" "$sprint_manifest" 2>/dev/null; then
         printf '%s\n' "$path" >> "$sprint_manifest"
     fi
+}
+is_sprint_recorded_bundle() {
+    local path=${1:-}
+    [[ -n $path ]] || return 1
+    if [[ -n ${sprint_manifest:-} && -f $sprint_manifest ]] && grep -qxF "$path" "$sprint_manifest" 2>/dev/null; then
+        return 0
+    fi
+    if (( staged_next_owned )) && [[ -n ${staged_next:-} && $path == "$staged_next" ]]; then
+        return 0
+    fi
+    return 1
 }
 write_swap_state() {
     local phase=$1 had_previous=${2:-0}
@@ -746,10 +832,9 @@ has_validated_recovery_backup() {
             fi
         fi
     fi
-    if [[ $candidate == "$HOME/Applications/Okilum.app" || $candidate == "/Applications/Okilum.app" ]]; then
-        if [[ -n ${root:-} ]] && bundle_is_valid "$root/$STAGE_DIR/previous-Okilum.app"; then
-            return 0
-        fi
+    if [[ -n ${root:-} ]] && python3 "$reporter" --legacy-backup-matches "$root" "$candidate" 2>/dev/null &&
+          bundle_is_valid "$root/$STAGE_DIR/previous-Okilum.app"; then
+        return 0
     fi
     return 1
 }
@@ -780,7 +865,7 @@ running_app_bundles() {
     done <<< "$processes"
 }
 verify_target_bundle_path() {
-    local candidate=${1%/}
+    local candidate=${1%/} id_status
     if [[ $candidate != /* || $candidate != *.app || $candidate == / || $candidate == "$HOME" ]]; then
         printf 'Invalid Sprint target bundle path: %s (must be an absolute .app path)\n' "$1" >&2
         return 1
@@ -794,13 +879,21 @@ verify_target_bundle_path() {
         return 1
     fi
     if [[ -e $candidate ]]; then
-        if ! python3 "$reporter" --verify-bundle-id "$candidate" "${SPRINT_BUNDLE_ID:-com.befeast.okilum}"; then
-            if ! has_validated_recovery_backup "$candidate"; then
-                printf 'Refusing Sprint target without matching CFBundleIdentifier (%s): %s\n' \
+        id_status=$(python3 "$reporter" --bundle-id-status "$candidate" "${SPRINT_BUNDLE_ID:-com.befeast.okilum}")
+        case $id_status in
+            match) ;;
+            mismatch)
+                printf 'Refusing Sprint target with conflicting CFBundleIdentifier (expected %s): %s\n' \
                     "${SPRINT_BUNDLE_ID:-com.befeast.okilum}" "$candidate" >&2
                 return 1
-            fi
-        fi
+                ;;
+            *)
+                if ! has_validated_recovery_backup "$candidate"; then
+                    printf 'Refusing incomplete Sprint target without validated recovery backup: %s\n' "$candidate" >&2
+                    return 1
+                fi
+                ;;
+        esac
     fi
 }
 resolve_target_app() {
@@ -907,25 +1000,55 @@ restore_bundle_from_path() {
     printf 'Recovered interrupted Sprint swap (%s): restored %s from %s\n' "$reason" "$app" "$src"
 }
 recover_interrupted_swap() {
-    local state_line phase prev_ino _ app_ino cur_staged_ino found_backup=''
-    state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t')
-    IFS=$'\t' read -r phase _ prev_ino _ <<< "$state_line"
+    local state_line phase prev_ino conf_ino _ app_ino cur_staged_ino cur_bak_ino found_backup='' has_confirmed=0 running_target
+    verify_target_bundle_path "$app" || return 1
+    state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
+    IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
+    if [[ -n $conf_ino && -n ${backup:-} && -e $backup ]]; then
+        cur_bak_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
+        if [[ $cur_bak_ino == "$conf_ino" ]] && bundle_is_valid "$backup"; then
+            has_confirmed=1
+        fi
+    fi
+    # Never replace an installed target while it is running or ps is unavailable.
+    ensure_target_not_running() {
+        if [[ -e $app ]]; then
+            if ! running_target=$(bundle_processes okilum); then
+                echo 'Sprint deferred: process list unavailable before recovery.'
+                return "$SPRINT_DEFERRED"
+            fi
+            if [[ -n $running_target ]]; then
+                printf 'Sprint deferred: %s is running; skipping recovery replacement.\n' "$app"
+                return "$SPRINT_DEFERRED"
+            fi
+        fi
+    }
     case $phase in
         exchanging)
             app_ino=$(python3 "$reporter" --inode "$app")
             cur_staged_ino=$(python3 "$reporter" --inode "$staged_next")
             if [[ -n $prev_ino && $cur_staged_ino == "$prev_ino" ]] && bundle_is_valid "$staged_next"; then
+                ensure_target_not_running || return $?
                 restore_bundle_from_path "$staged_next" "interrupted after atomic exchange"
-                clear_swap_state
+                if ((has_confirmed)); then
+                    write_swap_state deferred_launch_confirm 1
+                else
+                    clear_swap_state
+                fi
                 return 0
             elif [[ -n $prev_ino && $app_ino == "$prev_ino" ]] && bundle_is_valid "$app"; then
                 rm -rf "$staged_next"
-                clear_swap_state
+                if ((has_confirmed)); then
+                    write_swap_state deferred_launch_confirm 1
+                else
+                    clear_swap_state
+                fi
                 return 0
             fi
             ;;
         moving_to_backup|unconfirmed)
             if bundle_is_valid "${backup:-}"; then
+                ensure_target_not_running || return $?
                 restore_bundle_from_path "$backup" "interrupted before confirmation ($phase)"
                 clear_swap_state
                 return 0
@@ -934,6 +1057,7 @@ recover_interrupted_swap() {
         deferred_launch_confirm)
             if [[ ! -e $app ]] || ! bundle_is_valid "$app"; then
                 if bundle_is_valid "${backup:-}"; then
+                    ensure_target_not_running || return $?
                     restore_bundle_from_path "$backup" "missing or partial target after deferred check"
                     clear_swap_state
                     return 0
@@ -949,6 +1073,7 @@ recover_interrupted_swap() {
     fi
     [[ -n $found_backup ]] || return 0
     if [[ ! -e $app ]] || ! bundle_is_valid "$app"; then
+        ensure_target_not_running || return $?
         restore_bundle_from_path "$found_backup" "missing or partial target"
         clear_swap_state
     fi
@@ -964,15 +1089,22 @@ stage_next_bundle() {
     unregister "$staged_next"
 }
 swap_sprint_bundle() {
-    local swap_rc=0 state_line phase _ preserve_confirmed=0 unconfirmed_aside
-    recover_interrupted_swap
+    local swap_rc=0 state_line phase conf_ino _ cur_bak_ino preserve_confirmed=0 unconfirmed_aside
+    verify_target_bundle_path "$app" || return 1
+    recover_interrupted_swap || return $?
+    verify_target_bundle_path "$app" || return 1
     if ! bundle_is_valid "$staged_next"; then
         printf 'Staged Sprint bundle is missing or incomplete: %s\n' "$staged_next" >&2
         return 1
     fi
-    state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t')
-    IFS=$'\t' read -r phase _ <<< "$state_line"
-    if [[ $phase == deferred_launch_confirm ]] && bundle_is_valid "${backup:-}"; then
+    state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
+    IFS=$'\t' read -r phase _ _ _ conf_ino <<< "$state_line"
+    if [[ -n $conf_ino && -n ${backup:-} && -e $backup ]]; then
+        cur_bak_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
+        if [[ $cur_bak_ino == "$conf_ino" ]] && bundle_is_valid "$backup"; then
+            preserve_confirmed=1
+        fi
+    elif [[ $phase == deferred_launch_confirm ]] && bundle_is_valid "${backup:-}"; then
         preserve_confirmed=1
     fi
     swap_state=none
@@ -1021,7 +1153,9 @@ swap_sprint_bundle() {
             unregister "$backup"
         else
             # Atomic exchange failed without moving $app: keep working bundle untouched.
-            if ((! preserve_confirmed)); then
+            if ((preserve_confirmed)); then
+                write_swap_state deferred_launch_confirm 1 || true
+            else
                 clear_swap_state || true
             fi
             swap_state=none
@@ -1038,6 +1172,9 @@ swap_sprint_bundle() {
     plutil -lint "$app/Contents/Info.plist"
     codesign --verify --deep --strict -v "$app"
     unregister "$bundle_stage" "$staged_next" "$backup"
+}
+startup_measurement_is_confirmed() {
+    [[ ${1:-} =~ ^start[[:space:]][0-9]+(\.[0-9]+)?/[0-9]+(\.[0-9]+)?[[:space:]]ms[[:space:]]·[[:space:]]START[[:space:]]OK([[:space:]]|$) ]]
 }
 confirm_sprint_launch() {
     # Fast CLI verification (--build-info). Does NOT delete $backup or disarm
@@ -1086,6 +1223,7 @@ unregister() {
     [[ -x $lsregister ]] || return 0
     for path in "$@"; do
         [[ -n $path ]] || continue
+        is_sprint_recorded_bundle "$path" || continue
         "$lsregister" -u "$path" >/dev/null 2>&1 || true
     done
 }
@@ -1093,22 +1231,10 @@ keep_one_registration() {
     local copies copy
     if [[ ! -x $lsregister ]]; then echo 'lsregister not found: LaunchServices left as is.'; return 0; fi
     "$lsregister" -f "$app" >/dev/null 2>&1 || true
+    [[ -n ${sprint_manifest:-} && -f $sprint_manifest ]] || return 0
     copies=$("$lsregister" -dump 2>/dev/null | python3 "$reporter" \
         --registered-copies "$SPRINT_BUNDLE_ID" "$app" \
-        --exact-path "${bundle_stage:-$root/$STAGE_DIR/Okilum.app}" \
-        --exact-path "${staged_next:-}" \
-        --exact-path "${backup:-}" \
-        --exact-path "$root/$STAGE_DIR/Okilum.app" \
-        --exact-path "$root/$STAGE_DIR/previous-Okilum.app" \
-        --exact-path "$root/Okilum Sprint.app" \
-        --exact-path "$root/previous-Okilum-Sprint.app" \
-        --exact-path "$HOME/Developer/personal/okilum-sprint/Okilum Sprint.app" \
-        --exact-path "$HOME/Developer/personal/okilum-sprint/previous-Okilum-Sprint.app" \
-        --exact-path "$HOME/Developer/personal/okilum-sprint/staging.noindex/Okilum.app" \
-        --exact-path "$HOME/okilum-sprint/Okilum Sprint.app" \
-        --exact-path "$HOME/okilum-sprint/previous-Okilum-Sprint.app" \
-        --exact-path "$HOME/okilum-sprint/staging.noindex/Okilum.app" \
-        --exact-paths-file "${sprint_manifest:-}") || copies=
+        --exact-paths-file "$sprint_manifest") || copies=
     while IFS= read -r copy; do
         [[ -n $copy ]] || continue
         "$lsregister" -u "$copy" >/dev/null 2>&1 || true
@@ -1196,18 +1322,21 @@ APP_IDLE=0
 # $app/Contents/MacOS/$1 (macOS ps prints the full executable path): never a QA
 # or staged copy, another executable of the bundle, or another user's session.
 bundle_processes() {
-    local executable="$app/Contents/MacOS/$1" uid pid owner day month date time year command
+    local executable="$app/Contents/MacOS/$1" uid processes pid owner day month date time year command
     uid=$(id -u)
+    if ! processes=$(ps -axo pid=,uid=,lstart=,comm= 2>/dev/null); then
+        return 1
+    fi
     while read -r pid owner day month date time year command; do
         if [[ $owner == "$uid" && $command == "$executable" ]]; then
             printf '%s %s %s %s %s %s\n' "$pid" "$day" "$month" "$date" "$time" "$year"
         fi
-    done < <(ps -axo pid=,uid=,lstart=,comm= 2>/dev/null || true)
+    done <<< "$processes"
 }
 # Captured identities ($1) that are still the same process of $app/.../$2.
 live_identities() {
     local current pid start
-    current=$(bundle_processes "$2")
+    current=$(bundle_processes "$2") || return 1
     while read -r pid start; do
         if [[ -n $pid ]] && grep -qxF "$pid $start" <<< "$current"; then printf '%s %s\n' "$pid" "$start"; fi
     done <<< "$1"
@@ -1219,7 +1348,11 @@ identity_pids() {
     done <<< "$1"
     printf '%s\n' "${pids# }"
 }
-installed_app_pids() { identity_pids "$(bundle_processes okilum)"; }
+installed_app_pids() {
+    local procs
+    procs=$(bundle_processes okilum) || return 1
+    identity_pids "$procs"
+}
 read_app_activity() {
     local snapshot extra
     snapshot=$(python3 "$reporter" --app-activity "${SPRINT_BUNDLE_ID:-com.befeast.okilum}" 2>/dev/null) || snapshot=
@@ -1241,12 +1374,12 @@ app_is_idle() {
 }
 # Wait up to $3 s until none of the identities $1 of executable $2 is alive.
 wait_for_identities() {
-    local attempt
+    local attempt live
     for ((attempt=0; attempt<$3; attempt++)); do
-        [[ -n $(live_identities "$1" "$2") ]] || return 0
+        if live=$(live_identities "$1" "$2") && [[ -z $live ]]; then return 0; fi
         sleep 1
     done
-    [[ -z $(live_identities "$1" "$2") ]]
+    live=$(live_identities "$1" "$2") && [[ -z $live ]]
 }
 # $1 = idle seconds of the read that decided, $2 = the step not taken.
 defer_for_user() {
@@ -1259,12 +1392,19 @@ defer_for_user() {
 }
 stop_installed_app() {
     local captured live reply attempt
-    captured=$(bundle_processes okilum)
+    if ! captured=$(bundle_processes okilum); then
+        echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
+        return "$SPRINT_DEFERRED"
+    fi
     [[ -n $captured ]] || return 0
     printf 'Okilum runs (pid %s); waiting up to %ss until it is not frontmost or input has been idle %ss.\n' \
         "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
     for ((attempt=0; ; attempt+=5)); do
-        [[ -n $(live_identities "$captured" okilum) ]] || { echo 'Okilum quit by itself.'; return 0; }
+        if ! live=$(live_identities "$captured" okilum); then
+            echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
+            return "$SPRINT_DEFERRED"
+        fi
+        [[ -n $live ]] || { echo 'Okilum quit by itself.'; return 0; }
         app_is_idle && break
         if [[ $APP_ACTIVITY == unknown ]] || ((attempt >= IDLE_WAIT)); then
             defer_for_user "$APP_IDLE" Quit; return
@@ -1283,7 +1423,10 @@ stop_installed_app() {
     wait_for_identities "$captured" okilum "$QUIT_WAIT" && { echo 'Okilum quit.'; return 0; }
     app_is_idle || { defer_for_user "$APP_IDLE" SIGTERM; return; }
     # Re-validated immediately before the signal: a reused pid is never signalled.
-    live=$(live_identities "$captured" okilum)
+    if ! live=$(live_identities "$captured" okilum); then
+        echo 'Sprint deferred: process list unavailable; Okilum was not sent SIGTERM.'
+        return "$SPRINT_DEFERRED"
+    fi
     [[ -n $live ]] || { echo 'Okilum quit.'; return 0; }
     printf 'Okilum still runs after %ss; SIGTERM pid %s (activity %s, idle %ss): it saves and quits as from the menu.\n' \
         "$QUIT_WAIT" "$(identity_pids "$live")" "$APP_ACTIVITY" "$APP_IDLE"
@@ -1291,14 +1434,14 @@ stop_installed_app() {
     kill -TERM $(identity_pids "$live") 2>/dev/null || true
     wait_for_identities "$live" okilum "$TERM_GRACE" && { echo 'Okilum quit after SIGTERM.'; return 0; }
     printf 'Okilum (pid %s) still runs %ss after SIGTERM; left running, no SIGKILL (its buffers may be unsaved).\n' \
-        "$(identity_pids "$(live_identities "$live" okilum)")" "$TERM_GRACE"
+        "$(identity_pids "$(live_identities "$live" okilum || true)")" "$TERM_GRACE"
     printf 'Sprint deferred: the next delivery tick retries.\n'
     return "$SPRINT_DEFERRED"
 }
 # Closes Okilum for the replacement. Recheck foreground app/activity right
 # before replacing the bundle.
 close_for_replacement() {
-    local status=0
+    local status=0 remaining
     CLOSED_BY_SPRINT=0
     stop_installed_app || status=$?
     ((status == 0)) || return "$status"
@@ -1307,6 +1450,14 @@ close_for_replacement() {
         if ((CLOSED_BY_SPRINT)); then
             echo 'Blocked right before the replacement; the previous Okilum is still installed.'
         fi
+        return "$SPRINT_DEFERRED"
+    fi
+    if ! remaining=$(bundle_processes okilum); then
+        echo 'Sprint deferred: process list unavailable right before replacement.'
+        return "$SPRINT_DEFERRED"
+    fi
+    if [[ -n $remaining ]]; then
+        printf 'Sprint deferred: Okilum (pid %s) started during quit wait; replacement skipped.\n' "$(identity_pids "$remaining")"
         return "$SPRINT_DEFERRED"
     fi
 }
@@ -1321,7 +1472,10 @@ close_for_replacement() {
 restart_old_sync_helper() {
     local old=$1 live attempt pid rc output
     if [[ -z $old ]]; then echo 'Sync helper: none ran from the replaced bundle.'; return 0; fi
-    live=$(live_identities "$old" "$SYNC_HELPER")
+    if ! live=$(live_identities "$old" "$SYNC_HELPER"); then
+        echo 'WARNING: process list unavailable while checking Sync helper; skipping SIGTERM.'
+        return 0
+    fi
     if [[ -n $live ]]; then
         printf 'Sync helper (pid %s) still runs the replaced binary; SIGTERM so launchd restarts it from the new bundle.\n' \
             "$(identity_pids "$live")"
@@ -1370,7 +1524,8 @@ sprint_exit() {
     if (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
-        if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]]; then
+        if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]] &&
+              ! staged_next_holds_previous_bundle; then
             unregister "$staged_next" || true
             rm -rf "$staged_next" || true
         fi
@@ -1382,12 +1537,14 @@ sprint_exit() {
         python3 "$reporter" --context "$context" --stage "$stage" || true
         # Collect the rejected bundle FIRST; only then restore the working app.
         restore_sprint_app || true
-        if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]]; then
+        if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]] &&
+              ! staged_next_holds_previous_bundle; then
             unregister "$staged_next" || true
             rm -rf "$staged_next" || true
         fi
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
+    if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner"; rmdir "$app_work_dir/target.lock" || true; fi
     if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
     rm -rf "$bootstrap"
     exit "$result"
@@ -1445,7 +1602,12 @@ done
 mkdir -p "$root"
 acquire_lock "$root/build.lock" || exit 1
 lock_owned=1
-recover_interrupted_swap
+mkdir -p "$app_work_dir"
+acquire_lock "$app_work_dir/target.lock" || exit 1
+target_lock_owned=1
+rec_rc=0; recover_interrupted_swap || rec_rc=$?
+if ((rec_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
+((rec_rc == 0)) || exit "$rec_rc"
 log="$root/build.log"
 # Process-substitution tee may not have created the bootstrap log yet.
 # Missing diagnostics must not replace the actual fetch/build failure status.
@@ -1632,7 +1794,6 @@ finish_heavy_build
 unregister "$bundle_stage"
 # Preflight write access and stage next to target BEFORE stopping any running app (#3311, #3312).
 check_target_writable "$app" || exit 1
-recover_interrupted_swap
 stage_next_bundle
 # Recheck for any other running Okilum instance (including a relocated copy started during the build).
 other_rc=0; check_no_other_running_instances || other_rc=$?
@@ -1644,8 +1805,15 @@ if [[ -d $app ]]; then
     if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
     ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
 fi
+# Recheck ambiguity right after quit wait and before replacement.
+other_rc=0; check_no_other_running_instances || other_rc=$?
+if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
+((other_rc == 0)) || exit "$other_rc"
 # Snapshot the running Sync helper before publishing the atomic swap.
-old_sync_helper=$(bundle_processes "$SYNC_HELPER")
+if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then
+    echo 'Sprint deferred: process list unavailable before Sync helper snapshot.'
+    exit "$SPRINT_DEFERRED"
+fi
 swap_sprint_bundle
 printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
 if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then
@@ -1670,7 +1838,7 @@ elif machine-lease run --machine m4 --project okilum --what 'Sprint startup meas
     measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
     if [[ -n $measured ]]; then
         start_result=$measured
-        if [[ $measured =~ ^start[[:space:]][0-9] ]]; then
+        if startup_measurement_is_confirmed "$measured"; then
             launch_outcome=confirmed
         fi
     fi

@@ -885,9 +885,9 @@ class SprintQuitTests(unittest.TestCase):
 
     def test_sprint_order_close_snapshot_replace_restart_and_gate(self):
         script = SCRIPT.read_text()
-        writable = script.index('check_target_writable "$app" || exit 1\nrecover_interrupted_swap\nstage_next_bundle')
+        writable = script.index('check_target_writable "$app" || exit 1\nstage_next_bundle')
         close = script.index('closed=0; close_for_replacement || closed=$?')
-        snapshot = script.index('old_sync_helper=$(bundle_processes "$SYNC_HELPER")')
+        snapshot = script.index('if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then')
         swap = script.index('swap_sprint_bundle\nprintf')
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
         confirm = script.index('confirm_sprint_launch\nset_stage startup-check')
@@ -1223,6 +1223,9 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 f'app={shlex.quote(str(app))}\n'
                 f'lsregister={shlex.quote(str(lsreg))}\n'
                 'init_swap_paths\n'
+                f'record_sprint_bundle {shlex.quote(str(root / "staging.noindex/Okilum.app"))}\n'
+                f'record_sprint_bundle {shlex.quote(str(app_work_dir / "previous-Okilum.app"))}\n'
+                f'record_sprint_bundle {shlex.quote(str(home / "Developer/personal/okilum-sprint/previous-Okilum-Sprint.app"))}\n'
                 'keep_one_registration\n',
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1615,6 +1618,7 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 f'bundle_stage={shlex.quote(str(staged_in_root))}\n'
                 f'lsregister={shlex.quote(str(lsreg))}\n'
                 'init_swap_paths\n'
+                'record_sprint_bundle "$bundle_stage"\n'
                 'keep_one_registration\n',
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1658,6 +1662,247 @@ class SprintTargetAndSwapTests(unittest.TestCase):
             self.assertIn('AFTER_CLI RESTORE=1 BACKUP=yes', res.stdout, res.stdout)
             self.assertIn('AFTER_DEFERRED RESTORE=0 BACKUP=yes', res.stdout, res.stdout)
             self.assertIn('AFTER_CONFIRMED RESTORE=0 BACKUP=no', res.stdout, res.stdout)
+
+    # --- Review r2 findings 1-7 (PR #3869, comment 115980) ---
+
+    def test_r2_1_sigterm_right_after_atomic_exchange_preserves_and_restores_working_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='sole-working')
+            stage = self.make_bundle(root / 'staging.noindex/Okilum.app', build='101', marker='unconfirmed-new')
+            real_py = shutil.which('python3')
+            # Wrapper runs the real --atomic-swap, then sends SIGTERM to its parent shell
+            # BEFORE returning, simulating TERM arriving before `swap_state=exchanged`.
+            termed = state / 'termed'
+            py_wrapper = (
+                '#!/bin/bash\n'
+                'is_swap=0\n'
+                'for arg in "$@"; do [[ $arg == --atomic-swap ]] && is_swap=1; done\n'
+                f'{shlex.quote(real_py)} "$@"\n'
+                'rc=$?\n'
+                f'if ((is_swap && rc == 0)) && [[ ! -e {shlex.quote(str(termed))} ]]; then '
+                f'touch {shlex.quote(str(termed))}; kill -TERM "$PPID"; sleep 0.2; fi\n'
+                'exit "$rc"\n'
+            )
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'python3': py_wrapper,
+                'ps': '#!/bin/bash\nexit 0\n',
+            }
+            # Include sprint_exit trap to test real EXIT/TERM cleanup.
+            script_text = SCRIPT.read_text()
+            exit_fn = script_text[script_text.index('sprint_exit() {'):script_text.index('\ntrap sprint_exit EXIT')]
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage))}\n'
+                'branch=fix/test; sha=deadbeef; stage=install; started=0; stage_started=0\n'
+                f'bootstrap={shlex.quote(str(state / "boot"))}; mkdir -p "$bootstrap"\n'
+                'context="$bootstrap/ctx.json"; log="$bootstrap/b.log"; run_log="$bootstrap/s.log"\n'
+                'lock_owned=0; target_lock_owned=0; heavy_build_active=0; swap_state=none; staged_next_owned=0\n'
+                'write_context() { :; }\n'
+                + exit_fn + '\n'
+                'trap sprint_exit EXIT\n'
+                'trap "exit 143" TERM\n'
+                'init_swap_paths\n'
+                'stage_next_bundle\n'
+                'swap_sprint_bundle\n',
+                mocks=mocks,
+            )
+            self.assertEqual(res.returncode, 143, res.stdout + res.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'sole-working',
+                             'TERM right after exchange must restore sole-working bundle, never delete it')
+
+    def test_r2_2_interrupted_retry_of_deferred_swap_preserves_original_confirmed_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='confirmed-100')
+            stage1 = self.make_bundle(root / 'staging1/Okilum.app', build='101', marker='unconfirmed-101')
+            stage2 = self.make_bundle(root / 'staging2/Okilum.app', build='102', marker='unconfirmed-102')
+            stage3 = self.make_bundle(root / 'staging3/Okilum.app', build='103', marker='unconfirmed-103')
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'ps': '#!/bin/bash\nexit 0\n',
+            }
+            # Run 1: swap 100 -> 101, GUI check deferred -> backup holds confirmed-100.
+            r1 = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage1))}\nbuild=101\n'
+                'init_swap_paths\nstage_next_bundle\nswap_sprint_bundle\nfinalize_sprint_launch deferred\n',
+                mocks=mocks,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            # Run 2: retry with 102, interrupted right after atomic_swap.
+            r2 = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage2))}\nbuild=102\n'
+                'init_swap_paths\nstage_next_bundle\nwrite_swap_state exchanging 1\n'
+                'python3 "$reporter" --atomic-swap "$staged_next" "$app"\n',
+                mocks=mocks,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            # Run 3: recover + swap 103 -> original confirmed-100 backup must STILL be preserved!
+            r3 = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage3))}\nbuild=103\n'
+                'init_swap_paths\nrecover_interrupted_swap\nstage_next_bundle\nswap_sprint_bundle\n'
+                'printf "BACKUP_MARKER=%s\\n" "$(cat "$backup/Contents/marker")"\n',
+                mocks=mocks,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn('BACKUP_MARKER=confirmed-100', r3.stdout, r3.stdout)
+
+    def test_r2_3_legacy_backup_requires_destination_evidence_and_target_lock_serializes_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            legacy_bak = self.make_bundle(root / 'staging.noindex/previous-Okilum.app', build='90', marker='system-copy')
+            # Record that sprint-context.json belonged to /Applications/Okilum.app, NOT ~/Applications/Okilum.app.
+            (root / 'sprint-context.json').write_text(json.dumps({'app': '/Applications/Okilum.app'}))
+            user_app = home / 'Applications/Okilum.app'
+            r = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\nroot={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(user_app))}\n'
+                'init_swap_paths\nrecover_interrupted_swap\n',
+                mocks={'ps': '#!/bin/bash\nexit 0\n'},
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(user_app.exists(), 'legacy backup bound to /Applications must not restore into ~/Applications')
+            self.assertTrue(legacy_bak.exists())
+
+            # Per-target lock must serialize two invocations targeting the same app with different roots.
+            script_text = SCRIPT.read_text()
+            self.assertIn('target.lock', script_text, 'must serialize target operations with a per-target lock')
+
+    def test_r2_4_present_mismatched_bundle_id_is_rejected_even_when_backup_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            root.mkdir()
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='1',
+                                   bundle_id='com.other.unrelated', marker='unrelated-app')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            self.make_bundle(work_dir / 'previous-Okilum.app', build='100', marker='old-okilum')
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                'init_swap_paths\nverify_target_bundle_path "$app"\n',
+                mocks={'ps': '#!/bin/bash\nexit 0\n'},
+            )
+            self.assertNotEqual(res.returncode, 0, 'present conflicting CFBundleIdentifier must be rejected even with backup')
+            # Recovery must also refuse to overwrite a present conflicting app.
+            rec = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                'init_swap_paths\nrecover_interrupted_swap\n',
+                mocks={'ps': '#!/bin/bash\nexit 0\n'},
+            )
+            self.assertNotEqual(rec.returncode, 0)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'unrelated-app')
+
+    def test_r2_5_bundle_processes_propagates_ps_failure_and_recovery_checks_running_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='101', marker='running-unconfirmed')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            self.make_bundle(work_dir / 'previous-Okilum.app', build='100', marker='old-backup')
+            # 1) bundle_processes must fail closed when ps fails.
+            res_ps = self.run_helpers(
+                state,
+                f'app={shlex.quote(str(app))}\n'
+                'bundle_processes okilum\n',
+                mocks={'ps': '#!/bin/bash\nexit 1\n'},
+            )
+            self.assertNotEqual(res_ps.returncode, 0, 'bundle_processes must propagate ps failure')
+
+            # 2) recover_interrupted_swap must NOT replace a running target bundle.
+            uid = os.getuid()
+            ps_running = (
+                '#!/bin/bash\n'
+                f'printf "7777 %s Sat Nov 14 08:00:00 2026 %s\\n" {uid} {shlex.quote(str(app / "Contents/MacOS/okilum"))}\n'
+            )
+            rec = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                'init_swap_paths\nwrite_swap_state unconfirmed 1\n'
+                'rc=0; recover_interrupted_swap || rc=$?\n'
+                'printf "REC_RC=%s\\n" "$rc"\n',
+                mocks={'ps': ps_running},
+            )
+            self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+            self.assertIn('REC_RC=75', rec.stdout, 'recovery must defer instead of replacing a running bundle')
+            self.assertEqual((app / 'Contents/marker').read_text(), 'running-unconfirmed')
+
+    def test_r2_6_unrecorded_app_at_legacy_name_under_root_is_not_unregistered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            app = home / 'Applications/Okilum.app'
+            unowned_legacy = root / 'Okilum Sprint.app'
+            calls = state / 'lsregister-calls'
+            dump = (
+                '--------------------------------------------------------------------------------\n'
+                f'path:                       {app}\n'
+                'identifier:                 com.befeast.okilum\n'
+                '--------------------------------------------------------------------------------\n'
+                f'path:                       {unowned_legacy}\n'
+                'identifier:                 com.befeast.okilum\n'
+            )
+            dump_file = state / 'dump.txt'
+            dump_file.write_text(dump)
+            lsreg = state / 'bin/lsregister'
+            lsreg.parent.mkdir(exist_ok=True)
+            lsreg.write_text(
+                '#!/bin/bash\n'
+                f'if [[ $1 == -dump ]]; then cat {shlex.quote(str(dump_file))}; exit 0; fi\n'
+                f'echo "$*" >> {shlex.quote(str(calls))}\n'
+            )
+            lsreg.chmod(0o755)
+            # No manifest record exists for unowned_legacy -> must NOT be unregistered!
+            result = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\nroot={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\nlsregister={shlex.quote(str(lsreg))}\n'
+                'init_swap_paths\nkeep_one_registration\n',
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            logged = calls.read_text().splitlines()
+            unregistered = [line[3:] for line in logged if line.startswith('-u ')]
+            self.assertNotIn(str(unowned_legacy), unregistered,
+                             'unrecorded app at $root/Okilum Sprint.app must not be unregistered')
+
+    def test_r2_7_partial_or_blocked_startup_measurement_does_not_confirm_or_delete_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            cases = [
+                ('start 70.00/80.00 ms · START OK (limit 300 ms)', 0),
+                ('start 70.00/NA ms · START BLOCKED (limit 300 ms)', 1),
+                ('start 350.00/NA ms · START SLOW (limit 300 ms)', 1),
+                ('start 350.00/320.00 ms · START SLOW (limit 300 ms)', 1),
+                ('start NA/NA ms · START BLOCKED', 1),
+            ]
+            for line, expected_rc in cases:
+                res = self.run_helpers(
+                    state,
+                    f'startup_measurement_is_confirmed {shlex.quote(line)}\n',
+                )
+                self.assertEqual(res.returncode, expected_rc, f'unexpected confirmation result for: {line!r}')
 
 
 if __name__ == '__main__':
