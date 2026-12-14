@@ -6496,6 +6496,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "flate2",
  "hayro",
  "image",
  "jpeg-encoder",

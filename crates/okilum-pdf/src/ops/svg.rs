@@ -28,6 +28,8 @@ use usvg::{
 const MAX_PAGE_SIDE: f32 = 14_400.;
 /// External references listed before "and N more".
 const LISTED_REFERENCES: usize = 5;
+/// Largest inflated SVGZ accepted, against gzip bombs.
+const MAX_INFLATED_BYTES: u64 = 32 << 20;
 
 /// A converted SVG.
 #[derive(Debug)]
@@ -90,59 +92,63 @@ fn listing(list: &[String]) -> String {
 
 /// Convert SVG (or gzip SVGZ) bytes into a single-page vector PDF.
 pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
-    let inflated;
-    let data = if input.starts_with(&[0x1f, 0x8b]) {
-        inflated =
-            usvg::decompress_svgz(input).map_err(|error| SvgError::Malformed(error.to_string()))?;
-        &inflated[..]
-    } else {
-        input
-    };
-    let text = std::str::from_utf8(data)
+    let inflated = inflate(input)?;
+    let text = std::str::from_utf8(&inflated)
         .map_err(|_| SvgError::Malformed("the file is not UTF-8 text".into()))?;
-    let scan = scan_references(text)?;
+    let scan = scan_references(text, false)?;
     if !scan.external.is_empty() {
         return Err(SvgError::ExternalResources(scan.external));
     }
+    let page = page_size_of(text)?;
+    // With a viewBox, the page is the viewBox (one unit per point): drop the
+    // root width/height so usvg sizes the tree from the viewBox alone.
+    let text = strip_ranges(text, &scan.root_size_attributes);
 
-    let refused = Arc::new(Mutex::new(Vec::<String>::new()));
+    let refusals = Arc::new(Mutex::new(Refusals::default()));
     let mut options = usvg::Options {
         resources_dir: None,
         ..Default::default()
     };
-    let record = Arc::clone(&refused);
-    options.image_href_resolver.resolve_string = Box::new(move |href, _| {
-        record.lock().expect("resolver lock").push(href.to_owned());
-        None
-    });
     if scan.has_text {
         let mut fonts = usvg::fontdb::Database::new();
         fonts.load_system_fonts();
         options.fontdb = Arc::new(fonts);
     }
-    let tree = Tree::from_str(text, &options).map_err(|error| {
+    let fonts = Arc::clone(&options.fontdb);
+    options.image_href_resolver = resolver(Arc::clone(&refusals), Some(fonts));
+    let tree = Tree::from_str(&text, &options).map_err(|error| {
         SvgError::Malformed(match error {
             usvg::Error::ParsingFailed(reason) => reason.to_string(),
             other => other.to_string(),
         })
     })?;
-    // The scan above should already have caught these; usvg's own resolver
-    // is the second line so a missed spelling still cannot read a file.
-    let refused = std::mem::take(&mut *refused.lock().expect("resolver lock"));
-    if !refused.is_empty() {
-        return Err(SvgError::ExternalResources(refused));
+    let mut refusals = std::mem::take(&mut *refusals.lock().expect("resolver lock"));
+    // The scan above should already have caught these; the resolver is the
+    // second line so a missed spelling still cannot read a file.
+    if !refusals.external.is_empty() {
+        return Err(SvgError::ExternalResources(refusals.external));
     }
 
     let size = tree.size();
     let (width, height) = (size.width(), size.height());
+    if (width - page.width).abs() > 0.01 || (height - page.height).abs() > 0.01 {
+        return Err(SvgError::Malformed(format!(
+            "the drawing is {width} × {height} units but its viewBox or size says {} × {}",
+            page.width, page.height
+        )));
+    }
     if !(1. ..=MAX_PAGE_SIDE).contains(&width) || !(1. ..=MAX_PAGE_SIDE).contains(&height) {
         return Err(SvgError::PageSize { width, height });
     }
-    let mut unsupported = BTreeSet::new();
-    check_group(tree.root(), &mut unsupported);
-    if !unsupported.is_empty() {
+    refusals.unsupported.extend(scan.unsupported);
+    check_group(tree.root(), &mut refusals.unsupported);
+    if !refusals.unsupported.is_empty() {
         return Err(SvgError::Unsupported(
-            unsupported.into_iter().map(str::to_owned).collect(),
+            refusals
+                .unsupported
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         ));
     }
 
@@ -153,26 +159,258 @@ pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
     })
 }
 
-struct Scan {
-    external: Vec<String>,
-    has_text: bool,
+/// The page an SVG converts to, read from the XML alone (not from usvg): the
+/// root `viewBox` size when present, otherwise its absolute `width`/`height`
+/// in CSS pixels; neither is refused. Use it to check a converted PDF.
+pub fn svg_page_size(input: &[u8]) -> Result<PageSize, SvgError> {
+    let inflated = inflate(input)?;
+    let text = std::str::from_utf8(&inflated)
+        .map_err(|_| SvgError::Malformed("the file is not UTF-8 text".into()))?;
+    page_size_of(text)
 }
 
-/// List every reference to something outside the input bytes.
-fn scan_references(text: &str) -> Result<Scan, SvgError> {
+fn page_size_of(text: &str) -> Result<PageSize, SvgError> {
+    let document = parse_xml(text)?;
+    let root = document.root_element();
+    if let Some([_, _, width, height]) = root.attribute("viewBox").and_then(view_box) {
+        return Ok(PageSize { width, height });
+    }
+    let length = |name: &str| match root.attribute(name) {
+        None => Err(SvgError::Malformed(
+            "the SVG has no viewBox and no width and height, so its page size is unknown".into(),
+        )),
+        Some(value) => css_length(value).ok_or_else(|| {
+            SvgError::Malformed(format!("unsupported {name} {value:?} without a viewBox"))
+        }),
+    };
+    Ok(PageSize {
+        width: length("width")?,
+        height: length("height")?,
+    })
+}
+
+/// A valid `viewBox` (positive width and height), as usvg accepts it.
+fn view_box(value: &str) -> Option<[f32; 4]> {
+    let numbers: Vec<f32> = value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !part.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [x, y, width, height] = <[f32; 4]>::try_from(numbers).ok()?;
+    (width > 0. && height > 0. && [x, y, width, height].iter().all(|v| v.is_finite()))
+        .then_some([x, y, width, height])
+}
+
+/// An absolute CSS length in pixels (96 per inch).
+fn css_length(value: &str) -> Option<f32> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f32 = number.parse().ok()?;
+    let scale = match unit.trim() {
+        "" | "px" => 1.,
+        "in" => 96.,
+        "cm" => 96. / 2.54,
+        "mm" => 96. / 25.4,
+        "pt" => 4. / 3.,
+        "pc" => 16.,
+        _ => return None,
+    };
+    let length = number * scale;
+    length.is_finite().then_some(length)
+}
+
+/// Gzip input inflated with a hard output cap; anything else as is.
+fn inflate(input: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, SvgError> {
+    use std::io::Read;
+    if !input.starts_with(&[0x1f, 0x8b]) {
+        return Ok(input.into());
+    }
+    let mut output = Vec::new();
+    flate2::read::GzDecoder::new(input)
+        .take(MAX_INFLATED_BYTES + 1)
+        .read_to_end(&mut output)
+        .map_err(|error| SvgError::Malformed(format!("broken SVGZ compression ({error})")))?;
+    if output.len() as u64 > MAX_INFLATED_BYTES {
+        return Err(SvgError::Malformed(format!(
+            "the SVGZ expands to more than {} MiB",
+            MAX_INFLATED_BYTES >> 20
+        )));
+    }
+    Ok(output.into())
+}
+
+fn strip_ranges(text: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    let mut ranges = ranges.to_vec();
+    ranges.sort_by_key(|range| range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for range in ranges {
+        out.push_str(&text[from..range.start]);
+        from = range.end;
+    }
+    out.push_str(&text[from..]);
+    out
+}
+
+/// What the href resolvers refused while usvg parsed the tree.
+#[derive(Default)]
+struct Refusals {
+    external: Vec<String>,
+    unsupported: BTreeSet<&'static str>,
+}
+
+const NESTED_IMAGES: &str = "images inside embedded SVG images";
+
+/// usvg's image resolvers, replaced: file and URL hrefs are recorded and
+/// never read; `data:` rasters are kept; a `data:` SVG is scanned like the
+/// outer file and parsed with resolvers that refuse every image, since usvg
+/// would drop them silently. `fonts` is `None` inside an embedded SVG.
+fn resolver(
+    refusals: Arc<Mutex<Refusals>>,
+    fonts: Option<Arc<usvg::fontdb::Database>>,
+) -> usvg::ImageHrefResolver<'static> {
+    let strings = Arc::clone(&refusals);
+    let nested = fonts.is_none();
+    usvg::ImageHrefResolver {
+        resolve_string: Box::new(move |href, _| {
+            let mut refusals = strings.lock().expect("resolver lock");
+            if nested {
+                refusals.unsupported.insert(NESTED_IMAGES);
+            }
+            if !refusals.external.iter().any(|known| known == href) {
+                refusals.external.push(href.to_owned());
+            }
+            None
+        }),
+        resolve_data: Box::new(move |mime, data, _| {
+            if nested {
+                refusals
+                    .lock()
+                    .expect("resolver lock")
+                    .unsupported
+                    .insert(NESTED_IMAGES);
+                return None;
+            }
+            let raster = match mime {
+                "image/jpg" | "image/jpeg" => Some(ImageKind::JPEG(data.clone())),
+                "image/png" => Some(ImageKind::PNG(data.clone())),
+                "image/gif" => Some(ImageKind::GIF(data.clone())),
+                "image/webp" => Some(ImageKind::WEBP(data.clone())),
+                "image/svg+xml" => None,
+                "text/plain" => sniff_raster(&data),
+                _ => return None,
+            };
+            if raster.is_some() {
+                return raster;
+            }
+            let fonts = fonts.clone().expect("outer resolver has fonts");
+            nested_svg(&data, fonts, &refusals)
+        }),
+    }
+}
+
+fn sniff_raster(data: &Arc<Vec<u8>>) -> Option<ImageKind> {
+    let bytes = &data[..];
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(ImageKind::JPEG(data.clone()))
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageKind::PNG(data.clone()))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageKind::GIF(data.clone()))
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageKind::WEBP(data.clone()))
+    } else {
+        None
+    }
+}
+
+/// An SVG embedded as a `data:` image, checked like the outer document.
+fn nested_svg(
+    data: &[u8],
+    fonts: Arc<usvg::fontdb::Database>,
+    refusals: &Arc<Mutex<Refusals>>,
+) -> Option<ImageKind> {
+    let unreadable = || {
+        refusals
+            .lock()
+            .expect("resolver lock")
+            .unsupported
+            .insert("unreadable embedded SVG images");
+        None
+    };
+    let Ok(inflated) = inflate(data) else {
+        return unreadable();
+    };
+    let Ok(text) = std::str::from_utf8(&inflated) else {
+        return unreadable();
+    };
+    let Ok(scan) = scan_references(text, true) else {
+        return unreadable();
+    };
+    {
+        let mut shared = refusals.lock().expect("resolver lock");
+        for reference in scan.external {
+            if !shared.external.contains(&reference) {
+                shared.external.push(reference);
+            }
+        }
+        shared.unsupported.extend(scan.unsupported);
+    }
+    let mut options = usvg::Options {
+        resources_dir: None,
+        fontdb: fonts,
+        ..Default::default()
+    };
+    options.image_href_resolver = resolver(Arc::clone(refusals), None);
+    match Tree::from_str(text, &options) {
+        Ok(tree) => Some(ImageKind::SVG(tree)),
+        Err(_) => unreadable(),
+    }
+}
+
+struct Scan {
+    external: Vec<String>,
+    unsupported: BTreeSet<&'static str>,
+    has_text: bool,
+    /// Root `width`/`height` attribute ranges when a valid viewBox sets the page.
+    root_size_attributes: Vec<std::ops::Range<usize>>,
+}
+
+fn parse_xml(text: &str) -> Result<usvg::roxmltree::Document<'_>, SvgError> {
     let options = usvg::roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
-    let document = usvg::roxmltree::Document::parse_with_options(text, options)
-        .map_err(|error| SvgError::Malformed(error.to_string()))?;
+    usvg::roxmltree::Document::parse_with_options(text, options)
+        .map_err(|error| SvgError::Malformed(error.to_string()))
+}
+
+/// List every reference to something outside the input bytes, and features
+/// usvg would accept but silently change. In an embedded SVG (`nested`),
+/// usvg drops every image, so each `<image>` is refused.
+fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
+    let document = parse_xml(text)?;
     let mut external = Vec::new();
+    let mut unsupported = BTreeSet::new();
     let mut has_text = false;
     let mut add = |reference: &str| {
         let reference = reference.trim().to_owned();
         if !external.contains(&reference) {
             external.push(reference);
         }
+    };
+    let root = document.root_element();
+    let root_size_attributes = if root.attribute("viewBox").and_then(view_box).is_some() {
+        root.attributes()
+            .filter(|a| a.namespace().is_none() && matches!(a.name(), "width" | "height"))
+            .map(|a| a.range())
+            .collect()
+    } else {
+        Vec::new()
     };
     for node in document.descendants() {
         if let Some(pi) = node.pi() {
@@ -186,6 +424,9 @@ fn scan_references(text: &str) -> Result<Scan, SvgError> {
         }
         let name = node.tag_name().name();
         has_text |= matches!(name, "text" | "tspan" | "textPath");
+        if nested && matches!(name, "image" | "feImage") {
+            unsupported.insert(NESTED_IMAGES);
+        }
         for attribute in node.attributes() {
             let value = attribute.value();
             // A hyperlink is followed only on click, never while drawing.
@@ -195,15 +436,40 @@ fn scan_references(text: &str) -> Result<Scan, SvgError> {
             for target in css_urls(value) {
                 add(&target);
             }
+            if (attribute.name() == "stroke-linejoin" && value.trim() == "arcs")
+                || (attribute.name() == "style" && css_has_arcs_join(value))
+            {
+                unsupported.insert(ARCS_JOIN);
+            }
         }
         if name == "style" {
             let css: String = node.children().filter_map(|child| child.text()).collect();
             for target in css_urls(&css).into_iter().chain(css_imports(&css)) {
                 add(&target);
             }
+            if css_has_arcs_join(&css) {
+                unsupported.insert(ARCS_JOIN);
+            }
         }
     }
-    Ok(Scan { external, has_text })
+    Ok(Scan {
+        external,
+        unsupported,
+        has_text,
+        root_size_attributes,
+    })
+}
+
+const ARCS_JOIN: &str = "arcs line joins";
+
+/// usvg ignores `stroke-linejoin: arcs` and strokes with the inherited join.
+fn css_has_arcs_join(css: &str) -> bool {
+    let compact: String = css
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.contains("stroke-linejoin:arcs")
 }
 
 /// The `href` pseudo-attribute of an `xml-stylesheet` instruction.
@@ -298,6 +564,12 @@ fn check_node(node: &Node, unsupported: &mut BTreeSet<&'static str>) {
     match node {
         Node::Group(group) => check_group(group, unsupported),
         Node::Path(path) => {
+            if path
+                .stroke()
+                .is_some_and(|stroke| stroke.linejoin() == LineJoin::MiterClip)
+            {
+                unsupported.insert("miter-clip line joins");
+            }
             let paints = path
                 .fill()
                 .map(|fill| fill.paint())
@@ -381,6 +653,8 @@ struct Canvas {
     /// Current transform relative to this stream's default space, which
     /// shading pattern matrices are expressed in.
     ctm: Transform,
+    /// `ctm` at each open `q`, restored by the matching `Q`.
+    saved: Vec<Transform>,
 }
 
 impl Canvas {
@@ -388,7 +662,18 @@ impl Canvas {
         Self {
             ops: String::new(),
             ctm,
+            saved: Vec::new(),
         }
+    }
+
+    fn save(&mut self) {
+        self.op("q");
+        self.saved.push(self.ctm);
+    }
+
+    fn restore(&mut self) {
+        self.op("Q");
+        self.ctm = self.saved.pop().expect("Q matches a q");
     }
 
     fn op(&mut self, text: &str) {
@@ -602,7 +887,7 @@ impl Writer {
         if group.children().is_empty() {
             return Ok(());
         }
-        canvas.op("q");
+        canvas.save();
         canvas.concat(group.transform());
         if let Some(clip) = group.clip_path() {
             self.clip(canvas, clip);
@@ -612,7 +897,7 @@ impl Writer {
             // Group opacity applies to the composited children, so they go
             // into a transparency group drawn once with that alpha.
             let Some(bbox) = self.visible_box(canvas.ctm) else {
-                canvas.op("Q");
+                canvas.restore();
                 return Ok(());
             };
             let mut inner = Canvas::new(Transform::identity());
@@ -640,7 +925,7 @@ impl Writer {
                 self.node(canvas, node, resources)?;
             }
         }
-        canvas.op("Q");
+        canvas.restore();
         Ok(())
     }
 
@@ -722,7 +1007,7 @@ impl Writer {
         let Some(fill) = path.fill() else {
             return;
         };
-        canvas.op("q");
+        canvas.save();
         let opacity = fill.opacity().get();
         if opacity < 1. {
             let state = self.alpha(opacity, 1.);
@@ -736,14 +1021,14 @@ impl Writer {
         } else {
             "f"
         });
-        canvas.op("Q");
+        canvas.restore();
     }
 
     fn stroke(&mut self, canvas: &mut Canvas, path: &usvg::Path) {
         let Some(stroke) = path.stroke() else {
             return;
         };
-        canvas.op("q");
+        canvas.save();
         let opacity = stroke.opacity().get();
         if opacity < 1. {
             let state = self.alpha(1., opacity);
@@ -757,6 +1042,7 @@ impl Writer {
             LineCap::Square => 2,
         };
         let join = match stroke.linejoin() {
+            // MiterClip is refused by `check_node` before writing starts.
             LineJoin::Miter | LineJoin::MiterClip => 0,
             LineJoin::Round => 1,
             LineJoin::Bevel => 2,
@@ -778,7 +1064,7 @@ impl Writer {
         canvas.op(&line);
         canvas.path(path.data());
         canvas.op("S");
-        canvas.op("Q");
+        canvas.restore();
     }
 
     /// Colour-space and colour operands for a fill (`scn`) or stroke (`SCN`).

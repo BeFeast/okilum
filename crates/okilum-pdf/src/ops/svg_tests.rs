@@ -93,20 +93,195 @@ fn page_matches_the_view_box_and_draws_vector_artwork() {
 }
 
 #[test]
-fn explicit_size_scales_the_view_box() {
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="150" height="100" viewBox="0 0 300 200">
-        <rect x="150" y="0" width="150" height="200" fill="#0000ff"/></svg>"##;
+fn the_view_box_sets_the_page_even_with_a_width_and_height() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 100 50">
+        <rect x="50" y="0" width="50" height="50" fill="#0000ff"/></svg>"##;
+    let expected = PageSize {
+        width: 100.,
+        height: 50.,
+    };
+    assert_eq!(svg_page_size(svg.as_bytes()).unwrap(), expected);
     let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    assert_eq!(pdf.page, expected);
+    let (size, pixel) = render(&pdf.bytes);
+    assert_eq!(size, expected);
+    assert_colour(pixel(25, 25), [255, 255, 255]);
+    assert_colour(pixel(75, 25), [0, 0, 255]);
+
+    // A viewBox origin moves its corner to the page corner.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="3in" viewBox="10 20 100 50">
+        <rect x="10" y="20" width="20" height="20" fill="#0000ff"/></svg>"##;
+    let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    assert_eq!(pdf.page, expected);
+    let (_, pixel) = render(&pdf.bytes);
+    assert_colour(pixel(5, 5), [0, 0, 255]);
+    assert_colour(pixel(25, 25), [255, 255, 255]);
+}
+
+#[test]
+fn without_a_view_box_the_width_and_height_set_the_page() {
+    for (svg, width, height) in [
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2in" height="96px"><rect width="9" height="9"/></svg>"#,
+            192.,
+            96.,
+        ),
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="30"><rect width="9" height="9"/></svg>"#,
+            40.,
+            30.,
+        ),
+    ] {
+        let page = PageSize { width, height };
+        assert_eq!(svg_page_size(svg.as_bytes()).unwrap(), page, "{svg}");
+        assert_eq!(svg_to_pdf(svg.as_bytes()).unwrap().page, page, "{svg}");
+    }
+    // No declared size: usvg would size the page from the content, so refuse.
+    for svg in [
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="9" height="9"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="20"><rect width="9" height="9"/></svg>"#,
+    ] {
+        assert!(
+            matches!(svg_page_size(svg.as_bytes()), Err(SvgError::Malformed(_))),
+            "{svg}"
+        );
+        assert!(
+            matches!(svg_to_pdf(svg.as_bytes()), Err(SvgError::Malformed(_))),
+            "{svg}"
+        );
+    }
+}
+
+#[test]
+fn svgz_is_inflated_with_a_hard_cap() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let gzip = |bytes: &[u8]| {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    };
+    let pdf = svg_to_pdf(&gzip(DRAWING.as_bytes())).unwrap();
+    assert_eq!(pdf.page.width, 300.);
+
+    // 33 MiB of whitespace after a valid start: refused before parsing.
+    let mut bomb = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+    bomb.resize(33 << 20, b' ');
+    let compressed = gzip(&bomb);
+    assert!(compressed.len() < 1 << 20);
+    for result in [
+        svg_to_pdf(&compressed).map(|_| ()),
+        svg_page_size(&compressed).map(|_| ()),
+    ] {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("more than 32 MiB"), "{error}");
+    }
+    // Exactly at the cap is still read in full (then fails as XML, not as a bomb).
+    let mut edge = b"<svg".to_vec();
+    edge.resize(32 << 20, b' ');
+    let error = svg_to_pdf(&gzip(&edge)).unwrap_err();
+    assert!(!error.to_string().contains("more than"), "{error}");
+}
+
+#[test]
+fn sibling_groups_do_not_share_transforms_for_gradients() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+      <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="40" y2="0">
+        <stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/>
+      </linearGradient>
+      <g transform="translate(10 0)"><rect width="40" height="10" fill="url(#g)"/></g>
+      <g transform="translate(0 20)"><rect width="40" height="10" fill="url(#g)"/></g>
+    </svg>"##;
+    let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    let document = lopdf::Document::load_mem(&pdf.bytes).unwrap();
+    let mut matrices: Vec<Vec<f32>> = document
+        .objects
+        .values()
+        .filter_map(|object| object.as_dict().ok())
+        .filter(|dict| dict.has_type(b"Pattern"))
+        .map(|dict| {
+            dict.get(b"Matrix")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_float().unwrap())
+                .collect()
+        })
+        .collect();
+    matrices.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Pattern space → page space: the y flip and each group's own offset only.
     assert_eq!(
-        pdf.page,
-        PageSize {
-            width: 150.,
-            height: 100.
-        }
+        matrices,
+        [
+            vec![1., 0., 0., -1., 0., 80.],
+            vec![1., 0., 0., -1., 10., 100.]
+        ]
     );
     let (_, pixel) = render(&pdf.bytes);
-    assert_colour(pixel(40, 50), [255, 255, 255]);
-    assert_colour(pixel(110, 50), [0, 0, 255]);
+    // Each gradient runs red to blue across its own group's rectangle.
+    assert_colour(pixel(10, 5), [250, 0, 5]);
+    assert_colour(pixel(49, 5), [3, 0, 252]);
+    assert_colour(pixel(0, 25), [250, 0, 5]);
+    assert_colour(pixel(39, 25), [3, 0, 252]);
+}
+
+#[test]
+fn images_inside_an_embedded_svg_are_refused_not_dropped() {
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&[255, 0, 0, 255].repeat(4), 2, 2, ExtendedColorType::Rgba8)
+        .unwrap();
+    let outer = |inner: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+              <image width="100" height="100" href="data:image/svg+xml;base64,{}"/></svg>"#,
+            base64(inner.as_bytes())
+        )
+    };
+    let blue = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#0000ff"/></svg>"##;
+    let pdf = svg_to_pdf(outer(blue).as_bytes()).unwrap();
+    let (_, pixel) = render(&pdf.bytes);
+    assert_colour(pixel(50, 50), [0, 0, 255]);
+
+    let with_image = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image width="10" height="10" href="data:image/png;base64,{}"/></svg>"#,
+        base64(&png)
+    );
+    assert_eq!(
+        svg_to_pdf(outer(&with_image).as_bytes()).unwrap_err(),
+        SvgError::Unsupported(vec![NESTED_IMAGES.to_owned()])
+    );
+
+    let remote = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image width="10" height="10" xlink:href="https://example.invalid/n.png"/><rect width="1" height="1" fill="url(https://example.invalid/p.svg#q)"/></svg>"#;
+    assert_eq!(
+        svg_to_pdf(outer(remote).as_bytes()).unwrap_err(),
+        SvgError::ExternalResources(vec![
+            "https://example.invalid/n.png".into(),
+            "https://example.invalid/p.svg#q".into(),
+        ])
+    );
+}
+
+#[test]
+fn miter_clip_and_arcs_joins_are_refused() {
+    let line = |join: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1 1 L5 9 L9 1" fill="none" stroke="black" {join}/></svg>"#
+        )
+    };
+    for (join, listed) in [
+        (r#"stroke-linejoin="miter-clip""#, "miter-clip line joins"),
+        (r#"stroke-linejoin="arcs""#, "arcs line joins"),
+        (r#"style="stroke-linejoin : arcs""#, "arcs line joins"),
+    ] {
+        assert_eq!(
+            svg_to_pdf(line(join).as_bytes()).unwrap_err(),
+            SvgError::Unsupported(vec![listed.to_owned()]),
+            "{join}"
+        );
+    }
+    assert!(svg_to_pdf(line(r#"stroke-linejoin="bevel""#).as_bytes()).is_ok());
 }
 
 #[test]

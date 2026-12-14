@@ -1,7 +1,7 @@
 //! Convert one local SVG into a sibling one-page vector PDF (#3885).
 
 use super::{Progress, ToolError, ToolInput, ToolOutcome};
-use okilum_pdf::ops::svg::svg_to_pdf;
+use okilum_pdf::ops::svg::{svg_page_size, svg_to_pdf};
 use okilum_pdf::{write_output, OutputCheck, OutputTarget};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,12 +54,14 @@ pub(super) fn run(
     // Read only: the SVG is never opened for writing.
     let bytes = std::fs::read(&source)
         .map_err(|error| ToolError::Io(format!("Could not read {}: {error}", source.display())))?;
+    // The page the SVG asks for, read from its viewBox independently of the
+    // converter, is what the published PDF must have.
+    let expected = svg_page_size(&bytes).map_err(ToolError::Svg)?;
     let pdf = svg_to_pdf(&bytes).map_err(ToolError::Svg)?;
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
     progress(1, 2, "Verifying output…".into());
-    let expected = pdf.page;
     let check = OutputCheck::new()
         .expected_pages(1)
         .require_ink_every_page()
