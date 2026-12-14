@@ -2,6 +2,7 @@
 //!
 //! Ready tools run end to end on the background job queue.
 
+pub mod compress;
 pub mod create;
 pub mod forms;
 pub mod svg;
@@ -29,6 +30,8 @@ pub enum ToolId {
     CreateFromImages,
     ExportPng,
     SvgToPdf,
+    Compress,
+    CompressScan,
 }
 
 impl ToolId {
@@ -49,6 +52,8 @@ impl ToolId {
             Self::FillForms => "Fill Forms",
             Self::CreateFromImages => "Create from Images",
             Self::SvgToPdf => "SVG to PDF",
+            Self::Compress => "Compress PDF",
+            Self::CompressScan => "Compress scan (lossy)",
         }
     }
 
@@ -59,6 +64,7 @@ impl ToolId {
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
             Self::CreateFromImages | Self::SvgToPdf => "Create",
+            Self::Compress | Self::CompressScan => "Compress",
         }
     }
 
@@ -77,6 +83,12 @@ impl ToolId {
             Self::SvgToPdf => {
                 "Turn one local SVG into a one-page vector PDF sized to its viewBox. Links to other files or URLs are not fetched."
             }
+            Self::Compress => {
+                "Losslessly compress streams into a smaller sibling copy without altering structure."
+            }
+            Self::CompressScan => {
+                "Downsample opaque scan images to ~150 dpi and re-encode as JPEG (quality 75)."
+            }
         }
     }
 
@@ -89,6 +101,8 @@ impl ToolId {
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
             Self::SvgToPdf => "Convert to PDF",
+            Self::Compress => "Compress Copy",
+            Self::CompressScan => "Compress Scan (Lossy)",
         }
     }
 
@@ -107,6 +121,7 @@ impl ToolId {
             }
             Self::PageOps => preview_pdf_target(source, "merged"),
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
+            Self::Compress | Self::CompressScan => preview_pdf_target(source, "compressed"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::SvgToPdf => svg::preview(source),
             Self::CreateFromImages => {
@@ -156,6 +171,10 @@ pub enum ToolOutcome {
         folder: PathBuf,
         pages: usize,
     },
+    CompressNoSavings {
+        original_bytes: u64,
+        candidate_bytes: u64,
+    },
     PdfWritten {
         published: PublishedOutput,
         summary: String,
@@ -184,6 +203,7 @@ pub enum ToolError {
     Create(okilum_pdf::ops::create::CreateError),
     Svg(okilum_pdf::ops::svg::SvgError),
     NoSvg,
+    Compress(okilum_pdf::ops::compress::CompressError),
     Output(OutputError),
     PageOp(PageOpError),
     Replace(okilum_pdf::replace::ReplaceError),
@@ -247,6 +267,39 @@ impl std::fmt::Display for ToolError {
             Self::Create(error) => write!(f, "{error}"),
             Self::Svg(error) => write!(f, "{error} No PDF was written."),
             Self::NoSvg => f.write_str("Open an SVG file first."),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Cancelled) => {
+                f.write_str("Operation cancelled.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Encrypted) => f.write_str(
+                "Cannot compress an encrypted PDF. Run Unlock first and compress the unlocked copy.",
+            ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::Signed) => f.write_str(
+                "Cannot compress a signed PDF because rewriting it would invalidate its signature.",
+            ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::HasRevisionHistory) => {
+                f.write_str("This PDF has revision history; not compressed.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::UnsupportedXref) => {
+                f.write_str(
+                    "This PDF uses cross-reference streams or multiple xref sections; not compressed.",
+                )
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::DamagedStructure(reason)) => {
+                write!(
+                    f,
+                    "This PDF has damaged structure ({reason}); not compressed."
+                )
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::TooLarge {
+                bytes,
+                max_bytes,
+            }) => write!(
+                f,
+                "This PDF is too large to compress losslessly ({} > {} limit).",
+                compress::format_bytes(*bytes),
+                compress::format_bytes(*max_bytes),
+            ),
+            Self::Compress(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -281,6 +334,8 @@ pub fn run_tool(
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
         ToolId::SvgToPdf => svg::run(input, progress, cancel),
+        ToolId::Compress => compress::run(input, progress, cancel),
+        ToolId::CompressScan => compress::run_scan(input, progress, cancel),
     }
 }
 
