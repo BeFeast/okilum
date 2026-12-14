@@ -853,6 +853,62 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def read_active_unpacked_build(image):
+    path = image.parent / '.unpacked-active'
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat_module.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o600:
+        raise Refused('unsafe unpacked active record')
+    text = path.read_text(encoding='utf-8').strip()
+    return int(text) if text.isdigit() else None
+
+
+def activate_unpacked_from_stage(image, build, stage):
+    """Mirror APPLY's activate_unpacked_build_sh for beta-deliver."""
+    src = stage / 'unpacked-next'
+    runtime = src / 'usr' / 'bin' / 'okilum'
+    if not runtime.is_file() or not os.access(runtime, os.X_OK):
+        return False
+    dest = image.parent / 'unpacked' / str(build)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        shutil.rmtree(dest)
+    src.rename(dest)
+    fsync_dir(dest)
+    atomic_write(image.parent / '.unpacked-active', f'{build}\n')
+    return True
+
+
+def unpack_image_into_stage(image, stage):
+    next_dir = stage / 'unpacked-next'
+    if next_dir.exists():
+        shutil.rmtree(next_dir)
+    next_dir.mkdir()
+    try:
+        subprocess.run([str(image), '--appimage-extract'], cwd=next_dir, check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        shutil.rmtree(next_dir, ignore_errors=True)
+        return False
+    return (next_dir / 'usr' / 'bin' / 'okilum').is_file()
+
+
+def restore_previous_unpacked_active(image, stage):
+    path = stage / 'previous-unpacked-build'
+    if not path.is_file():
+        return True
+    text = path.read_text(encoding='utf-8').strip()
+    if not text.isdigit():
+        return False
+    runtime = image.parent / 'unpacked' / text / 'usr' / 'bin' / 'okilum'
+    if not runtime.is_file():
+        return False
+    atomic_write(image.parent / '.unpacked-active', f'{text}\n')
+    return True
+
+
 def apply(settings, release, payload):
     """Replace the managed AppImage with the APPLY transaction of lib.rs.
     Returns (stage, previous build or None)."""
@@ -883,6 +939,10 @@ def apply(settings, release, payload):
     write_build(image, release['build'], new)
     os.link(image, stage / 'previous.AppImage')
     atomic_write(stage / 'expected.json', json.dumps(release, separators=(',', ':')))
+    atomic_write(stage / 'expected-build', str(release['build']))
+    previous_unpacked = read_active_unpacked_build(image)
+    if previous_unpacked is not None:
+        atomic_write(stage / 'previous-unpacked-build', str(previous_unpacked))
     with open(stage / 'apply.log', 'a') as log:
         if not os.path.samefile(image, stage / 'previous.AppImage') or sha256(stage / 'previous.AppImage') != original:
             os.unlink(stage / 'previous.AppImage')
@@ -892,6 +952,12 @@ def apply(settings, release, payload):
             raise Refused('staged payload changed')
         os.replace(new, image)
         fsync_dir(image.parent)
+        if not unpack_image_into_stage(image, stage) or not activate_unpacked_from_stage(
+                image, release['build'], stage):
+            os.replace(stage / 'previous.AppImage', image)
+            fsync_dir(image.parent)
+            restore_previous_unpacked_active(image, stage)
+            raise Refused('unpacked activation failed; restored previous AppImage')
         log.write(f'Applied build {release["build"]} by okilum-beta-deliver; previous.AppImage is the manual rollback copy\n')
     return stage, previous_build
 
@@ -903,6 +969,7 @@ def roll_back(settings, release, stage, previous_build):
         return False
     os.replace(stage / 'previous.AppImage', image)
     fsync_dir(image.parent)
+    restore_previous_unpacked_active(image, stage)
     if previous_build is not None:
         write_build(image, previous_build, image)
     with open(stage / 'apply.log', 'a') as log:

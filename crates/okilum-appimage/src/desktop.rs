@@ -19,7 +19,7 @@ pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
         home.is_absolute(),
         "Desktop integration needs an absolute home"
     );
-    let share = crate::xdg::data_home(home);
+    let share = crate::xdg::data_home_for_install(home);
     Ok((
         share.join("applications/okilum-appimage.desktop"),
         share.join("icons/hicolor/scalable/apps/okilum-appimage.svg"),
@@ -33,7 +33,7 @@ pub fn launcher(home: &Path) -> Result<PathBuf> {
         home.is_absolute(),
         "Desktop integration needs an absolute home"
     );
-    Ok(crate::xdg::data_home(home)
+    Ok(crate::xdg::data_home_for_install(home)
         .join("okilum")
         .join(LAUNCHER_NAME))
 }
@@ -253,6 +253,28 @@ pub fn refresh_caches(home: &Path) {
     }
 }
 
+/// `mimeinfo.cache` under the applications directory is missing or older than our
+/// `.desktop` file, so launchers may not see the current handler until refreshed.
+pub fn desktop_mime_cache_stale(home: &Path) -> bool {
+    let Ok((desktop, _)) = paths(home) else {
+        return false;
+    };
+    let Ok(desktop_meta) = fs::metadata(&desktop) else {
+        return false;
+    };
+    let Some(applications) = desktop.parent() else {
+        return false;
+    };
+    let cache = applications.join("mimeinfo.cache");
+    let Ok(cache_meta) = fs::metadata(&cache) else {
+        return true;
+    };
+    matches!(
+        (cache_meta.modified(), desktop_meta.modified()),
+        (Ok(cache_mtime), Ok(desktop_mtime)) if cache_mtime < desktop_mtime
+    )
+}
+
 /// Spawn [`refresh_caches`] on a background thread so startup never blocks on
 /// `update-desktop-database` or `gtk-update-icon-cache`.
 pub fn refresh_caches_async(home: &Path) {
@@ -262,9 +284,9 @@ pub fn refresh_caches_async(home: &Path) {
         .spawn(move || refresh_caches(&home));
 }
 
-/// Silent, idempotent refresh on every AppImage launch, including a moved image.
-/// Call off the UI thread; report errors without blocking ordinary startup.
-/// Passing an image does not grant update authority or change channel selection.
+/// Publish desktop integration when needed. Cache refresh after install/update
+/// is handled by [`enter_managed`] (async when unchanged, synchronous on the
+/// handoff path that re-execs the managed install).
 pub fn install(home: &Path, image: &Path) -> Result<()> {
     install_if_changed(home, image).map(|_| ())
 }
@@ -947,5 +969,23 @@ for section, target, expected in cases:
             "updating desktop entry must report changed"
         );
         assert!(!install_if_changed(home.path(), &image).unwrap());
+    }
+
+    #[test]
+    fn desktop_mime_cache_stale_detects_missing_and_older_cache() {
+        use std::time::Duration;
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        fs::write(&image, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        install(home.path(), &image).unwrap();
+        let (desktop, _) = paths(home.path()).unwrap();
+        let cache = desktop.parent().unwrap().join("mimeinfo.cache");
+        assert!(desktop_mime_cache_stale(home.path()));
+        fs::write(&cache, b"cache").unwrap();
+        assert!(!desktop_mime_cache_stale(home.path()));
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(&desktop, fs::read(&desktop).unwrap()).unwrap();
+        assert!(desktop_mime_cache_stale(home.path()));
     }
 }
