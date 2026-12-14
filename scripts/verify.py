@@ -2242,18 +2242,21 @@ def run_app(args, scenario, output, result):
                                 vault = cutover_fixture(vault, step['cutover'])
                             if step.get('restart') or 'reopen' in step:
                                 previous_launches = {event.get('launch') for event in trace_events(root)}
-                                rig.close()
+                                keep_rig = bool(step.get('keep_rig'))
+                                if not keep_rig:
+                                    rig.close()
                                 # Edit the vault only once the previous app has exited, so its
                                 # watcher cannot rebuild the cached tree before the relaunch.
                                 if from_first_frame and 'vault_replace' in step:
                                     replace_vault_text(vault, step['vault_replace'])
-                                rig = Rig(root, 1366, input_methods=None, **rig_options)
-                                rig.env['OKILUM_STATE_DIR'] = str(state)
-                                if t3 is not None:
-                                    rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
-                                if feedback_intake_endpoint is not None:
-                                    rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
-                                    rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
+                                if not keep_rig:
+                                    rig = Rig(root, 1366, input_methods=None, **rig_options)
+                                    rig.env['OKILUM_STATE_DIR'] = str(state)
+                                    if t3 is not None:
+                                        rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
+                                    if feedback_intake_endpoint is not None:
+                                        rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
+                                        rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',

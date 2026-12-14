@@ -1,0 +1,21 @@
+# Relaunching Okilum in the same headless sway Wayland seat after virtual
+# keyboard shortcuts must open the second reader window instead of panicking
+# when wl_keyboard.modifiers arrives before wl_keyboard.keymap (#3904).
+appearance: light
+note: |
+  # Wayland Relaunch
+
+  The quick brown fox survives a Wayland relaunch.
+region: [245, 90, 900, 540]
+ready_text: quick brown fox
+rig:
+  persistent_pointer: true
+steps:
+  - id: toggle-notes-before-quit
+    keys: [bar]
+    mods: [ctrl, shift]
+    text: quick brown fox
+  - id: relaunch-same-seat
+    restart: true
+    keep_rig: true
+    text: quick brown fox
