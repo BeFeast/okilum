@@ -161,7 +161,9 @@ fn not_installed_reports_only_this_attempts_path_free_lines() {
     // A later helper session that is not an apply for this process.
     append(
         &f.log,
-        &format!("[update:6000] [09:05:00] [ INFO] {BANNER}\n[update:6000] [09:05:00] [ERROR] later helper\n"),
+        &format!(
+            "[update:6000] [09:05:00] [ INFO] {BANNER}\n[update:6000] [09:05:00] [ERROR] later helper\n"
+        ),
     );
 
     let outcome = take(&f, "0.1.1").unwrap();
@@ -401,13 +403,14 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
     let f = fixture("");
     let mut logged = Vec::new();
     let mut shown = Vec::new();
+    let mut returned = Vec::new();
     for running in ["0.1.2", "0.1.1", "0.1.1"] {
         arm(&f);
         append(
             &f.log,
             &session(4100 + logged.len() as u32, ARMING, &[FINAL_ERROR]),
         );
-        report_with(
+        let outcome_message = report_with(
             &f.state,
             (Some(ATTEMPT), running),
             &|| NOW + 20,
@@ -416,23 +419,30 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
             |name, text| logged.push((name.to_owned(), text.to_owned())),
             |message| shown.push(message),
         );
+        returned.push(outcome_message);
     }
     let names: Vec<_> = logged.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["installed", "not_installed", "not_installed"]);
     assert_eq!(shown.len(), 2);
+    assert_eq!(returned[0], None);
+    assert_eq!(returned[1].as_deref(), Some(shown[0].as_str()));
+    assert_eq!(returned[2].as_deref(), Some(shown[1].as_str()));
     assert!(
         shown[0].contains("Okilum 0.1.1 started again"),
         "{}",
         shown[0]
     );
-    report_with(
-        &f.state,
-        (Some(ATTEMPT), "0.1.1"),
-        &|| NOW,
-        None,
-        &mut || (),
-        |_, _| panic!(),
-        |_| panic!(),
+    assert_eq!(
+        report_with(
+            &f.state,
+            (Some(ATTEMPT), "0.1.1"),
+            &|| NOW,
+            None,
+            &mut || (),
+            |_, _| panic!(),
+            |_| panic!(),
+        ),
+        None
     );
 }
 
@@ -537,5 +547,83 @@ fn velopack_log_matches_update_exe_naming() {
         Path::new("L")
             .join("velopack")
             .join("velopack_Example.App.log")
+    );
+}
+
+#[test]
+fn manual_relaunch_after_grace_reports_elevation_failure_once_with_reinstall_guidance() {
+    const ACCESS_DENIED: &str = r#"[ERROR] An error has occurred: Error applying package: Os { code: 5, kind: PermissionDenied, message: "Access is denied." }"#;
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[ACCESS_DENIED]));
+    let wait = &mut || ();
+    // Update.exe exited without relaunching Okilum; user opens Okilum manually
+    // after the relaunch grace window.
+    let outcome = take_at(&f.state, (None, "0.1.1"), &|| NOW + 90, Some(&f.log), wait)
+        .expect("manual launch after grace should report failed update");
+    assert_eq!(outcome.name(), "not_installed");
+    let message = outcome
+        .message()
+        .expect("failed update must surface a message");
+    assert!(message.contains("0.1.2 was not installed"), "{message}");
+    assert!(
+        message.to_ascii_lowercase().contains("permission"),
+        "{message}"
+    );
+    assert!(
+        message.to_ascii_lowercase().contains("reinstall okilum"),
+        "{message}"
+    );
+    assert!(!published(&f, ATTEMPT), "attempt must be consumed");
+    // A third launch is clean and does not repeat the error.
+    assert_eq!(
+        take_at(&f.state, (None, "0.1.1"), &|| NOW + 120, Some(&f.log), wait),
+        None
+    );
+}
+
+#[test]
+fn manual_relaunch_with_expected_or_newer_version_clears_attempt_silently() {
+    let f = fixture("");
+    let wait = &mut || ();
+    // Reached expected version without Velopack passing --update-restart-attempt.
+    arm(&f);
+    let outcome = take_at(&f.state, (None, "0.1.2"), &|| NOW + 20, Some(&f.log), wait)
+        .expect("expected version should clear pending attempt");
+    assert_eq!(outcome, Outcome::Installed { to: "0.1.2".into() });
+    assert_eq!(outcome.message(), None);
+    assert!(!published(&f, ATTEMPT));
+
+    // Exceeded expected version (e.g. user manually installed a newer build).
+    arm(&f);
+    let outcome = take_at(&f.state, (None, "0.1.9"), &|| NOW + 20, Some(&f.log), wait)
+        .expect("newer version should clear pending attempt");
+    assert_eq!(outcome.message(), None);
+    assert!(!published(&f, ATTEMPT));
+}
+
+#[test]
+fn corrupt_pending_record_on_manual_launch_is_removed_safely() {
+    let f = fixture("");
+    std::fs::create_dir_all(&f.state).unwrap();
+    let corrupt = record_path(&f.state, "corrupt1").unwrap();
+    std::fs::write(&corrupt, b"not-a-valid-header\n\0garbage").unwrap();
+    let wait = &mut || ();
+    assert_eq!(
+        take_at(&f.state, (None, "0.1.1"), &|| NOW + 20, Some(&f.log), wait),
+        None
+    );
+    assert!(!corrupt.exists(), "corrupt record must be cleaned up");
+}
+
+#[test]
+fn generic_not_installed_message_includes_reinstall_guidance() {
+    let f = fixture("");
+    arm(&f);
+    let outcome = take_waiting(&f, "0.1.1", &mut || ()).unwrap();
+    let message = outcome.message().unwrap();
+    assert!(
+        message.to_ascii_lowercase().contains("reinstall okilum"),
+        "{message}"
     );
 }

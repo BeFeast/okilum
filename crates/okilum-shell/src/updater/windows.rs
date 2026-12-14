@@ -118,7 +118,9 @@ fn restart_verified(cx: &mut gpui::App) {
                 );
             }
             if !state.begin_restart(&id) {
-                super::restart_feedback::refused("The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.");
+                super::restart_feedback::refused(
+                    "The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.",
+                );
                 return Ok(());
             }
         }
@@ -447,13 +449,30 @@ fn settings() -> bool {
 }
 
 pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
-    if settings() {
-        // What the last Restart now installed; a silent Velopack rollback is shown (#3756).
-        let state = crate::reader_ui_state::state_directory(cx);
-        if let (Ok(state), Some(running), Ok(manager)) = (state, package_version(), manager()) {
-            let launch = (attempt, running, manager.get_app_id());
-            restart_record::report_in_background(state, launch, super::restart_feedback::record);
-        }
+    let installed = settings();
+    // Reconcile the last Restart now attempt even if Update.exe failed without
+    // relaunching Okilum or left the helper needing repair (#3756, #3320).
+    if let Ok(state) = crate::reader_ui_state::state_directory(cx) {
+        let running =
+            package_version().unwrap_or_else(|| env!("OKILUM_RELEASE_VERSION").to_owned());
+        let app_id = manager()
+            .ok()
+            .map_or_else(|| "BeFeast.Okilum".to_owned(), |m| m.get_app_id());
+        let launch = (attempt, running, app_id);
+        restart_record::report_in_background_then(
+            state,
+            launch,
+            super::restart_feedback::record,
+            move |message| {
+                if let Some(message) = message {
+                    super::status::set(super::status::CheckStatus::Note(message.clone()));
+                    super::restart_feedback::refused(message);
+                } else if installed {
+                    super::startup_check();
+                }
+            },
+        );
+    } else if installed {
         super::startup_check();
     }
 }

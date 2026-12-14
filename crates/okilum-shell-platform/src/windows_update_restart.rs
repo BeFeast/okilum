@@ -27,6 +27,12 @@ const HEADER: &str = "okilum-update-restart 3";
 pub const ATTEMPT_ARGUMENT: &str = "--update-restart-attempt";
 /// A record older than this describes another launch, not the relaunch.
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// While Update.exe may still be retrying and about to relaunch Okilum with
+/// `--update-restart-attempt`, an ordinary launch of the old version leaves the
+/// record for that relaunch. Past this grace window, Update.exe did not
+/// relaunch Okilum (e.g. elevation denied or installer exit) and an ordinary
+/// launch reconciles the pending attempt (#3320).
+const RELAUNCH_GRACE: Duration = Duration::from_secs(60);
 /// Velopack log lines kept in the diagnostic.
 const EXCERPT_LINES: usize = 12;
 const LINE_CHARS: usize = 400;
@@ -55,6 +61,8 @@ pub enum Outcome {
         log: Option<Vec<String>>,
         /// Velopack reported the app folder in use.
         in_use: bool,
+        /// Velopack reported a permission or elevation error.
+        access_denied: bool,
     },
     /// Neither version: this copy was changed in another way since.
     Unrelated { from: String, to: String },
@@ -105,17 +113,26 @@ impl Outcome {
     /// The text shown to the person, only when the update was not installed.
     pub fn message(&self) -> Option<String> {
         let Self::NotInstalled {
-            from, to, in_use, ..
+            from,
+            to,
+            in_use,
+            access_denied,
+            ..
         } = self
         else {
             return None;
         };
         let reason = if *in_use {
             "Windows kept the Okilum app folder in use. Close any terminal, editor or other \
-             program that Okilum opened, then choose Restart now again."
+             program that Okilum opened, then choose Restart now again, or download and \
+             reinstall Okilum."
+        } else if *access_denied {
+            "Windows denied permission to update the Okilum app folder. Download and reinstall \
+             Okilum, or run the installer with administrator permission."
         } else {
-            "Choose Restart now again. If it keeps failing, restart Windows, and send \
-             Feedback from Okilum: the diagnostic log has the updater's details."
+            "Download and reinstall Okilum, or try checking for updates again. If it keeps \
+             failing, restart Windows, and send Feedback from Okilum: the diagnostic log has \
+             the updater's details."
         };
         Some(format!(
             "Okilum {to} was not installed, so Okilum {from} started again. {reason}"
@@ -249,11 +266,14 @@ fn sweep(state: &Path, now: u64) {
 /// Reports on a background thread what this process's restart attempt
 /// installed: `launch` is the attempt id from the command line, the running
 /// version and the Velopack app id. `log` gets the outcome name and diagnostic;
-/// the message box appears when the update was not installed.
-pub fn report_in_background(
+/// the message box appears when the update was not installed. `on_outcome`
+/// receives the user-facing failure message (if any) so the shell can surface
+/// it in updater status or proceed with startup checks (#3320).
+pub fn report_in_background_then(
     state: PathBuf,
     launch: (Option<String>, String, String),
     log: fn(&str, &str),
+    on_outcome: impl FnOnce(Option<String>) + Send + 'static,
 ) {
     let _ = std::thread::Builder::new()
         .name("update-restart-report".into())
@@ -262,7 +282,8 @@ pub fn report_in_background(
             let velopack = local_velopack_log(&app_id);
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
             let launch = (attempt.as_deref(), running.as_str());
-            report_with(&state, launch, &now, velopack.as_deref(), wait, log, show);
+            let message = report_with(&state, launch, &now, velopack.as_deref(), wait, log, show);
+            on_outcome(message);
         });
 }
 
@@ -274,13 +295,14 @@ fn report_with(
     wait: &mut dyn FnMut(),
     log: impl FnOnce(&str, &str),
     show: impl FnOnce(String),
-) {
-    if let Some(outcome) = take_at(state, launch, clock, velopack, wait) {
-        log(outcome.name(), &outcome.diagnostic());
-        if let Some(message) = outcome.message() {
-            show(message);
-        }
+) -> Option<String> {
+    let outcome = take_at(state, launch, clock, velopack, wait)?;
+    log(outcome.name(), &outcome.diagnostic());
+    let message = outcome.message();
+    if let Some(text) = message.clone() {
+        show(text);
     }
+    message
 }
 
 /// The fields `prepare` wrote.
@@ -330,51 +352,74 @@ fn expired(record: &Record, now: u64) -> bool {
     now.saturating_sub(record.armed_at) > LIFETIME.as_secs() || record.armed_at > now + 60
 }
 
-/// Removes every published record that reads as past `LIFETIME`; reports the
-/// first. The clock is read after each file, so a record published while the
-/// scan runs is never older than it; a future-dated one is left to the age
-/// sweep at the next arming. A fresh attempt is therefore never lost.
-fn remove_expired(state: &Path, clock: &dyn Fn() -> u64) -> Option<Outcome> {
-    let (mut first, prefix) = (None, format!("{RECORD}-"));
-    for entry in std::fs::read_dir(state).ok()?.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
-            continue;
-        }
-        let stale = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| parse(&text))
-            .is_some_and(|record| clock().saturating_sub(record.armed_at) > LIFETIME.as_secs());
-        if let Some(record) = stale.then(|| claim(state, &entry.path())).flatten() {
-            let (from, to) = (record.from, record.to);
-            first.get_or_insert(Outcome::Expired { from, to });
-        }
-    }
-    first
-}
-
-/// Consumes this launch's record: the one named by its attempt id
-/// (`launch.0`), which only Velopack's relaunch carries. An ordinary launch
-/// during Velopack's retries has no id and leaves it. `launch.1` is the
-/// running version. Without an own record, expired records are removed.
-fn take_at(
+/// Scans published records when this launch did not match a specific attempt id.
+/// Corrupt records are removed safely. Records past `LIFETIME` are removed and
+/// reported as `Expired`. On an ordinary launch (`allow_unclaimed`), a live
+/// record is also reconciled if the running version already moved off `from`
+/// (update applied or replaced) or `RELAUNCH_GRACE` elapsed without Velopack
+/// relaunching Okilum (#3320). The clock is read after each file, so a record
+/// published while the scan runs is never older than it; a future-dated one is
+/// left to the age sweep at the next arming.
+fn scan_unclaimed(
     state: &Path,
-    launch: (Option<&str>, &str),
+    running: &str,
+    allow_unclaimed: bool,
     clock: &dyn Fn() -> u64,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
 ) -> Option<Outcome> {
-    let (attempt, running) = launch;
-    let own = attempt
-        .and_then(|attempt| record_path(state, attempt))
-        .and_then(|path| claim(state, &path))
-        .filter(|record| Some(record.attempt.as_str()) == attempt);
-    let Some(record) = own else {
-        return remove_expired(state, clock);
-    };
-    if expired(&record, clock()) {
-        let (from, to) = (record.from, record.to);
-        return Some(Outcome::Expired { from, to });
+    let (mut first_expired, mut reconciled, prefix) = (None, None, format!("{RECORD}-"));
+    for entry in std::fs::read_dir(state).ok()?.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Some(record) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| parse(&text))
+        else {
+            // Published records are published atomically via rename, so an
+            // unparseable file is corrupt; remove it safely without reporting.
+            let _ = claim(state, &path);
+            continue;
+        };
+        let current = clock();
+        if current.saturating_sub(record.armed_at) > LIFETIME.as_secs() {
+            if let Some(record) = claim(state, &path) {
+                let (from, to) = (record.from, record.to);
+                first_expired.get_or_insert(Outcome::Expired { from, to });
+            }
+            continue;
+        }
+        if !allow_unclaimed || reconciled.is_some() || record.armed_at > current + 60 {
+            continue;
+        }
+        let version_changed = running != record.from;
+        let past_grace = current.saturating_sub(record.armed_at) > RELAUNCH_GRACE.as_secs();
+        if version_changed || past_grace {
+            if let Some(claimed) = claim(state, &path) {
+                reconciled = Some(reconcile(claimed, running, velopack, wait));
+            }
+        }
     }
+    reconciled.or(first_expired)
+}
+
+fn is_access_denied(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("access is denied")
+        || lower.contains("permissiondenied")
+        || lower.contains("permission denied")
+        || lower.contains("os { code: 5")
+        || lower.contains("requires elevation")
+}
+
+fn reconcile(
+    record: Record,
+    running: &str,
+    velopack: Option<&Path>,
+    wait: &mut dyn FnMut(),
+) -> Outcome {
     let Record {
         from,
         to,
@@ -383,10 +428,10 @@ fn take_at(
         ..
     } = record;
     if running == to {
-        return Some(Outcome::Installed { to });
+        return Outcome::Installed { to };
     }
     if running != from {
-        return Some(Outcome::Unrelated { from, to });
+        return Outcome::Unrelated { from, to };
     }
     // Velopack may still be writing this session's final line. Without a
     // matching session after the waits, correlation failed and no lines are
@@ -409,6 +454,9 @@ fn take_at(
             line.contains("Unable to start the update") || line.contains("used by another process")
         })
     });
+    let access_denied = session
+        .as_ref()
+        .is_some_and(|session| session.lines.iter().any(|line| is_access_denied(line)));
     let log = session.map(|session| {
         let kept: Vec<String> = session
             .lines
@@ -418,12 +466,41 @@ fn take_at(
         let skip = kept.len().saturating_sub(EXCERPT_LINES);
         kept.into_iter().skip(skip).collect()
     });
-    Some(Outcome::NotInstalled {
+    Outcome::NotInstalled {
         from,
         to,
         log,
         in_use,
-    })
+        access_denied,
+    }
+}
+
+/// Consumes this launch's record: the one named by its attempt id
+/// (`launch.0`), which only Velopack's relaunch carries. An ordinary launch
+/// during Velopack's retries has no id and leaves a live record of the old
+/// version until `RELAUNCH_GRACE` elapses; once the running version changes or
+/// `RELAUNCH_GRACE` passes, it reconciles the unclaimed record (#3320).
+/// `launch.1` is the running version.
+fn take_at(
+    state: &Path,
+    launch: (Option<&str>, &str),
+    clock: &dyn Fn() -> u64,
+    velopack: Option<&Path>,
+    wait: &mut dyn FnMut(),
+) -> Option<Outcome> {
+    let (attempt, running) = launch;
+    let own = attempt
+        .and_then(|attempt| record_path(state, attempt))
+        .and_then(|path| claim(state, &path))
+        .filter(|record| Some(record.attempt.as_str()) == attempt);
+    let Some(record) = own else {
+        return scan_unclaimed(state, running, attempt.is_none(), clock, velopack, wait);
+    };
+    if expired(&record, clock()) {
+        let (from, to) = (record.from, record.to);
+        return Some(Outcome::Expired { from, to });
+    }
+    Some(reconcile(record, running, velopack, wait))
 }
 
 /// At most `READ_CAP` bytes Velopack wrote after `length`. None when the
