@@ -122,7 +122,6 @@ mod reader_project_navigation;
 pub(crate) use okilum_shell_text::reader_properties;
 mod reader_publication;
 mod reader_read_menu;
-pub(crate) use okilum_shell_kit::reader_reading_controls;
 #[cfg(any(unix, windows))]
 mod reader_recovery;
 mod reader_replay;
@@ -249,8 +248,8 @@ use reader_sidebar_view::{
     SIDEBAR_NAME_MIN,
 };
 use reader_sidebar_view::{
-    sidebar_action_click, SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU,
-    TREE_ROW_HEIGHT, VAULT_ACCENT_LINE,
+    SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU, TREE_ROW_HEIGHT,
+    VAULT_ACCENT_LINE,
 };
 #[cfg(test)]
 use reader_window_view::reader_more_menu;

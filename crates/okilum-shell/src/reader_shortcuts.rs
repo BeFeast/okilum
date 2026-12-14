@@ -11,7 +11,7 @@ use platform::labels::Os;
 #[cfg(test)]
 use okilum_shell_text::reader_shortcuts::formatted_keys;
 pub(crate) use okilum_shell_text::reader_shortcuts::{
-    all_shortcuts, content_shortcuts, hint, key_cap, shortcut, shortcut_caps, Group, Row,
+    all_shortcuts, content_shortcuts, hint, shortcut, Group, Row,
 };
 use okilum_shell_text::reader_shortcuts::{keys_for, matches};
 

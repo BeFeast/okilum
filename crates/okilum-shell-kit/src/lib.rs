@@ -66,6 +66,7 @@ pub mod reader_recovery_rows;
 pub mod reader_right_panel;
 pub mod reader_service_storage;
 pub mod reader_settings;
+pub mod reader_settings_ui;
 pub mod reader_settings_vaults;
 pub mod reader_sidebar;
 pub mod reader_startup_saved_target;

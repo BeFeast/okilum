@@ -7,10 +7,11 @@ pub(crate) use okilum_shell_kit::reader_features::enable_saved;
 #[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) use okilum_shell_kit::reader_features::enable_test_modules;
 #[cfg(test)]
+pub(crate) use okilum_shell_kit::reader_features::error;
+#[cfg(test)]
 pub(crate) use okilum_shell_kit::reader_features::install;
 pub(crate) use okilum_shell_kit::reader_features::{
-    access, enabled, error, install_defaults, install_prepared, Feature, Features, Prepared,
-    NOW_GUIDANCE,
+    access, enabled, install_defaults, install_prepared, Feature, Features, Prepared,
 };
 
 pub(crate) fn set_enabled(feature: Feature, enabled: bool, cx: &mut App) {

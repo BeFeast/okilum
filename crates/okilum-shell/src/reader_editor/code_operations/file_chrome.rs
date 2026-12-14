@@ -5,9 +5,11 @@ use crate::reader_code_file::{document::JsonError, PresentationState, View};
 use crate::reader_find_field::editor::EditorTarget;
 use crate::reader_viewer_chrome::{LiveSlot, ViewerAction, ViewerChrome, ViewerView};
 use gpui::Action as _;
-use gpui_component::menu::DropdownMenu as _;
-use gpui_component::{button::DropdownButton, input::InputState, menu::PopupMenu};
-use okilum_shell_kit::code_operation_status::{location, status_text};
+use gpui_component::{input::InputState, menu::PopupMenu};
+use okilum_shell_kit::code_operation_status::location;
+#[cfg(test)]
+use okilum_shell_kit::code_operation_status::status_text;
+use okilum_shell_viewers::file_chrome_ui as ui;
 use okilum_shell_viewers::reader_file_outline::JsonSnapshot;
 
 pub(crate) struct FileChrome {
@@ -663,19 +665,14 @@ fn language_menu(menu: PopupMenu, owner: WeakEntity<Reader>, cx: &App) -> PopupM
     let Some(scope) = owner.upgrade().and_then(|r| r.read(cx).code_scope(cx)) else {
         return menu;
     };
-    super::picker_languages()
-        .into_iter()
-        .fold(menu, |menu, name| {
-            let owner = owner.clone();
-            let scope = scope.clone();
-            menu.item(
-                PopupMenuItem::new(okilum_core::code_language::display_name(name))
-                    .checked(scope.language == name)
-                    .on_click(move |_, _, cx| {
-                        let _ = owner.update(cx, |r, cx| r.select_code_language(&scope, name, cx));
-                    }),
-            )
-        })
+    let current = scope.language.clone();
+    ui::language_menu(
+        menu,
+        Some(current),
+        Rc::new(move |name, cx| {
+            let _ = owner.update(cx, |r, cx| r.select_code_language(&scope, name, cx));
+        }),
+    )
 }
 
 #[inline(never)]
@@ -685,303 +682,158 @@ fn language_control(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement
         .map(|s| s.language)
         .unwrap_or_else(|| "text".into());
     let owner = state.reader.clone();
-    Button::new("file-language")
-        .w_full()
-        .small()
-        .outline()
-        .h(px(28.))
-        .label(okilum_core::code_language::display_name(&language).to_owned())
-        .dropdown_caret(true)
-        .disabled(disabled_reason(reader, cx).is_some())
-        .debug_selector(|| "file-language".into())
-        .tooltip("Language used by Format, Validate and Repair")
-        .dropdown_menu(move |m, _, cx| language_menu(m, owner.clone(), cx))
-        .into_any_element()
+    ui::language_control(
+        &language,
+        disabled_reason(reader, cx).is_some(),
+        Rc::new(move |m, cx| language_menu(m, owner.clone(), cx)),
+    )
 }
 
 #[inline(never)]
 fn format_control(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
     let owner = state.reader.clone();
-    let primary = owner.clone();
     let reason = disabled_reason(reader, cx);
     #[cfg(test)]
     DRAWN_FORMAT.with(|f| {
         f.borrow_mut()
             .insert(state.source.entity_id(), reason.clone());
     });
-    let tooltip = reason.clone().map(SharedString::from).unwrap_or_else(|| {
-        reader_shortcuts::hint(
-            "Format code: rewrites the text, Undo restores it",
-            &FormatCode,
-            cx,
-        )
-    });
     let language_bounds = state.language.bounds.clone();
-    let split = DropdownButton::new("file-format-split")
-        .small()
-        .primary()
-        .w(px(104.))
-        .h(px(28.))
-        .button(
-            Button::new("file-format")
-                .label("Format")
-                .icon(Icon::default().path("icons/indent.svg").size(px(14.)))
-                .text_size(px(12.))
-                .px_2()
-                .w(px(76.))
-                .h(px(28.))
-                .tooltip(tooltip)
-                .disabled(reason.is_some())
-                .debug_selector(|| "file-format".into())
-                .on_click(move |_, w, cx| {
-                    let _ = primary.update(cx, |r, cx| r.code_operation(Action::Format, w, cx));
-                }),
-        )
-        .dropdown_menu(move |mut menu, window, cx| {
-            #[cfg(test)]
-            FORMAT_POPUP.with(|m| *m.borrow_mut() = Some((cx.entity().downgrade(), Vec::new())));
-            let Some(reader) = owner.upgrade() else {
-                return menu;
-            };
-            let reason = disabled_reason(reader.read(cx), cx);
-            for (name, action, command) in [
-                ("Format code", Action::Format, FormatCode.boxed_clone()),
-                (
-                    "Validate code",
-                    Action::Validate,
-                    ValidateCode.boxed_clone(),
-                ),
-                ("Repair code…", Action::Repair, RepairCode.boxed_clone()),
-            ] {
-                let owner = owner.clone();
-                let label = reason
-                    .as_ref()
-                    .map_or_else(|| name.to_owned(), |reason| format!("{name} — {reason}"));
-                let item = PopupMenuItem::new(label)
-                    .disabled(reason.is_some())
-                    .action(command)
-                    .on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |r, cx| r.code_operation(action, w, cx));
-                    });
-                #[cfg(test)]
-                if let PopupMenuItem::Item {
-                    label, disabled, ..
-                } = &item
-                {
-                    FORMAT_POPUP.with(|m| {
-                        m.borrow_mut()
-                            .as_mut()
-                            .unwrap()
-                            .1
-                            .push((label.to_string(), *disabled))
-                    });
+    let owner_reason = owner.clone();
+    let owner_fallback = owner.clone();
+    let owner_lang = owner.clone();
+    let owner_op = owner;
+    #[cfg(test)]
+    let on_popup_built: Option<ui::PopupRecordCallback> = Some(Rc::new(|menu, items| {
+        FORMAT_POPUP.with(|m| *m.borrow_mut() = Some((menu, items)));
+    }));
+    #[cfg(not(test))]
+    let on_popup_built: Option<ui::PopupRecordCallback> = None;
+    ui::format_control(
+        ui::FormatControlProps {
+            reason,
+            get_reason: Rc::new(move |cx| {
+                owner_reason
+                    .upgrade()
+                    .and_then(|reader| disabled_reason(reader.read(cx), cx))
+            }),
+            get_fallback_language: Rc::new(move |cx| {
+                let reader = owner_fallback.upgrade()?;
+                let scope = reader.read(cx).code_scope_for_display(cx, true);
+                if language_bounds.get().is_none() && scope.as_ref().is_some_and(|s| !s.fixed) {
+                    Some(
+                        scope
+                            .map(|s| {
+                                okilum_core::code_language::display_name(&s.language).to_owned()
+                            })
+                            .unwrap_or_else(|| "Plain text".into()),
+                    )
+                } else {
+                    None
                 }
-                menu = menu.item(item);
-            }
-            // The file type fixes XML, JSON, Rust … (#2909): the narrow
-            // fallback exists only for files whose standalone picker dropped.
-            let scope = reader.read(cx).code_scope_for_display(cx, true);
-            if language_bounds.get().is_none() && scope.as_ref().is_some_and(|s| !s.fixed) {
-                let language = scope
-                    .map(|s| okilum_core::code_language::display_name(&s.language).to_owned())
-                    .unwrap_or_else(|| "Plain text".into());
-                let owner = owner.clone();
-                menu = menu.separator().submenu(
-                    format!("Language: {language}"),
-                    window,
-                    cx,
-                    move |m, _, cx| language_menu(m, owner.clone(), cx),
-                );
-                #[cfg(test)]
-                FORMAT_POPUP.with(|m| {
-                    m.borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .1
-                        .push((format!("Language: {language}"), false))
-                });
-            }
-            menu
-        });
-    div()
-        .debug_selector(|| "file-format-split".into())
-        .flex_none()
-        .w(px(104.))
-        .h(px(28.))
-        .child(split)
-        .into_any_element()
+            }),
+            build_language_menu: Rc::new(move |m, cx| language_menu(m, owner_lang.clone(), cx)),
+            on_operation: Rc::new(move |action, w, cx| {
+                let _ = owner_op.update(cx, |r, cx| r.code_operation(action, w, cx));
+            }),
+            on_popup_built,
+        },
+        cx,
+    )
 }
 
 #[inline(never)]
 fn badge(_reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
-    let Some(snapshot) = &state.current else {
-        return div().size_full().into_any_element();
-    };
-    let Some(error) = &snapshot.diagnostic else {
-        return div().size_full().into_any_element();
-    };
     let owner = state.reader.clone();
-    reader_icon_button(
-        "file-json-warning",
-        IconName::TriangleAlert,
-        format!(
-            "Not valid JSON. Line {}, column {}. Click to go there",
-            error.line, error.column
-        ),
+    ui::badge(
+        state.current.as_ref(),
+        Rc::new(move |w, cx| {
+            let _ = owner.update(cx, |r, cx| r.file_editor_go_to_error(w, cx));
+        }),
         cx,
     )
-    .text_color(brand::palette(cx).warning)
-    .bg(brand::reader_palette(cx).warning_tint)
-    .debug_selector(|| "file-json-warning".into())
-    .on_click(move |_, w, cx| {
-        let _ = owner.update(cx, |r, cx| r.file_editor_go_to_error(w, cx));
-    })
-    .into_any_element()
 }
 
 #[inline(never)]
 fn bottom(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
-    use crate::reader_status_line::{StatusLine, Tone};
     let editing = reader.pane.editing.as_ref().unwrap();
     let ops = &editing.operations;
     let language = reader
         .code_scope_for_display(cx, true)
         .map(|s| s.language)
         .unwrap_or_else(|| "text".into());
-    let mut status = StatusLine::default();
-    let mut trailing = None;
-    if editing.conflict_detected || editing.save_failed {
-        status.text = disabled_reason(reader, cx).unwrap().into();
-        status.tone = Tone::Warning;
-        let owner = state.reader.clone();
-        let mut park = ViewerAction::new(
-            "source-park",
-            Icon::new(IconName::ArrowRight),
-            "Close, keeping draft",
-            Rc::new(move |w, cx| {
-                let _ = owner.update(cx, |r, cx| r.park_source(w, cx));
+    let stamp = state.source.read(cx).source_stamp();
+    let text_len = state.source.read(cx).text().len();
+    let current_status = ops
+        .status
+        .as_ref()
+        .filter(|(s, _, _, _)| *s == stamp)
+        .map(|(_, _, _, text)| text.as_str());
+    let any_status_has_location = ops
+        .status
+        .as_ref()
+        .is_some_and(|(_, _, _, s)| ui::status_has_location(s));
+    let owner_park = state.reader.clone();
+    let owner_conflict = state.reader.clone();
+    let owner_cancel = state.reader.clone();
+    let owner_op = state.reader.clone();
+    let owner_go = state.reader.clone();
+    let (status, trailing) = ui::build_bottom_status(
+        ui::BottomStatusProps {
+            language: &language,
+            text_len,
+            conflict_detected: editing.conflict_detected,
+            save_failed: editing.save_failed,
+            disabled_reason: disabled_reason(reader, cx),
+            busy: ops.busy,
+            busy_text: ops.running.as_ref().map(|r| r.action.busy_text()),
+            notice: ops.notice.as_deref(),
+            last_action: ops.last_action,
+            current_status,
+            any_status_has_location,
+            json: state.json,
+            snapshot: state.current.as_ref(),
+            on_park: Rc::new(move |w, cx| {
+                let _ = owner_park.update(cx, |r, cx| r.park_source(w, cx));
             }),
-        );
-        park.labelled = true;
-        status.actions.push(park);
-        trailing = Some(conflict_menu(
-            state.reader.clone(),
-            editing.conflict_detected,
-            cx,
-        ));
-    } else if ops.busy {
-        status.text = ops
-            .running
-            .as_ref()
-            .map(|r| r.action.busy_text())
-            .unwrap_or("Working…")
-            .into();
-        let owner = state.reader.clone();
-        let mut cancel = ViewerAction::new(
-            "file-operation-cancel",
-            Icon::new(IconName::Close),
-            "Cancel",
-            Rc::new(move |_, cx| {
-                let _ = owner.update(cx, |r, cx| r.cancel_code_operation(cx));
+            on_conflict: Rc::new(move |action, w, cx| {
+                let _ = owner_conflict.update(cx, |r, cx| match action {
+                    ui::ConflictAction::SaveAgain | ui::ConflictAction::KeepBothVersions => {
+                        r.save_source_explicit(cx);
+                    }
+                    ui::ConflictAction::ReloadFromDisk => r.resolve_source(true, w, cx),
+                    ui::ConflictAction::KeepMyVersion => r.resolve_source(false, w, cx),
+                    ui::ConflictAction::CompareVersions => {
+                        if let Some(e) = &mut r.pane.editing {
+                            e.compare = !e.compare;
+                            if let Some(text) = &e.conflict {
+                                e.current_input
+                                    .update(cx, |i, cx| i.set_value(text.clone(), w, cx));
+                            }
+                        }
+                        cx.notify();
+                    }
+                    ui::ConflictAction::CopyDraft => {
+                        if let Some(input) = r.source_input() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                input.read(cx).value().to_string(),
+                            ));
+                        }
+                    }
+                });
             }),
-        );
-        cancel.labelled = true;
-        status.actions.push(cancel);
-    } else if let Some(notice) = &ops.notice {
-        status.text = status_text(
-            notice,
-            &language,
-            ops.last_action,
-            state.source.read(cx).text().len(),
-        )
-        .into();
-    } else if let Some((_, _, _, result)) = ops.status.as_ref().filter(|(stamp, _, _, result)| {
-        *stamp == state.source.read(cx).source_stamp()
-            && !result.starts_with("Valid strict JSON")
-            && !result.starts_with("Invalid JSON")
-    }) {
-        status.text =
-            status_text(result, &language, None, state.source.read(cx).text().len()).into();
-    } else if state.json {
-        match state.current.as_ref().map(|s| &s.verdict) {
-            Some(Ok(Ok(()))) => {
-                status.label = "Valid JSON.".into();
-                status.icon = Some(Icon::new(IconName::Check));
-            }
-            Some(Ok(Err(_))) => {
-                let error = state.current.as_ref().unwrap().diagnostic.as_ref().unwrap();
-                status.label = "Not valid JSON.".into();
-                status.text = format!(
-                    "Line {}, column {}: {}",
-                    error.line, error.column, error.message
-                )
-                .into();
-                status.tone = Tone::Warning;
-            }
-            Some(Err(reason)) => status.text = reason.clone().into(),
-            None => status.text = "Checking JSON…".into(),
-        }
-    } else {
-        let current = ops
-            .status
-            .as_ref()
-            .filter(|(stamp, _, _, _)| *stamp == state.source.read(cx).source_stamp())
-            .map(|(_, _, _, s)| s.as_str())
-            .unwrap_or("Validation not checked for this revision");
-        status.text =
-            status_text(current, &language, None, state.source.read(cx).text().len()).into();
-        if current == "Validation not checked for this revision" {
-            let owner = state.reader.clone();
-            let mut validate = ViewerAction::new(
-                "file-status-validate",
-                Icon::new(IconName::Check),
-                "Validate",
-                Rc::new(move |w, cx| {
-                    let _ = owner.update(cx, |r, cx| r.code_operation(Action::Validate, w, cx));
-                }),
-            )
-            .with_action(ValidateCode, cx);
-            validate.labelled = true;
-            status.actions.push(validate);
-        }
-    }
-    if !editing.conflict_detected && !editing.save_failed && !ops.busy {
-        let has_error = state
-            .current
-            .as_ref()
-            .is_some_and(|s| s.diagnostic.is_some())
-            || ops
-                .status
-                .as_ref()
-                .is_some_and(|(_, _, _, s)| location(s).is_some());
-        if has_error {
-            let owner = state.reader.clone();
-            let mut go = ViewerAction::new(
-                "file-go-to-error",
-                Icon::new(IconName::ArrowRight),
-                "Go to error",
-                Rc::new(move |w, cx| {
-                    let _ = owner.update(cx, |r, cx| r.file_editor_go_to_error(w, cx));
-                }),
-            );
-            go.labelled = true;
-            status.actions.insert(0, go);
-            if state.json {
-                let owner = state.reader.clone();
-                let mut repair = ViewerAction::new(
-                    "file-status-repair",
-                    Icon::default().path("icons/wrench.svg"),
-                    "Repair…",
-                    Rc::new(move |w, cx| {
-                        let _ = owner.update(cx, |r, cx| r.code_operation(Action::Repair, w, cx));
-                    }),
-                )
-                .with_action(RepairCode, cx);
-                repair.labelled = true;
-                status.actions.push(repair);
-            }
-        }
-    }
+            on_cancel: Rc::new(move |cx| {
+                let _ = owner_cancel.update(cx, |r, cx| r.cancel_code_operation(cx));
+            }),
+            on_operation: Rc::new(move |action, w, cx| {
+                let _ = owner_op.update(cx, |r, cx| r.code_operation(action, w, cx));
+            }),
+            on_go_to_error: Rc::new(move |w, cx| {
+                let _ = owner_go.update(cx, |r, cx| r.file_editor_go_to_error(w, cx));
+            }),
+        },
+        cx,
+    );
     #[cfg(test)]
     DRAWN_STATUS.with(|all| {
         let mut all = all.borrow_mut();
@@ -998,57 +850,6 @@ fn bottom(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
         );
     });
     crate::reader_status_line::render(&status, "file-edit-status", trailing, cx)
-}
-
-#[inline(never)]
-fn conflict_menu(owner: WeakEntity<Reader>, conflict: bool, _cx: &App) -> AnyElement {
-    Button::new("file-conflict-actions")
-        .small()
-        .label("Resolve…")
-        .debug_selector(|| "file-conflict-actions".into())
-        .dropdown_menu(move |mut menu, _, _| {
-            for (label, kind) in [
-                ("Save again", 0),
-                ("Reload from disk", 1),
-                ("Keep my version", 2),
-                ("Keep both versions", 3),
-                ("Compare versions", 4),
-                ("Copy draft", 5),
-            ] {
-                if !conflict && matches!(kind, 1..=4) {
-                    continue;
-                }
-                let owner = owner.clone();
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                    let _ = owner.update(cx, |r, cx| match kind {
-                        0 | 3 => {
-                            r.save_source_explicit(cx);
-                        }
-                        1 => r.resolve_source(true, w, cx),
-                        2 => r.resolve_source(false, w, cx),
-                        4 => {
-                            if let Some(e) = &mut r.pane.editing {
-                                e.compare = !e.compare;
-                                if let Some(text) = &e.conflict {
-                                    e.current_input
-                                        .update(cx, |i, cx| i.set_value(text.clone(), w, cx));
-                                }
-                            }
-                            cx.notify();
-                        }
-                        _ => {
-                            if let Some(input) = r.source_input() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    input.read(cx).value().to_string(),
-                                ));
-                            }
-                        }
-                    });
-                }));
-            }
-            menu
-        })
-        .into_any_element()
 }
 
 #[inline(never)]
@@ -1074,95 +875,27 @@ fn sheet(reader: &Reader, window: &Window, cx: &App) -> AnyElement {
         .clone();
     let cancel = owner.clone();
     let apply = owner;
-    let header = h_flex()
-        .gap_2()
-        .min_w_0()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Repair preview"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_sm()
-                .text_color(brand::palette(cx).text_muted)
-                .child(preview.explanation.clone()),
-        )
-        .child(
-            Button::new("file-repair-cancel")
-                .small()
-                .label("Cancel")
-                .debug_selector(|| "file-repair-cancel".into())
-                .on_click(move |_, w, cx| {
-                    let _ = cancel.update(cx, |r, cx| {
-                        if let Some(e) = &mut r.pane.editing {
-                            e.operations.status = None;
-                            e.operations.preview = None;
-                            e.operations.notice = None;
-                        }
-                        reader_toast::transient("Repair cancelled.", w, cx);
-                        cx.notify();
-                    });
-                }),
-        )
-        .child(
-            Button::new("file-repair-apply")
-                .small()
-                .primary()
-                .label("Apply repair")
-                .debug_selector(|| "file-repair-apply".into())
-                .on_click(move |_, w, cx| {
-                    let _ = apply.update(cx, |r, cx| r.apply_code_repair(w, cx));
-                }),
-        )
-        .into_any_element();
-    let pane = |name: &'static str, input: &Entity<EditorState>| {
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(brand::palette(cx).text_muted)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(Editor::new(input).readonly(true).size_full()),
-            )
-            .into_any_element()
-    };
-    let columns = h_flex()
-        .flex_1()
-        .min_h_0()
-        .gap_3()
-        .child(pane("Original (unchanged)", &preview.before))
-        .child(pane("Proposed repair", &preview.after))
-        .into_any_element();
-    v_flex()
-        .debug_selector(|| "file-repair-sheet".into())
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom(px(28.))
-        .h((window.viewport_size().height * 0.4)
-            .min(px(320.))
-            .max(px(120.)))
-        .p_3()
-        .gap_2()
-        .border_t_1()
-        .border_color(brand::palette(cx).border)
-        .bg(brand::palette(cx).surface)
-        .child(header)
-        .child(columns)
-        .into_any_element()
+    ui::repair_sheet(
+        preview.explanation.clone(),
+        &preview.before,
+        &preview.after,
+        Rc::new(move |w, cx| {
+            let _ = cancel.update(cx, |r, cx| {
+                if let Some(e) = &mut r.pane.editing {
+                    e.operations.status = None;
+                    e.operations.preview = None;
+                    e.operations.notice = None;
+                }
+                reader_toast::transient("Repair cancelled.", w, cx);
+                cx.notify();
+            });
+        }),
+        Rc::new(move |w, cx| {
+            let _ = apply.update(cx, |r, cx| r.apply_code_repair(w, cx));
+        }),
+        window,
+        cx,
+    )
 }
 
 #[cfg(test)]

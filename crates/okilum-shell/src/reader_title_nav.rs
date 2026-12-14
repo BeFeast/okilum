@@ -1,8 +1,10 @@
 //! Toolbar path (#3669, #3720): vault, project, then Pinned; Everywhere sits
 //! at the right edge, before Feedback.
 use super::*;
+#[cfg(test)]
+pub(super) use okilum_shell_kit::quick_open::contexts;
 use okilum_shell_kit::quick_open::disambiguate;
-pub(super) use okilum_shell_kit::quick_open::{contexts, in_folder, location, NavEntry as Entry};
+pub(super) use okilum_shell_kit::quick_open::{in_folder, location, NavEntry as Entry};
 #[allow(unused_imports)]
 pub(super) use okilum_shell_text::reader_title_nav::{
     bind_menu_keys, switcher_face, Menu, NavMenuCycleNext, NavMenuCyclePrevious, NavMenuNext,
