@@ -230,6 +230,30 @@ class MacProbeSecurityAndIdentityTests(unittest.TestCase):
         self.assertEqual(osascript_called, [])
         self.assertEqual(pbcopy_inputs, [])
 
+    def test_swift_pasteboard_helpers_fail_closed_and_validate_before_clear(self):
+        src = probe_mac.SWIFT_HELPER_SRC
+        save_start = src.index("func savePasteboard(")
+        restore_start = src.index("func restorePasteboard(")
+        save_fn = src[save_start:restore_start]
+        restore_fn = src[restore_start:src.index("let args = CommandLine.arguments")]
+
+        # savePasteboard must fail on empty item.types and on nil data(forType:), never silently skip.
+        self.assertIn("item.types.isEmpty", save_fn)
+        self.assertIn("guard let data = item.data(forType: type) else", save_fn)
+        self.assertNotIn("if let data = item.data(forType: type)", save_fn)
+        self.assertNotIn("if !entry.isEmpty", save_fn)
+
+        # restorePasteboard must validate every setData BEFORE clearContents.
+        self.assertIn("if !item.setData(payload, forType:", restore_fn)
+        self.assertLess(
+            restore_fn.index("item.setData("),
+            restore_fn.index("pb.clearContents()"),
+        )
+        self.assertLess(
+            restore_fn.index("pb.clearContents()"),
+            restore_fn.index("pb.writeObjects(items)"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

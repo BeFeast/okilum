@@ -154,15 +154,19 @@ func savePasteboard(path: String) {
     let pb = NSPasteboard.general
     var snapshot: [[String: String]] = []
     for item in pb.pasteboardItems ?? [] {
+        if item.types.isEmpty {
+            fputs("pasteboard item has no readable UTI types\n", stderr)
+            exit(2)
+        }
         var entry: [String: String] = [:]
         for type in item.types {
-            if let data = item.data(forType: type) {
-                entry[type.rawValue] = data.base64EncodedString()
+            guard let data = item.data(forType: type) else {
+                fputs("failed to materialize pasteboard UTI \(type.rawValue)\n", stderr)
+                exit(2)
             }
+            entry[type.rawValue] = data.base64EncodedString()
         }
-        if !entry.isEmpty {
-            snapshot.append(entry)
-        }
+        snapshot.append(entry)
     }
     do {
         let encoded = try JSONEncoder().encode(snapshot)
@@ -179,24 +183,29 @@ func restorePasteboard(path: String) {
     do {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let snapshot = try JSONDecoder().decode([[String: String]].self, from: data)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        if snapshot.isEmpty {
-            return
-        }
+        // Construct and validate every replacement item before clearing the pasteboard.
         var items: [NSPasteboardItem] = []
         for entry in snapshot {
+            if entry.isEmpty {
+                fputs("pasteboard snapshot contains empty item\n", stderr)
+                exit(2)
+            }
             let item = NSPasteboardItem()
             for (rawType, b64) in entry {
                 guard let payload = Data(base64Encoded: b64) else {
                     fputs("invalid base64 in pasteboard snapshot for \(rawType)\n", stderr)
                     exit(2)
                 }
-                item.setData(payload, forType: NSPasteboard.PasteboardType(rawType))
+                if !item.setData(payload, forType: NSPasteboard.PasteboardType(rawType)) {
+                    fputs("NSPasteboardItem.setData failed for \(rawType)\n", stderr)
+                    exit(2)
+                }
             }
             items.append(item)
         }
-        if !pb.writeObjects(items) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if !items.isEmpty && !pb.writeObjects(items) {
             fputs("NSPasteboard.writeObjects returned false\n", stderr)
             exit(2)
         }
