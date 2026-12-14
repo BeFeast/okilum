@@ -136,7 +136,10 @@ to verify the retained `expected-sha256` and `previous-sha256` receipts under th
 install and update locks, stage the restored build metadata before rename, atomically
 restore `previous.AppImage`, and launch it without weakening downgrade protection for
 ordinary older downloads (#3326). Use the installed launcher or installed AppImage
-rather than invoking an older pre-#3326 `previous.AppImage` directly. A crash before arming leaves
+rather than invoking an older pre-#3326 `previous.AppImage` directly. A retained
+completed stage missing either required checksum receipt (`expected-sha256` or
+`previous-sha256`) — including stages created before those receipts existed — is
+refused fail-closed, leaving both the installed AppImage and the backup untouched. A crash before arming leaves
 the installed file intact; a shutdown timeout refuses the replacement. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 

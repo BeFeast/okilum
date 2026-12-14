@@ -1414,6 +1414,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
             && expected.sha256 == target.hash,
         "Restarted AppImage identity mismatch"
     );
+    installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
     if let Ok(_install_lock) = installation::lock_install_if_managed(&target.path) {
         if let Ok(_lock) = update_lock(&target.path) {
