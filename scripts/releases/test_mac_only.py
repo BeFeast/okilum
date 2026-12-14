@@ -59,6 +59,19 @@ class MacOnlyTests(unittest.TestCase):
         self.assertIn(p.release_notes.MAINTENANCE, item.findtext('description'))
         self.assertEqual(item.find('enclosure').get(p.appcast.s('edSignature')), 'signed-mac')
 
+    def test_build_whose_forgejo_release_was_pruned_is_still_promoted(self):
+        store = prepared()
+        forgejo = p.Forgejo()
+        forgejo.release.return_value = None  # `macos-stable-700` pruned after a later publication
+        with patch('sys.stderr') as stderr:
+            p.promote_mac_only(store, 700, forgejo=forgejo)
+        forgejo.release.assert_called_with('macos-stable-700')
+        forgejo.call.assert_not_called()
+        self.assertIn('absent', ''.join(c.args[0] for c in stderr.write.call_args_list))
+        self.assertEqual(json.loads(store.data[f'{catalog.PREFIX}/macos-stable.json'])['build'], 700)
+        item = p.ET.fromstring(store.data['okilum/appcast.xml']).find('./channel/item')
+        self.assertEqual(item.findtext(p.appcast.s('channel')), 'stable')
+
     def test_preflight_validates_the_exact_appcast_snapshot_written(self):
         store = prepared()
         original_call = store.call
