@@ -28,6 +28,10 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_STDOUT_BYTES = 4096
+# `kind: local` fixtures travel to the rig inside the evidence directory under
+# this name and are removed after the run; main() sets the in-run location.
+LOCAL_MEDIA_DIRNAME = 'local-media'
+LOCAL_MEDIA_ROOT = None
 
 
 def _utf8_tail(text, max_bytes):
@@ -515,6 +519,64 @@ def generate_video(spec, target):
                 f'Video fixture is {size} bytes, below min_mib {min_mib}: {target.name}')
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def local_fixture_specs(node):
+    """Every `kind: local` fixture anywhere in the scenario."""
+    if isinstance(node, dict):
+        if node.get('kind') == 'local':
+            yield node
+        for value in node.values():
+            yield from local_fixture_specs(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from local_fixture_specs(value)
+
+
+def stage_local_media(scenario, output):
+    """Copy `kind: local` fixtures from $OKILUM_VERIFY_MEDIA into the evidence dir.
+
+    Real media (a reporter's clip) cannot live in this public repository. The
+    scenario pins it by size and SHA-256; the file is looked up in the
+    colon-separated directories of OKILUM_VERIFY_MEDIA on the machine that
+    starts the run and travels with the evidence directory. Returns the staged
+    directory (the caller removes it) or None when the scenario needs none.
+    """
+    wanted = {}
+    for spec in local_fixture_specs(scenario):
+        require(re.fullmatch(r'[0-9a-f]{64}', str(spec.get('sha256', ''))) is not None
+                and isinstance(spec.get('bytes'), int) and spec['bytes'] > 0,
+                f'Local fixture needs sha256 and bytes: {spec}')
+        wanted[spec['sha256']] = spec['bytes']
+    if not wanted:
+        return None
+    staged = output / LOCAL_MEDIA_DIRNAME
+    staged.mkdir(parents=True, exist_ok=True)
+    directories = [Path(d).expanduser() for d in os.environ.get('OKILUM_VERIFY_MEDIA', '').split(os.pathsep) if d]
+    sizes = set(wanted.values())
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob('*')):
+            if (len(list(staged.iterdir())) == len(wanted) or not path.is_file()
+                    or path.stat().st_size not in sizes):
+                continue
+            digest = file_sha256(path)
+            if digest in wanted and not (staged / digest).exists():
+                shutil.copyfile(path, staged / digest)
+    missing = [f'{sha} ({size} bytes)' for sha, size in wanted.items() if not (staged / sha).is_file()]
+    if missing:
+        shutil.rmtree(staged)
+        require(False, f'Local fixture not found in OKILUM_VERIFY_MEDIA: {", ".join(missing)}')
+    return staged
+
+
 def write_fixtures(vault, specs):
     for spec in specs:
         path = spec['path']
@@ -565,6 +627,14 @@ def write_fixtures(vault, specs):
             continue
         if kind == 'video':
             generate_video(spec, target)
+            continue
+        if kind == 'local':
+            source = LOCAL_MEDIA_ROOT / spec['sha256'] if LOCAL_MEDIA_ROOT is not None else None
+            require(source is not None and source.is_file(),
+                    f'Local fixture {spec["sha256"]} was not staged (set OKILUM_VERIFY_MEDIA): {path}')
+            require(source.stat().st_size == spec['bytes'] and file_sha256(source) == spec['sha256'],
+                    f'Local fixture size or SHA-256 mismatch: {path}')
+            shutil.copyfile(source, target)
             continue
         if kind == 'wav':
             # Opposite envelopes keep the stereo lanes visually distinguishable.
@@ -2658,46 +2728,71 @@ def main():
     if not args.in_slot and not args.binary and not args.output.is_relative_to(Path.home() / 'work/qa-evidence'):
         parser.error('Pool evidence must be under ~/work/qa-evidence so the pool returns it')
     args.output.mkdir(parents=True, exist_ok=True)
+    global LOCAL_MEDIA_ROOT
+    staged_media = None
+    if not args.in_slot:
+        import yaml
+        staged_media = stage_local_media(
+            yaml.safe_load((ROOT / 'acceptance' / f'{args.scenario}.yaml').read_text()), args.output)
+    else:
+        staged_media = args.output / LOCAL_MEDIA_DIRNAME
+    LOCAL_MEDIA_ROOT = staged_media
     if not args.in_slot and not args.binary:
-        # Stream the working tree too: acceptance can be written before its fix.
-        revision = capture('git', '-C', ROOT, 'rev-parse', 'HEAD').strip()
-        (args.output / 'source.json').write_text(json.dumps({
-            'commit': revision,
-            'status': capture('git', '-C', ROOT, 'status', '--short'),
+        try:
+            return run_in_pool(args)
+        finally:
+            if staged_media is not None:
+                shutil.rmtree(staged_media, ignore_errors=True)
+    try:
+        return run_here(args)
+    finally:
+        if staged_media is not None:
+            shutil.rmtree(staged_media, ignore_errors=True)
+
+
+def run_in_pool(args):
+    # Stream the working tree too: acceptance can be written before its fix.
+    revision = capture('git', '-C', ROOT, 'rev-parse', 'HEAD').strip()
+    (args.output / 'source.json').write_text(json.dumps({
+        'commit': revision,
+        'status': capture('git', '-C', ROOT, 'status', '--short'),
+    }, indent=2) + '\n')
+    start = time.monotonic()
+    cmd = ['okilum-slot', 'run', '--owner', 'acceptance-verify',
+           '--label', f'verify-{args.scenario}', '--require-host',
+           os.environ.get('OKILUM_VERIFY_HOST', 'okilum-dev'),
+           '--env', f'OKILUM_SOURCE_COMMIT={revision}',
+           '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '6'),
+           *incremental_env(),
+           '--source-dir', str(ROOT), '--receipt', str(args.output / 'slot.json'),
+           '--', 'python3', 'scripts/verify.py', args.scenario,
+           '--in-slot', '--output', str(args.output),
+           *(['--measure-incremental'] if args.measure_incremental else []),
+           *(['--live-cutover'] if args.live_cutover else [])]
+    env = dict(os.environ, OKILUM_SOURCE_COMMIT=revision)
+    log_path = args.output / 'verify.log'
+    if os.environ.get('OKILUM_VERIFY_RAW_OUTPUT') == '1':
+        completed = subprocess.run(cmd, cwd=ROOT, env=env)
+        wall_seconds = round(time.monotonic() - start, 3)
+        (args.output / 'command.json').write_text(json.dumps({
+            'wall_seconds': wall_seconds, 'exit_code': completed.returncode,
         }, indent=2) + '\n')
-        start = time.monotonic()
-        cmd = ['okilum-slot', 'run', '--owner', 'acceptance-verify',
-               '--label', f'verify-{args.scenario}', '--require-host',
-               os.environ.get('OKILUM_VERIFY_HOST', 'okilum-dev'),
-               '--env', f'OKILUM_SOURCE_COMMIT={revision}',
-               '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '6'),
-               *incremental_env(),
-               '--source-dir', str(ROOT), '--receipt', str(args.output / 'slot.json'),
-               '--', 'python3', 'scripts/verify.py', args.scenario,
-               '--in-slot', '--output', str(args.output),
-               *(['--measure-incremental'] if args.measure_incremental else []),
-               *(['--live-cutover'] if args.live_cutover else [])]
-        env = dict(os.environ, OKILUM_SOURCE_COMMIT=revision)
-        log_path = args.output / 'verify.log'
-        if os.environ.get('OKILUM_VERIFY_RAW_OUTPUT') == '1':
-            completed = subprocess.run(cmd, cwd=ROOT, env=env)
-            wall_seconds = round(time.monotonic() - start, 3)
-            (args.output / 'command.json').write_text(json.dumps({
-                'wall_seconds': wall_seconds, 'exit_code': completed.returncode,
-            }, indent=2) + '\n')
-            print(f'Evidence: {args.output}', flush=True)
-        else:
-            with log_path.open('w', encoding='utf-8', errors='replace') as log_fh:
-                completed = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
-            wall_seconds = round(time.monotonic() - start, 3)
-            (args.output / 'command.json').write_text(json.dumps({
-                'wall_seconds': wall_seconds, 'exit_code': completed.returncode,
-            }, indent=2) + '\n')
-            sys.stdout.write(format_verify_summary(
-                args.scenario, completed.returncode, wall_seconds, args.output, log_path
-            ))
-            sys.stdout.flush()
-        return 0 if completed.returncode == 0 else 1
+        print(f'Evidence: {args.output}', flush=True)
+    else:
+        with log_path.open('w', encoding='utf-8', errors='replace') as log_fh:
+            completed = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log_fh, stderr=subprocess.STDOUT)
+        wall_seconds = round(time.monotonic() - start, 3)
+        (args.output / 'command.json').write_text(json.dumps({
+            'wall_seconds': wall_seconds, 'exit_code': completed.returncode,
+        }, indent=2) + '\n')
+        sys.stdout.write(format_verify_summary(
+            args.scenario, completed.returncode, wall_seconds, args.output, log_path
+        ))
+        sys.stdout.flush()
+    return 0 if completed.returncode == 0 else 1
+
+
+def run_here(args):
     start = time.monotonic()
     result = {'scenario': args.scenario, 'host': socket.gethostname(), 'passed': False}
     try:

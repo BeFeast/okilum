@@ -154,6 +154,7 @@ pub(super) fn player(
                 session: None,
                 task: None,
                 state: PlaybackState::Idle,
+                start_playing: false,
                 audio_state: None,
                 frame: None,
                 error: None,
@@ -390,6 +391,9 @@ pub(super) struct VideoPlayer {
     session: Option<SessionHandle>,
     task: Option<Task<()>>,
     state: PlaybackState,
+    /// While `state` is `Starting`: whether that session was asked to play.
+    /// A seek while paused restarts the session too, and must stay paused.
+    start_playing: bool,
     audio_state: Option<AudioState>,
     frame: Option<Arc<RenderImage>>,
     error: Option<String>,
@@ -423,6 +427,15 @@ impl VideoPlayer {
     fn replace_frame(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
         if let Some(previous) = std::mem::replace(&mut self.frame, next) {
             let _ = window.drop_image(previous);
+        }
+    }
+
+    /// Playing, or starting a session that will play (not a paused seek).
+    fn wants_playing(&self) -> bool {
+        match self.state {
+            PlaybackState::Playing => true,
+            PlaybackState::Starting => self.start_playing,
+            PlaybackState::Idle | PlaybackState::Paused => false,
         }
     }
 
@@ -469,6 +482,7 @@ impl VideoPlayer {
         }
         self.error = None;
         self.state = PlaybackState::Starting;
+        self.start_playing = playing;
 
         let root = self.root.clone();
         let relative = self.relative.clone();
@@ -733,8 +747,7 @@ impl VideoPlayer {
                 loop {
                     cx.background_executor().timer(wait).await;
                     let next = this.update_in(cx, |this, window, cx| {
-                        let playing =
-                            matches!(this.state, PlaybackState::Starting | PlaybackState::Playing);
+                        let playing = this.wants_playing();
                         let controls = this.controls.as_mut()?;
                         let remaining =
                             Duration::from_secs(2).saturating_sub(controls.last_input.elapsed());
@@ -802,7 +815,7 @@ impl VideoPlayer {
             .saturating_sub(Duration::from_millis(90))
             .as_secs_f64();
         let position = Duration::from_secs_f64(seconds.clamp(0., end));
-        let playing = matches!(self.state, PlaybackState::Playing | PlaybackState::Starting);
+        let playing = self.wants_playing();
         self.start_at(position, playing, window, cx);
         self.reveal(window, cx);
     }
@@ -917,7 +930,7 @@ impl VideoPlayer {
     }
 
     fn video_toggle(&self, central: bool, cx: &mut Context<Self>) -> Button {
-        let playing = matches!(self.state, PlaybackState::Starting | PlaybackState::Playing);
+        let playing = self.wants_playing();
         let label = if playing { "Pause" } else { "Play" };
         let button = if central {
             Button::new("video-playback-toggle")
@@ -1232,8 +1245,7 @@ impl VideoPlayer {
             controls.rate = rate;
             if self.state != PlaybackState::Idle {
                 let from = controls.position;
-                let playing =
-                    matches!(self.state, PlaybackState::Starting | PlaybackState::Playing);
+                let playing = self.wants_playing();
                 self.start_at(from, playing, window, cx);
             }
             cx.notify();

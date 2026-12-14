@@ -1,0 +1,54 @@
+# The reporter's stereo WAV from #3613 (44.1 kHz, 16-bit, 49.1 s, not in git:
+# `kind: local` reads it from OKILUM_VERIFY_MEDIA by SHA-256). Human metadata
+# shows; Right/Left seek 5 s, Space plays real output, M mutes and unmutes.
+generate:
+  - path: Stereo.wav
+    kind: local
+    sha256: 7d07e6fca29e679bc6e4c0c557ff20cb7bd9164e5199ece1fda89ef8ad6e868f
+    bytes: 8667296
+open: Stereo.wav
+appearance: light
+rig:
+  persistent_pointer: true
+  audio_sink: true
+region: [260, 45, 1106, 690]
+ready_text: Stereo
+wait_for_vault: 20
+steps:
+  - id: wav-metadata
+    wait: 1
+    text: ["44.1 kHz", "16-bit", "0:49", "8.3 MB"]
+  - id: seek-before-playing
+    click: [688, 240]
+    region: [370, 334, 120, 40]
+    text: "0:24"
+  - id: right-seeks-forward
+    keys: [Right]
+    wait: 0.5
+    region: [370, 334, 120, 40]
+    text: "0:29"
+  - id: left-seeks-back
+    keys: [Left]
+    wait: 0.5
+    region: [370, 334, 120, 40]
+    text: "0:24"
+  - id: space-plays
+    keys: [space]
+    wait: 0.5
+    audio:
+      min_rms: 0.02
+  - id: m-mutes
+    keys: [m]
+    wait: 0.3
+    audio:
+      max_rms: 0.002
+  - id: m-unmutes
+    keys: [m]
+    wait: 0.3
+    audio:
+      min_rms: 0.02
+  - id: space-pauses
+    keys: [space]
+    wait: 0.3
+    audio:
+      max_rms: 0.002

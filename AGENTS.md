@@ -136,6 +136,11 @@ Fixture vaults and file ages:
 - `mtime: {<vault-relative path>: <days_ago>}` sets file mtimes after the copy and
   generation. The runner stats each file, fails on a mismatch, prints a `verify: mtime` line
   and records `vault_mtimes` in `result.json`.
+- `generate:` entry `{path, kind: local, sha256, bytes}` uses a real file that must not be
+  committed (a reporter's clip). The runner finds it by SHA-256 in the colon-separated
+  directories of `OKILUM_VERIFY_MEDIA` on the starting host, carries it in the evidence
+  directory, re-checks the hash in the vault and deletes the copy after the run
+  (`acceptance/media-real-video.yaml`, `acceptance/media-real-audio.yaml`).
 - `vault_read_only: true` makes the finished vault read-only like an archive
   (`chmod a-w`: files 0444, folders 0555) and records `vault_read_only` in `result.json`
   (`acceptance/vault-rename-read-only.yaml`).
