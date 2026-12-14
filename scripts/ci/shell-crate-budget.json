@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 199279,
+      "max_lines": 196932,
       "measured": {
-        "lines": 199079,
-        "commit": "Extract untitled draft storage, retype, archive, and discard core into okilum-shell-platform (Refs #3241)",
+        "lines": 196732,
+        "commit": "Extract Feedback UI and pure paste-jobs helpers into okilum-shell-platform (Refs #3241)",
         "date": "2026-12-14",
-        "lowered_from": 202177,
-        "reason": "Moved pure untitled draft storage, link-rewriting save, type-change storage/rename, archive lifecycle, and discard target verification plus 36 pure unit tests from crates/okilum-shell/src/reader_untitled* (and save_new_copy from reader_deleted_note.rs) to crates/okilum-shell-platform/src/reader_untitled*. On 4b76fd6df, okilum-shell had 201,977 lines. This branch has 199,079 (-2,898), breaking below 200,000 lines and leaving 200 lines of headroom."
+        "lowered_from": 199279,
+        "reason": "Moved the Feedback window/form UI (FeedbackWindow, FeedbackView, Drafts, actions, image/video/export handlers) from crates/okilum-shell/src/reader_feedback.rs and pure smart-paste drop placement, leftover cleanup, and background remote-image download helpers plus 5 pure unit tests from crates/okilum-shell/src/reader_editor/paste_jobs.rs into crates/okilum-shell-platform/src/{reader_feedback,reader_paste_jobs}.rs. On 83cf7abac, okilum-shell had 199,079 lines. This branch has 196,732 (-2,347), leaving 200 lines of headroom."
       },
       "raised": [
         {

@@ -49,7 +49,18 @@ jobs:
       # matches the former fast-local shell-full.sh limit.
       - name: Run the complete Linux shell binary suite
         timeout-minutes: 33
-        run: bash scripts/ci/test-group.sh shell-full.sh 1920 bash scripts/ci/shell-full.sh
+        run: |
+          bash scripts/ci/test-group.sh shell-full.sh 1920 bash scripts/ci/shell-full.sh
+          cargo test --locked -p okilum-shell-platform --lib reader_paste_jobs::tests:: -- --list | tee "$RUNNER_TEMP/shell-platform-paste-jobs-tests.txt"
+          for name in \
+            a_drop_follows_the_shown_block_into_a_reordered_draft \
+            a_drop_on_a_title_gone_from_the_draft_is_refused \
+            block_drop_offset_places_or_refuses \
+            leftovers_are_removed_or_named_when_the_lease_is_refused \
+            line_start_is_the_offset_of_a_one_based_line; do
+            grep -q "reader_paste_jobs::tests::${name}: test$" "$RUNNER_TEMP/shell-platform-paste-jobs-tests.txt"
+          done
+          cargo test --locked -p okilum-shell-platform --lib reader_paste_jobs::tests:: -- --test-threads=4
       - name: Record disk use
         if: always()
         run: df -h / "$RUNNER_TEMP"

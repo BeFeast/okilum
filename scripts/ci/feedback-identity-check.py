@@ -24,7 +24,7 @@ def run(label, *args, base=BASE):
 
 
 def fast_reporting_controls():
-    path = Path("crates/okilum-shell/src/reader_feedback.rs")
+    path = Path("crates/okilum-shell-platform/src/reader_feedback.rs")
     original = path.read_bytes()
     description = original.index(b'            .child(\n                div()\n                    .debug_selector(|| "feedback-description"')
     reporter = original.index(b'            .child(div().debug_selector(|| "feedback-reporter"')
