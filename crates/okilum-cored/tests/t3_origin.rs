@@ -212,21 +212,31 @@ impl Fake {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // Accepted sockets can inherit the listener's nonblocking mode.
+                // The ticket reader and WebSocket handshake use blocking I/O.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                let mut prefix = [0; 4];
-                if stream.peek(&mut prefix).is_err() {
-                    continue;
+                // The ticket starts with POST and the WebSocket upgrade with GET.
+                let mut method = [0];
+                match stream.peek(&mut method) {
+                    Ok(1) => {}
+                    Ok(_) => continue,
+                    Err(error) => panic!("could not read fixture request method: {error}"),
                 }
-                if prefix == *b"POST" {
+                if method == *b"P" {
                     let mut input = BufReader::new(&mut stream);
                     let mut first = String::new();
                     input.read_line(&mut first).unwrap();
                     let mut headers = String::new();
                     loop {
                         let mut line = String::new();
-                        input.read_line(&mut line).unwrap();
+                        assert_ne!(
+                            input.read_line(&mut line).unwrap(),
+                            0,
+                            "incomplete ticket request"
+                        );
                         if line == "\r\n" {
                             break;
                         }

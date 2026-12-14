@@ -314,8 +314,12 @@ fn wiki_and_markdown_ambiguity_have_distinct_transport_identity() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("brain");
     let runner = fixture(&root, &temp.path().join("runtime"));
-    fs::create_dir(root.join("other")).unwrap();
-    for path in ["notes/same.md", "notes/Same.md", "other/same.md"] {
+    for dir in ["left", "right", "other"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    // Wiki lookup strips repeated .md suffixes. Markdown suffix lookup
+    // keeps the extra extension, so the candidate lists differ on any volume.
+    for path in ["left/same.md", "right/same.md", "other/same.md.md"] {
         fs::write(root.join(path), "# Candidate").unwrap();
     }
     fs::write(root.join("notes/current.md"), "[[same.md]] [md](same.md)").unwrap();
@@ -324,19 +328,29 @@ fn wiki_and_markdown_ambiguity_have_distinct_transport_identity() {
     assert_eq!(rows.len(), 2);
     let wiki = rows.iter().find(|r| r["wiki"] == true).unwrap();
     let md = rows.iter().find(|r| r["wiki"] == false).unwrap();
-    assert_ne!(wiki["url"], md["url"]);
-    assert_eq!(wiki["candidates"].as_array().unwrap().len(), 3);
-    assert_eq!(md["candidates"].as_array().unwrap().len(), 2);
-    assert!(md["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["path"].as_str().unwrap().starts_with("notes/")));
-    for row in rows {
-        assert!(preview["markdown"]
-            .as_str()
+    for (row, url, paths) in [
+        (
+            wiki,
+            "okilum://ambiguous/same.md",
+            &["left/same.md", "other/same.md.md", "right/same.md"][..],
+        ),
+        (
+            md,
+            "okilum://ambiguous-markdown/same.md",
+            &["left/same.md", "right/same.md"][..],
+        ),
+    ] {
+        assert_eq!(row["status"], "ambiguous");
+        assert_eq!(row["url"], url);
+        let mut candidates: Vec<_> = row["candidates"]
+            .as_array()
             .unwrap()
-            .contains(row["url"].as_str().unwrap()));
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect();
+        candidates.sort_unstable();
+        assert_eq!(candidates, paths);
+        assert!(preview["markdown"].as_str().unwrap().contains(url));
     }
 }
 
