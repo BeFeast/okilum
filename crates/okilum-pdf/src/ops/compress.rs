@@ -119,18 +119,18 @@ fn save_compressed_copy_with_limit(
         });
     }
 
-    // 1. Fail-safe raw-byte pre-scan and object header completeness scan BEFORE
-    //    calling lopdf (early refusal; strict lopdf checks below are authoritative).
+    // 1. Fail-safe raw-byte pre-scan BEFORE calling lopdf (early refusal;
+    //    strict lopdf + byte-coverage checks below are authoritative).
     validate_raw_single_classic_xref(bytes)?;
-    let raw_object_ids = enumerate_raw_obj_headers(bytes)?;
 
     if cancel.load(Ordering::Acquire) {
         return Err(CompressError::Cancelled);
     }
 
     // 2. Load with lopdf strict mode, verify structural invariants (single
-    //    classic xref section, no recovery, no ObjStm/XRef, no missing raw
-    //    objects), then inspect signatures on the validated document.
+    //    classic xref section, no recovery, no ObjStm/XRef, full byte coverage
+    //    of every object from header to xref), then inspect signatures on the
+    //    validated document.
     let (proposed, graph_baseline) = {
         let strict_options = LoadOptions {
             strict: true,
@@ -174,15 +174,7 @@ fn save_compressed_copy_with_limit(
             return Err(CompressError::UnsupportedXref);
         }
 
-        verify_source_xref(bytes, &lopdf_doc)?;
-        for id in &raw_object_ids {
-            if !lopdf_doc.objects.contains_key(id) {
-                return Err(CompressError::DamagedStructure(format!(
-                    "object {} {} defined in file is missing from parsed document",
-                    id.0, id.1
-                )));
-            }
-        }
+        verify_xref_byte_coverage(bytes, &lopdf_doc)?;
         let reachable = collect_reachable_objects(&lopdf_doc)?;
 
         // 3. Inspect signatures directly on the strictly validated document.
@@ -412,325 +404,6 @@ fn validate_raw_single_classic_xref(bytes: &[u8]) -> Result<(), CompressError> {
     Ok(())
 }
 
-/// Independent completeness scanner: enumerate every `N G obj` header in the
-/// raw file with a PDF-aware tokenizer that consumes names (`/stream`, etc.),
-/// strings, comments, and `stream`..`endstream` bodies properly.
-///
-/// Refuses duplicate object numbers (revision history) and any structural
-/// ambiguity (nested/unterminated objects, stray `stream`/`endstream`/`endobj`,
-/// or a direct `/Length` that disagrees with the `endstream` position).
-fn enumerate_raw_obj_headers(bytes: &[u8]) -> Result<BTreeSet<ObjectId>, CompressError> {
-    let mut ids = BTreeSet::new();
-    let mut seen_nums = BTreeSet::new();
-    let mut prev_uints: [Option<u32>; 2] = [None, None];
-    let mut in_object = false;
-    let mut dict_depth = 0usize;
-    let mut just_closed_top_dict = false;
-    let mut expect_length_value = false;
-    let mut pending_length_int: Option<usize> = None;
-    let mut current_dict_length: Option<usize> = None;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_pdf_ws(b) {
-            i += 1;
-            continue;
-        }
-        // Skip PDF comment through end of line (does not clear `just_closed_top_dict`).
-        if b == b'%' {
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Consume a PDF name `/...` as a whole token so `/stream`, `/obj`, etc.
-        // are never mistaken for bare keywords.
-        if b == b'/' {
-            prev_uints = [None, None];
-            just_closed_top_dict = false;
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            let name_start = i + 1;
-            i += 1;
-            while i < bytes.len() && !is_pdf_boundary(bytes[i]) {
-                i += 1;
-            }
-            let raw_name = &bytes[name_start..i];
-            expect_length_value = in_object && dict_depth == 1 && raw_name == b"Length";
-            continue;
-        }
-
-        // Skip literal string (...) with nested parentheses and backslash escapes.
-        if b == b'(' {
-            prev_uints = [None, None];
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            let mut depth = 1usize;
-            let mut escaped = false;
-            i += 1;
-            while i < bytes.len() && depth > 0 {
-                let ch = bytes[i];
-                if escaped {
-                    escaped = false;
-                } else if ch == b'\\' {
-                    escaped = true;
-                } else if ch == b'(' {
-                    depth += 1;
-                } else if ch == b')' {
-                    depth -= 1;
-                }
-                i += 1;
-            }
-            if depth != 0 {
-                return Err(CompressError::DamagedStructure(
-                    "unterminated literal string in PDF".into(),
-                ));
-            }
-            continue;
-        }
-
-        // Handle `<<` dictionary open or `<...>` hex string.
-        if b == b'<' {
-            prev_uints = [None, None];
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            if bytes.get(i + 1) == Some(&b'<') {
-                if dict_depth == 0 {
-                    current_dict_length = None;
-                }
-                dict_depth += 1;
-                i += 2;
-            } else {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    return Err(CompressError::DamagedStructure(
-                        "unterminated hex string in PDF".into(),
-                    ));
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        // Handle `>>` dictionary close.
-        if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
-            prev_uints = [None, None];
-            expect_length_value = false;
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            if dict_depth == 0 {
-                return Err(CompressError::DamagedStructure(
-                    "unmatched dictionary close `>>` in PDF".into(),
-                ));
-            }
-            dict_depth -= 1;
-            just_closed_top_dict = in_object && dict_depth == 0;
-            i += 2;
-            continue;
-        }
-
-        if is_pdf_delimiter(b) {
-            prev_uints = [None, None];
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Read one bare regular PDF token.
-        let start = i;
-        while i < bytes.len() && !is_pdf_boundary(bytes[i]) {
-            i += 1;
-        }
-        let token = &bytes[start..i];
-
-        if token == b"stream" {
-            if !in_object || dict_depth != 0 || !just_closed_top_dict {
-                return Err(CompressError::DamagedStructure(
-                    "unexpected `stream` keyword outside a stream dictionary".into(),
-                ));
-            }
-            prev_uints = [None, None];
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            pending_length_int = None;
-
-            // Mandatory EOL after `stream` (`\r\n` or `\n` per PDF spec §7.3.8.1).
-            let body_start = if bytes.get(i..i + 2) == Some(b"\r\n") {
-                i + 2
-            } else if bytes.get(i) == Some(&b'\n') {
-                i + 1
-            } else {
-                return Err(CompressError::DamagedStructure(
-                    "`stream` keyword not followed by EOL".into(),
-                ));
-            };
-
-            let after_endstream = if let Some(len) = current_dict_length.take() {
-                let Some(mut pos) = body_start.checked_add(len) else {
-                    return Err(CompressError::DamagedStructure(
-                        "stream `/Length` overflows file size".into(),
-                    ));
-                };
-                if pos > bytes.len() {
-                    return Err(CompressError::DamagedStructure(
-                        "stream `/Length` extends past end of file".into(),
-                    ));
-                }
-                // Optional EOL before `endstream` (`\r\n`, `\n`, or `\r`).
-                if bytes.get(pos..pos + 2) == Some(b"\r\n") {
-                    pos += 2;
-                } else if matches!(bytes.get(pos), Some(&b'\n' | &b'\r')) {
-                    pos += 1;
-                }
-                let end = pos + b"endstream".len();
-                if bytes.get(pos..end) != Some(b"endstream")
-                    || bytes.get(end).is_some_and(|&ch| !is_pdf_boundary(ch))
-                {
-                    return Err(CompressError::DamagedStructure(
-                        "stream `/Length` disagrees with `endstream` position".into(),
-                    ));
-                }
-                end
-            } else {
-                // Indirect `/Length`: scan forward for `endstream` at a token boundary.
-                let needle = b"endstream";
-                let mut found = None;
-                let mut search = body_start;
-                while let Some(rel) = bytes[search..]
-                    .windows(needle.len())
-                    .position(|w| w == needle)
-                {
-                    let pos = search + rel;
-                    let before_ok = pos == body_start || is_pdf_ws(bytes[pos - 1]);
-                    let end = pos + needle.len();
-                    let after_ok = bytes.get(end).is_none_or(|&ch| is_pdf_boundary(ch));
-                    if before_ok && after_ok {
-                        found = Some(end);
-                        break;
-                    }
-                    search = pos + 1;
-                }
-                found.ok_or_else(|| {
-                    CompressError::DamagedStructure("unterminated stream in PDF".into())
-                })?
-            };
-            i = after_endstream;
-            continue;
-        }
-
-        if token == b"endstream" {
-            return Err(CompressError::DamagedStructure(
-                "unexpected `endstream` outside a stream".into(),
-            ));
-        }
-
-        if token == b"obj" {
-            if in_object || dict_depth != 0 {
-                return Err(CompressError::DamagedStructure(
-                    "unexpected `obj` inside an unfinished object or dictionary".into(),
-                ));
-            }
-            let (Some(obj_num), Some(gen_u32)) = (prev_uints[0], prev_uints[1]) else {
-                return Err(CompressError::DamagedStructure(
-                    "`obj` header missing object/generation numbers".into(),
-                ));
-            };
-            let Ok(gen_num) = u16::try_from(gen_u32) else {
-                return Err(CompressError::DamagedStructure(
-                    "`obj` generation number out of range".into(),
-                ));
-            };
-            if !seen_nums.insert(obj_num) {
-                return Err(CompressError::HasRevisionHistory);
-            }
-            ids.insert((obj_num, gen_num));
-            in_object = true;
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            pending_length_int = None;
-            current_dict_length = None;
-            prev_uints = [None, None];
-            continue;
-        }
-
-        if token == b"endobj" {
-            if !in_object || dict_depth != 0 {
-                return Err(CompressError::DamagedStructure(
-                    "unexpected `endobj` outside an object or inside a dictionary".into(),
-                ));
-            }
-            in_object = false;
-            just_closed_top_dict = false;
-            expect_length_value = false;
-            pending_length_int = None;
-            current_dict_length = None;
-            prev_uints = [None, None];
-            continue;
-        }
-
-        just_closed_top_dict = false;
-
-        if token == b"R" {
-            // An indirect reference `N G R` after `/Length` means `/Length` is indirect.
-            pending_length_int = None;
-            expect_length_value = false;
-            prev_uints = [None, None];
-            continue;
-        }
-
-        if token.iter().all(|ch| ch.is_ascii_digit()) {
-            let parsed = std::str::from_utf8(token)
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok());
-            if expect_length_value {
-                pending_length_int = std::str::from_utf8(token)
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok());
-                expect_length_value = false;
-            } else if pending_length_int.is_some() {
-                // Second integer after `/Length N` (e.g. `N 0 R`): keep waiting for `R` or flush.
-                // If the next token is `R`, `pending_length_int` is cleared above; if not,
-                // another integer directly after `/Length N` cannot be a direct length anyway.
-                if prev_uints[1].is_none() {
-                    pending_length_int = None;
-                }
-            }
-            prev_uints = [prev_uints[1], parsed];
-        } else {
-            if let Some(len) = pending_length_int.take() {
-                current_dict_length = Some(len);
-            }
-            expect_length_value = false;
-            prev_uints = [None, None];
-        }
-    }
-
-    if in_object || dict_depth != 0 {
-        return Err(CompressError::DamagedStructure(
-            "unterminated object or dictionary at end of PDF".into(),
-        ));
-    }
-
-    Ok(ids)
-}
-
 /// Count standalone keyword lines (e.g. `%%EOF`, `startxref`, `xref`).
 fn count_keyword_lines(bytes: &[u8], keyword: &[u8]) -> usize {
     bytes
@@ -883,10 +556,25 @@ fn trim_pdf_ws(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
-/// Verify that the source PDF uses a single classic `xref` table and every
-/// non-free entry points to a valid, loaded indirect object so a damaged xref
-/// cannot silently drop attachments or other objects.
-fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError> {
+/// Parser-driven byte-coverage completeness invariant:
+///
+/// 1. Require a single classic `xref` table (`CrossReferenceTable`, no
+///    `XrefEntry::Compressed`) whose `startxref` points to `xref`.
+/// 2. For every in-use xref entry, compute its exact `[start, end)` byte span
+///    using `lopdf`'s own parsed object:
+///    - Stream objects: resolve `/Length` from the parsed stream dictionary
+///      (including indirect `N G R` references through `doc`), advance past the
+///      stream dictionary's closing `>>`, `stream` + EOL, exact `Length` bytes,
+///      optional EOL, `endstream`, whitespace/comments, and `endobj`.
+///    - Non-stream objects: advance to the first boundary-delimited `endobj`
+///      after the object header.
+/// 3. Sort spans, refuse any overlap, require `spans.len() == doc.objects.len()`,
+///    and verify every gap (`0..first`, between consecutive spans, and
+///    `last..xref_offset`) contains only PDF whitespace and `%` comments.
+///
+/// Any unindexed object, duplicate revision, or stray junk sits in a gap and is
+/// unconditionally refused.
+fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), CompressError> {
     if !matches!(
         doc.reference_table.cross_reference_type,
         lopdf::xref::XrefType::CrossReferenceTable
@@ -902,27 +590,37 @@ fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError>
         return Err(CompressError::UnsupportedXref);
     }
 
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     for (&obj_num, entry) in &doc.reference_table.entries {
         match *entry {
             XrefEntry::Free | XrefEntry::UnusableFree => {}
             XrefEntry::Normal { offset, generation } => {
                 let id = (obj_num, generation);
-                if !doc.objects.contains_key(&id) {
+                let Some(parsed_obj) = doc.objects.get(&id) else {
                     return Err(CompressError::DamagedStructure(format!(
                         "object {obj_num} {generation} listed in xref failed to load"
                     )));
-                }
-                let offset = offset as usize;
-                let slice = bytes.get(offset..).ok_or_else(|| {
-                    CompressError::DamagedStructure(format!(
-                        "xref offset {offset} for object {obj_num} {generation} is out of bounds"
-                    ))
-                })?;
-                if !starts_with_obj_header(skip_pdf_ws(slice), obj_num, generation) {
+                };
+                let start = offset as usize;
+                if start >= xref_offset {
                     return Err(CompressError::DamagedStructure(format!(
-                        "xref offset {offset} does not match object {obj_num} {generation}"
+                        "xref offset {start} for object {obj_num} {generation} is not before xref"
                     )));
                 }
+                let after_header = match_obj_header(bytes, start, xref_offset, obj_num, generation)
+                    .ok_or_else(|| {
+                        CompressError::DamagedStructure(format!(
+                            "xref offset {start} does not match object {obj_num} {generation}"
+                        ))
+                    })?;
+                let end = match parsed_obj {
+                    Object::Stream(stream) => {
+                        let length = resolve_stream_length(doc, &stream.dict, id)?;
+                        find_stream_object_end(bytes, after_header, xref_offset, length, id)?
+                    }
+                    _ => find_non_stream_object_end(bytes, after_header, xref_offset, id)?,
+                };
+                spans.push((start, end));
             }
             XrefEntry::Compressed { .. } => {
                 return Err(CompressError::UnsupportedXref);
@@ -930,7 +628,335 @@ fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError>
         }
     }
 
+    if spans.is_empty() {
+        return Err(CompressError::DamagedStructure(
+            "xref contains no in-use objects".into(),
+        ));
+    }
+    if spans.len() != doc.objects.len() {
+        return Err(CompressError::DamagedStructure(format!(
+            "xref in-use object count ({}) disagrees with parsed object count ({})",
+            spans.len(),
+            doc.objects.len()
+        )));
+    }
+
+    spans.sort_unstable();
+
+    // Gap before the first object (header + optional binary comment).
+    check_gap_ws_and_comments(&bytes[..spans[0].0], "before first object")?;
+
+    // Gaps between consecutive objects, refusing overlaps.
+    for pair in spans.windows(2) {
+        let (_, prev_end) = pair[0];
+        let (next_start, _) = pair[1];
+        if prev_end > next_start {
+            return Err(CompressError::DamagedStructure(
+                "overlapping object spans in xref".into(),
+            ));
+        }
+        check_gap_ws_and_comments(&bytes[prev_end..next_start], "between objects")?;
+    }
+
+    // Gap between the last object and the `xref` keyword.
+    let last_end = spans[spans.len() - 1].1;
+    check_gap_ws_and_comments(&bytes[last_end..xref_offset], "before xref")?;
+
     Ok(())
+}
+
+fn resolve_stream_length(
+    doc: &Document,
+    dict: &Dictionary,
+    id: ObjectId,
+) -> Result<usize, CompressError> {
+    let raw_len = dict.get(b"Length").map_err(|_| {
+        CompressError::DamagedStructure(format!("stream {} {} missing /Length", id.0, id.1))
+    })?;
+    let resolved = match raw_len {
+        Object::Reference(len_id) => doc.get_object(*len_id).map_err(|_| {
+            CompressError::DamagedStructure(format!(
+                "stream {} {} indirect /Length {} {} could not be resolved",
+                id.0, id.1, len_id.0, len_id.1
+            ))
+        })?,
+        other => other,
+    };
+    let Object::Integer(value) = *resolved else {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} /Length is not an integer",
+            id.0, id.1
+        )));
+    };
+    usize::try_from(value).map_err(|_| {
+        CompressError::DamagedStructure(format!(
+            "stream {} {} has negative /Length ({value})",
+            id.0, id.1
+        ))
+    })
+}
+
+fn find_stream_object_end(
+    bytes: &[u8],
+    after_header: usize,
+    limit: usize,
+    length: usize,
+    id: ObjectId,
+) -> Result<usize, CompressError> {
+    // Advance past the stream's top-level dictionary `<< ... >>`.
+    let mut i = skip_ws_and_comments(bytes, after_header, limit);
+    if bytes.get(i..i + 2) != Some(b"<<") {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} missing dictionary",
+            id.0, id.1
+        )));
+    }
+    let mut depth = 0usize;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'%' {
+            while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let mut paren_depth = 1usize;
+            let mut escaped = false;
+            i += 1;
+            while i < limit && paren_depth > 0 {
+                let ch = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if ch == b'\\' {
+                    escaped = true;
+                } else if ch == b'(' {
+                    paren_depth += 1;
+                } else if ch == b')' {
+                    paren_depth -= 1;
+                }
+                i += 1;
+            }
+            if paren_depth != 0 {
+                return Err(CompressError::DamagedStructure(format!(
+                    "stream {} {} has unterminated literal string in dictionary",
+                    id.0, id.1
+                )));
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"<<") {
+            depth += 1;
+            i += 2;
+        } else if bytes.get(i..i + 2) == Some(b">>") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                break;
+            }
+        } else if b == b'<' {
+            i += 1;
+            while i < limit && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i >= limit {
+                return Err(CompressError::DamagedStructure(format!(
+                    "stream {} {} has unterminated hex string in dictionary",
+                    id.0, id.1
+                )));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if depth != 0 {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} has unterminated dictionary",
+            id.0, id.1
+        )));
+    }
+
+    // Expect `stream` + mandatory EOL (`\r\n` or `\n`).
+    i = skip_ws_and_comments(bytes, i, limit);
+    if bytes.get(i..i + b"stream".len()) != Some(b"stream") {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} missing `stream` keyword",
+            id.0, id.1
+        )));
+    }
+    i += b"stream".len();
+    let body_start = if bytes.get(i..i + 2) == Some(b"\r\n") {
+        i + 2
+    } else if bytes.get(i) == Some(&b'\n') {
+        i + 1
+    } else {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} `stream` keyword not followed by EOL",
+            id.0, id.1
+        )));
+    };
+
+    // Exact `/Length` bytes, optional EOL, then `endstream`, whitespace/comments, `endobj`.
+    let mut pos = body_start.checked_add(length).ok_or_else(|| {
+        CompressError::DamagedStructure(format!("stream {} {} /Length overflow", id.0, id.1))
+    })?;
+    if pos > limit {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} /Length extends past xref",
+            id.0, id.1
+        )));
+    }
+    if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+        pos += 2;
+    } else if matches!(bytes.get(pos), Some(&b'\n' | &b'\r')) {
+        pos += 1;
+    }
+    let endstream_end = pos + b"endstream".len();
+    if endstream_end > limit
+        || bytes.get(pos..endstream_end) != Some(b"endstream")
+        || bytes
+            .get(endstream_end)
+            .is_some_and(|&ch| !is_pdf_boundary(ch))
+    {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} /Length disagrees with `endstream` position",
+            id.0, id.1
+        )));
+    }
+
+    let endobj_pos = skip_ws_and_comments(bytes, endstream_end, limit);
+    let endobj_end = endobj_pos + b"endobj".len();
+    if endobj_end > limit
+        || bytes.get(endobj_pos..endobj_end) != Some(b"endobj")
+        || bytes
+            .get(endobj_end)
+            .is_some_and(|&ch| !is_pdf_boundary(ch))
+    {
+        return Err(CompressError::DamagedStructure(format!(
+            "stream {} {} missing `endobj` after `endstream`",
+            id.0, id.1
+        )));
+    }
+    Ok(endobj_end)
+}
+
+fn find_non_stream_object_end(
+    bytes: &[u8],
+    after_header: usize,
+    limit: usize,
+    id: ObjectId,
+) -> Result<usize, CompressError> {
+    let needle = b"endobj";
+    let mut search = after_header;
+    while let Some(rel) = bytes[search..limit]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let pos = search + rel;
+        let before_ok = pos == after_header || is_pdf_boundary(bytes[pos - 1]);
+        let end = pos + needle.len();
+        let after_ok = bytes.get(end).is_none_or(|&ch| is_pdf_boundary(ch));
+        if before_ok && after_ok {
+            return Ok(end);
+        }
+        search = pos + 1;
+    }
+    Err(CompressError::DamagedStructure(format!(
+        "object {} {} missing `endobj`",
+        id.0, id.1
+    )))
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize, limit: usize) -> usize {
+    while i < limit {
+        let b = bytes[i];
+        if is_pdf_ws(b) {
+            i += 1;
+        } else if b == b'%' {
+            while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn check_gap_ws_and_comments(gap: &[u8], label: &str) -> Result<(), CompressError> {
+    let end = skip_ws_and_comments(gap, 0, gap.len());
+    if end != gap.len() {
+        return Err(CompressError::DamagedStructure(format!(
+            "unindexed data in gap {label}"
+        )));
+    }
+    Ok(())
+}
+
+fn match_obj_header(
+    bytes: &[u8],
+    offset: usize,
+    limit: usize,
+    obj_num: u32,
+    generation: u16,
+) -> Option<usize> {
+    let mut i = offset;
+    while i < limit && is_pdf_ws(bytes[i]) {
+        i += 1;
+    }
+    let n1 = bytes[i..limit]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if n1 == 0 {
+        return None;
+    }
+    let parsed_num = std::str::from_utf8(&bytes[i..i + n1])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    if parsed_num != obj_num {
+        return None;
+    }
+    i += n1;
+    let ws1 = i;
+    while i < limit && is_pdf_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == ws1 {
+        return None;
+    }
+    let n2 = bytes[i..limit]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if n2 == 0 {
+        return None;
+    }
+    let parsed_gen = std::str::from_utf8(&bytes[i..i + n2])
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    if parsed_gen != generation {
+        return None;
+    }
+    i += n2;
+    let ws2 = i;
+    while i < limit && is_pdf_ws(bytes[i]) {
+        i += 1;
+    }
+    if i == ws2 {
+        return None;
+    }
+    let end = i + b"obj".len();
+    if end > limit || bytes.get(i..end) != Some(b"obj") {
+        return None;
+    }
+    if bytes.get(end).is_some_and(|&ch| !is_pdf_boundary(ch)) {
+        return None;
+    }
+    Some(end)
 }
 
 fn skip_pdf_ws(mut slice: &[u8]) -> &[u8] {
@@ -955,38 +981,6 @@ fn parse_last_startxref(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     std::str::from_utf8(&rest[..digits_len]).ok()?.parse().ok()
-}
-
-fn starts_with_obj_header(slice: &[u8], obj_num: u32, generation: u16) -> bool {
-    let n1 = slice.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n1 == 0 {
-        return false;
-    }
-    let Ok(parsed_num) = std::str::from_utf8(&slice[..n1])
-        .unwrap_or("")
-        .parse::<u32>()
-    else {
-        return false;
-    };
-    if parsed_num != obj_num {
-        return false;
-    }
-    let after1 = skip_pdf_ws(&slice[n1..]);
-    let n2 = after1.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n2 == 0 {
-        return false;
-    }
-    let Ok(parsed_gen) = std::str::from_utf8(&after1[..n2])
-        .unwrap_or("")
-        .parse::<u16>()
-    else {
-        return false;
-    };
-    if parsed_gen != generation {
-        return false;
-    }
-    let after2 = skip_pdf_ws(&after1[n2..]);
-    after2.starts_with(b"obj")
 }
 
 /// Walk all indirect references reachable from the trailer (Catalog, Pages,
@@ -1786,10 +1780,235 @@ mod tests {
         let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
             .unwrap_err();
         assert!(
-            matches!(err, CompressError::HasRevisionHistory),
-            "expected HasRevisionHistory for duplicate object number, got {err:?}"
+            matches!(
+                err,
+                CompressError::HasRevisionHistory | CompressError::DamagedStructure(_)
+            ),
+            "expected refusal for duplicate object number, got {err:?}"
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_array_length_followed_by_unindexed_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("ArrayLengthHole.pdf");
+
+        // Reviewer's exact r5 structure:
+        // Stream 4 has `<< /Length 16416 /Private [/Length 16470] >>`, followed by
+        // the real endstream/endobj, an unindexed `5 0 obj`, and `% endstream endobj`.
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+        assert_eq!(content.len(), 16416);
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original
+            .extend_from_slice(b"4 0 obj\n<< /Length 16416 /Private [/Length 16470] >>\nstream\n");
+        original.extend_from_slice(&content);
+        original.extend_from_slice(
+            b"\nendstream\nendobj\n5 0 obj\n(unique user data)\nendobj\n% endstream endobj\n",
+        );
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure for array /Length + unindexed object, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_unindexed_object_between_indexed_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("UnindexedBetween.pdf");
+
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        // Unindexed object 5 physically between indexed objects 1 and 2.
+        original.extend_from_slice(b"5 0 obj\n(orphan payload)\nendobj\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        original.extend_from_slice(&content);
+        original.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure for unindexed object between indexed ones, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_junk_text_in_gap_between_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("JunkGap.pdf");
+
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        // Stray non-comment junk text in the gap between objects 1 and 2.
+        original.extend_from_slice(b"stray junk bytes\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        original.extend_from_slice(&content);
+        original.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure for junk text in gap, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn accepts_valid_pdf_with_comments_between_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("WithComments.pdf");
+
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n% header comment\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        original.extend_from_slice(b"% comment between object 1 and object 2\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        original.extend_from_slice(b"  % indented comment\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        original.extend_from_slice(&content);
+        original.extend_from_slice(b"\nendstream\nendobj\n% comment before xref\n");
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false)).unwrap();
+        let CompressOutcome::Compressed {
+            published,
+            original_bytes,
+            compressed_bytes,
+        } = outcome
+        else {
+            panic!("expected Compressed outcome for valid PDF with comments, got {outcome:?}");
+        };
+        assert!(compressed_bytes < original_bytes);
+        assert_eq!(published.pages, 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
     }
 
