@@ -108,10 +108,16 @@ pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
     };
     // Embedded `data:` SVGs are parsed later with the same font database,
     // so any data: image may need fonts too.
-    if scan.has_text || scan.has_data_images {
-        options.fontdb = Arc::new(system_fonts());
-    }
-    let fonts = Arc::clone(&options.fontdb);
+    let fonts = if scan.has_text || scan.has_data_images {
+        system_fonts()
+    } else {
+        Fonts {
+            db: Arc::clone(&options.fontdb),
+            fallback: None,
+        }
+    };
+    options.fontdb = Arc::clone(&fonts.db);
+    options.font_resolver = font_resolver(fonts.fallback.clone());
     options.image_href_resolver = resolver(Arc::clone(&refusals), Some(fonts));
     let tree = Tree::from_str(text, &options).map_err(|error| {
         SvgError::Malformed(match error {
@@ -134,11 +140,9 @@ pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
     let root = root.root_element();
     let (width, height, content) = match root.attribute("viewBox").and_then(view_box) {
         Some(view) => {
-            let fit = view_box_transform(view, root.attribute("preserveAspectRatio"), size);
-            let to_page = fit
-                .invert()
-                .map(|inverse| Transform::from_translate(-view[0], -view[1]).pre_concat(inverse))
-                .ok_or_else(|| SvgError::Malformed("the viewBox cannot be mapped".into()))?;
+            let to_page =
+                viewport_to_view_box(view, root.attribute("preserveAspectRatio"), size)
+                    .ok_or_else(|| SvgError::Malformed("the viewBox cannot be mapped".into()))?;
             (view[2], view[3], to_page)
         }
         None => (size.width(), size.height(), Transform::identity()),
@@ -219,33 +223,61 @@ fn view_box(value: &str) -> Option<[f32; 4]> {
         .then_some([x, y, width, height])
 }
 
-/// usvg's viewBox → viewport transform (SVG `preserveAspectRatio`).
-fn view_box_transform(view: [f32; 4], aspect: Option<&str>, size: usvg::Size) -> Transform {
-    let [x, y, width, height] = view;
-    let (sx, sy) = (size.width() / width, size.height() / height);
+/// The inverse of usvg's viewBox → viewport mapping (SVG
+/// `preserveAspectRatio`), then the viewBox origin moved to the page corner:
+/// tree coordinates to viewBox-relative page coordinates. Composed in f64
+/// and rounded once, so a 600:1 viewport scale comes back as exactly 1.
+fn viewport_to_view_box(
+    view: [f32; 4],
+    aspect: Option<&str>,
+    size: usvg::Size,
+) -> Option<Transform> {
+    let [x, y, width, height] = view.map(f64::from);
+    let (viewport_width, viewport_height) = (f64::from(size.width()), f64::from(size.height()));
+    let (sx, sy) = (viewport_width / width, viewport_height / height);
     let mut words = aspect
         .unwrap_or("")
         .split_whitespace()
         .filter(|word| *word != "defer");
     let align = words.next().unwrap_or("xMidYMid");
     let slice = words.next() == Some("slice");
-    if align == "none" {
-        return Transform::from_row(sx, 0., 0., sy, -x * sx, -y * sy);
-    }
-    let scale = if slice { sx.max(sy) } else { sx.min(sy) };
-    let factor = |key: &str, min: &str, mid: &str| {
-        if align.contains(&format!("{key}{min}")) {
-            0.
-        } else if align.contains(&format!("{key}{mid}")) {
-            0.5
-        } else {
-            1.
-        }
+    // viewport = scale · view + offset
+    let (scale_x, scale_y, offset_x, offset_y) = if align == "none" {
+        (sx, sy, -x * sx, -y * sy)
+    } else {
+        let scale = if slice { sx.max(sy) } else { sx.min(sy) };
+        let factor = |min: &str, mid: &str| {
+            if align.contains(min) {
+                0.
+            } else if align.contains(mid) {
+                0.5
+            } else {
+                1.
+            }
+        };
+        (
+            scale,
+            scale,
+            -x * scale + factor("xMin", "xMid") * (viewport_width - width * scale),
+            -y * scale + factor("YMin", "YMid") * (viewport_height - height * scale),
+        )
     };
-    let (fx, fy) = (factor("x", "Min", "Mid"), factor("Y", "Min", "Mid"));
-    let tx = -x * scale + fx * (size.width() - width * scale);
-    let ty = -y * scale + fy * (size.height() - height * scale);
-    Transform::from_row(scale, 0., 0., scale, tx, ty)
+    if !(scale_x.is_finite() && scale_y.is_finite()) || scale_x == 0. || scale_y == 0. {
+        return None;
+    }
+    // page = view − origin = (viewport − offset) / scale − origin
+    let row = [
+        1. / scale_x,
+        0.,
+        0.,
+        1. / scale_y,
+        -offset_x / scale_x - x,
+        -offset_y / scale_y - y,
+    ]
+    .map(|v| v as f32);
+    row.iter()
+        .all(|v| v.is_finite())
+        .then(|| Transform::from_row(row[0], row[1], row[2], row[3], row[4], row[5]))
 }
 
 /// An absolute CSS length in pixels (96 per inch).
@@ -314,23 +346,26 @@ impl TextCount {
     }
 }
 
-/// Installed fonts, with every generic family that fontdb leaves pointing
-/// at a missing font (it defaults serif to "Times New Roman") redirected to
-/// an installed one: usvg's last resort is the serif family, and without it
-/// text is dropped without a word.
-fn system_fonts() -> usvg::fontdb::Database {
+/// Installed fonts and the family used when none of an element's
+/// `font-family` entries is installed.
+#[derive(Clone)]
+struct Fonts {
+    db: Arc<usvg::fontdb::Database>,
+    fallback: Option<String>,
+}
+
+fn system_fonts() -> Fonts {
     use usvg::fontdb::{Family, Query};
-    let mut fonts = usvg::fontdb::Database::new();
-    fonts.load_system_fonts();
-    let present = |fonts: &usvg::fontdb::Database, family: Family<'_>| {
-        fonts
-            .query(&Query {
-                families: &[family],
-                ..Default::default()
-            })
-            .is_some()
+    let mut db = usvg::fontdb::Database::new();
+    db.load_system_fonts();
+    let installed = |family: Family<'_>| {
+        db.query(&Query {
+            families: &[family],
+            ..Default::default()
+        })
+        .is_some()
     };
-    let preferred = [
+    let fallback = [
         "DejaVu Serif",
         "Liberation Serif",
         "Noto Serif",
@@ -339,34 +374,76 @@ fn system_fonts() -> usvg::fontdb::Database {
         "Noto Sans",
         "Arial",
         "Helvetica",
-    ];
-    let installed = preferred
-        .iter()
-        .find(|name| present(&fonts, Family::Name(name)))
-        .map(|name| (*name).to_owned())
-        .or_else(|| {
-            fonts
-                .faces()
-                .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
-        });
-    if let Some(name) = installed {
-        if !present(&fonts, Family::Serif) {
-            fonts.set_serif_family(name.clone());
-        }
-        if !present(&fonts, Family::SansSerif) {
-            fonts.set_sans_serif_family(name.clone());
-        }
-        if !present(&fonts, Family::Monospace) {
-            fonts.set_monospace_family(name.clone());
-        }
-        if !present(&fonts, Family::Cursive) {
-            fonts.set_cursive_family(name.clone());
-        }
-        if !present(&fonts, Family::Fantasy) {
-            fonts.set_fantasy_family(name);
-        }
+    ]
+    .iter()
+    .find(|name| installed(Family::Name(name)))
+    .map(|name| (*name).to_owned())
+    .or_else(|| {
+        db.faces()
+            .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+    });
+    Fonts {
+        db: Arc::new(db),
+        fallback,
     }
-    fonts
+}
+
+/// usvg's font selection in CSS order: the first `font-family` entry, named
+/// or generic, that resolves to an installed face wins. usvg's own selector
+/// queries the whole list at once with serif appended, and fontdb maps
+/// serif to "Times New Roman" whether installed or not; without it text is
+/// dropped. Only when no entry is installed, the serif generic and then an
+/// installed fallback family are used.
+fn font_resolver(fallback: Option<String>) -> usvg::FontResolver<'static> {
+    use usvg::fontdb::{Family, Query, Stretch, Style, Weight};
+    use usvg::{FontFamily, FontStretch, FontStyle};
+    usvg::FontResolver {
+        select_font: Box::new(move |font, db| {
+            let stretch = match font.stretch() {
+                FontStretch::UltraCondensed => Stretch::UltraCondensed,
+                FontStretch::ExtraCondensed => Stretch::ExtraCondensed,
+                FontStretch::Condensed => Stretch::Condensed,
+                FontStretch::SemiCondensed => Stretch::SemiCondensed,
+                FontStretch::Normal => Stretch::Normal,
+                FontStretch::SemiExpanded => Stretch::SemiExpanded,
+                FontStretch::Expanded => Stretch::Expanded,
+                FontStretch::ExtraExpanded => Stretch::ExtraExpanded,
+                FontStretch::UltraExpanded => Stretch::UltraExpanded,
+            };
+            let style = match font.style() {
+                FontStyle::Normal => Style::Normal,
+                FontStyle::Italic => Style::Italic,
+                FontStyle::Oblique => Style::Oblique,
+            };
+            let query = |family: Family<'_>| {
+                db.query(&Query {
+                    families: &[family],
+                    weight: Weight(font.weight()),
+                    stretch,
+                    style,
+                })
+            };
+            font.families()
+                .iter()
+                .find_map(|family| {
+                    query(match family {
+                        FontFamily::Serif => Family::Serif,
+                        FontFamily::SansSerif => Family::SansSerif,
+                        FontFamily::Cursive => Family::Cursive,
+                        FontFamily::Fantasy => Family::Fantasy,
+                        FontFamily::Monospace => Family::Monospace,
+                        FontFamily::Named(name) => Family::Name(name),
+                    })
+                })
+                .or_else(|| query(Family::Serif))
+                .or_else(|| {
+                    fallback
+                        .as_deref()
+                        .and_then(|name| query(Family::Name(name)))
+                })
+        }),
+        select_fallback: usvg::FontResolver::default_fallback_selector(),
+    }
 }
 
 /// `<text>` nodes usvg kept, including inside embedded SVG images.
@@ -430,7 +507,7 @@ const UNSUPPORTED_FORMATS: &str = "embedded images in formats other than PNG, JP
 /// would drop them silently. `fonts` is `None` inside an embedded SVG.
 fn resolver(
     refusals: Arc<Mutex<Refusals>>,
-    fonts: Option<Arc<usvg::fontdb::Database>>,
+    fonts: Option<Fonts>,
 ) -> usvg::ImageHrefResolver<'static> {
     let strings = Arc::clone(&refusals);
     let nested = fonts.is_none();
@@ -495,11 +572,7 @@ fn sniff_raster(data: &Arc<Vec<u8>>) -> Option<ImageKind> {
 }
 
 /// An SVG embedded as a `data:` image, checked like the outer document.
-fn nested_svg(
-    data: &[u8],
-    fonts: Arc<usvg::fontdb::Database>,
-    refusals: &Arc<Mutex<Refusals>>,
-) -> Option<ImageKind> {
+fn nested_svg(data: &[u8], fonts: Fonts, refusals: &Arc<Mutex<Refusals>>) -> Option<ImageKind> {
     let unreadable = || {
         refusals
             .lock()
@@ -529,7 +602,8 @@ fn nested_svg(
     }
     let mut options = usvg::Options {
         resources_dir: None,
-        fontdb: fonts,
+        fontdb: fonts.db,
+        font_resolver: font_resolver(fonts.fallback),
         ..Default::default()
     };
     options.image_href_resolver = resolver(Arc::clone(refusals), None);
@@ -586,6 +660,14 @@ fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
         if nested && matches!(name, "image" | "feImage") {
             unsupported.insert(NESTED_IMAGES.into());
         }
+        // Text that cannot be counted from the XML is refused, so the
+        // source text count always matches what usvg keeps.
+        if name == "switch" {
+            unsupported.insert("switch elements".into());
+        }
+        if name == "use" && uses_text(&document, node) {
+            unsupported.insert("text reused with use elements".into());
+        }
         for attribute in node.attributes() {
             let value = attribute.value();
             // A hyperlink is followed only on click, never while drawing.
@@ -597,12 +679,9 @@ fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
                 && !value.trim().starts_with('#')
             {
                 has_data_images = true;
-                // usvg drops a data: URI it cannot decode without a word.
-                let decoded = data_url::DataUrl::process(value.trim())
-                    .ok()
-                    .and_then(|url| url.decode_to_vec().ok());
-                if decoded.is_none() {
-                    unsupported.insert(UNREADABLE_IMAGES.into());
+                // usvg drops a data: URI or raster it cannot read without a word.
+                if let Err(problem) = check_data_image(value.trim()) {
+                    unsupported.insert(problem.into());
                 }
             }
             for target in css_urls(value) {
@@ -634,6 +713,73 @@ fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
 }
 
 const ARCS_JOIN: &str = "arcs line joins";
+
+/// Whether a `<use>` element references a subtree that contains `<text>`.
+fn uses_text(
+    document: &usvg::roxmltree::Document<'_>,
+    node: usvg::roxmltree::Node<'_, '_>,
+) -> bool {
+    let Some(id) = node
+        .attributes()
+        .find(|attribute| attribute.name() == "href")
+        .and_then(|attribute| attribute.value().trim().strip_prefix('#'))
+    else {
+        return false;
+    };
+    document
+        .descendants()
+        .find(|candidate| candidate.attribute("id") == Some(id))
+        .is_some_and(|target| {
+            target
+                .descendants()
+                .any(|child| child.tag_name().name() == "text")
+        })
+}
+
+/// A `data:` image usvg will draw: decodable, and if a raster, of the
+/// format its MIME type names with a non-zero, bounded size. GIF, which
+/// usvg also drops when unreadable, is refused outright.
+fn check_data_image(href: &str) -> Result<(), &'static str> {
+    let Ok(url) = data_url::DataUrl::process(href) else {
+        // Not a data: URI; the external scan lists it.
+        return Ok(());
+    };
+    let mime = format!(
+        "{}/{}",
+        url.mime_type().type_.as_str(),
+        url.mime_type().subtype.as_str()
+    );
+    let (bytes, _) = url.decode_to_vec().map_err(|_| UNREADABLE_IMAGES)?;
+    let expected = match mime.as_str() {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpg" | "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/webp" => image::ImageFormat::WebP,
+        "image/gif" => return Err("GIF images"),
+        "image/svg+xml" => return Ok(()),
+        "text/plain" => match image::guess_format(&bytes) {
+            Ok(image::ImageFormat::Gif) => return Err("GIF images"),
+            Ok(
+                format @ (image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP),
+            ) => format,
+            // Anything else is tried as an SVG, which checks itself.
+            _ => return Ok(()),
+        },
+        _ => return Err(UNSUPPORTED_FORMATS),
+    };
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| UNREADABLE_IMAGES)?;
+    if reader.format() != Some(expected) {
+        return Err(UNREADABLE_IMAGES);
+    }
+    let (width, height) = reader.into_dimensions().map_err(|_| UNREADABLE_IMAGES)?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(UNREADABLE_IMAGES);
+    }
+    Ok(())
+}
 
 /// usvg ignores `stroke-linejoin: arcs` and strokes with the inherited join.
 fn css_has_arcs_join(css: &str) -> bool {
@@ -770,43 +916,33 @@ fn check_node(node: &Node, unsupported: &mut BTreeSet<String>) {
     }
 }
 
-/// Visible characters of `text` that no available font drew: usvg keeps a
-/// missing glyph as glyph 0 and leaves out a span with no font at all.
+/// The text of every glyph drawn with glyph 0 (`.notdef`): no available
+/// font has it. Checked per glyph id, so a cluster cannot hide one.
 fn missing_glyphs(text: &usvg::Text) -> Option<String> {
-    let mut wanted: Vec<char> = text
-        .chunks()
-        .iter()
-        .flat_map(|chunk| chunk.text().chars())
-        .filter(|c| !c.is_whitespace() && !c.is_control())
-        .collect();
+    let mut missing = String::new();
+    let mut count = 0;
     for glyph in text
         .layouted()
         .iter()
         .flat_map(|span| &span.positioned_glyphs)
     {
-        if glyph.id.0 == 0 {
+        if glyph.id.0 != 0 {
             continue;
         }
+        count += 1;
         for c in glyph.text.chars() {
-            if let Some(at) = wanted.iter().position(|w| *w == c) {
-                wanted.swap_remove(at);
+            if !missing.contains(c) && missing.chars().count() < 12 {
+                missing.push(c);
             }
         }
     }
-    if wanted.is_empty() {
-        return None;
-    }
-    let mut unique: Vec<char> = Vec::new();
-    for c in wanted {
-        if !unique.contains(&c) {
-            unique.push(c);
+    (count > 0).then(|| {
+        if missing.is_empty() {
+            "?".into()
+        } else {
+            missing
         }
-    }
-    let mut shown: String = unique.iter().take(12).collect();
-    if unique.len() > 12 {
-        shown.push('…');
-    }
-    Some(shown)
+    })
 }
 
 fn check_paint(paint: &Paint, unsupported: &mut BTreeSet<String>) {
@@ -950,17 +1086,13 @@ impl Canvas {
     }
 }
 
+/// A PDF number: Rust's shortest round-trip spelling, which never uses an
+/// exponent (PDF has none). Fixed decimals would turn 1/600 into 1/588.
 fn num(value: f32) -> String {
-    if !value.is_finite() {
+    if !value.is_finite() || value == 0. {
         return "0".into();
     }
-    let text = format!("{:.4}", value);
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text == "-0" || text.is_empty() {
-        "0".into()
-    } else {
-        text.to_owned()
-    }
+    value.to_string()
 }
 
 fn matrix(t: Transform) -> String {

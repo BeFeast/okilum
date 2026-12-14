@@ -633,12 +633,140 @@ fn text_dropped_for_lack_of_any_font_is_detected() {
     let empty = Tree::from_str(svg, &usvg::Options::default()).unwrap();
     assert_eq!(text_nodes(empty.root()), 0);
     // …while the conversion's own fonts keep it (control).
+    let fonts = system_fonts();
     let options = usvg::Options {
-        fontdb: Arc::new(system_fonts()),
+        fontdb: fonts.db,
+        font_resolver: font_resolver(fonts.fallback),
         ..Default::default()
     };
     let with_fonts = Tree::from_str(svg, &options).unwrap();
     if !with_fonts.fontdb().is_empty() {
         assert_eq!(text_nodes(with_fonts.root()), 1);
     }
+}
+
+#[test]
+fn a_600_to_1_viewport_scale_keeps_the_view_box_edge_on_the_page() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="60000" height="100"
+        viewBox="0 0 100 100" preserveAspectRatio="none">
+        <rect x="99" y="0" width="1" height="100" fill="#0000ff"/></svg>"##;
+    let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    assert_eq!(
+        pdf.page,
+        PageSize {
+            width: 100.,
+            height: 100.
+        }
+    );
+    let (_, pixel) = render(&pdf.bytes);
+    assert_colour(pixel(99, 50), [0, 0, 255]);
+    assert_colour(pixel(97, 50), [255, 255, 255]);
+    // No operand is rounded to a few decimals.
+    let document = lopdf::Document::load_mem(&pdf.bytes).unwrap();
+    let page = document.get_pages()[&1];
+    let content = String::from_utf8(document.get_page_content(page)).unwrap();
+    assert!(content.contains("0.0016666667"), "{content}");
+}
+
+#[test]
+fn raster_data_images_are_decoded_before_conversion() {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 90)
+        .encode(&[10, 20, 30].repeat(4), 2, 2, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let image = |href: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+              <rect width="10" height="10" fill="#00ff00"/>
+              <image width="10" height="10" href="{href}"/></svg>"##
+        )
+    };
+    for href in [
+        // The reviewer's case: a PNG MIME type over "hello".
+        "data:image/png;base64,aGVsbG8=".to_owned(),
+        // A JPEG labelled as PNG.
+        format!("data:image/png;base64,{}", base64(&jpeg)),
+        // A PNG signature with no image behind it.
+        format!("data:image/png;base64,{}", base64(b"\x89PNG\r\n\x1a\n")),
+    ] {
+        assert_eq!(
+            svg_to_pdf(image(&href).as_bytes()).unwrap_err(),
+            SvgError::Unsupported(vec![UNREADABLE_IMAGES.to_owned()]),
+            "{href}"
+        );
+    }
+    // Control: the same JPEG with its own MIME type converts.
+    let jpeg_href = format!("data:image/jpeg;base64,{}", base64(&jpeg));
+    assert!(svg_to_pdf(image(&jpeg_href).as_bytes()).is_ok());
+}
+
+#[test]
+fn text_that_cannot_be_counted_is_refused() {
+    for (svg, listed) in [
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><switch><text y="5">A</text><rect width="1" height="1"/></switch></svg>"#,
+            "switch elements",
+        ),
+        (
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><g id="label"><text y="5">A</text></g></defs><use href="#label"/></svg>"##,
+            "text reused with use elements",
+        ),
+    ] {
+        assert_eq!(
+            svg_to_pdf(svg.as_bytes()).unwrap_err(),
+            SvgError::Unsupported(vec![listed.to_owned()]),
+            "{svg}"
+        );
+    }
+    // Control: <use> of a shape is fine.
+    let shape = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><rect id="r" width="10" height="10"/></defs><use href="#r"/></svg>"##;
+    assert!(svg_to_pdf(shape.as_bytes()).is_ok());
+}
+
+fn first_glyph_family(svg: &str, fonts: &Fonts) -> Option<String> {
+    let options = usvg::Options {
+        fontdb: Arc::clone(&fonts.db),
+        font_resolver: font_resolver(fonts.fallback.clone()),
+        ..Default::default()
+    };
+    let tree = Tree::from_str(svg, &options).unwrap();
+    fn first_text(group: &Group) -> Option<&usvg::Text> {
+        group.children().iter().find_map(|node| match node {
+            Node::Text(text) => Some(&**text),
+            Node::Group(group) => first_text(group),
+            _ => None,
+        })
+    }
+    let text = first_text(tree.root())?;
+    let glyph = text.layouted().first()?.positioned_glyphs.first()?;
+    let face = tree.fontdb().face(glyph.font)?;
+    Some(face.families.first()?.0.clone())
+}
+
+#[test]
+fn font_family_entries_resolve_in_css_order() {
+    let mut fonts = system_fonts();
+    let dejavu = fonts.db.query(&usvg::fontdb::Query {
+        families: &[usvg::fontdb::Family::Name("DejaVu Sans")],
+        ..Default::default()
+    });
+    if dejavu.is_none() {
+        eprintln!("DejaVu Sans is not installed here; CSS-order check skipped");
+        return;
+    }
+    Arc::make_mut(&mut fonts.db).set_serif_family("No Such Serif Family");
+    let svg = |family: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><text y="40" style='font-family: {family}'>Hi</text></svg>"#
+        )
+    };
+    // serif is missing, so the explicitly named installed family wins.
+    assert_eq!(
+        first_glyph_family(&svg(r#"serif, "DejaVu Sans""#), &fonts).as_deref(),
+        Some("DejaVu Sans")
+    );
+    // Nothing in the list is installed: the fallback still draws the text.
+    let fallback = first_glyph_family(&svg("serif, \"No Such Family\""), &fonts);
+    assert!(fallback.is_some());
+    assert_eq!(fallback, fonts.fallback);
 }
