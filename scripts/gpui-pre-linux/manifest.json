@@ -15,9 +15,13 @@
     {
       "path": "../patches/gpui-pre-linux/0003-x11-frame-after-input.diff",
       "sha256": "91e60833284380d2ef0642f89800fabf8d12fdc2f8df3dff0e52529aae21f90d"
+    },
+    {
+      "path": "../patches/gpui-pre-linux/0004-wayland-ignore-keyboard-events-before-keymap.diff",
+      "sha256": "1691e7fd801b2223b3803ad35739edd23c027b8e842a9a7bcaa216a75437fd7c"
     }
   ],
-  "tree_sha256": "f6e912e590b2581b9983aa7454b79d47f6ae7cfe4e9de8ac8dcd278bbac72d0a",
+  "tree_sha256": "f199374b720fc68e73ec068c002f19ef1fa8f9bd7a9931a83b47e17e2f260b35",
   "generated_path": "vendor/gpui-pre-linux-0.3.3",
   "changed_files": [
     "src/linux.rs",
