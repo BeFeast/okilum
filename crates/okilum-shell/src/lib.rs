@@ -1309,9 +1309,6 @@ pub fn run() {
             conflict_startup_messages,
         ));
         diagnostics.event("app_run_callback", serde_json::json!({}));
-        // Before any window (Reader, entry, draft) creates a renderer.
-        #[cfg(target_os = "linux")]
-        gpu_warmup::wait(Some(|event, details| diagnostics.event(event, details)));
         // GPUI must create its NSApplication subclass before Services uses it.
         #[cfg(target_os = "macos")]
         folder_service::install(service_open_tx);
@@ -1605,6 +1602,17 @@ pub fn run() {
         }
 
         brand::apply_theme(cx);
+        // A theme can swap the fonts behind a run; shaped lines start over.
+        cx.observe_global::<Theme>(|_| {
+            platform::shaped_line_cache::ShapedLineCache::clear_installed()
+        })
+        .detach();
+        cx.activate(true);
+        drop(appearance_phase);
+        // Before any window (Reader, entry, draft, harness) creates a renderer,
+        // after CPU-only app init so the warmup helper overlaps with it (#3906).
+        #[cfg(target_os = "linux")]
+        gpu_warmup::wait(Some(|event, details| diagnostics.event(event, details)));
         #[cfg(feature = "project-ui-harness")]
         if project::open_harness(cx) {
             return;
@@ -1613,13 +1621,6 @@ pub fn run() {
         if kubernetes_workspace::harness::open(cx) {
             return;
         }
-        // A theme can swap the fonts behind a run; shaped lines start over.
-        cx.observe_global::<Theme>(|_| {
-            platform::shaped_line_cache::ShapedLineCache::clear_installed()
-        })
-        .detach();
-        cx.activate(true);
-        drop(appearance_phase);
 
         // Defer Sync serving, editor icon warming, CLI install and temp
         // search-session cleanup until right after the first window opens (with

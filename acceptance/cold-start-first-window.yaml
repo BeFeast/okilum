@@ -1,0 +1,22 @@
+# Linux cold start (#3906): gpu_pipeline_warmup_wait runs after CPU-only app
+# init (components_init, appearance_load) and before the first window creates
+# its platform renderer (window_platform_create), overlapping warmup with init.
+env:
+  OKILUM_GPU_WARMUP: "1"
+note: |
+  # Cold Start First Window
+
+  The quick brown fox verifies first-window content after overlapped GPU warmup.
+region: [300, 90, 800, 540]
+ready_text: quick brown fox
+phase_order:
+  - app_run_callback
+  - components_init
+  - appearance_load
+  - gpu_pipeline_warmup_wait
+  - window_platform_create
+  - document_first_paint
+steps:
+  - id: reader-content
+    click: [700, 180]
+    text: quick brown fox

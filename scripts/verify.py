@@ -2017,6 +2017,24 @@ def run_app(args, scenario, output, result):
                             duration < 4000,
                             f'Saved startup waited for slow target validation ({duration:.0f} ms)',
                         )
+                if 'phase_order' in scenario:
+                    phases = [e for e in trace_events(root) if e.get('launch') == event['launch']]
+                    names = [e.get('phase') for e in phases]
+                    expected = list(scenario['phase_order'])
+                    positions = {}
+                    for phase_name in expected:
+                        require(
+                            phase_name in names,
+                            f'Expected phase {phase_name!r} missing from launch trace: {names}',
+                        )
+                        positions[phase_name] = names.index(phase_name)
+                    result['phase_order'] = {'expected': expected, 'positions': positions}
+                    for earlier, later in zip(expected, expected[1:]):
+                        require(
+                            positions[earlier] < positions[later],
+                            f'Expected phase {earlier!r} (pos {positions[earlier]}) '
+                            f'before {later!r} (pos {positions[later]})',
+                        )
                 # Ready means fixture content is actually readable in the note pane.
                 shot = output / 'ready.png'
                 deadline = time.monotonic() + 20

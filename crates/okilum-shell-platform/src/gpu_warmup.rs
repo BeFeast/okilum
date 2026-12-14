@@ -13,10 +13,10 @@
 //! connects to the display. When it exits, the results are in Mesa's cache.
 //! The app never loads Vulkan for the warm-up, so a driver that stalls or
 //! crashes in the helper cannot hold the loader lock GPUI needs or take the
-//! app down. The first window of any kind waits for the helper at the start
-//! of the GPUI launch callback, at most [`WAIT_LIMIT`] after it started. On
-//! timeout the helper is killed and the window compiles what is still
-//! missing, as before; it never compiles alongside a running helper.
+//! app down. The first window of any kind waits for the helper right before
+//! opening (after CPU-only app initialization), at most [`WAIT_LIMIT`] after
+//! it started. On timeout the helper is killed and the window compiles what is
+//! still missing, as before; it never compiles alongside a running helper.
 //!
 //! The helper writes a marker into the app's cache directory only after
 //! every pipeline compiled without a device error. The marker is keyed by
@@ -190,7 +190,7 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
     let child = Arc::new(Mutex::new(None));
     let aborted = Arc::new(AtomicBool::new(false));
     let settled = Arc::new(AtomicBool::new(false));
-    let (send, done) = mpsc::sync_channel(0);
+    let (send, done) = mpsc::sync_channel(1);
     let release = Arc::new(Mutex::new(Some(send)));
     let spawn_child = Arc::clone(&child);
     let spawn_aborted = Arc::clone(&aborted);
@@ -370,6 +370,11 @@ pub fn wait<F: Fn(&'static str, serde_json::Value)>(trace: Option<F>) {
 }
 
 fn finish(pending: Pending, limit: Duration) -> &'static str {
+    // A helper that already finished while CPU-only app init ran must not be
+    // treated as timed out if `wait` is reached after `pending.started + limit`.
+    if pending.done.try_recv().is_ok() {
+        return "ready";
+    }
     let deadline = pending.started + limit;
     loop {
         if Instant::now() >= deadline {
@@ -1257,6 +1262,31 @@ mod tests {
         let session = SuperviseSession::start();
         let (pending, _state) = pending(&session, "echo '{\"outcome\":\"built\"}'; sleep 30");
         assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
+    }
+
+    /// When CPU-only startup overlaps the warmup past `limit`, a helper that
+    /// already reported ready must still return `"ready"` without waiting.
+    #[test]
+    fn completed_helper_after_deadline_is_ready() {
+        let session = SuperviseSession::start();
+        let (pending, _state) = pending(&session, "echo '{\"outcome\":\"built\"}'");
+        let settled = Arc::clone(&pending.settled);
+        let wait_limit = Duration::from_millis(20);
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        while !settled.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() <= settle_deadline,
+                "helper did not settle in time"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let remaining = wait_limit.saturating_sub(pending.started.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining + Duration::from_millis(5));
+        }
+        let waited = Instant::now();
+        assert_eq!(finish(pending, wait_limit), "ready");
+        assert!(waited.elapsed() < Duration::from_millis(50));
     }
 
     #[test]
