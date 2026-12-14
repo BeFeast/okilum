@@ -20,6 +20,8 @@ pub mod export;
 #[cfg(unix)]
 pub mod hooks;
 #[cfg(unix)]
+pub mod workspace;
+#[cfg(unix)]
 pub mod workspace_profile;
 
 /// Whether this build has the brain crate's `test-support` feature: true

@@ -1,197 +1,37 @@
 //! Reader feedback shares one bottom overlay and explicit lifetimes.
+//! Core toast overlay and saved-attachment receipt live in
+//! `okilum_shell_platform::reader_toast` (epic #3241).
 use super::*;
 use gpui_component::{notification::Notification, WindowExt};
-use std::sync::atomic::{AtomicU64, Ordering};
+pub(super) use okilum_shell_platform::reader_toast::{
+    dismiss, duckdb_error, error, missing_file, push, remove, transient, Notice, ToastKey,
+};
 
-mod saved_files;
-
-pub(super) fn saved_attachments(root: &Path, paths: &[PathBuf], window: &mut Window, cx: &mut App) {
-    saved_files::show(root, paths, window, cx);
-}
-
-struct Toast;
 struct LinkNotice;
 struct HistoryNotice;
-static NEXT_TOAST: AtomicU64 = AtomicU64::new(1);
-static NEXT_NOTICE: AtomicU64 = AtomicU64::new(1);
 
-/// One occurrence of a persistent reader notice.
-///
-/// Every producer assignment mints a fresh occurrence, so two notices with the
-/// same text published by different operations stay distinguishable. Equality
-/// includes the occurrence: closing an older toast never clears a newer
-/// occurrence of the same message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Notice {
-    text: String,
-    occurrence: u64,
+pub(super) fn saved_attachments(root: &Path, paths: &[PathBuf], window: &mut Window, cx: &mut App) {
+    okilum_shell_platform::reader_toast::saved_attachments(
+        root,
+        paths,
+        |root, relative, window, cx| {
+            reader_files::run(reader_files::FileAction::Reveal, root, relative, window, cx)
+        },
+        window,
+        cx,
+    );
 }
 
-impl Notice {
-    pub(super) fn new(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            occurrence: NEXT_NOTICE.fetch_add(1, Ordering::Relaxed),
-        }
-    }
-}
-
-impl std::ops::Deref for Notice {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.text
-    }
-}
-
-impl std::fmt::Display for Notice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl From<String> for Notice {
-    fn from(text: String) -> Self {
-        Self::new(text)
-    }
-}
-
-impl From<&str> for Notice {
-    fn from(text: &str) -> Self {
-        Self::new(text)
-    }
-}
-
-/// Gap between the toast stack and what it stands on (the toolkit's default).
-const TOAST_GAP: Pixels = px(16.);
-
-/// Bottom toasts stand above the bottom line, never on it: a four-second
-/// «Copied 1 cell.» toast covered the line's right-hand actions, so Load more
-/// rows took no clicks until it closed (#2840). Theme changes keep this
-/// setting; set it once after `gpui_component::init`.
 pub(super) fn init(cx: &mut App) {
-    Theme::global_mut(cx).notification.margins.bottom = TOAST_GAP + reader_status_line::HEIGHT;
+    okilum_shell_platform::reader_toast::init(reader_status_line::HEIGHT, cx);
 }
 
-/// Scroll-only space: keep the last line reachable above the notification stack.
-/// This never takes a layout row or changes the document viewport.
 pub(super) fn bottom_space(window: &Window, cx: &App) -> Pixels {
-    let height = window.viewport_size().height;
-    if Root::read(window, cx)
-        .notification
-        .read(cx)
-        .notifications()
-        .is_empty()
-    {
-        reader_bottom_space(height)
-    } else {
-        reader_bottom_space(height).max(height * 0.65)
-    }
-}
-
-pub(super) fn transient(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
-    let _ = push(
-        Notification::new().message(message),
-        Some(Duration::from_secs(4)),
+    okilum_shell_platform::reader_toast::bottom_space(
+        reader_bottom_space(window.viewport_size().height),
         window,
         cx,
-    );
-}
-
-pub(super) fn duckdb_error(message: String, window: &mut Window, cx: &mut App) {
-    let _ = push(
-        Notification::new().message(message).action(|_, _, _| {
-            Button::new("table-get-duckdb")
-                .small()
-                .label("Get DuckDB")
-                .debug_selector(|| "table-get-duckdb".into())
-                .on_click(|_, _, cx| cx.open_url("https://duckdb.org/docs/installation/"))
-        }),
-        Some(Duration::from_secs(8)),
-        window,
-        cx,
-    );
-}
-
-pub(super) fn missing_file(path: String, window: &mut Window, cx: &mut App) {
-    let _ = push(
-        Notification::new()
-            .message("File not found")
-            .action(move |_, _, cx| {
-                let path = path.clone();
-                reader_icon_button("copy-missing-file-path", IconName::Copy, "Copy path", cx)
-                    .debug_selector(|| "copy-missing-file-path".into())
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-                    })
-            }),
-        Some(Duration::from_secs(4)),
-        window,
-        cx,
-    );
-}
-
-pub(super) fn error(message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
-    let key = ("reader-error", NEXT_TOAST.fetch_add(1, Ordering::Relaxed));
-    let message = message.into();
-    window.push_notification(
-        Notification::new()
-            .id1::<Toast>(key)
-            .content(move |_, _, _| {
-                div()
-                    .debug_selector(|| "reader-error-toast".into())
-                    .text_sm()
-                    .child(message.clone())
-                    .into_any_element()
-            })
-            .placement(Anchor::BottomRight)
-            .py_2()
-            .timeout(Duration::from_secs(8)),
-        cx,
-    );
-}
-
-pub(super) type ToastKey = (&'static str, u64);
-
-pub(super) fn remove(key: ToastKey, window: &mut Window, cx: &mut App) {
-    window.remove_notification1::<Toast>(key, cx);
-}
-
-pub(super) fn push(
-    notification: Notification,
-    lifetime: Option<Duration>,
-    window: &mut Window,
-    cx: &mut App,
-) -> ToastKey {
-    let key = ("reader-toast", NEXT_TOAST.fetch_add(1, Ordering::Relaxed));
-    window.push_notification(
-        notification
-            .id1::<Toast>(key)
-            .placement(Anchor::BottomRight)
-            .py_2()
-            .autohide(false),
-        cx,
-    );
-    if let Some(lifetime) = lifetime {
-        let handle = window.window_handle();
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(lifetime).await;
-            let _ = cx.update_window(handle, |_, window, cx| {
-                window.remove_notification1::<Toast>(key, cx);
-            });
-        })
-        .detach();
-    }
-    key
-}
-
-pub(super) fn dismiss(window: &mut Window, cx: &mut App) -> bool {
-    let notice = window.notifications(cx).last().cloned();
-    if let Some(notice) = notice {
-        notice.update(cx, |notice, cx| notice.dismiss(window, cx));
-        true
-    } else {
-        false
-    }
+    )
 }
 
 impl Reader {

@@ -95,8 +95,8 @@ pub(crate) fn open_brain_window(inbox: Option<(PathBuf, String)>, cx: &mut App) 
     let _ = cx.open_window(options, |window, cx| {
         window.set_window_title("Okilum — Second brain");
         let view = cx.new(|cx| match inbox {
-            Some((root, path)) => workspace::Workspace::for_inbox(root, path, window, cx),
-            None => workspace::Workspace::new(
+            Some((root, path)) => workspace::for_inbox(root, path, window, cx),
+            None => workspace::new(
                 Opts {
                     managed_workspace: true,
                     ..Opts::default()

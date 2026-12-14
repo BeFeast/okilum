@@ -56,6 +56,7 @@ pub mod reader_view_query_graph;
 pub mod reader_view_query_index;
 pub mod reader_view_query_markdown;
 pub mod reader_view_query_set;
+pub mod reader_view_query_ui;
 pub mod source_presentation;
 pub mod table_grid;
 pub mod text_ranges;

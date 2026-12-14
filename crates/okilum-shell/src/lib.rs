@@ -20,7 +20,7 @@ mod app_footprint;
 #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
 mod appimage_acceptance;
 #[cfg(all(unix, feature = "brain"))]
-use okilum_shell_brain::{brain, connectors, export};
+use okilum_shell_brain::brain;
 #[cfg(all(test, unix, feature = "brain"))]
 mod brain_reader_tests;
 mod build_info;
@@ -1800,7 +1800,7 @@ pub fn run() {
                         defer_saved_connection: true,
                         ..opts
                     };
-                    let workspace = cx.new(|cx| workspace::Workspace::new(opts, window, cx));
+                    let workspace = cx.new(|cx| workspace::new(opts, window, cx));
                     cx.new(|cx| Root::new(workspace, window, cx))
                 };
                 window_state::track(&root, frame_key, window, cx);

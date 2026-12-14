@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 192614,
+      "max_lines": 189513,
       "measured": {
-        "lines": 192414,
-        "commit": "Extract Welcome start screen, Features core, About UI, and Confirm dialog into split shell crates (Refs #3241)",
+        "lines": 189313,
+        "commit": "Extract Workspace, declarative view query UI, Settings helpers, toast core, paste upload, and explicit missing-note resolution into split shell crates (Refs #3241)",
         "date": "2026-12-14",
-        "lowered_from": 194702,
-        "reason": "Moved start-screen Welcome view/actions/rendering (crates/okilum-shell/src/reader_welcome.rs -> okilum-shell-platform/src/reader_welcome.rs), optional-module Features storage/permits + 3 tests (reader_features.rs -> okilum-shell-kit/src/reader_features.rs), About UI layout (about.rs -> okilum-shell-platform/src/about.rs), and risk-action Confirm dialog (reader_confirm.rs -> okilum-shell-platform/src/reader_confirm.rs). On 0ee223f83, okilum-shell had 194,504 lines. This branch has 192,414 (-2,090), leaving 200 lines of headroom."
+        "lowered_from": 192614,
+        "reason": "Moved Workspace shell view (crates/okilum-shell/src/workspace.rs -> okilum-shell-brain/src/workspace.rs), declarative view query action blocks/board/cards/timeline/tree UI (reader_view_query/{actions,board,cards,markdown,timeline,tree}.rs -> okilum-shell-text/src/reader_view_query_ui.rs), Settings pure widgets/Section/navigation width (reader_settings.rs -> okilum-shell-kit/src/reader_settings.rs), bottom toast overlay and saved-attachments receipt (reader_toast.rs + reader_toast/saved_files.rs -> okilum-shell-platform/src/reader_toast.rs), paste upload tracker/runner (reader_editor/paste_upload.rs -> okilum-shell-platform/src/reader_paste_upload.rs), and explicit missing-note resolution (reader_open/missing_note.rs -> okilum-shell-platform/src/path_resolution.rs). On 06f7fb82b, okilum-shell had 192,414 lines. This branch has 189,313 (-3,101), leaving 200 lines of headroom."
       },
       "raised": [
         {
