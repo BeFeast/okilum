@@ -1187,12 +1187,8 @@ impl VideoPlayer {
                     player.reveal(window, cx);
                 });
             });
-        let mute_label = if controls.muted { "Unmute" } else { "Mute" };
-        let speaker = Icon::empty().path(lucide::asset_path(if controls.muted {
-            "volume-x"
-        } else {
-            "volume-2"
-        }));
+        let (mute_label, mute_tooltip, mute_icon) = mute_control_meta(controls.muted);
+        let speaker = Icon::empty().path(lucide::asset_path(mute_icon));
         let audio_disabled = matches!(
             self.audio_state,
             Some(AudioState::NoAudioTrack | AudioState::OutputUnavailable)
@@ -1227,7 +1223,7 @@ impl VideoPlayer {
                         overlay_button("video-mute", cx)
                             .icon(speaker)
                             .accessibility_label(mute_label)
-                            .tooltip(mute_label)
+                            .tooltip(mute_tooltip)
                             .disabled(audio_disabled)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
@@ -1411,21 +1407,33 @@ impl VideoPlayer {
             )
             .into_any_element();
         }
+        let palette = brand::palette(cx);
         v_flex()
             .size_full()
             .child(stage)
             .child(
-                div()
+                v_flex()
                     .py_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(metadata.join(" · "))
+                    .gap_1()
+                    .child(media_facts_row(Some(metadata.join(" · ")), true, palette))
                     .when(
                         self.audio_state == Some(AudioState::OutputUnavailable),
-                        |footer| footer.child(div().child("Audio output unavailable")),
+                        |footer| {
+                            footer.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.text_muted)
+                                    .child("Audio output unavailable"),
+                            )
+                        },
                     )
                     .when_some(self.error.as_ref(), |footer, error| {
-                        footer.child(div().text_color(cx.theme().danger).child(error.clone()))
+                        footer.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(error.clone()),
+                        )
                     }),
             )
             .into_any_element()
