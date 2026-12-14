@@ -18,6 +18,7 @@ and positive controls:
 """
 import atexit
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -167,6 +168,10 @@ case "key":
 case "pxhash":
     guard args.count == 3 else { exit(2) }
     pixelHash(path: args[2])
+case "frontpid":
+    if let front = NSWorkspace.shared.frontmostApplication {
+        print(front.processIdentifier)
+    }
 default:
     fputs("unknown command\n", stderr)
     exit(2)
@@ -239,6 +244,106 @@ def _window_pixels(helper: Path, wid: str, snapshot: Path) -> str:
     return hashed.stdout.strip()
 
 
+def _require_frontmost(helper: Path, pid: int, action: str) -> None:
+    res = subprocess.run(
+        [str(helper), "frontpid"],
+        capture_output=True, text=True, timeout=5,
+    )
+    front = res.stdout.strip()
+    if res.returncode != 0 or not front.isdigit() or int(front) != pid:
+        raise NoEvidence(
+            f"probe pid {pid} does not own foreground before {action} (frontmost={front!r})"
+        )
+
+
+def _verify_copied_buffer(helper: Path, proc, expected: bytes, deadline: float) -> None:
+    """Verify the editor buffer via Cmd+A/C while guarding foreground ownership and pasteboard."""
+    _require_frontmost(helper, proc.pid, "buffer copy")
+    saved = subprocess.run(["pbpaste"], capture_output=True, timeout=5)
+    saved_bytes = saved.stdout if saved.returncode == 0 else None
+    try:
+        subprocess.run(["pbcopy"], input=b"", check=True, timeout=5)
+        _require_frontmost(helper, proc.pid, "System Events Cmd+A/C")
+        subprocess.run(
+            ["osascript", "-e",
+             'tell application "System Events" to keystroke "a" using command down',
+             "-e", "delay 0.08",
+             "-e", 'tell application "System Events" to keystroke "c" using command down'],
+            capture_output=True, text=True, timeout=5,
+        )
+
+        last_copied = [b""]
+
+        def buffer_changed():
+            copied = subprocess.run(["pbpaste"], capture_output=True, timeout=2)
+            last_copied[0] = copied.stdout
+            return copied.returncode == 0 and copied.stdout == expected
+
+        try:
+            probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
+        except NoEvidence as exc:
+            got = last_copied[0]
+            got_sha = hashlib.sha256(got).hexdigest()[:12]
+            exp_sha = hashlib.sha256(expected).hexdigest()[:12]
+            raise NoEvidence(
+                f"{exc} (got {len(got)} B sha256={got_sha}, expected {len(expected)} B sha256={exp_sha})"
+            ) from exc
+    finally:
+        if saved_bytes is not None:
+            subprocess.run(["pbcopy"], input=saved_bytes, check=False, timeout=5)
+
+
+def verify_open_identity(
+    log: Path, opened: dict, vault: Path, expected_name: str, expected_bytes: int
+) -> None:
+    """Bind the painted open event to the expected isolated vault, note path and byte length."""
+    if (opened.get("current_document") != opened.get("document")
+            or opened.get("current_generation") != opened.get("generation")):
+        raise NoEvidence("open frame has a mismatched current document/generation identity")
+    rows = probe.events(log)
+    expected_vault = str(vault.resolve())
+    open_idx = None
+    open_row = None
+    for idx, row in enumerate(rows):
+        if row.get("phase") != "editor_latency_frame":
+            continue
+        details = row.get("details") or {}
+        if (details.get("purpose") == "open"
+                and details.get("outcome") == "painted"
+                and details.get("monotonic_ns") == opened.get("monotonic_ns")
+                and details.get("document") == opened.get("document")):
+            open_idx = idx
+            open_row = row
+            break
+    if open_row is None:
+        raise NoEvidence("open frame event not found in diagnostic log for identity binding")
+    row_vault = open_row.get("vault")
+    if not row_vault or str(Path(row_vault).resolve()) != expected_vault:
+        raise NoEvidence(f"open frame vault {row_vault!r} does not match expected {expected_vault!r}")
+    launch = open_row.get("launch")
+    prior = [r for r in rows[:open_idx + 1] if r.get("launch") == launch]
+    selected = [
+        r.get("details", {}).get("path")
+        for r in prior
+        if r.get("phase") == "primary_selection"
+        and r.get("vault")
+        and str(Path(r["vault"]).resolve()) == expected_vault
+    ]
+    if expected_name not in selected:
+        raise NoEvidence(
+            f"open frame not bound to expected note {expected_name!r} (primary_selection={selected!r})"
+        )
+    laid_out = [
+        r.get("details", {}).get("bytes")
+        for r in prior
+        if r.get("phase") == "source_open_layout"
+    ]
+    if expected_bytes not in laid_out:
+        raise NoEvidence(
+            f"open frame byte length {laid_out!r} does not match expected fixture {expected_bytes} B"
+        )
+
+
 def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
              source=None, open_only=False, keep_open=False, open_limit=12):
     helper = _helper_binary()
@@ -292,6 +397,7 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
             lambda: probe.frame_event(log, "open"), proc, deadline,
             "source content frame", open_limit,
         )
+        verify_open_identity(log, opened, vault, name, len(source))
         sample = {"open_first_ms": (opened["monotonic_ns"] - launch_ns) / 1e6}
         if live:
             full = probe.wait_for(
@@ -330,6 +436,7 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
         before_edit = _window_pixels(helper, win, base / "edit-before.png")
         # Let WindowServer finish the capture before timing key injection.
         time.sleep(0.2)
+        _require_frontmost(helper, proc.pid, "key injection")
         before_call_ns = time.monotonic_ns()
         # kVK_Return = 36, kVK_ANSI_X = 7; helper prints CLOCK_UPTIME_RAW ns right before CGEvent.post
         # so Swift dyld launch (~70 ms) is excluded while full HID -> WindowServer -> AppKit -> GPUI is included.
@@ -364,30 +471,8 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
         pixel_verified_ns = time.monotonic_ns()
 
         # Positive control 2: copied editor buffer holds the edit.
-        subprocess.run(["pbcopy"], input=b"", check=True, timeout=5)
-        subprocess.run(
-            ["osascript", "-e",
-             'tell application "System Events" to keystroke "a" using command down',
-             "-e", "delay 0.08",
-             "-e", 'tell application "System Events" to keystroke "c" using command down'],
-            capture_output=True, text=True, timeout=5,
-        )
-
         expected = source + b"\n" if raw_tail else b"x" + source
-        last_copied = [b""]
-
-        def buffer_changed():
-            copied = subprocess.run(["pbpaste"], capture_output=True, timeout=2)
-            last_copied[0] = copied.stdout
-            return copied.returncode == 0 and copied.stdout == expected
-
-        try:
-            probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
-        except NoEvidence as exc:
-            preview = repr(last_copied[0][:80])
-            raise NoEvidence(
-                f"{exc} (got {len(last_copied[0])} B vs expected {len(expected)} B, head={preview})"
-            ) from exc
+        _verify_copied_buffer(helper, proc, expected, deadline)
         proof = {
             "scenario": f"{'live' if live else 'source'}:{name}", "rep": rep,
             "opened": opened, "edited": edited, "pixels_changed": True,

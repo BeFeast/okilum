@@ -33,8 +33,13 @@ round.
 All positive controls passed on every round (0–5):
 
 - **Cold start & 10 MiB open**: painted `editor_latency_frame` (`outcome == "painted"`)
-  for the exact document identity, and one visible layer-0 window verified via
-  `CGWindowListCopyWindowInfo`.
+  for the isolated vault and one visible layer-0 window verified via
+  `CGWindowListCopyWindowInfo`. Note: the automated collector check binding
+  `open` frames to `primary_selection.path` + `source_open_layout.bytes` (and
+  foreground-PID / pasteboard preservation guards for typing) was strengthened
+  in this PR after the `c2355ca7e` measurement run; all 12 saved diagnostic logs
+  from that run were verified to match (`tiny.md` = 3,072 B in rounds 0–5;
+  `ten-mib.md` = 10,485,760 B in rounds 0–5).
 - **Typing**: matching document identity, monotonically increasing generation,
   ordered `CLOCK_UPTIME_RAW` phase stamps (`sent_ns <= key_received_ns <= mutation_ns <= frame_start_ns <= presented_ns <= monotonic_ns`),
   changed decoded window pixels (`screencapture -x -l <wid>` raw RGBA SHA-256)
