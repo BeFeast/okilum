@@ -90,12 +90,12 @@ func focusAndResize(pid: pid_t, width: Double, height: Double) {
     }
 }
 
-func sendKey(code: UInt16, cmd: Bool) {
+func sendKey(pid: pid_t, code: UInt16, cmd: Bool) {
     let src = CGEventSource(stateID: .hidSystemState)
     let flags: CGEventFlags = cmd ? CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x000008) : []
     if cmd, let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: true) {
         cmdDown.flags = flags
-        cmdDown.post(tap: .cghidEventTap)
+        cmdDown.postToPid(pid)
     }
     guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
           let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else {
@@ -105,11 +105,11 @@ func sendKey(code: UInt16, cmd: Bool) {
     down.flags = flags
     up.flags = flags
     let sentNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-    down.post(tap: .cghidEventTap)
-    up.post(tap: .cghidEventTap)
+    down.postToPid(pid)
+    up.postToPid(pid)
     if cmd, let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: false) {
         cmdUp.flags = []
-        cmdUp.post(tap: .cghidEventTap)
+        cmdUp.postToPid(pid)
     }
     print(sentNs)
 }
@@ -140,9 +140,9 @@ case "focus":
           let w = Double(args[3]), let h = Double(args[4]) else { exit(2) }
     focusAndResize(pid: pid, width: w, height: h)
 case "key":
-    guard args.count >= 3, let code = UInt16(args[2]) else { exit(2) }
-    let cmd = args.count >= 4 && args[3] == "cmd"
-    sendKey(code: code, cmd: cmd)
+    guard args.count >= 4, let pid = Int32(args[2]), let code = UInt16(args[3]) else { exit(2) }
+    let cmd = args.count >= 5 && args[4] == "cmd"
+    sendKey(pid: pid, code: code, cmd: cmd)
 case "pxhash":
     guard args.count == 3 else { exit(2) }
     pixelHash(path: args[2])
@@ -300,14 +300,17 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
         subprocess.run([str(helper), "focus", str(proc.pid), "1366", "768"], check=True, timeout=5)
         time.sleep(0.15)
         # Cmd+Down (125) for EOF, Cmd+Up (126) for BOF on macOS.
-        subprocess.run([str(helper), "key", "125" if raw_tail else "126", "cmd"], check=True, timeout=5)
+        subprocess.run(
+            [str(helper), "key", str(proc.pid), "125" if raw_tail else "126", "cmd"],
+            check=True, capture_output=True, timeout=5,
+        )
         time.sleep(0.15)
         before_edit = _window_pixels(helper, win, base / "edit-before.png")
         before_call_ns = time.monotonic_ns()
-        # kVK_Return = 36, kVK_ANSI_X = 7; helper prints CLOCK_UPTIME_RAW ns right before CGEvent.post
-        # so Swift dyld launch (~70 ms) is excluded while full HID -> WindowServer -> AppKit -> GPUI is included.
+        # kVK_Return = 36, kVK_ANSI_X = 7; helper prints CLOCK_UPTIME_RAW ns right before CGEvent.postToPid
+        # so Swift dyld launch (~70 ms) is excluded while full CoreGraphics -> AppKit -> GPUI is included.
         key_res = subprocess.run(
-            [str(helper), "key", "36" if raw_tail else "7"],
+            [str(helper), "key", str(proc.pid), "36" if raw_tail else "7"],
             check=True, capture_output=True, text=True, timeout=5,
         )
         after_call_ns = time.monotonic_ns()
@@ -338,17 +341,9 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
 
         # Positive control 2: copied editor buffer holds the edit.
         subprocess.run(["pbcopy"], input=b"", check=True, timeout=5)
-        osascript = subprocess.run(
-            ["osascript", "-e",
-             'tell application "System Events" to keystroke "a" using command down',
-             "-e", "delay 0.08",
-             "-e", 'tell application "System Events" to keystroke "c" using command down'],
-            capture_output=True, text=True, timeout=5,
-        )
-        if osascript.returncode != 0:
-            subprocess.run([str(helper), "key", "0", "cmd"], check=True, timeout=5)
-            time.sleep(0.08)
-            subprocess.run([str(helper), "key", "8", "cmd"], check=True, timeout=5)
+        subprocess.run([str(helper), "key", str(proc.pid), "0", "cmd"], check=True, capture_output=True, timeout=5)
+        time.sleep(0.08)
+        subprocess.run([str(helper), "key", str(proc.pid), "8", "cmd"], check=True, capture_output=True, timeout=5)
 
         expected = source + b"\n" if raw_tail else b"x" + source
         last_copied = [b""]
@@ -359,12 +354,22 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
             return copied.returncode == 0 and copied.stdout == expected
 
         try:
-            probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
-        except NoEvidence as exc:
-            preview = repr(last_copied[0][:80])
-            raise NoEvidence(
-                f"{exc} (got {len(last_copied[0])} B vs expected {len(expected)} B, head={preview})"
-            ) from exc
+            probe.wait_for(buffer_changed, proc, min(deadline, time.monotonic() + 2), "copied buffer via postToPid")
+        except NoEvidence:
+            subprocess.run(
+                ["osascript", "-e",
+                 'tell application "System Events" to keystroke "a" using command down',
+                 "-e", "delay 0.08",
+                 "-e", 'tell application "System Events" to keystroke "c" using command down'],
+                capture_output=True, text=True, timeout=5,
+            )
+            try:
+                probe.wait_for(buffer_changed, proc, deadline, "injected edit in the actual copied buffer")
+            except NoEvidence as exc:
+                preview = repr(last_copied[0][:80])
+                raise NoEvidence(
+                    f"{exc} (got {len(last_copied[0])} B vs expected {len(expected)} B, head={preview})"
+                ) from exc
         proof = {
             "scenario": f"{'live' if live else 'source'}:{name}", "rep": rep,
             "opened": opened, "edited": edited, "pixels_changed": True,
