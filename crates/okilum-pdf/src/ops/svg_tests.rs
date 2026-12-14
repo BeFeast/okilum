@@ -665,7 +665,7 @@ fn a_600_to_1_viewport_scale_keeps_the_view_box_edge_on_the_page() {
     let document = lopdf::Document::load_mem(&pdf.bytes).unwrap();
     let page = document.get_pages()[&1];
     let content = String::from_utf8(document.get_page_content(page)).unwrap();
-    assert!(content.contains("0.0016666667"), "{content}");
+    assert!(content.contains("0.0016666666666666"), "{content}");
 }
 
 #[test]
@@ -769,4 +769,88 @@ fn font_family_entries_resolve_in_css_order() {
     let fallback = first_glyph_family(&svg("serif, \"No Such Family\""), &fonts);
     assert!(fallback.is_some());
     assert_eq!(fallback, fonts.fallback);
+}
+
+#[test]
+fn an_offset_view_box_in_a_huge_viewport_is_refused_not_cropped() {
+    // The reviewer's case: centred meet at scale 1 puts the drawing at
+    // x ≈ 5e11 in usvg's f32 tree, where the 10-unit origin is lost and the
+    // blue rectangle would fall off the page while the green one keeps ink.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000000000000" height="100" viewBox="-10 0 100 100">
+      <rect x="-10" width="5" height="100" fill="blue"/>
+      <rect x="20" width="5" height="100" fill="green"/>
+    </svg>"#;
+    match svg_to_pdf(svg.as_bytes()) {
+        Err(error) => assert_eq!(
+            error,
+            SvgError::Unsupported(vec![VIEWPORT_TOO_LARGE.to_owned()])
+        ),
+        Ok(pdf) => {
+            let (_, pixel) = render(&pdf.bytes);
+            assert_colour(pixel(2, 50), [0, 0, 255]);
+            assert_colour(pixel(32, 50), [0, 128, 0]);
+        }
+    }
+}
+
+#[test]
+fn an_ordinary_offset_view_box_lands_both_colours_on_the_page() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="10 10 100 50">
+      <rect x="10" y="10" width="10" height="50" fill="blue"/>
+      <rect x="100" y="10" width="10" height="50" fill="#00ff00"/>
+    </svg>"##;
+    let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    assert_eq!(
+        pdf.page,
+        PageSize {
+            width: 100.,
+            height: 50.
+        }
+    );
+    let (_, pixel) = render(&pdf.bytes);
+    assert_colour(pixel(5, 25), [0, 0, 255]);
+    assert_colour(pixel(95, 25), [0, 255, 0]);
+    assert_colour(pixel(50, 25), [255, 255, 255]);
+}
+
+#[test]
+fn view_boxes_f32_cannot_carry_are_refused_with_the_reason() {
+    for (svg, reason) in [
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 10000 10000"><rect width="5000" height="5000"/></svg>"#,
+            SCALE_TOO_EXTREME,
+        ),
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="20000000 0 100 100"><rect width="5" height="5"/></svg>"#,
+            VIEW_BOX_TOO_LARGE,
+        ),
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="200000 0 10 10"><rect x="200000" width="5" height="5"/></svg>"#,
+            ORIGIN_TOO_FAR,
+        ),
+        // A nested <svg> maps its viewBox with usvg's f32 transforms too.
+        (
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><svg width="100" height="100" viewBox="0 0 1000000 1000000"><rect width="500000" height="500000"/></svg></svg>"#,
+            SCALE_TOO_EXTREME,
+        ),
+    ] {
+        assert_eq!(
+            svg_to_pdf(svg.as_bytes()).unwrap_err(),
+            SvgError::Unsupported(vec![reason.to_owned()]),
+            "{svg}"
+        );
+    }
+}
+
+#[test]
+fn use_is_checked_under_both_href_spellings() {
+    // usvg follows xlink:href first; here it points at text while href
+    // points at a shape.
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10">
+      <defs><rect id="shape" width="5" height="5"/><g id="label"><text y="5">A</text></g></defs>
+      <use href="#shape" xlink:href="#label"/></svg>"##;
+    assert_eq!(
+        svg_to_pdf(svg.as_bytes()).unwrap_err(),
+        SvgError::Unsupported(vec!["text reused with use elements".to_owned()])
+    );
 }

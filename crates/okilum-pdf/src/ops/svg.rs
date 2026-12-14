@@ -140,12 +140,14 @@ pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
     let root = root.root_element();
     let (width, height, content) = match root.attribute("viewBox").and_then(view_box) {
         Some(view) => {
+            let viewport = (f64::from(size.width()), f64::from(size.height()));
             let to_page =
-                viewport_to_view_box(view, root.attribute("preserveAspectRatio"), size)
-                    .ok_or_else(|| SvgError::Malformed("the viewBox cannot be mapped".into()))?;
+                viewport_to_view_box(view, root.attribute("preserveAspectRatio"), Some(viewport))
+                    .map_err(|reason| SvgError::Unsupported(vec![reason.into()]))?
+                    .expect("a viewport was given");
             (view[2], view[3], to_page)
         }
-        None => (size.width(), size.height(), Transform::identity()),
+        None => (size.width(), size.height(), M64::IDENTITY),
     };
     if (width - declared.width).abs() > 0.01 || (height - declared.height).abs() > 0.01 {
         return Err(SvgError::Malformed(format!(
@@ -223,17 +225,48 @@ fn view_box(value: &str) -> Option<[f32; 4]> {
         .then_some([x, y, width, height])
 }
 
+/// Most viewBox units any position may be from the origin, in the root
+/// mapping. usvg stores that mapping and every path in f32 (24-bit
+/// mantissa, relative step 2^-24 ≈ 6e-8), so a position of magnitude M
+/// viewBox units can move by M · 6e-8: at 1e5 that is under 0.006 pt.
+const MAX_VIEW_EXTENT: f64 = 1e5;
+/// Viewport-to-viewBox scales kept within three orders of magnitude, so the
+/// forward scale usvg rounds and its inverse stay well conditioned.
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = 1e-3..=1e3;
+/// Largest viewBox origin or size.
+const MAX_VIEW_BOX: f64 = 1e6;
+/// Largest viewBox origin relative to its size: beyond it the origin's f32
+/// step (origin · 6e-8) exceeds 6e-4 of the page.
+const MAX_ORIGIN_TO_SIZE: f64 = 1e4;
+
+const SCALE_TOO_EXTREME: &str = "viewBox/viewport scale too extreme to convert precisely";
+const VIEW_BOX_TOO_LARGE: &str = "viewBox coordinates too large to convert precisely";
+const ORIGIN_TOO_FAR: &str = "viewBox origin too far from its size to convert precisely";
+const VIEWPORT_TOO_LARGE: &str = "viewport too large for its viewBox to convert precisely";
+
 /// The inverse of usvg's viewBox → viewport mapping (SVG
 /// `preserveAspectRatio`), then the viewBox origin moved to the page corner:
-/// tree coordinates to viewBox-relative page coordinates. Composed in f64
-/// and rounded once, so a 600:1 viewport scale comes back as exactly 1.
+/// tree coordinates to viewBox-relative page coordinates, in f64.
+///
+/// Refuses geometry that usvg's f32 transforms cannot carry precisely
+/// (see the limits above). Without a `viewport` (an embedded SVG, whose
+/// placement is not known here) only the viewBox itself is checked and no
+/// mapping is returned.
 fn viewport_to_view_box(
     view: [f32; 4],
     aspect: Option<&str>,
-    size: usvg::Size,
-) -> Option<Transform> {
+    viewport: Option<(f64, f64)>,
+) -> Result<Option<M64>, &'static str> {
     let [x, y, width, height] = view.map(f64::from);
-    let (viewport_width, viewport_height) = (f64::from(size.width()), f64::from(size.height()));
+    if [x, y, width, height].iter().any(|v| v.abs() > MAX_VIEW_BOX) {
+        return Err(VIEW_BOX_TOO_LARGE);
+    }
+    if x.abs().max(y.abs()) > MAX_ORIGIN_TO_SIZE * width.min(height) {
+        return Err(ORIGIN_TOO_FAR);
+    }
+    let Some((viewport_width, viewport_height)) = viewport else {
+        return Ok(None);
+    };
     let (sx, sy) = (viewport_width / width, viewport_height / height);
     let mut words = aspect
         .unwrap_or("")
@@ -262,22 +295,85 @@ fn viewport_to_view_box(
             -y * scale + factor("YMin", "YMid") * (viewport_height - height * scale),
         )
     };
-    if !(scale_x.is_finite() && scale_y.is_finite()) || scale_x == 0. || scale_y == 0. {
-        return None;
+    if !(SCALE_RANGE.contains(&scale_x) && SCALE_RANGE.contains(&scale_y)) {
+        return Err(SCALE_TOO_EXTREME);
+    }
+    // Everything usvg positions, in viewBox units: the viewport and the
+    // alignment offset (a centred 1e12-wide viewport puts the drawing at
+    // 5e11, where f32 cannot keep a 10-unit offset).
+    let extent = [
+        viewport_width / scale_x,
+        viewport_height / scale_y,
+        offset_x.abs() / scale_x,
+        offset_y.abs() / scale_y,
+    ];
+    if extent
+        .iter()
+        .any(|v| !v.is_finite() || *v > MAX_VIEW_EXTENT)
+    {
+        return Err(VIEWPORT_TOO_LARGE);
     }
     // page = view − origin = (viewport − offset) / scale − origin
-    let row = [
+    Ok(Some(M64([
         1. / scale_x,
         0.,
         0.,
         1. / scale_y,
         -offset_x / scale_x - x,
         -offset_y / scale_y - y,
-    ]
-    .map(|v| v as f32);
-    row.iter()
-        .all(|v| v.is_finite())
-        .then(|| Transform::from_row(row[0], row[1], row[2], row[3], row[4], row[5]))
+    ])))
+}
+
+/// An affine transform `[a b c d e f]` (PDF order) in f64, so every
+/// transform Okilum composes keeps full precision until it is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct M64([f64; 6]);
+
+impl M64 {
+    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+
+    fn from_skia(t: Transform) -> Self {
+        Self([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
+    }
+
+    fn is_identity(self) -> bool {
+        self == Self::IDENTITY
+    }
+
+    /// `self` after `inner`: `inner` maps first.
+    fn pre_concat(self, inner: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [ia, ib, ic, id, ie, iff] = inner.0;
+        Self([
+            a * ia + c * ib,
+            b * ia + d * ib,
+            a * ic + c * id,
+            b * ic + d * id,
+            a * ie + c * iff + e,
+            b * ie + d * iff + f,
+        ])
+    }
+
+    fn invert(self) -> Option<Self> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det == 0. || !det.is_finite() {
+            return None;
+        }
+        Some(Self([
+            d / det,
+            -b / det,
+            -c / det,
+            a / det,
+            (c * f - d * e) / det,
+            (b * e - a * f) / det,
+        ]))
+    }
+
+    fn map(self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
 }
 
 /// An absolute CSS length in pixels (96 per inch).
@@ -662,6 +758,26 @@ fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
         }
         // Text that cannot be counted from the XML is refused, so the
         // source text count always matches what usvg keeps.
+        if let Some(view) = node.attribute("viewBox").and_then(view_box) {
+            // Elements other than the outer root map their viewBox with
+            // usvg's f32 transforms too; check what is known here.
+            let viewport = if node == document.root_element() && !nested {
+                None
+            } else {
+                match (
+                    node.attribute("width").and_then(css_length),
+                    node.attribute("height").and_then(css_length),
+                ) {
+                    (Some(w), Some(h)) => Some((f64::from(w), f64::from(h))),
+                    _ => None,
+                }
+            };
+            if let Err(reason) =
+                viewport_to_view_box(view, node.attribute("preserveAspectRatio"), viewport)
+            {
+                unsupported.insert(reason.into());
+            }
+        }
         if name == "switch" {
             unsupported.insert("switch elements".into());
         }
@@ -719,20 +835,20 @@ fn uses_text(
     document: &usvg::roxmltree::Document<'_>,
     node: usvg::roxmltree::Node<'_, '_>,
 ) -> bool {
-    let Some(id) = node
-        .attributes()
-        .find(|attribute| attribute.name() == "href")
-        .and_then(|attribute| attribute.value().trim().strip_prefix('#'))
-    else {
-        return false;
-    };
-    document
-        .descendants()
-        .find(|candidate| candidate.attribute("id") == Some(id))
-        .is_some_and(|target| {
-            target
+    // Both `href` and `xlink:href` are checked: usvg prefers xlink:href,
+    // and either may point at text.
+    node.attributes()
+        .filter(|attribute| attribute.name() == "href")
+        .filter_map(|attribute| attribute.value().trim().strip_prefix('#'))
+        .any(|id| {
+            document
                 .descendants()
-                .any(|child| child.tag_name().name() == "text")
+                .find(|candidate| candidate.attribute("id") == Some(id))
+                .is_some_and(|target| {
+                    target
+                        .descendants()
+                        .any(|child| child.tag_name().name() == "text")
+                })
         })
 }
 
@@ -997,13 +1113,13 @@ struct Canvas {
     ops: String,
     /// Current transform relative to this stream's default space, which
     /// shading pattern matrices are expressed in.
-    ctm: Transform,
+    ctm: M64,
     /// `ctm` at each open `q`, restored by the matching `Q`.
-    saved: Vec<Transform>,
+    saved: Vec<M64>,
 }
 
 impl Canvas {
-    fn new(ctm: Transform) -> Self {
+    fn new(ctm: M64) -> Self {
         Self {
             ops: String::new(),
             ctm,
@@ -1026,9 +1142,19 @@ impl Canvas {
         self.ops.push('\n');
     }
 
+    /// A usvg transform, written with its exact f32 values.
     fn concat(&mut self, transform: Transform) {
         if !transform.is_identity() {
             let line = format!("{} cm", matrix(transform));
+            self.op(&line);
+            self.ctm = self.ctm.pre_concat(M64::from_skia(transform));
+        }
+    }
+
+    /// A transform Okilum computed, written from its f64 values.
+    fn concat64(&mut self, transform: M64) {
+        if !transform.is_identity() {
+            let line = format!("{} cm", transform.0.map(num64).join(" "));
             self.op(&line);
             self.ctm = self.ctm.pre_concat(transform);
         }
@@ -1095,6 +1221,14 @@ fn num(value: f32) -> String {
     value.to_string()
 }
 
+/// [`num`] for f64: Rust's shortest round-trip f64 spelling, no exponent.
+fn num64(value: f64) -> String {
+    if !value.is_finite() || value == 0. {
+        return "0".into();
+    }
+    value.to_string()
+}
+
 fn matrix(t: Transform) -> String {
     format!(
         "{} {} {} {} {} {}",
@@ -1111,8 +1245,11 @@ fn real(value: f32) -> Object {
     Object::Real(if value.is_finite() { value } else { 0. })
 }
 
-fn matrix_array(t: Transform) -> Object {
-    Object::Array([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(real).to_vec())
+/// lopdf stores PDF reals as f32, so a pattern matrix is rounded once here,
+/// after composing in f64. Its entries are page-space values (at most
+/// 14,400 pt), where f32 is within about 0.001 pt.
+fn matrix_array(t: M64) -> Object {
+    Object::Array(t.0.map(|v| real(v as f32)).to_vec())
 }
 
 fn rgb(color: usvg::Color) -> [f32; 3] {
@@ -1130,12 +1267,7 @@ struct Writer {
 
 impl Writer {
     /// `content` maps tree coordinates to page coordinates (y down).
-    fn write(
-        tree: &Tree,
-        width: f32,
-        height: f32,
-        content: Transform,
-    ) -> Result<Vec<u8>, SvgError> {
+    fn write(tree: &Tree, width: f32, height: f32, content: M64) -> Result<Vec<u8>, SvgError> {
         let mut writer = Writer {
             document: Document::with_version("1.7"),
             resources: Dictionary::new(),
@@ -1146,13 +1278,13 @@ impl Writer {
         let resources_id = writer.document.new_object_id();
         // SVG has y down from the top-left corner; PDF has y up from the bottom-left.
         let flip = Transform::from_row(1., 0., 0., -1., 0., height);
-        let mut canvas = Canvas::new(Transform::identity());
+        let mut canvas = Canvas::new(M64::IDENTITY);
         canvas.concat(flip);
         if !content.is_identity() {
             // The viewport may extend past the viewBox; the page shows the viewBox.
             canvas.op(&format!("0 0 {} {} re W n", num(width), num(height)));
         }
-        canvas.concat(content);
+        canvas.concat64(content);
         writer.group(&mut canvas, tree.root(), resources_id)?;
 
         let mut content = Stream::new(Dictionary::new(), canvas.ops.into_bytes());
@@ -1252,7 +1384,7 @@ impl Writer {
                 canvas.restore();
                 return Ok(());
             };
-            let mut inner = Canvas::new(Transform::identity());
+            let mut inner = Canvas::new(M64::IDENTITY);
             for node in group.children() {
                 self.node(&mut inner, node, resources)?;
             }
@@ -1282,24 +1414,19 @@ impl Writer {
     }
 
     /// The page rectangle in the coordinates of `ctm`, for a form BBox.
-    fn visible_box(&self, ctm: Transform) -> Option<Vec<Object>> {
+    fn visible_box(&self, ctm: M64) -> Option<Vec<Object>> {
         let inverse = ctm.invert()?;
-        let (w, h) = self.page;
-        let mut corners = [
-            Point::from_xy(0., 0.),
-            Point::from_xy(w, 0.),
-            Point::from_xy(0., h),
-            Point::from_xy(w, h),
-        ];
-        inverse.map_points(&mut corners);
-        let xs = corners.map(|p| p.x);
-        let ys = corners.map(|p| p.y);
-        let min = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
-        let max = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        let bbox = [min(xs), min(ys), max(xs), max(ys)];
+        let (w, h) = (f64::from(self.page.0), f64::from(self.page.1));
+        let corners = [(0., 0.), (w, 0.), (0., h), (w, h)].map(|(x, y)| inverse.map(x, y));
+        let xs = corners.map(|p| p.0);
+        let ys = corners.map(|p| p.1);
+        let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+        let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        // One unit of slack: lopdf stores the box in f32.
+        let bbox = [min(xs) - 1., min(ys) - 1., max(xs) + 1., max(ys) + 1.];
         bbox.iter()
             .all(|v| v.is_finite())
-            .then(|| bbox.map(real).to_vec())
+            .then(|| bbox.map(|v| real(v as f32)).to_vec())
     }
 
     fn clip(&mut self, canvas: &mut Canvas, clip: &usvg::ClipPath) {
@@ -1420,7 +1547,7 @@ impl Writer {
     }
 
     /// Colour-space and colour operands for a fill (`scn`) or stroke (`SCN`).
-    fn paint(&mut self, ctm: Transform, paint: &Paint) -> PaintOps {
+    fn paint(&mut self, ctm: M64, paint: &Paint) -> PaintOps {
         let (shading, transform) = match paint {
             Paint::Color(color) => {
                 let [r, g, b] = rgb(*color);
@@ -1463,7 +1590,7 @@ impl Writer {
             "Type" => "Pattern",
             "PatternType" => 2,
             "Shading" => shading_id,
-            "Matrix" => matrix_array(ctm.pre_concat(transform)),
+            "Matrix" => matrix_array(ctm.pre_concat(M64::from_skia(transform))),
         });
         let name = self.name("P");
         self.add_resource("Pattern", &name, pattern_id.into());
