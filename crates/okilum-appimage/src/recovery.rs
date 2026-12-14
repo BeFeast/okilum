@@ -209,13 +209,36 @@ clear_incoming_build_record_sh() {
         rm -f -- "$_ci_parent/.appimage-build-incoming" && sync -- "$_ci_parent" || :
     fi
 }
+write_build_record_copy_sh() {
+    _wb_src=$1; _wb_dst=$2
+    _wb_parent=${_wb_dst%/*}
+    is_owned_regular_0600 "$_wb_src" || return 1
+    _wb_tmp=$(umask 077; mktemp "$_wb_parent/.appimage-build.tmp.XXXXXX") || return 1
+    if cat -- "$_wb_src" > "$_wb_tmp" &&
+        sync -- "$_wb_tmp" &&
+        mv -fT -- "$_wb_tmp" "$_wb_dst" &&
+        sync -- "$_wb_parent"; then
+        return 0
+    fi
+    rm -f -- "$_wb_tmp" 2>/dev/null || :
+    return 1
+}
 commit_incoming_build_record_sh() {
     test "${1##*/}" = Okilum.AppImage || return 0
     _cb_parent=${1%/*}
     is_owned_regular_0600 "$_cb_parent/.appimage-build-incoming" || return 0
-    mv -fT -- "$_cb_parent/.appimage-build-incoming" "$_cb_parent/.appimage-build" &&
-        sync -- "$_cb_parent" ||
-        printf '%s\n' 'Could not commit the incoming AppImage build record' >&2
+    _cb_cur=$(stat -c '%s %i' "$1" 2>/dev/null) || return 0
+    _cb_line=$(cat -- "$_cb_parent/.appimage-build-incoming" 2>/dev/null) || return 0
+    if (
+        set -- $_cb_line
+        test "$#" -eq 5 && test "$2 $5" = "$_cb_cur"
+    ); then
+        mv -fT -- "$_cb_parent/.appimage-build-incoming" "$_cb_parent/.appimage-build" &&
+            sync -- "$_cb_parent" ||
+            printf '%s\n' 'Could not commit the incoming AppImage build record' >&2
+    else
+        rm -f -- "$_cb_parent/.appimage-build-incoming" && sync -- "$_cb_parent" || :
+    fi
 }
 restore_previous_build_record_sh() {
     test "${2##*/}" = Okilum.AppImage || return 0
@@ -224,10 +247,7 @@ restore_previous_build_record_sh() {
     is_owned_regular_0600 "$1/previous-build-record" || return 0
     # The verified backup is the original inode, so its saved identity is
     # valid again as soon as the backup has been renamed to the target.
-    (umask 077; cat -- "$1/previous-build-record" > "$_br_parent/.appimage-build.tmp") &&
-        sync -- "$_br_parent/.appimage-build.tmp" &&
-        mv -fT -- "$_br_parent/.appimage-build.tmp" "$_br_parent/.appimage-build" &&
-        sync -- "$_br_parent" ||
+    write_build_record_copy_sh "$1/previous-build-record" "$_br_parent/.appimage-build" ||
         printf '%s\n' 'Could not restore the previous AppImage build record' >&2
 }
 offer_live_recovery_sh() {
@@ -594,18 +614,47 @@ if test -e "$state" || test -L "$state"; then
     exec 9>&-
     {ROLLED_BACK_ENV}="$stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
 fi
+ilock_held=0
+if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
+    ilock="$parent/.install-lock"
+    if test -L "$ilock" || test -d "$ilock"; then
+        printf '%s\n' "Refusing unsafe AppImage install lock: $ilock" >&2
+        exit 1
+    fi
+    if test ! -e "$ilock"; then
+        (umask 077; set -C; : > "$ilock") 2>/dev/null || :
+    fi
+    if ! is_owned_regular_file "$ilock"; then
+        printf '%s\n' "Refusing unsafe AppImage install lock: $ilock" >&2
+        exit 1
+    fi
+    exec 8<"$ilock"
+    if ! flock -x -w 15 8; then
+        exec 8>&-
+        printf '%s\n' "Another AppImage installation is active" >&2
+        exit 1
+    fi
+    ilock_held=1
+fi
+release_locks() {{
+    exec 9>&- 2>/dev/null || :
+    if test "$ilock_held" = 1; then
+        exec 8>&- 2>/dev/null || :
+    fi
+}}
 if ! open_lock "$lock"; then
+    release_locks
     printf '%s\n' "Refusing unsafe AppImage update lock: $lock" >&2
     exit 1
 fi
 exec 9<"$lock"
 if ! flock -x -w 15 9; then
-    exec 9>&-
+    release_locks
     printf '%s\n' "Another AppImage update operation is active" >&2
     exit 1
 fi
 if test -e "$state" || test -L "$state"; then
-    exec 9>&-
+    release_locks
     printf '%s\n' "Another AppImage update operation is active" >&2
     exit 1
 fi
@@ -620,38 +669,47 @@ for candidate in "$parent"/.okilum-update-*; do
     fi
 done
 if test -z "$best_stage"; then
-    exec 9>&-
+    release_locks
     printf '%s\n' "No previous AppImage update found to restore." >&2
     exit 1
 fi
 if ! is_owned_regular_file "$target"; then
-    exec 9>&-
+    release_locks
     printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
     exit 1
 fi
-if is_owned_regular_0600 "$best_stage/expected-sha256"; then
-    _exp_sha=$(cat -- "$best_stage/expected-sha256")
-    _cur_sha=$(sha256sum < "$target")
-    if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
-        exec 9>&-
-        printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
-        exit 1
-    fi
+if ! is_owned_regular_0600 "$best_stage/expected-sha256" || ! is_owned_regular_0600 "$best_stage/previous-sha256"; then
+    release_locks
+    printf '%s\n' "Cannot verify completed update backup: missing or unsafe checksum receipt" >&2
+    exit 1
 fi
-if is_owned_regular_0600 "$best_stage/previous-sha256"; then
-    _prev_exp=$(cat -- "$best_stage/previous-sha256")
-    _prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
-    if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
-        exec 9>&-
-        printf '%s\n' "Previous AppImage checksum mismatch" >&2
+_exp_sha=$(cat -- "$best_stage/expected-sha256")
+_cur_sha=$(sha256sum < "$target")
+if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
+    release_locks
+    printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
+    exit 1
+fi
+_prev_exp=$(cat -- "$best_stage/previous-sha256")
+_prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
+if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
+    release_locks
+    printf '%s\n' "Previous AppImage checksum mismatch" >&2
+    exit 1
+fi
+if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner" &&
+    is_owned_regular_0600 "$best_stage/previous-build-record"; then
+    if ! write_build_record_copy_sh "$best_stage/previous-build-record" "$parent/.appimage-build-incoming"; then
+        release_locks
+        printf '%s\n' "Could not stage previous AppImage build record before restore" >&2
         exit 1
     fi
 fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
 sync -- "$target" "$parent"
 if is_owned_regular_0600 "$best_stage/previous-build-record"; then
-    restore_previous_build_record_sh "$best_stage" "$target"
-elif test "${{target##*/}}" = Okilum.AppImage; then
+    commit_incoming_build_record_sh "$target"
+elif test "$target_name" = Okilum.AppImage; then
     clear_incoming_build_record_sh "$target"
     if is_owned_regular_file "$parent/.appimage-build"; then
         rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
@@ -660,7 +718,7 @@ fi
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
-exec 9>&-
+release_locks
 {ROLLED_BACK_ENV}="$best_stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
 "#
     )
@@ -1286,29 +1344,36 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         target.display()
     );
     let previous = stage.join("previous.AppImage");
+    let expected_sha = read_sha256_file(&stage.join("expected-sha256"))?
+        .context("Cannot verify completed update backup: missing expected-sha256 receipt")?;
+    let previous_sha = read_sha256_file(&stage.join("previous-sha256"))?
+        .context("Cannot verify completed update backup: missing previous-sha256 receipt")?;
     let expected_json = stage.join("expected.json");
-    if let Some(expected_sha) = read_sha256_file(&stage.join("expected-sha256"))? {
-        ensure!(
-            crate::sha(target)? == expected_sha,
-            "installed AppImage changed outside the updater"
-        );
-    } else if fs::symlink_metadata(&expected_json).is_ok_and(|m| m.is_file()) {
+    if fs::symlink_metadata(&expected_json).is_ok_and(|m| m.is_file()) {
         let expected: crate::Release = serde_json::from_slice(&fs::read(&expected_json)?)?;
         ensure!(
-            crate::sha(target)? == expected.sha256,
-            "installed AppImage changed outside the updater"
+            expected.sha256 == expected_sha,
+            "completed update checksum receipt mismatch"
         );
     }
-    if let Some(previous_sha) = read_sha256_file(&stage.join("previous-sha256"))? {
-        ensure!(
-            crate::sha(&previous)? == previous_sha,
-            "previous AppImage checksum mismatch"
-        );
+    ensure!(
+        crate::sha(target)? == expected_sha,
+        "installed AppImage changed outside the updater"
+    );
+    ensure!(
+        crate::sha(&previous)? == previous_sha,
+        "previous AppImage checksum mismatch"
+    );
+    let old_build = read_previous_build_number(&stage);
+    // Stage the restored build metadata bound to previous.AppImage's inode BEFORE
+    // rename so a crash between rename and commit never leaves the build unknown.
+    if let Some(old_build) = old_build {
+        crate::installation::note_incoming(target, &previous, old_build)?;
     }
     fs::rename(&previous, target)?;
     File::open(target)?.sync_all()?;
     File::open(parent)?.sync_all()?;
-    if let Some(old_build) = read_previous_build_number(&stage) {
+    if let Some(old_build) = old_build {
         crate::installation::restore_build_record(target, old_build)?;
     } else {
         crate::installation::clear_build_records(target);
@@ -2768,12 +2833,15 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         let staged_v2 = stage.join("new.AppImage");
         executable(&staged_v2, v2_bytes);
         let v2_sha = crate::sha(&staged_v2).unwrap();
+        let v1_sha = crate::sha(&previous).unwrap();
         let expected = test_release(&v2_sha);
         fs::write(
             stage.join("expected.json"),
             serde_json::to_vec(&expected).unwrap(),
         )
         .unwrap();
+        crate::write_private_atomic(&stage.join("expected-sha256"), v2_sha.as_bytes()).unwrap();
+        crate::write_private_atomic(&stage.join("previous-sha256"), v1_sha.as_bytes()).unwrap();
         fs::rename(&staged_v2, &image).unwrap();
         crate::installation::record_running(home.path(), &image, 7700).unwrap();
         fs::write(stage.join("completed"), b"committed\n").unwrap();
@@ -2842,15 +2910,35 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         fs::write(stage2.join("previous-build"), b"7600").unwrap();
         let staged_v2_again = stage2.join("new.AppImage");
         executable(&staged_v2_again, v2_bytes);
+        let v2_sha_again = crate::sha(&staged_v2_again).unwrap();
+        let v1_sha_again = crate::sha(&stage2.join("previous.AppImage")).unwrap();
+        crate::write_private_atomic(&stage2.join("expected-sha256"), v2_sha_again.as_bytes())
+            .unwrap();
+        crate::write_private_atomic(&stage2.join("previous-sha256"), v1_sha_again.as_bytes())
+            .unwrap();
         fs::rename(&staged_v2_again, &image).unwrap();
         crate::installation::record_running(home.path(), &image, 7700).unwrap();
         fs::write(stage2.join("completed"), b"committed\n").unwrap();
 
+        // Hold .install-lock briefly to prove okilum-launch serializes on install-lock too.
+        let install_lock = crate::installation::lock_install_if_managed(&image)
+            .unwrap()
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(install_lock);
+        });
         let launcher = launcher_path(&image);
+        let started = Instant::now();
         let output = Command::new(&launcher)
             .args([RESTORE_FLAG, "--vault", "keep"])
             .output()
             .unwrap();
+        releaser.join().unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "launcher must wait for .install-lock before restoring"
+        );
         assert!(
             output.status.success(),
             "launcher explicit restore failed: {}",
@@ -2861,6 +2949,82 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         assert_eq!(
             fs::read_to_string(&v1_receipt).unwrap(),
             format!("{}|--vault keep\n", stage2.display())
+        );
+    }
+
+    #[test]
+    fn completed_restore_fails_closed_without_checksum_receipts_and_avoids_temp_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let v1_bytes = b"#!/bin/sh\nprintf 'v1'\n";
+        let v2_bytes = b"#!/bin/sh\nprintf 'v2'\n";
+        let download_v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&download_v1, v1_bytes);
+        let image = crate::installation::install(home.path(), &download_v1, 7600).unwrap();
+        let launcher = launcher_path(&image);
+
+        // Completed stage WITHOUT expected-sha256 / previous-sha256 must fail closed
+        // in both Rust and the okilum-launch shell wrapper.
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        fs::hard_link(&image, stage.join("previous.AppImage")).unwrap();
+        crate::installation::write_build_record(&stage.join("previous-build-record"), 7600, &image)
+            .unwrap();
+        fs::write(stage.join("previous-build"), b"7600").unwrap();
+        let staged_v2 = stage.join("new.AppImage");
+        executable(&staged_v2, v2_bytes);
+        fs::rename(&staged_v2, &image).unwrap();
+        crate::installation::record_running(home.path(), &image, 7700).unwrap();
+        fs::write(stage.join("completed"), b"committed\n").unwrap();
+
+        assert!(
+            restore_previous_update(&image).is_err(),
+            "Rust completed restore must fail closed when checksum receipts are missing"
+        );
+        assert_eq!(fs::read(&image).unwrap(), v2_bytes);
+        assert!(stage.join("previous.AppImage").is_file());
+
+        let out = Command::new(&launcher).arg(RESTORE_FLAG).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "launcher completed restore must fail closed when checksum receipts are missing"
+        );
+        assert_eq!(fs::read(&image).unwrap(), v2_bytes);
+        assert!(stage.join("previous.AppImage").is_file());
+
+        // Plant a symlink at .appimage-build.tmp pointing to a victim file; shell
+        // restore with valid checksum receipts must never truncate the victim.
+        let victim = home.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, image.with_file_name(".appimage-build.tmp")).unwrap();
+        let v2_sha = crate::sha(&image).unwrap();
+        let v1_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        // Mismatched expected-sha256 (e.g. unrelated image installed) must also fail closed.
+        let wrong_sha = "0".repeat(64);
+        crate::write_private_atomic(&stage.join("expected-sha256"), wrong_sha.as_bytes()).unwrap();
+        crate::write_private_atomic(&stage.join("previous-sha256"), v1_sha.as_bytes()).unwrap();
+        assert!(restore_previous_update(&image).is_err());
+        assert!(!Command::new(&launcher)
+            .arg(RESTORE_FLAG)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(fs::read(&image).unwrap(), v2_bytes);
+
+        fs::remove_file(stage.join("expected-sha256")).unwrap();
+        crate::write_private_atomic(&stage.join("expected-sha256"), v2_sha.as_bytes()).unwrap();
+
+        let out = Command::new(&launcher).arg(RESTORE_FLAG).output().unwrap();
+        assert!(
+            out.status.success(),
+            "launcher restore with valid receipts failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1_bytes);
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"untouched",
+            "shell build-record write must not follow a symlink at .appimage-build.tmp"
         );
     }
 }

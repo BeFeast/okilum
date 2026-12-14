@@ -1411,14 +1411,23 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     ensure!(
         expected.build.to_string() == build
             && expected.source == source
-            && expected.sha256 == sha(&target.path)?,
+            && expected.sha256 == target.hash,
         "Restarted AppImage identity mismatch"
     );
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    let _ = installation::restore_build_record(&target.path, expected.build);
-    if let Ok(_lock) = update_lock(&target.path) {
-        if let Some(parent) = target.path.parent() {
-            let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+    if let Ok(_install_lock) = installation::lock_install_if_managed(&target.path) {
+        if let Ok(_lock) = update_lock(&target.path) {
+            if target.unchanged().is_ok() {
+                let _ = installation::commit_build_for_identity(
+                    &target.path,
+                    expected.build,
+                    target.dev,
+                    target.ino,
+                );
+                if let Some(parent) = target.path.parent() {
+                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+            }
         }
     }
     Ok(true)

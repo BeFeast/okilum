@@ -130,10 +130,13 @@ fd 0–2 cannot be replaced by the child's stdio.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
 A successful replacement retains the previous file for explicit rollback: run
-`okilum --restore-previous-update` (or launch `Okilum.AppImage` / `previous.AppImage`
-with `--restore-previous-update`) to atomically restore the retained `previous.AppImage`
-under the update lock, update `.appimage-build` to the restored build, and launch it
-without weakening downgrade protection for ordinary older downloads (#3326). A crash before arming leaves
+`okilum --restore-previous-update` (through the installed `okilum-launch` /
+`~/.local/bin/okilum` launcher) or the installed `Okilum.AppImage --restore-previous-update`
+to verify the retained `expected-sha256` and `previous-sha256` receipts under the
+install and update locks, stage the restored build metadata before rename, atomically
+restore `previous.AppImage`, and launch it without weakening downgrade protection for
+ordinary older downloads (#3326). Use the installed launcher or installed AppImage
+rather than invoking an older pre-#3326 `previous.AppImage` directly. A crash before arming leaves
 the installed file intact; a shutdown timeout refuses the replacement. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
