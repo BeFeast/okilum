@@ -199,7 +199,9 @@ class LaunchServices(unittest.TestCase):
         text = MAC.read_text()
         self.assertIn('STAGE_DIR=staging.noindex', text)
         self.assertIn('bundle_stage="$root/$STAGE_DIR/Okilum.app"', text)
-        self.assertIn('backup="$root/$STAGE_DIR/previous-Okilum.app"', text)
+        self.assertIn('.okilum-sprint-%s.noindex', text)
+        self.assertIn('staged_next="$app_work_dir/next-Okilum.app"', text)
+        self.assertIn('backup="$app_work_dir/previous-Okilum.app"', text)
         self.assertEqual(MAC_HELPER['STAGE_DIR'], 'staging.noindex')
         self.assertNotIn('27850', text)
 
