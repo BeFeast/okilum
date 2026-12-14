@@ -506,7 +506,7 @@ def collect(context, stage, app_log=None):
         add('Installed Info.plist', json.dumps(safe, default=str))
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         add('Installed Info.plist', f'(unavailable: {error})')
-    if stage == 'launch':
+    if stage == 'launch' and os.environ.get('OKILUM_SPRINT_NO_LAUNCH') != '1':
         env = dict(os.environ)
         state = Path.home() / 'Library/Application Support/com.befeast.okilum.sprint'
         env.update(OKILUM_STATE_DIR=str(state), OKILUM_SPRINT_KEYS='1',
@@ -1403,6 +1403,9 @@ SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
 CLOSED_BY_SPRINT=0
 APP_ACTIVITY=unknown
 APP_IDLE=0
+sprint_no_launch() {
+    [[ ${OKILUM_SPRINT_NO_LAUNCH:-0} == 1 ]]
+}
 # "pid start-time" of this user's processes running exactly
 # $app/Contents/MacOS/$1 (macOS ps prints the full executable path): never a QA
 # or staged copy, another executable of the bundle, or another user's session.
@@ -1453,6 +1456,10 @@ read_app_activity() {
 }
 app_is_idle() {
     read_app_activity
+    if sprint_no_launch; then
+        [[ $APP_ACTIVITY == background ]]
+        return
+    fi
     [[ $APP_ACTIVITY == background ]] || {
         [[ $APP_ACTIVITY == foreground ]] && ((APP_IDLE >= IDLE_NEEDED))
     }
@@ -1470,6 +1477,8 @@ wait_for_identities() {
 defer_for_user() {
     if [[ $APP_ACTIVITY == unknown ]]; then
         printf 'Sprint deferred: foreground/activity probe unavailable; Okilum was not sent %s.\n' "$2"
+    elif sprint_no_launch; then
+        printf 'Sprint deferred: Okilum is frontmost (OKILUM_SPRINT_NO_LAUNCH=1, idle %ss); Okilum was not sent %s.\n' "$1" "$2"
     else
         printf 'Sprint deferred: Okilum active (idle %ss < %ss); Okilum was not sent %s.\n' "$1" "$IDLE_NEEDED" "$2"
     fi
@@ -1482,8 +1491,13 @@ stop_installed_app() {
         return "$SPRINT_DEFERRED"
     fi
     [[ -n $captured ]] || return 0
-    printf 'Okilum runs (pid %s); waiting up to %ss until it is not frontmost or input has been idle %ss.\n' \
-        "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
+    if sprint_no_launch; then
+        printf 'Okilum runs (pid %s); checking foreground state before windowless install (OKILUM_SPRINT_NO_LAUNCH=1).\n' \
+            "$(identity_pids "$captured")"
+    else
+        printf 'Okilum runs (pid %s); waiting up to %ss until it is not frontmost or input has been idle %ss.\n' \
+            "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
+    fi
     for ((attempt=0; ; attempt+=5)); do
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
@@ -1491,7 +1505,7 @@ stop_installed_app() {
         fi
         [[ -n $live ]] || { echo 'Okilum quit by itself.'; return 0; }
         app_is_idle && break
-        if [[ $APP_ACTIVITY == unknown ]] || ((attempt >= IDLE_WAIT)); then
+        if [[ $APP_ACTIVITY == unknown ]] || sprint_no_launch || ((attempt >= IDLE_WAIT)); then
             defer_for_user "$APP_IDLE" Quit; return
         fi
         sleep 5
@@ -1906,32 +1920,38 @@ if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; th
 fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
-confirm_sprint_launch
-set_stage startup-check
-threshold=${OKILUM_SPRINT_MAX_START_MS:-300}
-python3 "$start_probe" assess "$app" || true
-python3 "$start_probe" warm "$app" "$build" || true
-start_result="start NA/NA ms · START BLOCKED"
-launch_outcome=deferred
-if ! python3 "$start_probe" idle "$app"; then
-    echo 'Sprint startup: HID idle below 600 s or unknown; isolated launches skipped.'
-elif ! command -v machine-lease >/dev/null; then
-    echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
-elif machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
-        --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
-        tee "$bootstrap/start-result"; then
-    measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
-    if [[ -n $measured ]]; then
-        start_result=$measured
-        if startup_measurement_is_confirmed "$measured"; then
-            launch_outcome=confirmed
-        fi
-    fi
+if sprint_no_launch; then
+    start_result="start skipped · NO_LAUNCH"
+    echo 'Sprint startup: skipped (OKILUM_SPRINT_NO_LAUNCH=1); windowless install complete.'
+    finalize_sprint_launch deferred
 else
-    echo 'Sprint startup: lease or probe failed.'
-    launch_outcome=failed
+    confirm_sprint_launch
+    set_stage startup-check
+    threshold=${OKILUM_SPRINT_MAX_START_MS:-300}
+    python3 "$start_probe" assess "$app" || true
+    python3 "$start_probe" warm "$app" "$build" || true
+    start_result="start NA/NA ms · START BLOCKED"
+    launch_outcome=deferred
+    if ! python3 "$start_probe" idle "$app"; then
+        echo 'Sprint startup: HID idle below 600 s or unknown; isolated launches skipped.'
+    elif ! command -v machine-lease >/dev/null; then
+        echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
+    elif machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
+            --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
+            tee "$bootstrap/start-result"; then
+        measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
+        if [[ -n $measured ]]; then
+            start_result=$measured
+            if startup_measurement_is_confirmed "$measured"; then
+                launch_outcome=confirmed
+            fi
+        fi
+    else
+        echo 'Sprint startup: lease or probe failed.'
+        launch_outcome=failed
+    fi
+    finalize_sprint_launch "$launch_outcome"
 fi
-finalize_sprint_launch "$launch_outcome"
 exec 9>&-
 write_context
 cp "$context" "$root/sprint-context.json"
