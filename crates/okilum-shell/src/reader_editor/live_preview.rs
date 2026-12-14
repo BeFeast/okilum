@@ -66,7 +66,7 @@ pub(super) struct LivePreview {
     agent_imports: Cell<bool>,
     code_font: std::cell::RefCell<SharedString>,
     syntax_theme: std::cell::RefCell<Option<Arc<gpui_component::highlighter::HighlightTheme>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     latency_subscriptions: Option<(Subscription, Subscription, Subscription)>,
     #[cfg(test)]
     worker_reports: Vec<okilum_core::open_diagnostics::Report>,
@@ -141,7 +141,7 @@ impl LivePreview {
             agent_imports: Cell::new(false),
             code_font: Default::default(),
             syntax_theme: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             latency_subscriptions: None,
             #[cfg(test)]
             worker_reports: Vec::new(),
@@ -393,7 +393,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.install_editor_latency_diagnostics(
             std::env::var("OKILUM_EDITOR_LATENCY_DIAGNOSTICS").as_deref() == Ok("1"),
             window,
@@ -729,20 +729,25 @@ impl Reader {
     }
 }
 
-// Linux CI only. CLOCK_MONOTONIC is shared with Python's monotonic_ns; diagnostic
-// writer latency and wall-clock adjustments are excluded from the samples.
-#[cfg(target_os = "linux")]
+// Linux & macOS. Matches Python's time.monotonic_ns() (CLOCK_MONOTONIC on Linux,
+// CLOCK_UPTIME_RAW / mach_absolute_time on macOS); diagnostic writer latency and
+// wall-clock adjustments are excluded from the samples.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn latency_now_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime initializes the correctly sized writable timespec.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) };
+    let result = unsafe { libc::clock_gettime(CLOCK, time.as_mut_ptr()) };
     assert_eq!(result, 0, "editor diagnostic monotonic clock failed");
     // SAFETY: successful clock_gettime initialized time.
     let time = unsafe { time.assume_init() };
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Reader {
     fn install_editor_latency_diagnostics(
         &mut self,
@@ -998,7 +1003,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[gpui::test]
     fn latency_diagnostics_require_opt_in_and_trace(cx: &mut TestAppContext) {
         let fixture = tempfile::tempdir().unwrap();

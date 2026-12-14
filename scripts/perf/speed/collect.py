@@ -40,6 +40,7 @@ sys.path.insert(0, str(HERE.parent / "editor"))
 import ab  # noqa: E402  (hardware receipt only)
 import notes  # noqa: E402
 import probe  # noqa: E402
+import probe_mac  # noqa: E402
 import typing_phases  # noqa: E402
 
 ROUNDS = 6  # round 0 is the warmup
@@ -76,13 +77,16 @@ def search_metric(report):
             "index": {key: report[key] for key in ("scan_ms", "build_ms", "open_ms", "source_bytes")}}
 
 
-def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
+def app_metrics(binary, out, files, deadline, run_once=None):
     """Interleaved tiny/10 MiB launches. Returns (metrics, evidence, errors)."""
+    if run_once is None:
+        run_once = probe_mac.run_once if sys.platform == "darwin" else probe.run_once
     raw = {"cold_start_ms": [], "typing_ms": [], "typing_post_frame_ms": [],
            "open_10mib_ms": [], "open_10mib_absolute_ms": []}
+    phase_rows = []
     evidence, errors = [], {}
     for rnd in range(ROUNDS):
-        tiny = big = typing_sample = None
+        tiny = big = typing_sample = phase_split = None
         if "tiny" not in errors:
             try:
                 tiny, proof = run_once(binary, out / "tiny" / f"round{rnd}", notes.SMALL, False, rnd,
@@ -94,7 +98,8 @@ def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
             else:
                 if "typing" not in errors:
                     try:
-                        typing_sample = typing_phases.typing_ms(proof["edited"], proof["sent_ns"])
+                        phase_split = typing_phases.phases(proof["edited"], proof["sent_ns"])
+                        typing_sample = phase_split["typing_ms"]
                     except (probe.NoEvidence, ValueError, KeyError, TypeError) as error:
                         errors["typing"] = f"round {rnd}: {error}"
         if "large" not in errors:
@@ -115,6 +120,7 @@ def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
             if typing_sample is not None:
                 raw["typing_ms"].append(typing_sample)
                 raw["typing_post_frame_ms"].append(tiny["input_frame_ms"])
+                phase_rows.append(phase_split)
         if tiny and big:
             raw["open_10mib_absolute_ms"].append(big["open_first_ms"])
             raw["open_10mib_ms"].append(big["open_first_ms"] - tiny["open_first_ms"])
@@ -129,6 +135,10 @@ def app_metrics(binary, out, files, deadline, run_once=probe.run_once):
             metrics[name] = dict(stats(raw[name]), status="measured")
     if metrics["typing_ms"]["status"] == "measured":
         metrics["typing_ms"]["post_frame"] = stats(raw["typing_post_frame_ms"])
+        metrics["typing_ms"]["phases"] = {
+            "median_ms": {p: statistics.median(r[p] for r in phase_rows) for p in typing_phases.PHASES},
+            "rounds": phase_rows,
+        }
     if metrics["open_10mib_ms"]["status"] == "measured":
         metrics["open_10mib_ms"]["absolute"] = stats(raw["open_10mib_absolute_ms"])
     return metrics, evidence, errors
@@ -154,10 +164,18 @@ def main(argv=None):
     if out.exists():
         raise SystemExit(f"output already exists: {out}")
     out.mkdir(parents=True)
+    is_mac = sys.platform == "darwin"
     summary = {"schema": 1, "source_commit": args.source_commit,
                "binary": {"path": str(binary), "sha256": sha256(binary)},
-               "host": ab.hardware(), "platform": "linux-x11-xvfb",
-               "boundary": "Xvfb software post-present for typing_ms (presented_ns), post-frame for cold_start/open (no GPU completion or scanout)",
+               "host": probe_mac.hardware() if is_mac else ab.hardware(),
+               "platform": "macos-arm64-metal" if is_mac else "linux-x11-xvfb",
+               "boundary": (
+                   "macOS native Metal post-present for typing_ms (presented_ns), "
+                   "post-frame for cold_start/open (no GPU completion or scanout)"
+                   if is_mac else
+                   "Xvfb software post-present for typing_ms (presented_ns), "
+                   "post-frame for cold_start/open (no GPU completion or scanout)"
+               ),
                "rounds": {"warmup": 1, "measured": ROUNDS - 1}, "metrics": {}, "evidence": []}
     started = time.monotonic()
     try:
