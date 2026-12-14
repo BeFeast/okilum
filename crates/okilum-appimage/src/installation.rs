@@ -346,6 +346,14 @@ fn handoff_exec_denied(image: &Path, replacing: bool) -> Result<bool> {
 /// never replaces a managed install already at the same or a newer build: a
 /// launcher pinned to an old download must not undo self-updates (#2455).
 pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
+    install_with_desktop_changed(home, source, build).map(|(path, _)| path)
+}
+
+pub(crate) fn install_with_desktop_changed(
+    home: &Path,
+    source: &Path,
+    build: u64,
+) -> Result<(PathBuf, bool)> {
     ensure!(source.is_absolute(), "AppImage source must be absolute");
     let metadata = regular(source)?;
     ensure!(
@@ -368,8 +376,8 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
                 }
             }
         }
-        crate::desktop::install(home, source)?;
-        return Ok(source.to_path_buf());
+        let desktop_changed = crate::desktop::install_if_changed(home, source)?;
+        return Ok((source.to_path_buf(), desktop_changed));
     }
     let (image, command) = paths(home)?;
     // A symlinked install directory could redirect writes outside the user's
@@ -534,7 +542,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
     }
     // Publish both the launcher and folder action before removing their old
     // executable. A failed refresh leaves the legacy installation launchable.
-    crate::desktop::install(home, &image)?;
+    let desktop_changed = crate::desktop::install_if_changed(home, &image)?;
     if (migrated.is_some() || (retired && previous_command)) && owned(&old).is_ok() {
         if regular(&build_record(&old)).is_ok() {
             fs::remove_file(build_record(&old))?;
@@ -559,7 +567,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         // An absent/empty legacy directory may go; foreign files always survive.
         let _ = fs::remove_dir(legacy.parent().unwrap());
     }
-    Ok(image)
+    Ok((image, desktop_changed))
 }
 
 /// Locks and ownership proof taken before uninstall deletes anything else.

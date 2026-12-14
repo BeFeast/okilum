@@ -1890,12 +1890,13 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         None
     };
 
-    let target = match crate::installation::install(home, source, build) {
-        Ok(target) => target,
-        Err(error) => {
-            return EnterManaged::Continue(Some(format!("AppImage installation: {error:#}")));
-        }
-    };
+    let (target, desktop_changed) =
+        match crate::installation::install_with_desktop_changed(home, source, build) {
+            Ok(installed) => installed,
+            Err(error) => {
+                return EnterManaged::Continue(Some(format!("AppImage installation: {error:#}")));
+            }
+        };
     if let Some(before) = managed_before {
         let after = fs::symlink_metadata(&target)
             .ok()
@@ -1904,9 +1905,14 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             rolled_back_stage = None;
         }
     }
-    crate::desktop::refresh_caches(home);
     if target == source && rolled_back_stage.is_none() {
+        if desktop_changed {
+            crate::desktop::refresh_caches_async(home);
+        }
         return EnterManaged::Continue(None);
+    }
+    if desktop_changed {
+        crate::desktop::refresh_caches(home);
     }
     let error = exec_image(&target, &args, rolled_back_stage.as_deref());
     if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -3300,5 +3306,112 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         );
         assert_eq!(fs::read(&image).unwrap(), v1_bytes);
         assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+    }
+
+    #[test]
+    fn enter_managed_refresh_caches_skips_unchanged_and_runs_async_on_change() {
+        const TEST: &str =
+            "recovery::tests::enter_managed_refresh_caches_skips_unchanged_and_runs_async_on_change";
+        if let Some(case) = std::env::var_os("OKILUM_TEST_CACHE_REFRESH_CASE") {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let (target, _) = crate::installation::paths(&home).unwrap();
+            let started = Instant::now();
+            let outcome = enter_managed(&home, &target, 2);
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(outcome, EnterManaged::Continue(None)),
+                "unexpected outcome for {case:?}"
+            );
+            if case == "changed" {
+                assert!(
+                    elapsed < Duration::from_millis(120),
+                    "enter_managed blocked synchronously on refresh_caches ({elapsed:?})"
+                );
+                let probe = PathBuf::from(std::env::var_os("OKILUM_FAKE_REFRESH_PROBE").unwrap());
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let text = fs::read_to_string(&probe).unwrap_or_default();
+                    if text.contains("desktop\n") && text.contains("icon\n") {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "background refresh_caches did not finish in time; probe={text:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            return;
+        }
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let fake_bin = sandbox.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        executable(
+            &fake_bin.join("update-desktop-database"),
+            b"#!/bin/sh\n[ -n \"${OKILUM_FAKE_REFRESH_SLEEP:-}\" ] && sleep \"$OKILUM_FAKE_REFRESH_SLEEP\"\nprintf 'desktop\\n' >> \"$OKILUM_FAKE_REFRESH_PROBE\"\n",
+        );
+        executable(
+            &fake_bin.join("gtk-update-icon-cache"),
+            b"#!/bin/sh\nprintf 'icon\\n' >> \"$OKILUM_FAKE_REFRESH_PROBE\"\n",
+        );
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+        );
+
+        let (target, _) = crate::installation::paths(&home).unwrap();
+        executable(&target, b"#!/bin/sh\nexit 0\n");
+        crate::installation::install(&home, &target, 2).unwrap();
+
+        // 1. Unchanged desktop entry & icon: enter_managed must not run cache refreshers.
+        let probe_unchanged = sandbox.path().join("probe-unchanged");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .env("OKILUM_TEST_CACHE_REFRESH_CASE", "unchanged")
+            .env("OKILUM_FAKE_REFRESH_PROBE", &probe_unchanged)
+            .env_remove("XDG_DATA_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "unchanged child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !probe_unchanged.exists(),
+            "refresh_caches ran despite unchanged desktop entry and icon: {:?}",
+            fs::read_to_string(&probe_unchanged).ok()
+        );
+
+        // 2. Changed desktop entry (simulating update): enter_managed must return
+        // without blocking and refresh caches on a background thread.
+        let (desktop, _) = crate::desktop::paths(&home).unwrap();
+        let mut content = fs::read_to_string(&desktop).unwrap();
+        content.push_str("# stale entry before update\n");
+        fs::write(&desktop, content).unwrap();
+
+        let probe_changed = sandbox.path().join("probe-changed");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--nocapture"])
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .env("OKILUM_TEST_CACHE_REFRESH_CASE", "changed")
+            .env("OKILUM_FAKE_REFRESH_SLEEP", "0.25")
+            .env("OKILUM_FAKE_REFRESH_PROBE", &probe_changed)
+            .env_remove("XDG_DATA_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "changed child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

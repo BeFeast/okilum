@@ -38,11 +38,11 @@ pub fn launcher(home: &Path) -> Result<PathBuf> {
         .join(LAUNCHER_NAME))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<bool> {
     if fs::read(path).is_ok_and(|current| current == bytes)
         && mode.is_none_or(|mode| fs::metadata(path).is_ok_and(|meta| meta.mode() & 0o7777 == mode))
     {
-        return Ok(());
+        return Ok(false);
     }
     let parent = path.parent().context("Missing desktop payload parent")?;
     fs::create_dir_all(parent)?;
@@ -55,7 +55,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    Ok(true)
 }
 
 // Exec quoting has two layers: desktop-entry string escaping and Exec quoting.
@@ -253,10 +253,25 @@ pub fn refresh_caches(home: &Path) {
     }
 }
 
+/// Spawn [`refresh_caches`] on a background thread so startup never blocks on
+/// `update-desktop-database` or `gtk-update-icon-cache`.
+pub fn refresh_caches_async(home: &Path) {
+    let home = home.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("appimage-cache-refresh".into())
+        .spawn(move || refresh_caches(&home));
+}
+
 /// Silent, idempotent refresh on every AppImage launch, including a moved image.
 /// Call off the UI thread; report errors without blocking ordinary startup.
 /// Passing an image does not grant update authority or change channel selection.
 pub fn install(home: &Path, image: &Path) -> Result<()> {
+    install_if_changed(home, image).map(|_| ())
+}
+
+/// Like [`install`], returning `true` when the desktop entry, icon, or legacy
+/// desktop payload actually changed and desktop/icon caches should be refreshed.
+pub fn install_if_changed(home: &Path, image: &Path) -> Result<bool> {
     ensure!(image.is_absolute(), "AppImage path must be absolute");
     let metadata = fs::symlink_metadata(image)?;
     ensure!(
@@ -271,8 +286,9 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
         let (desktop, _) = paths(home)?;
         if read_regular(&desktop)?.is_some_and(|text| has_marker(&text)) {
             remove(home)?;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     let (desktop, icon) = paths(home)?;
     let launch = launcher(home)?;
@@ -299,10 +315,11 @@ pub fn install(home: &Path, image: &Path) -> Result<()> {
     );
     let script = launcher_script(home, image)?;
     // Icon and launcher first, so a published entry can always exec its target.
-    atomic_write(&icon, ICON, None)?;
-    atomic_write(&launch, script.as_bytes(), Some(0o755))?;
-    atomic_write(&desktop, entry.as_bytes(), None)?;
-    retire_legacy(home)
+    let icon_changed = atomic_write(&icon, ICON, None)?;
+    let _launch_changed = atomic_write(&launch, script.as_bytes(), Some(0o755))?;
+    let desktop_changed = atomic_write(&desktop, entry.as_bytes(), None)?;
+    let legacy_changed = retire_legacy(home)?;
+    Ok(icon_changed || desktop_changed || legacy_changed)
 }
 
 /// Remove only this helper's payload, even when the original AppImage was moved.
@@ -312,7 +329,8 @@ pub fn remove(home: &Path) -> Result<()> {
     remove_owned(&desktop, has_marker)?;
     remove_owned(&icon, |bytes| bytes == ICON)?;
     remove_owned(&launcher(home)?, has_launcher_marker)?;
-    retire_legacy(home)
+    let _ = retire_legacy(home)?;
+    Ok(())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -431,46 +449,48 @@ fn remove_owned(path: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
 
 /// Drop a previous copy under `~/.local/share` only when it is still our
 /// regular file. Symlinks and foreign bytes stay where they are.
-fn retire_legacy(home: &Path) -> Result<()> {
+fn retire_legacy(home: &Path) -> Result<bool> {
     let active = crate::xdg::data_home(home);
     let legacy = crate::xdg::default_data_home(home);
     if active == legacy {
-        return Ok(());
+        return Ok(false);
     }
     let (desktop, icon) = paths(home)?;
-    remove_if_verified(
+    let desktop_removed = remove_if_verified(
         &legacy.join("applications/okilum-appimage.desktop"),
         &desktop,
         has_marker,
     )?;
-    remove_if_verified(
+    let icon_removed = remove_if_verified(
         &legacy.join("icons/hicolor/scalable/apps/okilum-appimage.svg"),
         &icon,
         |bytes| bytes == ICON,
     )?;
-    remove_if_verified(
+    let _launcher_removed = remove_if_verified(
         &legacy.join("okilum").join(LAUNCHER_NAME),
         &launcher(home)?,
         has_launcher_marker,
     )?;
-    Ok(())
+    Ok(desktop_removed || icon_removed)
 }
 
-fn remove_if_verified(path: &Path, active: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<()> {
+fn remove_if_verified(path: &Path, active: &Path, owned: impl Fn(&[u8]) -> bool) -> Result<bool> {
     // Equal filenames in the same directory may have different paths through
     // symlinked roots (or through a shared applications or icon directory).
     let active_parent = active.parent().context("Missing active payload parent")?;
     let legacy_parent = path.parent().context("Missing legacy payload parent")?;
     if let (Ok(active), Ok(legacy)) = (fs::metadata(active_parent), fs::metadata(legacy_parent)) {
         if (active.dev(), active.ino()) == (legacy.dev(), legacy.ino()) {
-            return Ok(());
+            return Ok(false);
         }
     }
     match read_regular(path)? {
-        Some(bytes) if owned(&bytes) => fs::remove_file(path)?,
-        _ => {}
+        Some(bytes) if owned(&bytes) => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        _ => Ok(false),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -893,5 +913,39 @@ for section, target, expected in cases:
             fs::read_to_string(&receipt).unwrap(),
             format!("{}\n--vault\nVault space\n", managed.display())
         );
+    }
+
+    #[test]
+    fn install_if_changed_detects_initial_write_repeat_and_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("Okilum.AppImage");
+        fs::write(&image, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "first install must report changed"
+        );
+        assert!(
+            !install_if_changed(home.path(), &image).unwrap(),
+            "unchanged repeat must report false"
+        );
+
+        let (desktop, icon) = paths(home.path()).unwrap();
+        fs::remove_file(&icon).unwrap();
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "restoring missing icon must report changed"
+        );
+        assert!(!install_if_changed(home.path(), &image).unwrap());
+
+        let mut content = fs::read_to_string(&desktop).unwrap();
+        content.push_str("# outdated entry\n");
+        fs::write(&desktop, content).unwrap();
+        assert!(
+            install_if_changed(home.path(), &image).unwrap(),
+            "updating desktop entry must report changed"
+        );
+        assert!(!install_if_changed(home.path(), &image).unwrap());
     }
 }

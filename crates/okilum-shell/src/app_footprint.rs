@@ -99,13 +99,13 @@ pub(crate) fn install_appimage_desktop() {
     };
     let _ = std::thread::Builder::new()
         .name("appimage-desktop".into())
-        .spawn(move || {
-            if let Err(error) = okilum_appimage::desktop::install(&home, &image) {
-                diagnostic_error!("AppImage desktop integration: {error:#}");
-                return;
-            }
-            okilum_appimage::desktop::refresh_caches(&home);
-        });
+        .spawn(
+            move || match okilum_appimage::desktop::install_if_changed(&home, &image) {
+                Ok(true) => okilum_appimage::desktop::refresh_caches(&home),
+                Ok(false) => {}
+                Err(error) => diagnostic_error!("AppImage desktop integration: {error:#}"),
+            },
+        );
 }
 
 #[cfg(target_os = "linux")]
