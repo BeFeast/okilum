@@ -29,6 +29,8 @@ secrecy = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Checks embedded data: images the way usvg decodes them (#3885); locked through usvg.
 data-url = "0.3"
+# Reference rendering for the pre-publication comparison (#3885); locked for the shell.
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "raster-images"] }
 # SVG to PDF (#3885): the parser resvg already locks for the shell crates. No
 # new crate: PDF operators are written with lopdf above.
 usvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }

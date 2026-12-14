@@ -49,6 +49,8 @@ pub enum SvgError {
     Unsupported(Vec<String>),
     /// Page larger than [`MAX_PAGE_SIDE`] points or empty.
     PageSize { width: f32, height: f32 },
+    /// The written PDF does not look like the SVG (see [`compare_rendering`]).
+    RenderMismatch(String),
 }
 
 impl std::fmt::Display for SvgError {
@@ -76,6 +78,9 @@ impl std::fmt::Display for SvgError {
                 f,
                 "The SVG is {width} × {height} units; a PDF page must be between 1 and {MAX_PAGE_SIDE} points per side."
             ),
+            Self::RenderMismatch(detail) => {
+                write!(f, "The PDF does not match the SVG rendering ({detail}).")
+            }
         }
     }
 }
@@ -176,6 +181,15 @@ pub fn svg_to_pdf(input: &[u8]) -> Result<SvgPdf, SvgError> {
     }
 
     let bytes = Writer::write(&tree, width, height, content)?;
+    // Whatever the cause (a precision corner, a writer bug), a PDF that does
+    // not look like the SVG is never returned.
+    #[cfg(test)]
+    let skip = SKIP_COMPARISON.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skip = false;
+    if !skip {
+        compare_rendering(&tree, content, PageSize { width, height }, &bytes)?;
+    }
     Ok(SvgPdf {
         bytes,
         page: PageSize { width, height },
@@ -778,6 +792,13 @@ fn scan_references(text: &str, nested: bool) -> Result<Scan, SvgError> {
                 unsupported.insert(reason.into());
             }
         }
+        for attribute in node.attributes() {
+            if GEOMETRY_ATTRIBUTES.contains(&attribute.name())
+                && numbers(attribute.value()).any(|n| n.abs() > MAX_COORDINATE)
+            {
+                unsupported.insert(COORDINATES_TOO_LARGE.into());
+            }
+        }
         if name == "switch" {
             unsupported.insert("switch elements".into());
         }
@@ -1246,8 +1267,8 @@ fn real(value: f32) -> Object {
 }
 
 /// lopdf stores PDF reals as f32, so a pattern matrix is rounded once here,
-/// after composing in f64. Its entries are page-space values (at most
-/// 14,400 pt), where f32 is within about 0.001 pt.
+/// after composing in f64. The rendering comparison before publication
+/// catches a gradient this moves visibly.
 fn matrix_array(t: M64) -> Object {
     Object::Array(t.0.map(|v| real(v as f32)).to_vec())
 }
@@ -1262,6 +1283,8 @@ struct Writer {
     resources: Dictionary,
     ext_gstates: Vec<(u32, u32)>,
     counter: usize,
+    /// Visible paths written so far (test seam index).
+    paths: usize,
     page: (f32, f32),
 }
 
@@ -1273,6 +1296,7 @@ impl Writer {
             resources: Dictionary::new(),
             ext_gstates: Vec::new(),
             counter: 0,
+            paths: 0,
             page: (width, height),
         };
         let resources_id = writer.document.new_object_id();
@@ -1422,11 +1446,22 @@ impl Writer {
         let ys = corners.map(|p| p.1);
         let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
         let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
-        // One unit of slack: lopdf stores the box in f32.
-        let bbox = [min(xs) - 1., min(ys) - 1., max(xs) + 1., max(ys) + 1.];
-        bbox.iter()
-            .all(|v| v.is_finite())
-            .then(|| bbox.map(|v| real(v as f32)).to_vec())
+        // Whole units outward plus one of slack, then rounded outward again
+        // to f32 (lopdf's real), so the box never cuts into its content.
+        let bbox = [
+            (min(xs) - 1.).floor(),
+            (min(ys) - 1.).floor(),
+            (max(xs) + 1.).ceil(),
+            (max(ys) + 1.).ceil(),
+        ];
+        bbox.iter().all(|v| v.is_finite()).then(|| {
+            vec![
+                real(f32_down(bbox[0])),
+                real(f32_down(bbox[1])),
+                real(f32_up(bbox[2])),
+                real(f32_up(bbox[3])),
+            ]
+        })
     }
 
     fn clip(&mut self, canvas: &mut Canvas, clip: &usvg::ClipPath) {
@@ -1470,6 +1505,13 @@ impl Writer {
         if !path.is_visible() {
             return;
         }
+        let index = self.paths;
+        self.paths += 1;
+        #[cfg(test)]
+        if DROP_PATH.with(std::cell::Cell::get) == Some(index) {
+            return;
+        }
+        let _ = index;
         match path.paint_order() {
             usvg::PaintOrder::FillAndStroke => {
                 self.fill(canvas, path);
@@ -1750,3 +1792,260 @@ impl std::fmt::Display for PaintOps {
 #[cfg(test)]
 #[path = "svg_tests.rs"]
 mod tests;
+
+fn f32_down(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value {
+        rounded.next_down()
+    } else {
+        rounded
+    }
+}
+
+fn f32_up(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) < value {
+        rounded.next_up()
+    } else {
+        rounded
+    }
+}
+
+/// Largest coordinate, length or transform operand accepted anywhere in the
+/// SVG, in user units. usvg composes transforms, nested viewports and paths
+/// in f32 (relative step 2^-24 ≈ 6e-8) before Okilum sees them, so an
+/// offset next to a value of 1e8 can vanish (a nested `<svg x="268435456">`
+/// swallows a 10-unit viewBox origin). At 1e5 the f32 step is under 0.01.
+const MAX_COORDINATE: f64 = 1e5;
+const COORDINATES_TOO_LARGE: &str =
+    "coordinates beyond ±100000 units, which cannot be converted precisely";
+
+const GEOMETRY_ATTRIBUTES: &[&str] = &[
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "fx",
+    "fy",
+    "fr",
+    "dx",
+    "dy",
+    "width",
+    "height",
+    "d",
+    "points",
+    "transform",
+    "gradientTransform",
+    "patternTransform",
+    "viewBox",
+    "stroke-width",
+    "stroke-dashoffset",
+    "stroke-dasharray",
+    "font-size",
+    "refX",
+    "refY",
+    "markerWidth",
+    "markerHeight",
+    "startOffset",
+    "textLength",
+];
+
+/// Every number in an attribute value (path data, lists, transforms).
+fn numbers(value: &str) -> impl Iterator<Item = f64> + '_ {
+    let bytes = value.as_bytes();
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < bytes.len() {
+            let start = at;
+            let mut end = at;
+            if matches!(bytes[end], b'+' | b'-') {
+                end += 1;
+            }
+            let digits_start = end;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'.' {
+                end += 1;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+            let mantissa = &value[digits_start..end];
+            if mantissa.is_empty() || mantissa == "." {
+                at = start + 1;
+                continue;
+            }
+            if end < bytes.len() && matches!(bytes[end], b'e' | b'E') {
+                let mut exponent = end + 1;
+                if exponent < bytes.len() && matches!(bytes[exponent], b'+' | b'-') {
+                    exponent += 1;
+                }
+                let digits = exponent;
+                while exponent < bytes.len() && bytes[exponent].is_ascii_digit() {
+                    exponent += 1;
+                }
+                if exponent > digits {
+                    end = exponent;
+                }
+            }
+            at = end;
+            if let Ok(number) = value[start..end].parse::<f64>() {
+                return Some(number);
+            }
+        }
+        None
+    })
+}
+
+/// Pixels per point of the comparison renders, and their longest side.
+const COMPARE_PX_PER_PT: f32 = 2.;
+const COMPARE_MAX_SIDE: f32 = 4096.;
+/// A pixel has ink when a channel is this far from white.
+const INK_LEVEL: u8 = 40;
+/// Neighbouring pixels closer than this belong to one flat area.
+const EDGE_LEVEL: u8 = 24;
+/// Pixels this close to an edge are anti-aliasing territory and not compared.
+const EDGE_MARGIN: usize = 2;
+/// Two renders disagree on a pixel when a channel differs by more than this.
+const MISMATCH_LEVEL: u8 = 64;
+/// Disagreeing pixels tolerated before the PDF is refused.
+const MISMATCH_LIMIT: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Leave out the visible path with this index when writing (test seam).
+    pub(super) static DROP_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Skip the rendering comparison (timing test only).
+    pub(super) static SKIP_COMPARISON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Render the usvg tree with resvg and the written PDF with PDFium at the
+/// same size, and refuse the PDF when either has ink in a flat area where
+/// the other shows something else: content missing from the PDF, or drawn
+/// where the SVG has none. Anti-aliased edges (pixels within
+/// [`EDGE_MARGIN`] of a colour change) are not compared.
+fn compare_rendering(
+    tree: &Tree,
+    content: M64,
+    page: PageSize,
+    pdf: &[u8],
+) -> Result<(), SvgError> {
+    let failed = |what: &str| {
+        SvgError::RenderMismatch(format!("{what} could not be rendered for comparison"))
+    };
+    let scale = COMPARE_PX_PER_PT.min(COMPARE_MAX_SIDE / page.width.max(page.height));
+    let px_width = ((page.width * scale).round() as u32).max(1);
+    let document = crate::PdfDocument::open(pdf.to_vec(), None).map_err(|_| failed("the PDF"))?;
+    let bitmap = document
+        .render_for_verification(0, px_width)
+        .ok_or_else(|| failed("the PDF"))?;
+    let (width, height) = (bitmap.width, bitmap.height);
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| failed("the SVG"))?;
+    let (sx, sy) = (
+        f64::from(width) / f64::from(page.width),
+        f64::from(height) / f64::from(page.height),
+    );
+    let [a, b, c, d, e, f] = M64([sx, 0., 0., sy, 0., 0.])
+        .pre_concat(content)
+        .0
+        .map(|v| v as f32);
+    resvg::render(
+        tree,
+        resvg::tiny_skia::Transform::from_row(a, b, c, d, e, f),
+        &mut pixmap.as_mut(),
+    );
+    // Premultiplied RGBA over a white page, as PDFium draws it.
+    let svg: Vec<[u8; 3]> = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [0, 1, 2].map(|i| (u16::from(p[i]) + 255 - u16::from(p[3])).min(255) as u8))
+        .collect();
+    let rendered: Vec<[u8; 3]> = bitmap
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| [p[2], p[1], p[0]])
+        .collect();
+    let (width, height) = (width as usize, height as usize);
+    let to_points = |(x, y): (usize, usize)| (x as f32 / sx as f32, y as f32 / sy as f32);
+    for (reference, other, what) in [(&svg, &rendered, "missing"), (&rendered, &svg, "extra")] {
+        let (count, near) = disagreement(reference, other, width, height);
+        if count > MISMATCH_LIMIT {
+            let (x, y) = to_points(near);
+            return Err(SvgError::RenderMismatch(format!(
+                "{count} px {what} near {x:.0}, {y:.0} pt"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn channel_distance(a: [u8; 3], b: [u8; 3]) -> u8 {
+    (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+}
+
+/// Pixels with ink in a flat area of `reference` that `other` draws
+/// differently, and the first such pixel.
+fn disagreement(
+    reference: &[[u8; 3]],
+    other: &[[u8; 3]],
+    width: usize,
+    height: usize,
+) -> (usize, (usize, usize)) {
+    // Edge pixels of the reference, widened by EDGE_MARGIN in both axes.
+    let mut edge = vec![false; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let here = reference[y * width + x];
+            let differs = |nx: usize, ny: usize| {
+                channel_distance(here, reference[ny * width + nx]) > EDGE_LEVEL
+            };
+            edge[y * width + x] = (x > 0 && differs(x - 1, y))
+                || (x + 1 < width && differs(x + 1, y))
+                || (y > 0 && differs(x, y - 1))
+                || (y + 1 < height && differs(x, y + 1));
+        }
+    }
+    let mut wide = vec![false; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let from = x.saturating_sub(EDGE_MARGIN);
+            let to = (x + EDGE_MARGIN).min(width - 1);
+            wide[y * width + x] = (from..=to).any(|nx| edge[y * width + nx]);
+        }
+    }
+    let mut count = 0;
+    let mut near = (0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            let from = y.saturating_sub(EDGE_MARGIN);
+            let to = (y + EDGE_MARGIN).min(height - 1);
+            if (from..=to).any(|ny| wide[ny * width + x]) {
+                continue;
+            }
+            let here = reference[y * width + x];
+            if channel_distance(here, [255; 3]) <= INK_LEVEL {
+                continue;
+            }
+            if channel_distance(here, other[y * width + x]) > MISMATCH_LEVEL {
+                if count == 0 {
+                    near = (x, y);
+                }
+                count += 1;
+            }
+        }
+    }
+    (count, near)
+}

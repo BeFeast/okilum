@@ -6505,6 +6505,7 @@ dependencies = [
  "lopdf",
  "okilum-safe-write",
  "pdfium-render",
+ "resvg 0.45.1",
  "rustix",
  "secrecy",
  "tempfile",

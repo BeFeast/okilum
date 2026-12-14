@@ -781,10 +781,10 @@ fn an_offset_view_box_in_a_huge_viewport_is_refused_not_cropped() {
       <rect x="20" width="5" height="100" fill="green"/>
     </svg>"#;
     match svg_to_pdf(svg.as_bytes()) {
-        Err(error) => assert_eq!(
-            error,
-            SvgError::Unsupported(vec![VIEWPORT_TOO_LARGE.to_owned()])
-        ),
+        Err(SvgError::Unsupported(list)) => {
+            assert!(list.contains(&VIEWPORT_TOO_LARGE.to_owned()), "{list:?}")
+        }
+        Err(error) => panic!("{error:?}"),
         Ok(pdf) => {
             let (_, pixel) = render(&pdf.bytes);
             assert_colour(pixel(2, 50), [0, 0, 255]);
@@ -834,11 +834,10 @@ fn view_boxes_f32_cannot_carry_are_refused_with_the_reason() {
             SCALE_TOO_EXTREME,
         ),
     ] {
-        assert_eq!(
-            svg_to_pdf(svg.as_bytes()).unwrap_err(),
-            SvgError::Unsupported(vec![reason.to_owned()]),
-            "{svg}"
-        );
+        let SvgError::Unsupported(list) = svg_to_pdf(svg.as_bytes()).unwrap_err() else {
+            panic!("{svg}");
+        };
+        assert!(list.contains(&reason.to_owned()), "{svg}: {list:?}");
     }
 }
 
@@ -852,5 +851,141 @@ fn use_is_checked_under_both_href_spellings() {
     assert_eq!(
         svg_to_pdf(svg.as_bytes()).unwrap_err(),
         SvgError::Unsupported(vec!["text reused with use elements".to_owned()])
+    );
+}
+
+/// Refused, or converted so that blue and green both show where expected.
+#[track_caller]
+fn refused_or_faithful(svg: &str, blue: (u32, u32), green: (u32, u32)) {
+    match svg_to_pdf(svg.as_bytes()) {
+        Err(SvgError::Unsupported(_) | SvgError::RenderMismatch(_)) => {}
+        Err(error) => panic!("{error:?}"),
+        Ok(pdf) => {
+            let (_, pixel) = render(&pdf.bytes);
+            assert_colour(pixel(blue.0, blue.1), [0, 0, 255]);
+            assert_colour(pixel(green.0, green.1), [0, 128, 0]);
+        }
+    }
+}
+
+#[test]
+fn a_nested_svg_far_away_keeps_or_refuses_its_offset_view_box() {
+    // The reviewer's r5 case (a): usvg composes x with the viewBox origin in
+    // f32 and loses the 10 units; the blue rectangle would leave the page.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+      <g transform="translate(-268435456 0)">
+        <svg x="268435456" width="100" height="100" viewBox="-10 0 100 100" overflow="visible">
+          <rect x="-10" width="5" height="100" fill="blue"/>
+          <rect x="20" width="5" height="100" fill="green"/>
+        </svg>
+      </g>
+    </svg>"#;
+    refused_or_faithful(svg, (2, 50), (32, 50));
+    let SvgError::Unsupported(list) = svg_to_pdf(svg.as_bytes()).unwrap_err() else {
+        panic!("expected a listed refusal");
+    };
+    assert_eq!(list, [COORDINATES_TOO_LARGE]);
+}
+
+#[test]
+fn a_far_transparency_group_keeps_or_refuses_its_strip() {
+    // The reviewer's r5 case (b): the form BBox rounded to f32 clipped the
+    // 3 pt blue strip at 96..99.
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="99" height="100" viewBox="0 0 99 100">
+      <rect width="5" height="100" fill="green"/>
+      <g transform="translate(100000000 0)" opacity="0.5">
+        <rect x="-99999904" width="8" height="100" fill="blue"/>
+      </g>
+    </svg>"#;
+    match svg_to_pdf(svg.as_bytes()) {
+        Err(SvgError::Unsupported(_) | SvgError::RenderMismatch(_)) => {}
+        Err(error) => panic!("{error:?}"),
+        Ok(pdf) => {
+            let (_, pixel) = render(&pdf.bytes);
+            assert_colour(pixel(97, 50), [127, 127, 255]);
+        }
+    }
+    // The same group near the origin converts, strip included.
+    let near = r#"<svg xmlns="http://www.w3.org/2000/svg" width="99" height="100" viewBox="0 0 99 100">
+      <rect width="5" height="100" fill="green"/>
+      <g transform="translate(90000 0)" opacity="0.5">
+        <rect x="-89904" width="8" height="100" fill="blue"/>
+      </g>
+    </svg>"#;
+    let pdf = svg_to_pdf(near.as_bytes()).unwrap();
+    let (_, pixel) = render(&pdf.bytes);
+    assert_colour(pixel(97, 50), [127, 127, 255]);
+    assert_colour(pixel(2, 50), [0, 128, 0]);
+}
+
+#[test]
+fn a_path_missing_from_the_pdf_is_caught_before_publication() {
+    // Control: the drawing passes the comparison. Path 1 is the circle
+    // (missing from the PDF); path 3 the white stroke, whose absence shows
+    // green where the SVG is white (extra ink in the PDF).
+    svg_to_pdf(DRAWING.as_bytes()).unwrap();
+    for (index, what) in [(1, "missing"), (3, "extra")] {
+        DROP_PATH.with(|drop| drop.set(Some(index)));
+        let result = svg_to_pdf(DRAWING.as_bytes());
+        DROP_PATH.with(|drop| drop.set(None));
+        let Err(SvgError::RenderMismatch(detail)) = result else {
+            panic!("path {index}: {result:?}");
+        };
+        assert!(detail.contains(what), "{detail}");
+        let message = SvgError::RenderMismatch(detail).to_string();
+        assert!(
+            message.starts_with("The PDF does not match the SVG rendering ("),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_comparison_flags_ink_on_either_side() {
+    const SIDE: usize = 20;
+    let white = vec![[255u8; 3]; SIDE * SIDE];
+    let mut square = white.clone();
+    for y in 5..15 {
+        for x in 5..15 {
+            square[y * SIDE + x] = [0, 0, 0];
+        }
+    }
+    // Missing from the other render: the flat centre of the square counts
+    // (its outer rows are anti-aliasing margin).
+    let (missing, near) = disagreement(&square, &white, SIDE, SIDE);
+    assert_eq!(missing, 16);
+    assert_eq!(near, (8, 8));
+    // Swapped: the square is extra ink compared with a blank reference,
+    // which has no ink to compare, so only the square side reports it.
+    assert_eq!(disagreement(&white, &square, SIDE, SIDE).0, 0);
+    // Identical renders never disagree.
+    assert_eq!(disagreement(&square, &square, SIDE, SIDE).0, 0);
+}
+
+#[test]
+#[ignore = "timing; run with --release --ignored --nocapture"]
+fn comparison_time_on_the_scenario_drawing() {
+    let svg = include_str!("../../../../acceptance/pdf-tool-svg-to-pdf.yaml");
+    let start = svg.find("<svg").unwrap();
+    let end = svg.find("</svg>").unwrap() + "</svg>".len();
+    let drawing: String = svg[start..end]
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n");
+    svg_to_pdf(drawing.as_bytes()).unwrap();
+    let time = |skip: bool| {
+        SKIP_COMPARISON.with(|flag| flag.set(skip));
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            svg_to_pdf(drawing.as_bytes()).unwrap();
+        }
+        SKIP_COMPARISON.with(|flag| flag.set(false));
+        started.elapsed() / 20
+    };
+    let without = time(true);
+    let with = time(false);
+    eprintln!(
+        "svg_to_pdf on the scenario drawing: {without:?} without, {with:?} with the comparison"
     );
 }
