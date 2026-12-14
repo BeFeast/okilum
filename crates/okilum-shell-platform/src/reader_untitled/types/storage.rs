@@ -267,7 +267,7 @@ impl BoundDraft {
 
 /// Before reopening an interrupted move, settle its metadata while both
 /// names are idle. A subsequent editor save can then replace the inode.
-pub(crate) fn recover_before_open(session: &Path, file: &Path) -> anyhow::Result<()> {
+pub fn recover_before_open(session: &Path, file: &Path) -> anyhow::Result<()> {
     let Some(folder) = file.parent() else {
         return Ok(());
     };

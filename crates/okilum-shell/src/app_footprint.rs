@@ -2125,7 +2125,7 @@ mod tests {
         // Reads the home folder only to suggest ~/Documents when a new untitled
         // file is saved (the user picks the folder) and to shorten paths to «~»
         // in Recent (#1528); drafts live under the state root.
-        ("crates/okilum-shell/src/reader_untitled.rs", 2),
+        ("crates/okilum-shell-platform/src/reader_untitled.rs", 2),
         ("crates/okilum-shell-brain/src/workspace_profile.rs", 2),
         ("crates/okilum-shell/src/workspace.rs", 1),
     ];

@@ -130,21 +130,7 @@ fn save_icon() -> Icon {
     )))
 }
 
-/// Reuse the guarded, native create-only writer: complete synced bytes, real
-/// directories and no destination replacement, including a raced symlink.
-pub(super) fn save_new_copy(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Missing destination folder"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("Missing destination filename"))?;
-    okilum_core::note_files::create_attachment_with_source(
-        parent,
-        Path::new(name),
-        contents.as_bytes(),
-    )
-}
+pub(super) use okilum_shell_platform::reader_untitled::save_new_copy;
 
 impl Reader {
     /// The deleted-note state for the note on screen, if any.
