@@ -27,6 +27,8 @@ pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdf
 secrecy = "0.10"
 # Bounded SVGZ inflation (#3885); already locked through usvg and lopdf.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Checks embedded data: images the way usvg decodes them (#3885); locked through usvg.
+data-url = "0.3"
 # SVG to PDF (#3885): the parser resvg already locks for the shell crates. No
 # new crate: PDF operators are written with lopdf above.
 usvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }

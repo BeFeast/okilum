@@ -478,3 +478,167 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[test]
+fn root_attribute_selectors_still_match_and_the_view_box_still_sets_the_page() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 100 50">
+        <style>svg[width="200"] rect { fill: #0000ff }</style>
+        <rect x="50" y="0" width="50" height="50"/></svg>"##;
+    let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+    assert_eq!(
+        pdf.page,
+        PageSize {
+            width: 100.,
+            height: 50.
+        }
+    );
+    let (_, pixel) = render(&pdf.bytes);
+    // Blue, not the default black: the root kept the width the selector tests.
+    assert_colour(pixel(75, 25), [0, 0, 255]);
+    assert_colour(pixel(25, 25), [255, 255, 255]);
+}
+
+#[test]
+fn a_view_box_with_another_aspect_than_the_viewport_still_fills_the_page() {
+    for aspect in [
+        "",
+        r#"preserveAspectRatio="xMinYMax slice""#,
+        r#"preserveAspectRatio="none""#,
+    ] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="10 0 100 50" {aspect}>
+            <rect x="60" y="0" width="50" height="50" fill="#0000ff"/></svg>"##
+        );
+        let pdf = svg_to_pdf(svg.as_bytes()).unwrap();
+        assert_eq!(
+            pdf.page,
+            PageSize {
+                width: 100.,
+                height: 50.
+            },
+            "{aspect}"
+        );
+        let (_, pixel) = render(&pdf.bytes);
+        assert_colour(pixel(75, 25), [0, 0, 255]);
+        assert_colour(pixel(25, 25), [255, 255, 255]);
+        assert_colour(pixel(99, 1), [0, 0, 255]);
+    }
+}
+
+fn system_fonts_present() -> bool {
+    let mut fonts = usvg::fontdb::Database::new();
+    fonts.load_system_fonts();
+    !fonts.is_empty()
+}
+
+fn nested(inner: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+          <image width="200" height="100" href="data:image/svg+xml;base64,{}"/></svg>"#,
+        base64(inner.as_bytes())
+    )
+}
+
+#[test]
+fn text_inside_an_embedded_svg_gets_fonts_or_is_refused() {
+    let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="80" font-size="80">Hi</text></svg>"#;
+    let result = svg_to_pdf(nested(inner).as_bytes());
+    if system_fonts_present() {
+        // The outer file has no <text>; fonts must still be loaded for this one.
+        let pdf = result.unwrap();
+        let readback = assert_readable_everywhere(&pdf.bytes);
+        assert!(
+            readback.pdfium_ink[0] > 0 && readback.hayro_ink[0] > 0,
+            "the nested text was not drawn"
+        );
+        let (_, pixel) = render(&pdf.bytes);
+        let dark = (0..200)
+            .flat_map(|x| (0..100).map(move |y| (x, y)))
+            .filter(|&(x, y)| pixel(x, y).iter().all(|c| *c < 80))
+            .count();
+        assert!(dark > 300, "{dark} dark pixels");
+    } else {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("text could not be rendered: no font for"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn text_without_a_font_for_its_characters_is_refused_outer_and_nested() {
+    // U+0378 is unassigned: no font has a glyph for it.
+    let text = r#"<text x="10" y="80" font-size="40">A&#x378;</text>"#;
+    let outer =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">{text}</svg>"#);
+    let inner =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">{text}</svg>"#);
+    for svg in [outer, nested(&inner)] {
+        let error = svg_to_pdf(svg.as_bytes()).unwrap_err();
+        let SvgError::Unsupported(list) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert!(
+            list[0].starts_with("text could not be rendered: no font for \""),
+            "{list:?}"
+        );
+        assert!(list[0].contains('\u{378}'), "{list:?}");
+        if system_fonts_present() {
+            assert!(!list[0].contains('A'), "{list:?}");
+        }
+    }
+}
+
+#[test]
+fn embedded_images_that_cannot_be_used_stop_the_conversion() {
+    let image = |href: &str| {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+              <rect width="10" height="10" fill="#00ff00"/>
+              <image width="10" height="10" href="{href}"/></svg>"##
+        )
+    };
+    for (href, listed) in [
+        ("data:image/bmp;base64,Qk0=", UNSUPPORTED_FORMATS),
+        ("data:application/pdf;base64,JVBERi0=", UNSUPPORTED_FORMATS),
+        ("data:image/png;base64,***", UNREADABLE_IMAGES),
+        ("data:,hello", "unreadable embedded SVG images"),
+    ] {
+        assert_eq!(
+            svg_to_pdf(image(href).as_bytes()).unwrap_err(),
+            SvgError::Unsupported(vec![listed.to_owned()]),
+            "{href}"
+        );
+    }
+    let gif = image("data:image/gif;base64,R0lGODlhAQABAAAAACw=");
+    assert_eq!(
+        svg_to_pdf(gif.as_bytes()).unwrap_err(),
+        SvgError::Unsupported(vec!["GIF images".to_owned()])
+    );
+}
+
+#[test]
+fn text_dropped_for_lack_of_any_font_is_detected() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">
+        <defs><text id="unused">Defs</text></defs>
+        <text x="1" y="1" display="none">Hidden</text>
+        <text x="1" y="1">   </text>
+        <text x="10" y="80">Hello <tspan>world</tspan></text></svg>"#;
+    let count = count_text(&parse_xml(svg).unwrap());
+    assert_eq!(count.elements, 1);
+    assert_eq!(count.sample, "Hello world");
+    // An empty font database makes usvg leave the text out entirely…
+    let empty = Tree::from_str(svg, &usvg::Options::default()).unwrap();
+    assert_eq!(text_nodes(empty.root()), 0);
+    // …while the conversion's own fonts keep it (control).
+    let options = usvg::Options {
+        fontdb: Arc::new(system_fonts()),
+        ..Default::default()
+    };
+    let with_fonts = Tree::from_str(svg, &options).unwrap();
+    if !with_fonts.fontdb().is_empty() {
+        assert_eq!(text_nodes(with_fonts.root()), 1);
+    }
+}
