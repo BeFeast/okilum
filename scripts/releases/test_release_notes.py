@@ -539,15 +539,23 @@ class PublicationSidecar(unittest.TestCase):
                 client.call.side_effect = api
                 # Missing range/API evidence fails visibly BEFORE the unchanged
                 # publishers or any sidecar write, for all three platforms.
+                fail_commands = []
+                def git_only(command, **kwargs):
+                    if command[:2] == ['git', 'merge-base']:
+                        return subprocess.CompletedProcess(command, 0, '', '')
+                    fail_commands.append(command)
+                    return subprocess.CompletedProcess(command, 0, '', '')
                 with patch.object(publication, 'R2', return_value=store), \
-                        patch.object(publication.subprocess, 'run') as launch, \
+                        patch.object(publication.subprocess, 'run', side_effect=git_only), \
                         patch.object(notes, 'merged_items', side_effect=RuntimeError('incomplete notes evidence')):
                     with self.assertRaisesRegex(RuntimeError, 'incomplete notes evidence'):
                         publication.publish(client, platform, 12)
-                    launch.assert_not_called()
+                    self.assertEqual(fail_commands, [])
                     self.assertEqual(store.writes, [])
                 commands = []
                 def publish(command, **kwargs):
+                    if command[:2] == ['git', 'merge-base']:
+                        return subprocess.CompletedProcess(command, 0, '', '')
                     env = kwargs['env']
                     commands.append(command)
                     self.assertEqual(env['GITHUB_SHA'], SOURCE)

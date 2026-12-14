@@ -220,7 +220,7 @@ class ExplicitSourcePublication(unittest.TestCase):
         with patch.object(publication, 'R2') as store, \
                 patch.object(publication.subprocess, 'run', side_effect=run_command):
             # By default the beta feed already holds a newer build than this run.
-            store.return_value.call.return_value = json.dumps({'build': feed}).encode()
+            store.return_value.call.return_value = json.dumps({'build': feed, 'source': 'c' * 40}).encode()
             publication.publish(api, 'linux', 12)
         return launches
 
