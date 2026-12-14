@@ -29,6 +29,7 @@ pub enum ToolId {
     CreateFromImages,
     ExportPng,
     Compress,
+    CompressScan,
 }
 
 impl ToolId {
@@ -49,6 +50,7 @@ impl ToolId {
             Self::FillForms => "Fill Forms",
             Self::CreateFromImages => "Create from Images",
             Self::Compress => "Compress PDF",
+            Self::CompressScan => "Compress scan (lossy)",
         }
     }
 
@@ -59,7 +61,7 @@ impl ToolId {
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
             Self::CreateFromImages => "Create",
-            Self::Compress => "Compress",
+            Self::Compress | Self::CompressScan => "Compress",
         }
     }
 
@@ -78,6 +80,9 @@ impl ToolId {
             Self::Compress => {
                 "Losslessly compress streams into a smaller sibling copy without altering structure."
             }
+            Self::CompressScan => {
+                "Downsample opaque scan images to ~150 dpi and re-encode as JPEG (quality 75)."
+            }
         }
     }
 
@@ -90,6 +95,7 @@ impl ToolId {
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
             Self::Compress => "Compress Copy",
+            Self::CompressScan => "Compress Scan (Lossy)",
         }
     }
 
@@ -108,7 +114,7 @@ impl ToolId {
             }
             Self::PageOps => preview_pdf_target(source, "merged"),
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
-            Self::Compress => preview_pdf_target(source, "compressed"),
+            Self::Compress | Self::CompressScan => preview_pdf_target(source, "compressed"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
             Self::CreateFromImages => {
                 let target = create::output_target();
@@ -315,6 +321,7 @@ pub fn run_tool(
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
         ToolId::Compress => compress::run(input, progress, cancel),
+        ToolId::CompressScan => compress::run_scan(input, progress, cancel),
     }
 }
 

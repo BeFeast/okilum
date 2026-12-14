@@ -1,6 +1,7 @@
 use super::{Progress, ToolError, ToolInput, ToolOutcome};
 use okilum_pdf::ops::compress::{
-    save_compressed_copy_with_cancel, CompressError, CompressOutcome, MAX_COMPRESS_BYTES,
+    save_compressed_copy_with_cancel, save_scan_compressed_copy_with_cancel, CompressError,
+    CompressOutcome, ScanCompressOutcome, MAX_COMPRESS_BYTES,
 };
 use std::io::Read;
 use std::path::Path;
@@ -12,6 +13,14 @@ pub(super) fn run(
     cancel: &AtomicBool,
 ) -> Result<ToolOutcome, ToolError> {
     run_with_limit(input, MAX_COMPRESS_BYTES, progress, cancel)
+}
+
+pub(super) fn run_scan(
+    input: ToolInput,
+    progress: &Progress<'_>,
+    cancel: &AtomicBool,
+) -> Result<ToolOutcome, ToolError> {
+    run_scan_with_limit(input, MAX_COMPRESS_BYTES, progress, cancel)
 }
 
 fn read_pdf_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ToolError> {
@@ -86,6 +95,67 @@ fn run_with_limit(
         CompressOutcome::NoSavings {
             original_bytes,
             candidate_bytes,
+        } => {
+            progress(2, 2, "Already optimized".into());
+            Ok(ToolOutcome::CompressNoSavings {
+                original_bytes,
+                candidate_bytes,
+            })
+        }
+    }
+}
+
+fn run_scan_with_limit(
+    input: ToolInput,
+    max_bytes: u64,
+    progress: &Progress<'_>,
+    cancel: &AtomicBool,
+) -> Result<ToolOutcome, ToolError> {
+    let source = input.source_path.ok_or(ToolError::NoDocument)?;
+    progress(0, 2, "Reading PDF…".into());
+    let bytes = read_pdf_bounded(&source, max_bytes)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ToolError::Cancelled);
+    }
+    progress(1, 2, "Compressing scan images…".into());
+    let outcome = save_scan_compressed_copy_with_cancel(&source, &bytes, cancel).map_err(
+        |error| match error {
+            CompressError::Cancelled => ToolError::Cancelled,
+            other => ToolError::Compress(other),
+        },
+    )?;
+    match outcome {
+        ScanCompressOutcome::Compressed {
+            published,
+            original_bytes,
+            compressed_bytes,
+            images,
+        } => {
+            progress(2, 2, "Compressed scan copy verified".into());
+            let saved_pct = (original_bytes.saturating_sub(compressed_bytes) * 100)
+                .checked_div(original_bytes)
+                .unwrap_or(0);
+            let image_note = if images.unchanged_images > 0 {
+                format!(
+                    " · {} recompressed, {} unchanged",
+                    images.recompressed_images, images.unchanged_images
+                )
+            } else {
+                format!(" · {} images recompressed", images.recompressed_images)
+            };
+            Ok(ToolOutcome::PdfWritten {
+                published,
+                summary: format!(
+                    "Compressed copy saved ({} → {}, -{saved_pct}%){image_note}",
+                    format_bytes(original_bytes),
+                    format_bytes(compressed_bytes)
+                ),
+            })
+        }
+        ScanCompressOutcome::NoSavings {
+            original_bytes,
+            candidate_bytes,
+            ..
         } => {
             progress(2, 2, "Already optimized".into());
             Ok(ToolOutcome::CompressNoSavings {
@@ -178,6 +248,44 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn compress_scan_tool_reports_no_savings_on_plain_pdf_and_honours_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("Plain.pdf");
+        let original = okilum_pdf::fixture::pdf(&[(612.0, 792.0, [1.0, 1.0, 1.0])]);
+        std::fs::write(&source, &original).unwrap();
+
+        let input = ToolInput {
+            tool: ToolId::CompressScan,
+            source_path: Some(source.clone()),
+            all_paths: vec![],
+            page_options: Default::default(),
+            password: None,
+            form: Default::default(),
+            create: Default::default(),
+            write_images_to_folder: false,
+        };
+        let outcome = run_tool(input, &|_, _, _| {}, &AtomicBool::new(false)).unwrap();
+        assert!(matches!(outcome, ToolOutcome::CompressNoSavings { .. }));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+
+        let cancelled = ToolInput {
+            tool: ToolId::CompressScan,
+            source_path: Some(source.clone()),
+            all_paths: vec![],
+            page_options: Default::default(),
+            password: None,
+            form: Default::default(),
+            create: Default::default(),
+            write_images_to_folder: false,
+        };
+        let err = run_tool(cancelled, &|_, _, _| {}, &AtomicBool::new(true)).unwrap_err();
+        assert!(matches!(err, ToolError::Cancelled));
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
     }
 
     #[test]

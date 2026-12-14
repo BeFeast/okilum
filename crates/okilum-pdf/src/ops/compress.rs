@@ -17,7 +17,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Maximum input PDF size accepted for in-memory lossless compression (64 MiB).
+pub use super::compress_scan::{
+    save_scan_compressed_copy_with_cancel, ScanCompressOutcome, ScanImageReport, SCAN_JPEG_QUALITY,
+    SCAN_TARGET_DPI,
+};
+
+/// Maximum input PDF size accepted for in-memory PDF compression (64 MiB).
 ///
 /// Intermediate representations (`lopdf::Document`, source `PdfDocument`) are
 /// dropped sequentially before staging and readback verification. Peak memory
@@ -101,12 +106,15 @@ pub fn save_compressed_copy_with_cancel(
     save_compressed_copy_with_limit(source_path, bytes, MAX_COMPRESS_BYTES, cancel)
 }
 
-fn save_compressed_copy_with_limit(
-    source_path: &Path,
+/// Run the full lossless-compression source preflight on `bytes`:
+/// size cap, raw single-classic-xref pre-scan, strict `lopdf` load,
+/// structural refusals, byte-coverage + global 1:1 header/endobj check,
+/// reachable-object check, and signature scan.
+pub(super) fn preflight_document(
     bytes: &[u8],
     max_bytes: u64,
     cancel: &AtomicBool,
-) -> Result<CompressOutcome, CompressError> {
+) -> Result<(Document, BTreeSet<ObjectId>), CompressError> {
     if cancel.load(Ordering::Acquire) {
         return Err(CompressError::Cancelled);
     }
@@ -131,63 +139,76 @@ fn save_compressed_copy_with_limit(
     //    classic xref section, no recovery, no ObjStm/XRef, full byte coverage
     //    of every object from header to xref), then inspect signatures on the
     //    validated document.
-    let (proposed, graph_baseline) = {
-        let strict_options = LoadOptions {
-            strict: true,
-            ..Default::default()
-        };
-        let mut lopdf_doc = match Document::load_mem_with_options(bytes, strict_options) {
-            Ok(doc) => doc,
-            Err(error) => {
-                if matches!(
-                    PdfDocument::open(bytes.to_vec(), None),
-                    Err(OpenError::NeedsPassword)
-                ) {
-                    return Err(CompressError::Encrypted);
-                }
-                return Err(CompressError::DamagedStructure(format!(
-                    "strict PDF parse failed: {error}"
-                )));
+    let strict_options = LoadOptions {
+        strict: true,
+        ..Default::default()
+    };
+    let lopdf_doc = match Document::load_mem_with_options(bytes, strict_options) {
+        Ok(doc) => doc,
+        Err(error) => {
+            if matches!(
+                PdfDocument::open(bytes.to_vec(), None),
+                Err(OpenError::NeedsPassword)
+            ) {
+                return Err(CompressError::Encrypted);
             }
-        };
-        if lopdf_doc.was_encrypted() || lopdf_doc.trailer.has(b"Encrypt") {
-            return Err(CompressError::Encrypted);
-        }
-        if lopdf_doc.xref_recovery.is_some() {
-            return Err(CompressError::DamagedStructure(
-                "xref table required recovery".into(),
-            ));
-        }
-        if lopdf_doc.xref_section_count > 1 || lopdf_doc.trailer.has(b"Prev") {
-            return Err(CompressError::HasRevisionHistory);
-        }
-        if lopdf_doc.xref_section_count != 1 {
             return Err(CompressError::DamagedStructure(format!(
-                "unexpected xref section count ({})",
-                lopdf_doc.xref_section_count
+                "strict PDF parse failed: {error}"
             )));
         }
-        if lopdf_doc.trailer.has(b"XRefStm") {
-            return Err(CompressError::UnsupportedXref);
-        }
-        if lopdf_doc.objects.values().any(is_xref_or_objstm) {
-            return Err(CompressError::UnsupportedXref);
-        }
+    };
+    if lopdf_doc.was_encrypted() || lopdf_doc.trailer.has(b"Encrypt") {
+        return Err(CompressError::Encrypted);
+    }
+    if lopdf_doc.xref_recovery.is_some() {
+        return Err(CompressError::DamagedStructure(
+            "xref table required recovery".into(),
+        ));
+    }
+    if lopdf_doc.xref_section_count > 1 || lopdf_doc.trailer.has(b"Prev") {
+        return Err(CompressError::HasRevisionHistory);
+    }
+    if lopdf_doc.xref_section_count != 1 {
+        return Err(CompressError::DamagedStructure(format!(
+            "unexpected xref section count ({})",
+            lopdf_doc.xref_section_count
+        )));
+    }
+    if lopdf_doc.trailer.has(b"XRefStm") {
+        return Err(CompressError::UnsupportedXref);
+    }
+    if lopdf_doc.objects.values().any(is_xref_or_objstm) {
+        return Err(CompressError::UnsupportedXref);
+    }
 
-        verify_xref_byte_coverage(bytes, &lopdf_doc)?;
-        let reachable = collect_reachable_objects(&lopdf_doc)?;
+    verify_xref_byte_coverage(bytes, &lopdf_doc)?;
+    let reachable = collect_reachable_objects(&lopdf_doc)?;
 
-        // 3. Inspect signatures directly on the strictly validated document.
-        match scan_document_signatures(&lopdf_doc) {
-            SignatureScan::Clean => {}
-            SignatureScan::Signed(_) => return Err(CompressError::Signed),
-            SignatureScan::Uncertain(reason) => {
-                if reason.contains("encrypted") {
-                    return Err(CompressError::Encrypted);
-                }
-                return Err(CompressError::Unreadable(reason));
+    // 3. Inspect signatures directly on the strictly validated document.
+    match scan_document_signatures(&lopdf_doc) {
+        SignatureScan::Clean => {}
+        SignatureScan::Signed(_) => return Err(CompressError::Signed),
+        SignatureScan::Uncertain(reason) => {
+            if reason.contains("encrypted") {
+                return Err(CompressError::Encrypted);
             }
+            return Err(CompressError::Unreadable(reason));
         }
+    }
+
+    Ok((lopdf_doc, reachable))
+}
+
+fn save_compressed_copy_with_limit(
+    source_path: &Path,
+    bytes: &[u8],
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<CompressOutcome, CompressError> {
+    let original_bytes = bytes.len() as u64;
+
+    let (proposed, graph_baseline) = {
+        let (mut lopdf_doc, reachable) = preflight_document(bytes, max_bytes, cancel)?;
 
         // 4. Losslessly compress uncompressed streams using FlateDecode, keeping any
         //    stream unchanged if compression does not make it smaller.
@@ -239,6 +260,7 @@ fn save_compressed_copy_with_limit(
             reachable,
             &compressed_stream_ids,
             &original_uncompressed_hashes,
+            &BTreeMap::new(),
         );
 
         let mut proposed = Vec::with_capacity(bytes.len());
@@ -1171,12 +1193,29 @@ fn enqueue_references(object: &Object, queue: &mut VecDeque<ObjectId>) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecompressedImageMeta {
+    pub(super) original_width: u32,
+    pub(super) original_height: u32,
+    pub(super) new_width: u32,
+    pub(super) new_height: u32,
+    pub(super) raw_hash: [u8; 32],
+}
+
 #[derive(Debug, PartialEq, Eq)]
-enum ObjectDigest {
+pub(super) enum ObjectDigest {
     Value([u8; 32]),
     CompressedStream {
         dict_hash: [u8; 32],
         decoded_hash: [u8; 32],
+    },
+    RecompressedImage {
+        dict_hash: [u8; 32],
+        original_width: u32,
+        original_height: u32,
+        new_width: u32,
+        new_height: u32,
+        raw_hash: [u8; 32],
     },
     UnchangedStream {
         dict_hash: [u8; 32],
@@ -1184,7 +1223,7 @@ enum ObjectDigest {
     },
 }
 
-struct ObjectGraphBaseline {
+pub(super) struct ObjectGraphBaseline {
     trailer_hash: [u8; 32],
     reachable: BTreeSet<ObjectId>,
     objects: BTreeMap<ObjectId, ObjectDigest>,
@@ -1219,11 +1258,12 @@ fn is_xref_or_objstm(object: &Object) -> bool {
     )
 }
 
-fn build_object_graph_baseline(
+pub(super) fn build_object_graph_baseline(
     doc: &Document,
     reachable: BTreeSet<ObjectId>,
     compressed_stream_ids: &BTreeSet<ObjectId>,
     original_uncompressed_hashes: &BTreeMap<ObjectId, [u8; 32]>,
+    recompressed_images: &BTreeMap<ObjectId, RecompressedImageMeta>,
 ) -> ObjectGraphBaseline {
     let mut objects = BTreeMap::new();
     for (&id, object) in &doc.objects {
@@ -1232,7 +1272,16 @@ fn build_object_graph_baseline(
         }
         let digest = match object {
             Object::Stream(stream) => {
-                if compressed_stream_ids.contains(&id) {
+                if let Some(meta) = recompressed_images.get(&id) {
+                    ObjectDigest::RecompressedImage {
+                        dict_hash: hash_recompressed_image_dict(&stream.dict),
+                        original_width: meta.original_width,
+                        original_height: meta.original_height,
+                        new_width: meta.new_width,
+                        new_height: meta.new_height,
+                        raw_hash: meta.raw_hash,
+                    }
+                } else if compressed_stream_ids.contains(&id) {
                     ObjectDigest::CompressedStream {
                         dict_hash: hash_dict(&stream.dict, true),
                         decoded_hash: original_uncompressed_hashes[&id],
@@ -1255,7 +1304,7 @@ fn build_object_graph_baseline(
     }
 }
 
-fn verify_object_graph_baseline(
+pub(super) fn verify_object_graph_baseline(
     reopened: &Document,
     baseline: &ObjectGraphBaseline,
 ) -> Result<(), String> {
@@ -1316,6 +1365,68 @@ fn verify_object_graph_baseline(
                 }
             }
             (
+                ObjectDigest::RecompressedImage {
+                    dict_hash,
+                    original_width,
+                    original_height,
+                    new_width,
+                    new_height,
+                    raw_hash,
+                },
+                Object::Stream(stream),
+            ) => {
+                if hash_recompressed_image_dict(&stream.dict) != *dict_hash {
+                    return Err(format!(
+                        "recompressed image {} {} dictionary changed unexpectedly",
+                        id.0, id.1
+                    ));
+                }
+                if !matches!(
+                    stream.dict.get(b"Filter"),
+                    Ok(Object::Name(name)) if name == b"DCTDecode"
+                ) {
+                    return Err(format!(
+                        "recompressed image {} {} does not use DCTDecode",
+                        id.0, id.1
+                    ));
+                }
+                let got_width = stream
+                    .dict
+                    .get(b"Width")
+                    .ok()
+                    .and_then(|o| o.as_i64().ok())
+                    .and_then(|v| u32::try_from(v).ok());
+                let got_height = stream
+                    .dict
+                    .get(b"Height")
+                    .ok()
+                    .and_then(|o| o.as_i64().ok())
+                    .and_then(|v| u32::try_from(v).ok());
+                if got_width != Some(*new_width) || got_height != Some(*new_height) {
+                    return Err(format!(
+                        "recompressed image {} {} dimensions {:?}x{:?} != expected {}x{}",
+                        id.0, id.1, got_width, got_height, new_width, new_height
+                    ));
+                }
+                if !super::compress_scan::aspect_ratios_match(
+                    *original_width,
+                    *original_height,
+                    *new_width,
+                    *new_height,
+                ) {
+                    return Err(format!(
+                        "recompressed image {} {} aspect ratio drifted ({}x{} -> {}x{})",
+                        id.0, id.1, original_width, original_height, new_width, new_height
+                    ));
+                }
+                if sha256_bytes(&stream.content) != *raw_hash {
+                    return Err(format!(
+                        "recompressed image {} {} stream bytes changed",
+                        id.0, id.1
+                    ));
+                }
+            }
+            (
                 ObjectDigest::UnchangedStream {
                     dict_hash,
                     raw_hash,
@@ -1343,6 +1454,16 @@ fn verify_object_graph_baseline(
     Ok(())
 }
 
+fn hash_recompressed_image_dict(dict: &Dictionary) -> [u8; 32] {
+    let mut buf = Vec::new();
+    encode_dict_excluding(
+        dict,
+        &[b"Length", b"Filter", b"DecodeParms", b"Width", b"Height"],
+        &mut buf,
+    );
+    sha256_bytes(&buf)
+}
+
 fn hash_dict(dict: &Dictionary, ignore_compression_keys: bool) -> [u8; 32] {
     let mut buf = Vec::new();
     encode_dict(dict, ignore_compression_keys, &mut buf);
@@ -1356,16 +1477,18 @@ fn hash_object(object: &Object) -> [u8; 32] {
 }
 
 fn encode_dict(dict: &Dictionary, ignore_compression_keys: bool, out: &mut Vec<u8>) {
+    if ignore_compression_keys {
+        encode_dict_excluding(dict, &[b"Length", b"Filter"], out);
+    } else {
+        encode_dict_excluding(dict, &[b"Length"], out);
+    }
+}
+
+fn encode_dict_excluding(dict: &Dictionary, excluded: &[&[u8]], out: &mut Vec<u8>) {
     out.push(b'D');
     let mut entries: Vec<(&[u8], &Object)> = dict
         .iter()
-        .filter(|(key, _)| {
-            if ignore_compression_keys {
-                key.as_slice() != b"Length" && key.as_slice() != b"Filter"
-            } else {
-                key.as_slice() != b"Length"
-            }
-        })
+        .filter(|(key, _)| !excluded.contains(&key.as_slice()))
         .map(|(k, v)| (k.as_slice(), v))
         .collect();
     entries.sort_by_key(|(a, _)| *a);
@@ -1425,7 +1548,7 @@ fn encode_object(object: &Object, out: &mut Vec<u8>) {
 }
 
 /// Pure-Rust SHA-256 (FIPS 180-4) without adding any new crate dependency.
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(super) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -2353,8 +2476,13 @@ mod tests {
         );
 
         let reachable = collect_reachable_objects(&doc).unwrap();
-        let baseline =
-            build_object_graph_baseline(&doc, reachable, &BTreeSet::new(), &BTreeMap::new());
+        let baseline = build_object_graph_baseline(
+            &doc,
+            reachable,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         assert!(verify_object_graph_baseline(&doc, &baseline).is_ok());
 
         // Mutate a direct trailer value (/ID) while every indirect object stays byte-identical.

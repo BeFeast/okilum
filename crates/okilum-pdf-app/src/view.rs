@@ -1558,14 +1558,19 @@ impl PdfAppView {
                             .id("tool-tab-compress")
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if tool == ToolId::Compress {
-                                rgb(0x2563eb)
-                            } else {
-                                rgb(0x57606a)
-                            })
+                            .text_color(
+                                if matches!(tool, ToolId::Compress | ToolId::CompressScan) {
+                                    rgb(0x2563eb)
+                                } else {
+                                    rgb(0x57606a)
+                                },
+                            )
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.selected_tool != ToolId::Compress {
+                                if !matches!(
+                                    this.selected_tool,
+                                    ToolId::Compress | ToolId::CompressScan
+                                ) {
                                     this.owner_password_entry.clear();
                                     this.replace_original = false;
                                 }
@@ -1601,6 +1606,24 @@ impl PdfAppView {
 
         if tool == ToolId::PageOps {
             panel = panel.child(self.render_page_controls(active_doc, window, cx));
+        }
+
+        if tool == ToolId::CompressScan {
+            panel = panel.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(0xfff8c5))
+                    .border_1()
+                    .border_color(rgb(0xd4a72c))
+                    .text_xs()
+                    .text_color(rgb(0x1f2328))
+                    .child(format!(
+                        "Tradeoff: image quality is reduced (JPEG quality {}, ~{} dpi). Searchable text, page sizes, and layout are kept.",
+                        okilum_pdf::ops::compress::SCAN_JPEG_QUALITY,
+                        okilum_pdf::ops::compress::SCAN_TARGET_DPI as u32,
+                    )),
+            );
         }
 
         // Output preview line (always visible before running).
@@ -1768,12 +1791,14 @@ impl PdfAppView {
                 }),
         );
 
-        let other_image_tool = match tool {
+        let other_tool = match tool {
             ToolId::ExtractImages => Some(ToolId::ExportPng),
             ToolId::ExportPng => Some(ToolId::ExtractImages),
+            ToolId::Compress => Some(ToolId::CompressScan),
+            ToolId::CompressScan => Some(ToolId::Compress),
             _ => None,
         };
-        if let Some(other) = other_image_tool {
+        if let Some(other) = other_tool {
             panel = panel.child(
                 div()
                     .id("other-image-tool")
