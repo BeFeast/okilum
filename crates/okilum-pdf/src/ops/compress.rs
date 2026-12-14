@@ -129,16 +129,53 @@ pub(super) fn preflight_document(
 
     // 1. Fail-safe raw-byte pre-scan BEFORE calling lopdf (early refusal;
     //    strict lopdf + byte-coverage checks below are authoritative).
+    //    Standalone `%%EOF` / `startxref` / `xref` lines are counted over raw
+    //    bytes first. Uncompressed CMap and Type 1 font streams legitimately
+    //    carry such lines in their data, so a raw-count refusal is held back
+    //    (`pending_line_refusal`) and re-decided on the stream-masked view only
+    //    after the file passed every structural check below. Any structural
+    //    failure on such a file still returns the raw-count refusal, so this
+    //    relaxes nothing for files that are not fully validated.
     validate_raw_single_classic_xref(bytes)?;
+    let pending_line_refusal = keyword_line_refusal(bytes).err();
 
     if cancel.load(Ordering::Acquire) {
         return Err(CompressError::Cancelled);
     }
 
-    // 2. Load with lopdf strict mode, verify structural invariants (single
-    //    classic xref section, no recovery, no ObjStm/XRef, full byte coverage
-    //    of every object from header to xref), then inspect signatures on the
-    //    validated document.
+    let (lopdf_doc, masked) = match strict_load_and_cover(bytes) {
+        Ok(validated) => validated,
+        Err(error) => return Err(pending_line_refusal.unwrap_or(error)),
+    };
+    if pending_line_refusal.is_some() {
+        // Only in-use stream data bytes, at exact validated `/Length` spans,
+        // are blanked in `masked`; the gaps, comments, xref, trailer and tail
+        // stay visible, so every real revision marker is still counted.
+        keyword_line_refusal(&masked)?;
+    }
+    drop(masked);
+    let reachable = collect_reachable_objects(&lopdf_doc)?;
+
+    // 3. Inspect signatures directly on the strictly validated document.
+    match scan_document_signatures(&lopdf_doc) {
+        SignatureScan::Clean => {}
+        SignatureScan::Signed(_) => return Err(CompressError::Signed),
+        SignatureScan::Uncertain(reason) => {
+            if reason.contains("encrypted") {
+                return Err(CompressError::Encrypted);
+            }
+            return Err(CompressError::Unreadable(reason));
+        }
+    }
+
+    Ok((lopdf_doc, reachable))
+}
+
+/// Load with lopdf strict mode and verify structural invariants (single
+/// classic xref section, no recovery, no ObjStm/XRef, full byte coverage of
+/// every object from header to xref, global 1:1 header/endobj check). Returns
+/// the document and the stream-masked copy of `bytes` used by that check.
+fn strict_load_and_cover(bytes: &[u8]) -> Result<(Document, Vec<u8>), CompressError> {
     let strict_options = LoadOptions {
         strict: true,
         ..Default::default()
@@ -181,22 +218,8 @@ pub(super) fn preflight_document(
         return Err(CompressError::UnsupportedXref);
     }
 
-    verify_xref_byte_coverage(bytes, &lopdf_doc)?;
-    let reachable = collect_reachable_objects(&lopdf_doc)?;
-
-    // 3. Inspect signatures directly on the strictly validated document.
-    match scan_document_signatures(&lopdf_doc) {
-        SignatureScan::Clean => {}
-        SignatureScan::Signed(_) => return Err(CompressError::Signed),
-        SignatureScan::Uncertain(reason) => {
-            if reason.contains("encrypted") {
-                return Err(CompressError::Encrypted);
-            }
-            return Err(CompressError::Unreadable(reason));
-        }
-    }
-
-    Ok((lopdf_doc, reachable))
+    let masked = verify_xref_byte_coverage(bytes, &lopdf_doc)?;
+    Ok((lopdf_doc, masked))
 }
 
 fn save_compressed_copy_with_limit(
@@ -404,15 +427,27 @@ fn save_compressed_copy_with_limit(
 }
 
 /// Fail-safe raw-byte pre-scan before calling `lopdf`: refuse revision history
-/// (`/Prev` in any trailer dictionary or > 1 `%%EOF`), hybrid `/XRefStm`,
-/// cross-reference streams (`/Type /XRef`), and multiple `startxref`/`xref`
-/// sections so only simple, single-revision classic-xref PDFs are compressed.
+/// (`/Prev` in any trailer dictionary), hybrid `/XRefStm` and cross-reference
+/// streams (`/Type /XRef`) so only simple, single-revision classic-xref PDFs
+/// are compressed. The keyword-line counts (`keyword_line_refusal`) are run
+/// separately by `preflight_document`.
 fn validate_raw_single_classic_xref(bytes: &[u8]) -> Result<(), CompressError> {
-    if raw_trailer_has_prev(bytes) || count_eof_markers(bytes) > 1 {
+    if raw_trailer_has_prev(bytes) {
         return Err(CompressError::HasRevisionHistory);
     }
     if contains_pdf_name(bytes, b"/XRefStm") || contains_type_xref(bytes) {
         return Err(CompressError::UnsupportedXref);
+    }
+    Ok(())
+}
+
+/// Refuse more than one `%%EOF` line (revision history), a missing
+/// `startxref`, or more than one `startxref`/`xref` line (multiple sections).
+/// Run over the raw bytes and, for a structurally validated file, over its
+/// stream-masked copy.
+fn keyword_line_refusal(bytes: &[u8]) -> Result<(), CompressError> {
+    if count_eof_markers(bytes) > 1 {
+        return Err(CompressError::HasRevisionHistory);
     }
     let startxref_count = count_keyword_lines(bytes, b"startxref");
     if startxref_count == 0 {
@@ -596,7 +631,10 @@ fn trim_pdf_ws(mut slice: &[u8]) -> &[u8] {
 ///
 /// Any unindexed object, duplicate revision, or stray junk sits in a gap and is
 /// unconditionally refused.
-fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), CompressError> {
+///
+/// On success returns the masked copy of `bytes` (in-use stream data blanked
+/// to spaces) that the global 1:1 check ran on.
+fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<Vec<u8>, CompressError> {
     if !matches!(
         doc.reference_table.cross_reference_type,
         lopdf::xref::XrefType::CrossReferenceTable
@@ -733,7 +771,7 @@ fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), Compres
         ));
     }
 
-    Ok(())
+    Ok(masked)
 }
 
 /// Find every `(?<![0-9])[0-9]+[ \t\r\n\f\0]+[0-9]+[ \t\r\n\f\0]+obj(?![A-Za-z0-9])`
@@ -2458,6 +2496,274 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    /// Uncompressed `/ToUnicode` CMap body, ending the way real CMaps do.
+    const TO_UNICODE_CMAP: &[u8] = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 beginbfrange\n<20> <7E> <0020>\nendbfrange\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n%%EndResource\n%%EOF\n";
+
+    /// Objects 1..=7 of a one-page classic-xref PDF whose uncompressed streams
+    /// carry standalone `%%EOF`, `startxref` and `xref` lines: a `/ToUnicode`
+    /// CMap (5) and an XMP-like metadata stream (7). `cmap_object` replaces
+    /// object 5 when given.
+    fn eof_in_stream_objects(cmap_object: Option<Vec<u8>>) -> Vec<Vec<u8>> {
+        let mut content = b"BT /F1 24 Tf 72 700 Td (Hello CMap) Tj ET\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+        let mut metadata = b"<?xpacket begin=\"\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n9\n%%EOF\n".to_vec();
+        metadata.extend(std::iter::repeat_n(b' ', 8 * 1024));
+        metadata.extend_from_slice(b"\n<?xpacket end=\"w\"?>\n");
+        let stream = |dict: &str, body: &[u8]| {
+            let mut out = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendstream");
+            out
+        };
+        let cmap_object = cmap_object.unwrap_or_else(|| stream("", TO_UNICODE_CMAP));
+        vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream("", &content),
+            cmap_object,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>".to_vec(),
+            stream("/Type /Metadata /Subtype /XML", &metadata),
+        ]
+    }
+
+    /// One piece of a hand-laid-out PDF body.
+    enum Part {
+        /// Object `n 0 obj` with this body; `false` omits its `endobj`.
+        Obj(u32, Vec<u8>, bool),
+        /// Bytes written as-is (comments, stale revision data).
+        Raw(Vec<u8>),
+    }
+
+    /// Lay out `parts` after a PDF header and close the file with one classic
+    /// xref section for objects 1..=n. Returns the file and the offset of every
+    /// object (index 0 = object 1).
+    fn layout_pdf(parts: &[Part]) -> (Vec<u8>, Vec<usize>) {
+        let mut out = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = vec![0usize; parts.iter().filter(|p| matches!(p, Part::Obj(..))).count()];
+        for part in parts {
+            match part {
+                Part::Obj(n, body, terminated) => {
+                    offsets[*n as usize - 1] = out.len();
+                    out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+                    out.extend_from_slice(body);
+                    out.extend_from_slice(if *terminated { b"\nendobj\n" } else { b"\n" });
+                }
+                Part::Raw(bytes) => out.extend_from_slice(bytes),
+            }
+        }
+        append_xref_section(&mut out, &offsets, "");
+        (out, offsets)
+    }
+
+    fn classic_xref_pdf(objects: Vec<Vec<u8>>) -> (Vec<u8>, Vec<usize>) {
+        let parts: Vec<Part> = objects
+            .into_iter()
+            .zip(1u32..)
+            .map(|(body, n)| Part::Obj(n, body, true))
+            .collect();
+        layout_pdf(&parts)
+    }
+
+    fn append_xref_section(out: &mut Vec<u8>, offsets: &[usize], extra_trailer: &str) {
+        let xref_off = out.len();
+        let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+        for off in offsets {
+            tail.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        tail.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R{extra_trailer} >>\nstartxref\n{xref_off}\n%%EOF\n",
+            offsets.len() + 1
+        ));
+        out.extend_from_slice(tail.as_bytes());
+    }
+
+    const UPDATED_CATALOG: &[u8] = b"<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R /Lang (en) >>";
+
+    /// Append a second revision that rewrites the catalog (object 1) and ends
+    /// with a complete xref section for every object.
+    fn append_catalog_revision(original: &mut Vec<u8>, offsets: &[usize], extra_trailer: &str) {
+        let mut offsets = offsets.to_vec();
+        offsets[0] = original.len();
+        original.extend_from_slice(b"1 0 obj\n");
+        original.extend_from_slice(UPDATED_CATALOG);
+        original.extend_from_slice(b"\nendobj\n");
+        append_xref_section(original, &offsets, extra_trailer);
+    }
+
+    fn assert_refused_untouched(
+        parent: &Path,
+        name: &str,
+        original: &[u8],
+        expect: fn(&CompressError) -> bool,
+    ) {
+        let source = parent.join(name);
+        std::fs::write(&source, original).unwrap();
+        let err = save_compressed_copy_with_cancel(&source, original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(expect(&err), "{name}: unexpected error {err:?}");
+        let siblings: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|file| file.to_string_lossy().contains("compressed"))
+            .collect();
+        assert!(siblings.is_empty(), "{name}: wrote {siblings:?}");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+
+    fn is_revision_history(error: &CompressError) -> bool {
+        matches!(error, CompressError::HasRevisionHistory)
+    }
+
+    fn strict_load(bytes: &[u8]) -> lopdf::Result<Document> {
+        Document::load_mem_with_options(
+            bytes,
+            LoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn compresses_single_revision_with_revision_keywords_inside_streams() {
+        // #3903: a single-revision classic-xref PDF whose uncompressed CMap and
+        // metadata streams contain standalone `%%EOF`, `startxref` and `xref`
+        // lines was refused as having revision history.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("CMap.pdf");
+        let (original, _) = classic_xref_pdf(eof_in_stream_objects(None));
+        assert_eq!(count_eof_markers(&original), 3);
+        assert_eq!(count_keyword_lines(&original, b"startxref"), 2);
+        assert_eq!(count_keyword_lines(&original, b"xref"), 2);
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false)).unwrap();
+        let CompressOutcome::Compressed {
+            published,
+            original_bytes,
+            compressed_bytes,
+        } = outcome
+        else {
+            panic!("expected Compressed outcome, got {outcome:?}");
+        };
+        assert_eq!(original_bytes, original.len() as u64);
+        assert!(compressed_bytes < original_bytes);
+        assert_eq!(published.pages, 1);
+        assert_eq!(
+            published.path.file_name().unwrap().to_str().unwrap(),
+            "CMap (compressed).pdf"
+        );
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+
+        let compressed = std::fs::read(&published.path).unwrap();
+        assert_eq!(compressed.len() as u64, compressed_bytes);
+        let reopened = PdfDocument::open(compressed.clone(), None).unwrap();
+        assert_eq!(reopened.sizes().len(), 1);
+        assert_eq!(reopened.page_text(0).unwrap().trim(), "Hello CMap");
+        let strict = strict_load(&compressed).unwrap();
+        assert_eq!(strict.get_pages().len(), 1);
+        let cmap = strict.get_object((5, 0)).unwrap().as_stream().unwrap();
+        assert!(cmap.is_compressed());
+        assert_eq!(cmap.decompressed_content().unwrap(), TO_UNICODE_CMAP);
+    }
+
+    #[test]
+    fn refuses_incremental_update_when_streams_also_contain_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (base, offsets) = classic_xref_pdf(eof_in_stream_objects(None));
+        let prev = parse_last_startxref(&base).unwrap();
+
+        // A genuine incremental update chained with /Prev.
+        let mut with_prev = base.clone();
+        append_catalog_revision(&mut with_prev, &offsets, &format!(" /Prev {prev}"));
+        assert_refused_untouched(&parent, "Prev.pdf", &with_prev, is_revision_history);
+
+        // The same update with its /Prev link dropped: the new xref is complete
+        // and strict lopdf loads it, but the first revision's catalog, xref,
+        // trailer and `%%EOF` are still in the file.
+        let mut without_prev = base;
+        append_catalog_revision(&mut without_prev, &offsets, "");
+        assert!(strict_load(&without_prev).is_ok());
+        assert_refused_untouched(&parent, "NoPrev.pdf", &without_prev, is_revision_history);
+    }
+
+    #[test]
+    fn refuses_two_revisions_whose_only_extra_eof_is_inside_a_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+
+        // Two revisions without /Prev and the first revision's `%%EOF` erased:
+        // the other `%%EOF` lines are inside streams, so the masked view counts
+        // only the final one. Byte coverage must still see the first revision.
+        let (mut original, offsets) = classic_xref_pdf(eof_in_stream_objects(None));
+        let eof = original.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        original[eof..eof + 5].copy_from_slice(b"%XXXX");
+        append_catalog_revision(&mut original, &offsets, "");
+        assert!(strict_load(&original).is_ok());
+        assert_eq!(count_eof_markers(&original), 3);
+        assert_refused_untouched(&parent, "HiddenEof.pdf", &original, is_revision_history);
+
+        // Every byte indexed and valid, but an earlier revision's `%%EOF`
+        // survives as a comment between objects: the mask leaves comments
+        // visible, so the masked count still refuses it.
+        let objects = eof_in_stream_objects(None);
+        let mut parts: Vec<Part> = objects
+            .into_iter()
+            .zip(1u32..)
+            .skip(1)
+            .map(|(body, n)| Part::Obj(n, body, true))
+            .collect();
+        parts.push(Part::Raw(b"%%EOF\n".to_vec()));
+        parts.push(Part::Obj(1, UPDATED_CATALOG.to_vec(), true));
+        let (original, _) = layout_pdf(&parts);
+        let masked = strict_load_and_cover(&original).unwrap().1;
+        assert_eq!(count_eof_markers(&masked), 2);
+        assert_refused_untouched(&parent, "CommentEof.pdf", &original, is_revision_history);
+    }
+
+    #[test]
+    fn unterminated_stream_cannot_mask_a_real_trailer() {
+        // Object 5's data runs over a complete earlier xref/trailer/`%%EOF`
+        // tail without a valid `endstream` at `/Length`. The mask is built only
+        // from validated stream spans, so these files must fail closed.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let old_tail: &[u8] =
+            b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n9\n%%EOF\n";
+        let mut body = TO_UNICODE_CMAP.to_vec();
+        body.extend_from_slice(old_tail);
+
+        // (1) No `endstream`/`endobj` after the data.
+        let mut open_stream = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
+        open_stream.extend_from_slice(&body);
+        let parts: Vec<Part> = eof_in_stream_objects(Some(open_stream))
+            .into_iter()
+            .zip(1u32..)
+            .map(|(body, n)| Part::Obj(n, body, n != 5))
+            .collect();
+        let (original, _) = layout_pdf(&parts);
+        assert!(strict_load_and_cover(&original).is_err());
+        assert_refused_untouched(
+            &parent,
+            "MissingEndstream.pdf",
+            &original,
+            is_revision_history,
+        );
+
+        // (2) `/Length` claims data far past the real xref section.
+        let mut long_length = format!("<< /Length {} >>\nstream\n", 1 << 20).into_bytes();
+        long_length.extend_from_slice(&body);
+        long_length.extend_from_slice(b"endstream");
+        let (original, _) = classic_xref_pdf(eof_in_stream_objects(Some(long_length)));
+        assert!(strict_load_and_cover(&original).is_err());
+        assert_refused_untouched(&parent, "LongLength.pdf", &original, is_revision_history);
     }
 
     #[test]
