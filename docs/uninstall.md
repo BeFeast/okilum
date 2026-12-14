@@ -367,7 +367,7 @@ and save/recovery guards.
 
 Linux managed AppImage (#2100): `$XDG_DATA_HOME/okilum/Okilum.AppImage` (or
 `~/.local/share/okilum/Okilum.AppImage` when `XDG_DATA_HOME` is unset, empty or
-relative), its `.appimage-owner` marker, `.appimage-build` record (#2455),
+relative), its `.appimage-owner` marker, `.appimage-build` and `.appimage-build-incoming` records (#2455, #3326),
 `okilum-launch` recovery wrapper (#3309), installation lock, durable
 `.Okilum.AppImage.apply-state` transaction marker, and the owned
 `~/.local/bin/okilum` symlink are removed by `--uninstall-data` after the

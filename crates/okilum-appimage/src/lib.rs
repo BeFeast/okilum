@@ -837,14 +837,15 @@ impl Staged {
             serde_json::to_vec(&self.release)?,
         )?;
         File::open(dir.join("expected.json"))?.sync_all()?;
+        write_private_atomic(&dir.join("expected-sha256"), self.release.sha256.as_bytes())?;
+        write_private_atomic(&dir.join("previous-sha256"), self.target.hash.as_bytes())?;
         if let Some(build) = previous_build {
             installation::write_build_record(
                 &dir.join("previous-build-record"),
                 build,
                 &dir.join("previous.AppImage"),
             )?;
-            fs::write(dir.join("previous-build"), build.to_string())?;
-            File::open(dir.join("previous-build"))?.sync_all()?;
+            write_private_atomic(&dir.join("previous-build"), build.to_string().as_bytes())?;
         }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
@@ -1259,6 +1260,7 @@ commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"
     sync -- "$stage/completed.tmp"
     mv -- "$stage/completed.tmp" "$stage/completed"
+    commit_incoming_build_record_sh "$target"
     if test -e "$state" || test -L "$state"; then
         if is_owned_regular_0600 "$state"; then
             rm -f -- "$state"
@@ -1271,6 +1273,7 @@ cleanup_unapplied() {
     if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
         sync -- "$stage"
+        clear_incoming_build_record_sh "$target"
         remove_state
     fi
 }
@@ -1408,13 +1411,24 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     ensure!(
         expected.build.to_string() == build
             && expected.source == source
-            && expected.sha256 == sha(&target.path)?,
+            && expected.sha256 == target.hash,
         "Restarted AppImage identity mismatch"
     );
+    installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    if let Ok(_lock) = update_lock(&target.path) {
-        if let Some(parent) = target.path.parent() {
-            let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+    if let Ok(_install_lock) = installation::lock_install_if_managed(&target.path) {
+        if let Ok(_lock) = update_lock(&target.path) {
+            if target.unchanged().is_ok() {
+                let _ = installation::commit_build_for_identity(
+                    &target.path,
+                    expected.build,
+                    target.dev,
+                    target.ino,
+                );
+                if let Some(parent) = target.path.parent() {
+                    let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+            }
         }
     }
     Ok(true)
