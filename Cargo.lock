@@ -6506,6 +6506,7 @@ dependencies = [
  "rustix",
  "secrecy",
  "tempfile",
+ "usvg 0.45.1",
  "windows-sys 0.61.2",
  "zeroize",
 ]

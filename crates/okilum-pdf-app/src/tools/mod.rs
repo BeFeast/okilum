@@ -4,6 +4,7 @@
 
 pub mod create;
 pub mod forms;
+pub mod svg;
 
 mod export_png;
 mod page_ops;
@@ -27,6 +28,7 @@ pub enum ToolId {
     FillForms,
     CreateFromImages,
     ExportPng,
+    SvgToPdf,
 }
 
 impl ToolId {
@@ -46,6 +48,7 @@ impl ToolId {
             Self::RemovePassword => "Remove Password",
             Self::FillForms => "Fill Forms",
             Self::CreateFromImages => "Create from Images",
+            Self::SvgToPdf => "SVG to PDF",
         }
     }
 
@@ -55,7 +58,7 @@ impl ToolId {
             Self::PageOps => "Pages",
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
-            Self::CreateFromImages => "Create",
+            Self::CreateFromImages | Self::SvgToPdf => "Create",
         }
     }
 
@@ -71,6 +74,9 @@ impl ToolId {
             }
             Self::FillForms => "Fill AcroForm fields and optionally flatten them into the page.",
             Self::CreateFromImages => "Combine JPEG, PNG, or WebP images and blank pages.",
+            Self::SvgToPdf => {
+                "Turn one local SVG into a one-page vector PDF sized to its viewBox. Links to other files or URLs are not fetched."
+            }
         }
     }
 
@@ -82,6 +88,7 @@ impl ToolId {
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
             Self::CreateFromImages => "Create PDF",
+            Self::SvgToPdf => "Convert to PDF",
         }
     }
 
@@ -101,6 +108,7 @@ impl ToolId {
             Self::PageOps => preview_pdf_target(source, "merged"),
             Self::RemovePassword => preview_pdf_target(source, "unlocked"),
             Self::FillForms => preview_pdf_target(source, forms::output_tag(flatten)),
+            Self::SvgToPdf => svg::preview(source),
             Self::CreateFromImages => {
                 let target = create::output_target();
                 let path = target.preview_path(source).map_err(|e| e.to_string())?;
@@ -118,6 +126,7 @@ impl ToolId {
     pub fn preview_without_source(self) -> &'static str {
         match self {
             Self::CreateFromImages => "Add images, or choose an output folder for blank pages.",
+            Self::SvgToPdf => "Open an SVG file to convert it.",
             _ => "Open a PDF to preview the output path.",
         }
     }
@@ -173,6 +182,8 @@ pub enum ToolError {
     Unlock(UnlockError),
     Form(okilum_pdf::FormWriteError),
     Create(okilum_pdf::ops::create::CreateError),
+    Svg(okilum_pdf::ops::svg::SvgError),
+    NoSvg,
     Output(OutputError),
     PageOp(PageOpError),
     Replace(okilum_pdf::replace::ReplaceError),
@@ -234,6 +245,8 @@ impl std::fmt::Display for ToolError {
             Self::Replace(error) => write!(f, "Could not replace original: {error}"),
             Self::PageSelection(message) => f.write_str(message),
             Self::Create(error) => write!(f, "{error}"),
+            Self::Svg(error) => write!(f, "{error} No PDF was written."),
+            Self::NoSvg => f.write_str("Open an SVG file first."),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),
         }
@@ -267,6 +280,7 @@ pub fn run_tool(
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
+        ToolId::SvgToPdf => svg::run(input, progress, cancel),
     }
 }
 

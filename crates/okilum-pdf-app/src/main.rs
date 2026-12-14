@@ -24,6 +24,7 @@ Okilum PDF — local-first PDF tool
 Usage: okilum-pdf [OPTIONS] [FILE ...]
 
 JPEG, PNG, and WebP files are queued in Create.
+SVG and SVGZ files open in SVG to PDF.
 
 Options:
     --build-info         Print build facts for QA tooling, then exit

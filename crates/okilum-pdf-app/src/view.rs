@@ -8,6 +8,7 @@ use crate::doc_worker::{DocEvent, DocId, DocWorker, RenderKind};
 use crate::jobs::{JobEvent, JobId, JobQueue};
 use crate::password::{PageEntry, PasswordEntry};
 use crate::tools::create::{is_image_path, CreateRequest, QueuedPage};
+use crate::tools::svg::is_svg_path;
 use crate::tools::{
     preview_pdf_target, PageMode, PageOptions, ToolError, ToolId, ToolInput, ToolOutcome,
     WrittenPdf,
@@ -177,6 +178,9 @@ pub struct PdfAppView {
     page_rotation: Rotation,
     create_request: CreateRequest,
     create_skipped_images: bool,
+    /// SVG files opened for SVG to PDF; one is converted at a time.
+    svg_files: Vec<PathBuf>,
+    svg_selected: usize,
     replace_original: bool,
     output_preview: Option<OutputPreview>,
     job_queue: JobQueue,
@@ -246,6 +250,8 @@ impl PdfAppView {
             page_rotation: Rotation::Clockwise90,
             create_request: CreateRequest::default(),
             create_skipped_images: false,
+            svg_files: Vec::new(),
+            svg_selected: 0,
             replace_original: false,
             output_preview: None,
             job_queue,
@@ -257,12 +263,16 @@ impl PdfAppView {
         for path in initial_paths {
             if is_image_path(&path) {
                 view.create_request.pages.push(QueuedPage::Image(path));
+            } else if is_svg_path(&path) {
+                view.add_svg(path);
             } else {
                 view.add_path(path);
             }
         }
         if !view.create_request.pages.is_empty() {
             view.selected_tool = ToolId::CreateFromImages;
+        } else if !view.svg_files.is_empty() {
+            view.selected_tool = ToolId::SvgToPdf;
         }
         view.open_active_doc();
         view
@@ -273,6 +283,16 @@ impl PdfAppView {
         if let Some(doc) = self.active_doc.and_then(|index| self.docs.get_mut(index)) {
             doc.worker.take();
         }
+    }
+
+    fn add_svg(&mut self, path: PathBuf) {
+        self.svg_selected = match self.svg_files.iter().position(|known| *known == path) {
+            Some(index) => index,
+            None => {
+                self.svg_files.push(path);
+                self.svg_files.len() - 1
+            }
+        };
     }
 
     fn add_path(&mut self, path: PathBuf) {
@@ -406,7 +426,13 @@ impl PdfAppView {
             if let Ok(Ok(Some(paths))) = prompt.await {
                 let _ = this.update(cx, |view, cx| {
                     for path in paths {
-                        view.add_path(path);
+                        if is_svg_path(&path) {
+                            view.add_svg(path);
+                            view.selected_tool = ToolId::SvgToPdf;
+                            view.last_result = None;
+                        } else {
+                            view.add_path(path);
+                        }
                     }
                     view.open_active_doc();
                     view.request_active_renders();
@@ -685,7 +711,11 @@ impl PdfAppView {
             return;
         }
         let active = self.active_doc.and_then(|i| self.docs.get(i));
-        let source_path = active.map(|d| d.path.clone());
+        let source_path = if self.selected_tool == ToolId::SvgToPdf {
+            self.svg_files.get(self.svg_selected).cloned()
+        } else {
+            active.map(|d| d.path.clone())
+        };
         let all_paths = self.docs.iter().map(|d| d.path.clone()).collect();
         let tool = self.selected_tool;
         if tool == ToolId::PageOps && self.page_block_reason().is_some() {
@@ -1405,6 +1435,7 @@ impl PdfAppView {
             .map(|doc| doc.path.as_path());
         let source = match tool {
             ToolId::CreateFromImages => self.create_request.output_anchor(active_path),
+            ToolId::SvgToPdf => self.svg_files.get(self.svg_selected).cloned(),
             ToolId::PageOps if page_mode == PageMode::Merge => {
                 self.docs.first().map(|doc| doc.path.clone())
             }
@@ -1473,6 +1504,7 @@ impl PdfAppView {
             ToolId::CreateFromImages => {
                 !self.create_request.pages.is_empty() && self.output_preview.is_some()
             }
+            ToolId::SvgToPdf => !self.svg_files.is_empty() && self.output_preview.is_some(),
             ToolId::FillForms => {
                 active_ready
                     && self
@@ -1487,7 +1519,8 @@ impl PdfAppView {
         let mut tabs = div().flex().flex_wrap().gap(px(6.));
         for &candidate in ToolId::TABS {
             let selected = candidate == tool
-                || (tool == ToolId::ExportPng && candidate == ToolId::ExtractImages);
+                || (tool == ToolId::ExportPng && candidate == ToolId::ExtractImages)
+                || (tool == ToolId::SvgToPdf && candidate == ToolId::CreateFromImages);
             tabs = tabs.child(
                 div()
                     .id(("tool-tab", candidate as usize))
@@ -1690,6 +1723,8 @@ impl PdfAppView {
             panel = panel.child(self.render_form_panel(cx));
         } else if tool == ToolId::CreateFromImages {
             panel = panel.child(self.render_create_panel(has_pdf, cx));
+        } else if tool == ToolId::SvgToPdf {
+            panel = panel.child(self.render_svg_panel(cx));
         }
 
         panel = panel.child(
@@ -1733,6 +1768,8 @@ impl PdfAppView {
         let other_image_tool = match tool {
             ToolId::ExtractImages => Some(ToolId::ExportPng),
             ToolId::ExportPng => Some(ToolId::ExtractImages),
+            ToolId::CreateFromImages if !self.svg_files.is_empty() => Some(ToolId::SvgToPdf),
+            ToolId::SvgToPdf => Some(ToolId::CreateFromImages),
             _ => None,
         };
         if let Some(other) = other_image_tool {
@@ -1959,6 +1996,55 @@ impl PdfAppView {
 
         panel.into_any_element()
     }
+    fn render_svg_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().flex().flex_col().gap(px(4.));
+        if self.svg_files.is_empty() {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x57606a))
+                    .child(ToolId::SvgToPdf.preview_without_source()),
+            );
+        }
+        for (index, path) in self.svg_files.iter().enumerate() {
+            let selected = index == self.svg_selected;
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            list = list.child(
+                div()
+                    .id(("svg-file", index))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0xd0d7de)
+                    })
+                    .bg(if selected {
+                        rgb(0xeef4ff)
+                    } else {
+                        rgb(0xffffff)
+                    })
+                    .text_xs()
+                    .text_color(rgb(0x1f2328))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.svg_selected != index {
+                            this.svg_selected = index;
+                            this.last_result = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(name),
+            );
+        }
+        list.into_any_element()
+    }
+
     fn render_written_pdf(index: usize, file: &WrittenPdf, cx: &mut Context<Self>) -> AnyElement {
         let path = file.published.path.clone();
         let name = path
