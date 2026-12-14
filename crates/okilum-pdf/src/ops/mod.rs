@@ -3,3 +3,4 @@
 pub mod compress;
 mod compress_scan;
 pub mod create;
+pub mod svg;

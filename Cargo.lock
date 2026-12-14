@@ -6496,6 +6496,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "data-url",
+ "flate2",
  "hayro",
  "image",
  "jpeg-encoder",
@@ -6503,9 +6505,11 @@ dependencies = [
  "lopdf",
  "okilum-safe-write",
  "pdfium-render",
+ "resvg 0.45.1",
  "rustix",
  "secrecy",
  "tempfile",
+ "usvg 0.45.1",
  "windows-sys 0.61.2",
  "zeroize",
 ]
