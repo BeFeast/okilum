@@ -60,6 +60,23 @@ jobs:
       run: |
         cargo test --locked -p okilum-brain -p okilum-cored -- --test-threads=1
         exit $LASTEXITCODE
+    - name: Run relocated reader_features tests on Windows
+      shell: pwsh
+      run: |
+        $list = cargo test --locked -p okilum-shell-kit --lib reader_features::tests:: -- --list
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $list | Write-Host
+        foreach ($name in @(
+            'missing_application_preferences_never_grant_a_module',
+            'new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data',
+            'invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails')) {
+          if (-not ($list -match "reader_features::tests::${name}: test$")) {
+            Write-Error "Missing okilum-shell-kit reader_features test: $name"
+            exit 1
+          }
+        }
+        cargo test --locked -p okilum-shell-kit --lib reader_features::tests:: -- --test-threads=1
+        exit $LASTEXITCODE
     - name: Run Windows clipboard provider regression
       shell: pwsh
       run: |

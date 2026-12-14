@@ -90,6 +90,10 @@ cargo "${cargo_args[@]}" --workspace --no-run
 # #2708: persist native Zoom separately from the normal frame.
 # window_state moved into okilum-shell-kit (#3233).
 run_tests okilum-shell-kit --lib window_state::
+# #3241 slice 27: reader_features moved into okilum-shell-kit.
+run_tests okilum-shell-kit --lib reader_features::tests::missing_application_preferences_never_grant_a_module --exact
+run_tests okilum-shell-kit --lib reader_features::tests::new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data --exact
+run_tests okilum-shell-kit --lib reader_features::tests::invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails --exact
 # #2755/#2770: integrated caption, original-press dispatch, Close and ownership.
 run_tests okilum-shell --lib reader_settings::tests::issue2755_
 run_tests okilum-shell --lib issue2770_

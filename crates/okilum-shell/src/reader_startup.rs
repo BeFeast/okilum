@@ -1003,13 +1003,7 @@ pub(crate) fn open_new_draft(mut opts: Opts, cx: &mut App) {
     .detach();
 }
 
-/// One row of the recents list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Row {
-    /// An unsaved untitled draft: its file.
-    Draft(PathBuf),
-    Vault(PathBuf),
-}
+pub(crate) use okilum_shell_platform::reader_welcome::Row;
 
 pub(crate) struct Entry {
     /// Every vault in the history, newest first.
