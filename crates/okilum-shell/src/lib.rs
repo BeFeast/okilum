@@ -24,6 +24,10 @@ use okilum_shell_brain::brain;
 #[cfg(all(test, unix, feature = "brain"))]
 mod brain_reader_tests;
 mod build_info;
+// The build script's change-history parser (#3698), compiled here for its tests.
+#[cfg(test)]
+#[path = "../build/change_history.rs"]
+mod change_history_build;
 mod desktop_app_menu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod draft_shortcut;
