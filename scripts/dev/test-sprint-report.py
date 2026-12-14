@@ -1703,7 +1703,7 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 'branch=fix/test; sha=deadbeef; stage=install; started=0; stage_started=0\n'
                 f'bootstrap={shlex.quote(str(state / "boot"))}; mkdir -p "$bootstrap"\n'
                 'context="$bootstrap/ctx.json"; log="$bootstrap/b.log"; run_log="$bootstrap/s.log"\n'
-                'lock_owned=0; target_lock_owned=0; heavy_build_active=0; swap_state=none; staged_next_owned=0\n'
+                'lock_owned=0; target_lock_owned=1; heavy_build_active=0; swap_state=none; staged_next_owned=0\n'
                 'write_context() { :; }\n'
                 + exit_fn + '\n'
                 'trap sprint_exit EXIT\n'
@@ -1903,6 +1903,60 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                     f'startup_measurement_is_confirmed {shlex.quote(line)}\n',
                 )
                 self.assertEqual(res.returncode, expected_rc, f'unexpected confirmation result for: {line!r}')
+
+    def test_r3_empty_exact_paths_manifest_unregisters_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            manifest = state / 'empty-manifest.txt'
+            manifest.write_text('\n')
+            dump = state / 'dump.txt'
+            dump.write_text(
+                '----------------------------------------\n'
+                'identifier: com.befeast.okilum\n'
+                f'path: {state / "Applications/Okilum.app"}\n'
+                '----------------------------------------\n'
+                'identifier: com.befeast.okilum\n'
+                f'path: {state / "Other/Okilum.app"}\n'
+            )
+            res = self.run_helpers(
+                state,
+                f'python3 "$reporter" --registered-copies com.befeast.okilum '
+                f'{shlex.quote(str(state / "Applications/Okilum.app"))} '
+                f'--exact-paths-file {shlex.quote(str(manifest))} < {shlex.quote(str(dump))}\n',
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), '')
+
+    def test_r3_target_lock_loser_does_not_restore_active_exchange_on_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='active-new')
+            script_text = SCRIPT.read_text()
+            exit_fn = script_text[script_text.index('sprint_exit() {'):script_text.index('\ntrap sprint_exit EXIT')]
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\n'
+                'bundle_stage=""\n'
+                'branch=fix/test; sha=deadbeef; stage=install; started=0; stage_started=0\n'
+                f'bootstrap={shlex.quote(str(state / "boot"))}; mkdir -p "$bootstrap"\n'
+                'context="$bootstrap/ctx.json"; log="$bootstrap/b.log"; run_log="$bootstrap/s.log"\n'
+                'lock_owned=0; target_lock_owned=0; heavy_build_active=0; swap_state=none; staged_next_owned=0\n'
+                'write_context() { :; }\n'
+                + exit_fn + '\n'
+                'init_swap_paths\n'
+                'mkdir -p "$app_work_dir"\n'
+                'cp -R "$app" "$staged_next"\n'
+                'printf "other-run-prev" > "$staged_next/Contents/marker"\n'
+                'prev_ino=$(python3 "$reporter" --inode "$staged_next")\n'
+                'new_ino=$(python3 "$reporter" --inode "$app")\n'
+                'python3 "$reporter" --swap-state write "$swap_state_file" "$app" exchanging 1 "$prev_ino" "$new_ino"\n'
+                'trap sprint_exit EXIT\n'
+                'exit 1\n',
+            )
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'active-new')
 
 
 if __name__ == '__main__':

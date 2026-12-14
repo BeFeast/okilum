@@ -135,11 +135,12 @@ def registered_copies(dump, bundle_id, keep, owned_roots=None, exact_paths=None)
         candidate = os.path.normpath(path.group(1))
         if not candidate.endswith('.app') or candidate == keep or candidate.startswith(keep + '/'):
             continue
-        if exact:
+        if exact_paths is not None:
             if candidate not in exact:
                 continue
-        elif roots and not any(candidate == r or candidate.startswith(r + '/') for r in roots):
-            continue
+        elif owned_roots is not None:
+            if not any(candidate == r or candidate.startswith(r + '/') for r in roots):
+                continue
         if candidate not in copies:
             copies.append(candidate)
     return copies
@@ -626,6 +627,7 @@ def main():
         print(*source_ancestors(args.source_ancestors), sep='\n')
         return
     if args.registered_copies:
+        exact_requested = bool(args.exact_path) or args.exact_paths_file is not None
         exact = list(args.exact_path)
         if args.exact_paths_file and Path(args.exact_paths_file).is_file():
             for line in Path(args.exact_paths_file).read_text().splitlines():
@@ -633,7 +635,7 @@ def main():
                     exact.append(line.strip())
         for copy in registered_copies(sys.stdin.read(), *args.registered_copies,
                                       owned_roots=args.owned_root or None,
-                                      exact_paths=exact or None):
+                                      exact_paths=(exact if exact_requested else None)):
             print(copy)
         return
     context = json.loads(Path(args.context).read_text())
@@ -1536,7 +1538,7 @@ sprint_exit() {
         write_context || true
         python3 "$reporter" --context "$context" --stage "$stage" || true
         # Collect the rejected bundle FIRST; only then restore the working app.
-        restore_sprint_app || true
+        if (( target_lock_owned )); then restore_sprint_app || true; fi
         if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]] &&
               ! staged_next_holds_previous_bundle; then
             unregister "$staged_next" || true
