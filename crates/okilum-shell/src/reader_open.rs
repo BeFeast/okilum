@@ -2,153 +2,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context as _, Result};
-use sha2::{Digest, Sha256};
 
 mod missing_note;
 pub(crate) use missing_note::resolve_explicit_path;
 
-/// Resolve the requested path while preserving the name of a vault file link.
-pub(super) fn resolve_requested_path(path: &Path, root: Option<&Path>) -> std::io::Result<PathBuf> {
-    if let Some(link) = root.and_then(|root| okilum_core::note_symlink::vault_link_path(root, path))
-    {
-        return Ok(link);
-    }
-    okilum_core::vault::canonical_root(path)
-}
-
-pub(super) fn enclosing_link_vault(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
-    let parent = path.parent()?;
-    if !okilum_core::note_symlink::is_vault_symlink_note_path(path) {
-        return None;
-    }
-    roots
-        .iter()
-        .filter(|root| path.starts_with(root))
-        .max_by_key(|root| root.components().count())
-        .cloned()
-        .or_else(|| okilum_core::vault_descriptor::find_enclosing_marked_vault(parent, roots))
-        .filter(|root| okilum_core::note_symlink::vault_link_path(root, path).is_some())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OpenIntent {
-    pub root: PathBuf,
-    pub single_file: bool,
-    pub note: Option<String>,
-    /// Only an explicit open may create a note; validation itself stays read-only.
-    pub created_note: bool,
-}
-
-impl OpenIntent {
-    pub fn validate(
-        path: &Path,
-        explicit_root: Option<&Path>,
-        reusable_root: Option<&Path>,
-    ) -> Result<Self> {
-        Self::validate_inner(path, explicit_root, reusable_root, true)
-    }
-
-    /// A validated snapshot supplies the bytes; still check current path identity
-    /// and containment, without hydrating a cloud-backed primary document.
-    pub(crate) fn validate_cached(
-        path: &Path,
-        explicit_root: Option<&Path>,
-        reusable_root: Option<&Path>,
-    ) -> Result<Self> {
-        Self::validate_inner(path, explicit_root, reusable_root, false)
-    }
-
-    fn validate_inner(
-        path: &Path,
-        explicit_root: Option<&Path>,
-        reusable_root: Option<&Path>,
-        read_primary: bool,
-    ) -> Result<Self> {
-        let path = resolve_requested_path(path, explicit_root.or(reusable_root))
-            .context("The requested path is missing or inaccessible")?;
-        let explicit_root = explicit_root
-            .map(|root| {
-                let root = okilum_core::vault::canonical_root(root)
-                    .context("The selected root is inaccessible")?;
-                if !root.is_dir() {
-                    bail!("The selected root must be a directory");
-                }
-                if !path.starts_with(&root) {
-                    bail!("The requested path is outside the selected root");
-                }
-                Ok(root)
-            })
-            .transpose()?;
-        if path.is_dir() {
-            std::fs::read_dir(&path).context("The requested directory cannot be read")?;
-            if explicit_root.as_ref().is_some_and(|root| root != &path) {
-                bail!("A folder and a different explicit root are contradictory");
-            }
-            return Ok(Self {
-                root: path,
-                single_file: false,
-                note: None,
-                created_note: false,
-            });
-        }
-        let log = okilum_core::log::is_log_path(&path);
-        let plain = super::reader_delimited::previewable(&path.to_string_lossy());
-        let markdown = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
-        // Inside an explicitly chosen vault any file opens as it would from the file
-        // tree (PDF, image, archive…); a lone file still has to be a document kind.
-        let in_vault = explicit_root.is_some();
-        let linked = okilum_core::note_symlink::is_vault_symlink_note_path(&path);
-        if !(linked || path.is_file()) || !(log || plain || markdown || in_vault) {
-            bail!("Choose a local Markdown, CSV, TSV, text, code or log file, or a folder");
-        }
-        // Fail before constructing a Reader rather than falling back to its first note.
-        // Damaged Markdown is displayable read-only; encoding is not an admission gate.
-        if read_primary && !linked && (log || plain || !markdown) {
-            std::fs::File::open(&path).context("The file cannot be read")?;
-        } else if read_primary && !linked {
-            let root = explicit_root
-                .as_deref()
-                .or(reusable_root)
-                .filter(|root| path.starts_with(root))
-                .or_else(|| path.parent())
-                .context("The document has no containing directory")?;
-            okilum_core::vault::read_note_source_bytes(root, &path)
-                .context("The Markdown file cannot be read")?;
-        }
-        let parent = path
-            .parent()
-            .context("The document has no containing directory")?;
-        let reusable = reusable_root
-            .and_then(|root| okilum_core::vault::canonical_root(root).ok())
-            .filter(|root| root.is_dir() && path.starts_with(root));
-        let single_file = explicit_root.is_none() && reusable.is_none();
-        let root = explicit_root
-            .or(reusable)
-            .unwrap_or_else(|| parent.to_path_buf());
-        let relative = path.strip_prefix(&root)?;
-        relative
-            .to_str()
-            .context("The document path is not valid UTF-8")?;
-        let note = okilum_core::vault::note_path(relative);
-        Ok(Self {
-            single_file,
-            root,
-            note: Some(note),
-            created_note: false,
-        })
-    }
-
-    /// The caller provides the OS application cache base, never the document root.
-    pub fn cache_path(&self, cache_base: &Path) -> PathBuf {
-        let digest = Sha256::digest(self.root.as_os_str().as_encoded_bytes());
-        cache_base
-            .join("okilum")
-            .join("reader")
-            .join(format!("{digest:x}"))
-    }
-}
+pub(crate) use okilum_shell_viewers::reader_open_intent::OpenIntent;
+pub(super) use okilum_shell_viewers::reader_open_intent::{
+    enclosing_link_vault, resolve_requested_path,
+};
 
 /// One close routine for every user close of a Reader window (#2805): the
 /// native platform request and, with Linux client-side decorations (GNOME
@@ -731,12 +592,8 @@ pub(crate) fn file_url_path(value: &str) -> Result<PathBuf> {
         .map_err(|_| anyhow::anyhow!("The file-open URL is not a local path"))
 }
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::{
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Root, Sizable, TitleBar,
-};
+use gpui_component::{Root, TitleBar};
 
 #[derive(Default)]
 pub(crate) struct Readers(Vec<(WeakEntity<super::Reader>, PathBuf)>);
@@ -854,49 +711,13 @@ pub(crate) fn file_menu() -> Menu {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlsPresentation {
-    Entry,
-    Toolbar,
-}
+pub(crate) use okilum_shell_kit::open_prompts::{
+    create_vault_folder, picker_path, ControlsPresentation,
+};
+use okilum_shell_kit::open_prompts::{picker_prompt, LinkConfirm, LogsLinkOfferView, OpenError};
 
 pub(crate) fn controls(presentation: ControlsPresentation) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .child(
-            Button::new("open-reader-file")
-                .debug_selector(|| "reader-open-file".into())
-                .label("Open file…")
-                .when(presentation == ControlsPresentation::Toolbar, |button| {
-                    button.small()
-                })
-                .when(presentation == ControlsPresentation::Entry, |button| {
-                    button.primary()
-                })
-                .on_click(|_, _, cx| pick(false, cx)),
-        )
-        .child(
-            Button::new("open-reader-folder")
-                .debug_selector(|| "reader-open-folder".into())
-                .label("Open folder…")
-                .when(presentation == ControlsPresentation::Toolbar, |button| {
-                    button.small()
-                })
-                .when(presentation == ControlsPresentation::Entry, |button| {
-                    button.primary()
-                })
-                .on_click(|_, _, cx| pick(true, cx)),
-        )
-}
-
-/// The picker's confirm button. A vault opens editable, so the folder button
-/// promises nothing more (#1122, #1116); the same text on every OS.
-fn picker_prompt(folder: bool) -> &'static str {
-    if folder {
-        "Open folder"
-    } else {
-        "Open Markdown, CSV, TSV, text or log file"
-    }
+    okilum_shell_kit::open_prompts::controls(presentation, pick)
 }
 
 fn pick(folder: bool, cx: &mut App) {
@@ -967,57 +788,6 @@ fn new_vault(cx: &mut App) {
         });
     })
     .detach();
-}
-
-/// The folder for a new vault: created, or an empty folder that is already
-/// there (the save dialog lets you pick one). Anything else is refused rather
-/// than opened, so «New Vault» never turns out to be an existing vault.
-pub(crate) fn create_vault_folder(path: &Path) -> Result<()> {
-    match std::fs::create_dir(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let empty = std::fs::read_dir(path)
-                .ok()
-                .is_some_and(|mut entries| entries.next().is_none());
-            if empty {
-                Ok(())
-            } else {
-                bail!(
-                    "“{}” already exists. Choose another name, or use Open folder… for an existing vault.",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string())
-                )
-            }
-        }
-        Err(error) => Err(error).context("The new vault folder couldn’t be created"),
-    }
-}
-
-pub(crate) fn picker_path(
-    result: Result<Option<Vec<PathBuf>>>,
-    folder: bool,
-) -> Result<Option<PathBuf>> {
-    let Some(paths) = result? else {
-        return Ok(None);
-    };
-    if paths.len() != 1 {
-        bail!("Select exactly one file or folder");
-    }
-    let path = paths.into_iter().next().unwrap();
-    let metadata =
-        std::fs::metadata(&path).context("The selected path is missing or inaccessible")?;
-    if (folder && !metadata.is_dir()) || (!folder && !metadata.is_file()) {
-        bail!(
-            "Select {}",
-            if folder {
-                "a directory"
-            } else {
-                "a Markdown, CSV, TSV, text or log file"
-            }
-        );
-    }
-    Ok(Some(path))
 }
 
 pub(crate) fn dispatch_urls(urls: Vec<String>, cx: &mut App) {
@@ -1731,51 +1501,13 @@ struct VaultDestination {
     focus: FocusHandle,
 }
 
-/// The prompt's opening width: the checkbox and the three buttons on one
-/// row with room to spare; its height follows its content (#3144).
-const DESTINATION_WIDTH: Pixels = px(620.);
-/// Narrower windows move the buttons under the checkbox; this keeps the
-/// three buttons (one non-shrinking group) and the padding inside.
-const DESTINATION_MIN_WIDTH: Pixels = px(440.);
-/// A first guess at the content height; the first frame corrects it.
-const DESTINATION_HEIGHT: Pixels = px(160.);
-/// Matches the prompt's `p_4` padding below the button row.
-const DESTINATION_PADDING: Pixels = px(16.);
-
-/// gpui-kit's client-side frame border (`window_border::BORDER_SIZE`).
-const FRAME_BORDER: Pixels = px(1.);
-
-/// The viewport height that ends one padding below the last control inside
-/// the visible frame. With client-side decorations (Linux CSD) the viewport
-/// also holds gpui-kit's bottom shadow (`shadow`, from `window_paddings`)
-/// and the frame's 1 px border, both absent on a tiled bottom edge; the
-/// frame clips anything below them (#3144).
-fn fitted_height(content_bottom: Pixels, shadow: Pixels, decorations: gpui::Decorations) -> Pixels {
-    let frame = match decorations {
-        gpui::Decorations::Client { tiling } if !tiling.bottom => shadow + FRAME_BORDER,
-        _ => px(0.),
-    };
-    (content_bottom + DESTINATION_PADDING + frame).ceil()
-}
-
-/// Buttons of the vault-destination prompt, left to right.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Destination {
-    Current,
-    New,
-    Cancel,
-}
-
-/// Windows puts Cancel after the commit buttons; macOS and GNOME put it
-/// before them (#3144).
-fn destination_order(cancel_last: bool) -> [Destination; 3] {
-    use Destination::*;
-    if cancel_last {
-        [Current, New, Cancel]
-    } else {
-        [Cancel, Current, New]
-    }
-}
+#[cfg(test)]
+use okilum_shell_kit::open_prompts::{
+    destination_order, fitted_height, Destination, DESTINATION_PADDING, FRAME_BORDER,
+};
+use okilum_shell_kit::open_prompts::{
+    DESTINATION_HEIGHT, DESTINATION_MIN_WIDTH, DESTINATION_WIDTH,
+};
 
 fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, cx: &mut App) {
     let result = cx.open_window(
@@ -1839,102 +1571,15 @@ impl VaultDestination {
 impl Render for VaultDestination {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let source_is_open = self.source_is_open(cx);
-        let buttons = destination_order(cfg!(windows)).map(|choice| match choice {
-            Destination::Cancel => Button::new("vault-destination-cancel")
-                .debug_selector(|| "vault-destination-cancel".into())
-                .label("Cancel")
-                .on_click(|_, window, _| window.remove_window()),
-            Destination::Current => Button::new("vault-destination-current")
-                .debug_selector(|| "vault-destination-current".into())
-                .label("In this window")
-                .disabled(!source_is_open)
-                .on_click(cx.listener(|this, _, window, cx| this.answer(true, window, cx))),
-            Destination::New => Button::new("vault-destination-new")
-                .debug_selector(|| "vault-destination-new".into())
-                .label("In a new window")
-                .on_click(cx.listener(|this, _, window, cx| this.answer(false, window, cx))),
-        });
-        v_flex()
-            .p(DESTINATION_PADDING)
-            .gap_3()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, _| {
-                if event.keystroke.key == "escape" {
-                    window.remove_window();
-                }
-            }))
-            // The window is as tall as its controls (#3144): a closed source
-            // window adds a line, a long vault name may wrap.
-            .on_children_prepainted(move |children, window, _| {
-                let Some(bottom) = children.iter().map(|child| child.bottom()).max() else {
-                    return;
-                };
-                let height = fitted_height(
-                    bottom,
-                    gpui_component::window_paddings(window).bottom,
-                    window.window_decorations(),
-                );
-                let viewport = window.viewport_size();
-                if window.is_maximized()
-                    || window.is_fullscreen()
-                    || (height - viewport.height).abs() < px(1.)
-                {
-                    return;
-                }
-                // Asynchronous on Windows; the next frame sees the new size.
-                window.resize(size(viewport.width, height));
-            })
-            .child(TitleBar::new().child("Open another vault"))
-            .when(!source_is_open, |view| {
-                view.child(
-                    "The original window was closed. Open this vault in a new window, or cancel.",
-                )
-            })
-            .child(
-                div()
-                    .debug_selector(|| "vault-destination-question".into())
-                    .child(format!(
-                        "Where should {} open?",
-                        self.opts
-                            .vault
-                            .as_deref()
-                            .map(|root| super::vault_name::shown(root, cx))
-                            .unwrap_or_default()
-                    )),
-            )
-            .child(
-                // The checkbox shares the button row, on the left as in
-                // Windows' «Don't ask again» prompts (#3144). A narrow window
-                // wraps the buttons, still right-aligned, under it.
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .debug_selector(|| "vault-destination-remember".into())
-                            .child(
-                                gpui_component::checkbox::Checkbox::new(
-                                    "remember-vault-destination",
-                                )
-                                .label("Remember my choice")
-                                .checked(self.remember)
-                                .on_click(cx.listener(
-                                    |this, value: &bool, _, cx| {
-                                        this.remember = *value;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_grow(1.)
-                            .justify_end()
-                            .gap_2()
-                            .children(buttons),
-                    ),
-            )
+        okilum_shell_kit::open_prompts::vault_destination(
+            &self.focus,
+            self.opts.vault.as_deref(),
+            source_is_open,
+            self.remember,
+            |this, current, window, cx| this.answer(current, window, cx),
+            |this, value| this.remember = value,
+            cx,
+        )
     }
 }
 
@@ -2398,6 +2043,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
             name,
             single_file,
             focus: cx.focus_handle(),
+            answer: answer_link_vault,
         });
         // Focused from the start, so Enter and Esc answer it (#1271).
         view.read(cx).focus.clone().focus(window, cx);
@@ -2495,7 +2141,12 @@ fn choose_link_vault(
     };
     let result = cx.open_window(options, |window, cx| {
         window.set_window_title("Okilum — Open link");
-        let view = cx.new(|_| LinkVaultChoice { vault, choices });
+        let view = cx.new(|_| LinkVaultChoice {
+            vault,
+            choices,
+            open: open_link_choice,
+            cancel: cancel_link_choice,
+        });
         cx.new(|cx| Root::new(view, window, cx))
     });
     match result {
@@ -2504,133 +2155,18 @@ fn choose_link_vault(
     }
 }
 
-struct LinkVaultChoice {
-    vault: String,
-    /// Each known vault with this name; `None` when the note is not there.
-    choices: Vec<(PathBuf, Option<super::Opts>)>,
-}
-impl Render for LinkVaultChoice {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let rows = self.choices.iter().enumerate().map(|(ix, (root, opts))| {
-            let button = Button::new(("link-vault-choice", ix)).label("Open");
-            let button = match opts.clone() {
-                Some(opts) => {
-                    let root = root.clone();
-                    button.primary().on_click(move |_, window, cx| {
-                        cx.default_global::<LinkChooser>().0 = None;
-                        let mut opts = opts.clone();
-                        opts.reusable_roots = reusable_roots(cx);
-                        open_from_prompt(&root, opts, window, cx)
-                    })
-                }
-                None => button.disabled(true),
-            };
-            h_flex()
-                .gap_3()
-                .justify_between()
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .when_some(super::vault_name::stored(root, cx), |row, name| {
-                            row.child(div().font_weight(FontWeight::MEDIUM).child(name))
-                        })
-                        .child(okilum_core::vault::display_path(root))
-                        .when(opts.is_none(), |row| {
-                            row.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child("The note is not in this vault."),
-                            )
-                        }),
-                )
-                .child(button)
-        });
-        v_flex()
-            .p_4()
-            .gap_3()
-            .child(TitleBar::new().child("Open link"))
-            .child(format!(
-                "Several vaults are named \u{201c}{}\u{201d}. Choose the one this link is for.",
-                self.vault
-            ))
-            .children(rows)
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("link-vault-choice-cancel")
-                        .label("Cancel")
-                        .on_click(|_, window, cx| {
-                            cx.default_global::<LinkChooser>().0 = None;
-                            window.remove_window()
-                        }),
-                ),
-            )
-    }
+type LinkVaultChoice = okilum_shell_kit::open_prompts::LinkVaultChoice<super::Opts>;
+
+fn open_link_choice(root: &Path, opts: super::Opts, window: &mut Window, cx: &mut App) {
+    cx.default_global::<LinkChooser>().0 = None;
+    let mut opts = opts;
+    opts.reusable_roots = reusable_roots(cx);
+    open_from_prompt(root, opts, window, cx)
 }
 
-struct LinkConfirm {
-    root: PathBuf,
-    name: String,
-    /// A file outside every vault (#1414): its folder is asked about, not a vault.
-    single_file: bool,
-    focus: FocusHandle,
-}
-impl Render for LinkConfirm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open_root, cancel_root) = (self.root.clone(), self.root.clone());
-        v_flex()
-            .track_focus(&self.focus)
-            // Enter is the primary button (Open), Esc is Cancel (#1271).
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let open = match event.keystroke.key.as_str() {
-                    "enter" => true,
-                    "escape" => false,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                answer_link_vault(&this.root, open, window, cx);
-            }))
-            .p_4()
-            .gap_3()
-            .child(TitleBar::new().child("Open link"))
-            .child(if self.single_file {
-                format!(
-                    "A link asks to open a file in folder \u{201c}{}\u{201d}.",
-                    self.name
-                )
-            } else {
-                format!("A link asks to open vault \u{201c}{}\u{201d}.", self.name)
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    // Without Windows' `\\?\` prefix (#1270).
-                    .child(okilum_core::vault::display_path(&self.root)),
-            )
-            .child(if self.single_file {
-                "The file opens on its own; the folder does not become a vault. Okilum asks once per folder."
-            } else {
-                "Okilum asks once per vault."
-            })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(Button::new("link-vault-cancel").label("Cancel").on_click(
-                        move |_, window, cx| answer_link_vault(&cancel_root, false, window, cx),
-                    ))
-                    .child(
-                        Button::new("link-vault-open")
-                            .primary()
-                            .label("Open")
-                            .on_click(move |_, window, cx| {
-                                answer_link_vault(&open_root, true, window, cx)
-                            }),
-                    ),
-            )
-    }
+fn cancel_link_choice(window: &mut Window, cx: &mut App) {
+    cx.default_global::<LinkChooser>().0 = None;
+    window.remove_window()
 }
 
 /// Single fallback offer window for an `okilum://logs` link when Logs is off
@@ -2674,6 +2210,7 @@ fn offer_logs_link_window(
         window.set_window_title("Okilum \u{2014} Logs is off");
         let view = cx.new(|cx| LogsLinkOfferView {
             focus: cx.focus_handle(),
+            answer: answer_logs_link_offer,
         });
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
@@ -2708,61 +2245,6 @@ fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
     window.remove_window();
 }
 
-struct LogsLinkOfferView {
-    focus: FocusHandle,
-}
-impl Render for LogsLinkOfferView {
-    fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("logs-link-offer-window")
-            .debug_selector(|| "logs-link-offer-window".into())
-            .track_focus(&self.focus)
-            .on_key_down(|event: &KeyDownEvent, window, cx| {
-                let enable = match event.keystroke.key.as_str() {
-                    "enter" => true,
-                    "escape" => false,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                answer_logs_link_offer(enable, window, cx);
-            })
-            .p_4()
-            .gap_3()
-            .child(TitleBar::new().child("Logs is off"))
-            .child("Logs is off. Turn on Logs to open this link.")
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("logs-link-offer-window-dismiss")
-                            .debug_selector(|| "logs-link-offer-window-dismiss".into())
-                            .ghost()
-                            .label("Not now")
-                            .on_click(|_, window, cx| answer_logs_link_offer(false, window, cx)),
-                    )
-                    .child(
-                        Button::new("logs-link-offer-window-enable")
-                            .debug_selector(|| "logs-link-offer-window-enable".into())
-                            .primary()
-                            .label("Turn on Logs")
-                            .on_click(|_, window, cx| answer_logs_link_offer(true, window, cx)),
-                    ),
-            )
-    }
-}
-
-struct OpenError(String);
-impl Render for OpenError {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .p_4()
-            .gap_3()
-            .child(TitleBar::new().child("Cannot open document"))
-            .child(self.0.clone())
-            .child(controls(ControlsPresentation::Entry))
-    }
-}
 /// The open-failure text: plain words for the common OS errors, otherwise
 /// the outermost, human-written context. The full chain stays in stderr.
 fn open_error_text(error: &anyhow::Error) -> String {
@@ -2801,7 +2283,7 @@ pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
     let (options, frame_key) = super::window_state::prepare(window_options(cx), "open-error", cx);
     let result = cx.open_window(options, |window, cx| {
         window.set_window_title("Okilum — Cannot open document");
-        let view = cx.new(|_| OpenError(message));
+        let view = cx.new(|_| OpenError(message, pick));
         let root = cx.new(|cx| Root::new(view, window, cx));
         super::window_state::track(&root, frame_key, window, cx);
         root

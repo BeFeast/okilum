@@ -7,6 +7,7 @@ use crate::reader_viewer_chrome::{LiveSlot, ViewerAction, ViewerChrome, ViewerVi
 use gpui::Action as _;
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{button::DropdownButton, input::InputState, menu::PopupMenu};
+use okilum_shell_kit::code_operation_status::{location, status_text};
 use okilum_shell_viewers::reader_file_outline::JsonSnapshot;
 
 pub(crate) struct FileChrome {
@@ -836,91 +837,6 @@ fn badge(_reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
         let _ = owner.update(cx, |r, cx| r.file_editor_go_to_error(w, cx));
     })
     .into_any_element()
-}
-
-pub(super) fn location(text: &str) -> Option<(usize, usize)> {
-    let at = text
-        .split(" · ")
-        .nth(1)
-        .or_else(|| text.split("invalid at ").nth(1))?;
-    let (line, rest) = at.split_once(':')?;
-    let column = rest.split(|c: char| !c.is_ascii_digit()).next()?;
-    Some((line.parse().ok()?, column.parse().ok()?))
-}
-
-/// Translate legacy operation outcomes at the file host, leaving note wording
-/// and every source-operation result/guard unchanged.
-fn status_text(text: &str, language: &str, operation: Option<Action>, bytes: usize) -> String {
-    if text == "Valid strict JSON" {
-        return "Valid JSON.".into();
-    }
-    if let Some((line, column)) = location(text) {
-        if text.starts_with("Invalid JSON") {
-            return format!(
-                "Not valid JSON. Line {line}, column {column}: {}",
-                text.split(" · ").nth(2).unwrap_or("syntax error")
-            );
-        }
-        if text.starts_with("Syntax error") {
-            return format!(
-                "Syntax problem in {}. Line {line}, column {column}.",
-                language.to_uppercase()
-            );
-        }
-        if text.starts_with("JSON is invalid") || text.starts_with("XML is invalid") {
-            return format!(
-                "Not formatted. The text has a syntax error on line {line}. Nothing was changed."
-            );
-        }
-    }
-    if text.starts_with("Validation unavailable above 256 KiB")
-        || text.starts_with("Syntax validation for")
-    {
-        return format!(
-            "Too large to validate. {} KB is over the 256 KB limit.",
-            bytes.div_ceil(1024)
-        );
-    }
-    if text.starts_with("Validation unavailable") {
-        return format!(
-            "Validation is not available for {}. Nothing was checked.",
-            language.to_uppercase()
-        );
-    }
-    if text.starts_with("Syntax checked") {
-        return format!(
-            "No syntax problems found. Full validation is not available for {}.",
-            language.to_uppercase()
-        );
-    }
-    if text.starts_with("Syntax check exceeded") {
-        return "Syntax check stopped: it took too long. Nothing was changed.".into();
-    }
-    if text == "Validation not checked for this revision" {
-        return "Not validated since your last change.".into();
-    }
-    // These model notices already name the action, limit and file size (or
-    // explain the unchanged source). Keep one refusal instead of wrapping it
-    // in two more sentences at the file host.
-    if text == "Mixed line endings; source unchanged."
-        || [
-            "Validate works with files up to ",
-            "Format works with files up to ",
-            "Repair works with files up to ",
-            "Validate supports ",
-            "Format supports ",
-            "Repair supports ",
-        ]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-    {
-        return text.into();
-    }
-    match operation {
-        Some(Action::Format) => format!("Not formatted. {text} Nothing was changed."),
-        Some(Action::Repair) => format!("No safe repair. {text} Nothing was changed."),
-        _ => text.into(),
-    }
 }
 
 #[inline(never)]

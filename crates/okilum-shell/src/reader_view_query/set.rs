@@ -2,13 +2,7 @@
 //! in declarative query views. Writes go through `okilum_core::frontmatter_edit::write`
 //! (FileEditor lock, dirty-recovery check, post-condition verification, atomic save, Undo).
 use super::*;
-use gpui_component::{
-    calendar::{Calendar, CalendarEvent, CalendarState, Date as CalendarDate},
-    input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
-    popover::{Popover, PopoverState},
-};
+use gpui_component::notification::Notification;
 use okilum_core::{
     frontmatter_edit::{self, write::Receipt},
     records::FieldSchema,
@@ -16,6 +10,9 @@ use okilum_core::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use okilum_shell_text::reader_view_query_set::{SetAction, SetField};
+
+#[cfg(test)]
+use okilum_shell_text::reader_view_query_set_ui::format_iso_date;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_control(
@@ -28,370 +25,30 @@ pub(super) fn render_control(
     reader: &WeakEntity<Reader>,
     root: &Path,
 ) -> AnyElement {
-    match action.field {
-        SetField::Status => render_status(action, path, rev, nonce, block_ix, row_ix, reader, root),
-        SetField::Due => render_due(action, path, rev, nonce, block_ix, row_ix, reader, root),
-        SetField::Owner => render_owner(action, path, rev, nonce, block_ix, row_ix, reader, root),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_status(
-    action: &SetAction,
-    path: &str,
-    rev: &str,
-    nonce: &str,
-    block_ix: usize,
-    row_ix: usize,
-    reader: &WeakEntity<Reader>,
-    root: &Path,
-) -> AnyElement {
-    let label = action
-        .current
-        .clone()
-        .unwrap_or_else(|| "Set status".to_owned());
-    let options = action.options.clone();
-    let current = action.current.clone();
     let schema = Arc::clone(&action.schema);
     let path = path.to_owned();
     let rev = rev.to_owned();
     let reader = reader.clone();
     let root = root.to_path_buf();
-
-    Button::new(SharedString::from(format!(
-        "view-set-status-{nonce}-{block_ix}-{row_ix}"
-    )))
-    .small()
-    .ghost()
-    .flex_shrink_0()
-    .label(label)
-    .tooltip("Set status")
-    .debug_selector(move || format!("view-action-set-status-{block_ix}-{row_ix}"))
-    .dropdown_menu(move |mut menu, _, _| {
-        for option in &options {
-            let opt = option.clone();
-            let opt_selector = opt.clone();
-            let opt_label = opt.clone();
-            let is_current = current.as_deref() == Some(opt.as_str());
-            let reader = reader.clone();
-            let expected_root = root.clone();
-            let path = path.clone();
-            let rev = rev.clone();
-            let schema = Arc::clone(&schema);
-            menu = menu.item(
-                PopupMenuItem::element(move |_, _| {
-                    let opt_selector = opt_selector.clone();
-                    div()
-                        .debug_selector(move || {
-                            format!("view-action-set-status-opt-{block_ix}-{row_ix}-{opt_selector}")
-                        })
-                        .child(opt_label.clone())
-                })
-                .checked(is_current)
-                .on_click(move |_, window, cx| {
-                    let _ = reader.update(cx, |this, cx| {
-                        if this.vault_root != expected_root {
-                            return;
-                        }
-                        this.apply_view_frontmatter_set(
-                            path.clone(),
-                            rev.clone(),
-                            Arc::clone(&schema),
-                            SetField::Status,
-                            opt.clone(),
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-            );
-        }
-        menu
-    })
-    .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_due(
-    action: &SetAction,
-    path: &str,
-    rev: &str,
-    nonce: &str,
-    block_ix: usize,
-    row_ix: usize,
-    reader: &WeakEntity<Reader>,
-    root: &Path,
-) -> AnyElement {
-    let label = action
-        .current
-        .clone()
-        .unwrap_or_else(|| "Set due".to_owned());
-    let initial_date = action.current.as_deref().and_then(parse_iso_date);
-    let schema = Arc::clone(&action.schema);
-    let path = path.to_owned();
-    let rev = rev.to_owned();
-    let reader = reader.clone();
-    let root = root.to_path_buf();
-
-    Button::new(SharedString::from(format!(
-        "view-set-due-{nonce}-{block_ix}-{row_ix}"
-    )))
-    .small()
-    .ghost()
-    .flex_shrink_0()
-    .icon(IconName::Calendar)
-    .label(label)
-    .tooltip("Set due date")
-    .debug_selector(move || format!("view-action-set-due-{block_ix}-{row_ix}"))
-    .dropdown_menu(move |mut menu, window, cx| {
-        let today = schema.today_now();
-        let tomorrow = today.next_day().unwrap_or(today);
-        for (item_label, date, tag) in [
-            ("Due today", today, "today"),
-            ("Due tomorrow", tomorrow, "tomorrow"),
-        ] {
-            let formatted = format_iso_date(date);
-            let reader = reader.clone();
-            let expected_root = root.clone();
-            let path = path.clone();
-            let rev = rev.clone();
-            let schema = Arc::clone(&schema);
-            menu = menu.item(
-                PopupMenuItem::element(move |_, _| {
-                    div()
-                        .debug_selector(move || {
-                            format!("view-action-set-due-opt-{block_ix}-{row_ix}-{tag}")
-                        })
-                        .child(item_label)
-                })
-                .on_click(move |_, window, cx| {
-                    let _ = reader.update(cx, |this, cx| {
-                        if this.vault_root != expected_root {
-                            return;
-                        }
-                        this.apply_view_frontmatter_set(
-                            path.clone(),
-                            rev.clone(),
-                            Arc::clone(&schema),
-                            SetField::Due,
-                            formatted.clone(),
-                            window,
-                            cx,
-                        );
-                    });
-                }),
-            );
-        }
-
-        let calendar = cx.new(|cx| {
-            let mut state = CalendarState::new(window, cx);
-            let seed = initial_date.unwrap_or(today);
-            if let Some(date) = chrono::NaiveDate::from_ymd_opt(
-                seed.year(),
-                u8::from(seed.month()) as u32,
-                seed.day() as u32,
-            ) {
-                state.set_date(date, window, cx);
-            }
-            state
+    let apply: okilum_shell_text::reader_view_query_set_ui::ApplySet =
+        Rc::new(move |field, value, window, cx| {
+            let _ = reader.update(cx, |this, cx| {
+                if this.vault_root != root {
+                    return;
+                }
+                this.apply_view_frontmatter_set(
+                    path.clone(),
+                    rev.clone(),
+                    Arc::clone(&schema),
+                    field,
+                    value,
+                    window,
+                    cx,
+                );
+            });
         });
-        let cal_reader = reader.clone();
-        let cal_root = root.clone();
-        let cal_path = path.clone();
-        let cal_rev = rev.clone();
-        let cal_schema = Arc::clone(&schema);
-        cx.subscribe_in(&calendar, window, move |_, _, event, window, cx| {
-            let CalendarEvent::Selected(CalendarDate::Single(Some(date))) = event else {
-                return;
-            };
-            use chrono::Datelike;
-            let Ok(date) = time::Date::from_calendar_date(
-                date.year(),
-                (date.month() as u8).try_into().expect("calendar month"),
-                date.day() as u8,
-            ) else {
-                return;
-            };
-            let formatted = format_iso_date(date);
-            let _ = cal_reader.update(cx, |this, cx| {
-                if this.vault_root == cal_root {
-                    this.apply_view_frontmatter_set(
-                        cal_path.clone(),
-                        cal_rev.clone(),
-                        Arc::clone(&cal_schema),
-                        SetField::Due,
-                        formatted.clone(),
-                        window,
-                        cx,
-                    );
-                }
-            });
-            cx.emit(gpui::DismissEvent);
-        })
-        .detach();
-
-        menu.separator()
-            .label("Choose due date")
-            .item(PopupMenuItem::element(move |_, _| {
-                div()
-                    .id(SharedString::from(format!(
-                        "view-set-due-calendar-{block_ix}-{row_ix}"
-                    )))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(Calendar::new(&calendar).border_0())
-            }))
-    })
-    .into_any_element()
-}
-
-struct OwnerEditorState {
-    input: Entity<InputState>,
-    _enter: gpui::Subscription,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_owner(
-    action: &SetAction,
-    path: &str,
-    rev: &str,
-    nonce: &str,
-    block_ix: usize,
-    row_ix: usize,
-    reader: &WeakEntity<Reader>,
-    root: &Path,
-) -> AnyElement {
-    let label = action
-        .current
-        .clone()
-        .unwrap_or_else(|| "Set owner".to_owned());
-    let current = action.current.clone().unwrap_or_default();
-    let schema = Arc::clone(&action.schema);
-    let path = path.to_owned();
-    let rev = rev.to_owned();
-    let reader = reader.clone();
-    let root = root.to_path_buf();
-    let state_key = SharedString::from(format!("view-set-owner-state-{nonce}-{block_ix}-{row_ix}"));
-
-    Popover::new(SharedString::from(format!(
-        "view-set-owner-popover-{nonce}-{block_ix}-{row_ix}"
-    )))
-    .trigger(
-        Button::new(SharedString::from(format!(
-            "view-set-owner-{nonce}-{block_ix}-{row_ix}"
-        )))
-        .small()
-        .ghost()
-        .flex_shrink_0()
-        .label(label)
-        .tooltip("Set owner")
-        .debug_selector(move || format!("view-action-set-owner-{block_ix}-{row_ix}")),
-    )
-    .content(move |_popover_state: &mut PopoverState, window, cx| {
-        let popover = cx.entity().downgrade();
-        let initial = current.clone();
-        let enter_reader = reader.clone();
-        let enter_root = root.clone();
-        let enter_path = path.clone();
-        let enter_rev = rev.clone();
-        let enter_schema = Arc::clone(&schema);
-        let enter_popover = popover.clone();
-        let editor_state = window.use_keyed_state(state_key.clone(), cx, |window, cx| {
-            let input = cx.new(|cx| {
-                let mut state = InputState::new(window, cx).placeholder("owner-slug");
-                if !initial.is_empty() {
-                    state.set_value(initial.clone(), window, cx);
-                }
-                state
-            });
-            let _enter = cx.subscribe_in(&input, window, move |_, input, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let value = input.read(cx).value().trim().to_owned();
-                    let _ = enter_reader.update(cx, |this, cx| {
-                        if this.vault_root == enter_root {
-                            this.apply_view_frontmatter_set(
-                                enter_path.clone(),
-                                enter_rev.clone(),
-                                Arc::clone(&enter_schema),
-                                SetField::Owner,
-                                value.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    });
-                    let _ = enter_popover.update(cx, |state, cx| state.dismiss(window, cx));
-                }
-            });
-            OwnerEditorState { input, _enter }
-        });
-        let input = editor_state.read(cx).input.clone();
-        let submit_input = input.clone();
-        let submit_reader = reader.clone();
-        let submit_root = root.clone();
-        let submit_path = path.clone();
-        let submit_rev = rev.clone();
-        let submit_schema = Arc::clone(&schema);
-        h_flex()
-            .w(px(240.))
-            .p_2()
-            .gap_2()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .debug_selector(move || {
-                        format!("view-action-set-owner-input-{block_ix}-{row_ix}")
-                    })
-                    .child(Input::new(&input).small()),
-            )
-            .child(
-                Button::new(SharedString::from(format!(
-                    "view-set-owner-apply-{block_ix}-{row_ix}"
-                )))
-                .small()
-                .primary()
-                .label("Set")
-                .debug_selector(move || format!("view-action-set-owner-apply-{block_ix}-{row_ix}"))
-                .on_click(move |_, window, cx| {
-                    let value = submit_input.read(cx).value().trim().to_owned();
-                    let _ = submit_reader.update(cx, |this, cx| {
-                        if this.vault_root == submit_root {
-                            this.apply_view_frontmatter_set(
-                                submit_path.clone(),
-                                submit_rev.clone(),
-                                Arc::clone(&submit_schema),
-                                SetField::Owner,
-                                value.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    });
-                    let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
-                }),
-            )
-    })
-    .into_any_element()
-}
-
-fn parse_iso_date(text: &str) -> Option<time::Date> {
-    if text.len() != 10 {
-        return None;
-    }
-    time::Date::parse(
-        text,
-        &time::macros::format_description!("[year]-[month]-[day]"),
-    )
-    .ok()
-}
-
-fn format_iso_date(date: time::Date) -> String {
-    format!(
-        "{:04}-{:02}-{:02}",
-        date.year(),
-        u8::from(date.month()),
-        date.day()
+    okilum_shell_text::reader_view_query_set_ui::render_control(
+        action, nonce, block_ix, row_ix, apply,
     )
 }
 

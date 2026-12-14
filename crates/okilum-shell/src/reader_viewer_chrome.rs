@@ -54,48 +54,6 @@ struct HeaderKey {
     action_text_after: Option<&'static str>,
     deleted: bool,
 }
-#[derive(PartialEq)]
-struct ActionKey {
-    id: &'static str,
-    label: SharedString,
-    tooltip: SharedString,
-    reason: Option<SharedString>,
-    flags: (bool, bool, bool, bool, bool, bool),
-    priority: (u16, u16),
-    menu: (bool, bool),
-    minimum_width: f32,
-    live: Option<EntityId>,
-}
-impl From<&ViewerAction> for ActionKey {
-    fn from(action: &ViewerAction) -> Self {
-        Self {
-            id: action.id,
-            label: action.label.clone(),
-            tooltip: action.tooltip.clone(),
-            reason: action.disabled_reason.clone(),
-            flags: (
-                action.enabled,
-                action.toggled,
-                action.labelled,
-                action.label_by_default,
-                action.filled,
-                action.never_dropped,
-            ),
-            priority: (action.priority, action.collapse_priority),
-            menu: (action.menu.is_some(), action.caret),
-            minimum_width: action.minimum_width,
-            live: action.live.as_ref().map(|slot| slot.view.entity_id()),
-        }
-    }
-}
-
-#[derive(PartialEq)]
-struct FindKey {
-    input: EntityId,
-    scope: SharedString,
-    large_file: bool,
-}
-
 impl HeaderKey {
     fn new(reader: &Reader, _window: &Window, cx: &App) -> Self {
         let chrome = reader.viewer_header_chrome(cx);
@@ -402,48 +360,10 @@ impl Reader {
             .h(px(48.))
             .child(header)
             .children(live.into_iter().map(LiveSlot::overlay))
-            .children(find.map(|find| {
-                let bounds = self.viewer_find_bounds.clone();
-                canvas(
-                    move |_, window, cx| {
-                        bounds.get().map(|bounds| {
-                            let mut element = find.into_any_element();
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        })
-                    },
-                    |_, element, window, cx| {
-                        if let Some(mut element) = element {
-                            element.paint(window, cx);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full()
-            }))
+            .children(find.map(|find| measured_overlay(self.viewer_find_bounds.clone(), find)))
             // GPUI invalidates cached ancestors of notified child views. Save
             // therefore occupies its measured slot as a sibling overlay.
-            .children(save.map(|save| {
-                let bounds = self.viewer_save_bounds.clone();
-                canvas(
-                    move |_, window, cx| {
-                        bounds.get().map(|bounds| {
-                            let mut element = save.into_any_element();
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-                            element
-                        })
-                    },
-                    |_, element, window, cx| {
-                        if let Some(mut element) = element {
-                            element.paint(window, cx);
-                        }
-                    },
-                )
-                .absolute()
-                .size_full()
-            }))
+            .children(save.map(|save| measured_overlay(self.viewer_save_bounds.clone(), save)))
             .into_any_element()
     }
     pub(super) fn viewer_find_target(&self, cx: &App) -> Option<ViewerFindTarget> {

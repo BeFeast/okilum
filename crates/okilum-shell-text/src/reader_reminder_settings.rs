@@ -160,6 +160,32 @@ pub fn note_in_vault(root: &Path, chosen: &Path) -> Option<String> {
     (valid_note(&note) && chosen.is_file()).then_some(note)
 }
 
+/// Delivery bookkeeping lives with app state, never inside the vault.
+pub fn ledger_path(state: &Path, root: &Path) -> PathBuf {
+    state
+        .join("reminders")
+        .join(format!("{}.json", vault_key(root)))
+}
+
+pub fn load_ledger(path: &Path) -> okilum_core::reminder_schedule::Ledger {
+    match std::fs::read_to_string(path) {
+        Ok(json) => {
+            okilum_core::reminder_schedule::Ledger::from_json(&json).unwrap_or_else(|error| {
+                // Rebuilt silently by the next evaluation: never replay old reminders.
+                diagnostic_error!("Reminder ledger ignored: {error:#}");
+                okilum_core::reminder_schedule::Ledger::default()
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            okilum_core::reminder_schedule::Ledger::default()
+        }
+        Err(error) => {
+            diagnostic_error!("Reminder ledger unreadable: {error:#}");
+            okilum_core::reminder_schedule::Ledger::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

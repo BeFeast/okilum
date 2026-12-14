@@ -69,25 +69,7 @@ pub(super) fn key(root: &Path) -> String {
     okilum_shell_text::reader_reminder_settings::vault_key(root)
 }
 
-/// Delivery bookkeeping lives with app state, never inside the vault.
-fn ledger_path(state: &Path, root: &Path) -> PathBuf {
-    state.join("reminders").join(format!("{}.json", key(root)))
-}
-
-fn load(path: &Path) -> Ledger {
-    match std::fs::read_to_string(path) {
-        Ok(json) => Ledger::from_json(&json).unwrap_or_else(|error| {
-            // Rebuilt silently by the next evaluation: never replay old reminders.
-            diagnostic_error!("Reminder ledger ignored: {error:#}");
-            Ledger::default()
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
-        Err(error) => {
-            diagnostic_error!("Reminder ledger unreadable: {error:#}");
-            Ledger::default()
-        }
-    }
-}
+use okilum_shell_text::reader_reminder_settings::{ledger_path, load_ledger as load};
 
 pub(super) fn store(path: &Path, json: &str) -> std::io::Result<()> {
     okilum_shell_text::reader_reminder_settings::atomic_store(path, json)
@@ -296,78 +278,34 @@ impl Reader {
         if self.reminder_notifier.dismissed_missed.as_ref() == Some(&ids) {
             return None;
         }
-        let count = overdue.len();
-        let first = &overdue[0];
-        let summary = if count == 1 {
-            format!("Missed reminders (1): {} ({})", first.text, first.due)
-        } else {
-            format!(
-                "Missed reminders ({count}): {} ({}) and {} more",
-                first.text,
-                first.due,
-                count - 1
-            )
-        };
-        Some(
-            h_flex()
-                .debug_selector(|| "missed-reminders-banner".into())
-                .px_4()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(brand::palette(cx).border_subtle)
-                .bg(cx.theme().secondary)
-                .text_sm()
-                .text_color(cx.theme().foreground)
-                .child(div().flex_1().min_w_0().child(summary))
-                .child(
-                    Button::new("missed-reminders-banner-show")
-                        .debug_selector(|| "missed-reminders-banner-show".into())
-                        .small()
-                        .label("Show")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_reminders_view(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("missed-reminders-banner-dismiss")
-                        .debug_selector(|| "missed-reminders-banner-dismiss".into())
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Dismiss")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reminder_notifier.dismissed_missed = Some(ids.clone());
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
+        let show = cx.weak_entity();
+        let dismiss = cx.weak_entity();
+        Some(okilum_shell_text::reader_reminder_notify_ui::missed_banner(
+            &overdue,
+            Rc::new(move |window, cx| {
+                let _ = show.update(cx, |this, cx| this.show_reminders_view(window, cx));
+            }),
+            Rc::new(move |cx| {
+                let _ = dismiss.update(cx, |this, cx| {
+                    this.reminder_notifier.dismissed_missed = Some(ids.clone());
+                    cx.notify();
+                });
+            }),
+            cx,
+        ))
     }
 
     fn announce_missed_reminders(&mut self, missed: usize, cx: &mut Context<Self>) {
-        let message = if missed == 1 {
-            "1 missed reminder".to_owned()
-        } else {
-            format!("{missed} missed reminders")
-        };
         let reader = cx.weak_entity();
         let window = self.reader_window;
         let _ = window.update(cx, |_, window, cx| {
             reader_toast::push(
-                Notification::new().message(message).action(move |_, _, _| {
-                    let reader = reader.clone();
-                    Button::new("missed-reminders-show")
-                        .debug_selector(|| "missed-reminders-show".into())
-                        .ghost()
-                        .small()
-                        .label("Show")
-                        .on_click(move |_, window, cx| {
-                            let _ =
-                                reader.update(cx, |this, cx| this.show_reminders_view(window, cx));
-                        })
-                }),
+                okilum_shell_text::reader_reminder_notify_ui::missed_toast(
+                    missed,
+                    Rc::new(move |window, cx| {
+                        let _ = reader.update(cx, |this, cx| this.show_reminders_view(window, cx));
+                    }),
+                ),
                 Some(Duration::from_secs(8)),
                 window,
                 cx,

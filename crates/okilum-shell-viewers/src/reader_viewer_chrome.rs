@@ -97,6 +97,75 @@ impl LiveSlot {
     }
 }
 
+/// Header cache identity of one action.
+#[derive(PartialEq)]
+pub struct ActionKey {
+    id: &'static str,
+    label: SharedString,
+    tooltip: SharedString,
+    reason: Option<SharedString>,
+    flags: (bool, bool, bool, bool, bool, bool),
+    priority: (u16, u16),
+    menu: (bool, bool),
+    minimum_width: f32,
+    live: Option<EntityId>,
+}
+impl From<&ViewerAction> for ActionKey {
+    fn from(action: &ViewerAction) -> Self {
+        Self {
+            id: action.id,
+            label: action.label.clone(),
+            tooltip: action.tooltip.clone(),
+            reason: action.disabled_reason.clone(),
+            flags: (
+                action.enabled,
+                action.toggled,
+                action.labelled,
+                action.label_by_default,
+                action.filled,
+                action.never_dropped,
+            ),
+            priority: (action.priority, action.collapse_priority),
+            menu: (action.menu.is_some(), action.caret),
+            minimum_width: action.minimum_width,
+            live: action.live.as_ref().map(|slot| slot.view.entity_id()),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub struct FindKey {
+    pub input: EntityId,
+    pub scope: SharedString,
+    pub large_file: bool,
+}
+
+/// Paint `element` into the slot bounds measured during the previous layout,
+/// as a sibling overlay: a notified child view then never invalidates the
+/// cached header around it.
+pub fn measured_overlay(
+    bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    element: impl IntoElement + 'static,
+) -> impl IntoElement {
+    canvas(
+        move |_, window, cx| {
+            bounds.get().map(|bounds| {
+                let mut element = element.into_any_element();
+                element.layout_as_root(bounds.size.into(), window, cx);
+                element.prepaint_at(bounds.origin, window, cx);
+                element
+            })
+        },
+        |_, element, window, cx| {
+            if let Some(mut element) = element {
+                element.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 impl ViewerAction {
     pub fn new(
         id: &'static str,

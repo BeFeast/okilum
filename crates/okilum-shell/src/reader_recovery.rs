@@ -1,11 +1,10 @@
 //! A durable launch marker, separate from draft journals and disposable indexes.
+#[cfg(unix)]
 use anyhow::Result;
-use gpui::{App, Global};
-use std::{
-    fs::{self, File},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use gpui::App;
+#[cfg(unix)]
+use gpui::Global;
+use std::{path::Path, sync::Arc};
 
 /// Signal callbacks do only an atomic store. Saving, marker cleanup and GPUI
 /// shutdown always run on the normal application thread, never in a handler.
@@ -76,144 +75,9 @@ fn install_termination(cx: &mut App) {
     .detach();
 }
 
-#[cfg(windows)]
-fn marker_options() -> fs::OpenOptions {
-    use std::os::windows::fs::OpenOptionsExt;
-    let mut options = fs::OpenOptions::new();
-    // Deny other READ/WRITE opens, permit deletion of an acknowledged marker.
-    options
-        .read(true)
-        .write(true)
-        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE)
-        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_WRITE_THROUGH);
-    options
-}
-
-struct Run {
-    marker: PathBuf,
-    stale: Vec<PathBuf>,
-    _lock: File,
-}
-impl Drop for Run {
-    fn drop(&mut self) {
-        // Explicitly release the open-file-description lock before close. A
-        // concurrent subprocess fork may briefly retain a descriptor until exec.
-        // Keep the marker itself: only clean() acknowledges a safe shutdown.
-        #[cfg(unix)]
-        let _ = rustix::fs::flock(&self._lock, rustix::fs::FlockOperation::Unlock);
-    }
-}
-impl Run {
-    fn begin(directory: &Path) -> Result<Self> {
-        let directory = directory.join("reader-runs");
-        fs::create_dir_all(&directory)?;
-        let mut stale = Vec::new();
-        for entry in fs::read_dir(&directory)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|ext| ext != "active") {
-                continue;
-            }
-            #[cfg(unix)]
-            {
-                let file = File::open(&path)?;
-                match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                {
-                    Ok(()) => stale.push(path),
-                    Err(rustix::io::Errno::WOULDBLOCK) => (),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            #[cfg(windows)]
-            {
-                match marker_options().open(&path) {
-                    Ok(_) => stale.push(path),
-                    Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => (),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        let marker = directory.join(format!("{}.active", uuid::Uuid::new_v4()));
-        #[cfg(unix)]
-        let lock = {
-            let pending = marker.with_extension("pending");
-            let lock = File::create_new(&pending)?;
-            rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-            lock.sync_all()?;
-            fs::rename(pending, &marker)?;
-            File::open(&directory)?.sync_all()?;
-            lock
-        };
-        #[cfg(windows)]
-        let lock = {
-            // Creation and sharing exclusion happen in the same native open.
-            let lock = marker_options().create_new(true).open(&marker)?;
-            lock.sync_all()?;
-            lock
-        };
-        Ok(Self {
-            marker,
-            stale,
-            _lock: lock,
-        })
-    }
-
-    // Explicit only: dropping on panic must leave evidence of the failed launch.
-    fn clean(&self) -> Result<()> {
-        for path in self.stale.iter().chain(std::iter::once(&self.marker)) {
-            match fs::remove_file(path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        #[cfg(unix)]
-        File::open(self.marker.parent().unwrap())?.sync_all()?;
-        Ok(())
-    }
-}
-
-pub(crate) struct RecoveryStartup(pub bool);
-impl Global for RecoveryStartup {}
-
-pub(crate) fn is_recovering(cx: &App) -> bool {
-    cx.try_global::<RecoveryStartup>()
-        .is_some_and(|state| state.0)
-}
-
-/// Durable launch markers prepared off the main thread before platform init
-/// completes, so the fsyncs overlap with AppKit/Metal startup.
-pub(crate) struct Prepared {
-    runs: Vec<Run>,
-    recovering: bool,
-}
-
-impl Prepared {
-    pub(crate) fn begin(directory: &Path, config_directory: Option<&Path>) -> Self {
-        // Track both historical locations: moving either one aside must not hide a
-        // crash recorded in the other. Neither journals nor preferences are moved.
-        let mut directories = vec![directory.to_path_buf()];
-        if let Some(config) = config_directory {
-            if config != directory {
-                directories.push(config.to_path_buf());
-            }
-        }
-        let mut runs = Vec::new();
-        let mut recovering = false;
-        for directory in directories {
-            match Run::begin(&directory) {
-                Ok(run) => {
-                    recovering |= !run.stale.is_empty();
-                    runs.push(run);
-                }
-                Err(error) => {
-                    recovering = true;
-                    diagnostic_error!("Cannot record Reader launch: {error}");
-                }
-            }
-        }
-        Self { runs, recovering }
-    }
-}
+#[cfg(test)]
+use okilum_shell_platform::launch_marker::Run;
+pub(crate) use okilum_shell_platform::launch_marker::{is_recovering, Prepared, RecoveryStartup};
 
 pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
     // Tests install their own isolated signal handlers in subprocesses.
@@ -250,6 +114,7 @@ pub(crate) fn install(directory: &Path, config_directory: Option<&Path>, cx: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, path::PathBuf};
     #[gpui::test]
     fn os_quit_cleans_both_launch_markers(cx: &mut gpui::TestAppContext) {
         let root = tempfile::tempdir().unwrap();
@@ -361,7 +226,7 @@ mod tests {
         assert!(concurrent.stale.is_empty());
         concurrent.clean().unwrap();
         #[cfg(unix)]
-        let inherited = first._lock.try_clone().unwrap();
+        let inherited = first.lock().try_clone().unwrap();
         drop(first); // Release synchronously even while a duplicated descriptor exists.
         let recovered = Run::begin(&directory).unwrap();
         assert_eq!(recovered.stale.len(), 1);

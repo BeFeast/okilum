@@ -31,6 +31,7 @@ pub mod reader_image;
 pub mod reader_image_actions;
 pub mod reader_image_metadata;
 pub mod reader_media;
+pub mod reader_open_intent;
 pub mod reader_pdf;
 pub mod reader_pin_row;
 pub mod reader_plain_text;

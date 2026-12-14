@@ -11,6 +11,10 @@
 mod diagnostic_io;
 
 pub mod about;
+// #1110, #3333: the launch trace, its writer thread and the bounded diagnostic log.
+pub mod diagnostic_trace;
+// The "Items needing attention" dialog for unreadable notes and warnings.
+pub mod diagnostic_attention;
 // #974, #3307: pure uninstall purge and unsaved-draft settlement engine.
 pub mod app_footprint_purge;
 // #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.
@@ -22,6 +26,8 @@ pub mod draft_shortcut_gnome;
 // #3473: the Hyprland New draft binding in the user's compositor config.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_hyprland;
+// #3473: the New draft key combination and its Linux preference file.
+pub mod draft_shortcut_keys;
 // #3473: storing `draft-shortcut.json` around a Linux binding change.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_store;
@@ -37,6 +43,8 @@ pub mod gpu_warmup;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub mod heic;
 pub mod hooks;
+// #1110: durable launch markers that detect a crashed previous run.
+pub mod launch_marker;
 #[cfg(windows)]
 pub mod markdown_handler;
 #[cfg(test)]

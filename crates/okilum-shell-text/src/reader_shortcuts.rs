@@ -1,6 +1,9 @@
 //! Pure shortcut-sheet formatting, keycap rendering, and filtering helpers
 //! below the okilum app crate (epic #3241).
 use gpui::*;
+use gpui_base::ElementExt as _;
+use gpui_component::input::{Input, InputState};
+use gpui_component::{h_flex, v_flex};
 use okilum_shell_kit::brand;
 use okilum_shell_platform::platform::labels::Os;
 
@@ -220,6 +223,108 @@ pub fn matches(row: &Row, query: &str) -> bool {
             .keys
             .iter()
             .any(|key| key.to_lowercase().contains(&query))
+}
+
+/// The keyboard shortcut sheet overlay: the filter field and `rows` under
+/// group titles. A press outside the sheet calls `close`.
+pub fn sheet(
+    input: &Entity<InputState>,
+    rows: &[Row],
+    close: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let palette = brand::palette(cx);
+    let tokens = brand::reader_palette(cx);
+    let mut list = v_flex()
+        .id("shortcut-sheet-list")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_2()
+        .pb_2();
+    let mut group = None;
+    for (ix, row) in rows.iter().enumerate() {
+        if group != Some(row.group) {
+            group = Some(row.group);
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text_muted)
+                    .child(row.group.title()),
+            );
+        }
+        list = list.child(
+            h_flex()
+                .id(("shortcut-sheet-row", ix))
+                .h(px(30.))
+                .flex_none()
+                .px_2()
+                .gap_3()
+                .rounded(px(6.))
+                .hover(|s| s.bg(tokens.hover))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(row.label),
+                )
+                .child(
+                    h_flex().flex_none().gap_1().children(
+                        row.keys
+                            .iter()
+                            .take(2)
+                            .map(|key| key_cap(key.clone(), palette, tokens)),
+                    ),
+                ),
+        );
+    }
+    if rows.is_empty() {
+        list = list.child(
+            div()
+                .px_2()
+                .py_3()
+                .text_sm()
+                .text_color(palette.text_muted)
+                .child("No matching shortcuts"),
+        );
+    }
+    div()
+        .id("shortcut-sheet-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_prepaint(gpui_base::GlobalState::record_native_overlay)
+        .flex()
+        .justify_center()
+        .pt(px(56.))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| close(window, cx))
+        .child(
+            v_flex()
+                .id("shortcut-sheet")
+                .debug_selector(|| "shortcut-sheet".into())
+                .key_context("ShortcutSheet")
+                .occlude()
+                .on_prepaint(gpui_base::GlobalState::record_native_overlay)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .w(px(520.))
+                .max_w_full()
+                .h(px(456.))
+                .rounded(px(12.))
+                .bg(palette.surface)
+                .text_color(palette.text)
+                .shadow_lg()
+                .child(div().p_2().child(Input::new(input).cleanable(true)))
+                .child(list),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

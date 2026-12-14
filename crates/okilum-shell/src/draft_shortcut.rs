@@ -6,8 +6,6 @@ use gpui_component::{
     v_flex,
 };
 #[cfg(target_os = "linux")]
-use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
 use std::io::Write as _;
 
 #[cfg(target_os = "linux")]
@@ -29,129 +27,15 @@ pub(crate) use hyprland::{
 #[cfg(target_os = "linux")]
 pub(crate) use wayland::activate_wayland;
 
-#[cfg(target_os = "linux")]
-const DEFAULT: &str = "Ctrl+Alt+N";
 #[cfg(target_os = "macos")]
 use okilum_draft_shortcut::{BindingStatus, Preference};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Shortcut {
-    control: bool,
-    alt: bool,
-    shift: bool,
-    super_key: bool,
-    key: u8,
-}
-
-impl Shortcut {
-    fn parse(text: &str) -> anyhow::Result<Self> {
-        let mut parts = text.split('+').map(str::trim);
-        let key = parts.next_back().unwrap_or_default().as_bytes();
-        let [key] = key else {
-            anyhow::bail!("Use one letter or digit as the last key")
-        };
-        anyhow::ensure!(
-            key.is_ascii_alphanumeric(),
-            "Use one letter or digit as the last key"
-        );
-        let mut shortcut = Self {
-            control: false,
-            alt: false,
-            shift: false,
-            super_key: false,
-            key: key.to_ascii_uppercase(),
-        };
-        for modifier in parts {
-            let flag = match modifier.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => &mut shortcut.control,
-                "alt" | "option" => &mut shortcut.alt,
-                "shift" => &mut shortcut.shift,
-                "cmd" | "command" | "super" | "meta" => &mut shortcut.super_key,
-                _ => anyhow::bail!("Use Ctrl, Alt, Shift or {}", super_label()),
-            };
-            anyhow::ensure!(!*flag, "Use each modifier once");
-            *flag = true;
-        }
-        anyhow::ensure!(
-            shortcut.control || shortcut.alt || shortcut.super_key,
-            "Include Ctrl, Alt or {}",
-            super_label()
-        );
-        Ok(shortcut)
-    }
-
-    fn format(self, modifiers: [&str; 4], separator: &str, lower: bool) -> String {
-        let key = char::from(if lower {
-            self.key.to_ascii_lowercase()
-        } else {
-            self.key
-        })
-        .to_string();
-        [self.control, self.alt, self.shift, self.super_key]
-            .into_iter()
-            .zip(modifiers)
-            .filter_map(|(active, name)| active.then_some(name))
-            .chain(std::iter::once(key.as_str()))
-            .collect::<Vec<_>>()
-            .join(separator)
-    }
-
-    fn label(self) -> String {
-        self.format(["Ctrl", "Alt", "Shift", super_label()], "+", false)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn gnome(self) -> String {
-        self.format(["<Control>", "<Alt>", "<Shift>", "<Super>"], "", true)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn portal(self) -> String {
-        self.format(["CTRL", "ALT", "SHIFT", "LOGO"], "+", true)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn kde(self) -> i32 {
-        // Qt::KeyboardModifier | Qt::Key, serialized as QKeySequence.
-        i32::from(self.key)
-            | (i32::from(self.shift) << 25)
-            | (i32::from(self.control) << 26)
-            | (i32::from(self.alt) << 27)
-            | (i32::from(self.super_key) << 28)
-    }
-}
-
-const fn super_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Cmd"
-    } else {
-        "Super"
-    }
-}
+use okilum_shell_platform::draft_shortcut_keys::Shortcut;
+#[cfg(target_os = "linux")]
+use okilum_shell_platform::draft_shortcut_keys::{read_preference, Preference};
 
 #[cfg(target_os = "linux")]
 use okilum_shell_platform::draft_shortcut_uninstall::{Desktop, Kind, PersistentBinding, Removal};
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Deserialize, Serialize)]
-struct Preference {
-    enabled: bool,
-    combination: String,
-    #[cfg(target_os = "linux")]
-    backend: Option<Kind>,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for Preference {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            combination: DEFAULT.into(),
-            #[cfg(target_os = "linux")]
-            backend: None,
-        }
-    }
-}
 
 struct State {
     path: PathBuf,
@@ -251,15 +135,6 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
 }
 
 #[cfg(target_os = "linux")]
-fn read_preference(path: &Path) -> anyhow::Result<Preference> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preference::default()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn describe_binding(binding: &PersistentBinding) -> String {
     binding.describe(kde::desktop_path().ok().as_deref())
 }
@@ -300,45 +175,7 @@ fn open(session_directory: Option<PathBuf>, token: Option<String>, cx: &mut App)
 }
 
 #[cfg(target_os = "linux")]
-fn persist(path: &Path, value: &Preference) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    let parent = path
-        .parent()
-        .context("Shortcut settings folder is unavailable")?;
-    std::fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-use okilum_shell_platform::draft_shortcut_store::{reconcile, store, Applied, Record};
-
-#[cfg(target_os = "linux")]
-impl Record for Preference {
-    type Key = okilum_shell_platform::draft_shortcut_hyprland::Shortcut;
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-    fn key(&self) -> Option<Self::Key> {
-        Shortcut::parse(&self.combination).ok().map(hyprland::key)
-    }
-    fn set_key(&mut self, key: Self::Key) {
-        self.combination = key.label();
-    }
-    fn backend(&self) -> Option<Kind> {
-        self.backend
-    }
-    fn set_backend(&mut self, backend: Option<Kind>) {
-        self.backend = backend;
-    }
-    fn persist(&self, path: &Path) -> anyhow::Result<()> {
-        persist(path, self)
-    }
-}
+use okilum_shell_platform::draft_shortcut_store::{reconcile, store, Applied};
 
 #[cfg(target_os = "macos")]
 use macos::apply;
