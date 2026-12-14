@@ -87,7 +87,7 @@ struct Publication {
 
 impl Publication {
     fn open(root: &Path, schema: Arc<FieldSchema>) -> Result<Self> {
-        let (vault, sources) = Vault::scan_snapshot_with(root, &mut |_, _| Ok(()))?;
+        let (vault, sources) = Vault::scan_snapshot_read_only_with(root, &mut |_, _| Ok(()))?;
         let projection = Projection::build(
             schema,
             sources.iter().map(|(path, bytes)| Source {
@@ -142,6 +142,29 @@ pub fn run(root: &Path, request: RunRequest) -> Result<Result<ViewResult, Vec<Fi
 }
 
 fn open_root(root: &Path) -> Result<RootedSource> {
+    #[cfg(windows)]
+    let absolute;
+    #[cfg(windows)]
+    let root = {
+        use std::path::Prefix;
+
+        let normalize = match root.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                matches!(prefix.kind(), Prefix::Disk(_)) && root.is_absolute()
+            }
+            Some(Component::Normal(_) | Component::CurDir | Component::ParentDir) => true,
+            _ => false,
+        };
+        if normalize {
+            // Resolve ordinary DOS paths lexically. Canonicalizing here would
+            // follow reparse points before RootedSource can check the ancestry.
+            absolute = std::path::absolute(root)
+                .with_context(|| format!("cannot resolve vault path '{}'", root.display()))?;
+            absolute.as_path()
+        } else {
+            root
+        }
+    };
     RootedSource::new(root)
         .map_err(|error| anyhow::anyhow!("cannot open vault '{}': {error:?}", root.display()))
 }
