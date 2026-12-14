@@ -347,10 +347,9 @@ fn sweep(state: &Path, now: u64) {
 }
 
 /// Reports on a background thread what this process's restart attempt
-/// installed. `log` gets the outcome name and diagnostic; the message box
-/// appears when the update was not installed. `on_outcome` receives the
-/// user-facing failure message (if any) so the shell can surface it in updater
-/// status or release its startup check hold (#3320).
+/// installed. `log` gets the outcome name and diagnostic. `on_outcome`
+/// receives the user-facing failure message (if any) so the shell can check
+/// its epoch, surface the status, and call `show` only when still current (#3320).
 pub fn report_in_background_then(
     state: PathBuf,
     launch: Launch,
@@ -379,7 +378,7 @@ pub fn report_in_background_then(
                 velopack.as_deref(),
                 wait,
                 log,
-                show,
+                |_| {},
             );
             on_outcome(message);
         });

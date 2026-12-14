@@ -484,21 +484,22 @@ pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
             launch,
             super::restart_feedback::record,
             move |message| {
-                let may_publish = super::finish_restart_reconciliation(token, message.is_some());
-                if !may_publish {
-                    return;
-                }
-                if let Some(message) = message {
-                    super::status::set(super::status::CheckStatus::Note(message.clone()));
-                    super::restart_feedback::refused(message);
-                } else if installed {
+                let failed = message.is_some();
+                let published = super::finish_restart_reconciliation(token, failed, || {
+                    if let Some(message) = message {
+                        super::status::set(super::status::CheckStatus::Note(message.clone()));
+                        super::restart_feedback::refused(message.clone());
+                        restart_record::show(message);
+                    }
+                });
+                if published && !failed && installed {
                     super::startup_check();
                 }
             },
-        ) {
-            if super::finish_restart_reconciliation(token, false) && installed {
-                super::startup_check();
-            }
+        ) && super::finish_restart_reconciliation(token, false, || {})
+            && installed
+        {
+            super::startup_check();
         }
     } else if installed {
         super::startup_check();

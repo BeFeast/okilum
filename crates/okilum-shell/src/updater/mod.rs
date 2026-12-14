@@ -94,13 +94,6 @@ struct AutoCheckHold {
     user_actions: u64,
 }
 impl AutoCheckHold {
-    const fn new() -> Self {
-        Self {
-            reconciling: false,
-            failure_held: false,
-            user_actions: 0,
-        }
-    }
     #[cfg(any(windows, test))]
     fn begin_reconciliation(&mut self) -> u64 {
         self.reconciling = true;
@@ -119,54 +112,58 @@ impl AutoCheckHold {
         self.user_actions = self.user_actions.wrapping_add(1);
         self.failure_held = false;
     }
-    fn blocks_automatic(&self) -> bool {
-        self.reconciling || self.failure_held
+    fn admit(
+        &mut self,
+        schedule: &mut Schedule,
+        trigger: Trigger,
+        (now, interval): (Duration, Duration),
+        (available, auto_policy): (bool, bool),
+        start: impl FnOnce() -> bool,
+    ) -> bool {
+        if trigger.manual() {
+            self.on_user_action();
+        }
+        let enabled = available
+            && (trigger.manual() || (!(self.reconciling || self.failure_held) && auto_policy));
+        schedule.run(now, trigger, enabled, interval, start)
     }
 }
-static AUTO_CHECK_HOLD: Mutex<AutoCheckHold> = Mutex::new(AutoCheckHold::new());
+static AUTO_CHECK_HOLD: Mutex<AutoCheckHold> = Mutex::new(AutoCheckHold {
+    reconciling: false,
+    failure_held: false,
+    user_actions: 0,
+});
 
 #[cfg(windows)]
 pub(super) fn begin_restart_reconciliation() -> u64 {
     AUTO_CHECK_HOLD.lock().unwrap().begin_reconciliation()
 }
 #[cfg(windows)]
-pub(super) fn finish_restart_reconciliation(token: u64, failed: bool) -> bool {
-    AUTO_CHECK_HOLD
-        .lock()
-        .unwrap()
-        .finish_reconciliation(token, failed)
+pub(super) fn finish_restart_reconciliation(
+    token: u64,
+    failed: bool,
+    publish: impl FnOnce(),
+) -> bool {
+    let mut hold = AUTO_CHECK_HOLD.lock().unwrap();
+    let ok = hold.finish_reconciliation(token, failed);
+    if ok {
+        publish();
+    }
+    ok
 }
 #[cfg(windows)]
 pub(super) fn note_explicit_update_action() {
     AUTO_CHECK_HOLD.lock().unwrap().on_user_action();
 }
 
-fn admit_check(
-    schedule: &mut Schedule,
-    hold: &mut AutoCheckHold,
-    now: Duration,
-    trigger: Trigger,
-    (available, auto_policy): (bool, bool),
-    interval: Duration,
-    start: impl FnOnce() -> bool,
-) -> bool {
-    if trigger.manual() {
-        hold.on_user_action();
-    }
-    let enabled = available && (trigger.manual() || (!hold.blocks_automatic() && auto_policy));
-    schedule.run(now, trigger, enabled, interval, start)
-}
-
 fn run_check(trigger: Trigger) {
     let (mut sched, mut hold) = (schedule().lock().unwrap(), AUTO_CHECK_HOLD.lock().unwrap());
     let policy = (available(), automatic_policy_enabled());
-    admit_check(
+    hold.admit(
         &mut sched,
-        &mut hold,
-        now(),
         trigger,
+        (now(), recheck_interval()),
         policy,
-        recheck_interval(),
         || start_check(trigger),
     );
 }
@@ -181,7 +178,8 @@ fn automatic_policy_enabled() -> bool {
 
 #[cfg(target_os = "macos")]
 fn automatic_checks_enabled() -> bool {
-    !AUTO_CHECK_HOLD.lock().unwrap().blocks_automatic() && available() && automatic_policy_enabled()
+    let hold = AUTO_CHECK_HOLD.lock().unwrap();
+    !(hold.reconciling || hold.failure_held) && available() && automatic_policy_enabled()
 }
 
 fn start_check(trigger: Trigger) -> bool {
@@ -852,7 +850,7 @@ mod tests {
             Duration::ZERO,
             scheduler::MAX_INTERVAL,
         )));
-        let hold = Rc::new(RefCell::new(AutoCheckHold::new()));
+        let hold = Rc::new(RefCell::new(AutoCheckHold::default()));
         let trigger = {
             let (e, s, sc, h) = (
                 elapsed.clone(),
@@ -861,14 +859,11 @@ mod tests {
                 hold.clone(),
             );
             move |kind| {
-                let (mut sc, mut h) = (sc.borrow_mut(), h.borrow_mut());
-                admit_check(
-                    &mut sc,
-                    &mut h,
-                    e.get(),
+                h.borrow_mut().admit(
+                    &mut sc.borrow_mut(),
                     kind,
+                    (e.get(), scheduler::MAX_INTERVAL),
                     (true, true),
-                    scheduler::MAX_INTERVAL,
                     || {
                         s.set(s.get() + 1);
                         true
