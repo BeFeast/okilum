@@ -462,14 +462,6 @@ impl Reader {
             .filter(|entry| entry.kind != okilum_core::vault::EntryKind::Directory)
             .count();
         let footer = self.now_tree_footer(format!("Tree · {file_count} files"), cx);
-        let times = self.workbench_times.clone();
-        let directories: std::collections::HashSet<String> = self
-            .vault
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == okilum_core::vault::EntryKind::Directory)
-            .map(|entry| entry.path.clone())
-            .collect();
         let root = self.vault_root.clone();
         let generation = self.watcher_generation;
         let toggle_reader = cx.entity().downgrade();
@@ -492,13 +484,8 @@ impl Reader {
                 warning,
                 waiting,
                 footer,
-                format_time: std::rc::Rc::new(move |seconds| {
-                    times
-                        .get(&seconds)
-                        .cloned()
-                        .unwrap_or_else(|| shown_time(seconds))
-                }),
-                is_directory: std::rc::Rc::new(move |path| directories.contains(path)),
+                format_time: &|seconds| self.workbench_time(seconds),
+                is_directory: &|path| self.tree.is_directory(path),
                 on_toggle_section: std::rc::Rc::new(move |key, expanded, cx| {
                     let _ = toggle_reader
                         .update(cx, |this, cx| this.toggle_now_section(&key, expanded, cx));
