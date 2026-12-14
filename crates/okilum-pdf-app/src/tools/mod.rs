@@ -257,6 +257,24 @@ impl std::fmt::Display for ToolError {
             Self::Compress(okilum_pdf::ops::compress::CompressError::Signed) => f.write_str(
                 "Cannot compress a signed PDF because rewriting it would invalidate its signature.",
             ),
+            Self::Compress(okilum_pdf::ops::compress::CompressError::HasRevisionHistory) => {
+                f.write_str("This PDF has revision history (incremental updates); not compressed.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::DamagedStructure(reason)) => {
+                write!(
+                    f,
+                    "This PDF has damaged structure ({reason}); not compressed."
+                )
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::TooLarge {
+                bytes,
+                max_bytes,
+            }) => write!(
+                f,
+                "This PDF is too large to compress losslessly ({} > {} limit).",
+                compress::format_bytes(*bytes),
+                compress::format_bytes(*max_bytes),
+            ),
             Self::Compress(error) => write!(f, "{error}"),
             Self::Output(error) => write!(f, "{error}"),
             Self::Io(message) => f.write_str(message),

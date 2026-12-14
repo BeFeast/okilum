@@ -1,22 +1,37 @@
 //! Lossless stream compression via `lopdf` (#3883, epic #3369).
 //!
 //! Compresses uncompressed streams with FlateDecode while preserving document
-//! structure, refusing signed or encrypted PDFs, and publishing a verified
-//! sibling copy only when the result is strictly smaller than the source.
+//! structure, refusing signed, encrypted, incrementally updated, damaged-xref,
+//! or oversized PDFs, and publishing a verified sibling copy only when the
+//! result is strictly smaller than the source.
 
 use crate::output::{check_cancel, verification_ink};
 use crate::{
     scan_signatures, write_output, OpenError, OutputCheck, OutputError, OutputTarget, PdfDocument,
     PublishedOutput, SignatureScan,
 };
+use lopdf::xref::XrefEntry;
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Maximum input PDF size accepted for in-memory lossless compression (64 MiB).
+///
+/// With sequential drops (`lopdf_doc` dropped before PDFium source open, and
+/// PDFium source dropped before `write_output`), worst-case peak memory during
+/// verification stays bounded around ~350 MiB for a 64 MiB input rather than
+/// growing into multi-GiB on ~512 MiB files.
+pub const MAX_COMPRESS_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum CompressError {
     Cancelled,
     Encrypted,
     Signed,
+    HasRevisionHistory,
+    DamagedStructure(String),
+    TooLarge { bytes: u64, max_bytes: u64 },
     Open(OpenError),
     Unreadable(String),
     SaveFailed(String),
@@ -32,6 +47,18 @@ impl std::fmt::Display for CompressError {
             ),
             Self::Signed => f.write_str(
                 "cannot compress a signed PDF because rewriting it would invalidate its signature",
+            ),
+            Self::HasRevisionHistory => {
+                f.write_str("PDF has revision history (incremental updates); not compressed")
+            }
+            Self::DamagedStructure(reason) => {
+                write!(f, "PDF has damaged structure ({reason}); not compressed")
+            }
+            Self::TooLarge { bytes, max_bytes } => write!(
+                f,
+                "PDF is too large for lossless compression ({} MiB exceeds {} MiB limit)",
+                bytes / (1024 * 1024),
+                max_bytes / (1024 * 1024),
             ),
             Self::Open(error) => write!(f, "could not open PDF: {error:?}"),
             Self::Unreadable(reason) => write!(f, "could not read PDF structure: {reason}"),
@@ -62,39 +89,45 @@ pub enum CompressOutcome {
 /// Losslessly compress streams in `bytes` and publish a verified
 /// `<stem> (compressed).pdf` sibling copy when strictly smaller.
 ///
-/// The source file is never modified. Encrypted and signed PDFs are refused.
+/// The source file is never modified. Encrypted, signed, incrementally
+/// updated, damaged-xref, and oversized PDFs are refused.
 pub fn save_compressed_copy_with_cancel(
     source_path: &Path,
     bytes: &[u8],
+    cancel: &AtomicBool,
+) -> Result<CompressOutcome, CompressError> {
+    save_compressed_copy_with_limit(source_path, bytes, MAX_COMPRESS_BYTES, cancel)
+}
+
+fn save_compressed_copy_with_limit(
+    source_path: &Path,
+    bytes: &[u8],
+    max_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<CompressOutcome, CompressError> {
     if cancel.load(Ordering::Acquire) {
         return Err(CompressError::Cancelled);
     }
 
-    // 1. Inspect with lopdf and refuse encrypted or unreadable PDFs.
-    let mut lopdf_doc = match lopdf::Document::load_mem(bytes) {
-        Ok(doc) => doc,
-        Err(error) => {
-            if matches!(
-                PdfDocument::open(bytes.to_vec(), None),
-                Err(OpenError::NeedsPassword)
-            ) {
-                return Err(CompressError::Encrypted);
-            }
-            return Err(CompressError::Unreadable(error.to_string()));
-        }
-    };
-    if lopdf_doc.was_encrypted() || lopdf_doc.trailer.has(b"Encrypt") {
-        return Err(CompressError::Encrypted);
+    let original_bytes = bytes.len() as u64;
+    if original_bytes > max_bytes {
+        return Err(CompressError::TooLarge {
+            bytes: original_bytes,
+            max_bytes,
+        });
     }
 
-    // 2. Refuse signed PDFs (and fail closed if signature status is uncertain).
+    // 1. Refuse signed PDFs first (and drop the scan's lopdf Document before loading our own).
     match scan_signatures(bytes) {
         SignatureScan::Clean => {}
         SignatureScan::Signed(_) => return Err(CompressError::Signed),
         SignatureScan::Uncertain(reason) => {
-            if reason.contains("encrypted") {
+            if reason.contains("encrypted")
+                || matches!(
+                    PdfDocument::open(bytes.to_vec(), None),
+                    Err(OpenError::NeedsPassword)
+                )
+            {
                 return Err(CompressError::Encrypted);
             }
             return Err(CompressError::Unreadable(reason));
@@ -105,59 +138,95 @@ pub fn save_compressed_copy_with_cancel(
         return Err(CompressError::Cancelled);
     }
 
-    // 3. Open with PDFium to confirm unencrypted status and capture verification baseline.
-    let source = PdfDocument::open(bytes.to_vec(), None).map_err(|error| match error {
-        OpenError::NeedsPassword => CompressError::Encrypted,
-        other => CompressError::Open(other),
-    })?;
-    if source.encryption().is_some() {
-        return Err(CompressError::Encrypted);
+    // 2. Refuse incremental updates (multiple %%EOF markers) before parsing.
+    if count_eof_markers(bytes) > 1 {
+        return Err(CompressError::HasRevisionHistory);
     }
 
-    // 4. Losslessly compress uncompressed streams using FlateDecode, keeping any
-    //    stream unchanged if compression does not make it smaller.
-    let mut streams_compressed = 0usize;
-    for object in lopdf_doc.objects.values_mut() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(CompressError::Cancelled);
+    // 3. Parse with lopdf, verify xref integrity, and refuse encrypted/incremental/damaged PDFs.
+    let (proposed, graph_baseline) = {
+        let mut lopdf_doc = match Document::load_mem(bytes) {
+            Ok(doc) => doc,
+            Err(error) => {
+                if matches!(
+                    PdfDocument::open(bytes.to_vec(), None),
+                    Err(OpenError::NeedsPassword)
+                ) {
+                    return Err(CompressError::Encrypted);
+                }
+                return Err(CompressError::Unreadable(error.to_string()));
+            }
+        };
+        if lopdf_doc.was_encrypted() || lopdf_doc.trailer.has(b"Encrypt") {
+            return Err(CompressError::Encrypted);
         }
-        if let lopdf::Object::Stream(stream) = object {
-            let skip_special = matches!(
-                stream.dict.get(b"Type"),
-                Ok(lopdf::Object::Name(name)) if name == b"XRef" || name == b"ObjStm"
-            );
-            if stream.allows_compression && !stream.is_compressed() && !skip_special {
-                let original_len = stream.content.len();
-                let original_dict = stream.dict.clone();
-                let original_content = stream.content.clone();
-                if stream.compress().is_ok() {
-                    if stream.content.len() < original_len {
-                        streams_compressed += 1;
-                    } else {
-                        stream.dict = original_dict;
-                        stream.content = original_content;
+        if lopdf_doc.trailer.has(b"Prev") {
+            return Err(CompressError::HasRevisionHistory);
+        }
+
+        verify_source_xref(bytes, &lopdf_doc)?;
+        let reachable = collect_reachable_objects(&lopdf_doc)?;
+
+        // 4. Losslessly compress uncompressed streams using FlateDecode, keeping any
+        //    stream unchanged if compression does not make it smaller.
+        let mut streams_compressed = 0usize;
+        let mut compressed_stream_ids = BTreeSet::new();
+        let mut original_uncompressed_hashes: BTreeMap<ObjectId, [u8; 32]> = BTreeMap::new();
+
+        for (&id, object) in &mut lopdf_doc.objects {
+            if cancel.load(Ordering::Acquire) {
+                return Err(CompressError::Cancelled);
+            }
+            if let Object::Stream(stream) = object {
+                let skip_special = matches!(
+                    stream.dict.get(b"Type"),
+                    Ok(Object::Name(name)) if name == b"XRef" || name == b"ObjStm"
+                );
+                if stream.allows_compression && !stream.is_compressed() && !skip_special {
+                    let original_len = stream.content.len();
+                    let original_dict = stream.dict.clone();
+                    let original_content = stream.content.clone();
+                    if stream.compress().is_ok() {
+                        if stream.content.len() < original_len {
+                            original_uncompressed_hashes
+                                .insert(id, sha256_bytes(&original_content));
+                            compressed_stream_ids.insert(id);
+                            streams_compressed += 1;
+                        } else {
+                            stream.dict = original_dict;
+                            stream.content = original_content;
+                        }
                     }
                 }
             }
         }
-    }
 
-    let original_bytes = bytes.len() as u64;
-    if streams_compressed == 0 {
-        return Ok(CompressOutcome::NoSavings {
-            original_bytes,
-            candidate_bytes: original_bytes,
-        });
-    }
+        if streams_compressed == 0 {
+            return Ok(CompressOutcome::NoSavings {
+                original_bytes,
+                candidate_bytes: original_bytes,
+            });
+        }
 
-    if cancel.load(Ordering::Acquire) {
-        return Err(CompressError::Cancelled);
-    }
+        if cancel.load(Ordering::Acquire) {
+            return Err(CompressError::Cancelled);
+        }
 
-    let mut proposed = Vec::with_capacity(bytes.len());
-    lopdf_doc
-        .save_to(&mut proposed)
-        .map_err(|error| CompressError::SaveFailed(error.to_string()))?;
+        let baseline = build_object_graph_baseline(
+            &lopdf_doc,
+            reachable,
+            &compressed_stream_ids,
+            &original_uncompressed_hashes,
+        );
+
+        let mut proposed = Vec::with_capacity(bytes.len());
+        lopdf_doc
+            .save_to(&mut proposed)
+            .map_err(|error| CompressError::SaveFailed(error.to_string()))?;
+
+        // `lopdf_doc` drops here before PDFium opens the source document.
+        (proposed, baseline)
+    };
 
     let candidate_bytes = proposed.len() as u64;
     if candidate_bytes >= original_bytes {
@@ -167,24 +236,42 @@ pub fn save_compressed_copy_with_cancel(
         });
     }
 
-    // 5. Capture per-page baseline (sizes, text, render ink, outline) before staging.
-    let expected_pages = source.sizes().len();
-    let expected_sizes = source.sizes().to_vec();
-    let expected_outline = source.outline();
-    let mut expected_texts = Vec::with_capacity(expected_pages);
-    let mut expected_ink = Vec::with_capacity(expected_pages);
-    for index in 0..expected_pages {
-        check_cancel(Some(cancel)).map_err(|_| CompressError::Cancelled)?;
-        let text = source.page_text(index).ok_or_else(|| {
-            CompressError::Unreadable(format!("could not read text on page {}", index + 1))
+    // 5. Open source with PDFium, capture per-page baseline, then drop PDFium source
+    //    before `write_output` stages and verifies the compressed copy.
+    let (expected_pages, expected_sizes, expected_outline, expected_texts, expected_ink) = {
+        let source = PdfDocument::open(bytes.to_vec(), None).map_err(|error| match error {
+            OpenError::NeedsPassword => CompressError::Encrypted,
+            other => CompressError::Open(other),
         })?;
-        expected_texts.push(text);
-        let ink = verification_ink(&source, index).map_err(|error| match error {
-            OutputError::Cancelled => CompressError::Cancelled,
-            other => CompressError::Output(other),
-        })?;
-        expected_ink.push(ink);
-    }
+        if source.encryption().is_some() {
+            return Err(CompressError::Encrypted);
+        }
+        let expected_pages = source.sizes().len();
+        let expected_sizes = source.sizes().to_vec();
+        let expected_outline = source.outline();
+        let mut expected_texts = Vec::with_capacity(expected_pages);
+        let mut expected_ink = Vec::with_capacity(expected_pages);
+        for index in 0..expected_pages {
+            check_cancel(Some(cancel)).map_err(|_| CompressError::Cancelled)?;
+            let text = source.page_text(index).ok_or_else(|| {
+                CompressError::Unreadable(format!("could not read text on page {}", index + 1))
+            })?;
+            expected_texts.push(text);
+            let ink = verification_ink(&source, index).map_err(|error| match error {
+                OutputError::Cancelled => CompressError::Cancelled,
+                other => CompressError::Output(other),
+            })?;
+            expected_ink.push(ink);
+        }
+        // `source` drops here before staging/reopening the output copy.
+        (
+            expected_pages,
+            expected_sizes,
+            expected_outline,
+            expected_texts,
+            expected_ink,
+        )
+    };
 
     // 6. Stage in a temp file in the same directory, verify readback, and atomically publish.
     let target =
@@ -198,17 +285,6 @@ pub fn save_compressed_copy_with_cancel(
                 return Err(format!(
                     "compressed output ({} bytes) is not smaller than original ({original_bytes} bytes)",
                     verified.bytes.len()
-                ));
-            }
-            let reopened = lopdf::Document::load_mem(verified.bytes)
-                .map_err(|error| format!("lopdf could not reopen compressed PDF: {error}"))?;
-            if reopened.was_encrypted() || reopened.trailer.has(b"Encrypt") {
-                return Err("compressed PDF unexpectedly carries encryption".into());
-            }
-            if reopened.get_pages().len() != expected_pages {
-                return Err(format!(
-                    "lopdf reads {} pages, expected {expected_pages}",
-                    reopened.get_pages().len()
                 ));
             }
             if verified.document.sizes().len() != expected_sizes.len() {
@@ -247,6 +323,19 @@ pub fn save_compressed_copy_with_cancel(
             if verified.document.outline() != expected_outline {
                 return Err("document outline changed after compression".into());
             }
+
+            let reopened = Document::load_mem(verified.bytes)
+                .map_err(|error| format!("lopdf could not reopen compressed PDF: {error}"))?;
+            if reopened.was_encrypted() || reopened.trailer.has(b"Encrypt") {
+                return Err("compressed PDF unexpectedly carries encryption".into());
+            }
+            if reopened.get_pages().len() != expected_pages {
+                return Err(format!(
+                    "lopdf reads {} pages, expected {expected_pages}",
+                    reopened.get_pages().len()
+                ));
+            }
+            verify_object_graph_baseline(&reopened, &graph_baseline)?;
             Ok(())
         });
 
@@ -264,80 +353,514 @@ pub fn save_compressed_copy_with_cancel(
     })
 }
 
+/// Count `%%EOF` lines in raw PDF bytes (a PDF with incremental updates has > 1).
+fn count_eof_markers(bytes: &[u8]) -> usize {
+    bytes
+        .split(|&b| b == b'\n' || b == b'\r')
+        .filter(|line| trim_pdf_ws(line) == b"%%EOF")
+        .count()
+}
+
+fn trim_pdf_ws(mut slice: &[u8]) -> &[u8] {
+    while let Some(&first) = slice.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c) {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = slice.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c) {
+            slice = &slice[..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+/// Verify that the source PDF's `startxref` and every non-free xref entry point
+/// to valid, loaded indirect objects so a damaged xref cannot silently drop
+/// attachments or other objects.
+fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError> {
+    let xref_offset = parse_last_startxref(bytes)
+        .ok_or_else(|| CompressError::DamagedStructure("missing or unreadable startxref".into()))?;
+    let at_xref = skip_pdf_ws(bytes.get(xref_offset..).ok_or_else(|| {
+        CompressError::DamagedStructure("startxref points past end of file".into())
+    })?);
+    if !at_xref.starts_with(b"xref") && !starts_with_any_obj_header(at_xref) {
+        return Err(CompressError::DamagedStructure(
+            "startxref does not point to an xref table or xref stream".into(),
+        ));
+    }
+
+    for (&obj_num, entry) in &doc.reference_table.entries {
+        match *entry {
+            XrefEntry::Free | XrefEntry::UnusableFree => {}
+            XrefEntry::Normal { offset, generation } => {
+                let id = (obj_num, generation);
+                if !doc.objects.contains_key(&id) {
+                    return Err(CompressError::DamagedStructure(format!(
+                        "object {obj_num} {generation} listed in xref failed to load"
+                    )));
+                }
+                let offset = offset as usize;
+                let slice = bytes.get(offset..).ok_or_else(|| {
+                    CompressError::DamagedStructure(format!(
+                        "xref offset {offset} for object {obj_num} {generation} is out of bounds"
+                    ))
+                })?;
+                if !starts_with_obj_header(skip_pdf_ws(slice), obj_num, generation) {
+                    return Err(CompressError::DamagedStructure(format!(
+                        "xref offset {offset} does not match object {obj_num} {generation}"
+                    )));
+                }
+            }
+            XrefEntry::Compressed { .. } => {
+                let id = (obj_num, 0);
+                if !doc.objects.contains_key(&id) {
+                    return Err(CompressError::DamagedStructure(format!(
+                        "compressed object {obj_num} 0 listed in xref failed to load"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn skip_pdf_ws(mut slice: &[u8]) -> &[u8] {
+    while let Some(&first) = slice.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c) {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+fn parse_last_startxref(bytes: &[u8]) -> Option<usize> {
+    let needle = b"startxref";
+    let pos = bytes
+        .windows(needle.len())
+        .rposition(|window| window == needle)?;
+    let rest = skip_pdf_ws(&bytes[pos + needle.len()..]);
+    let digits_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..digits_len]).ok()?.parse().ok()
+}
+
+fn starts_with_any_obj_header(slice: &[u8]) -> bool {
+    let n1 = slice.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n1 == 0 {
+        return false;
+    }
+    let after1 = skip_pdf_ws(&slice[n1..]);
+    let n2 = after1.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n2 == 0 {
+        return false;
+    }
+    let after2 = skip_pdf_ws(&after1[n2..]);
+    after2.starts_with(b"obj")
+}
+
+fn starts_with_obj_header(slice: &[u8], obj_num: u32, generation: u16) -> bool {
+    let n1 = slice.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n1 == 0 {
+        return false;
+    }
+    let Ok(parsed_num) = std::str::from_utf8(&slice[..n1])
+        .unwrap_or("")
+        .parse::<u32>()
+    else {
+        return false;
+    };
+    if parsed_num != obj_num {
+        return false;
+    }
+    let after1 = skip_pdf_ws(&slice[n1..]);
+    let n2 = after1.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n2 == 0 {
+        return false;
+    }
+    let Ok(parsed_gen) = std::str::from_utf8(&after1[..n2])
+        .unwrap_or("")
+        .parse::<u16>()
+    else {
+        return false;
+    };
+    if parsed_gen != generation {
+        return false;
+    }
+    let after2 = skip_pdf_ws(&after1[n2..]);
+    after2.starts_with(b"obj")
+}
+
+/// Walk all indirect references reachable from the trailer (Catalog, Pages,
+/// Names/EmbeddedFiles, AcroForm, Annots, Outlines, Metadata, Info, etc.) and
+/// fail closed if any referenced object is missing.
+fn collect_reachable_objects(doc: &Document) -> Result<BTreeSet<ObjectId>, CompressError> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+
+    for (_, value) in doc.trailer.iter() {
+        enqueue_references(value, &mut queue);
+    }
+
+    while let Some(id) = queue.pop_front() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(object) = doc.objects.get(&id) else {
+            return Err(CompressError::DamagedStructure(format!(
+                "referenced object {} {} is missing",
+                id.0, id.1
+            )));
+        };
+        enqueue_references(object, &mut queue);
+    }
+
+    Ok(visited)
+}
+
+fn enqueue_references(object: &Object, queue: &mut VecDeque<ObjectId>) {
+    match object {
+        Object::Reference(id) => queue.push_back(*id),
+        Object::Array(items) => {
+            for item in items {
+                enqueue_references(item, queue);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, value) in dict.iter() {
+                enqueue_references(value, queue);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                enqueue_references(value, queue);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ObjectDigest {
+    Value([u8; 32]),
+    CompressedStream {
+        dict_hash: [u8; 32],
+        decoded_hash: [u8; 32],
+    },
+    UnchangedStream {
+        dict_hash: [u8; 32],
+        raw_hash: [u8; 32],
+    },
+}
+
+struct ObjectGraphBaseline {
+    reachable: BTreeSet<ObjectId>,
+    objects: BTreeMap<ObjectId, ObjectDigest>,
+}
+
+fn is_xref_or_objstm(object: &Object) -> bool {
+    matches!(
+        object,
+        Object::Stream(stream)
+            if matches!(
+                stream.dict.get(b"Type"),
+                Ok(Object::Name(name)) if name == b"XRef" || name == b"ObjStm"
+            )
+    )
+}
+
+fn build_object_graph_baseline(
+    doc: &Document,
+    reachable: BTreeSet<ObjectId>,
+    compressed_stream_ids: &BTreeSet<ObjectId>,
+    original_uncompressed_hashes: &BTreeMap<ObjectId, [u8; 32]>,
+) -> ObjectGraphBaseline {
+    let mut objects = BTreeMap::new();
+    for (&id, object) in &doc.objects {
+        if is_xref_or_objstm(object) && !reachable.contains(&id) {
+            continue;
+        }
+        let digest = match object {
+            Object::Stream(stream) => {
+                if compressed_stream_ids.contains(&id) {
+                    ObjectDigest::CompressedStream {
+                        dict_hash: hash_dict(&stream.dict, true),
+                        decoded_hash: original_uncompressed_hashes[&id],
+                    }
+                } else {
+                    ObjectDigest::UnchangedStream {
+                        dict_hash: hash_dict(&stream.dict, false),
+                        raw_hash: sha256_bytes(&stream.content),
+                    }
+                }
+            }
+            other => ObjectDigest::Value(hash_object(other)),
+        };
+        objects.insert(id, digest);
+    }
+    ObjectGraphBaseline { reachable, objects }
+}
+
+fn verify_object_graph_baseline(
+    reopened: &Document,
+    baseline: &ObjectGraphBaseline,
+) -> Result<(), String> {
+    let reopened_reachable = collect_reachable_objects(reopened)
+        .map_err(|error| format!("reopened PDF object graph is incomplete: {error}"))?;
+    if reopened_reachable != baseline.reachable {
+        return Err(format!(
+            "reachable object graph changed ({} objects vs expected {})",
+            reopened_reachable.len(),
+            baseline.reachable.len()
+        ));
+    }
+    let reopened_non_container_count = reopened
+        .objects
+        .iter()
+        .filter(|(id, obj)| !is_xref_or_objstm(obj) || reopened_reachable.contains(id))
+        .count();
+    if reopened_non_container_count != baseline.objects.len() {
+        return Err(format!(
+            "live object count changed ({} vs expected {})",
+            reopened_non_container_count,
+            baseline.objects.len()
+        ));
+    }
+
+    for (&id, expected) in &baseline.objects {
+        let Some(got) = reopened.objects.get(&id) else {
+            return Err(format!("object {} {} was dropped", id.0, id.1));
+        };
+        match (expected, got) {
+            (
+                ObjectDigest::CompressedStream {
+                    dict_hash,
+                    decoded_hash,
+                },
+                Object::Stream(stream),
+            ) => {
+                if hash_dict(&stream.dict, true) != *dict_hash {
+                    return Err(format!(
+                        "compressed stream {} {} dictionary changed",
+                        id.0, id.1
+                    ));
+                }
+                let decoded = stream.decompressed_content().map_err(|error| {
+                    format!(
+                        "compressed stream {} {} failed to decompress: {error}",
+                        id.0, id.1
+                    )
+                })?;
+                if sha256_bytes(&decoded) != *decoded_hash {
+                    return Err(format!(
+                        "compressed stream {} {} decoded bytes changed",
+                        id.0, id.1
+                    ));
+                }
+            }
+            (
+                ObjectDigest::UnchangedStream {
+                    dict_hash,
+                    raw_hash,
+                },
+                Object::Stream(stream),
+            ) => {
+                if hash_dict(&stream.dict, false) != *dict_hash {
+                    return Err(format!("stream {} {} dictionary changed", id.0, id.1));
+                }
+                if sha256_bytes(&stream.content) != *raw_hash {
+                    return Err(format!("stream {} {} raw bytes changed", id.0, id.1));
+                }
+            }
+            (ObjectDigest::Value(expected_hash), other) if !matches!(other, Object::Stream(_)) => {
+                if hash_object(other) != *expected_hash {
+                    return Err(format!("object {} {} content changed", id.0, id.1));
+                }
+            }
+            _ => {
+                return Err(format!("object {} {} kind changed", id.0, id.1));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn hash_dict(dict: &Dictionary, ignore_compression_keys: bool) -> [u8; 32] {
+    let mut buf = Vec::new();
+    encode_dict(dict, ignore_compression_keys, &mut buf);
+    sha256_bytes(&buf)
+}
+
+fn hash_object(object: &Object) -> [u8; 32] {
+    let mut buf = Vec::new();
+    encode_object(object, &mut buf);
+    sha256_bytes(&buf)
+}
+
+fn encode_dict(dict: &Dictionary, ignore_compression_keys: bool, out: &mut Vec<u8>) {
+    out.push(b'D');
+    let mut entries: Vec<(&[u8], &Object)> = dict
+        .iter()
+        .filter(|(key, _)| {
+            if ignore_compression_keys {
+                key.as_slice() != b"Length" && key.as_slice() != b"Filter"
+            } else {
+                key.as_slice() != b"Length"
+            }
+        })
+        .map(|(k, v)| (k.as_slice(), v))
+        .collect();
+    entries.sort_by_key(|(a, _)| *a);
+    out.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+    for (key, value) in entries {
+        out.extend_from_slice(&(key.len() as u64).to_be_bytes());
+        out.extend_from_slice(key);
+        encode_object(value, out);
+    }
+}
+
+fn encode_object(object: &Object, out: &mut Vec<u8>) {
+    match object {
+        Object::Null => out.push(b'0'),
+        Object::Boolean(value) => {
+            out.push(b'B');
+            out.push(u8::from(*value));
+        }
+        Object::Integer(value) => {
+            out.push(b'I');
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        Object::Real(value) => {
+            out.push(b'R');
+            out.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        Object::Name(name) => {
+            out.push(b'N');
+            out.extend_from_slice(&(name.len() as u64).to_be_bytes());
+            out.extend_from_slice(name);
+        }
+        Object::String(bytes, _) => {
+            out.push(b'S');
+            out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Object::Array(items) => {
+            out.push(b'A');
+            out.extend_from_slice(&(items.len() as u64).to_be_bytes());
+            for item in items {
+                encode_object(item, out);
+            }
+        }
+        Object::Dictionary(dict) => encode_dict(dict, false, out),
+        Object::Reference((num, gen)) => {
+            out.push(b'P');
+            out.extend_from_slice(&num.to_be_bytes());
+            out.extend_from_slice(&gen.to_be_bytes());
+        }
+        Object::Stream(stream) => {
+            out.push(b'M');
+            encode_dict(&stream.dict, false, out);
+            out.extend_from_slice(&(stream.content.len() as u64).to_be_bytes());
+            out.extend_from_slice(&stream.content);
+        }
+    }
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) without adding any new crate dependency.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lopdf::{dictionary, Document, Object, Stream};
+    use lopdf::{dictionary, Stream};
 
-    /// Pure-Rust SHA-256 (FIPS 180-4) for test assertions without extra dependencies.
     fn sha256_hex(data: &[u8]) -> String {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-            0x5be0cd19,
-        ];
-        let bit_len = (data.len() as u64) * 8;
-        let mut msg = data.to_vec();
-        msg.push(0x80);
-        while msg.len() % 64 != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 64];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..64 {
-                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[i - 7])
-                    .wrapping_add(s1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-            for i in 0..64 {
-                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-                let ch = (e & f) ^ ((!e) & g);
-                let t1 = hh
-                    .wrapping_add(s1)
-                    .wrapping_add(ch)
-                    .wrapping_add(K[i])
-                    .wrapping_add(w[i]);
-                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let t2 = s0.wrapping_add(maj);
-                hh = g;
-                g = f;
-                f = e;
-                e = d.wrapping_add(t1);
-                d = c;
-                c = b;
-                b = a;
-                a = t1.wrapping_add(t2);
-            }
-            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-                *slot = slot.wrapping_add(delta);
-            }
-        }
-        h.iter().map(|word| format!("{word:08x}")).collect()
+        sha256_bytes(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     fn build_two_page_pdf(compress_streams: bool, with_outline: bool) -> Vec<u8> {
@@ -413,6 +936,34 @@ mod tests {
         out
     }
 
+    fn attach_embedded_file(bytes: &[u8], payload: &[u8]) -> (Vec<u8>, ObjectId) {
+        let mut doc = Document::load_mem(bytes).unwrap();
+        let ef_stream_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "EmbeddedFile" },
+            payload.to_vec(),
+        ));
+        let filespec_id = doc.add_object(dictionary! {
+            "Type" => "Filespec",
+            "F" => Object::string_literal("receipt.txt"),
+            "EF" => dictionary! { "F" => ef_stream_id },
+        });
+        let ef_tree_id = doc.add_object(dictionary! {
+            "Names" => vec![Object::string_literal("receipt.txt"), filespec_id.into()],
+        });
+        let names_id = doc.add_object(dictionary! {
+            "EmbeddedFiles" => ef_tree_id,
+        });
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(catalog_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Names", names_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        (out, ef_stream_id)
+    }
+
     #[test]
     fn compresses_uncompressed_streams_and_keeps_original_identical() {
         let dir = tempfile::tempdir().unwrap();
@@ -454,6 +1005,168 @@ mod tests {
         assert_eq!(reopened.page_text(1).unwrap().trim(), "Lossless page 2");
         assert_eq!(reopened.outline().len(), 1);
         assert_eq!(reopened.outline()[0].title, "Chapter One");
+    }
+
+    #[test]
+    fn preserves_embedded_file_attachment_in_compressed_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("WithAttachment.pdf");
+        let payload = b"important receipt data 2026-12-14";
+        let (original, ef_id) = attach_embedded_file(&build_two_page_pdf(false, false), payload);
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false)).unwrap();
+        let CompressOutcome::Compressed { published, .. } = outcome else {
+            panic!("expected Compressed outcome, got {outcome:?}");
+        };
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+
+        let reopened = Document::load_mem(&std::fs::read(&published.path).unwrap()).unwrap();
+        let stream = reopened.get_object(ef_id).unwrap().as_stream().unwrap();
+        let decoded = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn refuses_damaged_xref_that_would_drop_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("DamagedXref.pdf");
+        let (v15_bytes, ef_id) =
+            attach_embedded_file(&build_two_page_pdf(false, false), b"attachment-body");
+        // Save as PDF 1.4 so lopdf emits an ASCII xref table whose attachment offset we can corrupt.
+        let mut doc14 = Document::load_mem(&v15_bytes).unwrap();
+        doc14.version = "1.4".to_string();
+        doc14.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let mut original = Vec::new();
+        doc14.save_to(&mut original).unwrap();
+
+        // Corrupt the xref table offset of the embedded-file object so lopdf's lenient
+        // loader skips that object instead of loading it.
+        let parsed = Document::load_mem(&original).unwrap();
+        let XrefEntry::Normal { offset, .. } = parsed.reference_table.entries[&ef_id.0] else {
+            panic!("expected normal xref entry for attachment");
+        };
+        let old_entry = format!("{offset:010} 00000 n");
+        let bad_entry = format!("{:010} 00000 n", offset.saturating_add(12));
+        let pos = original
+            .windows(old_entry.len())
+            .rposition(|w| w == old_entry.as_bytes())
+            .expect("xref entry found");
+        original[pos..pos + bad_entry.len()].copy_from_slice(bad_entry.as_bytes());
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_incremental_update_with_revision_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("Incremental.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Append a valid incremental revision with /Prev and a second %%EOF.
+        let prev_xref = parse_last_startxref(&base).unwrap();
+        let parsed = Document::load_mem(&base).unwrap();
+        let root_ref = parsed.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let size = parsed.trailer.get(b"Size").unwrap().as_i64().unwrap();
+        let mut original = base;
+        let new_xref_offset = original.len();
+        let update = format!(
+            "\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size {size} /Root {} {} R /Prev {prev_xref} >>\nstartxref\n{new_xref_offset}\n%%EOF\n",
+            root_ref.0, root_ref.1
+        );
+        original.extend_from_slice(update.as_bytes());
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::HasRevisionHistory),
+            "expected HasRevisionHistory, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_oversized_pdf_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("Huge.pdf");
+        let original = build_two_page_pdf(false, false);
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_limit(
+            &source,
+            &original,
+            (original.len() as u64) - 1,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CompressError::TooLarge { .. }),
+            "expected TooLarge, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn allows_unencrypted_pdf_with_encrypt_string_in_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("TitleWithEncrypt.pdf");
+        let mut doc = Document::load_mem(&build_two_page_pdf(false, false)).unwrap();
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Notes on /Encrypt in PDF"),
+        });
+        doc.trailer.set("Info", info_id);
+        let mut original = Vec::new();
+        doc.save_to(&mut original).unwrap();
+        assert!(
+            original.windows(8).any(|w| w == b"/Encrypt"),
+            "fixture must contain literal /Encrypt bytes in title"
+        );
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false)).unwrap();
+        let CompressOutcome::Compressed { published, .. } = outcome else {
+            panic!("expected Compressed outcome, got {outcome:?}");
+        };
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+        let reopened = Document::load_mem(&std::fs::read(&published.path).unwrap()).unwrap();
+        let title = reopened
+            .get_object(info_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Title")
+            .unwrap();
+        assert_eq!(
+            lopdf::decode_text_string(title).unwrap(),
+            "Notes on /Encrypt in PDF"
+        );
     }
 
     #[test]
