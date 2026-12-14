@@ -669,7 +669,7 @@ class SprintQuitTests(unittest.TestCase):
               'Okilum.app/Contents/MacOS/okilum\n')
     OTHER_USER = '505 0 Sat Nov 14 08:00:00 2026 /Applications/Okilum.app/Contents/MacOS/okilum\n'
 
-    def run_call(self, processes, call='stop_installed_app', quit='ignore', idle='120', stops_on='', **mock):
+    def run_call(self, processes, call='stop_installed_app', quit='ignore', idle='120', stops_on='', env_extra=None, **mock):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             (state / 'processes').write_text(processes)
@@ -684,6 +684,8 @@ class SprintQuitTests(unittest.TestCase):
                        MOCK_FOREGROUND='okilum', PATH=str(tools) + os.pathsep + os.environ['PATH'],
                        MOCK_EXIT_AFTER=str(mock.pop('exit_after', 3)), TMPDIR=str(state))
             env.update({'MOCK_' + key.upper(): str(value) for key, value in mock.items()})
+            if env_extra:
+                env.update(env_extra)
             command = ('set -Eeuo pipefail\nreporter="$MOCK_STATE/reporter.py"\n' + QUIT_MOCKS + quit_block() +
                        '\nstatus=0; ' + call + ' || status=$?; echo RESULT=$status\n')
             result = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True, timeout=60)
@@ -765,6 +767,26 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, '')
         self.assertIn('activity: background', result.stdout)
+
+    def test_no_launch_defers_when_okilum_is_frontmost_without_quit_or_sigterm(self):
+        # #3585: in windowless mode, a frontmost Okilum must never be quit (even if idle >= 60s).
+        for idle in ('0', '120'):
+            with self.subTest(idle=idle):
+                result, calls, sleeps, processes, events = self.run_call(
+                    self.APP, call='close_for_replacement', idle=idle, foreground='okilum',
+                    stops_on='TERM', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})
+                self.assertIn('RESULT=75', result.stdout, result.stderr)
+                self.assertEqual(events, '', 'no AppleEvent when frontmost in NO_LAUNCH mode')
+                self.assertEqual(calls, [], 'no Quit or SIGTERM when frontmost in NO_LAUNCH mode')
+                self.assertEqual(sleeps, [], 'defer immediately instead of waiting 120s')
+                self.assertEqual(processes, self.APP)
+        # Background Okilum in NO_LAUNCH mode still quits cleanly so the swap can proceed.
+        result, calls, _, processes, _ = self.run_call(
+            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
+            idle='0', foreground='t3', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})
+        self.assertIn('RESULT=0', result.stdout, result.stderr)
+        self.assertEqual(calls, ['quit'])
+        self.assertEqual(processes, '')
 
     def test_return_to_active_okilum_before_sigterm_blocks_signal(self):
         result, calls, _, processes, _ = self.run_call(
@@ -890,7 +912,7 @@ class SprintQuitTests(unittest.TestCase):
         snapshot = script.index('if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then')
         swap = script.index('swap_sprint_bundle\nprintf')
         restart = script.index('restart_old_sync_helper "$old_sync_helper"')
-        confirm = script.index('confirm_sprint_launch\nset_stage startup-check')
+        confirm = script.index('confirm_sprint_launch\n    set_stage startup-check')
         gate = script.index('set_stage startup-check')
         self.assertLess(writable, close)
         self.assertLess(close, snapshot)
@@ -2121,6 +2143,81 @@ class SprintTargetAndSwapTests(unittest.TestCase):
             self.assertTrue(backup.exists(), 'backup must still exist')
             asides = list(work_dir.glob('broken-Okilum.app.*'))
             self.assertEqual(len(asides), 1, 'aside bundle must NOT be deleted when restore mv fails')
+
+    # --- Issue #3585: OKILUM_SPRINT_NO_LAUNCH=1 windowless install mode ---
+
+    def test_no_launch_installs_swaps_and_preserves_backup_without_open_or_binary_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='confirmed-old')
+            binary_calls = state / 'binary-calls'
+            open_calls = state / 'open-calls'
+            probe_calls = state / 'probe-calls'
+            stage = self.make_bundle(
+                root / 'staging.noindex/Okilum.app',
+                build='101',
+                marker='windowless-new',
+                exe_script=(
+                    '#!/bin/bash\n'
+                    f'echo "okilum $*" >> {shlex.quote(str(binary_calls))}\n'
+                    'echo "build: 101"\n'
+                ),
+            )
+            start_probe = state / 'sprint_start.py'
+            start_probe.write_text(
+                'import sys\n'
+                f'with open({str(probe_calls)!r}, "a") as f:\n'
+                '    f.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            )
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'open': f'#!/bin/bash\necho "open $*" >> {shlex.quote(str(open_calls))}\n',
+                'machine-lease': f'#!/bin/bash\necho "machine-lease $*" >> {shlex.quote(str(probe_calls))}\n',
+            }
+            script_text = SCRIPT.read_text()
+            post_install = script_text.split('restart_old_sync_helper "$old_sync_helper"\n', 1)[1].split('\nexec 9>&-', 1)[0]
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage))}\n'
+                f'start_probe={shlex.quote(str(start_probe))}\n'
+                f'bootstrap={shlex.quote(str(state / "boot"))}; mkdir -p "$bootstrap"\n'
+                'build=101\n'
+                'set_stage() { stage=$1; }\n'
+                'init_swap_paths\n'
+                'stage_next_bundle\n'
+                'swap_sprint_bundle\n'
+                'keep_one_registration\n'
+                + post_install + '\n'
+                'printf "RESTORE=%s SWAP_STATE=%s START_RESULT=%s\\n" "$restore_on_failure" "$swap_state" "$start_result"\n',
+                env={'OKILUM_SPRINT_NO_LAUNCH': '1'},
+                mocks=mocks,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'windowless-new')
+            self.assertFalse(open_calls.exists(), 'OKILUM_SPRINT_NO_LAUNCH=1 must never call open')
+            self.assertFalse(binary_calls.exists(), 'OKILUM_SPRINT_NO_LAUNCH=1 must never execute Contents/MacOS/okilum')
+            self.assertFalse(probe_calls.exists(), 'OKILUM_SPRINT_NO_LAUNCH=1 must never run sprint_start.py or machine-lease')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            backup = work_dir / 'previous-Okilum.app'
+            self.assertTrue(backup.is_dir(), 'confirmed previous backup must be preserved until a real GUI launch')
+            self.assertEqual((backup / 'Contents/marker').read_text(), 'confirmed-old')
+            swap_json = json.loads((work_dir / 'swap-state.json').read_text())
+            self.assertEqual(swap_json['phase'], 'deferred_launch_confirm')
+            self.assertEqual(swap_json['confirmed_backup_ino'], str(os.lstat(backup).st_ino))
+            self.assertIn('RESTORE=0 SWAP_STATE=none', res.stdout)
+
+            # Embedded reporter collect() must also never execute Contents/MacOS/okilum when NO_LAUNCH=1.
+            ctx = {'root': str(root), 'app': str(app), 'build_log': str(state / 'b.log'), 'stage_log': str(state / 's.log')}
+            with patch.dict(os.environ, {'OKILUM_SPRINT_NO_LAUNCH': '1'}):
+                report = MODULE['collect'](ctx, 'launch')
+            self.assertNotIn('Direct binary execution', report)
+            self.assertFalse(binary_calls.exists(), 'collect(launch) must not run okilum binary under NO_LAUNCH=1')
 
 
 if __name__ == '__main__':
