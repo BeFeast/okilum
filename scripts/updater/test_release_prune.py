@@ -1,4 +1,4 @@
-"""Forgejo beta prerelease pruning after `release.py publish`, and promotion of a pruned build."""
+"""Forgejo beta prerelease pruning (`release.py prune`, its own release-publish job), and promotion of a pruned build."""
 import contextlib
 import io
 import json
@@ -12,8 +12,12 @@ from unittest.mock import patch
 import urllib.parse
 import xml.etree.ElementTree as ET
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release
+
+ROOT = Path(__file__).resolve().parents[2]
 
 SPARKLE = release.release_notes.SPARKLE
 SOURCE = '1' * 40
@@ -37,14 +41,22 @@ def beta(build, prerelease=True, **extra):
 class FakeForgejo:
     """Forgejo releases API: paginated list, release DELETE, tag lookup, PATCH."""
 
-    def __init__(self, releases, page_cap=50, fail=None):
+    def __init__(self, releases, page_cap=50, fail=None, clock=None, delay=0):
         self.releases = list(releases)
         self.page_cap = page_cap
         self.fail = fail or {}
         self.log = []
+        self.timeouts = []
+        self.clock, self.delay = clock, delay
 
-    def call(self, method, path, body=None, content_type='application/json', raw=False):
+    def call(self, method, path, body=None, content_type='application/json', raw=False, *, timeout=300):
         self.log.append((method, path))
+        self.timeouts.append(timeout)
+        if self.clock is not None:
+            # A slow server answers after `delay`; a hanging one hits the request timeout.
+            self.clock.now += min(self.delay, timeout)
+            if self.delay > timeout:
+                raise TimeoutError('timed out')
         if '/tags' in path and not path.startswith('/releases/tags/'):
             raise AssertionError(f'git tag API must never be called: {method} {path}')
         failure = self.fail.get((method, path.split('?')[0]))
@@ -83,7 +95,7 @@ class FakeR2:
         self.objects = dict(objects or {})
         self.fail = fail
 
-    def call(self, method, key, data=b'', content_type=None, cache=None):
+    def call(self, method, key, data=b'', content_type=None, cache=None, *, timeout=300):
         if self.fail is not None:
             raise self.fail
         if method != 'GET':
@@ -94,10 +106,18 @@ class FakeR2:
         self.objects[key] = data
 
 
-def prune(forgejo, r2, current, **kwargs):
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def prune(forgejo, r2, **kwargs):
     stderr = io.StringIO()
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
-        deleted = release.prune_releases(forgejo, r2, 'okilum', current, **kwargs)
+        deleted = release.prune_releases(forgejo, r2, 'okilum', **kwargs)
     return deleted, stderr.getvalue()
 
 
@@ -148,7 +168,7 @@ class PruneTests(unittest.TestCase):
 
     def test_keeps_newest_thirty_promoted_stables_and_unrelated_tags(self):
         self.r2.objects['okilum/appcast.xml'] = appcast((1119, 'beta'), (1100, 'stable'))
-        deleted, _ = prune(self.forgejo, self.r2, 1119)
+        deleted, _ = prune(self.forgejo, self.r2)
         tags = self.forgejo.tags()
         kept_betas = [b for b in builds(tags) if b % 10]
         self.assertEqual(len(kept_betas), 30)
@@ -161,11 +181,9 @@ class PruneTests(unittest.TestCase):
                          [f'/releases?page={n}&limit=50' for n in (1, 2, 3, 4)])
         self.assertTrue(all(m in ('GET', 'DELETE') for m, _ in self.forgejo.log))
 
-    def test_current_build_and_builds_newer_than_stable_are_kept(self):
-        self.forgejo.releases.append(beta(990))
-        deleted, warning = prune(self.forgejo, self.r2, 990)
+    def test_stable_and_newer_builds_are_kept_beyond_thirty(self):
+        deleted, warning = prune(self.forgejo, self.r2)
         kept = builds(self.forgejo.tags())
-        self.assertIn(990, kept)
         self.assertTrue(all(b in kept for b in range(1050, 1120) if b % 10 or b <= 1080))
         self.assertTrue(all(b not in kept for b in range(1001, 1050) if b % 10))
         self.assertIn('more than 30', warning)
@@ -174,7 +192,7 @@ class PruneTests(unittest.TestCase):
     def test_no_stable_in_the_feed_prunes_nothing(self):
         self.r2.objects['okilum/appcast.xml'] = appcast((1119, 'beta'))
         before = self.forgejo.tags()
-        deleted, warning = prune(self.forgejo, self.r2, 1119)
+        deleted, warning = prune(self.forgejo, self.r2)
         self.assertEqual((deleted, self.forgejo.tags()), ([], before))
         self.assertIn('no Stable build', warning)
         self.assertEqual(self.forgejo.log, [])
@@ -183,7 +201,7 @@ class PruneTests(unittest.TestCase):
         before = self.forgejo.tags()
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
-            deleted = release.prune_releases(self.forgejo, self.r2, 'okilum', 1119, dry_run=True)
+            deleted = release.prune_releases(self.forgejo, self.r2, 'okilum', dry_run=True)
         self.assertEqual(self.forgejo.tags(), before)
         self.assertTrue(deleted)
         self.assertNotIn('DELETE', [m for m, _ in self.forgejo.log])
@@ -197,14 +215,35 @@ class PruneTests(unittest.TestCase):
         for name, (forgejo, fail) in failures.items():
             with self.subTest(name):
                 forgejo.fail, forgejo.log = fail, []
-                _, warning = prune(forgejo, self.r2, 1119)
+                _, warning = prune(forgejo, self.r2)
                 self.assertIn('pruning Forgejo releases stopped', warning)
         with self.subTest('R2 unreachable'):
-            _, warning = prune(self.forgejo, FakeR2(fail=SystemExit('R2 GET: 503')), 1119)
+            _, warning = prune(self.forgejo, FakeR2(fail=SystemExit('R2 GET: 503')))
             self.assertIn('R2 GET: 503', warning)
         with self.subTest('unreadable appcast'):
-            _, warning = prune(self.forgejo, FakeR2({'okilum/appcast.xml': b'<rss'}), 1119)
+            _, warning = prune(self.forgejo, FakeR2({'okilum/appcast.xml': b'<rss'}))
             self.assertIn('pruning Forgejo releases stopped', warning)
+
+    def test_slow_or_hanging_forgejo_stops_within_the_budget(self):
+        for name, delay in (('slow', 7), ('hanging', 10_000)):
+            with self.subTest(name):
+                clock = Clock()
+                forgejo = FakeForgejo(self.forgejo.releases, clock=clock, delay=delay)
+                with patch.object(release.time, 'monotonic', clock):
+                    start = clock.now
+                    deleted, warning = prune(forgejo, self.r2)
+                    elapsed = clock.now - start
+                self.assertLessEqual(elapsed, release.PRUNE_BUDGET)
+                self.assertTrue(all(t <= release.PRUNE_REQUEST_TIMEOUT for t in forgejo.timeouts))
+                self.assertIn('pruning Forgejo releases stopped', warning)
+                if name == 'slow':
+                    # Listing and some deletions fit; the rest waits for the next run.
+                    # The last request gets only what is left, so it times out at the budget.
+                    self.assertRegex(warning, 'time budget used up|timed out')
+                    self.assertTrue(0 < len(deleted) < 78)
+                else:
+                    self.assertEqual(deleted, [])
+                    self.assertEqual(len(forgejo.log), 1)
 
 
 class PublishTests(unittest.TestCase):
@@ -231,13 +270,13 @@ class PublishTests(unittest.TestCase):
     def publish(self, forgejo, args):
         forgejo.call_real = forgejo.call
 
-        def call(method, path, body=None, content_type='application/json', raw=False):
+        def call(method, path, body=None, content_type='application/json', raw=False, **kwargs):
             if method == 'POST' and path == '/releases':
                 created = beta(int(body['tag_name'].rsplit('-', 1)[1]), prerelease=body['prerelease'])
                 created.update(target_commitish=body['target_commitish'], body=body['body'])
                 forgejo.releases.insert(0, created)
                 return created
-            return forgejo.call_real(method, path, body, content_type, raw)
+            return forgejo.call_real(method, path, body, content_type, raw, **kwargs)
 
         forgejo.call = call
         with patch.object(release, 'Forgejo', return_value=forgejo), \
@@ -245,28 +284,62 @@ class PublishTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             release.publish(args)
 
-    def test_publish_prunes_after_success(self):
+    def test_publish_itself_never_lists_or_deletes_releases(self):
         forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
         self.publish(forgejo, self.args())
-        kept = builds(forgejo.tags())
-        self.assertEqual(kept, list(range(1949, 2001)))  # 2000 + everything from Stable 1949 up
-        self.assertIn('okilum/2000/Okilum.zip', self.r2.objects)
+        self.assertEqual(len(builds(forgejo.tags())), 101)
+        self.assertEqual([m for m, _ in forgejo.log if m in ('GET', 'DELETE')], [])
+        self.assertIn('okilum/macos/beta/latest.zip', self.r2.objects)
 
-    def test_publish_dry_run_flag_and_env_delete_nothing(self):
-        for args, env in ((self.args(prune_dry_run=True), {}), (self.args(), {release.PRUNE_DRY_RUN_ENV: '1'})):
-            with self.subTest(env=env), patch.dict(os.environ, env):
-                self.r2.objects['okilum/appcast.xml'] = appcast((1949, 'stable'))
+    def test_failed_publish_step_never_prunes(self):
+        forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
+        self.r2.put = lambda key, *rest: (_ for _ in ()).throw(SystemExit(f'R2 PUT {key}: 500'))
+        with self.assertRaises(SystemExit):
+            self.publish(forgejo, self.args())
+        self.assertNotIn('DELETE', [m for m, _ in forgejo.log])
+
+    def cli(self, forgejo, *argv, env=None):
+        with patch.object(release, 'Forgejo', return_value=forgejo), \
+                patch.object(release, 'R2', return_value=self.r2), \
+                patch.object(sys, 'argv', ['release.py', '--app', 'okilum', 'prune', *argv]), \
+                patch.dict(os.environ, env or {}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            release.main()
+
+    def test_prune_command_keeps_feed_head_and_everything_from_stable_up(self):
+        forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
+        self.cli(forgejo)
+        self.assertEqual(builds(forgejo.tags()), list(range(1949, 2000)))
+
+    def test_prune_command_dry_run_flag_and_env_delete_nothing(self):
+        for argv, env in ((['--dry-run'], {}), ([], {release.PRUNE_DRY_RUN_ENV: '1'})):
+            with self.subTest(env=env):
                 forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)])
-                self.publish(forgejo, args)
-                self.assertEqual(len(builds(forgejo.tags())), 101)
+                self.cli(forgejo, *argv, env=env)
+                self.assertEqual(len(builds(forgejo.tags())), 100)
                 self.assertNotIn('DELETE', [m for m, _ in forgejo.log])
 
-    def test_pruning_failure_never_fails_publish(self):
-        forgejo = FakeForgejo([beta(b) for b in range(1999, 1899, -1)],
-                              fail={('GET', '/releases'): SystemExit('GET /releases: 502')})
-        self.publish(forgejo, self.args())
-        self.assertIn('okilum/macos/beta/latest.zip', self.r2.objects)
-        self.assertIn('okilum/appcast.xml', self.r2.objects)
+    def test_prune_command_never_fails(self):
+        forgejo = FakeForgejo([], fail={('GET', '/releases'): SystemExit('GET /releases: 502')})
+        self.cli(forgejo)  # returns normally: exit status 0
+        with patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()):
+            os.environ.pop('FORGEJO_TOKEN', None)
+            release.prune(types.SimpleNamespace(app='okilum', dry_run=False))
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_prune_runs_in_its_own_job_only_after_a_successful_mac_publication(self):
+        jobs = yaml.safe_load((ROOT / '.forgejo/workflows/release-publish.yml').read_text())['jobs']
+        prune = jobs['prune']
+        self.assertEqual(prune['needs'], 'publish')
+        # No always()/failure(): the implicit success() skips it when publish failed.
+        self.assertEqual(prune['if'], "github.ref == 'refs/heads/main' && inputs.platform == 'macos'")
+        self.assertLessEqual(prune['timeout-minutes'], 5)
+        self.assertEqual(prune['steps'][-1]['run'], 'python3 scripts/updater/release.py --app okilum prune')
+        self.assertNotIn('okilum prune', json.dumps(jobs['publish']))
+        # A failed prune is never retried as a publication.
+        self.assertIn("needs.publish.result == 'failure'", jobs['retry']['if'])
+        self.assertEqual(jobs['retry']['needs'], 'publish')
 
 
 class PromotePrunedBuildTests(unittest.TestCase):

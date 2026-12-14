@@ -4,6 +4,7 @@
   release.py --app okilum publish ARCHIVE --build N --short-version V
              --source SHA --tree SHA --signature EDSIG --channel beta
   release.py --app okilum promote --build N
+  release.py --app okilum prune [--dry-run]
 
 The feed is the Cloudflare R2 bucket `befeast-updates` behind
 https://updates.befeast.com, one folder per app: `<app>/appcast.xml` and
@@ -12,11 +13,13 @@ https://updates.befeast.com, one folder per app: `<app>/appcast.xml` and
 has a `macos-stable` release (Okilum's feed up to build 5873), the appcast is
 mirrored there too.
 
-After each publication the Forgejo beta prereleases are pruned (best effort):
-the newest 30 `macos-stable-<build>` prereleases stay, as do the build being
-published, the current Stable build and every build newer than it, every
+`prune` deletes old Forgejo beta prereleases. release-publish.yml runs it in its
+own job, only after a successful Mac publication, so it can never delay, fail
+or re-run one. The newest 30 `macos-stable-<build>` prereleases stay, as do the
+feed head, the current Stable build and every build newer than it, every
 non-prerelease and every other tag. R2 keeps every build; git tags are never
-deleted. `--prune-dry-run` or OKILUM_FORGEJO_PRUNE_DRY_RUN=1 only lists them.
+deleted. It is best effort within a 120-second budget (20 s per request).
+`--dry-run` or OKILUM_FORGEJO_PRUNE_DRY_RUN=1 only lists the releases.
 
 Environment: FORGEJO_TOKEN, GITHUB_REPOSITORY (owner/repo, set by Actions),
 FORGEJO_URL (defaults to the LAN address the macOS runner already uses),
@@ -33,6 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +51,8 @@ HERE = pathlib.Path(__file__).parent
 KEEP_BETAS = 30
 BUILD_TAG = re.compile(r'macos-stable-([0-9]+)')
 PRUNE_DRY_RUN_ENV = 'OKILUM_FORGEJO_PRUNE_DRY_RUN'
+PRUNE_BUDGET = 120
+PRUNE_REQUEST_TIMEOUT = 20
 sys.path.insert(0, str(HERE.parent / 'releases'))
 import catalog
 import release_notes
@@ -57,13 +63,13 @@ class Forgejo:
         self.base = os.environ.get('FORGEJO_URL', 'https://git.oklabs.uk').rstrip('/')
         self.token = os.environ['FORGEJO_TOKEN']
 
-    def call(self, method, path, body=None, content_type='application/json', raw=False):
+    def call(self, method, path, body=None, content_type='application/json', raw=False, *, timeout=300):
         url = path if path.startswith('http') else f'{self.base}/api/v1/repos/{REPO}{path}'
         data = json.dumps(body).encode() if content_type == 'application/json' and body is not None else body
         request = urllib.request.Request(url, data=data, method=method, headers={
             'Authorization': f'token {self.token}', 'Content-Type': content_type})
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = response.read()
         except urllib.error.HTTPError as error:
             sys.exit(f'{method} {url}: {error.code} {error.read()[:500]!r}')
@@ -100,7 +106,7 @@ class R2:
         self.key = os.environ['R2_ACCESS_KEY_ID']
         self.secret = os.environ['R2_SECRET_ACCESS_KEY']
 
-    def call(self, method, key, data=b'', content_type=None, cache=None, *, create_only=False):
+    def call(self, method, key, data=b'', content_type=None, cache=None, *, create_only=False, timeout=300):
         url = f'{self.endpoint}/{BUCKET}/{urllib.parse.quote(key)}'
         host = urllib.parse.urlparse(url).netloc
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -129,7 +135,7 @@ class R2:
         del headers['host']
         request = urllib.request.Request(url, data=data or None, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             if method == 'GET' and error.code == 404:
@@ -266,32 +272,49 @@ def publish(a):
         r2.put('okilum/macos/beta/latest.zip', data, 'application/zip', 'no-cache')
         if dmg is not None:
             r2.put('okilum/macos/beta/Okilum.dmg', image, 'application/x-apple-diskimage', 'no-cache')
-    dry_run = getattr(a, 'prune_dry_run', False) or os.environ.get(PRUNE_DRY_RUN_ENV) == '1'
-    prune_releases(forgejo, r2, a.app, a.build, dry_run=dry_run)
 
 
 def warn(message):
     print(f'warning: {message}', file=sys.stderr)
 
 
-def list_releases(forgejo, limit=50):
+class Budget:
+    """Wall-clock limit for pruning: every request gets at most what is left."""
+
+    def __init__(self, seconds, per_request):
+        self.deadline = time.monotonic() + seconds
+        self.per_request = per_request
+
+    def timeout(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError('time budget used up; the next run continues')
+        return min(self.per_request, left)
+
+
+def list_releases(forgejo, limit=50, budget=None):
     """Every release of the repository, page by page until an empty page."""
+    budget = budget or Budget(PRUNE_BUDGET, PRUNE_REQUEST_TIMEOUT)
     releases = []
     for page in range(1, 10_000):
-        batch = forgejo.call('GET', f'/releases?page={page}&limit={limit}')
+        batch = forgejo.call('GET', f'/releases?page={page}&limit={limit}', timeout=budget.timeout())
         if not batch:
             return releases
         releases.extend(batch)
     raise RuntimeError('Forgejo release pagination did not end')
 
 
-def newest_stable(appcast):
-    """The newest build the appcast offers on the Stable channel, or None."""
+def newest_build(appcast, channel=None):
+    """The newest build in the appcast (on `channel` when given), or None."""
     sparkle = release_notes.SPARKLE
     builds = [int(item.findtext(sparkle + 'version'))
               for item in ET.fromstring(appcast).findall('./channel/item')
-              if item.findtext(sparkle + 'channel') == 'stable']
+              if channel is None or item.findtext(sparkle + 'channel') == channel]
     return max(builds, default=None)
+
+
+def newest_stable(appcast):
+    return newest_build(appcast, 'stable')
 
 
 def plan_prune(releases, current, stable, keep=KEEP_BETAS):
@@ -299,7 +322,7 @@ def plan_prune(releases, current, stable, keep=KEEP_BETAS):
 
     Anything else (the `macos-stable` feed, promoted releases, drafts, other
     tags) is never a candidate. Among the prereleases the newest `keep` by
-    numeric build stay, plus the build being published and every build at or
+    numeric build stay, plus the feed head (`current`) and every build at or
     above the current Stable: promotion may still fall back to any of them.
     """
     betas = []
@@ -313,19 +336,24 @@ def plan_prune(releases, current, stable, keep=KEEP_BETAS):
     return [release for build, release in betas if build not in kept], kept
 
 
-def prune_releases(forgejo, r2, app, current, *, dry_run=False, keep=KEEP_BETAS):
+def prune_releases(forgejo, r2, app, *, dry_run=False, keep=KEEP_BETAS,
+                   budget=PRUNE_BUDGET, request_timeout=PRUNE_REQUEST_TIMEOUT):
     """Delete old Forgejo beta prereleases; never raises, never touches git tags.
 
-    Returns the releases that were (or, in a dry run, would be) deleted.
+    Stops with a warning at the first error or when `budget` seconds are used;
+    the next run continues. Returns the releases that were (or, in a dry run,
+    would be) deleted.
     """
     deleted = []
     try:
-        appcast = r2.call('GET', f'{app}/appcast.xml')
+        clock = Budget(budget, request_timeout)
+        appcast = r2.call('GET', f'{app}/appcast.xml', timeout=clock.timeout())
         stable = newest_stable(appcast) if appcast is not None else None
         if stable is None:
             warn('no Stable build in the appcast; Forgejo releases are not pruned')
             return deleted
-        doomed, kept = plan_prune(list_releases(forgejo), current, stable, keep)
+        current = newest_build(appcast)
+        doomed, kept = plan_prune(list_releases(forgejo, budget=clock), current, stable, keep)
         if len(kept) > keep:
             warn(f'keeping {len(kept)} Forgejo beta prereleases (more than {keep}): '
                  f'build {current} and builds from Stable {stable} up are never pruned')
@@ -335,12 +363,22 @@ def prune_releases(forgejo, r2, app, current, *, dry_run=False, keep=KEEP_BETAS)
                 deleted.append(release)
                 continue
             # The release DELETE keeps the git tag (Forgejo delTag=false); the tag API is never called.
-            forgejo.call('DELETE', f'/releases/{release["id"]}')
+            forgejo.call('DELETE', f'/releases/{release["id"]}', timeout=clock.timeout())
             print(f'Deleted Forgejo release {release["tag_name"]} (id {release["id"]})')
             deleted.append(release)
     except (Exception, SystemExit) as error:
-        warn(f'pruning Forgejo releases stopped: {error}')
+        warn(f'pruning Forgejo releases stopped after {len(deleted)} deletions: {error}')
     return deleted
+
+
+def prune(a):
+    dry_run = getattr(a, 'dry_run', False) or os.environ.get(PRUNE_DRY_RUN_ENV) == '1'
+    try:
+        forgejo, r2 = Forgejo(), R2()
+    except KeyError as missing:
+        warn(f'pruning Forgejo releases skipped: {missing} is not set')
+        return
+    prune_releases(forgejo, r2, a.app, dry_run=dry_run)
 
 
 def update_forgejo_notes(forgejo, build, notes, *, promoted=False):
@@ -381,12 +419,13 @@ def main():
         a.add_argument(name, required=True)
     a.add_argument('--build', type=int, required=True)
     a.add_argument('--channel', choices=('beta', 'stable'), required=True)
-    a.add_argument('--prune-dry-run', action='store_true',
-                   help=f'only list the Forgejo beta prereleases pruning would delete (or {PRUNE_DRY_RUN_ENV}=1)')
     a = sub.add_parser('promote')
     a.add_argument('--build', type=int, required=True)
+    a = sub.add_parser('prune', help='delete old Forgejo beta prereleases (best effort, never fails)')
+    a.add_argument('--dry-run', action='store_true',
+                   help=f'only list what would be deleted (or {PRUNE_DRY_RUN_ENV}=1)')
     args = p.parse_args()
-    {'publish': publish, 'promote': promote}[args.command](args)
+    {'publish': publish, 'promote': promote, 'prune': prune}[args.command](args)
 
 
 if __name__ == '__main__':
