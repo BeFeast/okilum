@@ -223,3 +223,30 @@ fn preparing_timeout_offers_retry_and_removes_progress(cx: &mut TestAppContext) 
     assert!(visual.debug_bounds("fixture-update-progress").is_none());
     assert!(visual.debug_bounds("fixture-restart-update").is_none());
 }
+
+#[gpui::test]
+fn stuck_retry_note_hides_inert_retry_button_and_progress(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        crate::test_init(cx);
+    });
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let controls = cx.new(|_| UpdateControls {
+            status: CheckStatus::Note(super::status::PREPARING_STUCK_RETRY_MESSAGE.into()),
+            restarted: Rc::new(Cell::new(false)),
+        });
+        Root::new(controls, window, cx)
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        visual.debug_bounds("fixture-update-status").is_some(),
+        "positive control: reopen guidance status line is drawn"
+    );
+    assert!(
+        visual.debug_bounds("fixture-retry-update").is_none(),
+        "inert Retry button is removed once stuck-cycle guidance is shown"
+    );
+    assert!(visual.debug_bounds("fixture-update-progress").is_none());
+    assert!(visual.debug_bounds("fixture-restart-update").is_none());
+}

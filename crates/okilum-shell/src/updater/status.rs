@@ -14,6 +14,8 @@ pub(crate) const PREPARING_TIMEOUT: Duration = Duration::from_secs(45);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const PREPARING_TIMEOUT_MESSAGE: &str =
     "Preparing the update is taking too long. Nothing was installed.";
+pub(crate) const PREPARING_STUCK_RETRY_MESSAGE: &str =
+    "The previous update is still finishing. Quit and reopen Okilum to check again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Attempt(u64);
@@ -165,6 +167,16 @@ impl UpdateState {
         true
     }
 
+    fn note_retry_blocked_at(&mut self, now: Instant) -> bool {
+        if !self.preparing_timed_out {
+            return false;
+        }
+        // Keep `preparing_timed_out` set so late callbacks from the abandoned
+        // cycle stay dropped until a fresh Checking attempt begins (#3708).
+        self.publish_at(CheckStatus::Note(PREPARING_STUCK_RETRY_MESSAGE.into()), now);
+        true
+    }
+
     #[cfg(target_os = "linux")]
     fn set_fallback_dns(&mut self, used: bool) {
         if self.fallback_dns != used {
@@ -209,6 +221,18 @@ pub(crate) fn is_current(attempt: Attempt) -> bool {
 }
 pub(crate) fn expire_preparing() -> bool {
     STATUS.lock().unwrap().expire_preparing_at(Instant::now())
+}
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_retry_blocked() -> bool {
+    STATUS.lock().unwrap().note_retry_blocked_at(Instant::now())
+}
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn force_preparing_timeout_for_test() {
+    let mut state = STATUS.lock().unwrap();
+    let start = Instant::now();
+    let attempt = state.begin_attempt_at(start);
+    let _ = state.set_for_attempt_at(attempt, CheckStatus::Preparing, start);
+    let _ = state.expire_preparing_at(start + PREPARING_TIMEOUT);
 }
 #[cfg(windows)]
 pub(crate) fn preparing_timed_out() -> bool {
@@ -424,6 +448,59 @@ mod tests {
             state.set_for_attempt_at(retry, CheckStatus::Ready, start + Duration::from_secs(58),),
             "positive control: a fresh attempt can still become Ready"
         );
+    }
+
+    #[test]
+    fn stuck_preparing_retry_shows_reopen_note_and_still_rejects_stale_callbacks() {
+        let start = Instant::now();
+        let mut state = UpdateState::new();
+        assert!(
+            !state.note_retry_blocked_at(start),
+            "negative control: note_retry_blocked is a no-op outside preparing timeout"
+        );
+
+        let attempt = state.begin_attempt_at(start);
+        assert!(state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Preparing,
+            start + Duration::from_secs(1),
+        ));
+        assert!(state.expire_preparing_at(start + Duration::from_secs(1) + PREPARING_TIMEOUT));
+        assert!(can_retry(&state.status));
+
+        let retry_at = start + Duration::from_secs(50);
+        assert!(
+            state.note_retry_blocked_at(retry_at),
+            "retry behind a stuck cycle must surface visible guidance"
+        );
+        assert_eq!(
+            state.status,
+            CheckStatus::Note(PREPARING_STUCK_RETRY_MESSAGE.into())
+        );
+        assert!(text(&state.status, SystemTime::now())
+            .unwrap()
+            .contains("Quit and reopen Okilum to check again"));
+        assert!(!can_retry(&state.status));
+        assert_eq!(progress(&state.status), None);
+
+        // Late callbacks from the abandoned cycle are still dropped.
+        state.set_at(CheckStatus::Ready, retry_at + Duration::from_secs(1));
+        assert!(!state.set_for_attempt_at(
+            attempt,
+            CheckStatus::Ready,
+            retry_at + Duration::from_secs(2),
+        ));
+        assert_eq!(
+            state.status,
+            CheckStatus::Note(PREPARING_STUCK_RETRY_MESSAGE.into())
+        );
+
+        // Positive control: if the abandoned cycle eventually finishes and
+        // starts the queued Retry (Checking), the state machine reopens.
+        state.set_at(CheckStatus::Checking, retry_at + Duration::from_secs(3));
+        assert_eq!(state.status, CheckStatus::Checking);
+        state.set_at(CheckStatus::Ready, retry_at + Duration::from_secs(4));
+        assert_eq!(state.status, CheckStatus::Ready);
     }
 
     #[test]
