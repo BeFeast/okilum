@@ -254,3 +254,97 @@ fn cold_start_canvas_opens_its_exact_note_before_another_document(cx: &mut TestA
         note
     );
 }
+
+/// Regression for #3629: on macOS, `Space` is bound to `QuickLookFile` in
+/// `ReaderFile && !Input`. The dedicated audio viewer must not inherit
+/// `ReaderFile` so pressing `Space` after clicking Play toggles audio playback
+/// instead of triggering Quick Look.
+#[gpui::test]
+fn audio_file_preview_space_is_not_intercepted_by_quick_look(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+    std::fs::write(root.join("tone.wav"), b"RIFF0000WAVE").unwrap();
+    std::fs::write(root.join("blob.bin"), b"binary").unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        crate::test_init(cx);
+        reader_ui_state::install(&dir.path().join("state"), cx);
+        bind_keys(cx);
+        // Bind the macOS Quick Look shortcut explicitly so this test catches
+        // the regression on Linux CI as well as macOS.
+        cx.bind_keys([KeyBinding::new(
+            "space",
+            QuickLookFile,
+            Some("ReaderFile && !Input"),
+        )]);
+    });
+
+    let mut reader = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let entity = cx.new(|cx| {
+            Reader::new(
+                Opts {
+                    vault: Some(root.clone()),
+                    note: Some("note.md".into()),
+                    index_dir: Some(dir.path().join("index")),
+                    session_directory: Some(dir.path().join("state")),
+                    panel_settings_override: Some(dir.path().join("panels.json")),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        reader = Some(entity.clone());
+        Root::new(entity, window, cx)
+    });
+    let reader = reader.unwrap();
+    visual.simulate_resize(size(px(1400.), px(1000.)));
+    visual.run_until_parked();
+
+    // Positive control: a generic file preview binds Space to QuickLookFile.
+    reader.update_in(visual, |r, window, cx| {
+        r.preview_file("blob.bin", window, cx);
+    });
+    visual.run_until_parked();
+    let generic_has_ql = visual.update(|window, cx| {
+        !window.bindings_for_action(&QuickLookFile).is_empty()
+            || !window
+                .bindings_for_action_in(&QuickLookFile, &reader.read(cx).focus_handle)
+                .is_empty()
+    });
+    assert!(
+        generic_has_ql,
+        "positive control: generic ReaderFile preview must bind QuickLookFile"
+    );
+
+    // Open the dedicated audio viewer and focus it via the Play button.
+    reader.update_in(visual, |r, window, cx| {
+        r.preview_file("tone.wav", window, cx);
+    });
+    visual.run_until_parked();
+    let audio_focus = reader.read_with(visual, |r, cx| {
+        r.pane
+            .file_preview
+            .as_ref()
+            .and_then(|p| p.audio.as_ref())
+            .expect("audio viewer")
+            .read(cx)
+            .focus_handle()
+            .clone()
+    });
+    let play = visual.debug_bounds("audio-toggle").expect("Play button");
+    visual.simulate_click(play.center(), Modifiers::default());
+    visual.run_until_parked();
+
+    let audio_bindings =
+        visual.update(|window, _| window.bindings_for_action_in(&QuickLookFile, &audio_focus));
+    assert!(
+        audio_bindings.is_empty(),
+        "QuickLookFile must not intercept Space while AudioView is focused; got {} binding(s)",
+        audio_bindings.len()
+    );
+}

@@ -716,7 +716,6 @@ impl Reader {
         if let Some(audio) = &preview.audio {
             return v_flex()
                 .id("reader-audio-preview")
-                .key_context("ReaderFile")
                 .size_full()
                 .child(self.render_file_header_viewport(window, cx))
                 .child(div().p_6().child(audio.clone()))
