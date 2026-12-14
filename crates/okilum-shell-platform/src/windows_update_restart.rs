@@ -714,6 +714,7 @@ fn apply_session(text: &str, pid: u32) -> Option<Session> {
 
 /// The whole line is made path-free before it is shortened, so a cut can never
 /// leave part of a path.
+#[cfg(test)]
 fn excerpt_line(line: &str) -> String {
     sanitize(line.trim()).chars().take(LINE_CHARS).collect()
 }

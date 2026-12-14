@@ -51,7 +51,7 @@ pub(super) fn restart(cx: &mut gpui::App) {
     if !RESTART.request() {
         return;
     }
-    super::hold_automatic_checks(false);
+    super::note_explicit_update_action();
     super::restart_feedback::attempt();
     super::restart_feedback::notify("verifying", "Checking the latest update before restarting…");
     if !check(true) && !check_busy() {
@@ -478,25 +478,25 @@ pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
             app_id,
             install_root: current_install_root(),
         };
-        super::hold_automatic_checks(true);
+        let token = super::begin_restart_reconciliation();
         if !restart_record::report_in_background_then(
             state,
             launch,
             super::restart_feedback::record,
             move |message| {
+                let may_publish = super::finish_restart_reconciliation(token, message.is_some());
+                if !may_publish {
+                    return;
+                }
                 if let Some(message) = message {
                     super::status::set(super::status::CheckStatus::Note(message.clone()));
                     super::restart_feedback::refused(message);
-                } else {
-                    super::hold_automatic_checks(false);
-                    if installed {
-                        super::startup_check();
-                    }
+                } else if installed {
+                    super::startup_check();
                 }
             },
         ) {
-            super::hold_automatic_checks(false);
-            if installed {
+            if super::finish_restart_reconciliation(token, false) && installed {
                 super::startup_check();
             }
         }
