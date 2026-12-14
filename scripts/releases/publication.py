@@ -401,6 +401,19 @@ def publish(client, platform, run_id):
     # The last missing build of a requested promotion (#1040) starts it.
     if not preview:
         prepare.complete(R2(), client, source)
+    report_published()
+
+
+def report_published():
+    """Step output `published=true`, written only when a build was actually published.
+
+    Cancelled, superseded and duplicate runs return earlier and succeed without it;
+    release-publish.yml starts Forgejo beta pruning only on this output.
+    """
+    path = os.environ.get('GITHUB_OUTPUT')
+    if path:
+        with Path(path).open('a') as output:
+            output.write('published=true\n')
 
 
 # A failed publication of a completed build is re-run from the same artifacts

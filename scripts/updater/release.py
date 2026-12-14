@@ -13,9 +13,9 @@ https://updates.befeast.com, one folder per app: `<app>/appcast.xml` and
 has a `macos-stable` release (Okilum's feed up to build 5873), the appcast is
 mirrored there too.
 
-`prune` deletes old Forgejo beta prereleases. release-publish.yml runs it in its
-own job, only after a successful Mac publication, so it can never delay, fail
-or re-run one. The newest 30 `macos-stable-<build>` prereleases stay, as do the
+`prune` deletes old Forgejo beta prereleases. It runs in its own workflow,
+forgejo-prune.yml, which release-publish.yml starts only after a Mac build was
+actually published; it holds no release lock and never fails a publication. The newest 30 `macos-stable-<build>` prereleases stay, as do the
 feed head, the current Stable build and every build newer than it, every
 non-prerelease and every other tag. R2 keeps every build; git tags are never
 deleted. It is best effort within a 120-second budget (20 s per request).
@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -279,7 +280,12 @@ def warn(message):
 
 
 class Budget:
-    """Wall-clock limit for pruning: every request gets at most what is left."""
+    """Wall-clock limit for pruning: every request gets at most what is left.
+
+    urllib's timeout bounds only socket inactivity, so a slowly streamed body
+    (or error body) could outlast it. Each request therefore runs in a daemon
+    worker thread that is abandoned when its time is up; prune stops there.
+    """
 
     def __init__(self, seconds, per_request):
         self.deadline = time.monotonic() + seconds
@@ -291,13 +297,32 @@ class Budget:
             raise TimeoutError('time budget used up; the next run continues')
         return min(self.per_request, left)
 
+    def run(self, call, *args, **kwargs):
+        timeout = self.timeout()
+        outcome = {}
+
+        def request():
+            try:
+                outcome['value'] = call(*args, timeout=timeout, **kwargs)
+            except BaseException as error:  # sys.exit() in Forgejo.call/R2.call included
+                outcome['error'] = error
+
+        worker = threading.Thread(target=request, daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise TimeoutError(f'request still running after {timeout:.1f} s; the next run continues')
+        if 'error' in outcome:
+            raise outcome['error']
+        return outcome['value']
+
 
 def list_releases(forgejo, limit=50, budget=None):
     """Every release of the repository, page by page until an empty page."""
     budget = budget or Budget(PRUNE_BUDGET, PRUNE_REQUEST_TIMEOUT)
     releases = []
     for page in range(1, 10_000):
-        batch = forgejo.call('GET', f'/releases?page={page}&limit={limit}', timeout=budget.timeout())
+        batch = budget.run(forgejo.call, 'GET', f'/releases?page={page}&limit={limit}')
         if not batch:
             return releases
         releases.extend(batch)
@@ -347,7 +372,7 @@ def prune_releases(forgejo, r2, app, *, dry_run=False, keep=KEEP_BETAS,
     deleted = []
     try:
         clock = Budget(budget, request_timeout)
-        appcast = r2.call('GET', f'{app}/appcast.xml', timeout=clock.timeout())
+        appcast = clock.run(r2.call, 'GET', f'{app}/appcast.xml')
         stable = newest_stable(appcast) if appcast is not None else None
         if stable is None:
             warn('no Stable build in the appcast; Forgejo releases are not pruned')
@@ -363,7 +388,7 @@ def prune_releases(forgejo, r2, app, *, dry_run=False, keep=KEEP_BETAS,
                 deleted.append(release)
                 continue
             # The release DELETE keeps the git tag (Forgejo delTag=false); the tag API is never called.
-            forgejo.call('DELETE', f'/releases/{release["id"]}', timeout=clock.timeout())
+            clock.run(forgejo.call, 'DELETE', f'/releases/{release["id"]}')
             print(f'Deleted Forgejo release {release["tag_name"]} (id {release["id"]})')
             deleted.append(release)
     except (Exception, SystemExit) as error:

@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -327,19 +329,89 @@ class PublishTests(unittest.TestCase):
             release.prune(types.SimpleNamespace(app='okilum', dry_run=False))
 
 
+class SlowBody:
+    """An HTTP response that streams its body slower than any budget: each recv is quick,
+    so urllib's inactivity timeout never fires."""
+
+    def __init__(self, release_event):
+        self.release_event = release_event
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, *args):
+        for _ in range(400):  # up to 20 s, released at the end of the test
+            if self.release_event.wait(0.05):
+                break
+        return b'[]'
+
+
+class StreamingTimeoutTests(unittest.TestCase):
+    def test_slowly_streamed_body_cannot_outlast_the_budget(self):
+        release_event = threading.Event()
+        self.addCleanup(release_event.set)
+        r2 = FakeR2({'okilum/appcast.xml': appcast((1119, 'beta'), (1050, 'stable'))})
+        with patch.dict(os.environ, {'FORGEJO_TOKEN': 'test', 'FORGEJO_URL': 'https://forgejo.invalid'}), \
+                patch.object(release.urllib.request, 'urlopen', return_value=SlowBody(release_event)) as urlopen:
+            forgejo = release.Forgejo()
+            started = time.monotonic()
+            deleted, warning = prune(forgejo, r2, budget=1.0, request_timeout=0.4)
+            elapsed = time.monotonic() - started
+        self.assertEqual(deleted, [])
+        self.assertLess(elapsed, 1.5)
+        self.assertIn('request still running after 0.4 s', warning)
+        # The real Forgejo.call made the request; its socket timeout was the per-request one.
+        self.assertEqual(urlopen.call_args.kwargs['timeout'], 0.4)
+
+    def test_budget_ends_requests_that_keep_streaming(self):
+        release_event = threading.Event()
+        self.addCleanup(release_event.set)
+        clock = release.Budget(0.3, 20)
+        with patch.dict(os.environ, {'FORGEJO_TOKEN': 'test'}), \
+                patch.object(release.urllib.request, 'urlopen', return_value=SlowBody(release_event)):
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                clock.run(release.Forgejo().call, 'GET', '/releases?page=1&limit=50')
+            self.assertLess(time.monotonic() - started, 0.8)
+            with self.assertRaisesRegex(TimeoutError, 'budget used up'):
+                clock.run(release.Forgejo().call, 'GET', '/releases?page=1&limit=50')
+
+
 class WorkflowTests(unittest.TestCase):
-    def test_prune_runs_in_its_own_job_only_after_a_successful_mac_publication(self):
-        jobs = yaml.safe_load((ROOT / '.forgejo/workflows/release-publish.yml').read_text())['jobs']
-        prune = jobs['prune']
-        self.assertEqual(prune['needs'], 'publish')
-        # No always()/failure(): the implicit success() skips it when publish failed.
-        self.assertEqual(prune['if'], "github.ref == 'refs/heads/main' && inputs.platform == 'macos'")
-        self.assertLessEqual(prune['timeout-minutes'], 5)
-        self.assertEqual(prune['steps'][-1]['run'], 'python3 scripts/updater/release.py --app okilum prune')
-        self.assertNotIn('okilum prune', json.dumps(jobs['publish']))
-        # A failed prune is never retried as a publication.
-        self.assertIn("needs.publish.result == 'failure'", jobs['retry']['if'])
+    def load(self, name):
+        return yaml.safe_load((ROOT / '.forgejo/workflows' / name).read_text())
+
+    def test_prune_has_its_own_workflow_outside_the_release_lock(self):
+        prune = self.load('forgejo-prune.yml')
+        self.assertEqual(set(prune[True]), {'workflow_dispatch'})  # YAML 1.1 reads `on` as True
+        self.assertEqual(prune['concurrency']['group'], 'okilum-forgejo-prune')
+        publish = self.load('release-publish.yml')
+        self.assertNotEqual(prune['concurrency']['group'], 'okilum-macos-release')
+        self.assertNotIn('okilum-forgejo-prune', publish['concurrency']['group'])
+        self.assertIn('okilum-macos-release', publish['concurrency']['group'])
+        job = prune['jobs']['prune']
+        self.assertLessEqual(job['timeout-minutes'], 5)
+        self.assertEqual(job['steps'][-1]['run'], 'python3 scripts/updater/release.py --app okilum prune')
+        # No prune job left in the locked publication run.
+        self.assertEqual(set(publish['jobs']), {'publish', 'refresh', 'retry'})
+        self.assertNotIn('okilum prune', json.dumps(publish))
+
+    def test_prune_starts_only_after_an_actual_mac_publication_and_never_fails_the_run(self):
+        jobs = self.load('release-publish.yml')['jobs']
+        publication = next(s for s in jobs['publish']['steps'] if s.get('id') == 'publication')
+        self.assertIn('publication.py publish', publication['run'])
+        self.assertEqual(jobs['publish']['outputs']['published'], '${{ steps.publication.outputs.published }}')
+        start = next(s for s in jobs['refresh']['steps'] if 'forgejo-prune.yml/dispatches' in s.get('run', ''))
+        self.assertEqual(start['if'], "inputs.platform == 'macos' && needs.publish.outputs.published == 'true'")
+        self.assertIs(start['continue-on-error'], True)
+        self.assertEqual(jobs['refresh']['needs'], 'publish')
+        self.assertNotIn('always()', jobs['refresh']['if'])
+        # Only a failed publish job is retried; neither refresh nor prune is.
         self.assertEqual(jobs['retry']['needs'], 'publish')
+        self.assertIn("needs.publish.result == 'failure'", jobs['retry']['if'])
 
 
 class PromotePrunedBuildTests(unittest.TestCase):

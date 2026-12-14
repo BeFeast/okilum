@@ -504,6 +504,24 @@ class RevertedRange(unittest.TestCase):
 
 
 class PublicationSidecar(unittest.TestCase):
+    def test_cancelled_failed_or_skipped_run_publishes_nothing_and_reports_no_output(self):
+        import publication
+        for status, commit in (('cancelled', SOURCE), ('failure', SOURCE), ('skipped', OLD)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'github-output'
+                output.touch()
+                client = Mock()
+                run = {'workflow_id': publication.WORKFLOWS['macos'], 'prettyref': 'main',
+                       'is_fork_pull_request': False, 'trigger_event': 'push', 'status': status,
+                       'commit_sha': commit, 'index_in_repo': 42}
+                client.call.side_effect = lambda method, path, **kwargs: (
+                    run if path == '/actions/runs/12' else {'commit': {'id': SOURCE}})
+                with patch.dict(publication.os.environ, {'GITHUB_OUTPUT': str(output)}), \
+                        patch('builtins.print') as printed:
+                    publication.publish(client, 'macos', 12)
+                self.assertIn('nothing published', printed.call_args.args[0])
+                self.assertEqual(output.read_text(), '')
+
     def test_capture_before_publish_and_only_add_sidecar_without_descriptor_changes(self):
         import io
         import zipfile
@@ -545,12 +563,18 @@ class PublicationSidecar(unittest.TestCase):
                         return subprocess.CompletedProcess(command, 0, '', '')
                     fail_commands.append(command)
                     return subprocess.CompletedProcess(command, 0, '', '')
+                output = Path(tempfile.mkdtemp()) / 'github-output'
+                self.addCleanup(lambda path=output: (path.unlink(missing_ok=True), path.parent.rmdir()))
+                output.touch()
                 with patch.object(publication, 'R2', return_value=store), \
                         patch.object(publication.subprocess, 'run', side_effect=git_only), \
+                        patch.dict(publication.os.environ, {'GITHUB_OUTPUT': str(output)}), \
                         patch.object(notes, 'merged_items', side_effect=RuntimeError('incomplete notes evidence')):
                     with self.assertRaisesRegex(RuntimeError, 'incomplete notes evidence'):
                         publication.publish(client, platform, 12)
                     self.assertEqual(fail_commands, [])
+                    # A failed publication never reports `published` (Forgejo pruning stays off).
+                    self.assertEqual(output.read_text(), '')
                     self.assertEqual(store.writes, [])
                 commands = []
                 def publish(command, **kwargs):
@@ -573,8 +597,10 @@ class PublicationSidecar(unittest.TestCase):
                 with patch.object(publication, 'R2', return_value=store), \
                         patch.object(publication.subprocess, 'run', side_effect=publish), \
                         patch.object(notes, 'merged_items', return_value=expected_items), \
+                        patch.dict(publication.os.environ, {'GITHUB_OUTPUT': str(output)}), \
                         patch.object(publication.prepare, 'complete'):
                     publication.publish(client, platform, 12)
+                self.assertEqual(output.read_text(), 'published=true\n')
                 result = json.loads(store.data[notes.key(SOURCE, platform, 'beta')])
                 self.assertEqual((result['previous_build'], result['previous_source']), (5000, OLD))
                 self.assertEqual(result['items'], expected_items)

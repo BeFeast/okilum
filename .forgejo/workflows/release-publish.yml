@@ -30,6 +30,10 @@ jobs:
     container:
       image: archlinux:base-devel@sha256:51dd3d24f7fba779e7c471caeee7804c50e8c134ad948e19685a1c83a42facc3
     timeout-minutes: 20
+    # `published` is 'true' only when a build was actually published; cancelled,
+    # superseded and duplicate runs succeed without it (publication.report_published).
+    outputs:
+      published: ${{ steps.publication.outputs.published }}
     steps:
       - name: Install publication tools
         # openssl signs the GitHub App JWT for the Windows hosted-artifact fetch.
@@ -61,6 +65,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CHECKOUT_SHA"
 
       - name: Publish only a complete current-main build
+        id: publication
         env:
           PLATFORM: ${{ inputs.platform }}
           SOURCE_RUN: ${{ inputs.run_id }}
@@ -129,52 +134,24 @@ jobs:
                          {'ref': 'main', 'inputs': {}})
           PY
 
-  # Old Forgejo beta prereleases (macos-stable-<build>, ~200 MB each) are
-  # pruned in their own job, only after the whole Mac publication succeeded:
-  # it can never delay or fail a publication, and a failed prune is never
-  # retried as one. release.py prune is best effort within 120 s and exits 0.
-  prune:
-    needs: publish
-    if: github.ref == 'refs/heads/main' && inputs.platform == 'macos'
-    runs-on: bridge
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Check out the exact source from the runner server
-        shell: bash
-        env:
-          CHECKOUT_SHA: ${{ github.sha }}
-          CHECKOUT_REPOSITORY: ${{ github.repository }}
-          CHECKOUT_SERVER_URL: ${{ github.server_url }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$CHECKOUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Checkout source is not a full commit SHA: ${CHECKOUT_SHA:-<empty>}" >&2
-            exit 1
-          fi
-          trap 'echo "::error::Source checkout failed at line $LINENO (exit $?)" >&2' ERR
-          echo "Checking out exact source $CHECKOUT_SHA from runner origin"
-          : "${CHECKOUT_SERVER_URL:?}" "${CHECKOUT_REPOSITORY:?}"
-          [ -d .git ] || git init -q .
-          git remote remove origin 2>/dev/null || true
-          git remote add origin "${CHECKOUT_SERVER_URL%/}/${CHECKOUT_REPOSITORY}.git"
-          # Keep origin/main and complete ancestry for source/provenance checks.
-          shallow=()
-          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then shallow=(--unshallow); fi
-          git fetch -q --force --prune --tags "${shallow[@]}" origin '+refs/heads/*:refs/remotes/origin/*' "$CHECKOUT_SHA"
-          git checkout -q -f --detach "$CHECKOUT_SHA"
-          git clean -q -ffdx
-          test "$(git rev-parse HEAD)" = "$CHECKOUT_SHA"
-
-      - name: Prune old Forgejo macOS beta prereleases
+      # Old Forgejo beta prereleases (macos-stable-<build>, ~200 MB each) are pruned
+      # by forgejo-prune.yml: its own run and concurrency group, outside the shared
+      # release lock, so it never delays a publication or promotion and its failure
+      # never turns this run red. Started only after a Mac build was published.
+      - name: Start Forgejo beta pruning after a Mac publication
+        if: inputs.platform == 'macos' && needs.publish.outputs.published == 'true'
+        continue-on-error: true
         env:
           FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORGEJO_URL: ${{ github.server_url }}
-          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: python3 scripts/updater/release.py --app okilum prune
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts/updater')
+          from release import Forgejo
+          Forgejo().call('POST', '/actions/workflows/forgejo-prune.yml/dispatches',
+                         {'ref': 'main', 'inputs': {}}, timeout=30)
+          PY
 
   # A failed publication of a completed build is re-dispatched from the same
   # artifacts (reuse, no rebuild), at most 3 attempts in all; the last failure

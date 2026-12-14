@@ -1,0 +1,56 @@
+# Prunes old Forgejo macOS beta prereleases (macos-stable-<build>, ~200 MB each);
+# R2 keeps every build and git tags are never deleted (scripts/updater/release.py).
+# release-publish.yml starts it after each Mac build it actually published.
+# Its own concurrency group, not the shared release lock (okilum-macos-release):
+# it needs none. Promotion only targets builds newer than the current Stable, and
+# prune never deletes the Stable build, anything newer or the feed head, so a
+# publication or promotion running at the same time cannot lose its release.
+name: forgejo-prune
+on:
+  workflow_dispatch:
+concurrency:
+  group: okilum-forgejo-prune
+  cancel-in-progress: false
+jobs:
+  prune:
+    if: github.ref == 'refs/heads/main'
+    runs-on: bridge
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the exact source from the runner server
+        shell: bash
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+          CHECKOUT_REPOSITORY: ${{ github.repository }}
+          CHECKOUT_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CHECKOUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Checkout source is not a full commit SHA: ${CHECKOUT_SHA:-<empty>}" >&2
+            exit 1
+          fi
+          trap 'echo "::error::Source checkout failed at line $LINENO (exit $?)" >&2' ERR
+          echo "Checking out exact source $CHECKOUT_SHA from runner origin"
+          : "${CHECKOUT_SERVER_URL:?}" "${CHECKOUT_REPOSITORY:?}"
+          [ -d .git ] || git init -q .
+          git remote remove origin 2>/dev/null || true
+          git remote add origin "${CHECKOUT_SERVER_URL%/}/${CHECKOUT_REPOSITORY}.git"
+          # Keep origin/main and complete ancestry for source/provenance checks.
+          shallow=()
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then shallow=(--unshallow); fi
+          git fetch -q --force --prune --tags "${shallow[@]}" origin '+refs/heads/*:refs/remotes/origin/*' "$CHECKOUT_SHA"
+          git checkout -q -f --detach "$CHECKOUT_SHA"
+          git clean -q -ffdx
+          test "$(git rev-parse HEAD)" = "$CHECKOUT_SHA"
+
+      # Best effort within 120 s, at most 20 s per request; always exits 0.
+      - name: Prune old Forgejo macOS beta prereleases
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_URL: ${{ github.server_url }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 scripts/updater/release.py --app okilum prune

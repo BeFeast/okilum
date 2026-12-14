@@ -203,13 +203,8 @@ class PublicationRetry(unittest.TestCase):
         self.assertNotIn('always()', refresh['if'])
         self.assertTrue(any("'/actions/workflows/releases.yml/dispatches'" in s.get('run', '')
                             for s in refresh['steps']))
-        self.assertTrue(all(name in ('publish', 'refresh', 'prune', 'retry') for name in workflow['jobs']))
+        self.assertTrue(all(name in ('publish', 'refresh', 'retry') for name in workflow['jobs']))
         self.assertNotIn('refresh', job['needs'])
-        # Forgejo beta pruning likewise: its own job after a successful publish, never retried.
-        prune = workflow['jobs']['prune']
-        self.assertEqual(prune['needs'], 'publish')
-        self.assertNotIn('always()', prune['if'])
-        self.assertNotIn('prune', job['needs'])
         # Retry timeout covers the longest backoff with checkout to spare.
         backoff = publication.RETRY_DELAY_SECONDS * (publication.MAX_PUBLICATION_ATTEMPTS - 1)
         self.assertGreater(int(job['timeout-minutes']) * 60, backoff + 120)
