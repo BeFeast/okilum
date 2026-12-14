@@ -150,6 +150,62 @@ func pixelHash(path: String) {
     print(digest.map { String(format: "%02x", $0) }.joined())
 }
 
+func savePasteboard(path: String) {
+    let pb = NSPasteboard.general
+    var snapshot: [[String: String]] = []
+    for item in pb.pasteboardItems ?? [] {
+        var entry: [String: String] = [:]
+        for type in item.types {
+            if let data = item.data(forType: type) {
+                entry[type.rawValue] = data.base64EncodedString()
+            }
+        }
+        if !entry.isEmpty {
+            snapshot.append(entry)
+        }
+    }
+    do {
+        let encoded = try JSONEncoder().encode(snapshot)
+        let url = URL(fileURLWithPath: path)
+        try encoded.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+    } catch {
+        fputs("failed to save pasteboard: \(error)\n", stderr)
+        exit(2)
+    }
+}
+
+func restorePasteboard(path: String) {
+    do {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let snapshot = try JSONDecoder().decode([[String: String]].self, from: data)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if snapshot.isEmpty {
+            return
+        }
+        var items: [NSPasteboardItem] = []
+        for entry in snapshot {
+            let item = NSPasteboardItem()
+            for (rawType, b64) in entry {
+                guard let payload = Data(base64Encoded: b64) else {
+                    fputs("invalid base64 in pasteboard snapshot for \(rawType)\n", stderr)
+                    exit(2)
+                }
+                item.setData(payload, forType: NSPasteboard.PasteboardType(rawType))
+            }
+            items.append(item)
+        }
+        if !pb.writeObjects(items) {
+            fputs("NSPasteboard.writeObjects returned false\n", stderr)
+            exit(2)
+        }
+    } catch {
+        fputs("failed to restore pasteboard: \(error)\n", stderr)
+        exit(2)
+    }
+}
+
 let args = CommandLine.arguments
 guard args.count >= 2 else { exit(2) }
 switch args[1] {
@@ -172,6 +228,12 @@ case "frontpid":
     if let front = NSWorkspace.shared.frontmostApplication {
         print(front.processIdentifier)
     }
+case "pb-save":
+    guard args.count == 3 else { exit(2) }
+    savePasteboard(path: args[2])
+case "pb-restore":
+    guard args.count == 3 else { exit(2) }
+    restorePasteboard(path: args[2])
 default:
     fputs("unknown command\n", stderr)
     exit(2)
@@ -257,11 +319,22 @@ def _require_frontmost(helper: Path, pid: int, action: str) -> None:
 
 
 def _verify_copied_buffer(helper: Path, proc, expected: bytes, deadline: float) -> None:
-    """Verify the editor buffer via Cmd+A/C while guarding foreground ownership and pasteboard."""
+    """Verify the editor buffer via Cmd+A/C while preserving all NSPasteboard UTI items."""
     _require_frontmost(helper, proc.pid, "buffer copy")
-    saved = subprocess.run(["pbpaste"], capture_output=True, timeout=5)
-    saved_bytes = saved.stdout if saved.returncode == 0 else None
+    snap_dir = Path(tempfile.mkdtemp(prefix="okilum-pb."))
+    snapshot = snap_dir / "pasteboard.json"
+    saved = False
     try:
+        save_res = subprocess.run(
+            [str(helper), "pb-save", str(snapshot)],
+            capture_output=True, text=True, timeout=5,
+        )
+        if save_res.returncode != 0 or not snapshot.exists():
+            raise NoEvidence(
+                f"failed to snapshot pasteboard before buffer control (rc={save_res.returncode}): "
+                f"{save_res.stderr.strip()}"
+            )
+        saved = True
         subprocess.run(["pbcopy"], input=b"", check=True, timeout=5)
         _require_frontmost(helper, proc.pid, "System Events Cmd+A/C")
         subprocess.run(
@@ -289,14 +362,26 @@ def _verify_copied_buffer(helper: Path, proc, expected: bytes, deadline: float) 
                 f"{exc} (got {len(got)} B sha256={got_sha}, expected {len(expected)} B sha256={exp_sha})"
             ) from exc
     finally:
-        if saved_bytes is not None:
-            subprocess.run(["pbcopy"], input=saved_bytes, check=False, timeout=5)
+        restore_error = None
+        if saved:
+            restore_res = subprocess.run(
+                [str(helper), "pb-restore", str(snapshot)],
+                capture_output=True, text=True, timeout=5,
+            )
+            if restore_res.returncode != 0:
+                restore_error = NoEvidence(
+                    f"failed to restore pasteboard after buffer control "
+                    f"(rc={restore_res.returncode}): {restore_res.stderr.strip()}"
+                )
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        if restore_error is not None:
+            raise restore_error
 
 
 def verify_open_identity(
     log: Path, opened: dict, vault: Path, expected_name: str, expected_bytes: int
 ) -> None:
-    """Bind the painted open event to the expected isolated vault, note path and byte length."""
+    """Bind the painted open event directly to the latest selection and layout for its document."""
     if (opened.get("current_document") != opened.get("document")
             or opened.get("current_generation") != opened.get("generation")):
         raise NoEvidence("open frame has a mismatched current document/generation identity")
@@ -321,26 +406,53 @@ def verify_open_identity(
     if not row_vault or str(Path(row_vault).resolve()) != expected_vault:
         raise NoEvidence(f"open frame vault {row_vault!r} does not match expected {expected_vault!r}")
     launch = open_row.get("launch")
-    prior = [r for r in rows[:open_idx + 1] if r.get("launch") == launch]
-    selected = [
-        r.get("details", {}).get("path")
-        for r in prior
-        if r.get("phase") == "primary_selection"
-        and r.get("vault")
-        and str(Path(r["vault"]).resolve()) == expected_vault
-    ]
-    if expected_name not in selected:
+    prior = [(idx, r) for idx, r in enumerate(rows[:open_idx]) if r.get("launch") == launch]
+
+    # Correlate directly with the latest primary_selection and source_open_layout
+    # preceding this exact open frame, with no intervening note switch or other open document.
+    last_sel = None
+    for idx, row in prior:
+        if row.get("phase") == "primary_selection":
+            last_sel = (idx, row)
+    if last_sel is None:
+        raise NoEvidence(f"open frame lacks primary_selection for {expected_name!r}")
+    sel_idx, sel_row = last_sel
+    sel_vault = sel_row.get("vault")
+    sel_path = (sel_row.get("details") or {}).get("path")
+    if not sel_vault or str(Path(sel_vault).resolve()) != expected_vault or sel_path != expected_name:
         raise NoEvidence(
-            f"open frame not bound to expected note {expected_name!r} (primary_selection={selected!r})"
+            f"latest primary_selection before open frame was {sel_path!r} (vault={sel_vault!r}), "
+            f"expected {expected_name!r}"
         )
-    laid_out = [
-        r.get("details", {}).get("bytes")
-        for r in prior
-        if r.get("phase") == "source_open_layout"
-    ]
-    if expected_bytes not in laid_out:
+
+    last_layout = None
+    for idx, row in prior:
+        if idx > sel_idx and row.get("phase") == "source_open_layout":
+            last_layout = (idx, row)
+    if last_layout is None:
         raise NoEvidence(
-            f"open frame byte length {laid_out!r} does not match expected fixture {expected_bytes} B"
+            f"open frame lacks source_open_layout after primary_selection for {expected_name!r}"
+        )
+    layout_idx, layout_row = last_layout
+    laid_bytes = (layout_row.get("details") or {}).get("bytes")
+    if laid_bytes != expected_bytes:
+        raise NoEvidence(
+            f"latest source_open_layout byte length {laid_bytes!r} does not match "
+            f"expected fixture {expected_bytes} B"
+        )
+
+    other_opens = [
+        (r.get("details") or {}).get("document")
+        for idx, r in prior
+        if idx > layout_idx
+        and r.get("phase") == "editor_latency_frame"
+        and (r.get("details") or {}).get("purpose") == "open"
+        and (r.get("details") or {}).get("document") != opened.get("document")
+    ]
+    if other_opens:
+        raise NoEvidence(
+            f"intervening open frame for another document {other_opens!r} between layout and "
+            f"sampled open document {opened.get('document')!r}"
         )
 
 
