@@ -1,355 +1,125 @@
-//! Native query blocks and their shared source navigation and explicit row controls.
+//! Reader callback adapter for `okilum_shell_text::reader_view_query_ui` (epic #3241).
 //! Writes stay on the revision-bound FileEditor + Undo path in `reader_task_actions`.
 use super::*;
-use gpui_component::checkbox::Checkbox;
-use okilum_core::{
-    records::{FieldSchema, Projection},
-    tasks::{Index as TasksIndex, Task as IndexedTask},
-    view::{Row, Section, Show, TreeNode},
+pub(super) use okilum_shell_text::reader_view_query_ui::{
+    parse_block, render_block, BlockRef, Blocks, Expansion, OpenTarget, ViewQueryHost,
 };
-use okilum_shell_text::reader_view_query_actions::{
-    find_indexed_task, plain_value, row_checked, row_source, row_thread,
-};
-use std::ops::Range;
 
-const ROW_LABEL_LINE: Rems = Rems(1.25);
-const ACTION_FENCE_PREFIX: &str = "okilum-view-actions-";
-/// Link scheme for rows drawn as plain Markdown (list, table, sections, log).
-const OPEN_URL_PREFIX: &str = "okilum-view-open:";
-
-pub(super) struct Blocks {
-    nonce: String,
-    lang: String,
-    items: Vec<ActionBlock>,
-    opens: Vec<OpenTarget>,
-}
-
-/// Where a view row opens: its task, heading anchor, line, or the note.
-#[derive(Clone)]
-pub(super) struct OpenTarget {
-    pub(super) path: String,
-    line: Option<usize>,
-    anchor: Option<String>,
-    task: Option<IndexedTask>,
-}
-
-impl OpenTarget {
-    pub(super) fn from_row(row: &Row, tasks: Option<&Arc<TasksIndex>>) -> Self {
-        Self {
-            path: row.path.clone(),
-            line: row.line,
-            anchor: row.anchor.clone(),
-            task: find_indexed_task(tasks, &row.path, row.line, None),
-        }
-    }
-
-    pub(super) fn open(&self, this: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
-        if let Some(task) = &self.task {
-            this.prepare_task_document(task, window, cx);
-        } else if self.anchor.is_some() {
-            this.open_note_at(&self.path, None, self.anchor.as_deref(), window, cx);
-        } else if let Some(line_no) = self.line {
-            this.prepare_document_at_place(&self.path, Some(line_no as u32), window, cx);
-        } else {
-            this.open_note_at(&self.path, None, None, window, cx);
-        }
-    }
-}
-
-struct ActionBlock {
-    show: Show,
-    cols: Vec<String>,
-    rows: Vec<ActionRow>,
-    groups: Vec<DisplayGroup>,
-    graph: Option<graph::Graph>,
-    tree: Option<tree::Tree>,
-}
-
-pub(super) struct DisplayGroup {
-    label: String,
-    summary: String,
-    pub(super) rows: Range<usize>,
-}
-
-impl DisplayGroup {
-    pub(super) fn heading(&self, cx: &App) -> Div {
-        v_flex()
-            .gap_1()
-            .when(!self.label.is_empty(), |heading| {
-                heading.child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.label.clone()),
-                )
-            })
-            .when(!self.summary.is_empty(), |heading| {
-                heading.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(self.summary.clone()),
-                )
-            })
-    }
-}
-
-pub(super) struct ActionRow {
-    path: String,
-    line: Option<usize>,
-    anchor: Option<String>,
-    rev: String,
-    primary: String,
-    meta: Vec<String>,
-    check: Option<CheckAction>,
-    sets: Vec<set::SetAction>,
-    thread: Option<String>,
-    open_task: Option<IndexedTask>,
-    pub(super) date: Option<timeline::Date>,
-}
-
-#[derive(Clone)]
-struct CheckAction {
-    checked: bool,
-    schema: Arc<FieldSchema>,
-    index: Option<Arc<TasksIndex>>,
-    task: Option<IndexedTask>,
-}
-
-#[derive(Clone)]
-struct BlockRef {
-    nonce: String,
-    index: usize,
-    raw: String,
-}
-
-impl Blocks {
-    pub(super) fn new() -> Self {
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let lang = format!("{ACTION_FENCE_PREFIX}{nonce}");
-        Self {
-            nonce,
-            lang,
-            items: Vec::new(),
-            opens: Vec::new(),
-        }
-    }
-
-    /// Register a plain Markdown row and return the link URL that opens it.
-    pub(super) fn open_url(&mut self, row: &Row, tasks: Option<&Arc<TasksIndex>>) -> String {
-        let index = self.opens.len();
-        self.opens.push(OpenTarget::from_row(row, tasks));
-        format!("{OPEN_URL_PREFIX}{}/{index}", self.nonce)
-    }
-
-    /// The row behind a link from `open_url`, if it belongs to these blocks.
-    pub(super) fn open_target(&self, url: &str) -> Option<&OpenTarget> {
-        let (nonce, index) = url.strip_prefix(OPEN_URL_PREFIX)?.split_once('/')?;
-        (nonce == self.nonce)
-            .then(|| self.opens.get(index.parse::<usize>().ok()?))
-            .flatten()
-    }
-
-    pub(super) fn is_open_url(url: &str) -> bool {
-        url.starts_with(OPEN_URL_PREFIX)
-    }
-
-    pub(super) fn push(
-        &mut self,
-        section: &Section,
-        rows: &[Row],
-        projection: &Projection,
-        tasks: Option<&Arc<TasksIndex>>,
-    ) -> usize {
-        let index = self.items.len();
-        let rows = rows
-            .iter()
-            .map(|row| build_row(section, row, projection, tasks))
-            .collect();
-        self.items.push(ActionBlock {
-            show: section.show,
-            cols: section.cols.clone(),
-            rows,
-            groups: Vec::new(),
-            graph: None,
-            tree: None,
-        });
-        index
-    }
-
-    pub(super) fn push_graph(&mut self, graph: graph::Graph) -> usize {
-        let index = self.items.len();
-        self.items.push(ActionBlock {
-            show: Show::Graph,
-            cols: Vec::new(),
-            rows: Vec::new(),
-            groups: Vec::new(),
-            graph: Some(graph),
-            tree: None,
-        });
-        index
-    }
-
-    pub(super) fn push_tree(
-        &mut self,
-        section: &Section,
-        nodes: &[TreeNode],
-        tasks: Option<&Arc<TasksIndex>>,
-    ) -> usize {
-        let index = self.items.len();
-        self.items.push(ActionBlock {
-            show: Show::Tree,
-            cols: Vec::new(),
-            rows: Vec::new(),
-            groups: Vec::new(),
-            graph: None,
-            tree: Some(tree::Tree::new(section, nodes, tasks)),
-        });
-        index
-    }
-
-    pub(super) fn matches_nonce(&self, nonce: &str) -> bool {
-        self.nonce == nonce
-    }
-
-    pub(super) fn push_display(
-        &mut self,
-        section: &Section,
-        projection: &Projection,
-        tasks: Option<&Arc<TasksIndex>>,
-    ) -> usize {
-        let index = self.push(section, &section.rows, projection, tasks);
-        let mut offset = 0;
-        let mut groups: Vec<_> = section
-            .groups
-            .iter()
-            .map(|group| {
-                let end = offset + group.count.min(section.rows.len() - offset);
-                let rows = offset..end;
-                offset = end;
-                DisplayGroup {
-                    label: group
-                        .key
-                        .iter()
-                        .map(|key| {
-                            if key.is_null() {
-                                "(none)".into()
-                            } else {
-                                plain_value(key)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" / "),
-                    summary: group
-                        .agg
-                        .iter()
-                        .map(|(name, value)| format!("{name} {}", plain_value(value)))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                    rows,
-                }
-            })
-            .collect();
-        if groups.is_empty() {
-            groups.push(DisplayGroup {
-                label: String::new(),
-                summary: String::new(),
-                rows: 0..section.rows.len(),
-            });
-        }
-        let block = &mut self.items[index];
-        if block.show == Show::Timeline {
-            for group in &groups {
-                timeline::sort(&mut block.rows[group.rows.clone()]);
-            }
-        }
-        block.groups = groups;
-        index
-    }
-
-    pub(super) fn fence(&self, index: usize) -> String {
-        format!("```{}\n{index}\n```\n", self.lang)
-    }
-}
-
-fn build_row(
-    section: &Section,
-    row: &Row,
-    projection: &Projection,
-    tasks: Option<&Arc<TasksIndex>>,
-) -> ActionRow {
-    let at = section
-        .at
-        .as_deref()
-        .filter(|_| section.show == Show::Timeline);
-    let sets = set::build_actions(row, projection);
-    let mut values: Vec<String> = section
-        .cols
-        .iter()
-        .enumerate()
-        .filter(|(_, key)| Some(key.as_str()) != at)
-        .filter(|(ix, key)| *ix == 0 || !sets.iter().any(|s| s.field.name() == key.as_str()))
-        .filter_map(|(_, key)| row.fields.get(key))
-        .map(plain_value)
-        .filter(|cell| !cell.is_empty())
-        .collect();
-    let primary = if values.is_empty() {
-        row_source(&row.path, row.line)
+pub(super) fn open_target(
+    target: &OpenTarget,
+    this: &mut Reader,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) {
+    if let Some(task) = &target.task {
+        this.prepare_task_document(task, window, cx);
+    } else if target.anchor.is_some() {
+        this.open_note_at(&target.path, None, target.anchor.as_deref(), window, cx);
+    } else if let Some(line_no) = target.line {
+        this.prepare_document_at_place(&target.path, Some(line_no as u32), window, cx);
     } else {
-        values.remove(0)
-    };
-    let open_task = find_indexed_task(tasks, &row.path, row.line, None);
-    let check = row.actions.iter().any(|action| action == "check").then(|| {
-        let task = find_indexed_task(tasks, &row.path, row.line, Some(&row.rev));
-        let checked = row_checked(projection, row, task.as_ref());
-        CheckAction {
-            checked,
-            schema: projection.schema_arc(),
-            index: tasks.cloned(),
-            task,
-        }
-    });
-    let thread = row_thread(projection, row);
-    ActionRow {
-        path: row.path.clone(),
-        line: row.line,
-        anchor: row.anchor.clone(),
-        rev: row.rev.clone(),
-        primary,
-        meta: values,
-        check,
-        sets,
-        thread,
-        open_task,
-        date: at.and_then(|key| timeline::Date::from_value(row.fields.get(key)?)),
+        this.open_note_at(&target.path, None, None, window, cx);
     }
 }
 
-fn parse_block(
-    node: &markdown_ast::Node,
-    cx: &gpui_component::text::MarkdownParseContext<'_>,
-) -> Option<MarkdownNode> {
-    let markdown_ast::Node::Code(code) = node else {
-        return None;
-    };
-    let nonce = code.lang.as_deref()?.strip_prefix(ACTION_FENCE_PREFIX)?;
-    if nonce.is_empty() {
-        return None;
+fn is_current(reader: &Reader, nonce: &str) -> bool {
+    reader
+        .pane
+        .query_navigation
+        .active
+        .borrow()
+        .as_ref()
+        .is_some_and(|content| content.actions.matches_nonce(nonce))
+}
+
+fn host(reader: WeakEntity<Reader>, root: PathBuf) -> ViewQueryHost {
+    let open_reader = reader.clone();
+    let open_root = root.clone();
+    let check_reader = reader.clone();
+    let check_root = root.clone();
+    let set_reader = reader.clone();
+    let set_root = root.clone();
+    let thread_reader = reader.clone();
+    let graph_reader = reader.clone();
+    let graph_root = root.clone();
+    let toggle_reader = reader.clone();
+    let tree_open_reader = reader;
+    ViewQueryHost {
+        open_target: Rc::new(move |target, window, cx| {
+            let _ = open_reader.update(cx, |this, cx| {
+                if this.vault_root != open_root {
+                    return;
+                }
+                open_target(target, this, window, cx);
+            });
+        }),
+        check_task: Rc::new(move |index, task, rev, next, schema, window, cx| {
+            let _ = check_reader.update(cx, |this, cx| {
+                if this.vault_root != check_root {
+                    return;
+                }
+                let Some((index, task)) = index.zip(task) else {
+                    reader_toast::error("Task unchanged: The note changed, refresh.", window, cx);
+                    return;
+                };
+                this.apply_view_task_check(index, task, rev, next, schema.today_now(), window, cx);
+            });
+        }),
+        render_set_control: Rc::new(move |action, path, rev, nonce, block_ix, row_ix| {
+            set::render_control(
+                action,
+                path,
+                rev,
+                nonce,
+                block_ix,
+                row_ix,
+                &set_reader,
+                &set_root,
+            )
+        }),
+        open_thread: Rc::new(move |thread_url, window, cx| {
+            let _ = thread_reader.update(cx, |this, cx| {
+                if let Err(error) = crate::project::desktop::open_thread_url(
+                    thread_url,
+                    this.session_directory.as_deref(),
+                    cx,
+                ) {
+                    reader_toast::error(
+                        format!("Could not open thread in T3: {error}"),
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }),
+        render_graph: Rc::new(move |graph, cx| {
+            graph::render(graph, &graph_reader, &graph_root, cx).into_any_element()
+        }),
+        list_hover: Rc::new(move |element, root, path, index| {
+            let preview = reader_title_nav::Entry::file(path, Vault::title_of(path));
+            reader_recent::list_hover(element, root, preview)
+                .segment(index)
+                .into_any_element()
+        }),
+        toggle_branch: Rc::new(move |nonce, expansion, key, cx| {
+            let _ = toggle_reader.update(cx, |reader, cx| {
+                if is_current(reader, nonce) {
+                    let mut expanded = expansion.borrow_mut();
+                    if !expanded.remove(key) {
+                        expanded.insert(key.clone());
+                    }
+                    cx.notify();
+                }
+            });
+        }),
+        open_tree_target: Rc::new(move |nonce, target, window, cx| {
+            let _ = tree_open_reader.update(cx, |reader, cx| {
+                if is_current(reader, nonce) {
+                    open_target(target, reader, window, cx);
+                }
+            });
+        }),
     }
-    let index = code.value.trim().parse::<usize>().ok()?;
-    let raw = cx.node_source(node).unwrap_or("").to_owned();
-    Some(
-        MarkdownNode::new(
-            "view-action-rows",
-            BlockRef {
-                nonce: nonce.to_owned(),
-                index,
-                raw: raw.clone(),
-            },
-        )
-        .text(raw.clone())
-        .markdown(raw),
-    )
 }
 
 pub(super) fn install(view: TextView, reader: WeakEntity<Reader>) -> TextView {
@@ -371,290 +141,20 @@ pub(super) fn install(view: TextView, reader: WeakEntity<Reader>) -> TextView {
             else {
                 return div().child(reference.raw.clone()).into_any_element();
             };
-            let Some(block) = content.actions.items.get(reference.index) else {
+            let Some(block) = content.actions.get(reference.index) else {
                 return div().into_any_element();
             };
-            if let Some(tree) = &block.tree {
-                return tree
-                    .render(
-                        &content.tree_expansion,
-                        &reference.nonce,
-                        &reader,
-                        &root,
-                        cx,
-                    )
-                    .into_any_element();
-            }
-            render_block(block, &reference.nonce, reference.index, &reader, &root, cx)
-        })
-}
-
-fn render_block(
-    block: &ActionBlock,
-    nonce: &str,
-    block_ix: usize,
-    reader: &WeakEntity<Reader>,
-    root: &Path,
-    cx: &App,
-) -> AnyElement {
-    let render = RowRenderer {
-        nonce,
-        block_ix,
-        reader,
-        root,
-        cx,
-    };
-    let muted = cx.theme().muted_foreground;
-    let mut column = v_flex()
-        .id(SharedString::from(format!(
-            "view-action-block-{nonce}-{block_ix}"
-        )))
-        .debug_selector(move || format!("view-action-block-{block_ix}"))
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .py_1();
-    let display = match block.show {
-        Show::Board => Some(board::render(&block.groups, &block.rows, &render).into_any_element()),
-        Show::Cards => Some(cards::render(&block.groups, &block.rows, &render).into_any_element()),
-        Show::Timeline => {
-            Some(timeline::render(&block.groups, &block.rows, &render).into_any_element())
-        }
-        Show::Graph => block
-            .graph
-            .as_ref()
-            .map(|graph| graph::render(graph, reader, root, cx).into_any_element()),
-        _ => None,
-    };
-    if let Some(display) = display {
-        return column.child(display).into_any_element();
-    }
-    if block.show != Show::List && !block.cols.is_empty() {
-        column = column.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .pb_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .text_xs()
-                .text_color(muted)
-                .children(block.cols.iter().enumerate().map(|(ix, col)| {
-                    if ix == 0 {
-                        div().flex_1().min_w_0().child(col.clone())
-                    } else {
-                        div().flex_shrink_0().px_2().child(col.clone())
-                    }
-                })),
-        );
-    }
-    column
-        .children(
-            block
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(row_ix, row)| render.row(row_ix, row, false)),
-        )
-        .into_any_element()
-}
-
-pub(super) struct RowRenderer<'a> {
-    nonce: &'a str,
-    block_ix: usize,
-    reader: &'a WeakEntity<Reader>,
-    root: &'a Path,
-    pub(super) cx: &'a App,
-}
-
-impl RowRenderer<'_> {
-    pub(super) fn row(&self, row_ix: usize, row: &ActionRow, stacked: bool) -> AnyElement {
-        let Self {
-            nonce,
-            block_ix,
-            reader,
-            root,
-            cx,
-        } = *self;
-        let muted = cx.theme().muted_foreground;
-        let open_reader = reader.clone();
-        let open_root = root.to_path_buf();
-        let open_target = OpenTarget {
-            path: row.path.clone(),
-            line: row.line,
-            anchor: row.anchor.clone(),
-            task: row.open_task.clone(),
-        };
-        let mut line = h_flex()
-            .id(SharedString::from(format!(
-                "view-action-row-{nonce}-{block_ix}-{row_ix}"
-            )))
-            .debug_selector(move || format!("view-action-row-{block_ix}-{row_ix}"))
-            .w_full()
-            .min_w_0()
-            .min_h(px(30.))
-            .gap_2()
-            .items_center();
-
-        if let Some(check) = &row.check {
-            let check_reader = reader.clone();
-            let check_root = root.to_path_buf();
-            let check_index = check.index.clone();
-            let check_task = check.task.clone();
-            let check_rev = row.rev.clone();
-            let schema = check.schema.clone();
-            let checked = check.checked;
-            line = line.child(
-                div()
-                    .flex_shrink_0()
-                    .debug_selector(move || format!("view-action-check-{block_ix}-{row_ix}"))
-                    .child(
-                        Checkbox::new(SharedString::from(format!(
-                            "view-check-{nonce}-{block_ix}-{row_ix}"
-                        )))
-                        .checked(checked)
-                        .accessibility_label(row.primary.clone())
-                        .tooltip(if checked {
-                            "Reopen task"
-                        } else {
-                            "Complete task"
-                        })
-                        .on_click(move |next, window, cx| {
-                            let _ = check_reader.update(cx, |this, cx| {
-                                if this.vault_root != check_root {
-                                    return;
-                                }
-                                let Some((index, task)) =
-                                    check_index.clone().zip(check_task.clone())
-                                else {
-                                    reader_toast::error(
-                                        "Task unchanged: The note changed, refresh.",
-                                        window,
-                                        cx,
-                                    );
-                                    return;
-                                };
-                                this.apply_view_task_check(
-                                    index,
-                                    task,
-                                    &check_rev,
-                                    *next,
-                                    schema.today_now(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                    ),
-            );
-        }
-
-        line = line
-            .child(
-                Button::new(SharedString::from(format!(
-                    "view-open-{nonce}-{block_ix}-{row_ix}"
-                )))
-                .small()
-                .ghost()
-                .justify_start()
-                .px_0()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .accessibility_label(row.primary.clone())
-                .debug_selector(move || format!("view-action-open-{block_ix}-{row_ix}"))
-                .on_click(move |_, window, cx| {
-                    let _ = open_reader.update(cx, |this, cx| {
-                        if this.vault_root != open_root {
-                            return;
-                        }
-                        open_target.open(this, window, cx);
-                    });
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .line_height(ROW_LABEL_LINE)
-                        .when(stacked, |title| title.font_weight(FontWeight::SEMIBOLD))
-                        .truncate()
-                        .child(row.primary.clone()),
-                ),
+            let host = host(reader.clone(), root.clone());
+            render_block(
+                block,
+                &content.tree_expansion,
+                &reference.nonce,
+                reference.index,
+                &root,
+                &host,
+                cx,
             )
-            .when(!stacked, |line| {
-                line.children(row.meta.iter().map(|cell| {
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(muted)
-                        .bg(muted.opacity(0.08))
-                        .child(cell.clone())
-                }))
-            });
-
-        for set_action in &row.sets {
-            line = line.child(set::render_control(
-                set_action, &row.path, &row.rev, nonce, block_ix, row_ix, reader, root,
-            ));
-        }
-
-        if let Some(thread_url) = &row.thread {
-            let thread_reader = reader.clone();
-            let thread_url = thread_url.clone();
-            line = line.child(
-                Button::new(SharedString::from(format!(
-                    "view-thread-{nonce}-{block_ix}-{row_ix}"
-                )))
-                .small()
-                .ghost()
-                .flex_shrink_0()
-                .label("Open in T3")
-                .tooltip(format!("Open in T3 ({thread_url})"))
-                .debug_selector(move || format!("view-action-thread-{block_ix}-{row_ix}"))
-                .on_click(move |_, window, cx| {
-                    let _ = thread_reader.update(cx, |this, cx| {
-                        if let Err(error) = crate::project::desktop::open_thread_url(
-                            &thread_url,
-                            this.session_directory.as_deref(),
-                            cx,
-                        ) {
-                            reader_toast::error(
-                                format!("Could not open thread in T3: {error}"),
-                                window,
-                                cx,
-                            );
-                        }
-                    });
-                }),
-            );
-        }
-
-        let preview = reader_title_nav::Entry::file(&row.path, Vault::title_of(&row.path));
-        let line = reader_recent::list_hover(line, root, preview).segment(row_ix);
-        if stacked && !row.meta.is_empty() {
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .child(line)
-                .children(row.meta.iter().map(|cell| {
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .whitespace_normal()
-                        .child(cell.clone())
-                }))
-                .into_any_element()
-        } else {
-            line.into_any_element()
-        }
-    }
+        })
 }
 
 #[cfg(test)]
@@ -662,6 +162,7 @@ mod tests {
     use super::*;
     use ::core::prelude::v1::test;
     use gpui::{TestAppContext, VisualTestContext};
+    use okilum_core::records::FieldSchema;
 
     const FIXTURE_VIEWS: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),

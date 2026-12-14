@@ -8,14 +8,10 @@ use okilum_core::view;
 use std::collections::BTreeMap;
 
 mod actions;
-mod board;
-mod cards;
 mod graph;
 use okilum_shell_text::reader_view_query_index as index;
 mod markdown;
 mod set;
-mod timeline;
-mod tree;
 
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
@@ -32,7 +28,7 @@ pub(super) struct Content {
     headings: Arc<[HeadingEntry]>,
     heading_labels: Arc<BTreeMap<String, String>>,
     actions: Arc<actions::Blocks>,
-    tree_expansion: tree::Expansion,
+    tree_expansion: actions::Expansion,
     home_links: Option<Arc<[okilum_core::document_links::prepared::LinkIdentity]>>,
 }
 
@@ -285,7 +281,7 @@ pub(super) fn render(
                                 headings: Arc::default(),
                                 heading_labels: Arc::default(),
                                 actions: Arc::new(actions::Blocks::new()),
-                                tree_expansion: tree::Expansion::default(),
+                                tree_expansion: actions::Expansion::default(),
                                 home_links: None,
                             });
                             content.headings = headings.into();
@@ -485,7 +481,7 @@ fn open_view_link(
                 .as_ref()
                 .and_then(|content| content.actions.open_target(url).cloned());
             if let Some(target) = target {
-                target.open(this, window, cx);
+                actions::open_target(&target, this, window, cx);
             }
         });
         return;

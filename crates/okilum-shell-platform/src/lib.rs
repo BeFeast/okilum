@@ -58,7 +58,9 @@ pub mod reader_keymap;
 pub mod reader_keymap_panel;
 pub mod reader_owned_windows;
 pub mod reader_paste_jobs;
+pub mod reader_paste_upload;
 pub mod reader_ssh_askpass;
+pub mod reader_toast;
 #[cfg(unix)]
 pub mod reader_trash_fs;
 #[cfg(windows)]

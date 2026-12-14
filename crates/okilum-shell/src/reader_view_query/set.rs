@@ -15,7 +15,7 @@ use okilum_core::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) use okilum_shell_text::reader_view_query_set::{build_actions, SetAction, SetField};
+pub(super) use okilum_shell_text::reader_view_query_set::{SetAction, SetField};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_control(
