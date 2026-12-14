@@ -19,6 +19,19 @@ pub fn data_home(home: &Path) -> PathBuf {
     default_data_home(home)
 }
 
+/// Install layout for an explicit `home` argument. In unit tests, a tempfile
+/// home must not follow the process `XDG_DATA_HOME` when `HOME` is unset.
+pub(crate) fn data_home_for_install(home: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        let process_home = std::env::var_os("HOME").map(PathBuf::from);
+        if process_home.as_deref() != Some(home) {
+            return default_data_home(home);
+        }
+    }
+    data_home(home)
+}
+
 /// Historical default, also the place a previous build wrote before this
 /// process started honoring `XDG_DATA_HOME`.
 pub(crate) fn default_data_home(home: &Path) -> PathBuf {
