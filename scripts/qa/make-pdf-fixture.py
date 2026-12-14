@@ -65,7 +65,7 @@ RESTRICTED = Permissions(
 )
 
 
-UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form', 'signed')
+UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form', 'signed', 'uncompressed')
 
 # #3430: a two-level outline whose entries use the three destination forms the
 # viewer resolves: an explicit /Dest array (page index), a named destination
@@ -155,7 +155,7 @@ def add_form(pdf, font):
 def write_fixture(target, variant):
     with pikepdf.Pdf.new() as pdf:
         font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
-        page_total = {'outline-large': 600, 'outline': 4, 'plain-two-pages': 2}.get(variant, 3)
+        page_total = {'outline-large': 600, 'outline': 4, 'plain-two-pages': 2, 'uncompressed': 2}.get(variant, 3)
         for page_no in range(1, page_total + 1):
             resources = Dictionary(Font=Dictionary(F1=font))
             image_draw = b''
@@ -165,8 +165,17 @@ def write_fixture(target, variant):
                                         ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
                 resources.XObject = Dictionary(Im1=image)
                 image_draw = b'\nq 80 0 0 80 72 580 cm /Im1 Do Q'
+            elif variant == 'uncompressed' and page_no == 1:
+                # 256x256 uncompressed RGB image (196,608 bytes) that compresses losslessly with FlateDecode.
+                row = bytes([40, 90, 180] * 128 + [220, 230, 240] * 128)
+                image = pdf.make_stream(row * 256,
+                                        Type=Name.XObject, Subtype=Name.Image, Width=256, Height=256,
+                                        ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
+                resources.XObject = Dictionary(Im1=image)
+                image_draw = b'\nq 120 0 0 120 72 540 cm /Im1 Do Q'
+            padding = (b'\n% ' + b'X' * 72) * 400 if variant == 'uncompressed' else b''
             content = pdf.make_stream(
-                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode() + image_draw
+                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode() + image_draw + padding
             )
             pdf.pages.append(pikepdf.Page(Dictionary(
                 Type=Name.Page, MediaBox=Array([0, 0, 612, 792]),
@@ -197,6 +206,7 @@ def write_fixture(target, variant):
         pdf.save(
             target, encryption=False if variant in UNENCRYPTED else Encryption(**options),
             object_stream_mode=pikepdf.ObjectStreamMode.disable,
+            compress_streams=(variant != 'uncompressed'),
         )
     if variant == 'e':
         content = target.read_bytes()

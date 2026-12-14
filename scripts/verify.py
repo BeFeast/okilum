@@ -2463,6 +2463,23 @@ def run_app(args, scenario, output, result):
                                 check['vault_file_bytes'][str(matches[0].relative_to(vault))] = digest
                                 require(digest == snapshot_digests[original],
                                         {**check, 'expected_sha256': snapshot_digests[original]})
+                        if 'vault_file_smaller_than' in step:
+                            check['vault_file_smaller_than'] = {}
+                            for smaller_rel, larger_rel in step['vault_file_smaller_than'].items():
+                                for rel in (smaller_rel, larger_rel):
+                                    require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
+                                            f'File path must stay inside the vault: {rel}')
+                                smaller_path, larger_path = vault / smaller_rel, vault / larger_rel
+                                require(smaller_path.is_file() and larger_path.is_file(),
+                                        {**check, 'missing_size_compare': [smaller_rel, larger_rel]})
+                                smaller_size = smaller_path.stat().st_size
+                                larger_size = larger_path.stat().st_size
+                                check['vault_file_smaller_than'][smaller_rel] = {
+                                    'bytes': smaller_size,
+                                    'than': larger_rel,
+                                    'than_bytes': larger_size,
+                                }
+                                require(smaller_size < larger_size, check)
                         if step.get('kibana_sources_unchanged'):
                             require('kibana' in scenario, 'kibana_sources_unchanged needs a kibana fixture')
                             current = {p.name: p.read_bytes() for p in source_files.glob('*.json')}
