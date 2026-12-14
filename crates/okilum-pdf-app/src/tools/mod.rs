@@ -5,6 +5,7 @@
 pub mod create;
 pub mod forms;
 
+mod export_png;
 mod page_ops;
 
 use okilum_pdf::pages::PageOpError;
@@ -17,7 +18,7 @@ pub use page_ops::{PageMode, PageOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// All v1 tools in the Okilum PDF tool panel.
+/// Operations available in the Okilum PDF tool panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolId {
     ExtractImages,
@@ -25,10 +26,11 @@ pub enum ToolId {
     RemovePassword,
     FillForms,
     CreateFromImages,
+    ExportPng,
 }
 
 impl ToolId {
-    pub const ALL: &'static [ToolId] = &[
+    pub const TABS: &'static [ToolId] = &[
         ToolId::ExtractImages,
         ToolId::PageOps,
         ToolId::RemovePassword,
@@ -39,6 +41,7 @@ impl ToolId {
     pub fn title(self) -> &'static str {
         match self {
             Self::ExtractImages => "Extract Images",
+            Self::ExportPng => "Export pages as PNG",
             Self::PageOps => "Page Operations",
             Self::RemovePassword => "Remove Password",
             Self::FillForms => "Fill Forms",
@@ -48,7 +51,7 @@ impl ToolId {
 
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::ExtractImages => "Images",
+            Self::ExtractImages | Self::ExportPng => "Images",
             Self::PageOps => "Pages",
             Self::RemovePassword => "Unlock",
             Self::FillForms => "Forms",
@@ -61,6 +64,7 @@ impl ToolId {
             Self::ExtractImages => {
                 "Extract embedded images to a new folder next to the PDF, or copy one to the clipboard."
             }
+            Self::ExportPng => "Save each page as a PNG at up to 144 pixels per inch.",
             Self::PageOps => "Merge open PDFs, split ranges, rotate, reorder, delete, or extract pages.",
             Self::RemovePassword => {
                 "Save an unencrypted copy of a password-protected PDF when you know the password."
@@ -73,6 +77,7 @@ impl ToolId {
     pub fn action_label(self) -> &'static str {
         match self {
             Self::ExtractImages => "Extract",
+            Self::ExportPng => "Export PNG",
             Self::PageOps => "Run Page Op",
             Self::RemovePassword => "Save Unlocked Copy",
             Self::FillForms => "Save Filled PDF",
@@ -83,12 +88,14 @@ impl ToolId {
     /// Human-readable output preview line shown before running the tool.
     pub fn preview_output(self, source: &Path, flatten: bool) -> Result<String, String> {
         match self {
-            Self::ExtractImages => {
-                let folder = preview_image_folder(source)?;
-                let name = folder
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("images");
+            Self::ExtractImages | Self::ExportPng => {
+                let tag = if self == Self::ExtractImages {
+                    "images"
+                } else {
+                    "pages"
+                };
+                let folder = preview_image_folder(source, tag)?;
+                let name = folder.file_name().and_then(|s| s.to_str()).unwrap_or(tag);
                 Ok(format!("Output: {name}/ next to the original"))
             }
             Self::PageOps => preview_pdf_target(source, "merged"),
@@ -135,6 +142,10 @@ pub enum ToolOutcome {
         folder: Option<PathBuf>,
         extracted: ExtractedImages,
         written: Vec<PathBuf>,
+    },
+    PagesExported {
+        folder: PathBuf,
+        pages: usize,
     },
     PdfWritten {
         published: PublishedOutput,
@@ -252,6 +263,7 @@ pub fn run_tool(
     match input.tool {
         ToolId::PageOps => page_ops::run_pages(input, progress, cancel),
         ToolId::ExtractImages => run_extract_images(input, progress, cancel),
+        ToolId::ExportPng => export_png::run(input, progress, cancel),
         ToolId::RemovePassword => run_remove_password(input, progress, cancel),
         ToolId::FillForms => forms::run(input, progress, cancel),
         ToolId::CreateFromImages => create::run(input, progress, cancel),
@@ -318,10 +330,34 @@ fn run_extract_images(
             written: Vec::new(),
         });
     }
+    let (folder, written) = write_image_folder(&source, "images", cancel, |sink| {
+        for (index, image) in extracted.images.iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ToolError::Cancelled);
+            }
+            progress(index, total, format!("Preparing {}…", image.name));
+            sink.write_image(image)?;
+            progress(index + 1, total, format!("Prepared {}", image.name));
+        }
+        Ok(())
+    })?;
+    Ok(ToolOutcome::ImagesExtracted {
+        folder: Some(folder),
+        extracted,
+        written,
+    })
+}
+
+fn write_image_folder(
+    source: &Path,
+    tag: &str,
+    cancel: &AtomicBool,
+    write: impl FnOnce(&mut ImageFolderSink) -> Result<(), ToolError>,
+) -> Result<(PathBuf, Vec<PathBuf>), ToolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
     }
-    let (parent, base) = image_folder_base(&source).map_err(ToolError::Io)?;
+    let (parent, base) = image_folder_base(source, tag).map_err(ToolError::Io)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".okilum-images-");
     #[cfg(unix)]
@@ -332,15 +368,8 @@ fn run_extract_images(
     let staging = builder.tempdir_in(&parent).map_err(image_folder_io)?;
     let prepared = staging.path().join("images");
     std::fs::create_dir(&prepared).map_err(image_folder_io)?;
-    let mut sink = ImageFolderSink::new(&prepared).map_err(ToolError::Output)?;
-    for (index, image) in extracted.images.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(ToolError::Cancelled);
-        }
-        progress(index, total, format!("Preparing {}…", image.name));
-        sink.write_image(image).map_err(ToolError::Output)?;
-        progress(index + 1, total, format!("Prepared {}", image.name));
-    }
+    let mut sink = ImageFolderSink::new(&prepared)?;
+    write(&mut sink)?;
     // Release S2 directory handles before moving the folder on Windows.
     let staged_files = sink.into_written();
     let folder = publish_image_folder(&prepared, &parent, &base, cancel, rename_folder_exclusive)?;
@@ -348,11 +377,7 @@ fn run_extract_images(
         .iter()
         .map(|path| folder.join(path.file_name().expect("S2 wrote a named file")))
         .collect();
-    Ok(ToolOutcome::ImagesExtracted {
-        folder: Some(folder),
-        extracted,
-        written,
-    })
+    Ok((folder, written))
 }
 
 pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, String> {
@@ -365,7 +390,7 @@ pub(super) fn preview_pdf_target(source: &Path, tag: &str) -> Result<String, Str
     Ok(format!("Output: {name} next to the original"))
 }
 
-fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
+fn image_folder_base(source: &Path, tag: &str) -> Result<(PathBuf, String), String> {
     let parent = source
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -379,11 +404,11 @@ fn image_folder_base(source: &Path) -> Result<(PathBuf, String), String> {
         .or_else(|| raw_name.strip_suffix(".PDF"))
         .filter(|s| !s.is_empty())
         .unwrap_or(raw_name);
-    Ok((parent.to_path_buf(), format!("{stem} (images)")))
+    Ok((parent.to_path_buf(), format!("{stem} ({tag})")))
 }
 
-fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
-    let (parent, base) = image_folder_base(source)?;
+fn preview_image_folder(source: &Path, tag: &str) -> Result<PathBuf, String> {
+    let (parent, base) = image_folder_base(source, tag)?;
     for candidate in image_folder_candidates(&parent, &base) {
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => {}
@@ -395,7 +420,7 @@ fn preview_image_folder(source: &Path) -> Result<PathBuf, String> {
 }
 
 fn image_folder_io(error: std::io::Error) -> ToolError {
-    ToolError::Io(format!("Cannot save extracted images: {error}"))
+    ToolError::Io(format!("Cannot save images: {error}"))
 }
 
 fn image_folder_candidates<'a>(
@@ -430,7 +455,7 @@ fn publish_image_folder(
                 ) =>
             {
                 return Err(ToolError::Io(format!(
-                    "Cannot publish extracted images without overwriting on this filesystem ({error}). Copy the PDF to a local folder and try again."
+                    "Cannot publish images without overwriting on this filesystem ({error}). Copy the PDF to a local folder and try again."
                 )));
             }
             Err(error) => return Err(image_folder_io(error)),

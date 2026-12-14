@@ -133,6 +133,10 @@ enum LastResult {
         extracted: ExtractedImages,
         written_count: usize,
     },
+    PagesExported {
+        folder: PathBuf,
+        pages: usize,
+    },
     Pdfs {
         files: Vec<WrittenPdf>,
         incomplete: Option<String>,
@@ -550,6 +554,9 @@ impl PdfAppView {
                         extracted,
                         written_count: written.len(),
                     },
+                    Ok(ToolOutcome::PagesExported { folder, pages }) => {
+                        LastResult::PagesExported { folder, pages }
+                    }
                     Ok(ToolOutcome::PdfWritten { published, summary }) => LastResult::Pdfs {
                         files: vec![WrittenPdf {
                             published,
@@ -1478,8 +1485,9 @@ impl PdfAppView {
         let can_run = self.active_job.is_none() && has_inputs;
 
         let mut tabs = div().flex().flex_wrap().gap(px(6.));
-        for &candidate in ToolId::ALL {
-            let selected = candidate == tool;
+        for &candidate in ToolId::TABS {
+            let selected = candidate == tool
+                || (tool == ToolId::ExportPng && candidate == ToolId::ExtractImages);
             tabs = tabs.child(
                 div()
                     .id(("tool-tab", candidate as usize))
@@ -1722,6 +1730,27 @@ impl PdfAppView {
                 }),
         );
 
+        let other_image_tool = match tool {
+            ToolId::ExtractImages => Some(ToolId::ExportPng),
+            ToolId::ExportPng => Some(ToolId::ExtractImages),
+            _ => None,
+        };
+        if let Some(other) = other_image_tool {
+            panel = panel.child(
+                div()
+                    .id("other-image-tool")
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(0x2563eb))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_tool = other;
+                        cx.notify();
+                    }))
+                    .child(other.title()),
+            );
+        }
+
         // Progress & Cancel bar while a job is running.
         if let Some(job) = &self.active_job {
             let pct = ((job.done as f32 / job.total.max(1) as f32) * 100.0).clamp(0.0, 100.0);
@@ -1875,6 +1904,19 @@ impl PdfAppView {
                         );
                     }
                     list.into_any_element()
+                }
+                LastResult::PagesExported { folder, pages } => {
+                    let name = folder.file_name().unwrap_or(folder.as_os_str());
+                    let unit = if *pages == 1 { "page" } else { "pages" };
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x1a7f37))
+                        .child(format!(
+                            "{pages} {unit} saved to {}/",
+                            name.to_string_lossy()
+                        ))
+                        .into_any_element()
                 }
                 LastResult::Pdfs { files, incomplete } => {
                     let mut results = div().flex().flex_col().gap(px(8.));
