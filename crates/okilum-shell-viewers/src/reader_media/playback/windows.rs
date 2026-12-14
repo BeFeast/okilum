@@ -2,7 +2,7 @@
 //! local byte streams and workers own all COM objects for their lifetime.
 use super::*;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
-use std::{fs::File, os::windows::ffi::OsStrExt as _, ptr};
+use std::{fs::File, os::windows::ffi::OsStrExt as _, ptr, sync::Mutex};
 use windows::{
     core::{Interface as _, GUID, PCWSTR},
     Win32::{
@@ -21,6 +21,14 @@ const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const TICKS_PER_SECOND: f64 = 10_000_000.;
 const MAX_DECODE_PIXELS: u64 = 8192 * 4320;
+const LATE_DROP_THRESHOLD: Duration = Duration::from_millis(80);
+/// When a frame takes longer than this to paint (for example on a software
+/// DirectX WARP adapter without a hardware GPU), leave an equal breathing gap
+/// before sending the next frame so Windows input and DWM stay responsive
+/// (#3895). Hardware GPUs paint within a vsync and pay zero delay.
+const SLOW_RENDER_THRESHOLD: Duration = Duration::from_millis(35);
+const MAX_RENDER_COOLDOWN: Duration = Duration::from_millis(120);
+const MAX_FRAME_IN_FLIGHT: Duration = Duration::from_millis(250);
 
 pub(super) fn supports_path(path: &Path) -> bool {
     matches!(
@@ -342,21 +350,86 @@ fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow:
     Ok(Poster::new(image, Some(display_size), reader.codec))
 }
 
+struct FramePacer {
+    sent_at: Option<Instant>,
+    next_allowed: Instant,
+}
+
+impl FramePacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            sent_at: None,
+            next_allowed: now,
+        }
+    }
+
+    fn can_send(&mut self, in_flight: bool, now: Instant) -> bool {
+        if in_flight {
+            return self
+                .sent_at
+                .is_some_and(|sent| now.saturating_duration_since(sent) >= MAX_FRAME_IN_FLIGHT);
+        }
+        if let Some(sent) = self.sent_at.take() {
+            let render_time = now.saturating_duration_since(sent);
+            if render_time > SLOW_RENDER_THRESHOLD {
+                self.next_allowed = now + render_time.min(MAX_RENDER_COOLDOWN);
+            }
+        }
+        now >= self.next_allowed
+    }
+
+    fn note_sent(&mut self, now: Instant) {
+        self.sent_at = Some(now);
+        self.next_allowed = now;
+    }
+}
+
 struct AudioOutput {
     _stream: OutputStream,
     sink: Sink,
+    output_error: Arc<Mutex<Option<String>>>,
 }
 
 impl AudioOutput {
     fn open(path: &Path, from: Duration, rate: f32, volume: f32) -> anyhow::Result<Self> {
+        Self::open_with(
+            || {
+                let output_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let error_slot = output_error.clone();
+                let mut stream = OutputStreamBuilder::from_default_device()?
+                    .with_error_callback(move |error| {
+                        *error_slot.lock().unwrap() = Some(error.to_string());
+                    })
+                    .open_stream()?;
+                stream.log_on_drop(false);
+                Ok((stream, output_error))
+            },
+            path,
+            from,
+            rate,
+            volume,
+        )
+    }
+
+    fn open_with<F>(
+        open_stream: F,
+        path: &Path,
+        from: Duration,
+        rate: f32,
+        volume: f32,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce() -> anyhow::Result<(OutputStream, Arc<Mutex<Option<String>>>)>,
+    {
+        // Probe the default output device first so a missing endpoint fails
+        // fast without enumerating fallback devices or opening the decoder.
+        let (stream, output_error) = open_stream()?;
         let mut decoder = Decoder::try_from(File::open(path)?)?;
         if !from.is_zero() {
             decoder
                 .try_seek(from)
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
-        let mut stream = OutputStreamBuilder::open_default_stream()?;
-        stream.log_on_drop(false);
         let sink = Sink::connect_new(stream.mixer());
         sink.pause();
         sink.set_speed(rate);
@@ -365,7 +438,12 @@ impl AudioOutput {
         Ok(Self {
             _stream: stream,
             sink,
+            output_error,
         })
+    }
+
+    fn has_output_error(&self) -> bool {
+        self.output_error.lock().unwrap().is_some()
     }
 }
 
@@ -381,7 +459,7 @@ pub(super) fn run_session(
     let _mf = MediaFoundation::start()?;
     let reader = VideoReader::open(&path)?;
     reader.seek(options.from)?;
-    let audio = reader
+    let mut audio = reader
         .audio
         .then(|| AudioOutput::open(&path, options.from, options.rate, options.volume).ok())
         .flatten();
@@ -392,10 +470,9 @@ pub(super) fn run_session(
     };
     let mut playing = options.playing;
     let mut position = options.from;
-    let mut last_tick = Instant::now();
-    let mut last_sent = last_tick;
     let mut audio_was_active = false;
     let mut next = reader.next(position, Some(stopped))?;
+    let mut pacer = FramePacer::new(Instant::now());
     if let Some((_, frame)) = next.take() {
         let (first, _) = reader.image(&frame, POSTER_LIMIT)?;
         if ui
@@ -404,9 +481,14 @@ pub(super) fn run_session(
                 playing,
             })
             .is_err()
-            || !send_frame_to_ui(ui, first.width(), first.height(), first.into_raw())
         {
             return Ok(());
+        }
+        options.frame_in_flight.store(true, Ordering::Release);
+        match send_frame_to_ui_checked(ui, first.width(), first.height(), first.into_raw()) {
+            FrameSend::Sent => pacer.note_sent(Instant::now()),
+            FrameSend::Full => options.frame_in_flight.store(false, Ordering::Release),
+            FrameSend::Closed => return Ok(()),
         }
         if playing {
             if let Some(audio) = &audio {
@@ -417,8 +499,15 @@ pub(super) fn run_session(
         return Ok(());
     }
 
+    let mut last_tick = Instant::now();
+    let mut last_sent = last_tick;
+
     while !stopped.load(Ordering::Acquire) {
         let now = Instant::now();
+        if audio.as_ref().is_some_and(AudioOutput::has_output_error) {
+            audio = None;
+            let _ = ui.try_send(UiEvent::AudioStateChanged(AudioState::OutputUnavailable));
+        }
         if playing {
             if let Some(audio) = audio.as_ref().filter(|audio| !audio.sink.empty()) {
                 position = options.from + audio.sink.get_pos().mul_f32(options.rate);
@@ -430,17 +519,37 @@ pub(super) fn run_session(
             }
             if now.duration_since(last_sent) >= Duration::from_millis(100) {
                 last_sent = now;
-                let _ = ui.try_send(UiEvent::Position(position));
+                let _ = ui.try_send(UiEvent::Position(clamp_position(
+                    position,
+                    options.duration,
+                )));
             }
+            let can_send = pacer.can_send(options.frame_in_flight.load(Ordering::Acquire), now);
             if next.is_none() {
-                next = reader.next(Duration::ZERO, Some(stopped))?;
+                next = reader.next(position, Some(stopped))?;
+            } else if can_send
+                && next
+                    .as_ref()
+                    .is_some_and(|(ts, _)| position.saturating_sub(*ts) > LATE_DROP_THRESHOLD)
+            {
+                next = reader.next(position, Some(stopped))?;
             }
             if let Some((timestamp, _)) = &next {
-                if *timestamp <= position {
+                if *timestamp <= position && can_send {
                     let (_, frame) = next.take().unwrap();
                     let (frame, _) = reader.image(&frame, POSTER_LIMIT)?;
-                    if !send_frame_to_ui(ui, frame.width(), frame.height(), frame.into_raw()) {
-                        break;
+                    options.frame_in_flight.store(true, Ordering::Release);
+                    match send_frame_to_ui_checked(
+                        ui,
+                        frame.width(),
+                        frame.height(),
+                        frame.into_raw(),
+                    ) {
+                        FrameSend::Sent => pacer.note_sent(Instant::now()),
+                        FrameSend::Full => {
+                            options.frame_in_flight.store(false, Ordering::Release);
+                        }
+                        FrameSend::Closed => break,
                     }
                 }
             } else if audio.as_ref().is_none_or(|audio| audio.sink.empty()) {
@@ -532,5 +641,51 @@ mod tests {
         let seek = thumbnail(&fixtures, "Prism.mp4", Duration::from_secs(5)).unwrap();
         let [_, green, red] = center_pixel(&seek);
         assert!(green > 210 && red < 30);
+    }
+
+    #[test]
+    fn windows_audio_open_fails_fast_without_opening_decoder() {
+        let started = Instant::now();
+        let err = AudioOutput::open_with(
+            || anyhow::bail!("no audio endpoint"),
+            Path::new("does-not-exist.mp4"),
+            Duration::ZERO,
+            1.,
+            1.,
+        )
+        .err()
+        .expect("missing audio endpoint should return an error");
+        assert!(err.to_string().contains("no audio endpoint"));
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn windows_frame_pacer_waits_for_paint_and_cools_down_only_on_slow_renders() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(t0);
+        assert!(pacer.can_send(false, t0));
+        pacer.note_sent(t0);
+
+        // While the frame is in flight, hold back until MAX_FRAME_IN_FLIGHT.
+        assert!(!pacer.can_send(true, t0 + Duration::from_millis(20)));
+        assert!(pacer.can_send(true, t0 + MAX_FRAME_IN_FLIGHT));
+
+        // Fast hardware GPU render (16 ms <= 35 ms): zero cooldown.
+        assert!(pacer.can_send(false, t0 + Duration::from_millis(16)));
+
+        // Slow software WARP render (65 ms > 35 ms): equal cooldown (65 ms).
+        let t1 = t0 + Duration::from_millis(20);
+        pacer.note_sent(t1);
+        let painted = t1 + Duration::from_millis(65);
+        assert!(!pacer.can_send(false, painted));
+        assert!(!pacer.can_send(false, painted + Duration::from_millis(64)));
+        assert!(pacer.can_send(false, painted + Duration::from_millis(65)));
+
+        // Cooldown is capped at MAX_RENDER_COOLDOWN (120 ms).
+        let t2 = painted + Duration::from_millis(70);
+        pacer.note_sent(t2);
+        let very_slow = t2 + Duration::from_millis(400);
+        assert!(!pacer.can_send(false, very_slow));
+        assert!(pacer.can_send(false, very_slow + MAX_RENDER_COOLDOWN));
     }
 }

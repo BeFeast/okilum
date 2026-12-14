@@ -66,16 +66,42 @@ pub(super) fn supports_path(path: &Path) -> bool {
     backend::supports_path(path)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+enum FrameSend {
+    Sent,
+    Full,
+    Closed,
+}
+
 /// Hands one BGRA frame (GPUI's `RenderImage` byte order) to the UI thread.
-/// Returns false once the UI side has gone away.
-fn send_frame_to_ui(ui_tx: &Sender<UiEvent>, width: u32, height: u32, pixels: Vec<u8>) -> bool {
+fn send_frame_to_ui_checked(
+    ui_tx: &Sender<UiEvent>,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> FrameSend {
     let buffer =
         image::RgbaImage::from_raw(width, height, pixels).expect("raw BGRA frame has exact length");
     let frame = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+    match ui_tx.try_send(UiEvent::Frame(frame)) {
+        Ok(()) => FrameSend::Sent,
+        Err(TrySendError::Full(_)) => FrameSend::Full,
+        Err(TrySendError::Closed(_)) => FrameSend::Closed,
+    }
+}
+
+/// Hands one BGRA frame (GPUI's `RenderImage` byte order) to the UI thread.
+/// Returns false once the UI side has gone away.
+#[cfg_attr(windows, allow(dead_code))]
+fn send_frame_to_ui(ui_tx: &Sender<UiEvent>, width: u32, height: u32, pixels: Vec<u8>) -> bool {
     !matches!(
-        ui_tx.try_send(UiEvent::Frame(frame)),
-        Err(TrySendError::Closed(_))
+        send_frame_to_ui_checked(ui_tx, width, height, pixels),
+        FrameSend::Closed
     )
+}
+
+fn clamp_position(position: Duration, duration: Option<Duration>) -> Duration {
+    duration.map_or(position, |limit| position.min(limit))
 }
 
 pub(super) fn player(
@@ -275,13 +301,17 @@ struct SessionHandle {
     worker: thread::JoinHandle<()>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SessionOptions {
     frame_size: Option<(u32, u32)>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    duration: Option<Duration>,
     from: Duration,
     playing: bool,
     rate: f32,
     volume: f32,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    frame_in_flight: Arc<AtomicBool>,
 }
 
 struct VideoControls {
@@ -488,6 +518,9 @@ impl VideoPlayer {
 
         let root = self.root.clone();
         let relative = self.relative.clone();
+        let duration = self.file_details.and_then(|(_, duration)| duration);
+        let frame_in_flight = Arc::new(AtomicBool::new(false));
+        let frame_in_flight_ui = frame_in_flight.clone();
         let mut options = SessionOptions {
             // File playback fills the pane/fullscreen, so decode at native
             // (bounded) size; inline embeds stay at the poster size they
@@ -499,13 +532,15 @@ impl VideoPlayer {
                     poster.frame_size()
                 }
             }),
+            duration,
             from,
             playing,
             rate: 1.,
             volume: 1.,
+            frame_in_flight,
         };
         if let Some(controls) = &mut self.controls {
-            controls.position = from;
+            controls.position = clamp_position(from, duration);
             controls.seen_playback |= playing;
             options.rate = controls.rate;
             options.volume = if controls.muted { 0. } else { controls.volume };
@@ -566,11 +601,18 @@ impl VideoPlayer {
                                     }
                                     UiEvent::Position(position) => {
                                         if let Some(controls) = &mut this.controls {
-                                            controls.position = position;
+                                            let duration = this
+                                                .file_details
+                                                .and_then(|(_, duration)| duration);
+                                            controls.position = clamp_position(position, duration);
                                         }
                                     }
                                     UiEvent::Frame(frame) => {
                                         this.replace_frame(Some(frame), window);
+                                        let in_flight = frame_in_flight_ui.clone();
+                                        window.on_next_frame(move |_, _| {
+                                            in_flight.store(false, Ordering::Release);
+                                        });
                                     }
                                     UiEvent::Finished(result) => {
                                         this.finish_session(result, window, cx);
@@ -993,12 +1035,10 @@ impl VideoPlayer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let enabled = duration.is_some();
-        let position = controls
-            .scrubbing
-            .zip(duration)
-            .map_or(controls.position, |(fraction, duration)| {
-                duration.mul_f32(fraction)
-            });
+        let position = controls.scrubbing.zip(duration).map_or_else(
+            || clamp_position(controls.position, duration),
+            |(fraction, duration)| duration.mul_f32(fraction),
+        );
         let fraction = duration
             .filter(|duration| !duration.is_zero())
             .map_or(0., |duration| {
@@ -1398,9 +1438,30 @@ enum UiEvent {
         playing: bool,
     },
     StateChanged(PlaybackState),
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     AudioStateChanged(AudioState),
     Position(Duration),
     Frame(Arc<RenderImage>),
     Finished(anyhow::Result<()>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn clamp_position_caps_playhead_at_known_duration() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(
+            clamp_position(Duration::from_secs(4), Some(ten)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(clamp_position(ten, Some(ten)), ten);
+        assert_eq!(clamp_position(Duration::from_secs(20), Some(ten)), ten);
+        assert_eq!(
+            clamp_position(Duration::from_secs(20), None),
+            Duration::from_secs(20)
+        );
+    }
 }
