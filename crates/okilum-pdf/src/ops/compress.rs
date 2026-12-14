@@ -590,7 +590,16 @@ fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), Compres
         return Err(CompressError::UnsupportedXref);
     }
 
-    let mut spans: Vec<(usize, usize)> = Vec::new();
+    struct ObjectSpan {
+        start: usize,
+        header_start: usize,
+        end: usize,
+        id: ObjectId,
+    }
+
+    let mut spans: Vec<ObjectSpan> = Vec::new();
+    let mut xref_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut stream_body_spans: Vec<(usize, usize)> = Vec::new();
     for (&obj_num, entry) in &doc.reference_table.entries {
         match *entry {
             XrefEntry::Free | XrefEntry::UnusableFree => {}
@@ -607,20 +616,31 @@ fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), Compres
                         "xref offset {start} for object {obj_num} {generation} is not before xref"
                     )));
                 }
-                let after_header = match_obj_header(bytes, start, xref_offset, obj_num, generation)
-                    .ok_or_else(|| {
-                        CompressError::DamagedStructure(format!(
-                            "xref offset {start} does not match object {obj_num} {generation}"
-                        ))
-                    })?;
+                let (header_start, after_header) =
+                    match_obj_header(bytes, start, xref_offset, obj_num, generation).ok_or_else(
+                        || {
+                            CompressError::DamagedStructure(format!(
+                                "xref offset {start} does not match object {obj_num} {generation}"
+                            ))
+                        },
+                    )?;
                 let end = match parsed_obj {
                     Object::Stream(stream) => {
                         let length = resolve_stream_length(doc, &stream.dict, id)?;
-                        find_stream_object_end(bytes, after_header, xref_offset, length, id)?
+                        let (body_start, body_end, obj_end) =
+                            find_stream_object_end(bytes, after_header, xref_offset, length, id)?;
+                        stream_body_spans.push((body_start, body_end));
+                        obj_end
                     }
                     _ => find_non_stream_object_end(bytes, after_header, xref_offset, id)?,
                 };
-                spans.push((start, end));
+                xref_ids.insert(id);
+                spans.push(ObjectSpan {
+                    start,
+                    header_start,
+                    end,
+                    id,
+                });
             }
             XrefEntry::Compressed { .. } => {
                 return Err(CompressError::UnsupportedXref);
@@ -633,23 +653,24 @@ fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), Compres
             "xref contains no in-use objects".into(),
         ));
     }
-    if spans.len() != doc.objects.len() {
+    let doc_ids: BTreeSet<ObjectId> = doc.objects.keys().copied().collect();
+    if xref_ids != doc_ids {
         return Err(CompressError::DamagedStructure(format!(
-            "xref in-use object count ({}) disagrees with parsed object count ({})",
-            spans.len(),
-            doc.objects.len()
+            "xref in-use object set ({}) disagrees with parsed object set ({})",
+            xref_ids.len(),
+            doc_ids.len()
         )));
     }
 
-    spans.sort_unstable();
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
 
     // Gap before the first object (header + optional binary comment).
-    check_gap_ws_and_comments(&bytes[..spans[0].0], "before first object")?;
+    check_gap_ws_and_comments(&bytes[..spans[0].start], "before first object")?;
 
     // Gaps between consecutive objects, refusing overlaps.
     for pair in spans.windows(2) {
-        let (_, prev_end) = pair[0];
-        let (next_start, _) = pair[1];
+        let prev_end = pair[0].end;
+        let next_start = pair[1].start;
         if prev_end > next_start {
             return Err(CompressError::DamagedStructure(
                 "overlapping object spans in xref".into(),
@@ -659,10 +680,126 @@ fn verify_xref_byte_coverage(bytes: &[u8], doc: &Document) -> Result<(), Compres
     }
 
     // Gap between the last object and the `xref` keyword.
-    let last_end = spans[spans.len() - 1].1;
+    let last_end = spans[spans.len() - 1].end;
     check_gap_ws_and_comments(&bytes[last_end..xref_offset], "before xref")?;
 
+    // Global 1:1 check over a masked copy of the entire file (byte 0..EOF,
+    // including xref, trailer, and tail) with only in-use stream data bytes
+    // replaced by spaces: every `N G obj` header and every bare `endobj` must
+    // match the indexed spans 1:1 in count, position, and (id, gen).
+    let mut masked = bytes.to_vec();
+    for (body_start, body_end) in stream_body_spans {
+        masked[body_start..body_end].fill(b' ');
+    }
+
+    let expected_headers: Vec<(usize, ObjectId)> = spans
+        .iter()
+        .map(|span| (span.header_start, span.id))
+        .collect();
+    let found_headers = find_all_obj_headers(&masked)?;
+    if found_headers.len() != doc.objects.len() || found_headers != expected_headers {
+        return Err(CompressError::DamagedStructure(
+            "object headers in file do not match xref spans 1:1".into(),
+        ));
+    }
+
+    let expected_endobjs: Vec<usize> = spans.iter().map(|span| span.end).collect();
+    let found_endobjs = find_all_endobjs(&masked);
+    if found_endobjs != expected_endobjs {
+        return Err(CompressError::DamagedStructure(
+            "`endobj` markers in file do not match xref spans 1:1".into(),
+        ));
+    }
+
     Ok(())
+}
+
+/// Find every `(?<![0-9])[0-9]+[ \t\r\n\f\0]+[0-9]+[ \t\r\n\f\0]+obj(?![A-Za-z0-9])`
+/// match in `masked` from byte 0 to EOF.
+fn find_all_obj_headers(masked: &[u8]) -> Result<Vec<(usize, ObjectId)>, CompressError> {
+    let mut matches = Vec::new();
+    let mut pos = 0usize;
+    while pos < masked.len() {
+        if masked[pos].is_ascii_digit() && (pos == 0 || !masked[pos - 1].is_ascii_digit()) {
+            let mut i = pos;
+            while i < masked.len() && masked[i].is_ascii_digit() {
+                i += 1;
+            }
+            let d1_end = i;
+            let w1_start = i;
+            while i < masked.len() && is_pdf_ws(masked[i]) {
+                i += 1;
+            }
+            if i > w1_start {
+                let d2_start = i;
+                while i < masked.len() && masked[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let d2_end = i;
+                if d2_end > d2_start {
+                    let w2_start = i;
+                    while i < masked.len() && is_pdf_ws(masked[i]) {
+                        i += 1;
+                    }
+                    if i > w2_start
+                        && masked.get(i..i + 3) == Some(b"obj")
+                        && masked
+                            .get(i + 3)
+                            .is_none_or(|&ch| !ch.is_ascii_alphanumeric())
+                    {
+                        let obj_num = std::str::from_utf8(&masked[pos..d1_end])
+                            .ok()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .ok_or_else(|| {
+                                CompressError::DamagedStructure(
+                                    "object number out of range in masked scan".into(),
+                                )
+                            })?;
+                        let gen_num = std::str::from_utf8(&masked[d2_start..d2_end])
+                            .ok()
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .ok_or_else(|| {
+                                CompressError::DamagedStructure(
+                                    "generation number out of range in masked scan".into(),
+                                )
+                            })?;
+                        matches.push((pos, (obj_num, gen_num)));
+                        pos = i + 3;
+                        continue;
+                    }
+                }
+            }
+            pos = d1_end;
+            continue;
+        }
+        pos += 1;
+    }
+    Ok(matches)
+}
+
+/// Find the end offset (`pos + 6`) of every bare `endobj` in `masked` from byte 0 to EOF.
+fn find_all_endobjs(masked: &[u8]) -> Vec<usize> {
+    let needle = b"endobj";
+    let mut matches = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = masked[search..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+    {
+        let pos = search + rel;
+        let before_ok = pos == 0 || !masked[pos - 1].is_ascii_alphanumeric();
+        let end = pos + needle.len();
+        let after_ok = masked
+            .get(end)
+            .is_none_or(|&ch| !ch.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            matches.push(end);
+            search = end;
+        } else {
+            search = pos + 1;
+        }
+    }
+    matches
 }
 
 fn resolve_stream_length(
@@ -702,7 +839,7 @@ fn find_stream_object_end(
     limit: usize,
     length: usize,
     id: ObjectId,
-) -> Result<usize, CompressError> {
+) -> Result<(usize, usize, usize), CompressError> {
     // Advance past the stream's top-level dictionary `<< ... >>`.
     let mut i = skip_ws_and_comments(bytes, after_header, limit);
     if bytes.get(i..i + 2) != Some(b"<<") {
@@ -798,9 +935,10 @@ fn find_stream_object_end(
     };
 
     // Exact `/Length` bytes, optional EOL, then `endstream`, whitespace/comments, `endobj`.
-    let mut pos = body_start.checked_add(length).ok_or_else(|| {
+    let body_end = body_start.checked_add(length).ok_or_else(|| {
         CompressError::DamagedStructure(format!("stream {} {} /Length overflow", id.0, id.1))
     })?;
+    let mut pos = body_end;
     if pos > limit {
         return Err(CompressError::DamagedStructure(format!(
             "stream {} {} /Length extends past xref",
@@ -838,7 +976,7 @@ fn find_stream_object_end(
             id.0, id.1
         )));
     }
-    Ok(endobj_end)
+    Ok((body_start, body_end, endobj_end))
 }
 
 fn find_non_stream_object_end(
@@ -900,11 +1038,12 @@ fn match_obj_header(
     limit: usize,
     obj_num: u32,
     generation: u16,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     let mut i = offset;
     while i < limit && is_pdf_ws(bytes[i]) {
         i += 1;
     }
+    let header_start = i;
     let n1 = bytes[i..limit]
         .iter()
         .take_while(|b| b.is_ascii_digit())
@@ -956,7 +1095,7 @@ fn match_obj_header(
     if bytes.get(end).is_some_and(|&ch| !is_pdf_boundary(ch)) {
         return None;
     }
-    Some(end)
+    Some((header_start, end))
 }
 
 fn skip_pdf_ws(mut slice: &[u8]) -> &[u8] {
@@ -1949,6 +2088,115 @@ mod tests {
         assert!(
             matches!(err, CompressError::DamagedStructure(_)),
             "expected DamagedStructure for junk text in gap, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_missing_endobj_swallowing_unindexed_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("MissingEndobj.pdf");
+
+        // r6 case (a): catalog 1 omits `endobj`, followed immediately by an unindexed
+        // `5 0 obj (hidden payload) endobj`, so span 1 swallows object 5 unless the
+        // global masked 1:1 header/endobj check catches the extra `5 0 obj`.
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\n");
+        original.extend_from_slice(b"5 0 obj\n(hidden user data)\nendobj\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        original.extend_from_slice(&content);
+        original.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure for missing endobj swallowing object 5, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_unindexed_object_between_trailer_and_startxref() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("TailObject.pdf");
+
+        // r6 case (b): an unindexed object placed between `trailer << ... >>` and
+        // `startxref` (after the `xref` section) must be refused by the global
+        // masked 0..EOF header/endobj check.
+        let mut content = b"q 0 0 1 rg 72 700 100 40 re f Q\n".to_vec();
+        content.extend(std::iter::repeat_n(b' ', 16 * 1024));
+
+        let mut original = Vec::new();
+        original.extend_from_slice(b"%PDF-1.4\n");
+
+        let off1 = original.len();
+        original.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let off2 = original.len();
+        original.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+        let off3 = original.len();
+        original.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>\nendobj\n",
+        );
+
+        let off4 = original.len();
+        original.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        original.extend_from_slice(&content);
+        original.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let xref_off = original.len();
+        original.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\n5 0 obj\n(tail user data)\nendobj\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::DamagedStructure(_)),
+            "expected DamagedStructure for object between trailer and startxref, got {err:?}"
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
