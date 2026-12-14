@@ -24,14 +24,12 @@ root="$bootstrap"
 # It lives in ~/Applications (28.11): an account without admin rights can
 # neither replace /Applications/Okilum.app nor let Sparkle update it there.
 app="$HOME/Applications/Okilum.app"
-# Earlier Sprints installed here. An account that can still replace that copy
-# keeps updating it in place, so Sync and the running instance never split
-# across two copies. Otherwise it is only unregistered from LaunchServices and
-# the app moves Sync to ~/Applications by itself once its helper file is gone.
 legacy_app=/Applications/Okilum.app
-if [[ ! -e $app && -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
-    app=$legacy_app
-fi
+app_dir="${app%/*}"
+app_work_dir="$app_dir/.okilum-sprint.noindex"
+staged_next="$app_work_dir/next-Okilum.app"
+backup="$app_work_dir/previous-Okilum.app"
+legacy_backup=
 bundle_stage=
 STAGE_DIR=staging.noindex
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -41,7 +39,9 @@ cat > "$reporter" <<'SPRINT_REPORTER'
 #!/usr/bin/env python3
 """Bounded Sprint diagnostics; no clipboard API, no credentials, no retries."""
 import argparse
+import ctypes
 from decimal import Decimal, InvalidOperation
+import errno
 import json
 import os
 from pathlib import Path
@@ -103,9 +103,12 @@ def source_ancestors(sha, main_ref='refs/remotes/origin/main', limit=ANCESTOR_LI
     return [commit for commit in commits if commit != sha][:limit]
 
 
-def registered_copies(dump, bundle_id, keep):
-    """Bundles `lsregister -dump` lists for bundle_id other than keep (or inside it)."""
+def registered_copies(dump, bundle_id, keep, owned_roots=None):
+    """Bundles `lsregister -dump` lists for bundle_id other than keep (or inside it).
+    When owned_roots is provided, only bundles inside those Sprint-owned directories
+    are returned."""
     keep = os.path.normpath(keep)
+    roots = [os.path.normpath(r) for r in (owned_roots or []) if r]
     copies = []
     for block in re.split(r'(?m)^-{20,}\s*$', dump):
         identifier = re.search(r'(?m)^\s*identifier:\s*(\S+)\s*$', block)
@@ -113,10 +116,78 @@ def registered_copies(dump, bundle_id, keep):
         if not identifier or not path or identifier.group(1) != bundle_id:
             continue
         candidate = os.path.normpath(path.group(1))
-        if (candidate.endswith('.app') and candidate != keep and not candidate.startswith(keep + '/')
-                and candidate not in copies):
+        if not candidate.endswith('.app') or candidate == keep or candidate.startswith(keep + '/'):
+            continue
+        if roots and not any(candidate == r or candidate.startswith(r + '/') for r in roots):
+            continue
+        if candidate not in copies:
             copies.append(candidate)
     return copies
+
+
+def verify_bundle_id(bundle_path, expected_id):
+    plist_path = Path(bundle_path) / 'Contents/Info.plist'
+    if not plist_path.is_file():
+        return True
+    try:
+        info = plistlib.loads(plist_path.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    return info.get('CFBundleIdentifier') == expected_id
+
+
+def atomic_swap(first, second):
+    """Atomically exchange two existing directories on the same filesystem.
+    Uses renamex_np(RENAME_SWAP) on macOS and renameat2(RENAME_EXCHANGE) on Linux."""
+    if sys.platform.startswith('linux') or sys.platform == 'darwin':
+        libc = ctypes.CDLL(None, use_errno=True)
+    else:
+        raise OSError(errno.ENOSYS, 'no atomic directory exchange on this platform')
+    if sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        call = libc.renameat2
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        result = call(-100, os.fsencode(first), -100, os.fsencode(second), 2)  # AT_FDCWD, RENAME_EXCHANGE
+    elif sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+        call = libc.renamex_np
+        call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = call(os.fsencode(first), os.fsencode(second), 0x2)  # RENAME_SWAP
+    else:
+        raise OSError(errno.ENOSYS, 'no atomic directory exchange on this platform')
+    if result != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), first, None, second)
+
+
+def confirm_launch(app_path, expected_build=None, timeout=30):
+    """Verify the installed bundle launches and reports the expected build."""
+    executable = Path(app_path) / 'Contents/MacOS/okilum'
+    if not executable.is_file():
+        return False, f'missing executable: {executable}'
+    with tempfile.TemporaryDirectory(prefix='okilum-sprint-confirm.') as directory:
+        home = Path(directory).resolve()
+        profile = home / 'profile'
+        tmp = home / 'tmp'
+        profile.mkdir()
+        tmp.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith('OKILUM_')}
+        env.update(HOME=str(home), TMPDIR=str(tmp), OKILUM_STATE_DIR=str(profile))
+        try:
+            result = subprocess.run([str(executable), '--build-info'], env=env, cwd=home,
+                                    capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as error:
+            return False, f'launch probe failed: {error}'
+    if result.returncode != 0:
+        return False, f'launch probe exited {result.returncode}'
+    if expected_build and str(expected_build) != '0':
+        info = {}
+        for raw in result.stdout.splitlines():
+            if ':' in raw:
+                k, v = raw.split(':', 1)
+                info[k.strip().lower().replace(' ', '_')] = v.strip()
+        actual = info.get('build')
+        if actual != str(expected_build):
+            return False, f'launch probe build mismatch (expected {expected_build}, got {actual!r})'
+    return True, 'ok'
 
 
 FRONTMOST_IDENTITY = '''ObjC.import('AppKit');
@@ -366,10 +437,35 @@ def main():
     parser.add_argument('--minimum-build', type=int, default=1)
     parser.add_argument('--source-ancestors', metavar='SHA', help='main commits the build contains')
     parser.add_argument('--registered-copies', nargs=2, metavar=('BUNDLE_ID', 'KEEP'), help='dump on stdin')
+    parser.add_argument('--owned-root', action='append', default=[], help='limit --registered-copies to these roots')
+    parser.add_argument('--verify-bundle-id', nargs=2, metavar=('APP', 'BUNDLE_ID'))
+    parser.add_argument('--atomic-swap', nargs=2, metavar=('FIRST', 'SECOND'))
+    parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     args = parser.parse_args()
     if args.app_activity:
         print(app_activity(args.app_activity))
+        return
+    if args.verify_bundle_id:
+        raise SystemExit(0 if verify_bundle_id(*args.verify_bundle_id) else 1)
+    if args.atomic_swap:
+        try:
+            atomic_swap(*args.atomic_swap)
+            return
+        except OSError as error:
+            unsupported = {errno.ENOSYS, errno.EXDEV, errno.EINVAL}
+            for name in ('ENOTSUP', 'EOPNOTSUPP'):
+                if hasattr(errno, name):
+                    unsupported.add(getattr(errno, name))
+            if error.errno in unsupported:
+                raise SystemExit(2)
+            print(f'atomic swap failed: {error}', file=sys.stderr)
+            raise SystemExit(1)
+    if args.confirm_launch:
+        ok, message = confirm_launch(*args.confirm_launch)
+        if not ok:
+            print(message, file=sys.stderr)
+            raise SystemExit(1)
         return
     if args.trim_target:
         trim_target(args.trim_target)
@@ -384,7 +480,8 @@ def main():
         print(*source_ancestors(args.source_ancestors), sep='\n')
         return
     if args.registered_copies:
-        for copy in registered_copies(sys.stdin.read(), *args.registered_copies):
+        for copy in registered_copies(sys.stdin.read(), *args.registered_copies,
+                                      owned_roots=args.owned_root or None):
             print(copy)
         return
     context = json.loads(Path(args.context).read_text())
@@ -432,27 +529,254 @@ set_stage() {
     printf '\nSprint stage: %s\n' "$stage"
 }
 restore_sprint_app() {
+    local restore_src='' swap_rc=0
     if (( restore_on_failure )); then
-        rm -rf "$app"
-        if [[ -e $backup ]]; then mv "$backup" "$app"; fi
+        if [[ -n ${backup:-} && -e $backup && ! -L $backup ]]; then
+            restore_src=$backup
+        elif bundle_is_complete "${staged_next:-}"; then
+            restore_src=$staged_next
+        fi
+        if [[ -n $restore_src ]]; then
+            if [[ -e $app ]]; then
+                if [[ -n ${reporter:-} && -f $reporter ]]; then
+                    python3 "$reporter" --atomic-swap "$restore_src" "$app" 2>/dev/null || swap_rc=$?
+                else
+                    swap_rc=2
+                fi
+                if ((swap_rc == 0)); then
+                    rm -rf "$restore_src"
+                else
+                    rm -rf "$app"
+                    mv "$restore_src" "$app"
+                fi
+            else
+                mv "$restore_src" "$app"
+            fi
+        else
+            rm -rf "$app"
+        fi
         if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
         restore_on_failure=0
         echo 'Rejected Sprint installation removed; previous app restored when available.'
     fi
 }
-# Bundle copies must not stay registered next to ~/Applications/Okilum.app: with
-# several com.befeast.okilum bundles SMAppService and Sync helper registration
-# pick the wrong one (04.11). Best effort, never a build failure.
+init_swap_paths() {
+    app_dir=${app%/*}
+    app_work_dir="$app_dir/.okilum-sprint.noindex"
+    staged_next="$app_work_dir/next-Okilum.app"
+    backup="$app_work_dir/previous-Okilum.app"
+    legacy_backup="${root:-}/$STAGE_DIR/previous-Okilum.app"
+}
+bundle_is_complete() {
+    [[ -n ${1:-} && -d $1 && ! -L $1 && -f $1/Contents/Info.plist && -e $1/Contents/MacOS/okilum ]]
+}
+running_app_bundles() {
+    local uid pid owner command bundle seen=
+    uid=$(id -u)
+    while read -r pid owner command; do
+        [[ $owner == "$uid" ]] || continue
+        case $command in
+            *.app/Contents/MacOS/okilum)
+                bundle=${command%/Contents/MacOS/okilum}
+                case $bundle in
+                    /Volumes/*|*.noindex/*) continue ;;
+                esac
+                if [[ -n ${root:-} && ( $bundle == "$root" || $bundle == "$root/"* ) ]]; then
+                    continue
+                fi
+                if [[ $seen != *$'\n'"$bundle"$'\n'* ]]; then
+                    seen="$seen"$'\n'"$bundle"$'\n'
+                    printf '%s\n' "$bundle"
+                fi
+                ;;
+        esac
+    done < <(ps -axo pid=,uid=,comm= 2>/dev/null || true)
+}
+verify_target_bundle_path() {
+    local candidate=${1%/}
+    if [[ $candidate != /* || $candidate != *.app || $candidate == / || $candidate == "$HOME" ]]; then
+        printf 'Invalid Sprint target bundle path: %s (must be an absolute .app path)\n' "$1" >&2
+        return 1
+    fi
+    if [[ -L $candidate || -L ${candidate%/*} ]]; then
+        printf 'Refusing symlink target bundle path: %s\n' "$candidate" >&2
+        return 1
+    fi
+    if [[ -e $candidate && ! -d $candidate ]]; then
+        printf 'Sprint target path is not a bundle directory: %s\n' "$candidate" >&2
+        return 1
+    fi
+    if [[ -f $candidate/Contents/Info.plist ]]; then
+        if ! python3 "$reporter" --verify-bundle-id "$candidate" "${SPRINT_BUNDLE_ID:-com.befeast.okilum}"; then
+            printf 'Refusing Sprint target with unexpected CFBundleIdentifier: %s\n' "$candidate" >&2
+            return 1
+        fi
+    fi
+}
+resolve_target_app() {
+    local default_app="$HOME/Applications/Okilum.app"
+    local running=() line
+    if [[ -n ${OKILUM_SPRINT_APP:-} ]]; then
+        verify_target_bundle_path "$OKILUM_SPRINT_APP" || return 1
+        app=${OKILUM_SPRINT_APP%/}
+        init_swap_paths
+        return 0
+    fi
+    while IFS= read -r line; do
+        [[ -n $line ]] && running+=("$line")
+    done < <(running_app_bundles)
+    if ((${#running[@]} > 1)); then
+        printf 'Multiple Okilum instances are running; quit the extra copy or set OKILUM_SPRINT_APP:\n' >&2
+        printf '  %s\n' "${running[@]}" >&2
+        return 1
+    elif ((${#running[@]} == 1)); then
+        verify_target_bundle_path "${running[0]}" || return 1
+        app=${running[0]}
+        init_swap_paths
+        return 0
+    fi
+    app="$default_app"
+    # Keep default_app if an interrupted swap left its backup next to it.
+    if [[ ! -e $app && ! -d ${default_app%/*}/.okilum-sprint.noindex/previous-Okilum.app &&
+          -e $legacy_app/Contents && -w ${legacy_app%/*} && -w $legacy_app ]]; then
+        app=$legacy_app
+    fi
+    init_swap_paths
+}
+check_target_writable() {
+    local target=${1:-$app} parent ancestor work
+    parent=${target%/*}
+    work="$parent/.okilum-sprint.noindex"
+    if [[ -L $target || -L $parent || -L $work ]]; then
+        printf 'Refusing symlink in Sprint target path: %s\n' "$target" >&2
+        return 1
+    fi
+    if [[ -e $parent ]]; then
+        if [[ ! -d $parent || ! -w $parent ]]; then
+            printf 'Sprint target directory is not writable: %s (target %s)\n' "$parent" "$target" >&2
+            return 1
+        fi
+    else
+        ancestor=$parent
+        while [[ ! -e $ancestor && $ancestor != / ]]; do
+            ancestor=${ancestor%/*}
+            [[ -n $ancestor ]] || ancestor=/
+        done
+        if [[ ! -d $ancestor || ! -w $ancestor ]]; then
+            printf 'Cannot create Sprint target directory %s: %s is not writable\n' "$parent" "$ancestor" >&2
+            return 1
+        fi
+    fi
+    if [[ -e $target && ! -w $target ]]; then
+        printf 'Sprint target bundle is not writable: %s\n' "$target" >&2
+        return 1
+    fi
+    if [[ -e $work && ( ! -d $work || ! -w $work ) ]]; then
+        printf 'Sprint staging directory is not writable: %s\n' "$work" >&2
+        return 1
+    fi
+}
+recover_interrupted_swap() {
+    local found_backup='' broken
+    if bundle_is_complete "${backup:-}"; then
+        found_backup=$backup
+    elif bundle_is_complete "${legacy_backup:-}"; then
+        found_backup=$legacy_backup
+    fi
+    [[ -n $found_backup ]] || return 0
+    if [[ ! -e $app ]]; then
+        mkdir -p "$app_dir"
+        mv "$found_backup" "$app"
+        if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
+        printf 'Recovered interrupted Sprint swap: restored %s from %s\n' "$app" "$found_backup"
+    elif ! bundle_is_complete "$app"; then
+        mkdir -p "$app_work_dir"
+        broken="$app_work_dir/broken-Okilum.app.$$"
+        mv "$app" "$broken"
+        mv "$found_backup" "$app"
+        rm -rf "$broken"
+        if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
+        printf 'Recovered interrupted Sprint swap: replaced partial %s from %s\n' "$app" "$found_backup"
+    fi
+}
+stage_next_bundle() {
+    mkdir -p "$app_work_dir"
+    rm -rf "$staged_next"
+    ditto "$bundle_stage" "$staged_next"
+    plutil -lint "$staged_next/Contents/Info.plist"
+    codesign --verify --deep --strict -v "$staged_next"
+    unregister "$staged_next"
+}
+swap_sprint_bundle() {
+    local swap_rc=0
+    recover_interrupted_swap
+    if ! bundle_is_complete "$staged_next"; then
+        printf 'Staged Sprint bundle is missing or incomplete: %s\n' "$staged_next" >&2
+        return 1
+    fi
+    restore_on_failure=1
+    if [[ -e $app ]]; then
+        if [[ ${OKILUM_SPRINT_FORCE_FALLBACK_SWAP:-0} == 1 ]]; then
+            swap_rc=2
+        else
+            python3 "$reporter" --atomic-swap "$staged_next" "$app" || swap_rc=$?
+        fi
+        if ((swap_rc == 0)); then
+            # Atomic swap succeeded: $app is now the new bundle and $staged_next holds the previous bundle.
+            rm -rf "$backup"
+            mv "$staged_next" "$backup"
+            unregister "$backup"
+        elif ((swap_rc == 2)); then
+            # Fallback: same-volume rename window (no copy while target is absent).
+            rm -rf "$backup"
+            mv "$app" "$backup"
+            mv "$staged_next" "$app"
+            unregister "$backup"
+        else
+            return "$swap_rc"
+        fi
+    else
+        mkdir -p "$app_dir"
+        mv "$staged_next" "$app"
+    fi
+    plutil -lint "$app/Contents/Info.plist"
+    codesign --verify --deep --strict -v "$app"
+    unregister "$bundle_stage" "$staged_next" "$backup"
+}
+confirm_sprint_launch() {
+    if python3 "$reporter" --confirm-launch "$app" "${build:-0}"; then
+        restore_on_failure=0
+        if [[ -n ${backup:-} && -e $backup ]]; then
+            unregister "$backup"
+            rm -rf "$backup"
+        fi
+        printf 'Sprint launch confirmed: %s (build %s)\n' "$app" "${build:-unknown}"
+        return 0
+    fi
+    printf 'Sprint launch confirmation failed; previous app backup retained at %s\n' "${backup:-none}" >&2
+    return 1
+}
+# Bundle copies Sprint itself creates/stages must not stay registered next to $app:
+# with several com.befeast.okilum bundles SMAppService and Sync helper registration
+# pick the wrong one (04.11). Unregister ONLY Sprint-created copies (#3311).
 unregister() {
     local path
     [[ -x $lsregister ]] || return 0
-    for path in "$@"; do "$lsregister" -u "$path" >/dev/null 2>&1 || true; done
+    for path in "$@"; do
+        [[ -n $path ]] || continue
+        "$lsregister" -u "$path" >/dev/null 2>&1 || true
+    done
 }
 keep_one_registration() {
     local copies copy
     if [[ ! -x $lsregister ]]; then echo 'lsregister not found: LaunchServices left as is.'; return 0; fi
     "$lsregister" -f "$app" >/dev/null 2>&1 || true
-    copies=$("$lsregister" -dump 2>/dev/null | python3 "$reporter" --registered-copies "$SPRINT_BUNDLE_ID" "$app") || copies=
+    copies=$("$lsregister" -dump 2>/dev/null | python3 "$reporter" \
+        --registered-copies "$SPRINT_BUNDLE_ID" "$app" \
+        --owned-root "$root" \
+        --owned-root "${app_work_dir:-$root/$STAGE_DIR}" \
+        --owned-root "$HOME/Developer/personal/okilum-sprint" \
+        --owned-root "$HOME/okilum-sprint") || copies=
     while IFS= read -r copy; do
         [[ -n $copy ]] || continue
         "$lsregister" -u "$copy" >/dev/null 2>&1 || true
@@ -714,6 +1038,7 @@ sprint_exit() {
     if (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
+        if [[ -n ${staged_next:-} && -e $staged_next ]]; then unregister "$staged_next" || true; rm -rf "$staged_next" || true; fi
         if [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     elif (( result != 0 )); then
         # Visible even when the caller pipes into tee, which reports tee's status.
@@ -722,6 +1047,7 @@ sprint_exit() {
         python3 "$reporter" --context "$context" --stage "$stage" || true
         # Collect the rejected bundle FIRST; only then restore the working app.
         restore_sprint_app || true
+        if [[ -n ${staged_next:-} && -e $staged_next ]]; then unregister "$staged_next" || true; rm -rf "$staged_next" || true; fi
         if [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
     if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
@@ -754,10 +1080,12 @@ root=${root%/}
 if [[ $root != /* || $root == / || $root == "$HOME" ]]; then
     echo 'OKILUM_SPRINT_HOME must be an absolute, dedicated directory.' >&2; exit 1
 fi
+resolve_target_app || exit 1
 # Refuse symlinked workspaces/destinations rather than affecting another checkout.
 for path in "$root" "$root/src" "$root/target" "$root/$STAGE_DIR" "${app%/*}" "$app"; do
     if [[ -L $path ]]; then echo "Refusing symlink: $path" >&2; exit 1; fi
 done
+check_target_writable "$app" || exit 1
 # Earlier versions kept a separate clone; move its warm cache here and delete it.
 for legacy in "$HOME/Developer/personal/okilum-sprint" "$HOME/okilum-sprint"; do
     [[ $legacy != "$root" && -d $legacy && ! -L $legacy ]] || continue
@@ -779,6 +1107,7 @@ done
 mkdir -p "$root"
 acquire_lock "$root/build.lock" || exit 1
 lock_owned=1
+recover_interrupted_swap
 log="$root/build.log"
 # Process-substitution tee may not have created the bootstrap log yet.
 # Missing diagnostics must not replace the actual fetch/build failure status.
@@ -962,6 +1291,10 @@ codesign --verify --deep --strict "$bundle_stage"
 python3 "$reporter" --trim-target "$root"
 finish_heavy_build
 unregister "$bundle_stage"
+# Preflight write access and stage next to target BEFORE stopping any running app (#3311, #3312).
+check_target_writable "$app" || exit 1
+recover_interrupted_swap
+stage_next_bundle
 # Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
 if [[ -d $app ]]; then
     closed=0; close_for_replacement || closed=$?
@@ -986,29 +1319,16 @@ if [[ $legacy_app != "$app" && -e $legacy_app/Contents ]]; then
         exit "$SPRINT_DEFERRED"
     fi
 fi
-# Only these dedicated Sprint paths can be replaced; keep the previous app on failure.
-backup="$root/$STAGE_DIR/previous-Okilum.app"
-rm -rf "$backup"
-# A moved bundle keeps its LaunchServices record: unregister the backup at once.
+# Snapshot the running Sync helper before publishing the atomic swap.
 old_sync_helper=$(bundle_processes "$SYNC_HELPER")
-if [[ -e $app ]]; then mv "$app" "$backup"; unregister "$backup"; fi
-restore_on_failure=1
-mkdir -p "${app%/*}"
-ditto "$bundle_stage" "$app"
+swap_sprint_bundle
 printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
-plutil -lint "$app/Contents/Info.plist"
-codesign --verify --deep --strict -v "$app"
-unregister "$bundle_stage" "$backup"
-if [[ $legacy_app != "$app" && -e $legacy_app ]]; then
-    unregister "$legacy_app"
-    printf 'LaunchServices: unregistered the old %s (left on disk; removing it needs admin rights)\n' "$legacy_app"
-    if [[ -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then
-        printf 'WARNING: Sync stays with %s until an administrator removes that copy; quit it if it is running.\n' "$legacy_app"
-    fi
+if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then
+    printf 'WARNING: another Okilum copy exists at %s (left untouched); Sync may stay with it until removed.\n' "$legacy_app"
 fi
 keep_one_registration
 restart_old_sync_helper "$old_sync_helper"
-restore_on_failure=0
+confirm_sprint_launch
 set_stage startup-check
 threshold=${OKILUM_SPRINT_MAX_START_MS:-300}
 python3 "$start_probe" assess "$app" || true
