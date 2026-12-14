@@ -2078,6 +2078,7 @@ def run_app(args, scenario, output, result):
                 step_ctx.output = output
                 step_ctx.frames_dir = frames_dir
                 step_ctx.side_procs = side_procs
+                pixel_sample_times = {}
                 for step in scenario['steps']:
                     name = step['id']
                     shot = output / f'{name}.png'
@@ -2265,6 +2266,8 @@ def run_app(args, scenario, output, result):
                             else:
                                 time.sleep(step.get('wait', .4))
                                 rig.shot(shot)
+                                if 'pixels' in step:
+                                    pixel_sample_times[name] = time.monotonic()
                                 if set(step) & {'text', 'text_absent', 'text_order'}:
                                     deadline = time.monotonic() + step.get('wait_for_text', 10)
                                     while (time.monotonic() < deadline
@@ -2548,7 +2551,16 @@ def run_app(args, scenario, output, result):
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
-                            require(rule['min'] <= check['pixels'] <= rule['max'], check)
+                            measured = check['pixels']
+                            if 'per_second_from' in rule:
+                                baseline_id = rule['per_second_from']
+                                baseline = next(c for c in result['checks']
+                                                if c['id'] == baseline_id)
+                                elapsed = pixel_sample_times[name] - pixel_sample_times[baseline_id]
+                                check['pixels_elapsed_seconds'] = elapsed
+                                measured = (measured - baseline['pixels']) / elapsed
+                                check['pixels_per_second'] = measured
+                            require(rule['min'] <= measured <= rule['max'], check)
                         if 'audio' in step:
                             require(rig.audio_capture is not None,
                                     'audio assertion requires rig.audio_sink: true')

@@ -250,6 +250,7 @@ enum PlaybackState {
     Starting,
     Playing,
     Paused,
+    Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,7 +436,7 @@ impl VideoPlayer {
         match self.state {
             PlaybackState::Playing => true,
             PlaybackState::Starting => self.start_playing,
-            PlaybackState::Idle | PlaybackState::Paused => false,
+            PlaybackState::Idle | PlaybackState::Paused | PlaybackState::Ended => false,
         }
     }
 
@@ -451,6 +452,7 @@ impl VideoPlayer {
                     .map_or(Duration::ZERO, |controls| controls.position);
                 self.start_at(from, true, window, cx);
             }
+            PlaybackState::Ended => self.start_at(Duration::ZERO, true, window, cx),
             PlaybackState::Starting | PlaybackState::Playing => {
                 if let Some(session) = &self.session {
                     let _ = session.cmd_tx.send(PlayerCommand::Pause);
@@ -571,20 +573,7 @@ impl VideoPlayer {
                                         this.replace_frame(Some(frame), window);
                                     }
                                     UiEvent::Finished(result) => {
-                                        if result.is_ok()
-                                            && this
-                                                .controls
-                                                .as_ref()
-                                                .is_some_and(|controls| controls.looping)
-                                        {
-                                            this.start_at(Duration::ZERO, true, window, cx);
-                                        } else {
-                                            this.stop(window);
-                                            if let Some(controls) = &mut this.controls {
-                                                controls.position = Duration::ZERO;
-                                            }
-                                            this.error = result.err().map(|err| err.to_string());
-                                        }
+                                        this.finish_session(result, window, cx);
                                     }
                                 }
                                 cx.notify();
@@ -601,6 +590,33 @@ impl VideoPlayer {
                 self.error = Some("Could not start video playback.".into());
             }
         }
+    }
+
+    fn finish_session(
+        &mut self,
+        result: anyhow::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Ok(()), Some(controls), Some(_)) = (&result, &self.controls, &self.frame) {
+            if controls.looping {
+                self.start_at(Duration::ZERO, self.wants_playing(), window, cx);
+            } else {
+                // EOF has no live session to resume. Keep its last frame and
+                // place the playhead at the duration, past the last frame's PTS.
+                let _ = self.stop_session();
+                self.state = PlaybackState::Ended;
+                if let Some(duration) = self.file_details.and_then(|(_, duration)| duration) {
+                    self.controls.as_mut().unwrap().position = duration;
+                }
+            }
+            return;
+        }
+        self.stop(window);
+        if let Some(controls) = &mut self.controls {
+            controls.position = Duration::ZERO;
+        }
+        self.error = result.err().map(|err| err.to_string());
     }
 
     fn claim_embed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -630,7 +646,7 @@ impl VideoPlayer {
 
     fn status_label(&self) -> Option<&'static str> {
         match (self.state, self.audio_state) {
-            (PlaybackState::Idle, _) => None,
+            (PlaybackState::Idle | PlaybackState::Ended, _) => None,
             (PlaybackState::Starting, _) => Some("Starting…"),
             (PlaybackState::Playing, Some(AudioState::NoAudioTrack)) => {
                 Some("Playing · No audio track")
@@ -656,11 +672,11 @@ impl Render for VideoPlayer {
             return self.render_file(bytes, duration, window, cx);
         }
         let primary_label = match self.state {
-            PlaybackState::Idle => "Play",
+            PlaybackState::Idle | PlaybackState::Ended => "Play",
             PlaybackState::Starting | PlaybackState::Playing => "Pause",
             PlaybackState::Paused => "Resume",
         };
-        let active = self.state != PlaybackState::Idle;
+        let active = !matches!(self.state, PlaybackState::Idle | PlaybackState::Ended);
         let player = cx.weak_entity();
 
         v_flex()
@@ -1243,7 +1259,7 @@ impl VideoPlayer {
         let controls = self.controls.as_mut().unwrap();
         if controls.rate != rate {
             controls.rate = rate;
-            if self.state != PlaybackState::Idle {
+            if self.session.is_some() {
                 let from = controls.position;
                 let playing = self.wants_playing();
                 self.start_at(from, playing, window, cx);
@@ -1276,8 +1292,9 @@ impl VideoPlayer {
             .frame
             .as_ref()
             .or_else(|| self.poster.as_ref().map(|poster| &poster.image));
-        let visible =
-            controls.visible || (controls.seen_playback && self.state == PlaybackState::Paused);
+        let visible = controls.visible
+            || (controls.seen_playback
+                && matches!(self.state, PlaybackState::Paused | PlaybackState::Ended));
         let stage = div()
             .id("video-stage")
             .track_focus(&controls.focus)
