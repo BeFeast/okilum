@@ -2127,7 +2127,8 @@ mod tests {
         // in Recent (#1528); drafts live under the state root.
         ("crates/okilum-shell-platform/src/reader_untitled.rs", 2),
         ("crates/okilum-shell-brain/src/workspace_profile.rs", 2),
-        ("crates/okilum-shell/src/workspace.rs", 1),
+        // Moved from okilum-shell by #3241 slice 28 (#3874).
+        ("crates/okilum-shell-brain/src/workspace.rs", 1),
     ];
 
     /// Production code only: drop each `#[cfg(test)] mod … { … }` block, which
@@ -2533,9 +2534,14 @@ mod tests {
             .map(|(path, count)| ((*path).to_owned(), *count))
             .collect();
         expected.sort();
+        let only_in_code: Vec<_> = found.iter().filter(|s| !expected.contains(s)).collect();
+        let only_in_list: Vec<_> = expected.iter().filter(|s| !found.contains(s)).collect();
         assert_eq!(
             found, expected,
-            "update docs/uninstall.md, roots() and this list"
+            "in code, not in BASE_DIRECTORY_SITES: {only_in_code:?}; \
+             in BASE_DIRECTORY_SITES, not in code: {only_in_list:?}. \
+             A file moved between crates (#3241) only needs its path here; \
+             a new base directory also needs docs/uninstall.md and roots()"
         );
     }
 }
