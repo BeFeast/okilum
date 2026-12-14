@@ -25,7 +25,10 @@ use gpui::{App, MenuItem};
 use scheduler::{Schedule, Trigger};
 use std::{
     hash::BuildHasher as _,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -85,7 +88,24 @@ fn now() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
+/// Holds automatic (focus/interval) update checks while startup restart
+/// reconciliation is running or after it surfaced a `NotInstalled` failure,
+/// so window activation does not overwrite the failure status (#3320).
+static AUTOMATIC_CHECK_HOLD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+pub(super) fn hold_automatic_checks(hold: bool) {
+    AUTOMATIC_CHECK_HOLD.store(hold, Ordering::Release);
+}
+
+fn automatic_check_held() -> bool {
+    AUTOMATIC_CHECK_HOLD.load(Ordering::Acquire)
+}
+
 fn run_check(trigger: Trigger) {
+    if trigger.manual() {
+        AUTOMATIC_CHECK_HOLD.store(false, Ordering::Release);
+    }
     schedule().lock().unwrap().run(
         now(),
         trigger,
@@ -104,7 +124,7 @@ fn automatic_checks_enabled() -> bool {
     if crate::appimage_acceptance::active() {
         return false;
     }
-    available() && mode().automatic_checks()
+    !automatic_check_held() && available() && mode().automatic_checks()
 }
 
 fn start_check(trigger: Trigger) -> bool {
@@ -762,6 +782,66 @@ mod tests {
         second.update(|window, _| window.activate_window());
         second.run_until_parked();
         assert_eq!(starts.get(), 2);
+    }
+
+    #[gpui::test]
+    fn window_activation_is_held_while_pending_update_failure_is_active(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+        let starts = Rc::new(std::cell::Cell::new(0));
+        let schedule = Rc::new(RefCell::new(Schedule::new(
+            Duration::ZERO,
+            scheduler::MAX_INTERVAL,
+        )));
+        hold_automatic_checks(true);
+        status::set(status::CheckStatus::Note(
+            "Okilum 0.1.2 was not installed, so Okilum 0.1.1 started again.".into(),
+        ));
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            observe_window_focus(cx, {
+                let starts = starts.clone();
+                let schedule = schedule.clone();
+                move || {
+                    schedule.borrow_mut().run(
+                        Duration::from_secs(1),
+                        Trigger::Focus,
+                        !automatic_check_held(),
+                        scheduler::MAX_INTERVAL,
+                        || {
+                            starts.set(starts.get() + 1);
+                            true
+                        },
+                    );
+                }
+            });
+        });
+        let (_, first) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Empty);
+            Root::new(view, window, cx)
+        });
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        assert_eq!(
+            starts.get(),
+            0,
+            "first activation must not start an automatic check over a pending failure"
+        );
+        assert!(matches!(status::get(), status::CheckStatus::Note(_)));
+        // An explicit manual check clears the hold and runs.
+        hold_automatic_checks(false);
+        assert!(schedule.borrow_mut().run(
+            Duration::from_secs(2),
+            Trigger::Manual,
+            true,
+            scheduler::MAX_INTERVAL,
+            || {
+                starts.set(starts.get() + 1);
+                true
+            },
+        ));
+        assert_eq!(starts.get(), 1);
+        status::set(status::CheckStatus::Idle);
     }
 
     #[gpui::test]

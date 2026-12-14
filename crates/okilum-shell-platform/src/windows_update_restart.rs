@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const RECORD: &str = "windows-update-restart";
-const HEADER: &str = "okilum-update-restart 3";
+const HEADER: &str = "okilum-update-restart 4";
 /// Restart now passes this option with the attempt id first in Velopack's
 /// restart arguments. The Reader command line parser extracts it, and only a
 /// launch carrying the record's id claims that record.
@@ -177,21 +177,104 @@ pub struct Pending {
     attempt: String,
 }
 
+/// Stable, path-free identity for an installation root so untagged launches
+/// (e.g. a portable ZIP or another install folder) never claim this copy's
+/// pending restart record (#3320).
+pub fn install_id(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let normalized = root
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Startup identity passed to `report_in_background_then`.
+pub struct Launch {
+    pub attempt: Option<String>,
+    pub running: String,
+    pub app_id: String,
+    pub install_root: Option<PathBuf>,
+}
+
+/// Returns whether a matching Velopack `Update.exe` process may still be
+/// running (for example waiting up to 10 minutes on an elevated apply).
+/// Fails closed if `Update.exe` is running and its executable path cannot be
+/// queried (common for elevated processes).
+#[cfg(windows)]
+fn update_helper_running(install_root: Option<&Path>, app_id: &str) -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let fallback_root = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|local| PathBuf::from(local).join(app_id));
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    system.processes().values().any(|process| {
+        if !process.name().eq_ignore_ascii_case("Update.exe") {
+            return false;
+        }
+        let Some(exe) = process.exe() else {
+            return true;
+        };
+        let Some(parent) = exe.parent() else {
+            return true;
+        };
+        let matches = |root: &Path| {
+            parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches(['\\', '/']))
+        };
+        install_root.is_none_or(&matches) || fallback_root.as_deref().is_some_and(matches)
+    })
+}
+
+#[cfg(not(windows))]
+fn update_helper_running(_install_root: Option<&Path>, _app_id: &str) -> bool {
+    false
+}
+
 /// Writes the record for `from` → `to` under a temporary name, with a new
 /// attempt id for the restart arguments.
-pub fn prepare(state: &Path, from: &str, to: &str, app_id: &str) -> std::io::Result<Pending> {
+pub fn prepare(
+    state: &Path,
+    from: &str,
+    to: &str,
+    app_id: &str,
+    install: &str,
+) -> std::io::Result<Pending> {
     let log = local_velopack_log(app_id);
     let attempt = uuid::Uuid::new_v4().simple().to_string();
     let pid = std::process::id();
-    prepare_at(state, from, to, pid, &attempt, now(), log.as_deref())
+    prepare_at(
+        state,
+        from,
+        to,
+        pid,
+        &attempt,
+        install,
+        now(),
+        log.as_deref(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_at(
     state: &Path,
     from: &str,
     to: &str,
     pid: u32,
     attempt: &str,
+    install: &str,
     armed_at: u64,
     log: Option<&Path>,
 ) -> std::io::Result<Pending> {
@@ -206,7 +289,7 @@ fn prepare_at(
         &file,
         format!(
             "{HEADER}\nfrom={from}\nto={to}\npid={pid}\nattempt={attempt}\n\
-             armed_at={armed_at}\nlog_len={length}\n"
+             install={install}\narmed_at={armed_at}\nlog_len={length}\n"
         ),
     )?;
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt id");
@@ -264,39 +347,61 @@ fn sweep(state: &Path, now: u64) {
 }
 
 /// Reports on a background thread what this process's restart attempt
-/// installed: `launch` is the attempt id from the command line, the running
-/// version and the Velopack app id. `log` gets the outcome name and diagnostic;
-/// the message box appears when the update was not installed. `on_outcome`
-/// receives the user-facing failure message (if any) so the shell can surface
-/// it in updater status or proceed with startup checks (#3320).
+/// installed. `log` gets the outcome name and diagnostic; the message box
+/// appears when the update was not installed. `on_outcome` receives the
+/// user-facing failure message (if any) so the shell can surface it in updater
+/// status or release its startup check hold (#3320).
 pub fn report_in_background_then(
     state: PathBuf,
-    launch: (Option<String>, String, String),
+    launch: Launch,
     log: fn(&str, &str),
     on_outcome: impl FnOnce(Option<String>) + Send + 'static,
-) {
-    let _ = std::thread::Builder::new()
+) -> bool {
+    let spawned = std::thread::Builder::new()
         .name("update-restart-report".into())
         .spawn(move || {
-            let (attempt, running, app_id) = launch;
+            let Launch {
+                attempt,
+                running,
+                app_id,
+                install_root,
+            } = launch;
             let velopack = local_velopack_log(&app_id);
+            let install = install_root.as_deref().map(install_id);
+            let helper_running = || update_helper_running(install_root.as_deref(), &app_id);
             let wait = &mut || std::thread::sleep(FLUSH_WAIT);
-            let launch = (attempt.as_deref(), running.as_str());
-            let message = report_with(&state, launch, &now, velopack.as_deref(), wait, log, show);
+            let launch = (attempt.as_deref(), running.as_str(), install.as_deref());
+            let message = report_with(
+                &state,
+                launch,
+                &now,
+                &helper_running,
+                velopack.as_deref(),
+                wait,
+                log,
+                show,
+            );
             on_outcome(message);
         });
+    if spawned.is_err() {
+        log("error", "could not spawn update-restart-report thread");
+        return false;
+    }
+    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_with(
     state: &Path,
-    launch: (Option<&str>, &str),
+    launch: (Option<&str>, &str, Option<&str>),
     clock: &dyn Fn() -> u64,
+    helper_running: &dyn Fn() -> bool,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
     log: impl FnOnce(&str, &str),
     show: impl FnOnce(String),
 ) -> Option<String> {
-    let outcome = take_at(state, launch, clock, velopack, wait)?;
+    let outcome = take_at(state, launch, clock, helper_running, velopack, wait)?;
     log(outcome.name(), &outcome.diagnostic());
     let message = outcome.message();
     if let Some(text) = message.clone() {
@@ -311,6 +416,7 @@ struct Record {
     to: String,
     pid: u32,
     attempt: String,
+    install: String,
     armed_at: u64,
     length: u64,
 }
@@ -332,6 +438,7 @@ fn parse(text: &str) -> Option<Record> {
         to: field("to")?,
         pid: field("pid")?.parse().ok()?,
         attempt: field("attempt")?,
+        install: field("install")?,
         armed_at: field("armed_at")?.parse().ok()?,
         length: field("log_len")?.parse().ok()?,
     })
@@ -354,17 +461,20 @@ fn expired(record: &Record, now: u64) -> bool {
 
 /// Scans published records when this launch did not match a specific attempt id.
 /// Corrupt records are removed safely. Records past `LIFETIME` are removed and
-/// reported as `Expired`. On an ordinary launch (`allow_unclaimed`), a live
-/// record is also reconciled if the running version already moved off `from`
-/// (update applied or replaced) or `RELAUNCH_GRACE` elapsed without Velopack
-/// relaunching Okilum (#3320). The clock is read after each file, so a record
-/// published while the scan runs is never older than it; a future-dated one is
-/// left to the age sweep at the next arming.
+/// reported as `Expired`. On an ordinary launch (`allow_unclaimed`) from the
+/// same installation (`install == Some(record.install)`), a live record is also
+/// reconciled if the running version already moved off `from` (update applied or
+/// replaced) or `RELAUNCH_GRACE` elapsed and the matching `Update.exe` helper is
+/// no longer running (#3320). A portable copy (`install == None`) or another
+/// installation never claims or deletes this installation's live record.
+#[allow(clippy::too_many_arguments)]
 fn scan_unclaimed(
     state: &Path,
     running: &str,
+    install: Option<&str>,
     allow_unclaimed: bool,
     clock: &dyn Fn() -> u64,
+    helper_running: &dyn Fn() -> bool,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
 ) -> Option<Outcome> {
@@ -394,9 +504,13 @@ fn scan_unclaimed(
         if !allow_unclaimed || reconciled.is_some() || record.armed_at > current + 60 {
             continue;
         }
+        let same_install = install.is_some_and(|id| !id.is_empty() && id == record.install);
+        if !same_install {
+            continue;
+        }
         let version_changed = running != record.from;
         let past_grace = current.saturating_sub(record.armed_at) > RELAUNCH_GRACE.as_secs();
-        if version_changed || past_grace {
+        if version_changed || (past_grace && !helper_running()) {
             if let Some(claimed) = claim(state, &path) {
                 reconciled = Some(reconcile(claimed, running, velopack, wait));
             }
@@ -405,12 +519,27 @@ fn scan_unclaimed(
     reconciled.or(first_expired)
 }
 
-fn is_access_denied(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
+fn has_os_error_code_5(lower: &str) -> bool {
+    let needle = "os { code: 5";
+    let mut rest = lower;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Classifies path-redacted (sanitized) Velopack error lines so directory names
+/// cannot trigger false-positive permission diagnostics.
+fn is_access_denied(sanitized_line: &str) -> bool {
+    let lower = sanitized_line.to_ascii_lowercase();
     lower.contains("access is denied")
         || lower.contains("permissiondenied")
         || lower.contains("permission denied")
-        || lower.contains("os { code: 5")
+        || has_os_error_code_5(&lower)
         || lower.contains("requires elevation")
 }
 
@@ -449,19 +578,25 @@ fn reconcile(
         wait();
         session = read();
     }
-    let in_use = session.as_ref().is_some_and(|session| {
-        session.lines.iter().any(|line| {
+    let sanitized: Option<Vec<String>> = session.map(|session| {
+        session
+            .lines
+            .iter()
+            .map(|line| sanitize(line.trim()))
+            .collect()
+    });
+    let in_use = sanitized.as_ref().is_some_and(|lines| {
+        lines.iter().any(|line| {
             line.contains("Unable to start the update") || line.contains("used by another process")
         })
     });
-    let access_denied = session
+    let access_denied = sanitized
         .as_ref()
-        .is_some_and(|session| session.lines.iter().any(|line| is_access_denied(line)));
-    let log = session.map(|session| {
-        let kept: Vec<String> = session
-            .lines
-            .iter()
-            .map(|line| excerpt_line(line))
+        .is_some_and(|lines| lines.iter().any(|line| is_access_denied(line)));
+    let log = sanitized.map(|lines| {
+        let kept: Vec<String> = lines
+            .into_iter()
+            .map(|line| line.chars().take(LINE_CHARS).collect())
             .collect();
         let skip = kept.len().saturating_sub(EXCERPT_LINES);
         kept.into_iter().skip(skip).collect()
@@ -477,24 +612,34 @@ fn reconcile(
 
 /// Consumes this launch's record: the one named by its attempt id
 /// (`launch.0`), which only Velopack's relaunch carries. An ordinary launch
-/// during Velopack's retries has no id and leaves a live record of the old
-/// version until `RELAUNCH_GRACE` elapses; once the running version changes or
-/// `RELAUNCH_GRACE` passes, it reconciles the unclaimed record (#3320).
-/// `launch.1` is the running version.
+/// of the same installation (`launch.2`) leaves a live record of the old
+/// version until `RELAUNCH_GRACE` elapses and `Update.exe` has exited; once
+/// the running version changes or the helper exits past grace, it reconciles
+/// the unclaimed record (#3320). `launch.1` is the running version.
 fn take_at(
     state: &Path,
-    launch: (Option<&str>, &str),
+    launch: (Option<&str>, &str, Option<&str>),
     clock: &dyn Fn() -> u64,
+    helper_running: &dyn Fn() -> bool,
     velopack: Option<&Path>,
     wait: &mut dyn FnMut(),
 ) -> Option<Outcome> {
-    let (attempt, running) = launch;
+    let (attempt, running, install) = launch;
     let own = attempt
         .and_then(|attempt| record_path(state, attempt))
         .and_then(|path| claim(state, &path))
         .filter(|record| Some(record.attempt.as_str()) == attempt);
     let Some(record) = own else {
-        return scan_unclaimed(state, running, attempt.is_none(), clock, velopack, wait);
+        return scan_unclaimed(
+            state,
+            running,
+            install,
+            attempt.is_none(),
+            clock,
+            helper_running,
+            velopack,
+            wait,
+        );
     };
     if expired(&record, clock()) {
         let (from, to) = (record.from, record.to);

@@ -5,6 +5,8 @@ const ARMING: u32 = 4242;
 const NOW: u64 = 1_800_000_000;
 /// The id Restart now passed in the relaunch's arguments.
 const ATTEMPT: &str = "attempt1";
+/// Normalized install identity for the installed copy under test.
+const INSTALL: &str = "install-a";
 
 /// Lines as Velopack 1.2.161's Update.exe writes them: `[update:<pid>]`
 /// prefix, banner, `Command: Apply` and `Wait: WaitPid(..)` first.
@@ -62,6 +64,7 @@ fn arm_with(f: &Fixture, attempt: &str, armed_at: u64) {
         "0.1.2",
         ARMING,
         attempt,
+        INSTALL,
         armed_at,
         Some(&f.log),
     )
@@ -91,8 +94,9 @@ fn append(log: &Path, text: &str) {
 fn take_waiting(f: &Fixture, running: &str, wait: &mut dyn FnMut()) -> Option<Outcome> {
     take_at(
         &f.state,
-        (Some(ATTEMPT), running),
+        (Some(ATTEMPT), running, Some(INSTALL)),
         &|| NOW + 20,
+        &|| false,
         Some(&f.log),
         wait,
     )
@@ -102,8 +106,9 @@ fn take_as(f: &Fixture, attempt: Option<&str>) -> Option<Outcome> {
     let wait = &mut || ();
     take_at(
         &f.state,
-        (attempt, "0.1.1"),
+        (attempt, "0.1.1", Some(INSTALL)),
         &|| NOW + 20,
+        &|| false,
         Some(&f.log),
         wait,
     )
@@ -353,6 +358,7 @@ fn only_a_started_updater_publishes_the_record() {
         "0.1.2",
         ARMING,
         ATTEMPT,
+        INSTALL,
         NOW,
         Some(&f.log),
     );
@@ -372,6 +378,7 @@ fn only_a_started_updater_publishes_the_record() {
         "0.1.2",
         ARMING,
         ATTEMPT,
+        INSTALL,
         NOW,
         Some(&f.log),
     );
@@ -412,8 +419,9 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
         );
         let outcome_message = report_with(
             &f.state,
-            (Some(ATTEMPT), running),
+            (Some(ATTEMPT), running, Some(INSTALL)),
             &|| NOW + 20,
+            &|| false,
             Some(&f.log),
             &mut || (),
             |name, text| logged.push((name.to_owned(), text.to_owned())),
@@ -435,8 +443,9 @@ fn report_logs_every_outcome_and_shows_only_a_failed_install() {
     assert_eq!(
         report_with(
             &f.state,
-            (Some(ATTEMPT), "0.1.1"),
+            (Some(ATTEMPT), "0.1.1", Some(INSTALL)),
             &|| NOW,
+            &|| false,
             None,
             &mut || (),
             |_, _| panic!(),
@@ -502,20 +511,49 @@ fn cleanup_never_removes_an_attempt_published_while_it_scans() {
     };
     let wait = &mut || ();
     assert_eq!(
-        take_at(&f.state, (None, "0.1.1"), &clock, Some(&f.log), wait),
+        take_at(
+            &f.state,
+            (None, "0.1.1", Some(INSTALL)),
+            &clock,
+            &|| false,
+            Some(&f.log),
+            wait
+        ),
         None
     );
     // Even a stale sample never deletes a record from its future.
     assert_eq!(
-        take_at(&f.state, (None, "0.1.1"), &|| NOW, Some(&f.log), wait),
+        take_at(
+            &f.state,
+            (None, "0.1.1", Some(INSTALL)),
+            &|| NOW,
+            &|| false,
+            Some(&f.log),
+            wait
+        ),
         None
     );
     assert!(published(&f, "fresh"));
-    let launch = (Some("fresh"), "0.1.1");
-    let outcome = take_at(&f.state, launch, &|| NOW + 70, Some(&f.log), wait).unwrap();
+    let launch = (Some("fresh"), "0.1.1", Some(INSTALL));
+    let outcome = take_at(
+        &f.state,
+        launch,
+        &|| NOW + 70,
+        &|| false,
+        Some(&f.log),
+        wait,
+    )
+    .unwrap();
     assert_eq!(outcome.name(), "not_installed");
     assert_eq!(
-        take_at(&f.state, launch, &|| NOW + 70, Some(&f.log), wait),
+        take_at(
+            &f.state,
+            launch,
+            &|| NOW + 70,
+            &|| false,
+            Some(&f.log),
+            wait
+        ),
         None
     );
 }
@@ -523,15 +561,15 @@ fn cleanup_never_removes_an_attempt_published_while_it_scans() {
 #[test]
 fn the_restart_arguments_name_the_published_record() {
     let f = fixture("");
-    let pending = prepare(&f.state, "0.1.1", "0.1.2", "Example.App").unwrap();
+    let pending = prepare(&f.state, "0.1.1", "0.1.2", "Example.App", INSTALL).unwrap();
     let [option, attempt] = pending.arguments();
     assert_eq!(option, ATTEMPT_ARGUMENT);
     let attempt = attempt.into_string().unwrap();
     pending.finish(Ok::<(), ()>(())).unwrap();
     assert!(published(&f, &attempt));
     let wait = &mut || ();
-    let launch = (Some(attempt.as_str()), "0.1.2");
-    let outcome = take_at(&f.state, launch, &now, None, wait).unwrap();
+    let launch = (Some(attempt.as_str()), "0.1.2", Some(INSTALL));
+    let outcome = take_at(&f.state, launch, &now, &|| false, None, wait).unwrap();
     assert_eq!(outcome.name(), "installed");
     // Ids that could name another file are refused.
     for bad in ["", "../x", "a-b", "a.b", &"a".repeat(65)] {
@@ -559,8 +597,15 @@ fn manual_relaunch_after_grace_reports_elevation_failure_once_with_reinstall_gui
     let wait = &mut || ();
     // Update.exe exited without relaunching Okilum; user opens Okilum manually
     // after the relaunch grace window.
-    let outcome = take_at(&f.state, (None, "0.1.1"), &|| NOW + 90, Some(&f.log), wait)
-        .expect("manual launch after grace should report failed update");
+    let outcome = take_at(
+        &f.state,
+        (None, "0.1.1", Some(INSTALL)),
+        &|| NOW + 90,
+        &|| false,
+        Some(&f.log),
+        wait,
+    )
+    .expect("manual launch after grace should report failed update");
     assert_eq!(outcome.name(), "not_installed");
     let message = outcome
         .message()
@@ -577,9 +622,98 @@ fn manual_relaunch_after_grace_reports_elevation_failure_once_with_reinstall_gui
     assert!(!published(&f, ATTEMPT), "attempt must be consumed");
     // A third launch is clean and does not repeat the error.
     assert_eq!(
-        take_at(&f.state, (None, "0.1.1"), &|| NOW + 120, Some(&f.log), wait),
+        take_at(
+            &f.state,
+            (None, "0.1.1", Some(INSTALL)),
+            &|| NOW + 120,
+            &|| false,
+            Some(&f.log),
+            wait
+        ),
         None
     );
+}
+
+#[test]
+fn still_running_helper_after_grace_preserves_record_until_helper_exits() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    let wait = &mut || ();
+    // Even past RELAUNCH_GRACE (e.g. an elevated apply waiting up to 10 min),
+    // a still-running Update.exe helper must preserve the record.
+    assert_eq!(
+        take_at(
+            &f.state,
+            (None, "0.1.1", Some(INSTALL)),
+            &|| NOW + 90,
+            &|| true,
+            Some(&f.log),
+            wait,
+        ),
+        None
+    );
+    assert!(
+        published(&f, ATTEMPT),
+        "record must stay published while Update.exe is still running"
+    );
+    // Once Update.exe has exited without a tagged relaunch, the manual launch
+    // reconciles and reports the failure once.
+    let outcome = take_at(
+        &f.state,
+        (None, "0.1.1", Some(INSTALL)),
+        &|| NOW + 120,
+        &|| false,
+        Some(&f.log),
+        wait,
+    )
+    .expect("exited helper past grace should report NotInstalled");
+    assert_eq!(outcome.name(), "not_installed");
+    assert!(!published(&f, ATTEMPT));
+}
+
+#[test]
+fn portable_or_other_install_launch_never_claims_live_record() {
+    let f = fixture("");
+    arm(&f);
+    append(&f.log, &session(4100, ARMING, &[FINAL_ERROR]));
+    let wait = &mut || ();
+    // Portable ZIP (no install id) with a different or same version must never
+    // claim or delete the installed copy's live record, during or after grace.
+    for (running, time) in [("0.1.9", NOW + 20), ("0.1.1", NOW + 90)] {
+        assert_eq!(
+            take_at(
+                &f.state,
+                (None, running, None),
+                &|| time,
+                &|| false,
+                Some(&f.log),
+                wait,
+            ),
+            None
+        );
+        assert!(
+            published(&f, ATTEMPT),
+            "portable launch ({running} at {time}) must not touch installed record"
+        );
+    }
+    // A different installation root also leaves the armed install's record alone.
+    for (running, time) in [("0.1.9", NOW + 20), ("0.1.1", NOW + 90)] {
+        assert_eq!(
+            take_at(
+                &f.state,
+                (None, running, Some("install-other")),
+                &|| time,
+                &|| false,
+                Some(&f.log),
+                wait,
+            ),
+            None
+        );
+        assert!(published(&f, ATTEMPT));
+    }
+    // The armed installation's tagged relaunch still claims its record.
+    assert_eq!(take(&f, "0.1.1").unwrap().name(), "not_installed");
 }
 
 #[test]
@@ -588,16 +722,30 @@ fn manual_relaunch_with_expected_or_newer_version_clears_attempt_silently() {
     let wait = &mut || ();
     // Reached expected version without Velopack passing --update-restart-attempt.
     arm(&f);
-    let outcome = take_at(&f.state, (None, "0.1.2"), &|| NOW + 20, Some(&f.log), wait)
-        .expect("expected version should clear pending attempt");
+    let outcome = take_at(
+        &f.state,
+        (None, "0.1.2", Some(INSTALL)),
+        &|| NOW + 20,
+        &|| false,
+        Some(&f.log),
+        wait,
+    )
+    .expect("expected version should clear pending attempt");
     assert_eq!(outcome, Outcome::Installed { to: "0.1.2".into() });
     assert_eq!(outcome.message(), None);
     assert!(!published(&f, ATTEMPT));
 
     // Exceeded expected version (e.g. user manually installed a newer build).
     arm(&f);
-    let outcome = take_at(&f.state, (None, "0.1.9"), &|| NOW + 20, Some(&f.log), wait)
-        .expect("newer version should clear pending attempt");
+    let outcome = take_at(
+        &f.state,
+        (None, "0.1.9", Some(INSTALL)),
+        &|| NOW + 20,
+        &|| false,
+        Some(&f.log),
+        wait,
+    )
+    .expect("newer version should clear pending attempt");
     assert_eq!(outcome.message(), None);
     assert!(!published(&f, ATTEMPT));
 }
@@ -610,7 +758,14 @@ fn corrupt_pending_record_on_manual_launch_is_removed_safely() {
     std::fs::write(&corrupt, b"not-a-valid-header\n\0garbage").unwrap();
     let wait = &mut || ();
     assert_eq!(
-        take_at(&f.state, (None, "0.1.1"), &|| NOW + 20, Some(&f.log), wait),
+        take_at(
+            &f.state,
+            (None, "0.1.1", Some(INSTALL)),
+            &|| NOW + 20,
+            &|| false,
+            Some(&f.log),
+            wait
+        ),
         None
     );
     assert!(!corrupt.exists(), "corrupt record must be cleaned up");
@@ -625,5 +780,76 @@ fn generic_not_installed_message_includes_reinstall_guidance() {
     assert!(
         message.to_ascii_lowercase().contains("reinstall okilum"),
         "{message}"
+    );
+}
+
+#[test]
+fn access_denied_ignores_path_text_and_other_error_codes_and_matches_exact_code_5() {
+    // A quoted folder named "permission denied" must not trigger access_denied.
+    let f = fixture("");
+    arm(&f);
+    let path_false_positive = r#"[ERROR] An error has occurred: Failed to open "C:\\Users\\permission denied\\requires elevation\\app.exe""#;
+    append(&f.log, &session(4100, ARMING, &[path_false_positive]));
+    let outcome = take(&f, "0.1.1").unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::NotInstalled {
+                access_denied: false,
+                ..
+            }
+        ),
+        "path text should not classify as access_denied: {outcome:?}"
+    );
+
+    // Os { code: 50 } must not match the prefix "Os { code: 5".
+    let f = fixture("");
+    arm(&f);
+    let code_50 = r#"[ERROR] An error has occurred: Os { code: 50, kind: Uncategorized, message: "The request is not supported." }"#;
+    append(&f.log, &session(4101, ARMING, &[code_50]));
+    let outcome = take(&f, "0.1.1").unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::NotInstalled {
+                access_denied: false,
+                ..
+            }
+        ),
+        "code 50 should not classify as access_denied: {outcome:?}"
+    );
+
+    // Exact Os { code: 5, ... } without other phrases must match.
+    let f = fixture("");
+    arm(&f);
+    let code_5 = r#"[ERROR] An error has occurred: Os { code: 5, kind: Uncategorized }"#;
+    append(&f.log, &session(4102, ARMING, &[code_5]));
+    let outcome = take(&f, "0.1.1").unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::NotInstalled {
+                access_denied: true,
+                ..
+            }
+        ),
+        "exact code 5 must classify as access_denied: {outcome:?}"
+    );
+
+    // Plain "Access is denied." without code 5 must also match.
+    let f = fixture("");
+    arm(&f);
+    let denied_text = "[ERROR] An error has occurred: Access is denied.";
+    append(&f.log, &session(4103, ARMING, &[denied_text]));
+    let outcome = take(&f, "0.1.1").unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Outcome::NotInstalled {
+                access_denied: true,
+                ..
+            }
+        ),
+        "Access is denied must classify as access_denied: {outcome:?}"
     );
 }
