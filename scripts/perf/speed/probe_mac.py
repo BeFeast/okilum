@@ -91,12 +91,8 @@ func focusAndResize(pid: pid_t, width: Double, height: Double) {
 }
 
 func sendKey(pid: pid_t, code: UInt16, cmd: Bool) {
-    let src = CGEventSource(stateID: .hidSystemState)
-    let flags: CGEventFlags = cmd ? CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x000008) : []
-    if cmd, let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: true) {
-        cmdDown.flags = flags
-        cmdDown.postToPid(pid)
-    }
+    let src = CGEventSource(stateID: .privateState)
+    let flags: CGEventFlags = cmd ? .maskCommand : []
     guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
           let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else {
         fputs("failed to create CGEvent\n", stderr)
@@ -107,10 +103,6 @@ func sendKey(pid: pid_t, code: UInt16, cmd: Bool) {
     let sentNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     down.postToPid(pid)
     up.postToPid(pid)
-    if cmd, let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: 55, keyDown: false) {
-        cmdUp.flags = []
-        cmdUp.postToPid(pid)
-    }
     print(sentNs)
 }
 
@@ -299,13 +291,16 @@ def run_once(binary, base, name, live, rep, deadline, *, input_only=False,
 
         subprocess.run([str(helper), "focus", str(proc.pid), "1366", "768"], check=True, timeout=5)
         time.sleep(0.15)
-        # Cmd+Down (125) for EOF, Cmd+Up (126) for BOF on macOS.
-        subprocess.run(
-            [str(helper), "key", str(proc.pid), "125" if raw_tail else "126", "cmd"],
-            check=True, capture_output=True, timeout=5,
-        )
-        time.sleep(0.15)
+        if raw_tail:
+            # Cmd+Down (125) for EOF on macOS (BOF is already the initial caret position).
+            subprocess.run(
+                [str(helper), "key", str(proc.pid), "125", "cmd"],
+                check=True, capture_output=True, timeout=5,
+            )
+            time.sleep(0.15)
         before_edit = _window_pixels(helper, win, base / "edit-before.png")
+        # Let WindowServer finish the capture before timing key injection.
+        time.sleep(0.2)
         before_call_ns = time.monotonic_ns()
         # kVK_Return = 36, kVK_ANSI_X = 7; helper prints CLOCK_UPTIME_RAW ns right before CGEvent.postToPid
         # so Swift dyld launch (~70 ms) is excluded while full CoreGraphics -> AppKit -> GPUI is included.
