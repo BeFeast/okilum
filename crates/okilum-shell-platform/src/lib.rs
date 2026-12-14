@@ -12,6 +12,8 @@ mod diagnostic_io;
 
 // #974, #3307: pure uninstall purge and unsaved-draft settlement engine.
 pub mod app_footprint_purge;
+// #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.
+pub mod reader_untitled;
 
 // #3473: the Hyprland New draft binding in the user's compositor config.
 #[cfg(target_os = "linux")]
