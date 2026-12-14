@@ -91,16 +91,9 @@ cargo "${cargo_args[@]}" --workspace --no-run
 # window_state moved into okilum-shell-kit (#3233).
 run_tests okilum-shell-kit --lib window_state::
 # #3241 slice 27: reader_features moved into okilum-shell-kit.
-run_tests okilum-shell-kit --lib reader_features::tests::
-for name in \
-    missing_application_preferences_never_grant_a_module \
-    new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data \
-    invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails; do
-    if ! grep -q "reader_features::tests::${name}: test$" "${RUNNER_TEMP}/macos-test-list.txt"; then
-        echo "Missing okilum-shell-kit reader_features test: ${name}" >&2
-        macos_rust_failed=1
-    fi
-done
+run_tests okilum-shell-kit --lib reader_features::tests::missing_application_preferences_never_grant_a_module --exact
+run_tests okilum-shell-kit --lib reader_features::tests::new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data --exact
+run_tests okilum-shell-kit --lib reader_features::tests::invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails --exact
 # #2755/#2770: integrated caption, original-press dispatch, Close and ownership.
 run_tests okilum-shell --lib reader_settings::tests::issue2755_
 run_tests okilum-shell --lib issue2770_
