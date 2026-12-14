@@ -65,7 +65,7 @@ RESTRICTED = Permissions(
 )
 
 
-UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form', 'signed', 'uncompressed')
+UNENCRYPTED = ('plain', 'plain-two-pages', 'images', 'outline', 'outline-large', 'form', 'signed', 'uncompressed', 'scan')
 
 # #3430: a two-level outline whose entries use the three destination forms the
 # viewer resolves: an explicit /Dest array (page index), a named destination
@@ -155,10 +155,11 @@ def add_form(pdf, font):
 def write_fixture(target, variant):
     with pikepdf.Pdf.new() as pdf:
         font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
-        page_total = {'outline-large': 600, 'outline': 4, 'plain-two-pages': 2, 'uncompressed': 2}.get(variant, 3)
+        page_total = {'outline-large': 600, 'outline': 4, 'plain-two-pages': 2, 'uncompressed': 2, 'scan': 2}.get(variant, 3)
         for page_no in range(1, page_total + 1):
             resources = Dictionary(Font=Dictionary(F1=font))
             image_draw = b''
+            ocr_layer = b''
             if variant == 'images' and page_no == 1:
                 image = pdf.make_stream(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]),
                                         Type=Name.XObject, Subtype=Name.Image, Width=2, Height=2,
@@ -173,9 +174,32 @@ def write_fixture(target, variant):
                                         ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
                 resources.XObject = Dictionary(Im1=image)
                 image_draw = b'\nq 120 0 0 120 72 540 cm /Im1 Do Q'
+            elif variant == 'scan':
+                # High-resolution (~200 dpi) Flate-compressed opaque RGB scan image with
+                # per-pixel paper grain (incompressible by Flate, highly compressible by
+                # 150 dpi JPEG 75), paired with an invisible (3 Tr) OCR text layer.
+                import random
+                width, height = 600, 800
+                rng = random.Random(3884 + page_no)
+                paper_table = bytes(208 + (i & 0x1F) for i in range(256))
+                ink_table = bytes(32 + (i & 0x0F) for i in range(256))
+                raw = bytearray(rng.randbytes(width * height * 3).translate(paper_table))
+                # Overlay horizontal dark bands resembling scanned lines of text.
+                for y in range(60, height - 60):
+                    if (y % 48) in (10, 11, 12, 13, 14):
+                        start = (y * width + 80) * 3
+                        end = (y * width + width - 80) * 3
+                        raw[start:end] = bytes(raw[start:end]).translate(ink_table)
+                image = pdf.make_stream(bytes(raw),
+                                        Type=Name.XObject, Subtype=Name.Image, Width=width, Height=height,
+                                        ColorSpace=Name.DeviceRGB, BitsPerComponent=8)
+                resources.XObject = Dictionary(Im1=image)
+                # Displayed at 216x288 pt (3x4 in => 200 dpi).
+                image_draw = b'\nq 216 0 0 288 198 280 cm /Im1 Do Q'
+                ocr_layer = f'\nBT /F1 14 Tf 3 Tr 198 540 Td (Invisible OCR text page {page_no}) Tj ET'.encode()
             padding = (b'\n% ' + b'X' * 72) * 400 if variant == 'uncompressed' else b''
             content = pdf.make_stream(
-                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode() + image_draw + padding
+                f'BT /F1 24 Tf 72 700 Td (Okilum sample page {page_no}) Tj ET'.encode() + image_draw + ocr_layer + padding
             )
             pdf.pages.append(pikepdf.Page(Dictionary(
                 Type=Name.Page, MediaBox=Array([0, 0, 612, 792]),

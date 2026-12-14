@@ -21,7 +21,7 @@ steps:
     text: Bloated (compressed) 2.pdf
   - id: compress-bloated
     click_word: Compress
-    click_region: [1026, 200, 340, 180]
+    click_region: [1026, 200, 340, 140]
     region: [1026, 44, 340, 660]
     text: Compressed copy saved
     vault_files:
@@ -38,7 +38,7 @@ steps:
     text: Optimal (compressed).pdf
   - id: compress-optimal
     click_word: Compress
-    click_region: [1026, 200, 340, 180]
+    click_region: [1026, 200, 340, 140]
     region: [1026, 44, 340, 660]
     text: No savings
     vault_files:
