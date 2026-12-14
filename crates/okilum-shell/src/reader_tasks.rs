@@ -7,13 +7,11 @@ use gpui_component::{checkbox::Checkbox, Disableable};
 use okilum_core::tasks::Group;
 #[cfg(test)]
 use okilum_core::tasks::{Query, Task};
-#[cfg(not(test))]
-use okilum_shell_text::reader_tasks::CALENDAR_CHECK_INTERVAL;
 use okilum_shell_text::reader_tasks::{
-    count_text, following_tasks, group_key, group_label, preceding_heading, query_source_markdown,
-    source_label, task_label, CalendarDay, Results,
+    following_tasks, group_key, group_label, preceding_heading, source_label, task_label,
 };
 pub(super) use okilum_shell_text::reader_tasks::{from_snapshot, today};
+use okilum_shell_text::reader_tasks_ui::{priority_icon, UnsupportedQuery};
 
 /// Truncated labels clip to their line box; inside buttons it collapses to
 /// 1.0 em, which cuts descenders (#912). `text_sm` with its Tailwind line.
@@ -141,71 +139,6 @@ pub(super) fn plugins(view: TextView, reader: WeakEntity<Reader>) -> TextView {
     })
 }
 
-#[derive(Clone, IntoElement)]
-struct UnsupportedQuery {
-    source: String,
-    offset: usize,
-}
-impl RenderOnce for UnsupportedQuery {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state("dataview-source", cx, |_, cx| {
-            (
-                self.source.clone(),
-                false,
-                cx.new(|cx| TextViewState::markdown(&query_source_markdown(&self.source), cx)),
-            )
-        });
-        if state.read(cx).0 != self.source {
-            state.update(cx, |s, cx| {
-                s.0 = self.source.clone();
-                s.1 = false;
-                s.2.update(cx, |view, cx| {
-                    view.set_text(&query_source_markdown(&self.source), cx)
-                });
-            });
-        }
-        let expanded = state.read(cx).1;
-        let source = state.read(cx).2.clone();
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Dataview query — not supported yet"),
-                    )
-                    .child(
-                        Button::new("dataview-toggle")
-                            .small()
-                            .ghost()
-                            .label(if expanded {
-                                "Hide source"
-                            } else {
-                                "Show source"
-                            })
-                            .debug_selector(|| "dataview-toggle".into())
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| {
-                                    s.1 = !s.1;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            )
-            .when(expanded, |view| {
-                view.child(
-                    div()
-                        .debug_selector(|| "dataview-source".into())
-                        .child(TextView::new(&source)),
-                )
-            })
-    }
-}
-
 #[derive(IntoElement)]
 struct TaskCounts {
     query: String,
@@ -213,44 +146,19 @@ struct TaskCounts {
 }
 impl RenderOnce for TaskCounts {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(index) = self
+        let index = self
             .reader
             .upgrade()
-            .and_then(|r| r.read(cx).tasks_index.clone())
-        else {
-            return div().into_any_element();
-        };
-        let state = results_state(window, cx);
-        state.update(cx, |s, _| s.refresh(index, today(), &self.query));
-        let results = state.read(cx);
-        if !results.unsupported.is_empty() || results.rows.is_empty() {
-            return div().into_any_element();
-        }
-        let count = results.rows.len();
-        div()
-            .debug_selector(move || format!("tasks-section-count-{count}"))
-            .child(count_badge(results, cx))
-            .into_any_element()
+            .and_then(|r| r.read(cx).tasks_index.clone());
+        okilum_shell_text::reader_tasks_ui::task_counts(
+            index,
+            &self.query,
+            cfg!(not(test)),
+            window,
+            cx,
+        )
     }
 }
-fn count_badge(results: &Results, cx: &App) -> impl IntoElement {
-    let count = results.rows.len();
-    if count == 0 {
-        return div().into_any_element();
-    }
-    div()
-        .text_sm()
-        .font_weight(FontWeight::NORMAL)
-        .text_color(cx.theme().muted_foreground)
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .bg(cx.theme().muted_foreground.opacity(0.08))
-        .debug_selector(move || format!("tasks-count-{count}"))
-        .child(count_text(count, &results.tasks))
-        .into_any_element()
-}
-
 #[derive(IntoElement)]
 struct TasksList {
     native: bool,
@@ -262,90 +170,6 @@ struct TasksList {
     query: String,
     offset: usize,
     reader: WeakEntity<Reader>,
-}
-// SVG strokes fill a predictable secondary-text-sized box; font arrow glyphs
-// have much smaller ink bounds than the adjacent backlink text.
-fn priority_icon(priority: u8, color: Hsla) -> impl IntoElement {
-    let down = priority >= 4;
-    div()
-        .relative()
-        .size(rems(1.))
-        .flex_shrink_0()
-        .text_color(color)
-        .debug_selector(|| "task-priority".into())
-        .when(matches!(priority, 0 | 5), |el| {
-            let chevron = if down {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronUp
-            };
-            el.child(
-                Icon::new(chevron.clone())
-                    .size(rems(0.75))
-                    .absolute()
-                    .top_0()
-                    .left_0(),
-            )
-            .child(
-                Icon::new(chevron)
-                    .size(rems(0.75))
-                    .absolute()
-                    .top(rems(0.25))
-                    .left_0(),
-            )
-        })
-        .when(!matches!(priority, 0 | 5), |el| {
-            el.child(
-                Icon::new(if down {
-                    IconName::ArrowDown
-                } else {
-                    IconName::ArrowUp
-                })
-                .size(rems(1.)),
-            )
-        })
-}
-fn results_state(window: &mut Window, cx: &mut App) -> Entity<Results> {
-    let calendar = CalendarDay::now();
-    let now = calendar.date;
-    window.use_keyed_state("tasks-results", cx, |_, _cx| {
-        #[cfg(not(test))]
-        _cx.spawn(async move |state, cx| {
-            let mut observed = calendar;
-            loop {
-                cx.background_executor()
-                    .timer(CALENDAR_CHECK_INTERVAL)
-                    .await;
-                let changed = observed.update(CalendarDay::now());
-                if state
-                    .update(cx, |_, cx| {
-                        if changed {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        Results {
-            search: String::new(),
-            case_sensitive: false,
-            index: Arc::default(),
-            today: now,
-            query: String::new(),
-            tasks: Vec::new(),
-            rows: Vec::new(),
-            unsupported: Vec::new(),
-            groups: vec![Group::Filename],
-            explicit_groups: false,
-            grouping: Default::default(),
-            expanded: Default::default(),
-            shown: 20,
-        }
-    })
 }
 impl RenderOnce for TasksList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -378,7 +202,7 @@ impl RenderOnce for TasksList {
         };
         let offset = self.offset;
         let now = today();
-        let state = results_state(window, cx);
+        let state = okilum_shell_text::reader_tasks_ui::results_state(window, cx, cfg!(not(test)));
         state.update(cx, |s, _| {
             s.refresh_filtered(
                 index,
@@ -391,50 +215,16 @@ impl RenderOnce for TasksList {
         });
         let results = state.read(cx);
         let muted = cx.theme().muted_foreground;
-        let mut list = v_flex().gap_0().py_1().w_full();
-        if !results.unsupported.is_empty() {
-            for line in &results.unsupported {
-                list = list.child(
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .debug_selector(|| "tasks-unsupported".into())
-                        .child(format!("Unsupported: {line}")),
-                );
-            }
-            return list.into_any_element();
-        }
-        if results.rows.is_empty() {
-            return div()
-                .when(self.native, |empty| {
-                    empty
-                        .text_sm()
-                        .text_color(muted)
-                        .debug_selector(|| "tasks-empty".into())
-                        .child(self.title.clone().unwrap_or_else(|| "Tasks".into()))
-                        .child(": No tasks match this section.")
-                })
-                .into_any_element();
-        }
-        if !self.has_heading {
-            list = list.child(
-                h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .when(self.title.is_some(), |title| {
-                                title
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(cx.theme().foreground)
-                            })
-                            .child(self.title.clone().unwrap_or_else(|| "Tasks".into())),
-                    )
-                    .child(count_badge(results, cx)),
-            );
-        }
+        let mut list = match okilum_shell_text::reader_tasks_ui::list_head(
+            results,
+            self.native,
+            self.title.clone(),
+            self.has_heading,
+            cx,
+        ) {
+            Ok(list) => list,
+            Err(done) => return done,
+        };
         let rows = &results.rows;
         let mut visible = Vec::new();
         for row in rows.iter().take(results.shown) {
@@ -675,47 +465,15 @@ impl RenderOnce for TasksList {
                                             )
                                         },
                                     );
-                                    use gpui_component::calendar::{
-                                        Calendar, CalendarEvent, CalendarState, Date,
-                                    };
-                                    let calendar = cx.new(|cx| {
-                                        let mut state = CalendarState::new(window, cx);
-                                        let initial = date_task.due.unwrap_or_else(today);
-                                        let date = chrono::NaiveDate::from_ymd_opt(
-                                            initial.year(),
-                                            initial.month() as u32,
-                                            initial.day() as u32,
-                                        )
-                                        .expect("valid task date");
-                                        state.set_date(date, window, cx);
-                                        state
-                                    });
                                     let reader = date_reader.clone();
                                     let expected_root = date_root.clone();
                                     let index = date_index.clone();
                                     let task = date_task.clone();
-                                    cx.subscribe_in(
-                                        &calendar,
-                                        window,
-                                        move |_, _, event, window, cx| {
-                                            let CalendarEvent::Selected(Date::Single(Some(date))) =
-                                                event
-                                            else {
-                                                return;
-                                            };
-                                            use chrono::Datelike;
-                                            let Ok(date) = time::Date::from_calendar_date(
-                                                date.year(),
-                                                (date.month() as u8)
-                                                    .try_into()
-                                                    .expect("calendar month"),
-                                                date.day() as u8,
-                                            ) else {
-                                                return;
-                                            };
-                                            if !writable {
-                                                return;
-                                            }
+                                    okilum_shell_text::reader_tasks_ui::due_calendar(
+                                        menu,
+                                        date_task.due.unwrap_or_else(today),
+                                        writable,
+                                        move |date, window, cx| {
                                             let _ = reader.update(cx, |this, cx| {
                                                 if this.vault_root == expected_root {
                                                     this.apply_task_change(
@@ -727,17 +485,9 @@ impl RenderOnce for TasksList {
                                                     );
                                                 }
                                             });
-                                            cx.emit(gpui::DismissEvent);
                                         },
-                                    )
-                                    .detach();
-                                    menu.separator().label("Choose due date").item(
-                                        PopupMenuItem::element(move |_, _| {
-                                            div()
-                                                .id("task-due-calendar")
-                                                .on_click(|_, _, cx| cx.stop_propagation())
-                                                .child(Calendar::new(&calendar).border_0())
-                                        }),
+                                        window,
+                                        cx,
                                     )
                                 }),
                         )
@@ -862,8 +612,7 @@ impl RenderOnce for TasksList {
     }
 }
 
-/// Existing CalendarState selection semantics, bound to one immutable task
-/// occurrence. Snooze edits scheduled metadata only; due remains independent.
+/// Snooze edits scheduled metadata only; due remains independent.
 fn snooze_calendar(
     menu: gpui_component::menu::PopupMenu,
     action: Option<reader_task_actions::TaskAction>,
@@ -873,39 +622,11 @@ fn snooze_calendar(
     window: &mut Window,
     cx: &mut Context<gpui_component::menu::PopupMenu>,
 ) -> gpui_component::menu::PopupMenu {
-    use gpui_component::calendar::{Calendar, CalendarEvent, CalendarState, Date};
     let initial = action
         .as_ref()
         .map(|action| action.scheduled_date())
         .unwrap_or_else(today);
-    let calendar = cx.new(|cx| {
-        let mut state = CalendarState::new(window, cx);
-        state.set_date(
-            chrono::NaiveDate::from_ymd_opt(
-                initial.year(),
-                initial.month() as u32,
-                initial.day() as u32,
-            )
-            .expect("valid task date"),
-            window,
-            cx,
-        );
-        state
-    });
-    #[cfg(all(test, unix))]
-    snooze_tests::record_calendar(cx, &calendar);
-    cx.subscribe_in(&calendar, window, move |_, _, event, window, cx| {
-        let CalendarEvent::Selected(Date::Single(Some(selected))) = event else {
-            return;
-        };
-        use chrono::Datelike;
-        let Ok(date) = time::Date::from_calendar_date(
-            selected.year(),
-            (selected.month() as u8).try_into().expect("calendar month"),
-            selected.day() as u8,
-        ) else {
-            return;
-        };
+    let on_select = move |date: time::Date, window: &mut Window, cx: &mut App| {
         if writable {
             if let Some(action) = &action {
                 let _ = reader.update(cx, |reader, cx| {
@@ -924,19 +645,13 @@ fn snooze_calendar(
                 );
             }
         }
-        // The dropdown listens to its ROOT menu, not this submenu. Emitting
-        // only here leaves the parent popover open over subsequent actions.
-        let _ = date_menu.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
-    })
-    .detach();
-    menu.label("Choose snooze date")
-        .item(PopupMenuItem::element(move |_, _| {
-            div()
-                .id("task-snooze-calendar")
-                .debug_selector(|| "task-snooze-calendar".into())
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(Calendar::new(&calendar).border_0())
-        }))
+    };
+    let (menu, _calendar) = okilum_shell_text::reader_tasks_ui::snooze_calendar(
+        menu, initial, date_menu, on_select, window, cx,
+    );
+    #[cfg(all(test, unix))]
+    snooze_tests::record_calendar(cx, &_calendar);
+    menu
 }
 
 #[cfg(all(test, unix))]

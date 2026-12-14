@@ -1072,85 +1072,32 @@ impl Reader {
                 div().into_any_element()
             };
         }
-        let palette = brand::palette(cx);
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(72.))
-            .child(
-                v_flex()
-                    .id("recent-switcher")
-                    .debug_selector(|| "recent-switcher".into())
-                    .w(px(560.))
-                    .max_w_full()
-                    .max_h(px(360.))
-                    .p_2()
-                    .rounded(px(12.))
-                    .bg(palette.surface)
-                    .text_color(palette.text)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_size(px(12.))
-                            .text_color(palette.text_muted)
-                            .child("Recent in this window"),
-                    )
-                    .child(
-                        v_flex()
-                            .id("recent-switcher-list")
-                            .max_h(px(280.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.recent_switcher.scroll)
-                            .children(self.recent_switcher.candidates.iter().enumerate().map(
-                                |(index, entry)| {
-                                    let location = if let Some(draft_name) = &entry.draft_name {
-                                        self.recent_switcher
-                                            .candidates
-                                            .iter()
-                                            .any(|other| {
-                                                !entry.same_file(other)
-                                                    && entry.title == other.title
-                                            })
-                                            .then(|| draft_name.clone())
-                                    } else {
-                                        Some(entry.location(&self.vault_root))
-                                    };
-                                    let row = v_flex()
-                                        .id(("recent-switcher-row", index))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.))
-                                        .when(index == self.recent_switcher.selected, |row| {
-                                            row.bg(palette.selected)
-                                        })
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .whitespace_normal()
-                                                .child(entry.title.clone()),
-                                        )
-                                        .when_some(location, |row, location| {
-                                            row.child(
-                                                div()
-                                                    .text_size(px(12.))
-                                                    .text_color(palette.text_muted)
-                                                    .whitespace_normal()
-                                                    .child(location),
-                                            )
-                                        });
-                                    let preview =
-                                        self.list_preview_entry(&entry.path, entry.title.clone());
-                                    reader_recent::list_hover(row, &entry.root, preview)
-                                },
-                            )),
-                    ),
-            )
-            .into_any_element()
+        let rows = self
+            .recent_switcher
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let location = if let Some(draft_name) = &entry.draft_name {
+                    self.recent_switcher
+                        .candidates
+                        .iter()
+                        .any(|other| !entry.same_file(other) && entry.title == other.title)
+                        .then(|| draft_name.clone())
+                } else {
+                    Some(entry.location(&self.vault_root))
+                };
+                let row = okilum_shell_kit::recent_switcher_ui::row(
+                    index,
+                    index == self.recent_switcher.selected,
+                    entry.title.clone(),
+                    location,
+                    cx,
+                );
+                let preview = self.list_preview_entry(&entry.path, entry.title.clone());
+                reader_recent::list_hover(row, &entry.root, preview)
+            });
+        okilum_shell_kit::recent_switcher_ui::panel(&self.recent_switcher.scroll, rows, cx)
     }
 }
 

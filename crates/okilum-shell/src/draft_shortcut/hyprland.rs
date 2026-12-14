@@ -5,16 +5,6 @@ use okilum_shell_platform::draft_shortcut_hyprland as imp;
 
 pub(crate) use imp::{detected, installed, owned_for_uninstall, remove_for_uninstall};
 
-pub(super) fn key(shortcut: Shortcut) -> imp::Shortcut {
-    imp::Shortcut {
-        control: shortcut.control,
-        alt: shortcut.alt,
-        shift: shortcut.shift,
-        super_key: shortcut.super_key,
-        key: shortcut.key,
-    }
-}
-
 fn launch_command() -> anyhow::Result<String> {
     Ok(format!(
         "{} --new-draft",
@@ -23,7 +13,7 @@ fn launch_command() -> anyhow::Result<String> {
 }
 
 pub(super) fn set(shortcut: Option<Shortcut>, state: &Path) -> anyhow::Result<()> {
-    imp::set(shortcut.map(key), launch_command, state)
+    imp::set(shortcut.map(Shortcut::hyprland), launch_command, state)
 }
 
 pub(super) fn refresh(state: &Path) -> anyhow::Result<()> {

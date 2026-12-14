@@ -153,12 +153,7 @@ struct Preview {
     after: Entity<EditorState>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    Validate,
-    Format,
-    Repair,
-}
+use okilum_shell_kit::code_operation_status::Action;
 
 /// Apply a worker's exact replacements of `target` as one Undo step. Bytes
 /// between them are never rewritten; the selection follows them (#2804).
@@ -496,7 +491,7 @@ impl Reader {
                         let invalid = verdict
                             .as_deref()
                             .filter(|v| v.starts_with("Syntax error"))
-                            .and_then(file_chrome::location);
+                            .and_then(okilum_shell_kit::code_operation_status::location);
                         let result = match invalid {
                             Some((line, column)) => {
                                 model::Formatted::Unchanged(model::xml_invalid_notice(line, column))
@@ -978,22 +973,6 @@ fn preview_excerpt(text: &str) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-impl Action {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Validate => "Validate",
-            Self::Format => "Format",
-            Self::Repair => "Repair",
-        }
-    }
-    fn busy_text(self) -> &'static str {
-        match self {
-            Self::Validate => "Validating…",
-            Self::Format => "Formatting…",
-            Self::Repair => "Preparing repair…",
-        }
-    }
 }
 
 fn preview_editor(

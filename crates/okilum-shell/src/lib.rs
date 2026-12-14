@@ -1071,7 +1071,12 @@ pub fn run() {
     if let Some(code) = platform::exact_macos_clipboard::helper_entry() {
         std::process::exit(code);
     }
-    let diagnostics = reader_diagnostics::Trace::new_at(None, None, process_start);
+    let diagnostics = reader_diagnostics::Trace::new_at(
+        None,
+        None,
+        process_start,
+        reader_diagnostics::start_details(),
+    );
     // A QA binary built with GPUI test-support behaves differently (#1043).
     diagnostics.event(
         "build_info",

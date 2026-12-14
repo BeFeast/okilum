@@ -6,7 +6,6 @@
 //! so a rebound key changes the sheet, the tooltip and the menu together.
 use super::*;
 use crate::reader_editor::format;
-use gpui_base::ElementExt as _;
 use platform::labels::Os;
 
 #[cfg(test)]
@@ -372,110 +371,20 @@ impl Reader {
     }
 
     pub(super) fn render_shortcut_sheet(&self, cx: &mut Context<Self>) -> AnyElement {
-        let palette = brand::palette(cx);
-        let tokens = brand::reader_palette(cx);
         let query = self.shortcut_sheet.input.read(cx).value().to_string();
         let rows: Vec<Row> = rows(&cx.key_bindings().borrow(), Os::CURRENT)
             .into_iter()
             .filter(|row| matches(row, &query))
             .collect();
-        let mut list = v_flex()
-            .id("shortcut-sheet-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_2()
-            .pb_2();
-        let mut group = None;
-        for (ix, row) in rows.iter().enumerate() {
-            if group != Some(row.group) {
-                group = Some(row.group);
-                list = list.child(
-                    div()
-                        .px_2()
-                        .pt_3()
-                        .pb_1()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_muted)
-                        .child(row.group.title()),
-                );
-            }
-            list = list.child(
-                h_flex()
-                    .id(("shortcut-sheet-row", ix))
-                    .h(px(30.))
-                    .flex_none()
-                    .px_2()
-                    .gap_3()
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(tokens.hover))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(row.label),
-                    )
-                    .child(
-                        h_flex().flex_none().gap_1().children(
-                            row.keys
-                                .iter()
-                                .take(2)
-                                .map(|key| key_cap(key.clone(), palette, tokens)),
-                        ),
-                    ),
-            );
-        }
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_3()
-                    .text_sm()
-                    .text_color(palette.text_muted)
-                    .child("No matching shortcuts"),
-            );
-        }
-        div()
-            .id("shortcut-sheet-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-            .flex()
-            .justify_center()
-            .pt(px(56.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_shortcut_sheet(window, cx)),
-            )
-            .child(
-                v_flex()
-                    .id("shortcut-sheet")
-                    .debug_selector(|| "shortcut-sheet".into())
-                    .key_context("ShortcutSheet")
-                    .occlude()
-                    .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w(px(520.))
-                    .max_w_full()
-                    .h(px(456.))
-                    .rounded(px(12.))
-                    .bg(palette.surface)
-                    .text_color(palette.text)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .p_2()
-                            .child(Input::new(&self.shortcut_sheet.input).cleanable(true)),
-                    )
-                    .child(list),
-            )
-            .into_any_element()
+        let reader = cx.entity().downgrade();
+        okilum_shell_text::reader_shortcuts::sheet(
+            &self.shortcut_sheet.input,
+            &rows,
+            move |window, cx| {
+                let _ = reader.update(cx, |this, cx| this.close_shortcut_sheet(window, cx));
+            },
+            cx,
+        )
     }
 }
 

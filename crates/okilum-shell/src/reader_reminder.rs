@@ -81,9 +81,7 @@ thread_local! {
     pub(super) static MENU_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A selection longer than this cannot be a date, so it is never read out of
-/// the document.
-const MAX_DATE_BYTES: usize = 96;
+use okilum_shell_text::reader_reminder_dates::MAX_DATE_BYTES;
 
 /// Plain `Copy` data on purpose: the builder reads it with `Cell::get` and holds
 /// no borrow. Keep it that way; a `RefCell` borrow held across the menu's

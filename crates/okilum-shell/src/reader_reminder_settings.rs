@@ -6,7 +6,7 @@ pub(super) use okilum_shell_text::reader_reminder_settings::note_in_vault;
 #[cfg(test)]
 pub(super) use okilum_shell_text::reader_reminder_settings::DEFAULT_NOTE;
 pub(super) use okilum_shell_text::reader_reminder_settings::{
-    load, save, step, time_label, valid_note, Preferences,
+    load, save, step, valid_note, Preferences,
 };
 
 #[cfg(any(unix, windows))]
@@ -107,105 +107,28 @@ impl Reader {
 /// belong to the vault window, not to the Settings view.
 #[cfg(any(unix, windows))]
 pub(super) fn controls(reader: &Entity<Reader>, cx: &App) -> AnyElement {
-    use reader_settings::setting_row;
     let state = reader.read(cx);
     let preferences = state.reminder_prefs.clone();
-    let storage = state.session_directory.is_some();
-    let name = Path::new(&preferences.note)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
     // Moved or deleted outside Okilum, or not written yet: say so (#954).
     let missing = !state.vault_root.join(&preferences.note).is_file();
-    let at = preferences.notify_at;
     let (earlier, later) = (reader.clone(), reader.clone());
     let chooser = reader.clone();
-    v_flex()
-        .gap_2()
-        .child(setting_row(
-            "Reminder time",
-            "Date-only reminders notify then, never between 21:00 and 09:00.",
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("reminder-earlier")
-                        .debug_selector(|| "reminder-earlier".into())
-                        .ghost()
-                        .icon(IconName::Minus)
-                        .accessibility_label("Earlier")
-                        .tooltip("Earlier")
-                        .disabled(!storage || at == step(at, -1))
-                        .on_click(move |_, _, cx| {
-                            earlier.update(cx, |reader, cx| reader.change_reminder_time(-1, cx))
-                        }),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "reminder-time".into())
-                        .w(px(48.))
-                        .text_center()
-                        .child(time_label(at)),
-                )
-                .child(
-                    Button::new("reminder-later")
-                        .debug_selector(|| "reminder-later".into())
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .accessibility_label("Later")
-                        .tooltip("Later")
-                        .disabled(!storage || at == step(at, 1))
-                        .on_click(move |_, _, cx| {
-                            later.update(cx, |reader, cx| reader.change_reminder_time(1, cx))
-                        }),
-                ),
-            cx,
-        ))
-        .child(setting_row(
-            "Reminders note",
-            "Where “Remind me on…” adds tasks.",
-            h_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .max_w(px(160.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .text_color(brand::palette(cx).text_muted)
-                        .child(name),
-                )
-                .child(
-                    Button::new("reminder-note")
-                        .debug_selector(|| "reminder-note".into())
-                        .ghost()
-                        .icon(IconName::FolderOpen)
-                        .accessibility_label("Change reminders note")
-                        .tooltip("Change reminders note")
-                        .disabled(!storage)
-                        .on_click(move |_, _, cx| {
-                            chooser.update(cx, |reader, cx| reader.choose_reminder_note(cx))
-                        }),
-                ),
-            cx,
-        ))
-        .when(missing, |view| {
-            view.child(
-                div()
-                    .debug_selector(|| "reminder-note-missing".into())
-                    .text_sm()
-                    .text_color(brand::palette(cx).text_muted)
-                    .child(format!(
-                        "{} is not in this vault. \u{201c}Remind me on\u{2026}\u{201d} will create it there.",
-                        preferences.note
-                    )),
-            )
-        })
-        .children(state.reminder_prefs_error.as_ref().map(|error| {
-            div()
-                .text_sm()
-                .text_color(brand::palette(cx).danger)
-                .child(error.clone())
-        }))
-        .into_any_element()
+    okilum_shell_text::reader_reminder_settings_ui::controls(
+        okilum_shell_text::reader_reminder_settings_ui::ReminderControlsProps {
+            preferences,
+            storage: state.session_directory.is_some(),
+            missing,
+            error: state.reminder_prefs_error.clone(),
+            on_earlier: Rc::new(move |cx| {
+                earlier.update(cx, |reader, cx| reader.change_reminder_time(-1, cx))
+            }),
+            on_later: Rc::new(move |cx| {
+                later.update(cx, |reader, cx| reader.change_reminder_time(1, cx))
+            }),
+            on_choose_note: Rc::new(move |cx| {
+                chooser.update(cx, |reader, cx| reader.choose_reminder_note(cx))
+            }),
+        },
+        cx,
+    )
 }
