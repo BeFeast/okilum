@@ -1958,6 +1958,170 @@ class SprintTargetAndSwapTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertEqual((app / 'Contents/marker').read_text(), 'active-new')
 
+    # --- Review r4 findings 1-5 (PR #3869, comment 116017) ---
+
+    def test_r4_1_exit_after_mv_staged_to_backup_before_swap_state_swapped_restores_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='original-working')
+            stage = self.make_bundle(root / 'staging.noindex/Okilum.app', build='101', marker='unconfirmed-new')
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'ps': '#!/bin/bash\nexit 0\n',
+            }
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage))}\n'
+                'swap_started_by_this_run=1\n'
+                'init_swap_paths\n'
+                'stage_next_bundle\n'
+                'write_swap_state exchanging 1\n'
+                'python3 "$reporter" --atomic-swap "$staged_next" "$app"\n'
+                'swap_state=exchanged; restore_on_failure=1\n'
+                'mv "$staged_next" "$backup"\n'
+                'restore_sprint_app\n',
+                mocks=mocks,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'original-working',
+                             'EXIT trap after mv staged_next -> backup must restore original-working from backup')
+
+    def test_r4_2_legacy_deferred_journal_without_confirmed_backup_ino_preserves_backup_on_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='101', marker='unconfirmed-101')
+            stage2 = self.make_bundle(root / 'staging2/Okilum.app', build='102', marker='unconfirmed-102')
+            stage3 = self.make_bundle(root / 'staging3/Okilum.app', build='103', marker='unconfirmed-103')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            backup = self.make_bundle(work_dir / 'previous-Okilum.app', build='100', marker='legacy-confirmed-100')
+            (work_dir / 'swap-state.json').write_text(json.dumps({
+                'target': MODULE['canonical_target'](str(app)),
+                'phase': 'deferred_launch_confirm',
+                'had_previous': True,
+                'backup': str(backup),
+            }) + '\n')
+            mocks = {
+                'ditto': '#!/bin/bash\ncp -R "$1" "$2"\n',
+                'plutil': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'ps': '#!/bin/bash\nexit 0\n',
+            }
+            r2 = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage2))}\nbuild=102\n'
+                'init_swap_paths\nstage_next_bundle\nwrite_swap_state exchanging 1\n'
+                'python3 "$reporter" --atomic-swap "$staged_next" "$app"\n',
+                mocks=mocks,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            r3 = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                f'bundle_stage={shlex.quote(str(stage3))}\nbuild=103\n'
+                'init_swap_paths\nrecover_interrupted_swap\nstage_next_bundle\nswap_sprint_bundle\n'
+                'printf "BACKUP_MARKER=%s\\n" "$(cat "$backup/Contents/marker")"\n',
+                mocks=mocks,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn('BACKUP_MARKER=legacy-confirmed-100', r3.stdout, r3.stdout)
+
+    def test_r4_3_unattributed_legacy_backup_is_not_restored_via_sprint_context_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            home = state / 'home'
+            root = state / 'sprint'
+            legacy_bak = self.make_bundle(root / 'staging.noindex/previous-Okilum.app', build='90', marker='system-copy')
+            user_app = home / 'Applications/Okilum.app'
+            (root / 'sprint-context.json').write_text(json.dumps({'app': str(user_app)}))
+            r = self.run_helpers(
+                state,
+                f'HOME={shlex.quote(str(home))}\nroot={shlex.quote(str(root))}\n'
+                f'app={shlex.quote(str(user_app))}\n'
+                'init_swap_paths\nrecover_interrupted_swap\n',
+                mocks={'ps': '#!/bin/bash\nexit 0\n'},
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertFalse(user_app.exists(), 'unattributed legacy backup must not restore based on sprint-context.json')
+            self.assertTrue(legacy_bak.exists())
+
+    def test_r4_4_exit_reconciliation_skips_earlier_runs_journal_before_this_run_starts_swap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='101', marker='running-app')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            earlier_staged = self.make_bundle(work_dir / 'next-Okilum.app', build='100', marker='earlier-old')
+            (work_dir / 'swap-state.json').write_text(json.dumps({
+                'target': MODULE['canonical_target'](str(app)),
+                'phase': 'exchanging',
+                'had_previous': True,
+                'previous_ino': str(os.lstat(earlier_staged).st_ino),
+                'staged_ino': str(os.lstat(app).st_ino),
+                'staged': str(earlier_staged),
+                'backup': str(work_dir / 'previous-Okilum.app'),
+            }) + '\n')
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                'target_lock_owned=1; swap_started_by_this_run=0; restore_on_failure=0; swap_state=none\n'
+                'init_swap_paths\n'
+                'restore_sprint_app\n',
+                mocks={'ps': '#!/bin/bash\nexit 1\n'},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'running-app',
+                             'EXIT trap before this run starts a swap must not roll back an earlier run journal')
+            self.assertTrue((work_dir / 'swap-state.json').exists())
+
+    def test_r4_5_failed_restore_preserves_aside_and_journal_without_claiming_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            root = state / 'sprint'
+            app = self.make_bundle(state / 'Applications/Okilum.app', build='101', marker='current-app')
+            key = MODULE['target_key'](str(app))
+            work_dir = state / f'Applications/.okilum-sprint-{key}.noindex'
+            backup = self.make_bundle(work_dir / 'previous-Okilum.app', build='100', marker='backup-app')
+            real_mv = shutil.which('mv')
+            real_py = shutil.which('python3')
+            mv_count = state / 'mv-count'
+            mv_mock = (
+                '#!/bin/bash\n'
+                f'c=0; [[ -f {shlex.quote(str(mv_count))} ]] && c=$(cat {shlex.quote(str(mv_count))})\n'
+                f'c=$((c + 1)); echo "$c" > {shlex.quote(str(mv_count))}\n'
+                f'if ((c == 1)); then exec {shlex.quote(real_mv)} "$@"; fi\n'
+                'exit 1\n'
+            )
+            py_mock = (
+                '#!/bin/bash\n'
+                'for arg in "$@"; do [[ $arg == --atomic-swap ]] && exit 2; done\n'
+                f'exec {shlex.quote(real_py)} "$@"\n'
+            )
+            res = self.run_helpers(
+                state,
+                f'root={shlex.quote(str(root))}\napp={shlex.quote(str(app))}\n'
+                'init_swap_paths\n'
+                'write_swap_state unconfirmed 1\n'
+                'rc=0; recover_interrupted_swap || rc=$?\n'
+                'printf "REC_RC=%s\\n" "$rc"\n',
+                mocks={'mv': mv_mock, 'python3': py_mock, 'ps': '#!/bin/bash\nexit 0\n'},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn('REC_RC=0', res.stdout, 'failed restore must return non-zero')
+            self.assertNotIn('Recovered interrupted Sprint swap', res.stdout)
+            self.assertTrue((work_dir / 'swap-state.json').exists(), 'journal must be preserved on failed restore')
+            self.assertTrue(backup.exists(), 'backup must still exist')
+            asides = list(work_dir.glob('broken-Okilum.app.*'))
+            self.assertEqual(len(asides), 1, 'aside bundle must NOT be deleted when restore mv fails')
+
 
 if __name__ == '__main__':
     unittest.main()

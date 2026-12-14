@@ -16,6 +16,7 @@ target_lock_owned=0
 heavy_build_active=0
 restore_on_failure=0
 swap_state=none
+swap_started_by_this_run=0
 staged_next_owned=0
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
@@ -165,17 +166,23 @@ def verify_bundle_id(bundle_path, expected_id):
 
 
 def legacy_backup_matches_target(root, target):
-    ctx_path = Path(root) / 'sprint-context.json'
-    if not ctx_path.is_file():
+    """Legacy backups under $root/staging.noindex/previous-Okilum.app are only eligible
+    for recovery when a backup-specific sidecar file binds that exact backup inode to target.
+    Unattributed legacy backups are left in place rather than trusting sprint-context.json."""
+    stage_dir = Path(root) / STAGE_DIR
+    backup_path = stage_dir / 'previous-Okilum.app'
+    sidecar = stage_dir / 'previous-Okilum.app.target.json'
+    if not backup_path.is_dir() or not sidecar.is_file():
         return False
     try:
-        ctx = json.loads(ctx_path.read_text())
+        meta = json.loads(sidecar.read_text())
     except (OSError, ValueError):
         return False
-    recorded = ctx.get('app')
-    if not isinstance(recorded, str) or not recorded:
+    recorded = meta.get('target')
+    recorded_ino = meta.get('backup_ino')
+    if not isinstance(recorded, str) or not recorded or not isinstance(recorded_ino, str) or not recorded_ino:
         return False
-    return canonical_target(recorded) == canonical_target(target)
+    return canonical_target(recorded) == canonical_target(target) and path_inode(backup_path) == recorded_ino
 
 
 def path_inode(path):
@@ -206,6 +213,15 @@ def write_swap_state_file(state_file, target, phase, had_previous, staged, backu
         if path_inode(conf_backup) != conf_backup_ino:
             conf_backup = ''
             conf_backup_ino = ''
+    # Upgrade legacy deferred_launch_confirm journals that lacked confirmed_backup_ino
+    # BEFORE transitioning into a new exchanging/moving_to_backup phase.
+    if existing.get('phase') == 'deferred_launch_confirm' and not conf_backup_ino:
+        legacy_bak = existing.get('backup') or backup
+        if legacy_bak:
+            b_ino = path_inode(legacy_bak)
+            if b_ino:
+                conf_backup = os.path.normpath(legacy_bak)
+                conf_backup_ino = b_ino
     if phase in ('exchanging', 'moving_to_backup'):
         prev_ino = path_inode(target)
         staged_ino = path_inode(staged)
@@ -683,20 +699,41 @@ set_stage() {
     printf '\nSprint stage: %s\n' "$stage"
 }
 restore_sprint_app() {
-    local restore_src='' swap_rc=0 state=${swap_state:-}
+    local restore_src='' swap_rc=0 state=${swap_state:-} aside
     reconcile_exchanging_state || true
     state=${swap_state:-}
     if (( ! restore_on_failure )); then
         return 0
     fi
+    # Safety gates when invoked from a full Sprint run (not standalone unit tests):
+    # refuse to touch an unrelated app or a running process / unavailable ps.
+    if [[ -n $state && -n ${reporter:-} && -f $reporter ]]; then
+        if [[ -e $app ]]; then
+            local running_target
+            if ! verify_target_bundle_path "$app"; then
+                return 1
+            fi
+            if ! running_target=$(bundle_processes okilum); then
+                echo 'Sprint rollback skipped: process list unavailable; backup and journal preserved.' >&2
+                return 1
+            fi
+            if [[ -n $running_target ]]; then
+                printf 'Sprint rollback skipped: %s is running; backup and journal preserved.\n' "$app" >&2
+                return 1
+            fi
+        fi
+    fi
     case $state in
         none)
             restore_on_failure=0
+            swap_started_by_this_run=0
             return 0
             ;;
         exchanged)
             if [[ -n ${staged_next:-} && -e $staged_next && ! -L $staged_next ]]; then
                 restore_src=$staged_next
+            elif [[ -n ${backup:-} && -e $backup && ! -L $backup ]]; then
+                restore_src=$backup
             fi
             ;;
         moved_to_backup|swapped|'')
@@ -716,16 +753,30 @@ restore_sprint_app() {
                 swap_rc=2
             fi
             if ((swap_rc == 0)); then
-                rm -rf "$restore_src"
+                rm -rf "$restore_src" || true
             else
-                rm -rf "$app"
-                mv "$restore_src" "$app"
+                if [[ -n ${app_work_dir:-} ]]; then
+                    mkdir -p "$app_work_dir" || return 1
+                    aside="$app_work_dir/rejected-Okilum.app.$$"
+                else
+                    aside="${app}.rejected.$$"
+                fi
+                mv "$app" "$aside" || return 1
+                if ! mv "$restore_src" "$app"; then
+                    mv "$aside" "$app" 2>/dev/null || true
+                    return 1
+                fi
+                rm -rf "$aside" || true
             fi
         else
-            mv "$restore_src" "$app"
+            mv "$restore_src" "$app" || return 1
         fi
     elif [[ $state == fresh_installed || $state == '' ]]; then
-        rm -rf "$app"
+        rm -rf "$app" || return 1
+    else
+        # Rollback was armed for an existing-target swap, but no restore source was found:
+        # keep the journal intact rather than clearing it without restoring.
+        return 1
     fi
     if [[ -n ${swap_state_file:-} && -n ${reporter:-} && -f $reporter ]]; then
         clear_swap_state || true
@@ -733,23 +784,44 @@ restore_sprint_app() {
     if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
     restore_on_failure=0
     swap_state=none
+    swap_started_by_this_run=0
     echo 'Rejected Sprint installation removed; previous app restored when available.'
 }
 reconcile_exchanging_state() {
-    local state_line phase prev_ino conf_ino _ cur_staged_ino
+    local state_line phase prev_ino conf_ino _ cur_staged_ino cur_backup_ino
+    (( ${swap_started_by_this_run:-0} )) || return 0
     [[ -n ${swap_state_file:-} && -f $swap_state_file && -n ${reporter:-} && -f $reporter ]] || return 0
     state_line=$(python3 "$reporter" --swap-state read "$swap_state_file" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
     IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
-    if [[ $phase == exchanging && -n $prev_ino && -n ${staged_next:-} && -e $staged_next ]]; then
-        cur_staged_ino=$(python3 "$reporter" --inode "$staged_next" 2>/dev/null || true)
-        if [[ $cur_staged_ino == "$prev_ino" ]]; then
-            swap_state=exchanged
-            restore_on_failure=1
-            if [[ -n $conf_ino && -n ${backup:-} && $(python3 "$reporter" --inode "$backup" 2>/dev/null || true) == "$conf_ino" ]]; then
-                restore_bundle_from_path "$staged_next" "interrupted exchange on exit"
-                write_swap_state deferred_launch_confirm 1 || true
-                restore_on_failure=0
-                swap_state=none
+    if [[ $phase == exchanging && -n $prev_ino ]]; then
+        if [[ -n ${staged_next:-} && -e $staged_next ]]; then
+            cur_staged_ino=$(python3 "$reporter" --inode "$staged_next" 2>/dev/null || true)
+            if [[ $cur_staged_ino == "$prev_ino" ]]; then
+                swap_state=exchanged
+                restore_on_failure=1
+                if [[ -n $conf_ino && -n ${backup:-} && $(python3 "$reporter" --inode "$backup" 2>/dev/null || true) == "$conf_ino" ]]; then
+                    if [[ -e $app ]]; then
+                        local running_target
+                        verify_target_bundle_path "$app" || return 1
+                        running_target=$(bundle_processes okilum) || return 1
+                        [[ -z $running_target ]] || return 1
+                    fi
+                    restore_bundle_from_path "$staged_next" "interrupted exchange on exit" || return 1
+                    write_swap_state deferred_launch_confirm 1 || true
+                    restore_on_failure=0
+                    swap_state=none
+                    swap_started_by_this_run=0
+                    return 0
+                fi
+                return 0
+            fi
+        fi
+        # Also handle TERM arriving right after `mv "$staged_next" "$backup"` and before `swap_state=swapped`.
+        if [[ -n ${backup:-} && -e $backup ]]; then
+            cur_backup_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
+            if [[ $cur_backup_ino == "$prev_ino" ]]; then
+                swap_state=swapped
+                restore_on_failure=1
                 return 0
             fi
         fi
@@ -984,18 +1056,21 @@ check_target_writable() {
 restore_bundle_from_path() {
     local src=$1 reason=$2 broken swap_rc=0
     if [[ ! -e $app ]]; then
-        mkdir -p "$app_dir"
-        mv "$src" "$app"
+        mkdir -p "$app_dir" || return 1
+        mv "$src" "$app" || return 1
     else
         python3 "$reporter" --atomic-swap "$src" "$app" 2>/dev/null || swap_rc=$?
         if ((swap_rc == 0)); then
-            rm -rf "$src"
+            rm -rf "$src" || true
         else
-            mkdir -p "$app_work_dir"
+            mkdir -p "$app_work_dir" || return 1
             broken="$app_work_dir/broken-Okilum.app.$$"
-            mv "$app" "$broken"
-            mv "$src" "$app"
-            rm -rf "$broken"
+            mv "$app" "$broken" || return 1
+            if ! mv "$src" "$app"; then
+                mv "$broken" "$app" 2>/dev/null || true
+                return 1
+            fi
+            rm -rf "$broken" || true
         fi
     fi
     if [[ -x ${lsregister:-} ]]; then "$lsregister" -f "$app" >/dev/null 2>&1 || true; fi
@@ -1031,19 +1106,19 @@ recover_interrupted_swap() {
             cur_staged_ino=$(python3 "$reporter" --inode "$staged_next")
             if [[ -n $prev_ino && $cur_staged_ino == "$prev_ino" ]] && bundle_is_valid "$staged_next"; then
                 ensure_target_not_running || return $?
-                restore_bundle_from_path "$staged_next" "interrupted after atomic exchange"
+                restore_bundle_from_path "$staged_next" "interrupted after atomic exchange" || return 1
                 if ((has_confirmed)); then
-                    write_swap_state deferred_launch_confirm 1
+                    write_swap_state deferred_launch_confirm 1 || return 1
                 else
-                    clear_swap_state
+                    clear_swap_state || return 1
                 fi
                 return 0
             elif [[ -n $prev_ino && $app_ino == "$prev_ino" ]] && bundle_is_valid "$app"; then
-                rm -rf "$staged_next"
+                rm -rf "$staged_next" || return 1
                 if ((has_confirmed)); then
-                    write_swap_state deferred_launch_confirm 1
+                    write_swap_state deferred_launch_confirm 1 || return 1
                 else
-                    clear_swap_state
+                    clear_swap_state || return 1
                 fi
                 return 0
             fi
@@ -1051,8 +1126,8 @@ recover_interrupted_swap() {
         moving_to_backup|unconfirmed)
             if bundle_is_valid "${backup:-}"; then
                 ensure_target_not_running || return $?
-                restore_bundle_from_path "$backup" "interrupted before confirmation ($phase)"
-                clear_swap_state
+                restore_bundle_from_path "$backup" "interrupted before confirmation ($phase)" || return 1
+                clear_swap_state || return 1
                 return 0
             fi
             ;;
@@ -1060,8 +1135,8 @@ recover_interrupted_swap() {
             if [[ ! -e $app ]] || ! bundle_is_valid "$app"; then
                 if bundle_is_valid "${backup:-}"; then
                     ensure_target_not_running || return $?
-                    restore_bundle_from_path "$backup" "missing or partial target after deferred check"
-                    clear_swap_state
+                    restore_bundle_from_path "$backup" "missing or partial target after deferred check" || return 1
+                    clear_swap_state || return 1
                     return 0
                 fi
             fi
@@ -1076,8 +1151,8 @@ recover_interrupted_swap() {
     [[ -n $found_backup ]] || return 0
     if [[ ! -e $app ]] || ! bundle_is_valid "$app"; then
         ensure_target_not_running || return $?
-        restore_bundle_from_path "$found_backup" "missing or partial target"
-        clear_swap_state
+        restore_bundle_from_path "$found_backup" "missing or partial target" || return 1
+        clear_swap_state || return 1
     fi
 }
 stage_next_bundle() {
@@ -1107,6 +1182,8 @@ swap_sprint_bundle() {
             preserve_confirmed=1
         fi
     elif [[ $phase == deferred_launch_confirm ]] && bundle_is_valid "${backup:-}"; then
+        # Persist the verified backup inode before transitioning phase.
+        write_swap_state deferred_launch_confirm 1
         preserve_confirmed=1
     fi
     swap_state=none
@@ -1115,6 +1192,7 @@ swap_sprint_bundle() {
         if [[ ${OKILUM_SPRINT_FORCE_FALLBACK_SWAP:-0} == 1 ]]; then
             swap_rc=2
         else
+            swap_started_by_this_run=1
             write_swap_state exchanging 1
             python3 "$reporter" --atomic-swap "$staged_next" "$app" || swap_rc=$?
         fi
@@ -1134,6 +1212,7 @@ swap_sprint_bundle() {
             unregister "$backup"
         elif ((swap_rc == 2)); then
             # Fallback: same-volume rename window (no copy while target is absent).
+            swap_started_by_this_run=1
             write_swap_state moving_to_backup 1
             if ((preserve_confirmed)); then
                 unconfirmed_aside="$app_work_dir/unconfirmed-Okilum.app.$$"
@@ -1162,10 +1241,12 @@ swap_sprint_bundle() {
             fi
             swap_state=none
             restore_on_failure=0
+            swap_started_by_this_run=0
             return "$swap_rc"
         fi
     else
         mkdir -p "$app_dir"
+        swap_started_by_this_run=1
         mv "$staged_next" "$app"
         swap_state=fresh_installed
         restore_on_failure=1
@@ -1194,6 +1275,7 @@ finalize_sprint_launch() {
         confirmed)
             restore_on_failure=0
             swap_state=none
+            swap_started_by_this_run=0
             clear_swap_state || true
             if [[ -n ${backup:-} && -e $backup ]]; then
                 unregister "$backup"
@@ -1204,6 +1286,7 @@ finalize_sprint_launch() {
         deferred)
             restore_on_failure=0
             swap_state=none
+            swap_started_by_this_run=0
             if [[ -n ${backup:-} && -e $backup ]]; then
                 write_swap_state deferred_launch_confirm 1 || true
                 printf 'Sprint GUI launch check deferred; previous app backup preserved at %s\n' "$backup"
