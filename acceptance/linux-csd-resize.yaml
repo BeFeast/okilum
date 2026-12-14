@@ -1,0 +1,64 @@
+# #3879: grab the shadow 8 px outside the visible frame at scale 1.
+# Use compositor geometry to check that the pointer drag resized the window.
+# Cursor IDs are from cursor-shape-v1: 26 = EW, 27 = NS, 28 = NE-SW, 29 = NW-SE.
+note: |
+  # Window resize
+
+  The note stays visible while the frame grows.
+preferences:
+  ui_zoom: 1.0
+rig:
+  floating: [800, 500]
+  persistent_pointer: true
+region: [0, 0, 1366, 768]
+ready_text: The note stays visible
+steps:
+  - id: initial
+    text: The note stays visible
+    window: {field: rect}
+  - id: near-frame-control
+    # A grab within the old 4 px zone proves the compositor accepts resize.
+    window_drag: {anchor: [1, 0.5], offset: [2, 0], delta: [15, 0]}
+    window: {from: initial, width: 15, height: 0}
+  - id: right
+    window_drag: {anchor: [1, 0.5], offset: [8, 0], delta: [30, 0], cursor_shape: 26}
+    window: {from: near-frame-control, width: 30, height: 0}
+  - id: left
+    window_drag: {anchor: [0, 0.5], offset: [-8, 0], delta: [-30, 0], cursor_shape: 26}
+    window: {from: right, width: 30, height: 0}
+  - id: bottom
+    window_drag: {anchor: [0.5, 1], offset: [0, 8], delta: [0, 25], cursor_shape: 27}
+    window: {from: left, width: 0, height: 25}
+  - id: top
+    window_drag: {anchor: [0.5, 0], offset: [0, -8], delta: [0, -25], cursor_shape: 27}
+    window: {from: bottom, width: 0, height: 25}
+  # The corner also extends along each edge. Grab 16 px left of the
+  # bottom-right corner, still 8 px below the bottom of the frame.
+  # Allow one motion increment on diagonal drags while Sway configures both axes.
+  - id: bottom-right
+    window_drag: {anchor: [1, 1], offset: [-16, 8], delta: [30, 25], cursor_shape: 29}
+    window: {from: top, width: 30, height: 25, tolerance: 3}
+  - id: top-left
+    window_drag: {anchor: [0, 0], offset: [-8, -8], delta: [-20, -20], cursor_shape: 29}
+    window: {from: bottom-right, width: 20, height: 20, tolerance: 3}
+  - id: top-right
+    window_drag: {anchor: [1, 0], offset: [8, 16], delta: [20, -20], cursor_shape: 28}
+    window: {from: top-left, width: 20, height: 20, tolerance: 3}
+  - id: bottom-left
+    window_drag: {anchor: [0, 1], offset: [16, 8], delta: [-20, 20], cursor_shape: 28}
+    window: {from: top-right, width: 20, height: 20, tolerance: 3}
+  - id: beyond-resize-zone
+    window_drag: {anchor: [0, 0.5], offset: [-14, 0], delta: [-25, 0]}
+    window: {from: bottom-left, width: 0, height: 0}
+  - id: zoom-in
+    keys: [plus]
+    mods: [ctrl, shift]
+    ui_scale: 1.05
+    window: {field: rect}
+  - id: right-with-zoom
+    window_drag: {anchor: [1, 0.5], offset: [8, 0], delta: [20, 0], cursor_shape: 26}
+    window: {from: zoom-in, width: 20, height: 0}
+  - id: click-inside-frame
+    # The Close control should still receive a left click near the frame edge.
+    window_click: {anchor: [1, 0], offset: [-2, 16]}
+    text_absent: The note stays visible

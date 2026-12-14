@@ -1,0 +1,182 @@
+--- a/crates/component/src/window_border.rs
++++ b/crates/component/src/window_border.rs
+@@ -6,6 +6,9 @@
+     Window, div, point, prelude::FluentBuilder as _, px,
+ };
+
++#[cfg(target_os = "linux")]
++use gpui::Bounds;
++
+ use crate::ActiveTheme;
+
+ #[cfg(not(target_os = "linux"))]
+@@ -13,7 +16,13 @@
+ #[cfg(target_os = "linux")]
+ pub(crate) const SHADOW_SIZE: Pixels = px(20.0);
+ const BORDER_SIZE: Pixels = px(1.0);
+-/// Half-width of the resize hit band on each side of the visible frame (inner border).
++/// Reach of the resize band into the shadow outside the visible frame.
++#[cfg(target_os = "linux")]
++const RESIZE_HIT_SIZE: Pixels = px(10.0);
++/// Length of the diagonal resize zone along either adjoining edge.
++#[cfg(target_os = "linux")]
++const RESIZE_CORNER_LENGTH: Pixels = px(20.0);
++#[cfg(not(target_os = "linux"))]
+ const RESIZE_HIT_SIZE: Pixels = px(4.0);
+ ///
+ /// GPUI currently clips overflowing children to a rectangular content mask. A non-zero
+@@ -57,7 +66,7 @@
+         self
+     }
+
+-    /// Set the resize hit band half-width around the visible inner frame edge.
++    /// Set the resize hit band reach from the visible frame edge.
+     ///
+     /// Default: [`RESIZE_HIT_SIZE`]
+     pub fn resize_hit_size(mut self, size: impl Into<Pixels>) -> Self {
+@@ -147,6 +156,10 @@
+         if matches!(decorations, Decorations::Client { .. }) {
+             window.set_client_inset(platform_inset);
+         }
++        // Match the logical coordinates used for layout and pointer events.
++        #[cfg(target_os = "linux")]
++        let window_size = window.viewport_size();
++        #[cfg(not(target_os = "linux"))]
+         let window_size = window.window_bounds().get_bounds().size;
+         let is_window_active = window.is_window_active();
+         let border_color = if cx.theme().is_dark() {
+@@ -192,6 +205,9 @@
+                         if tiling.top && tiling.bottom && tiling.left && tiling.right {
+                             return;
+                         }
++                        #[cfg(target_os = "linux")]
++                        let size = window.viewport_size();
++                        #[cfg(not(target_os = "linux"))]
+                         let size = window.window_bounds().get_bounds().size;
+                         let pos = window.mouse_position();
+                         let insets = client_frame_insets(platform_inset, &tiling);
+@@ -298,6 +314,7 @@
+ /// Cursor-only overlay for each resize edge/corner. Resize starts from the backdrop
+ /// `on_mouse_down` via [`resize_edge`]. `.cursor()` updates immediately on hitbox changes
+ /// without `window.refresh()` (PR #617).
++#[cfg(not(target_os = "linux"))]
+ fn resize_hit_zones(
+     window_size: Size<Pixels>,
+     shadow_size: Pixels,
+@@ -398,6 +415,7 @@
+ }
+
+ /// Hit-test resize edges on a narrow band around the visible inner frame, not the full shadow padding.
++#[cfg(not(target_os = "linux"))]
+ fn resize_edge(
+     pos: Point<Pixels>,
+     size: Size<Pixels>,
+@@ -454,3 +472,108 @@
+     }
+     None
+ }
++
++/// Both the cursor overlay and mouse-down use these rectangles. Diagonal
++/// zones sit above the straight edges and wrap around the corners in the shadow.
++#[cfg(target_os = "linux")]
++fn resize_zones(
++    size: Size<Pixels>,
++    insets: Edges<Pixels>,
++    tiling: &Tiling,
++    reach: Pixels,
++) -> Vec<(ResizeEdge, Bounds<Pixels>)> {
++    if tiling.top && tiling.bottom && tiling.left && tiling.right {
++        return Vec::new();
++    }
++    let left = insets.left;
++    let right = size.width - insets.right;
++    let top = insets.top;
++    let bottom = size.height - insets.bottom;
++    let corner_x = RESIZE_CORNER_LENGTH.min((right - left) / 2.);
++    let corner_y = RESIZE_CORNER_LENGTH.min((bottom - top) / 2.);
++    let mut zones = Vec::with_capacity(12);
++    let mut push = |edge, x1, y1, x2, y2| {
++        zones.push((edge, Bounds::from_corners(point(x1, y1), point(x2, y2))));
++    };
++
++    if !tiling.top {
++        push(ResizeEdge::Top, left, top - reach, right, top);
++    }
++    if !tiling.bottom {
++        push(ResizeEdge::Bottom, left, bottom, right, bottom + reach);
++    }
++    if !tiling.left {
++        push(ResizeEdge::Left, left - reach, top, left, bottom);
++    }
++    if !tiling.right {
++        push(ResizeEdge::Right, right, top, right + reach, bottom);
++    }
++
++    if !tiling.top && !tiling.left {
++        let edge = ResizeEdge::TopLeft;
++        push(edge, left - reach, top - reach, left + corner_x, top);
++        push(edge, left - reach, top, left, top + corner_y);
++    }
++    if !tiling.top && !tiling.right {
++        let edge = ResizeEdge::TopRight;
++        push(edge, right - corner_x, top - reach, right + reach, top);
++        push(edge, right, top, right + reach, top + corner_y);
++    }
++    if !tiling.bottom && !tiling.left {
++        let edge = ResizeEdge::BottomLeft;
++        push(edge, left - reach, bottom, left + corner_x, bottom + reach);
++        push(edge, left - reach, bottom - corner_y, left, bottom);
++    }
++    if !tiling.bottom && !tiling.right {
++        let edge = ResizeEdge::BottomRight;
++        push(
++            edge,
++            right - corner_x,
++            bottom,
++            right + reach,
++            bottom + reach,
++        );
++        push(edge, right, bottom - corner_y, right + reach, bottom);
++    }
++    zones
++}
++
++#[cfg(target_os = "linux")]
++fn resize_hit_zones(
++    window_size: Size<Pixels>,
++    shadow_size: Pixels,
++    reach: Pixels,
++    tiling: &Tiling,
++) -> Vec<AnyElement> {
++    let insets = client_frame_insets(shadow_size, tiling);
++    let frame_origin = point(insets.left, insets.top);
++    resize_zones(window_size, insets, tiling, reach)
++        .into_iter()
++        .map(|(edge, bounds)| {
++            let origin = bounds.origin - frame_origin;
++            div()
++                .absolute()
++                .left(origin.x)
++                .top(origin.y)
++                .w(bounds.size.width)
++                .h(bounds.size.height)
++                .cursor(cursor_style_for_resize_edge(edge))
++                .into_any_element()
++        })
++        .collect()
++}
++
++#[cfg(target_os = "linux")]
++fn resize_edge(
++    pos: Point<Pixels>,
++    size: Size<Pixels>,
++    insets: Edges<Pixels>,
++    tiling: &Tiling,
++    reach: Pixels,
++) -> Option<ResizeEdge> {
++    resize_zones(size, insets, tiling, reach)
++        .into_iter()
++        .rev()
++        .find(|(_, bounds)| bounds.contains(&pos))
++        .map(|(edge, _)| edge)
++}

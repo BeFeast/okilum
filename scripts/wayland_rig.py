@@ -240,7 +240,7 @@ class Rig:
             holder.wait(timeout=10)
         time.sleep(.6)
 
-    def drag(self, x1, y1, x2, y2):
+    def drag(self, x1, y1, x2, y2, *, press_delay=0):
         """Move with the left button held on one Wayland virtual pointer."""
         pointer = self.pointer or keep_pointer(self.env)
 
@@ -256,6 +256,8 @@ class Rig:
             time.sleep(.15)
             send(2, 0x110, 1)  # BTN_LEFT pressed
             try:
+                if press_delay:
+                    time.sleep(press_delay)
                 x, y = x1, y1
                 for step in range(1, 9):
                     next_x = x1 + (x2 - x1) * step // 8
@@ -300,6 +302,14 @@ class Rig:
             return None
         view = next((v for v in views if v.get('focused')), views[0])
         return {k: view.get(k) for k in ('app_id', 'name', 'type', 'rect', 'window_rect', 'geometry', 'deco_rect')}
+
+    def window_point(self, anchor, offset):
+        """Output pixel relative to the current window's frame on a scale-1 rig."""
+        frame = self.window()['rect']
+        ax, ay = anchor
+        ox, oy = offset
+        return (frame['x'] + int(ax * frame['width']) + ox,
+                frame['y'] + int(ay * frame['height']) + oy)
 
     def shot(self, path):
         time.sleep(.4)

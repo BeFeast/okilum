@@ -1882,6 +1882,8 @@ def run_app(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_T3_ORIGIN'] = t3.origin
             if 'cli_before_launch' in scenario:
                 run_cli_probes(rig, binary, scenario['cli_before_launch'], vault, root, output, result)
+            cursor_trace = any('cursor_shape' in step.get('window_drag', {})
+                               for step in scenario['steps'])
             with (output / 'app.log').open('w') as log:
                 def launch(note, *, restore=False, cutover=False):
                     if app == 'okilum-pdf':
@@ -1906,6 +1908,8 @@ def run_app(args, scenario, output, result):
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
                     launch_env = {**rig.env, **appimage_env, **slow_io_env}
+                    if cursor_trace:
+                        launch_env['WAYLAND_DEBUG'] = 'client'
                     launch_env['OKILUM_VERIFY_FAVICON_ORIGIN'] = (
                         canary.url if scenario.get('favicon_canary') else '')
                     if scenario.get('network_vault'):
@@ -2026,6 +2030,32 @@ def run_app(args, scenario, output, result):
                                 rig.click(*step['click'])
                             if 'drag' in step:
                                 rig.drag(*step['drag'])
+                            if 'window_click' in step:
+                                spec = step['window_click']
+                                rig.click(*rig.window_point(spec['anchor'], spec['offset']))
+                            if 'window_drag' in step:
+                                spec = step['window_drag']
+                                dx, dy = spec['delta']
+                                x, y = rig.window_point(spec['anchor'], spec['offset'])
+                                if 'cursor_shape' in spec:
+                                    rig.move_pointer_direct(*rig.window_point((.5, .5), (0, 0)))
+                                    time.sleep(.2)
+                                    with (output / 'app.log').open('rb') as trace:
+                                        trace.seek(0, os.SEEK_END)
+                                        rig.move_pointer_direct(x, y)
+                                        time.sleep(.4)
+                                        # Wayland cursor-shape-v1 values from the app's
+                                        # request to the compositor after the pointer moved.
+                                        shapes = re.findall(
+                                            rb'wp_cursor_shape_device_v1[@#]\d+\.set_shape\(\d+,\s*(\d+)\)',
+                                            trace.read(),
+                                        )
+                                    check['cursor_shape'] = int(shapes[-1]) if shapes else None
+                                    cursor_shot = output / f'{name}-cursor.png'
+                                    command('grim', '-c', str(cursor_shot), env=rig.env)
+                                    check['cursor_screenshot'] = str(cursor_shot)
+                                # Give the client time to request the compositor grab before motion.
+                                rig.drag(x, y, x + dx, y + dy, press_delay=.12)
                             if 'click_word' in step:
                                 rig.shot(shot)
                                 found = words(shot, step.get('click_region', step.get('region', scenario['region'])))
@@ -2489,18 +2519,22 @@ def run_app(args, scenario, output, result):
                         if 'window' in step:
                             # Compositor-side window box (logical px): `rect` is
                             # where sway places the window, `geometry` its natural
-                            # size. Values within 1 px (fractional scale); with
-                            # `from: <step id>` they are differences to that step.
+                            # size. Allow 1 px by default (fractional scale); with
+                            # `from: <step id>` values are differences to that step.
                             rule = dict(step['window'])
                             field = rule.pop('field', 'rect')
                             base = rule.pop('from', None)
+                            tolerance = rule.pop('tolerance', 1)
                             check['window'] = rig.window()
                             box = dict((check['window'] or {}).get(field) or {})
                             if base is not None:
                                 earlier = next(c for c in result['checks'] if c['id'] == base)['window'][field]
                                 box = {k: v - earlier[k] for k, v in box.items()}
                                 check['window_delta'] = box
-                            require(all(abs(box.get(k, float('nan')) - v) <= 1 for k, v in rule.items()), check)
+                            require(all(abs(box.get(k, float('nan')) - v) <= tolerance
+                                        for k, v in rule.items()), check)
+                        if 'cursor_shape' in step.get('window_drag', {}):
+                            require(check['cursor_shape'] == step['window_drag']['cursor_shape'], check)
                         scale_fields = {'ui_scale': 'ui_zoom', 'render_scale': 'render_scale'}
                         if step.keys() & scale_fields.keys():
                             scale = next((e['details']['scale'] for e in reversed(trace_events(root))
