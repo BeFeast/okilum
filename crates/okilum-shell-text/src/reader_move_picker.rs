@@ -1,9 +1,9 @@
 //! Folder picker popover and tree drag preview for move/create destinations.
-use crate::reader_move::{folder_label, move_error};
+use crate::reader_move::{folder_label, move_error, valid_destination};
 use gpui::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Div, Entity,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_base::ElementExt as _;
 use gpui_component::{
@@ -60,6 +60,43 @@ impl Render for TreeDrag {
             .shadow_md()
             .child(self.label.clone())
     }
+}
+
+pub type TreeDropFn = Rc<dyn Fn(&TreeDrag, &str, &mut Window, &mut App)>;
+
+/// A folder row (or the Folders header for vault root) is the only drop target.
+pub fn drop_target(
+    row: Stateful<Div>,
+    root: PathBuf,
+    folder: String,
+    on_drop: TreeDropFn,
+) -> Stateful<Div> {
+    let allowed_root = root.clone();
+    let allowed_folder = folder.clone();
+    let highlight_root = root;
+    let highlight_folder = folder.clone();
+    row.can_drop(move |item, _, _| {
+        item.downcast_ref::<TreeDrag>().is_some_and(|drag| {
+            drag.root == allowed_root && valid_destination(&drag.from, &allowed_folder)
+        })
+    })
+    .drag_over::<TreeDrag>(move |style, drag, _, cx| {
+        if drag.root == highlight_root && valid_destination(&drag.from, &highlight_folder) {
+            style
+                .bg(brand::palette(cx).selected)
+                .border_1()
+                .border_color(brand::palette(cx).focus)
+        } else {
+            style
+        }
+    })
+    .on_drop(move |drag: &TreeDrag, window, cx| on_drop(drag, &folder, window, cx))
+}
+
+pub fn draggable(row: Stateful<Div>, root: PathBuf, from: String, label: String) -> Stateful<Div> {
+    row.on_drag(TreeDrag { root, from, label }, |drag, _, _, cx| {
+        cx.new(|_| drag.clone())
+    })
 }
 
 /// What a chosen folder is for.

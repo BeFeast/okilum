@@ -5,7 +5,12 @@ use gpui::{
     InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window,
 };
-use gpui_component::{h_flex, tooltip::Tooltip, v_flex};
+use gpui_component::{
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    tooltip::Tooltip,
+    v_flex, Icon, IconName, Sizable as _,
+};
 use okilum_core::now_feed::{FeedOpen, PresentedItem};
 
 pub fn item(
@@ -113,6 +118,74 @@ pub fn warning(selector: &'static str, line: String, tooltip: String, cx: &App) 
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(line),
+        )
+        .into_any_element()
+}
+
+pub fn snapshot_warnings(
+    summary: String,
+    tooltip: String,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let tokens = brand::palette(cx);
+    v_flex()
+        .id("now-feed-warnings")
+        .debug_selector(|| "now-feed-warnings".into())
+        .w_full()
+        .min_w_0()
+        .child(
+            Button::new("now-feed-warnings-toggle")
+                .ghost()
+                .xsmall()
+                .w_full()
+                .text_color(tokens.warning)
+                .accessibility_label(summary.clone())
+                .toggled(open)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall(),
+                        )
+                        .child(summary),
+                )
+                .on_click(on_toggle),
+        )
+        .when(open, |panel| {
+            panel.child(div().px_3().pb_1().min_w_0().text_size(px(11.)).child(
+                gpui_base::SelectableText::new("now-feed-warning-details", tooltip),
+            ))
+        })
+        .into_any_element()
+}
+
+pub fn empty_state(message: &'static str, stamp: &str, cx: &App) -> AnyElement {
+    let tokens = brand::palette(cx);
+    v_flex()
+        .id("now-feed-empty")
+        .debug_selector(|| "now-feed-empty".into())
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .pt_6()
+        .pb_3()
+        .items_center()
+        .gap_1()
+        .child(div().text_center().child(message))
+        .child(
+            div()
+                .text_center()
+                .text_size(px(10.))
+                .text_color(tokens.text_muted)
+                .child(format!("Snapshot {stamp}")),
         )
         .into_any_element()
 }

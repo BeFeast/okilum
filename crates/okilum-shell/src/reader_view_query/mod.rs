@@ -1,72 +1,16 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
-use okilum_core::document_links::HeadingEntry;
-use okilum_core::records::area_home;
-use okilum_core::tasks::Index as TasksIndex;
-use okilum_core::view;
-use std::collections::BTreeMap;
+use okilum_shell_text::reader_view_query_eval::{evaluate, Cache, Request};
+pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
 
 mod actions;
 mod graph;
 use okilum_shell_text::reader_view_query_index as index;
-mod markdown;
 mod set;
 
 pub(super) use index::Index;
 pub(super) use index::{load as load_index, update as update_index};
-
-#[derive(Default)]
-pub(super) struct Navigation {
-    pub active: std::cell::RefCell<Option<Content>>,
-    pub pending: std::cell::Cell<bool>,
-}
-
-#[derive(Clone)]
-pub(super) struct Content {
-    pub text: Entity<TextViewState>,
-    headings: Arc<[HeadingEntry]>,
-    heading_labels: Arc<BTreeMap<String, String>>,
-    actions: Arc<actions::Blocks>,
-    tree_expansion: actions::Expansion,
-    home_links: Option<Arc<[okilum_core::document_links::prepared::LinkIdentity]>>,
-}
-
-impl Content {
-    pub(super) fn heading_label<'a>(&'a self, source: &'a str) -> &'a str {
-        self.heading_labels
-            .get(source)
-            .map_or(source, String::as_str)
-    }
-
-    /// Source offsets still belong to the canonical note. Resolve its heading
-    /// against the generated document before scrolling the visible list.
-    pub(super) fn landing(
-        &self,
-        source: &[HeadingEntry],
-        position: ListOffset,
-    ) -> Result<ListOffset, &'static str> {
-        if position.item_ix == 0 {
-            return Ok(position);
-        }
-        let Some(heading) = source.iter().find(|h| h.target.block == position.item_ix) else {
-            return Err("This source position has no heading in the query view.");
-        };
-        let label = self.heading_label(&heading.text);
-        let mut matches = self
-            .headings
-            .iter()
-            .filter(|entry| entry.text == label && entry.level == heading.level);
-        let first = matches.next();
-        match (first, matches.next()) {
-            (Some(target), None) => Ok(ListOffset {
-                item_ix: target.target.block,
-                ..position
-            }),
-            _ => Err("This heading has no unique match in the query view."),
-        }
-    }
-}
 
 impl Reader {
     /// The read-only AI digest document generated from the gardener's index.
@@ -93,102 +37,6 @@ impl Reader {
             .map(|content| content.text.clone())
             .unwrap_or_else(|| self.pane.content.clone())
     }
-}
-
-#[derive(Clone)]
-struct Request {
-    epoch: u64,
-    source: Arc<str>,
-    tasks: Option<Arc<TasksIndex>>,
-    home_day: Option<time::Date>,
-}
-
-impl PartialEq for Request {
-    fn eq(&self, other: &Self) -> bool {
-        self.epoch == other.epoch
-            && self.source == other.source
-            && self.home_day == other.home_day
-            && match (&self.tasks, &other.tasks) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
-impl Eq for Request {}
-
-#[derive(Default)]
-struct Cache {
-    request: Option<Request>,
-    fallback: bool,
-    content: Option<Content>,
-    task: Option<Task<()>>,
-}
-
-struct Evaluated {
-    markdown: String,
-    labels: BTreeMap<String, String>,
-    blocks: actions::Blocks,
-    home: Option<area_home::Presentation>,
-}
-
-fn evaluate(
-    path: &str,
-    request: &Request,
-    index: &Index,
-    vault: &Vault,
-    searcher: Option<&Searcher>,
-) -> Result<Evaluated, String> {
-    if let Some(scope) = vault
-        .folders()
-        .layout()
-        .and_then(|layout| area_home::Scope::for_path(layout, path))
-    {
-        let mut home = area_home::document(
-            vault,
-            path,
-            &scope,
-            &request.source,
-            index.home_projection(),
-        );
-        return Ok(Evaluated {
-            markdown: String::new(),
-            labels: std::mem::take(&mut home.heading_labels),
-            blocks: actions::Blocks::new(),
-            home: Some(home),
-        });
-    }
-    let doc = view::parse(path, &request.source).map_err(|findings| {
-        findings
-            .into_iter()
-            .map(|f| f.message)
-            .collect::<Vec<_>>()
-            .join(" ")
-    })?;
-    let projection = match &index.projection {
-        Ok(projection) => projection,
-        Err(error) => {
-            return Ok(Evaluated {
-                markdown: markdown::unavailable(error),
-                labels: BTreeMap::new(),
-                blocks: actions::Blocks::new(),
-                home: None,
-            })
-        }
-    };
-    let mut run = view::RunContext::new(projection, vault, chrono::Local::now().fixed_offset())
-        .with_vault_snapshots();
-    run.generation = request.epoch;
-    run.searcher = searcher;
-    let result = view::run(&doc, &run);
-    let (markdown, blocks) = markdown::render(&result, projection, vault, request.tasks.as_ref());
-    Ok(Evaluated {
-        markdown,
-        labels: result.heading_labels,
-        blocks,
-        home: None,
-    })
 }
 
 pub(super) fn render(

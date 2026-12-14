@@ -1,18 +1,8 @@
 //! Native view selection uses the accepted canonical snapshot, never UI-thread IO.
 use super::*;
-use gpui_component::button::ButtonGroup;
 use okilum_core::typed_view::{layout, Preferences};
-use okilum_shell_text::reader_typed_view::{
-    filtered_query, section_target, Cached, View, FILTER_ALL, FILTER_OPEN, FILTER_OVERDUE,
-    FILTER_UPCOMING,
-};
-
-#[derive(Default)]
-pub(super) struct Navigation {
-    pub active: std::cell::Cell<bool>,
-    pub scroll: gpui::ScrollHandle,
-    sections: std::cell::RefCell<Vec<(usize, String)>>,
-}
+use okilum_shell_text::reader_typed_view::{filtered_query, Cached, View, FILTER_OVERDUE};
+pub(super) use okilum_shell_text::reader_typed_view_ui::Navigation;
 
 pub(super) fn land(reader: &Reader, block: usize) -> Result<(), &'static str> {
     let heading = reader
@@ -21,63 +11,20 @@ pub(super) fn land(reader: &Reader, block: usize) -> Result<(), &'static str> {
         .iter()
         .find(|heading| heading.target.block == block)
         .ok_or("This position is not represented in the Tasks view. Open Source to inspect it.")?;
-    let index = section_target(
-        &reader.pane.typed_navigation.sections.borrow(),
-        &heading.text,
-    )
-    .ok_or("This heading has no unique Tasks section. Open Source to inspect it.")?;
-    reader
-        .pane
-        .typed_navigation
-        .scroll
-        .scroll_to_top_of_item(index);
-    Ok(())
+    reader.pane.typed_navigation.land_on_heading(&heading.text)
 }
 
 pub(super) fn outline(reader: &Reader, cx: &mut Context<Reader>) -> Option<AnyElement> {
-    if !reader.pane.typed_navigation.active.get() {
-        return None;
-    }
-    Some(
-        v_flex()
-            .children(
-                reader
-                    .pane
-                    .typed_navigation
-                    .sections
-                    .borrow()
-                    .iter()
-                    .map(|(line, title)| {
-                        let line = *line;
-                        div()
-                            .id(("dashboard-outline", line))
-                            .debug_selector(move || format!("dashboard-outline-{line}"))
-                            .px_4()
-                            .py_1()
-                            .text_sm()
-                            .cursor_pointer()
-                            .child(title.clone())
-                            .on_click(cx.listener(move |reader, _, window, cx| {
-                                if let Some(index) = reader
-                                    .pane
-                                    .typed_navigation
-                                    .sections
-                                    .borrow()
-                                    .iter()
-                                    .position(|(candidate, _)| *candidate == line)
-                                {
-                                    reader
-                                        .pane
-                                        .typed_navigation
-                                        .scroll
-                                        .scroll_to_top_of_item(index + 1);
-                                }
-                                reader.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                    }),
-            )
-            .into_any_element(),
+    let weak = cx.entity().downgrade();
+    okilum_shell_text::reader_typed_view_ui::render_outline(
+        &reader.pane.typed_navigation,
+        Rc::new(move |line, window, cx| {
+            let _ = weak.update(cx, |reader, cx| {
+                reader.pane.typed_navigation.scroll_to_line(line);
+                reader.focus_handle.focus(window, cx);
+                cx.notify();
+            });
+        }),
     )
 }
 
@@ -172,87 +119,43 @@ pub(super) fn render(
         density: dashboard.layout.density,
         grouping,
     };
-    let filters = ButtonGroup::new("dashboard-filter").children(
-        [
-            (FILTER_ALL, "All"),
-            (FILTER_OPEN, "Open"),
-            (FILTER_OVERDUE, "Overdue"),
-            (FILTER_UPCOMING, "Upcoming"),
-        ]
-        .map(|(value, label)| {
-            let cache = cache.clone();
-            let reader = weak.clone();
-            Button::new(("dashboard-filter", value))
-                .small()
-                .ghost()
-                .label(label)
-                .selected(filter == value)
-                .debug_selector(move || format!("dashboard-filter-{value}"))
-                .on_click(move |_, _, cx| {
-                    cache.update(cx, |s, _| s.filter = value);
-                    let _ = reader.update(cx, |_, cx| cx.notify());
-                })
-        }),
-    );
-    let groups = ButtonGroup::new("dashboard-grouping").children(
-        [
-            (layout::Grouping::Query, "Query"),
-            (layout::Grouping::Note, "Note"),
-            (layout::Grouping::None, "None"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (value, label))| {
-            let cache = cache.clone();
-            let reader = weak.clone();
-            Button::new(("dashboard-group", i))
-                .small()
-                .ghost()
-                .label(label)
-                .tooltip(format!("Group by {}", label.to_lowercase()))
-                .selected(grouping == value)
-                .on_click(move |_, _, cx| {
-                    cache.update(cx, |s, _| s.grouping = Some(value));
-                    let _ = reader.update(cx, |_, cx| cx.notify());
-                })
-        }),
-    );
-    Some(
-        div()
-            .id("native-tasks-dashboard")
-            .debug_selector(|| "native-tasks-dashboard".into())
-            .size_full()
-            .relative()
-            .track_focus(&reader.focus_handle)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|reader, _, window, cx| reader.focus_handle.focus(window, cx)),
-            )
-            .track_scroll(&reader.pane.typed_navigation.scroll)
-            .overflow_y_scroll()
-            .px_6()
-            .pt_4()
-            .pb_8()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(h_flex().gap_3().flex_wrap().child(filters).child(groups))
-            .children(dashboard.layout.order.iter().map(|&index| {
-                let section = &dashboard.sections[index];
-                let line = section.source_line;
-                div().id(("dashboard-section", line)).flex_none().child(
-                    reader_tasks::dashboard_section(
-                        section.title.clone(),
-                        filtered_query(&section.query_source, filter),
-                        section.source_line,
-                        layout,
-                        search.clone(),
-                        reader_ui_state::find_case_sensitive(cx),
-                        weak.clone(),
-                    ),
+    let sections = dashboard
+        .layout
+        .order
+        .iter()
+        .map(|&index| {
+            let section = &dashboard.sections[index];
+            (
+                section.source_line,
+                reader_tasks::dashboard_section(
+                    section.title.clone(),
+                    filtered_query(&section.query_source, filter),
+                    section.source_line,
+                    layout,
+                    search.clone(),
+                    reader_ui_state::find_case_sensitive(cx),
+                    weak.clone(),
                 )
-            }))
-            .into_any_element(),
+                .into_any_element(),
+            )
+        })
+        .collect();
+    let focus_reader = weak.clone();
+    Some(
+        okilum_shell_text::reader_typed_view_ui::render_dashboard_shell(
+            &reader.focus_handle,
+            &reader.pane.typed_navigation.scroll,
+            cache,
+            filter,
+            grouping,
+            Rc::new(move |window, cx| {
+                let _ = focus_reader.update(cx, |reader, cx| reader.focus_handle.focus(window, cx));
+            }),
+            Rc::new(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            }),
+            sections,
+        ),
     )
 }
 

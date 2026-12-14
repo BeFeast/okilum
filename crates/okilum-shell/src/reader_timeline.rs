@@ -1,6 +1,5 @@
 //! Historical previews are separate from the live document and editor buffer.
 use super::*;
-use gpui_base::ElementExt as _;
 use gpui_component::{
     input::{Editor, EditorState},
     notification::Notification,
@@ -401,80 +400,53 @@ impl Reader {
 
     pub(super) fn render_timeline(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.active_timeline().unwrap();
-        let faint = brand::reader_palette(cx).text_faint;
-        v_flex()
-            .id("note-history-timeline")
-            .key_context("ReaderHistory")
-            .h_full()
-            .min_h_0()
-            .gap_2()
-            .p_3()
-            .child(
-                reader_icon_button("history-close", IconName::ArrowLeft, "On this page", cx)
-                    .on_click(cx.listener(|r, _, window, cx| {
-                        r.pane.timeline = None;
-                        r.focus_handle.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .when(t.loading && t.selected.is_none(), |d| {
-                d.child("Loading history…")
+        let rows = t
+            .versions
+            .iter()
+            .enumerate()
+            .map(|(index, v)| {
+                let details = format!(
+                    "{} · {}{} · {}",
+                    date(v.created),
+                    v.label,
+                    if v.protected { " · Protected" } else { "" },
+                    t.current
+                        .as_deref()
+                        .map(|current| delta(&v.text, current))
+                        .unwrap_or_else(|| format!(
+                            "{} B · {} L",
+                            v.text.len(),
+                            v.text.lines().count()
+                        ))
+                );
+                okilum_shell_kit::reader_timeline_ui::TimelineRowItem {
+                    age: age(v.created),
+                    details,
+                    protected: v.protected,
+                    selected: t.selected == Some(index),
+                }
             })
-            .when(!t.loading && t.versions.is_empty(), |d| {
-                d.child(div().text_sm().text_color(faint).child("—"))
-            })
-            .when_some(t.message.clone(), |d, m| d.child(div().text_sm().child(m)))
-            .child(
-                v_flex()
-                    .id("history-version-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_1()
-                    .children(t.versions.iter().enumerate().map(|(index, v)| {
-                        let details = format!(
-                            "{} · {}{} · {}",
-                            date(v.created),
-                            v.label,
-                            if v.protected { " · Protected" } else { "" },
-                            t.current
-                                .as_deref()
-                                .map(|current| delta(&v.text, current))
-                                .unwrap_or_else(|| format!(
-                                    "{} B · {} L",
-                                    v.text.len(),
-                                    v.text.lines().count()
-                                ))
-                        );
-                        h_flex()
-                            .id(("history-version", index))
-                            .debug_selector(move || format!("history-version-{index}"))
-                            .min_w_0()
-                            .min_h(px(36.))
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .rounded_md()
-                            .bg(if t.selected == Some(index) {
-                                cx.theme().accent
-                            } else {
-                                cx.theme().background
-                            })
-                            .hover(|d| d.bg(cx.theme().accent))
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(details.clone()).build(w, cx)
-                            })
-                            .on_click(cx.listener(move |r, _, window, cx| {
-                                r.select_timeline_version(index, window, cx)
-                            }))
-                            .child(div().flex_1().min_w_0().text_sm().child(age(v.created)))
-                            .when(v.protected, |d| {
-                                d.child(Icon::new(IconName::Star).size(px(12.)).text_color(faint))
-                            })
-                    })),
-            )
-            .into_any_element()
+            .collect();
+        let close_reader = cx.entity().downgrade();
+        let select_reader = close_reader.clone();
+        okilum_shell_kit::reader_timeline_ui::render_timeline_sidebar(
+            t.loading,
+            t.selected.is_some(),
+            t.message.clone(),
+            rows,
+            Rc::new(move |window, cx| {
+                let _ = close_reader.update(cx, |r, cx| {
+                    r.pane.timeline = None;
+                    r.focus_handle.focus(window, cx);
+                    cx.notify();
+                });
+            }),
+            Rc::new(move |index, window, cx| {
+                let _ =
+                    select_reader.update(cx, |r, cx| r.select_timeline_version(index, window, cx));
+            }),
+            cx,
+        )
     }
 
     /// `render_timeline_preview` draws a version in place of the document.
@@ -494,175 +466,92 @@ impl Reader {
         style.bottom_padding = reader_toast::bottom_space(window, cx);
         let timeline_id = t.id;
         let selected = t.selected.unwrap();
-        Some(
-            v_flex()
-                .id("history-preview")
-                .relative()
-                .debug_selector(|| "history-preview".into())
-                .key_context("ReaderHistory")
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .when(t.loading, |d| d.child("Loading version…"))
-                .when_some(t.source.clone().filter(|_| t.source_mode), |d, source| {
-                    d.child(
-                        Editor::new(&source)
-                            .readonly(true)
+        let body = if t.source_mode {
+            t.source.clone().map(|source| {
+                Editor::new(&source)
+                    .readonly(true)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .into_any_element()
+            })
+        } else {
+            t.content.clone().map(|content| {
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .justify_center()
+                    .child(reader_plugins(
+                        self.vault_root.clone(),
+                        TextView::new(&content)
+                            .scrollable(true)
+                            .selectable(true)
+                            .style(style)
+                            .text_size(px(BODY_FONT_SIZE))
+                            .px(px(READER_SIDE_PADDING))
+                            .py_4()
+                            .max_w(px(reader_ui_state::unzoomed_note_column_width(cx)))
                             .w_full()
                             .flex_1()
                             .min_h_0(),
-                    )
-                })
-                .when_some(
-                    t.content.clone().filter(|_| !t.source_mode),
-                    |d, content| {
-                        d.child(
-                            h_flex().w_full().flex_1().min_h_0().justify_center().child(
-                                reader_plugins(
-                                    self.vault_root.clone(),
-                                    TextView::new(&content)
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        .style(style)
-                                        .text_size(px(BODY_FONT_SIZE))
-                                        .px(px(READER_SIDE_PADDING))
-                                        .py_4()
-                                        .max_w(px(reader_ui_state::unzoomed_note_column_width(cx)))
-                                        .w_full()
-                                        .flex_1()
-                                        .min_h_0(),
-                                    cx.weak_entity(),
-                                    self.sel_format,
-                                    t.states.clone(),
-                                    &self.pane.link_identities,
-                                false,
-),
-                            ),
-                        )
-                    },
-                )
-                .child(
-                    v_flex()
-                        .id("history-actions-overlay")
-                        .occlude()
-                        .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .absolute()
-                        .bottom_3()
-                        .left_3()
-                        .max_w(px(440.))
-                        .rounded_lg()
-                        .shadow_md()
-                        .bg(cx.theme().background)
-                        .gap_1()
-                        .px_4()
-                        .py_2()
-                        .child(div().min_w_0().text_sm().truncate().child(format!(
-                            "{} · {}",
-                            self.pane.current_title,
-                            age(version.created)
-                        )))
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    reader_icon_button(
-                                        "history-restore",
-                                        IconName::Undo2,
-                                        "Restore this version",
-                                        cx,
-                                    )
-                                    .debug_selector(|| "history-restore".into())
-                                    .disabled(t.loading || version.link_move)
-                                    .on_click(cx.listener(|r, _, w, cx| r.restore_timeline(w, cx))),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-changes",
-                                        IconName::Replace,
-                                        if t.changes {
-                                            "Hide changes"
-                                        } else {
-                                            "Show changes"
-                                        },
-                                        cx,
-                                    )
-                                    .selected(t.changes)
-                                    .disabled(
-                                        t.loading || t.source.is_none() || t.current.is_none(),
-                                    )
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.show_timeline_changes(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-source",
-                                        if t.source_mode {
-                                            IconName::Eye
-                                        } else {
-                                            IconName::FileText
-                                        },
-                                        if t.source_mode { "Preview" } else { "Source" },
-                                        cx,
-                                    )
-                                    .selected(t.source_mode)
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.toggle_timeline_source(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-back",
-                                        IconName::ArrowLeft,
-                                        "Back to current (Esc)",
-                                        cx,
-                                    )
-                                    .on_click(
-                                        cx.listener(|r, _, w, cx| r.back_from_timeline(w, cx)),
-                                    ),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "history-save-copy",
-                                        IconName::Copy,
-                                        "Save as recovered note…",
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |r, _, w, cx| {
-                                            let selected = r
-                                                .active_timeline()
-                                                .filter(|t| t.id == timeline_id)
-                                                .and_then(|t| {
-                                                    t.versions
-                                                        .get(selected)
-                                                        .map(|v| (v.clone(), t.root.clone()))
-                                                });
-                                            if let Some((version, root)) = selected {
-                                                r.save_source_copy(version, root, w, cx);
-                                            }
-                                        },
-                                    )),
-                                )
-                                .when(version.raw.is_some(), |d| d.child(div().text_sm().child("Preview replaces unreadable characters; Restore and Save copy preserve exact bytes.")))
-                                .when(version.link_move, |d| {
-                                    d.child(
-                                        reader_icon_button(
-                                            "history-recover-move",
-                                            IconName::Network,
-                                            "Recover whole link move…",
-                                            cx,
-                                        )
-                                        .on_click(
-                                            cx.listener(|r, _, w, cx| r.recover_link_moves(w, cx)),
-                                        ),
-                                    )
-                                }),
-                        ),
-                )
-                .into_any_element(),
+                        cx.weak_entity(),
+                        self.sel_format,
+                        t.states.clone(),
+                        &self.pane.link_identities,
+                        false,
+                    ))
+                    .into_any_element()
+            })
+        };
+        let r = cx.entity().downgrade();
+        let (r1, r2, r3, r4, r5, r6) = (r.clone(), r.clone(), r.clone(), r.clone(), r.clone(), r);
+        Some(
+            okilum_shell_kit::reader_timeline_ui::render_timeline_preview_shell(
+                body,
+                okilum_shell_kit::reader_timeline_ui::TimelineOverlayProps {
+                    title_age: format!("{} · {}", self.pane.current_title, age(version.created)),
+                    loading: t.loading,
+                    changes: t.changes,
+                    source_mode: t.source_mode,
+                    link_move: version.link_move,
+                    has_raw: version.raw.is_some(),
+                    can_show_changes: t.source.is_some() && t.current.is_some(),
+                },
+                okilum_shell_kit::reader_timeline_ui::TimelineOverlayCallbacks {
+                    on_restore: Rc::new(move |w, cx| {
+                        let _ = r1.update(cx, |r, cx| r.restore_timeline(w, cx));
+                    }),
+                    on_changes: Rc::new(move |w, cx| {
+                        let _ = r2.update(cx, |r, cx| r.show_timeline_changes(w, cx));
+                    }),
+                    on_toggle_source: Rc::new(move |w, cx| {
+                        let _ = r3.update(cx, |r, cx| r.toggle_timeline_source(w, cx));
+                    }),
+                    on_back: Rc::new(move |w, cx| {
+                        let _ = r4.update(cx, |r, cx| r.back_from_timeline(w, cx));
+                    }),
+                    on_save_copy: Rc::new(move |w, cx| {
+                        let _ = r5.update(cx, |r, cx| {
+                            let selected = r
+                                .active_timeline()
+                                .filter(|t| t.id == timeline_id)
+                                .and_then(|t| {
+                                    t.versions
+                                        .get(selected)
+                                        .map(|v| (v.clone(), t.root.clone()))
+                                });
+                            if let Some((version, root)) = selected {
+                                r.save_source_copy(version, root, w, cx);
+                            }
+                        });
+                    }),
+                    on_recover_move: Rc::new(move |w, cx| {
+                        let _ = r6.update(cx, |r, cx| r.recover_link_moves(w, cx));
+                    }),
+                },
+                cx,
+            ),
         )
     }
 }

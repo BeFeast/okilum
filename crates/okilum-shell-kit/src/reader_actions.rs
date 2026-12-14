@@ -1,0 +1,441 @@
+//! Shared `okilum::*` GPUI actions, key constants, and core Reader keybindings
+//! below the app crate (#3237, epic #3241). Action names remain `okilum::*` so
+//! user keymaps and the action inventory golden list are unchanged.
+use gpui::{App, KeyBinding, Window};
+
+#[cfg(target_os = "macos")]
+use crate::actions::HIDDEN_FILES_KEY_MAC;
+use crate::actions::{
+    Dismiss, DismissManagerModel, FindInNote, FormatCode, PdfZoomFit, PdfZoomIn, PdfZoomOut,
+    RepairCode, ToggleSoftWrap, ValidateCode, HIDDEN_FILES_KEYS, LIVE_PREVIEW_KEY,
+    TREE_COLLAPSE_SUBTREE_KEY, TREE_EXPAND_SUBTREE_KEY,
+};
+use crate::reader_ui_state;
+
+/// Key context of the reader window. Every binding below is scoped to it so
+/// the inputs keep their own (`Input`) bindings: gpui dispatches the deepest
+/// matching binding first, and an input that does not consume a key (Escape,
+/// Enter on a single-line input) propagates it up to these.
+pub const READER_CONTEXT: &str = "Reader";
+
+/// Something drawn inside the Reader in the last frame holds focus: its
+/// dispatch path runs through the Reader's context. Focus on a handle that
+/// was not drawn dispatches from the window root, outside the Reader, and
+/// so does a window with no focus.
+pub fn focus_drawn_in_reader(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains(READER_CONTEXT))
+}
+
+gpui::actions!(
+    okilum,
+    [
+        NewNote,
+        OpenDailyNote,
+        NewUntitled,
+        ShowRecentFiles,
+        CloseNote,
+        NewFolder,
+        RenameNote,
+        RenameTreeNote,
+        DeleteNote,
+        UndoTrash,
+        RedoTrash,
+        RecoverLinkMoves,
+        NoteSourceHistory,
+        HistoryVersionNext,
+        HistoryVersionPrevious,
+        RecoverUnsavedNotes,
+        ToggleSource,
+        OpenLivePreview,
+        ToggleTask,
+        SaveSource,
+        RevealFile,
+        CopyVaultPath,
+        QuickLookFile,
+        TreePreview,
+        ReaderScrollDown,
+        ReaderScrollUp,
+        ReaderPageDown,
+        ReaderPageUp,
+        QuickOpen,
+        FullTextSearch,
+        SwitchWindowMode,
+        RecentOlder,
+        RecentNewer,
+        PaletteNext,
+        PalettePrevious,
+        HistoryBack,
+        HistoryForward,
+        ListNext,
+        ListPrev,
+        ScrollTop,
+        ScrollBottom,
+        ToggleNotes,
+        ToggleSplit,
+        FocusOtherPane,
+        FocusLeftPane,
+        FocusRightPane,
+        ToggleBacklinks,
+        MaximizeNote,
+        ToggleProject,
+        ToggleHiddenFiles,
+        CopyFilePath,
+        CopyFileWikilink,
+        OpenFileDefault,
+        NewFromTemplate,
+        FeedUp,
+        FeedDown,
+        FeedLeft,
+        FeedRight,
+        FeedOpenRow,
+        FeedFocusField,
+        TreeDown,
+        TreeUp,
+        TreeRight,
+        TreeLeft,
+        TreeOpen,
+        TreeReturn,
+        TreeExpandSubtree,
+        TreeCollapseSubtree,
+        CollapseFolders,
+        FocusCurrentFolder,
+        ToggleLeftMode,
+        ToggleShortcutSheet,
+        ToggleNoteWidth,
+        ToggleFocusMode,
+        ToggleTypewriterMode,
+    ]
+);
+
+/// F8 / F9: focus and typewriter modes in the note editor (#1643), the keys
+/// Typora gives them. Free in every Reader context.
+pub const FOCUS_MODE_KEY: &str = "f8";
+pub const TYPEWRITER_MODE_KEY: &str = "f9";
+
+/// A default whose chord differs on Windows (Oleg, 2026-11-14). There Ctrl+Alt
+/// is AltGr, which types characters on many layouts, with or without Shift,
+/// and Alt+Shift switches the input language. Windows chords use neither:
+/// Ctrl+Shift+key. macOS and Linux keep `elsewhere`.
+pub const fn windows_key(elsewhere: &'static str, windows: &'static str) -> &'static str {
+    if cfg!(windows) {
+        windows
+    } else {
+        elsewhere
+    }
+}
+
+pub const COPY_WITH_FORMATTING_KEY: &str = windows_key("secondary-alt-c", "ctrl-shift-h");
+/// Copy as Jira (#3292): Ctrl+Shift+J / ⇧⌘J (Alt+J on Windows, where
+/// Ctrl+Shift+J validates code files in ReaderFileEdit and Ctrl+Alt /
+/// Alt+Shift are reserved).
+pub const COPY_AS_JIRA_KEY: &str = windows_key("secondary-shift-j", "alt-j");
+/// Paste as Markdown from Jira (#3292): Ctrl+Shift+K / ⇧⌘K (Alt+K on
+/// Windows, where Ctrl+Shift+K pastes titled links and Ctrl+Shift+I is
+/// gpui-component's inspector).
+pub const PASTE_FROM_JIRA_KEY: &str = windows_key("secondary-shift-k", "alt-k");
+pub const TOGGLE_PROJECT_KEY: &str = windows_key("secondary-alt-p", "ctrl-shift-p");
+pub const OPEN_BLOCK_EXTERNALLY_KEY: &str = windows_key("secondary-alt-e", "ctrl-shift-d");
+pub const PASTE_AS_TITLED_LINK_KEY: &str = windows_key("secondary-alt-v", "ctrl-shift-k");
+pub const MAXIMIZE_NOTE_KEY: &str = windows_key("secondary-alt-f", "ctrl-shift-enter");
+/// Not Ctrl+Shift+B on Windows: Microsoft Pinyin opens its emoji panel there.
+/// Y is free in every Okilum context and in the common Windows IMEs.
+/// The Notes sidebar (Oleg, 2026-11-17, #773): ⌘⇧\\ / Ctrl+Shift+\\, so that
+/// ⌘\\ / Ctrl+\\ is free for split view. macOS folds Shift into punctuation:
+/// Cmd+Shift+backslash arrives as cmd-|. Now / Tree, which used this chord,
+/// keeps its menu item and toolbar button without a default shortcut.
+pub const NOTES_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-|"
+} else {
+    "ctrl-shift-\\"
+};
+pub const BACKLINKS_KEY: &str = windows_key("ctrl-alt-\\", "ctrl-shift-y");
+pub const PARAGRAPH_KEY: &str = windows_key("secondary-alt-0", "ctrl-shift-t");
+pub const FORMAT_CODE_KEY: &str = windows_key("alt-shift-f", "ctrl-shift-g");
+pub const VALIDATE_CODE_KEY: &str = windows_key("alt-shift-v", "ctrl-shift-j");
+pub const REPAIR_CODE_KEY: &str = windows_key("alt-shift-r", "ctrl-shift-r");
+/// Show in Finder/folder/Explorer. Not Win+Alt+R on Windows: the Xbox Game
+/// Bar records the screen there and the key never reaches Okilum (#3110).
+/// Not Ctrl+Shift+S either: that is Save All in Windows apps (#3133), and
+/// Ctrl+Shift+E is Live Preview. U is free in every Okilum context.
+pub const REVEAL_FILE_KEY_WINDOWS: &str = "ctrl-shift-u";
+pub const REVEAL_FILE_KEY: &str = windows_key("alt-cmd-r", REVEAL_FILE_KEY_WINDOWS);
+
+/// ⌥⌘W / Ctrl+Alt+W (Ctrl+Shift+W on Windows): normal (reading width) or
+/// full note width. Free in every Reader context; W for width.
+pub const NOTE_WIDTH_KEY: &str = windows_key("secondary-alt-w", "ctrl-shift-w");
+
+/// Tree shortcuts (#410) work while the folder tree has focus. Arrow keys
+/// keep their modifiers on macOS, so these strings are what a Mac reports.
+const TREE_KEYS: &str = "ReaderTree && !Input";
+
+/// Toolbar and menu label: what the toggle switches to.
+pub fn note_width_label(cx: &App) -> &'static str {
+    if reader_ui_state::full_note_width(cx) {
+        "Normal note width"
+    } else {
+        "Full note width"
+    }
+}
+
+pub fn bind_code_format_keys(cx: &mut App) {
+    for context in ["ReaderFileEdit", "ReaderFileEdit > Input"] {
+        cx.bind_keys([
+            KeyBinding::new(FORMAT_CODE_KEY, FormatCode, Some(context)),
+            KeyBinding::new(VALIDATE_CODE_KEY, ValidateCode, Some(context)),
+            KeyBinding::new(REPAIR_CODE_KEY, RepairCode, Some(context)),
+        ]);
+    }
+    for context in ["ReaderCode", "ReaderCode > Input"] {
+        cx.bind_keys([KeyBinding::new(REPAIR_CODE_KEY, RepairCode, Some(context))]);
+    }
+}
+
+pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(NOTE_WIDTH_KEY, ToggleNoteWidth, Some(READER_CONTEXT)),
+        KeyBinding::new(NOTE_WIDTH_KEY, ToggleNoteWidth, Some("Reader > Input")),
+        KeyBinding::new(FOCUS_MODE_KEY, ToggleFocusMode, Some(READER_CONTEXT)),
+        KeyBinding::new(FOCUS_MODE_KEY, ToggleFocusMode, Some("Reader > Input")),
+        KeyBinding::new(
+            TYPEWRITER_MODE_KEY,
+            ToggleTypewriterMode,
+            Some(READER_CONTEXT),
+        ),
+        KeyBinding::new(
+            TYPEWRITER_MODE_KEY,
+            ToggleTypewriterMode,
+            Some("Reader > Input"),
+        ),
+    ]);
+    cx.bind_keys([
+        KeyBinding::new(TOGGLE_PROJECT_KEY, ToggleProject, Some(READER_CONTEXT)),
+        KeyBinding::new(REVEAL_FILE_KEY, RevealFile, Some(READER_CONTEXT)),
+        open_in_editor,
+        KeyBinding::new("alt-cmd-c", CopyVaultPath, Some(READER_CONTEXT)),
+        // Quick Look is a macOS service; elsewhere Space would only report that.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("space", QuickLookFile, Some("ReaderFile && !Input")),
+    ]);
+    // ⌘/Ctrl + and − arrive as `=`/`+` and `-` depending on layout and shift.
+    let pdf = Some("ReaderPdf");
+    cx.bind_keys([
+        KeyBinding::new("secondary-=", PdfZoomIn, pdf),
+        KeyBinding::new("secondary-+", PdfZoomIn, pdf),
+        KeyBinding::new("secondary-shift-=", PdfZoomIn, pdf),
+        KeyBinding::new("secondary--", PdfZoomOut, pdf),
+        KeyBinding::new("secondary-0", PdfZoomFit, pdf),
+    ]);
+
+    cx.bind_keys([
+        KeyBinding::new(
+            "down",
+            ReaderScrollDown,
+            Some("Reader > TextView && !Input && !ReaderTree"),
+        ),
+        KeyBinding::new(
+            "up",
+            ReaderScrollUp,
+            Some("Reader > TextView && !Input && !ReaderTree"),
+        ),
+        KeyBinding::new(
+            "pagedown",
+            ReaderPageDown,
+            Some("Reader > TextView && !Input && !ReaderTree"),
+        ),
+        KeyBinding::new(
+            "pageup",
+            ReaderPageUp,
+            Some("Reader > TextView && !Input && !ReaderTree"),
+        ),
+    ]);
+
+    cx.bind_keys([
+        KeyBinding::new("down", HistoryVersionNext, Some("ReaderHistory")),
+        KeyBinding::new("up", HistoryVersionPrevious, Some("ReaderHistory")),
+        KeyBinding::new("down", HistoryVersionNext, Some("ReaderHistory > Input")),
+        KeyBinding::new("up", HistoryVersionPrevious, Some("ReaderHistory > Input")),
+    ]);
+}
+
+/// Bind core Reader keys while preserving the exact GPUI binding precedence
+/// around editor-owned and viewer-owned bindings.
+pub fn bind_reader_main_keys(
+    open_rendered_block: KeyBinding,
+    editor_source_bindings: Vec<KeyBinding>,
+    code_find_non_macos: Vec<KeyBinding>,
+    code_find_macos: Vec<KeyBinding>,
+    code_key_context: &'static str,
+    cx: &mut App,
+) {
+    let ctx = Some(READER_CONTEXT);
+    // `j`/`k` are plain letters: with an input focused they must keep being
+    // text, so those two are disabled anywhere under an `Input` context.
+    let not_input = format!("{READER_CONTEXT} && !Input");
+    // Where macOS has both a `ctrl` alias and a `cmd` binding, the `cmd` one
+    // comes later: GPUI ranks later bindings higher, and menus, tooltips and
+    // the shortcut sheet (#647) all show the highest-ranked key.
+    let mut bindings = vec![
+        KeyBinding::new("ctrl-shift-f", FullTextSearch, ctx),
+        KeyBinding::new("ctrl-shift-f", FullTextSearch, Some("Reader > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", FullTextSearch, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", FullTextSearch, Some("Reader > Input")),
+        KeyBinding::new("ctrl-tab", RecentOlder, ctx),
+        KeyBinding::new("ctrl-shift-tab", RecentNewer, ctx),
+        KeyBinding::new("ctrl-tab", RecentOlder, Some("Reader > Input")),
+        KeyBinding::new("ctrl-shift-tab", RecentNewer, Some("Reader > Input")),
+        KeyBinding::new("secondary-/", ToggleShortcutSheet, ctx),
+        KeyBinding::new("secondary-/", ToggleShortcutSheet, Some("Reader > Input")),
+        KeyBinding::new("escape", Dismiss, Some("Reader > ShortcutSheet > Input")),
+        KeyBinding::new("down", PaletteNext, Some("Reader > QuickOpen > Input")),
+        KeyBinding::new("up", PalettePrevious, Some("Reader > QuickOpen > Input")),
+        KeyBinding::new("escape", Dismiss, Some("Reader > QuickOpen > Input")),
+        KeyBinding::new("escape", Dismiss, Some("ViewerFind > Input")),
+        KeyBinding::new("escape", Dismiss, Some("InlineCreate > Input")),
+        KeyBinding::new("escape", Dismiss, Some("LogSaving > Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("escape", Dismiss, Some("InlineRename > Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("f2", RenameTreeNote, Some("ReaderTree && !Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("f2", RenameNote, Some("Reader && !ReaderTree && !Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("f2", RenameNote, Some("ReaderSource > Input")),
+        // #1642: F2 next to a rendered Live Preview block opens its source;
+        // elsewhere it falls through to Rename above. Bound later, tried first.
+        open_rendered_block,
+        KeyBinding::new("secondary-n", NewNote, ctx),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("secondary-backspace", DeleteNote, Some("Reader && !Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("secondary-z", UndoTrash, Some("Reader && !Input")),
+        // Redo uses each platform's own Redo key, as the note editor does.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", RedoTrash, Some("Reader && !Input")),
+        #[cfg(any(target_os = "linux", windows))]
+        KeyBinding::new("ctrl-y", RedoTrash, Some("Reader && !Input")),
+        #[cfg(any(target_os = "linux", windows))]
+        KeyBinding::new("ctrl-shift-z", RedoTrash, Some("Reader && !Input")),
+        KeyBinding::new("secondary-w", CloseNote, ctx),
+        KeyBinding::new("secondary-w", CloseNote, Some("Reader > Input")),
+        KeyBinding::new("secondary-[", HistoryBack, ctx),
+        KeyBinding::new("secondary-]", HistoryForward, ctx),
+        KeyBinding::new("secondary-e", ToggleSource, ctx),
+        KeyBinding::new("secondary-s", SaveSource, ctx),
+        KeyBinding::new("secondary-e", ToggleSource, Some("Reader > Input")),
+        // #916: straight to Live Preview from Reader, Edit or Source.
+        KeyBinding::new(LIVE_PREVIEW_KEY, OpenLivePreview, ctx),
+        KeyBinding::new(LIVE_PREVIEW_KEY, OpenLivePreview, Some("Reader > Input")),
+        // Obsidian's «Toggle checkbox status» key (#1051).
+        KeyBinding::new("secondary-l", ToggleTask, Some("Reader > Input")),
+    ];
+    bindings.extend(editor_source_bindings);
+    bindings.push(KeyBinding::new(
+        "secondary-s",
+        SaveSource,
+        Some("Reader > Input"),
+    ));
+    #[cfg(not(target_os = "macos"))]
+    {
+        bindings.push(KeyBinding::new("ctrl-f", FindInNote, ctx));
+        // Reader commands outrank toolkit editing aliases only inside Reader inputs.
+        bindings.push(KeyBinding::new(
+            "ctrl-f",
+            FindInNote,
+            Some("Reader > Input"),
+        ));
+        bindings.extend(code_find_non_macos);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = code_find_non_macos;
+    bindings.extend([
+        KeyBinding::new("ctrl-k", QuickOpen, Some("Reader > Input")),
+        KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels > Input")),
+        KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels")),
+        KeyBinding::new("escape", Dismiss, ctx),
+        KeyBinding::new("ctrl-k", QuickOpen, ctx),
+    ]);
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-f", FindInNote, ctx));
+        bindings.push(KeyBinding::new("cmd-f", FindInNote, Some("Reader > Input")));
+        bindings.extend(code_find_macos);
+        bindings.push(KeyBinding::new("cmd-k", QuickOpen, ctx));
+        bindings.push(KeyBinding::new("cmd-k", QuickOpen, Some("Reader > Input")));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = code_find_macos;
+    bindings.extend([
+        KeyBinding::new("alt-left", HistoryBack, ctx),
+        KeyBinding::new("alt-right", HistoryForward, ctx),
+        KeyBinding::new("ctrl-down", ListNext, ctx),
+        KeyBinding::new("ctrl-up", ListPrev, ctx),
+        KeyBinding::new("j", ListNext, Some(&not_input)),
+        KeyBinding::new("k", ListPrev, Some(&not_input)),
+        KeyBinding::new("secondary-shift-l", FocusCurrentFolder, ctx),
+        KeyBinding::new(
+            "secondary-shift-l",
+            FocusCurrentFolder,
+            Some("Reader > Input"),
+        ),
+        // Split view (Oleg, 2026-11-17, #773); the Notes toggle moved to NOTES_KEY.
+        KeyBinding::new("secondary-\\", ToggleSplit, ctx),
+        KeyBinding::new("secondary-\\", ToggleSplit, Some("Reader > Input")),
+        KeyBinding::new("secondary-alt-left", FocusLeftPane, ctx),
+        KeyBinding::new("secondary-alt-right", FocusRightPane, ctx),
+        KeyBinding::new("secondary-alt-left", FocusLeftPane, Some("Reader > Input")),
+        KeyBinding::new(
+            "secondary-alt-right",
+            FocusRightPane,
+            Some("Reader > Input"),
+        ),
+        KeyBinding::new(NOTES_KEY, ToggleNotes, ctx),
+        // Layouts that report Shift+backslash as the bar itself.
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-|", ToggleNotes, ctx),
+        KeyBinding::new(BACKLINKS_KEY, ToggleBacklinks, ctx),
+        KeyBinding::new(MAXIMIZE_NOTE_KEY, MaximizeNote, ctx),
+        KeyBinding::new(MAXIMIZE_NOTE_KEY, MaximizeNote, Some("Reader > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-\\", ToggleBacklinks, ctx),
+        KeyBinding::new("up", FeedUp, Some("NowFeed && !Input")),
+        KeyBinding::new("down", FeedDown, Some("NowFeed && !Input")),
+        KeyBinding::new("left", FeedLeft, Some("NowFeed && !Input")),
+        KeyBinding::new("right", FeedRight, Some("NowFeed && !Input")),
+        KeyBinding::new("enter", FeedOpenRow, Some("NowFeed && !Input")),
+        KeyBinding::new("tab", FeedFocusField, Some("NowFeed && !Input")),
+        KeyBinding::new("down", TreeDown, Some("ReaderTree && !Input")),
+        KeyBinding::new("up", TreeUp, Some("ReaderTree && !Input")),
+        KeyBinding::new("right", TreeRight, Some("ReaderTree && !Input")),
+        KeyBinding::new("left", TreeLeft, Some("ReaderTree && !Input")),
+        #[cfg(not(any(unix, windows)))]
+        KeyBinding::new("enter", TreeOpen, Some("ReaderTree && !Input")),
+        #[cfg(any(unix, windows))]
+        KeyBinding::new("enter", TreeReturn, Some("ReaderTree && !Input")),
+        KeyBinding::new("space", TreePreview, Some("ReaderTree && !Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-down", TreeOpen, Some(TREE_KEYS)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-down", TreeOpen, Some(TREE_KEYS)),
+        KeyBinding::new(TREE_EXPAND_SUBTREE_KEY, TreeExpandSubtree, Some(TREE_KEYS)),
+        KeyBinding::new(
+            TREE_COLLAPSE_SUBTREE_KEY,
+            TreeCollapseSubtree,
+            Some(TREE_KEYS),
+        ),
+        KeyBinding::new(HIDDEN_FILES_KEYS[0], ToggleHiddenFiles, ctx),
+        KeyBinding::new(HIDDEN_FILES_KEYS[1], ToggleHiddenFiles, ctx),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(HIDDEN_FILES_KEY_MAC, ToggleHiddenFiles, ctx),
+        KeyBinding::new("ctrl-home", ScrollTop, ctx),
+        KeyBinding::new("ctrl-end", ScrollBottom, ctx),
+        // #998: VS Code's ⌥Z / Alt+Z, only in code views and code editors:
+        // elsewhere ⌥Z types a character (Ω, ż).
+        KeyBinding::new("alt-z", ToggleSoftWrap, Some(code_key_context)),
+    ]);
+    cx.bind_keys(bindings);
+}

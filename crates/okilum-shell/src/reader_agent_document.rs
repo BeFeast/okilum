@@ -330,102 +330,90 @@ impl Reader {
         let current = self.agent_document.as_ref()?;
         let token = current.token.clone();
         let expanded = current.expand_all;
-        let mut panel = v_flex()
-            .id("agent-document-context")
-            .debug_selector(|| "agent-document-context".into())
-            .w_full()
-            .max_h(px(160.))
-            .overflow_y_scroll()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .px_3()
-            .py_1()
-            .gap_1()
-            .child(
-                h_flex().gap_2().child("Agent file").child(
-                    Button::new("agent-expand-imports")
-                        .ghost()
-                        .small()
-                        .label(if expanded {
-                            "Collapse imports"
-                        } else {
-                            "Expand imports"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.sync_agent_document(cx);
-                            let Some(current) = &mut this.agent_document else {
-                                return;
-                            };
-                            if !Arc::ptr_eq(&current.token, &token) {
-                                return;
-                            }
-                            current.expand_all = !expanded;
-                            current.expanded_lines.clear();
-                            current.imports.set_expanded(!expanded);
-                            this.prepare_agent_document(cx);
-                            cx.notify();
-                        })),
-                ),
-            );
-        if let Some(notice) = &current.notice {
-            panel = panel.child(notice.clone());
-        }
-        for (index, link) in current.imports.links().iter().enumerate() {
-            let label = match &link.destination {
-                Ok(path) => format!("@{} → {}", link.import.target, path.display()),
-                Err(error) => format!("@{} — {error:?}", link.import.target),
-            };
-            let token = current.token.clone();
-            let captured_link = link.clone();
-            panel = panel.child(
-                Button::new(("agent-import-open", index))
-                    .ghost()
-                    .small()
-                    .label(label)
-                    .disabled(link.destination.is_err())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_agent_import(token.clone(), captured_link.clone(), window, cx);
-                    })),
-            );
-        }
-        for (index, (line, hint)) in current.imports.ignored().into_iter().enumerate() {
-            panel = panel.child(
-                div()
-                    .id(("agent-import-ignored", index))
-                    .debug_selector(move || format!("agent-import-ignored-{index}"))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("Line {line} · {hint}")),
-            );
-        }
-        if let Some(error) = &current.language_error {
-            panel = panel.child(error.clone());
-        }
-        if let Some(published) = self
+        let links = current
+            .imports
+            .links()
+            .iter()
+            .map(
+                |link| okilum_shell_text::reader_document_decorations_ui::AgentImportLinkItem {
+                    label: match &link.destination {
+                        Ok(path) => format!("@{} → {}", link.import.target, path.display()),
+                        Err(error) => format!("@{} — {error:?}", link.import.target),
+                    },
+                    disabled: link.destination.is_err(),
+                },
+            )
+            .collect();
+        let (language_status, diagnostics) = match self
             .agent_language
             .as_ref()
             .and_then(|controller| controller.published())
         {
-            panel = panel.child(reader_agent_language::status_text(&published.report));
-            for (index, diagnostic) in published.report.diagnostics.iter().enumerate() {
-                let Some(text) = published.snapshot.source.get(diagnostic.range.clone()) else {
-                    continue;
-                };
-                let hover = diagnostic.replacement.clone();
-                panel = panel.child(
-                    div()
-                        .id(("agent-language-diagnostic", index))
-                        .child(format!(
-                            "Line {} · {:?} · {}",
-                            diagnostic.line, diagnostic.bucket, text
-                        ))
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(hover.clone()).build(window, cx)
-                        }),
-                );
-            }
-        } else if current.language_error.is_none() {
-            panel = panel.child("Checking language…");
-        }
-        Some(panel.into_any_element())
+            Some(published) => (
+                Some(reader_agent_language::status_text(&published.report)),
+                published
+                    .report
+                    .diagnostics
+                    .iter()
+                    .filter_map(|diagnostic| {
+                        let text = published.snapshot.source.get(diagnostic.range.clone())?;
+                        Some(
+                            okilum_shell_text::reader_document_decorations_ui::AgentLanguageDiagnosticItem {
+                                line: diagnostic.line,
+                                bucket: format!("{:?}", diagnostic.bucket),
+                                text: text.to_owned(),
+                                replacement: diagnostic.replacement.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            None => (None, Vec::new()),
+        };
+        let toggle_reader = cx.entity().downgrade();
+        let open_reader = toggle_reader.clone();
+        let open_token = token.clone();
+        Some(
+            okilum_shell_text::reader_document_decorations_ui::render_agent_document_panel(
+                okilum_shell_text::reader_document_decorations_ui::AgentDocumentPanelProps {
+                    expanded,
+                    notice: current.notice.clone(),
+                    links,
+                    ignored: current.imports.ignored(),
+                    language_error: current.language_error.clone(),
+                    language_status,
+                    diagnostics,
+                },
+                Rc::new(move |cx| {
+                    let _ = toggle_reader.update(cx, |this, cx| {
+                        this.sync_agent_document(cx);
+                        let Some(current) = &mut this.agent_document else {
+                            return;
+                        };
+                        if !Arc::ptr_eq(&current.token, &token) {
+                            return;
+                        }
+                        current.expand_all = !expanded;
+                        current.expanded_lines.clear();
+                        current.imports.set_expanded(!expanded);
+                        this.prepare_agent_document(cx);
+                        cx.notify();
+                    });
+                }),
+                Rc::new(move |index, window, cx| {
+                    let _ = open_reader.update(cx, |this, cx| {
+                        let link = this
+                            .agent_document
+                            .as_ref()
+                            .filter(|doc| Arc::ptr_eq(&doc.token, &open_token))
+                            .and_then(|doc| doc.imports.links().get(index).cloned());
+                        if let Some(link) = link {
+                            this.open_agent_import(open_token.clone(), link, window, cx);
+                        }
+                    });
+                }),
+                cx,
+            ),
+        )
     }
 }

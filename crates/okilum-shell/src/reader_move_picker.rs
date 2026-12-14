@@ -4,8 +4,8 @@ use gpui_component::WindowExt;
 use okilum_core::vault::EntryKind;
 use okilum_shell_text::reader_move::{move_error, valid_destination};
 pub(super) use okilum_shell_text::reader_move_picker::{
-    bind_keys, CloseFolderPicker, FolderAccept, FolderNext, FolderPicker, FolderPickerHost,
-    FolderPrevious, MoveToFolder, Purpose, TreeDrag,
+    bind_keys, draggable, CloseFolderPicker, FolderAccept, FolderNext, FolderPicker,
+    FolderPickerHost, FolderPrevious, MoveToFolder, Purpose,
 };
 use std::rc::Rc;
 
@@ -75,50 +75,27 @@ pub(super) fn drop_target(
     root: PathBuf,
     folder: String,
 ) -> Stateful<Div> {
-    let allowed_root = root.clone();
-    let allowed_folder = folder.clone();
-    let highlight_root = root;
-    let highlight_folder = folder.clone();
-    row.can_drop(move |item, _, _| {
-        item.downcast_ref::<TreeDrag>().is_some_and(|drag| {
-            drag.root == allowed_root && valid_destination(&drag.from, &allowed_folder)
-        })
-    })
-    .drag_over::<TreeDrag>(move |style, drag, _, cx| {
-        if drag.root == highlight_root && valid_destination(&drag.from, &highlight_folder) {
-            style
-                .bg(brand::palette(cx).selected)
-                .border_1()
-                .border_color(brand::palette(cx).focus)
-        } else {
-            style
-        }
-    })
-    .on_drop(move |drag: &TreeDrag, window, cx| {
-        let _ = reader.update(cx, |r, cx| {
-            if let Err(error) = r.move_to_folder(&drag.root, &drag.from, &folder, None, window, cx)
-            {
-                r.trace_file_operation(
-                    "move",
-                    "failed",
-                    &drag.from,
-                    Some(&format!("{error:#}")),
-                    cx,
-                );
-                reader_toast::error(move_error(&error), window, cx);
-            }
-        });
-    })
-}
-pub(super) fn draggable(
-    row: Stateful<Div>,
-    root: PathBuf,
-    from: String,
-    label: String,
-) -> Stateful<Div> {
-    row.on_drag(TreeDrag { root, from, label }, |drag, _, _, cx| {
-        cx.new(|_| drag.clone())
-    })
+    okilum_shell_text::reader_move_picker::drop_target(
+        row,
+        root,
+        folder,
+        Rc::new(move |drag, folder, window, cx| {
+            let _ = reader.update(cx, |r, cx| {
+                if let Err(error) =
+                    r.move_to_folder(&drag.root, &drag.from, folder, None, window, cx)
+                {
+                    r.trace_file_operation(
+                        "move",
+                        "failed",
+                        &drag.from,
+                        Some(&format!("{error:#}")),
+                        cx,
+                    );
+                    reader_toast::error(move_error(&error), window, cx);
+                }
+            });
+        }),
+    )
 }
 
 #[derive(Default)]

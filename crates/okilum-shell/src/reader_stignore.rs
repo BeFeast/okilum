@@ -167,104 +167,19 @@ pub(super) fn settings_row(reader: &Entity<Reader>, cx: &App) -> Option<AnyEleme
     if *root != this.vault_root || this.single_file {
         return None;
     }
-    let p = brand::palette(cx);
-    let declined = this.sidebar.stignore_declined;
-    let busy = this.stignore_busy;
-    let (help, can_add): (String, bool) = match status {
-        Status::NotSyncthing => return None,
-        Status::Covered => (
-            "Syncthing ignores Okilum's index and temporary files in this vault.".into(),
-            false,
-        ),
-        Status::Missing(missing) => (
-            format!(
-                "This vault is a Syncthing folder and its .stignore does not list {}. \
-                 Syncthing would share them with your other devices. Adding appends one block; \
-                 the rest of the file is not touched.",
-                missing.join(" and ")
-            ),
-            true,
-        ),
-        Status::Include => (
-            format!(
-                "This vault's .stignore includes other files, which Okilum does not read. Add {} \
-                 to your ignore file by hand.",
-                syncthing_ignore::PATTERNS.join(" and ")
-            ),
-            false,
-        ),
-        Status::Unreadable(error) => (format!("Could not check .stignore: {error}"), false),
-    };
     let weak = reader.downgrade();
     let again = weak.clone();
-    Some(
-        v_flex()
-            .id("settings-stignore")
-            .debug_selector(|| "settings-stignore".into())
-            .w_full()
-            .gap_1()
-            .py_2()
-            .child(
-                h_flex()
-                    .w_full()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child("Syncthing")
-                            .child(
-                                div()
-                                    .debug_selector(|| "settings-stignore-help".into())
-                                    .text_sm()
-                                    .text_color(p.text_muted)
-                                    .child(help),
-                            ),
-                    )
-                    .when(can_add, |row| {
-                        row.child(
-                            div().flex_none().child(
-                                Button::new("settings-stignore-add")
-                                    .debug_selector(|| "settings-stignore-add".into())
-                                    .small()
-                                    .label("Add to .stignore")
-                                    .disabled(busy)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.add_stignore_block(window, cx)
-                                        });
-                                    }),
-                            ),
-                        )
-                    }),
-            )
-            .when(can_add && declined, |column| {
-                column.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.text_muted)
-                                .child("Not offered when this vault opens."),
-                        )
-                        .child(
-                            Button::new("settings-stignore-ask")
-                                .debug_selector(|| "settings-stignore-ask".into())
-                                .small()
-                                .ghost()
-                                .label("Offer again")
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        again.update(cx, |this, cx| this.undo_decline_stignore(cx));
-                                }),
-                        ),
-                )
-            })
-            .into_any_element(),
+    okilum_shell_kit::reader_stignore_ui::render_settings_row(
+        status,
+        this.sidebar.stignore_declined,
+        this.stignore_busy,
+        Rc::new(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.add_stignore_block(window, cx));
+        }),
+        Rc::new(move |cx| {
+            let _ = again.update(cx, |this, cx| this.undo_decline_stignore(cx));
+        }),
+        cx,
     )
 }
 

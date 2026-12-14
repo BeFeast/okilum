@@ -16,6 +16,9 @@ pub mod app_footprint_purge;
 // #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.
 pub mod reader_untitled;
 
+// #3473: GNOME custom keybinding management for the New draft global shortcut.
+#[cfg(target_os = "linux")]
+pub mod draft_shortcut_gnome;
 // #3473: the Hyprland New draft binding in the user's compositor config.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_hyprland;
@@ -54,6 +57,7 @@ pub mod reader_confirm;
 pub mod reader_feedback;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;
+pub mod reader_instance;
 pub mod reader_keymap;
 pub mod reader_keymap_panel;
 pub mod reader_owned_windows;
@@ -68,6 +72,7 @@ pub mod reader_trash_fs;
 pub mod reader_trash_fs;
 pub mod reader_trash_messages;
 pub mod reader_welcome;
+pub mod running_clock;
 pub mod shortcut_toast;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
 pub mod t3_sign_in_cli;

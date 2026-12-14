@@ -14,27 +14,11 @@
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::text::{LinkSecondaryPress, TextSecondaryPress};
+#[cfg(test)]
 use okilum_core::deep_link::Position;
-
-/// What a right press in the Reader landed on.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ReadPress {
-    position: Point<Pixels>,
-    generation: u64,
-    target: PressTarget,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum PressTarget {
-    /// The code of a fenced or indented block, as its Copy button copies it.
-    Code(SharedString),
-    Link {
-        url: SharedString,
-        text: SharedString,
-    },
-    /// Displayed text outside a link, and the press offset in it (#724).
-    Text { text: SharedString, offset: usize },
-}
+#[cfg(test)]
+use okilum_shell_text::reader_context_menu_core::link_address;
+pub(crate) use okilum_shell_text::reader_context_menu_core::{LinkTarget, PressTarget, ReadPress};
 
 /// Record right presses on links and code blocks in a Read-mode TextView.
 /// Live Preview is left alone; presses always propagate.
@@ -116,50 +100,33 @@ pub(super) fn menu(
 
 impl Reader {
     fn record_press(&mut self, position: Point<Pixels>, target: PressTarget) {
-        self.read_press = Some(ReadPress {
+        self.read_press = Some(ReadPress::new(
             position,
-            generation: self.pane.navigation.preparation_generation,
+            self.pane.navigation.preparation_generation,
             target,
-        });
+        ));
     }
 
     /// The code block pressed at `position` in this document.
     fn pressed_code(&self, position: Point<Pixels>) -> Option<SharedString> {
-        let press = self.read_press.as_ref().filter(|press| {
-            press.position == position
-                && press.generation == self.pane.navigation.preparation_generation
-        })?;
-        match &press.target {
-            PressTarget::Code(code) => Some(code.clone()),
-            PressTarget::Link { .. } | PressTarget::Text { .. } => None,
-        }
+        self.read_press
+            .as_ref()?
+            .code_at(position, self.pane.navigation.preparation_generation)
     }
 
     /// The displayed text pressed at `position` in this document and the
     /// press offset in it, for a date under the pointer (#724).
     pub(crate) fn pressed_text(&self, position: Point<Pixels>) -> Option<(SharedString, usize)> {
-        let press = self.read_press.as_ref().filter(|press| {
-            press.position == position
-                && press.generation == self.pane.navigation.preparation_generation
-        })?;
-        match &press.target {
-            PressTarget::Text { text, offset } => Some((text.clone(), *offset)),
-            _ => None,
-        }
+        self.read_press
+            .as_ref()?
+            .text_at(position, self.pane.navigation.preparation_generation)
     }
 
     /// The visible text of the link `url` pressed last in this document.
     pub(crate) fn pressed_link_text(&self, url: &str) -> Option<SharedString> {
-        let press = self
-            .read_press
-            .as_ref()
-            .filter(|press| press.generation == self.pane.navigation.preparation_generation)?;
-        match &press.target {
-            PressTarget::Link { url: pressed, text } if pressed.as_ref() == url => {
-                Some(text.clone())
-            }
-            _ => None,
-        }
+        self.read_press
+            .as_ref()?
+            .link_text(url, self.pane.navigation.preparation_generation)
     }
 
     /// What a link points at, for «Copy link address»: a web address as
@@ -168,88 +135,32 @@ impl Reader {
     /// the link does not resolve to one place. Building the menu only decides
     /// this; the `okilum:` link itself is made by the Copy (#1414).
     pub(crate) fn link_address(&self, url: &str) -> Option<LinkTarget> {
-        use okilum_core::document_links::prepared::LinkStatus;
-        let state = self.pane.prepared_links.get(url);
-        if state.is_some_and(|state| {
-            !matches!(state.status, LinkStatus::Resolved | LinkStatus::External)
-        }) {
-            return None;
-        }
-        let action = state
-            .and_then(|state| state.action_url.as_deref())
-            .unwrap_or(url);
-        link_address(&self.pane.current_rel, action)
+        okilum_shell_text::reader_context_menu_core::resolve_link_address(
+            self.pane.prepared_links.get(url),
+            &self.pane.current_rel,
+            url,
+        )
     }
 }
 
-/// Where «Copy link address» points.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LinkTarget {
-    /// A web address, copied as written.
-    Web(String),
-    /// A document of this window; [`reader_files::copy_link`] writes it.
-    Document { rel: String, position: Position },
-}
-
-impl LinkTarget {
-    /// Copy it: called from the menu item's click, never while building.
-    pub(crate) fn copy(
-        &self,
-        root: &Path,
-        scope: reader_files::LinkScope,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        match self {
-            Self::Web(address) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
-                reader_toast::transient("Link copied", window, cx);
-            }
-            Self::Document { rel, position } => {
-                reader_files::copy_link_to_clipboard(root, rel, scope, position, window, cx)
-            }
+/// Copy a [`LinkTarget`] to the clipboard: called from the menu item's click,
+/// never while building.
+pub(crate) fn copy_link_target(
+    target: &LinkTarget,
+    root: &Path,
+    scope: reader_files::LinkScope,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match target {
+        LinkTarget::Web(address) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(address.clone()));
+            reader_toast::transient("Link copied", window, cx);
+        }
+        LinkTarget::Document { rel, position } => {
+            reader_files::copy_link_to_clipboard(root, rel, scope, position, window, cx)
         }
     }
-}
-
-/// [`Reader::link_address`] for a link's action URL.
-pub(crate) fn link_address(current: &str, action: &str) -> Option<LinkTarget> {
-    if let Some(rest) = action.strip_prefix(WIKI_SCHEME) {
-        let (rel, fragment) = split_open_url(rest);
-        let rel = if rel.is_empty() {
-            current.to_owned()
-        } else {
-            rel
-        };
-        if rel.is_empty() {
-            return None;
-        }
-        let position = match fragment {
-            Some(fragment) => match fragment.strip_prefix('^') {
-                Some(block) => Position {
-                    block: Some(block.to_owned()),
-                    ..Default::default()
-                },
-                None => Position {
-                    heading: Some(fragment),
-                    ..Default::default()
-                },
-            },
-            None => Position::default(),
-        };
-        return Some(LinkTarget::Document { rel, position });
-    }
-    if let Some(rest) = action.strip_prefix("okilum://attachment/") {
-        let rel = okilum_core::document_links::decode(rest);
-        return Some(LinkTarget::Document {
-            rel,
-            position: Position::default(),
-        });
-    }
-    if action.starts_with("okilum://") {
-        return None;
-    }
-    prepared_links::external_tooltip(action).map(|_| LinkTarget::Web(action.to_owned()))
 }
 
 #[cfg(test)]

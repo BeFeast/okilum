@@ -372,7 +372,13 @@ impl Reader {
                     .disabled(address.is_none())
                     .on_click(move |_, window, cx| {
                         if let Some(address) = &address {
-                            address.copy(&address_root, scope, window, cx);
+                            reader_context_menu::copy_link_target(
+                                address,
+                                &address_root,
+                                scope,
+                                window,
+                                cx,
+                            );
                         }
                     }),
             );
