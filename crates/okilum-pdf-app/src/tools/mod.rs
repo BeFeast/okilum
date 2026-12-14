@@ -258,7 +258,12 @@ impl std::fmt::Display for ToolError {
                 "Cannot compress a signed PDF because rewriting it would invalidate its signature.",
             ),
             Self::Compress(okilum_pdf::ops::compress::CompressError::HasRevisionHistory) => {
-                f.write_str("This PDF has revision history (incremental updates); not compressed.")
+                f.write_str("This PDF has revision history; not compressed.")
+            }
+            Self::Compress(okilum_pdf::ops::compress::CompressError::UnsupportedXref) => {
+                f.write_str(
+                    "This PDF uses cross-reference streams or multiple xref sections; not compressed.",
+                )
             }
             Self::Compress(okilum_pdf::ops::compress::CompressError::DamagedStructure(reason)) => {
                 write!(

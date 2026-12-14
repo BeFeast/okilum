@@ -18,10 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum input PDF size accepted for in-memory lossless compression (64 MiB).
 ///
-/// With sequential drops (`lopdf_doc` dropped before PDFium source open, and
-/// PDFium source dropped before `write_output`), worst-case peak memory during
-/// verification stays bounded around ~350 MiB for a 64 MiB input rather than
-/// growing into multi-GiB on ~512 MiB files.
+/// Intermediate representations (`lopdf::Document`, source `PdfDocument`) are
+/// dropped sequentially before staging and readback verification. Peak memory
+/// usage is not measured; this cap bounds accepted inputs before reading.
 pub const MAX_COMPRESS_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -30,6 +29,7 @@ pub enum CompressError {
     Encrypted,
     Signed,
     HasRevisionHistory,
+    UnsupportedXref,
     DamagedStructure(String),
     TooLarge { bytes: u64, max_bytes: u64 },
     Open(OpenError),
@@ -48,9 +48,10 @@ impl std::fmt::Display for CompressError {
             Self::Signed => f.write_str(
                 "cannot compress a signed PDF because rewriting it would invalidate its signature",
             ),
-            Self::HasRevisionHistory => {
-                f.write_str("PDF has revision history (incremental updates); not compressed")
-            }
+            Self::HasRevisionHistory => f.write_str("has revision history; not compressed"),
+            Self::UnsupportedXref => f.write_str(
+                "uses cross-reference streams or multiple xref sections; not compressed",
+            ),
             Self::DamagedStructure(reason) => {
                 write!(f, "PDF has damaged structure ({reason}); not compressed")
             }
@@ -138,10 +139,9 @@ fn save_compressed_copy_with_limit(
         return Err(CompressError::Cancelled);
     }
 
-    // 2. Refuse incremental updates (multiple %%EOF markers) before parsing.
-    if count_eof_markers(bytes) > 1 {
-        return Err(CompressError::HasRevisionHistory);
-    }
+    // 2. Fail-safe raw-byte pre-scan before calling lopdf: only accept simple,
+    //    single-revision PDFs with a classic xref table.
+    validate_raw_single_classic_xref(bytes)?;
 
     // 3. Parse with lopdf, verify xref integrity, and refuse encrypted/incremental/damaged PDFs.
     let (proposed, graph_baseline) = {
@@ -353,24 +353,173 @@ fn save_compressed_copy_with_limit(
     })
 }
 
-/// Count `%%EOF` lines in raw PDF bytes (a PDF with incremental updates has > 1).
-fn count_eof_markers(bytes: &[u8]) -> usize {
+/// Fail-safe raw-byte pre-scan before calling `lopdf`: refuse revision history
+/// (`/Prev` in any trailer dictionary or > 1 `%%EOF`), hybrid `/XRefStm`,
+/// cross-reference streams (`/Type /XRef`), and multiple `startxref`/`xref`
+/// sections so only simple, single-revision classic-xref PDFs are compressed.
+fn validate_raw_single_classic_xref(bytes: &[u8]) -> Result<(), CompressError> {
+    if raw_trailer_has_prev(bytes) || count_eof_markers(bytes) > 1 {
+        return Err(CompressError::HasRevisionHistory);
+    }
+    if contains_pdf_name(bytes, b"/XRefStm") || contains_type_xref(bytes) {
+        return Err(CompressError::UnsupportedXref);
+    }
+    let startxref_count = count_keyword_lines(bytes, b"startxref");
+    if startxref_count == 0 {
+        return Err(CompressError::DamagedStructure(
+            "missing or unreadable startxref".into(),
+        ));
+    }
+    if startxref_count > 1 || count_keyword_lines(bytes, b"xref") > 1 {
+        return Err(CompressError::UnsupportedXref);
+    }
+    Ok(())
+}
+
+/// Count standalone keyword lines (e.g. `%%EOF`, `startxref`, `xref`).
+fn count_keyword_lines(bytes: &[u8], keyword: &[u8]) -> usize {
     bytes
         .split(|&b| b == b'\n' || b == b'\r')
-        .filter(|line| trim_pdf_ws(line) == b"%%EOF")
+        .filter(|line| trim_pdf_ws(line) == keyword)
         .count()
+}
+
+/// Count `%%EOF` lines in raw PDF bytes (a PDF with incremental updates has > 1).
+fn count_eof_markers(bytes: &[u8]) -> usize {
+    count_keyword_lines(bytes, b"%%EOF")
+}
+
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c)
+}
+
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn is_pdf_boundary(b: u8) -> bool {
+    is_pdf_ws(b) || is_pdf_delimiter(b)
+}
+
+fn contains_pdf_name(bytes: &[u8], name: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(offset) = bytes[pos..]
+        .windows(name.len())
+        .position(|window| window == name)
+    {
+        let start = pos + offset;
+        let end = start + name.len();
+        let after_ok = bytes.get(end).is_none_or(|&b| is_pdf_boundary(b));
+        if after_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn contains_type_xref(bytes: &[u8]) -> bool {
+    let type_name = b"/Type";
+    let xref_name = b"/XRef";
+    let mut pos = 0;
+    while let Some(offset) = bytes[pos..]
+        .windows(type_name.len())
+        .position(|window| window == type_name)
+    {
+        let start = pos + offset;
+        let rest = skip_pdf_ws(&bytes[start + type_name.len()..]);
+        if rest.starts_with(xref_name)
+            && rest
+                .get(xref_name.len())
+                .is_none_or(|&b| is_pdf_boundary(b))
+        {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Inspect every `trailer << ... >>` dictionary in raw source bytes and return
+/// true if any contains a `/Prev` entry (even if an earlier `%%EOF` is missing
+/// or `lopdf` would consume `/Prev` during parsing).
+fn raw_trailer_has_prev(bytes: &[u8]) -> bool {
+    let needle = b"trailer";
+    let mut pos = 0;
+    while let Some(offset) = bytes[pos..]
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        let start = pos + offset;
+        let before_ok = start == 0 || is_pdf_boundary(bytes[start - 1]);
+        let after_keyword = start + needle.len();
+        let after_ok = bytes
+            .get(after_keyword)
+            .is_some_and(|&b| is_pdf_ws(b) || b == b'<');
+        if before_ok && after_ok {
+            let mut i = after_keyword;
+            while i < bytes.len() && is_pdf_ws(bytes[i]) {
+                i += 1;
+            }
+            if bytes.get(i..i + 2) == Some(b"<<") {
+                let dict_start = i;
+                let mut depth = 0usize;
+                let mut in_string = 0usize;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_string > 0 {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'(' {
+                            in_string += 1;
+                        } else if b == b')' {
+                            in_string -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'(' {
+                        in_string = 1;
+                        i += 1;
+                    } else if bytes.get(i..i + 2) == Some(b"<<") {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i..i + 2) == Some(b">>") {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if contains_pdf_name(&bytes[dict_start..i], b"/Prev") {
+                    return true;
+                }
+            }
+        }
+        pos = start + 1;
+    }
+    false
 }
 
 fn trim_pdf_ws(mut slice: &[u8]) -> &[u8] {
     while let Some(&first) = slice.first() {
-        if matches!(first, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c) {
+        if is_pdf_ws(first) {
             slice = &slice[1..];
         } else {
             break;
         }
     }
     while let Some(&last) = slice.last() {
-        if matches!(last, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0c) {
+        if is_pdf_ws(last) {
             slice = &slice[..slice.len() - 1];
         } else {
             break;
@@ -379,19 +528,23 @@ fn trim_pdf_ws(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
-/// Verify that the source PDF's `startxref` and every non-free xref entry point
-/// to valid, loaded indirect objects so a damaged xref cannot silently drop
-/// attachments or other objects.
+/// Verify that the source PDF uses a single classic `xref` table and every
+/// non-free entry points to a valid, loaded indirect object so a damaged xref
+/// cannot silently drop attachments or other objects.
 fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError> {
+    if !matches!(
+        doc.reference_table.cross_reference_type,
+        lopdf::xref::XrefType::CrossReferenceTable
+    ) {
+        return Err(CompressError::UnsupportedXref);
+    }
     let xref_offset = parse_last_startxref(bytes)
         .ok_or_else(|| CompressError::DamagedStructure("missing or unreadable startxref".into()))?;
     let at_xref = skip_pdf_ws(bytes.get(xref_offset..).ok_or_else(|| {
         CompressError::DamagedStructure("startxref points past end of file".into())
     })?);
-    if !at_xref.starts_with(b"xref") && !starts_with_any_obj_header(at_xref) {
-        return Err(CompressError::DamagedStructure(
-            "startxref does not point to an xref table or xref stream".into(),
-        ));
+    if !at_xref.starts_with(b"xref") {
+        return Err(CompressError::UnsupportedXref);
     }
 
     for (&obj_num, entry) in &doc.reference_table.entries {
@@ -417,12 +570,7 @@ fn verify_source_xref(bytes: &[u8], doc: &Document) -> Result<(), CompressError>
                 }
             }
             XrefEntry::Compressed { .. } => {
-                let id = (obj_num, 0);
-                if !doc.objects.contains_key(&id) {
-                    return Err(CompressError::DamagedStructure(format!(
-                        "compressed object {obj_num} 0 listed in xref failed to load"
-                    )));
-                }
+                return Err(CompressError::UnsupportedXref);
             }
         }
     }
@@ -452,20 +600,6 @@ fn parse_last_startxref(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     std::str::from_utf8(&rest[..digits_len]).ok()?.parse().ok()
-}
-
-fn starts_with_any_obj_header(slice: &[u8]) -> bool {
-    let n1 = slice.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n1 == 0 {
-        return false;
-    }
-    let after1 = skip_pdf_ws(&slice[n1..]);
-    let n2 = after1.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n2 == 0 {
-        return false;
-    }
-    let after2 = skip_pdf_ws(&after1[n2..]);
-    after2.starts_with(b"obj")
 }
 
 fn starts_with_obj_header(slice: &[u8], obj_num: u32, generation: u16) -> bool {
@@ -563,8 +697,27 @@ enum ObjectDigest {
 }
 
 struct ObjectGraphBaseline {
+    trailer_hash: [u8; 32],
     reachable: BTreeSet<ObjectId>,
     objects: BTreeMap<ObjectId, ObjectDigest>,
+}
+
+fn hash_semantic_trailer(trailer: &Dictionary) -> [u8; 32] {
+    let mut buf = Vec::new();
+    buf.push(b'T');
+    let mut entries: Vec<(&[u8], &Object)> = trailer
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_slice(), b"Size" | b"Prev" | b"XRefStm"))
+        .map(|(k, v)| (k.as_slice(), v))
+        .collect();
+    entries.sort_by_key(|(a, _)| *a);
+    buf.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+    for (key, value) in entries {
+        buf.extend_from_slice(&(key.len() as u64).to_be_bytes());
+        buf.extend_from_slice(key);
+        encode_object(value, &mut buf);
+    }
+    sha256_bytes(&buf)
 }
 
 fn is_xref_or_objstm(object: &Object) -> bool {
@@ -607,13 +760,20 @@ fn build_object_graph_baseline(
         };
         objects.insert(id, digest);
     }
-    ObjectGraphBaseline { reachable, objects }
+    ObjectGraphBaseline {
+        trailer_hash: hash_semantic_trailer(&doc.trailer),
+        reachable,
+        objects,
+    }
 }
 
 fn verify_object_graph_baseline(
     reopened: &Document,
     baseline: &ObjectGraphBaseline,
 ) -> Result<(), String> {
+    if hash_semantic_trailer(&reopened.trailer) != baseline.trailer_hash {
+        return Err("trailer entries changed after compression".into());
+    }
     let reopened_reachable = collect_reachable_objects(reopened)
         .map_err(|error| format!("reopened PDF object graph is incomplete: {error}"))?;
     if reopened_reachable != baseline.reachable {
@@ -864,7 +1024,8 @@ mod tests {
     }
 
     fn build_two_page_pdf(compress_streams: bool, with_outline: bool) -> Vec<u8> {
-        let mut doc = Document::with_version("1.5");
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
         let pages_id = doc.new_object_id();
         let font_id = doc.add_object(dictionary! {
             "Type" => "Font",
@@ -1037,14 +1198,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().canonicalize().unwrap();
         let source = parent.join("DamagedXref.pdf");
-        let (v15_bytes, ef_id) =
+        let (mut original, ef_id) =
             attach_embedded_file(&build_two_page_pdf(false, false), b"attachment-body");
-        // Save as PDF 1.4 so lopdf emits an ASCII xref table whose attachment offset we can corrupt.
-        let mut doc14 = Document::load_mem(&v15_bytes).unwrap();
-        doc14.version = "1.4".to_string();
-        doc14.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
-        let mut original = Vec::new();
-        doc14.save_to(&mut original).unwrap();
 
         // Corrupt the xref table offset of the embedded-file object so lopdf's lenient
         // loader skips that object instead of loading it.
@@ -1068,6 +1223,42 @@ mod tests {
         assert!(
             matches!(err, CompressError::DamagedStructure(_)),
             "expected DamagedStructure, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_damaged_supplemental_xref_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("HybridXrefStm.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Inject a damaged supplemental /XRefStm pointer into the classic trailer dictionary.
+        let needle = b"trailer\n<<";
+        let pos = base
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .or_else(|| {
+                base.windows(b"trailer <<".len())
+                    .rposition(|w| w == b"trailer <<")
+            })
+            .expect("classic trailer found");
+        let dict_open = base[pos..].windows(2).position(|w| w == b"<<").unwrap() + pos + 2;
+        let mut original = Vec::with_capacity(base.len() + 24);
+        original.extend_from_slice(&base[..dict_open]);
+        original.extend_from_slice(b" /XRefStm 999999");
+        original.extend_from_slice(&base[dict_open..]);
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::UnsupportedXref),
+            "expected UnsupportedXref, got {err:?}"
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
@@ -1104,6 +1295,95 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_prev_chain_even_when_earlier_eof_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("DamagedEofPrev.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Damage/erase the earlier %%EOF marker before appending an incremental /Prev revision,
+        // leaving only a single %%EOF in the whole file.
+        let prev_xref = parse_last_startxref(&base).unwrap();
+        let parsed = Document::load_mem(&base).unwrap();
+        let root_ref = parsed.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let size = parsed.trailer.get(b"Size").unwrap().as_i64().unwrap();
+        let mut original = base;
+        let eof_pos = original
+            .windows(5)
+            .rposition(|w| w == b"%%EOF")
+            .expect("initial %%EOF");
+        original[eof_pos..eof_pos + 5].copy_from_slice(b"%XXXX");
+        let new_xref_offset = original.len();
+        let update = format!(
+            "\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size {size} /Root {} {} R /Prev {prev_xref} >>\nstartxref\n{new_xref_offset}\n%%EOF\n",
+            root_ref.0, root_ref.1
+        );
+        original.extend_from_slice(update.as_bytes());
+        assert_eq!(
+            count_eof_markers(&original),
+            1,
+            "fixture must have only one %%EOF marker"
+        );
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::HasRevisionHistory),
+            "expected HasRevisionHistory, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn verify_object_graph_rejects_mutated_trailer_with_identical_objects() {
+        let mut doc = Document::load_mem(&build_two_page_pdf(false, false)).unwrap();
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Original Title"),
+        });
+        doc.trailer.set("Info", info_id);
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::String(b"aaaa".to_vec(), lopdf::StringFormat::Hexadecimal),
+                Object::String(b"bbbb".to_vec(), lopdf::StringFormat::Hexadecimal),
+            ]),
+        );
+
+        let reachable = collect_reachable_objects(&doc).unwrap();
+        let baseline =
+            build_object_graph_baseline(&doc, reachable, &BTreeSet::new(), &BTreeMap::new());
+        assert!(verify_object_graph_baseline(&doc, &baseline).is_ok());
+
+        // Mutate a direct trailer value (/ID) while every indirect object stays byte-identical.
+        let mut mutated_id = doc.clone();
+        mutated_id.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::String(b"aaaa".to_vec(), lopdf::StringFormat::Hexadecimal),
+                Object::String(b"cccc".to_vec(), lopdf::StringFormat::Hexadecimal),
+            ]),
+        );
+        assert!(
+            verify_object_graph_baseline(&mutated_id, &baseline).is_err(),
+            "changed /ID trailer value must be refused"
+        );
+
+        // Reassign a trailer edge (/Info -> Root) while leaving the exact same IDs reachable
+        // and every indirect object byte-identical.
+        let mut mutated_edge = doc.clone();
+        let root_ref = mutated_edge.trailer.get(b"Root").unwrap().clone();
+        mutated_edge.trailer.set("Info", root_ref);
+        assert!(
+            verify_object_graph_baseline(&mutated_edge, &baseline).is_err(),
+            "reassigned trailer edge must be refused"
+        );
     }
 
     #[test]
