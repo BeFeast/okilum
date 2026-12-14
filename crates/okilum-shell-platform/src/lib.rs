@@ -53,6 +53,7 @@ pub mod reader_feedback;
 #[cfg(any(target_os = "macos", test, feature = "test-support"))]
 pub mod reader_icloud;
 pub mod reader_keymap;
+pub mod reader_keymap_panel;
 pub mod reader_owned_windows;
 pub mod reader_paste_jobs;
 pub mod reader_ssh_askpass;

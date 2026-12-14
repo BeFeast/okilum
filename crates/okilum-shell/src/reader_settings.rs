@@ -2420,16 +2420,14 @@ impl Render for Settings {
                 .and_then(|reader| reader.read(cx).session_directory.clone())
                 .map(Ok)
                 .unwrap_or_else(|| reader_ui_state::state_directory(cx));
-            let vaults = cx
-                .new(|cx| reader_settings_vaults::Vaults::new(directory, self.reader.clone(), cx));
+            let vaults =
+                cx.new(|cx| reader_settings_vaults::new(directory, self.reader.clone(), cx));
             self._vaults_changes = Some(cx.observe(&vaults, |_, _, cx| cx.notify()));
             self.vaults = Some(vaults);
         }
         if self.section == Section::Keyboard && self.keyboard.is_none() {
             self.keyboard =
-                Some(cx.new(|cx| {
-                    reader_keymap::KeyboardSettings::new(self.reader.clone(), window, cx)
-                }));
+                Some(cx.new(|cx| reader_keymap::panel::new(self.reader.clone(), window, cx)));
         }
         let p = brand::palette(cx);
         let body = self.body(window, cx);

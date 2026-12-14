@@ -2,7 +2,7 @@
 use super::*;
 use okilum_shell_platform::reader_keymap as keymap;
 
-mod panel;
+pub(crate) mod panel;
 pub(crate) use panel::KeyboardSettings;
 #[cfg(test)]
 mod tests;

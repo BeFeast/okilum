@@ -54,6 +54,8 @@ pub mod reader_recent_selection;
 pub mod reader_recent_vaults;
 pub mod reader_recovery_rows;
 pub mod reader_right_panel;
+pub mod reader_service_storage;
+pub mod reader_settings_vaults;
 pub mod reader_sidebar;
 pub mod reader_startup_saved_target;
 pub mod reader_sync_help;
