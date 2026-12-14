@@ -20,10 +20,13 @@ use crate::{
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{resize, FilterType};
-use image::{DynamicImage, ExtendedColorType, GrayImage, ImageFormat, RgbImage};
+use image::{
+    DynamicImage, ExtendedColorType, GrayImage, ImageFormat, ImageReader, Limits, RgbImage,
+};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, Stream};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,6 +38,7 @@ pub const SCAN_JPEG_QUALITY: u8 = 75;
 
 const MAX_IMAGE_DIM: u32 = 32_768;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CTM_STACK_DEPTH: usize = 128;
 const MAX_FORM_RECURSION_DEPTH: usize = 8;
 
@@ -92,22 +96,15 @@ fn save_scan_compressed_copy_with_limit(
     let (proposed, graph_baseline, report) = {
         let (mut lopdf_doc, reachable) = preflight_document(bytes, max_bytes, cancel)?;
 
-        // Collect maximum displayed size (in inches) for each drawn image XObject.
-        let placements = collect_image_placements(&lopdf_doc, cancel)?;
+        // Collect maximum displayed size (in inches) for each drawn image XObject,
+        // and any images reachable from unwalked or unmeasured contexts (/AP,
+        // /Pattern, Type3 fonts, /ExtGState, deep Forms, unparsed pages, q overflow).
+        let placement_scan = collect_image_placements(&lopdf_doc, cancel)?;
 
         let image_ids: Vec<ObjectId> = reachable
             .iter()
             .copied()
-            .filter(|id| {
-                matches!(
-                    lopdf_doc.objects.get(id),
-                    Some(Object::Stream(stream))
-                        if matches!(
-                            stream.dict.get(b"Subtype"),
-                            Ok(Object::Name(name)) if name == b"Image"
-                        )
-                )
-            })
+            .filter(|id| is_image_xobject(&lopdf_doc, *id))
             .collect();
 
         let mut report = ScanImageReport {
@@ -121,7 +118,11 @@ fn save_scan_compressed_copy_with_limit(
             if cancel.load(Ordering::Acquire) {
                 return Err(CompressError::Cancelled);
             }
-            let Some(&displayed_in) = placements.get(&id) else {
+            if placement_scan.unmeasured.contains(&id) {
+                report.unchanged_images += 1;
+                continue;
+            }
+            let Some(&displayed_in) = placement_scan.placements.get(&id) else {
                 report.unchanged_images += 1;
                 continue;
             };
@@ -513,15 +514,26 @@ fn decode_supported_image(
             raw_pixels_to_image(stream.content.clone(), width, height, color_space)
         }
         SupportedFilter::Flate => {
-            let raw = stream.decompressed_content().ok()?;
+            let raw = stream.decompressed_content_with_limit(expected_len).ok()?;
             if raw.len() != expected_len {
                 return None;
             }
             raw_pixels_to_image(raw, width, height, color_space)
         }
         SupportedFilter::Dct => {
-            let decoded =
-                image::load_from_memory_with_format(&stream.content, ImageFormat::Jpeg).ok()?;
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(width);
+            limits.max_image_height = Some(height);
+            limits.max_alloc = Some(
+                u64::from(width)
+                    .saturating_mul(u64::from(height))
+                    .saturating_mul(4)
+                    .saturating_add(4 * 1024 * 1024),
+            );
+            let mut reader =
+                ImageReader::with_format(Cursor::new(&stream.content), ImageFormat::Jpeg);
+            reader.limits(limits);
+            let decoded = reader.decode().ok()?;
             if decoded.width() != width || decoded.height() != height {
                 return None;
             }
@@ -619,11 +631,136 @@ fn multiply_matrix(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+struct PlacementScan {
+    placements: BTreeMap<ObjectId, DisplayedSizeInches>,
+    unmeasured: BTreeSet<ObjectId>,
+}
+
+fn is_image_xobject(doc: &Document, id: ObjectId) -> bool {
+    matches!(
+        doc.objects.get(&id),
+        Some(Object::Stream(stream))
+            if matches!(
+                stream.dict.get(b"Subtype"),
+                Ok(Object::Name(name)) if name == b"Image"
+            )
+    )
+}
+
+/// Mark every Image XObject reachable from `root` (skipping `/P` and `/Parent`
+/// back-pointers so page trees are not traversed upward) as unmeasured.
+fn mark_reachable_images_unmeasured(
+    doc: &Document,
+    root: &Object,
+    unmeasured: &mut BTreeSet<ObjectId>,
+) {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    enqueue_non_parent_refs(root, &mut queue);
+
+    while let Some(id) = queue.pop_front() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(object) = doc.objects.get(&id) else {
+            continue;
+        };
+        if is_image_xobject(doc, id) {
+            unmeasured.insert(id);
+        }
+        enqueue_non_parent_refs(object, &mut queue);
+    }
+}
+
+fn enqueue_non_parent_refs(object: &Object, queue: &mut VecDeque<ObjectId>) {
+    match object {
+        Object::Reference(id) => queue.push_back(*id),
+        Object::Array(items) => {
+            for item in items {
+                enqueue_non_parent_refs(item, queue);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (key, value) in dict.iter() {
+                if key.as_slice() == b"Parent" || key.as_slice() == b"P" {
+                    continue;
+                }
+                enqueue_non_parent_refs(value, queue);
+            }
+        }
+        Object::Stream(stream) => {
+            for (key, value) in stream.dict.iter() {
+                if key.as_slice() == b"Parent" || key.as_slice() == b"P" {
+                    continue;
+                }
+                enqueue_non_parent_refs(value, queue);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mark images reachable from unwalked entries of a `/Resources` dictionary
+/// (`/Pattern`, `/ExtGState`, and Type3 `/Font` resources/CharProcs).
+fn mark_unwalked_resource_images(
+    doc: &Document,
+    resources: &Dictionary,
+    unmeasured: &mut BTreeSet<ObjectId>,
+) {
+    if let Ok(patterns) = resources.get(b"Pattern") {
+        mark_reachable_images_unmeasured(doc, patterns, unmeasured);
+    }
+    if let Ok(ext_gstate) = resources.get(b"ExtGState") {
+        mark_reachable_images_unmeasured(doc, ext_gstate, unmeasured);
+    }
+    if let Some(Object::Dictionary(fonts)) = resources
+        .get(b"Font")
+        .ok()
+        .and_then(|o| resolve_object(doc, o))
+    {
+        for (_, font_ref) in fonts.iter() {
+            if let Some(Object::Dictionary(font_dict)) = resolve_object(doc, font_ref) {
+                if matches!(
+                    font_dict.get(b"Subtype"),
+                    Ok(Object::Name(name)) if name == b"Type3"
+                ) {
+                    mark_reachable_images_unmeasured(doc, font_ref, unmeasured);
+                }
+            }
+        }
+    }
+}
+
 fn collect_image_placements(
     doc: &Document,
     cancel: &AtomicBool,
-) -> Result<BTreeMap<ObjectId, DisplayedSizeInches>, CompressError> {
-    let mut placements = BTreeMap::new();
+) -> Result<PlacementScan, CompressError> {
+    collect_image_placements_with_limit(doc, MAX_CONTENT_STREAM_BYTES, cancel)
+}
+
+fn collect_image_placements_with_limit(
+    doc: &Document,
+    content_limit: usize,
+    cancel: &AtomicBool,
+) -> Result<PlacementScan, CompressError> {
+    let mut scan = PlacementScan {
+        placements: BTreeMap::new(),
+        unmeasured: BTreeSet::new(),
+    };
+
+    // Any image referenced from AcroForm (e.g., widget appearance streams /AP
+    // or /DR) is outside page content streams and must stay untouched.
+    if let Some(Object::Dictionary(catalog)) = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|o| resolve_object(doc, o))
+    {
+        if let Ok(acroform) = catalog.get(b"AcroForm") {
+            mark_reachable_images_unmeasured(doc, acroform, &mut scan.unmeasured);
+        }
+    }
+
     for (_page_num, page_id) in doc.get_pages() {
         if cancel.load(Ordering::Acquire) {
             return Err(CompressError::Cancelled);
@@ -631,6 +768,17 @@ fn collect_image_placements(
         let Some(Object::Dictionary(page_dict)) = doc.objects.get(&page_id) else {
             continue;
         };
+
+        // Mark any images reachable from page annotations (e.g. /AP appearance streams).
+        if let Ok(annots) = page_dict.get(b"Annots") {
+            mark_reachable_images_unmeasured(doc, annots, &mut scan.unmeasured);
+        }
+
+        let Some(resources) = resolve_page_resources(doc, page_dict) else {
+            continue;
+        };
+        mark_unwalked_resource_images(doc, resources, &mut scan.unmeasured);
+
         let user_unit = page_dict
             .get(b"UserUnit")
             .ok()
@@ -638,23 +786,39 @@ fn collect_image_placements(
             .and_then(object_as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
-        let Some(resources) = resolve_page_resources(doc, page_dict) else {
+
+        // If the page has no /Contents, nothing is drawn on it. If /Contents is
+        // present but fails to decode (or exceeds `content_limit`), fail safe by
+        // marking every image reachable from this page's /Resources as unmeasured.
+        if !page_dict.has(b"Contents") {
+            continue;
+        }
+        let Some(content_bytes) = collect_page_content_bytes(doc, page_dict, content_limit) else {
+            mark_reachable_images_unmeasured(
+                doc,
+                &Object::Dictionary(resources.clone()),
+                &mut scan.unmeasured,
+            );
             continue;
         };
-        let Some(content_bytes) = collect_page_content_bytes(doc, page_dict) else {
-            continue;
-        };
-        walk_content_stream(
+        if !walk_content_stream(
             doc,
             &content_bytes,
             resources,
             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             user_unit,
             0,
-            &mut placements,
-        );
+            content_limit,
+            &mut scan,
+        ) {
+            mark_reachable_images_unmeasured(
+                doc,
+                &Object::Dictionary(resources.clone()),
+                &mut scan.unmeasured,
+            );
+        }
     }
-    Ok(placements)
+    Ok(scan)
 }
 
 fn resolve_page_resources<'a>(
@@ -677,19 +841,28 @@ fn resolve_page_resources<'a>(
     None
 }
 
-fn collect_page_content_bytes(doc: &Document, page_dict: &Dictionary) -> Option<Vec<u8>> {
+fn collect_page_content_bytes(
+    doc: &Document,
+    page_dict: &Dictionary,
+    content_limit: usize,
+) -> Option<Vec<u8>> {
     let contents = page_dict.get(b"Contents").ok()?;
     let resolved = resolve_object(doc, contents)?;
     match resolved {
-        Object::Stream(stream) => stream_decoded_bytes(stream),
+        Object::Stream(stream) => stream_decoded_bytes(stream, content_limit),
         Object::Array(items) => {
             let mut out = Vec::new();
             for item in items {
                 let Object::Stream(stream) = resolve_object(doc, item)? else {
                     return None;
                 };
-                let chunk = stream_decoded_bytes(stream)?;
-                if !out.is_empty() {
+                let remaining = content_limit.checked_sub(out.len())?;
+                let chunk = stream_decoded_bytes(stream, remaining)?;
+                let sep = usize::from(!out.is_empty());
+                if out.len().saturating_add(sep).saturating_add(chunk.len()) > content_limit {
+                    return None;
+                }
+                if sep == 1 {
                     out.push(b'\n');
                 }
                 out.extend_from_slice(&chunk);
@@ -700,14 +873,20 @@ fn collect_page_content_bytes(doc: &Document, page_dict: &Dictionary) -> Option<
     }
 }
 
-fn stream_decoded_bytes(stream: &Stream) -> Option<Vec<u8>> {
+fn stream_decoded_bytes(stream: &Stream, limit: usize) -> Option<Vec<u8>> {
     if stream.is_compressed() {
-        stream.decompressed_content().ok()
-    } else {
+        stream.decompressed_content_with_limit(limit).ok()
+    } else if stream.content.len() <= limit {
         Some(stream.content.clone())
+    } else {
+        None
     }
 }
 
+/// Returns `true` if the stream was completely and reliably walked, or `false`
+/// if parsing failed or a graphics-state limit overflowed (caller must mark
+/// reachable images from `resources` as unmeasured).
+#[allow(clippy::too_many_arguments)]
 fn walk_content_stream(
     doc: &Document,
     content_bytes: &[u8],
@@ -715,19 +894,21 @@ fn walk_content_stream(
     initial_ctm: [f64; 6],
     user_unit: f64,
     depth: usize,
-    placements: &mut BTreeMap<ObjectId, DisplayedSizeInches>,
-) {
+    content_limit: usize,
+    scan: &mut PlacementScan,
+) -> bool {
     let Ok(content) = Content::decode(content_bytes) else {
-        return;
+        return false;
     };
     let mut stack = vec![initial_ctm];
     for op in &content.operations {
         match op.operator.as_str() {
             "q" => {
-                if stack.len() < MAX_CTM_STACK_DEPTH {
-                    if let Some(&top) = stack.last() {
-                        stack.push(top);
-                    }
+                if stack.len() >= MAX_CTM_STACK_DEPTH {
+                    return false;
+                }
+                if let Some(&top) = stack.last() {
+                    stack.push(top);
                 }
             }
             "Q" => {
@@ -736,19 +917,24 @@ fn walk_content_stream(
                 }
             }
             "cm" => {
-                if op.operands.len() == 6 {
-                    if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
-                        object_as_f64(&op.operands[0]),
-                        object_as_f64(&op.operands[1]),
-                        object_as_f64(&op.operands[2]),
-                        object_as_f64(&op.operands[3]),
-                        object_as_f64(&op.operands[4]),
-                        object_as_f64(&op.operands[5]),
-                    ) {
-                        if let Some(top) = stack.last_mut() {
-                            *top = multiply_matrix([a, b, c, d, e, f], *top);
-                        }
-                    }
+                if op.operands.len() != 6 {
+                    return false;
+                }
+                let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    object_as_f64(&op.operands[0]),
+                    object_as_f64(&op.operands[1]),
+                    object_as_f64(&op.operands[2]),
+                    object_as_f64(&op.operands[3]),
+                    object_as_f64(&op.operands[4]),
+                    object_as_f64(&op.operands[5]),
+                ) else {
+                    return false;
+                };
+                if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                if let Some(top) = stack.last_mut() {
+                    *top = multiply_matrix([a, b, c, d, e, f], *top);
                 }
             }
             "Do" => {
@@ -780,7 +966,7 @@ fn walk_content_stream(
                             && disp_w_in > 1e-4
                             && disp_h_in > 1e-4
                         {
-                            placements
+                            scan.placements
                                 .entry(*xobj_id)
                                 .and_modify(|existing| {
                                     existing.width = existing.width.max(disp_w_in);
@@ -790,28 +976,11 @@ fn walk_content_stream(
                                     width: disp_w_in,
                                     height: disp_h_in,
                                 });
+                        } else {
+                            scan.unmeasured.insert(*xobj_id);
                         }
                     }
-                    Ok(Object::Name(subtype))
-                        if subtype == b"Form" && depth < MAX_FORM_RECURSION_DEPTH =>
-                    {
-                        let form_matrix = xobj_stream
-                            .dict
-                            .get(b"Matrix")
-                            .ok()
-                            .and_then(|o| resolve_object(doc, o))
-                            .and_then(|o| match o {
-                                Object::Array(items) if items.len() == 6 => Some([
-                                    object_as_f64(&items[0])?,
-                                    object_as_f64(&items[1])?,
-                                    object_as_f64(&items[2])?,
-                                    object_as_f64(&items[3])?,
-                                    object_as_f64(&items[4])?,
-                                    object_as_f64(&items[5])?,
-                                ]),
-                                _ => None,
-                            })
-                            .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                    Ok(Object::Name(subtype)) if subtype == b"Form" => {
                         let form_resources = xobj_stream
                             .dict
                             .get(b"Resources")
@@ -822,15 +991,63 @@ fn walk_content_stream(
                                 _ => None,
                             })
                             .unwrap_or(resources);
-                        if let Some(form_bytes) = stream_decoded_bytes(xobj_stream) {
-                            walk_content_stream(
+                        mark_unwalked_resource_images(doc, form_resources, &mut scan.unmeasured);
+                        if depth >= MAX_FORM_RECURSION_DEPTH {
+                            mark_reachable_images_unmeasured(
                                 doc,
-                                &form_bytes,
-                                form_resources,
-                                multiply_matrix(form_matrix, ctm),
-                                user_unit,
-                                depth + 1,
-                                placements,
+                                &Object::Reference(*xobj_id),
+                                &mut scan.unmeasured,
+                            );
+                            continue;
+                        }
+                        let form_matrix = match xobj_stream.dict.get(b"Matrix") {
+                            Err(_) => Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+                            Ok(m_obj) => resolve_object(doc, m_obj).and_then(|o| match o {
+                                Object::Array(items) if items.len() == 6 => {
+                                    let vals = [
+                                        object_as_f64(&items[0])?,
+                                        object_as_f64(&items[1])?,
+                                        object_as_f64(&items[2])?,
+                                        object_as_f64(&items[3])?,
+                                        object_as_f64(&items[4])?,
+                                        object_as_f64(&items[5])?,
+                                    ];
+                                    vals.iter().all(|v| v.is_finite()).then_some(vals)
+                                }
+                                _ => None,
+                            }),
+                        };
+                        let Some(form_matrix) = form_matrix else {
+                            mark_reachable_images_unmeasured(
+                                doc,
+                                &Object::Reference(*xobj_id),
+                                &mut scan.unmeasured,
+                            );
+                            continue;
+                        };
+                        let Some(form_bytes) = stream_decoded_bytes(xobj_stream, content_limit)
+                        else {
+                            mark_reachable_images_unmeasured(
+                                doc,
+                                &Object::Reference(*xobj_id),
+                                &mut scan.unmeasured,
+                            );
+                            continue;
+                        };
+                        if !walk_content_stream(
+                            doc,
+                            &form_bytes,
+                            form_resources,
+                            multiply_matrix(form_matrix, ctm),
+                            user_unit,
+                            depth + 1,
+                            content_limit,
+                            scan,
+                        ) {
+                            mark_reachable_images_unmeasured(
+                                doc,
+                                &Object::Reference(*xobj_id),
+                                &mut scan.unmeasured,
                             );
                         }
                     }
@@ -840,6 +1057,7 @@ fn walk_content_stream(
             _ => {}
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -1278,9 +1496,365 @@ mod tests {
         });
         doc.trailer.set("Root", catalog_id);
 
-        let placements = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
-        let size = placements.get(&img_id).unwrap();
+        let scan = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
+        assert!(!scan.unmeasured.contains(&img_id));
+        let size = scan.placements.get(&img_id).unwrap();
         assert!((size.width - 4.0).abs() < 1e-6);
         assert!((size.height - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scan_leaves_flate_bomb_image_and_content_stream_bounded() {
+        // 1. Small compressed Flate bomb inside an Image XObject claiming 4x4 RGB (48 bytes)
+        //    but expanding to 4 MiB of zeros: bounded decode refuses without full expansion.
+        let mut bomb_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 4 * 1024 * 1024],
+        );
+        bomb_stream.compress().unwrap();
+        assert!(bomb_stream.content.len() < 16 * 1024);
+
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let bomb_id = doc.add_object(bomb_stream);
+        let replaced = try_recompress_image_object(
+            &doc,
+            bomb_id,
+            DisplayedSizeInches {
+                width: 1.0,
+                height: 1.0,
+            },
+        );
+        assert!(
+            replaced.is_none(),
+            "Flate bomb image must be left untouched"
+        );
+
+        // 2. Flate bomb in a page content stream exceeding the content limit marks
+        //    every image reachable from that page's /Resources as unmeasured.
+        let mut doc2 = Document::with_version("1.4");
+        doc2.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc2.new_object_id();
+        let img_id = doc2.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 600,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 600 * 600 * 3],
+        ));
+        let mut big_content = Stream::new(dictionary! {}, vec![b' '; 256 * 1024]);
+        big_content.compress().unwrap();
+        assert!(big_content.content.len() < 2048);
+        let content_id = doc2.add_object(big_content);
+        let page_id = doc2.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im1" => img_id },
+            },
+            "Contents" => content_id,
+        });
+        doc2.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc2.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc2.trailer.set("Root", catalog_id);
+
+        let scan =
+            collect_image_placements_with_limit(&doc2, 4096, &AtomicBool::new(false)).unwrap();
+        assert!(
+            scan.unmeasured.contains(&img_id),
+            "over-limit content stream must mark page images unmeasured"
+        );
+    }
+
+    #[test]
+    fn scan_leaves_image_shared_with_annotation_ap_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("SharedAp.pdf");
+
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        // Image 1: used BOTH on the page (at 1x1 in -> would be downsampled) AND in an
+        // annotation /AP appearance stream -> must stay byte-identical and counted unchanged.
+        let shared_raw = make_textured_rgb_pixels(600, 600, 21);
+        let mut shared_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 600,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            shared_raw,
+        );
+        shared_stream.compress().unwrap();
+        let shared_compressed_bytes = shared_stream.content.clone();
+        let shared_img_id = doc.add_object(shared_stream);
+
+        // Image 2: only drawn on the page (at 3x4 in -> 200 dpi -> downsampled to 150 dpi).
+        let page_only_raw = make_textured_rgb_pixels(600, 800, 22);
+        let mut page_only_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 800,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            page_only_raw,
+        );
+        page_only_stream.compress().unwrap();
+        let page_only_img_id = doc.add_object(page_only_stream);
+
+        let ap_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 400.into(), 400.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImShared" => shared_img_id },
+                },
+            },
+            b"q 400 0 0 400 0 0 cm /ImShared Do Q".to_vec(),
+        ));
+        let page_id = doc.new_object_id();
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Stamp",
+            "Rect" => vec![72.into(), 72.into(), 472.into(), 472.into()],
+            "P" => page_id,
+            "AP" => dictionary! { "N" => ap_form_id },
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 72 0 0 72 72 600 cm /ImShared Do Q\nq 216 0 0 288 200 300 cm /ImPage Do Q".to_vec(),
+        ));
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "ImShared" => shared_img_id,
+                        "ImPage" => page_only_img_id,
+                    },
+                },
+                "Contents" => content_id,
+                "Annots" => vec![Object::Reference(annot_id)],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut original = Vec::new();
+        doc.save_to(&mut original).unwrap();
+        std::fs::write(&source, &original).unwrap();
+
+        let outcome =
+            save_scan_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+                .expect("compression should succeed for page-only image while preserving AP image");
+
+        let ScanCompressOutcome::Compressed {
+            published, images, ..
+        } = outcome
+        else {
+            panic!("expected Compressed, got {outcome:?}");
+        };
+        assert_eq!(images.total_images, 2);
+        assert_eq!(images.recompressed_images, 1);
+        assert_eq!(images.unchanged_images, 1);
+
+        let reopened = Document::load_mem(&std::fs::read(&published.path).unwrap()).unwrap();
+        let Object::Stream(reopened_shared) = reopened.objects.get(&shared_img_id).unwrap() else {
+            panic!("shared AP image missing");
+        };
+        assert_eq!(reopened_shared.content, shared_compressed_bytes);
+        assert_eq!(
+            reopened_shared
+                .dict
+                .get(b"Width")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            600
+        );
+        let Object::Stream(reopened_page_only) = reopened.objects.get(&page_only_img_id).unwrap()
+        else {
+            panic!("page-only image missing");
+        };
+        assert_eq!(
+            reopened_page_only.dict.get(b"Filter").unwrap(),
+            &Object::Name(b"DCTDecode".to_vec())
+        );
+    }
+
+    #[test]
+    fn scan_marks_q_overflow_deep_form_and_pattern_images_unmeasured() {
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        let q_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 200,
+                "Height" => 200,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 200 * 200 * 3],
+        ));
+        // 130 nested `q` operators exceed MAX_CTM_STACK_DEPTH (128).
+        let mut q_content = "q ".repeat(130);
+        q_content.push_str("72 0 0 72 0 0 cm /ImQ Do ");
+        q_content.push_str(&"Q ".repeat(130));
+        let q_content_id = doc.add_object(Stream::new(dictionary! {}, q_content.into_bytes()));
+        let page1_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "ImQ" => q_img_id },
+            },
+            "Contents" => q_content_id,
+        });
+
+        // Pattern referencing an image on page 2.
+        let pat_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 200,
+                "Height" => 200,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 200 * 200 * 3],
+        ));
+        let pat_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImPat" => pat_img_id },
+                },
+            },
+            b"q 200 0 0 200 0 0 cm /ImPat Do Q".to_vec(),
+        ));
+        // Deep Form chain (depth 9 > MAX_FORM_RECURSION_DEPTH = 8).
+        let deep_img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 200,
+                "Height" => 200,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 200 * 200 * 3],
+        ));
+        let mut cur_form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImDeep" => deep_img_id },
+                },
+            },
+            b"q 100 0 0 100 0 0 cm /ImDeep Do Q".to_vec(),
+        ));
+        for _ in 0..=MAX_FORM_RECURSION_DEPTH {
+            cur_form = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "F" => cur_form },
+                    },
+                },
+                b"/F Do".to_vec(),
+            ));
+        }
+        let page2_content_id = doc.add_object(Stream::new(dictionary! {}, b"/F0 Do".to_vec()));
+        let page2_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "Pattern" => dictionary! { "P1" => pat_id },
+                "XObject" => dictionary! { "F0" => cur_form },
+            },
+            "Contents" => page2_content_id,
+        });
+
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page1_id), Object::Reference(page2_id)],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let scan = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
+        assert!(
+            scan.unmeasured.contains(&q_img_id),
+            "q overflow image must be unmeasured"
+        );
+        assert!(
+            scan.unmeasured.contains(&pat_img_id),
+            "pattern image must be unmeasured"
+        );
+        assert!(
+            scan.unmeasured.contains(&deep_img_id),
+            "deep form image must be unmeasured"
+        );
     }
 }
