@@ -32,6 +32,7 @@ pub struct UpdateControls {
     pub on_channel: Rc<dyn Fn(&bool, &mut Window, &mut App)>,
     pub on_check: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
     pub modes: Vec<ModeChoice>,
+    /// Read by the caller only on Linux, where the row is shown.
     pub fallback_dns: bool,
     pub on_fallback_dns: Rc<dyn Fn(bool, &mut App)>,
     pub status_row: Option<AnyElement>,

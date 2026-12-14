@@ -1126,7 +1126,10 @@ impl Settings {
                                     on_select: Rc::new(move |cx| updater::set_mode(mode, cx)),
                                 })
                                 .into(),
-                            fallback_dns: updater::fallback_dns_enabled(),
+                            // The Fallback DNS row exists only on Linux; other
+                            // targets never read the preference.
+                            fallback_dns: cfg!(target_os = "linux")
+                                && updater::fallback_dns_enabled(),
                             on_fallback_dns: Rc::new(|value, cx| {
                                 updater::set_fallback_dns_enabled(value, cx)
                             }),

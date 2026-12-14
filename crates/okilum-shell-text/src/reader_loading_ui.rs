@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 /// Plain-words description of the network polling fallback (#516). The
 /// bounds are `okilum_core::watch::{MIN,MAX}_POLL_INTERVAL`.
-pub const NETWORK_POLL_TOOLTIP: &str =
+const NETWORK_POLL_TOOLTIP: &str =
     "This vault is on a network drive. Okilum checks it for changes \
      from other devices every 10 seconds to 5 minutes, depending on the drive's speed. \
      Rescan checks now.";
