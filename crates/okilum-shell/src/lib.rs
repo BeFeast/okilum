@@ -212,7 +212,6 @@ mod reader_untitled;
 mod reader_update_restart;
 mod reader_view_query;
 mod reader_welcome;
-use okilum_shell_kit::search_label;
 use okilum_shell_text::reader_right_panel_ui::OUTLINE_ROW_HEIGHT;
 mod theme_picker;
 mod ui_zoom;
@@ -265,7 +264,6 @@ use std::time::Duration;
 use brand::Assets;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_base::ElementExt as _;
 use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{
     button::{Button, ButtonVariants as _},

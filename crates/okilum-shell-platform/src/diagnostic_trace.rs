@@ -451,3 +451,170 @@ pub fn record_failure(root: &Path, state: Option<&Path>, error: &anyhow::Error) 
         }),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn record_scan(vault: &Vault, state: Option<&Path>) {
+        record_scan_with_warnings(vault, &[], state);
+    }
+
+    #[test]
+    fn json2787_platform_errors_survive_without_a_console() {
+        let state = tempfile::tempdir().unwrap();
+        let trace = Trace::new(Some(state.path().to_owned()), None);
+        let previous = PLATFORM_TRACE.lock().unwrap().replace(trace.clone());
+        let args = format_args!("synthetic Wayland protocol error");
+        let record = log::Record::builder()
+            .args(args)
+            .level(log::Level::Error)
+            .target("gpui::wayland")
+            .build();
+        log::Log::log(&PlatformLogger, &record);
+        trace.flush();
+        *PLATFORM_TRACE.lock().unwrap() = previous;
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(state.path().join(LOG_FILE))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let error = events
+            .iter()
+            .find(|event| event["phase"] == "platform_log")
+            .unwrap();
+        assert_eq!(error["details"]["target"], "gpui::wayland");
+        assert_eq!(
+            error["details"]["message"],
+            "synthetic Wayland protocol error"
+        );
+    }
+
+    #[test]
+    fn first_paint_markers_are_scoped_to_each_resolved_vault() {
+        let base = std::env::temp_dir().join(format!("okilum-root-trace-{}", uuid::Uuid::new_v4()));
+        let first = base.join("first");
+        let second = base.join("second");
+        let state = base.join("state");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let trace = Trace::new(Some(state.clone()), None);
+        trace
+            .for_root(first.clone())
+            .once("inventory_first_paint", serde_json::json!({"control": 1}));
+        trace
+            .for_root(first.clone())
+            .once("inventory_first_paint", serde_json::json!({"control": 2}));
+        trace
+            .for_root(second.clone())
+            .once("inventory_first_paint", serde_json::json!({"control": 3}));
+        let mut paints = Vec::new();
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(state.join(LOG_FILE)).unwrap_or_default();
+            paints = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|event| event["phase"] == "inventory_first_paint")
+                .collect();
+            if paints.len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            paints.len(),
+            2,
+            "both root-specific markers actually reached the log"
+        );
+        assert_eq!(paints[0]["vault"], okilum_core::vault::display_path(&first));
+        assert_eq!(
+            paints[1]["vault"],
+            okilum_core::vault::display_path(&second)
+        );
+        assert_eq!(paints[1]["details"]["control"], 3);
+        drop(trace);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn asynchronous_phases_and_later_failures_share_a_bounded_log() {
+        let base = std::env::temp_dir().join(format!("okilum-phase-log-{}", uuid::Uuid::new_v4()));
+        let root = base.join("notes");
+        let state = base.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let trace = Trace::new(Some(state.clone()), Some(root.clone()));
+        {
+            let _phase = trace.phase("TEST_PHASE");
+        }
+        trace.once("PAINT", serde_json::json!({ "notes": 5000 }));
+        trace.once("PAINT", serde_json::json!({ "notes": 1 }));
+        record_failure(
+            &root,
+            Some(&state),
+            &anyhow::anyhow!("failure positive control"),
+        );
+        let path = state.join(LOG_FILE);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let events = loop {
+            let events = std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect::<Vec<_>>();
+            if events.len() == 4 {
+                break events;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "diagnostic thread did not record phases"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(events.iter().filter(|e| e["phase"] == "PAINT").count(), 1);
+        let phase = events.iter().find(|e| e["phase"] == "TEST_PHASE").unwrap();
+        assert!(phase["details"]["duration_ms"].as_f64().unwrap() >= 0.);
+        assert!(phase["elapsed_ms"].as_f64().unwrap() >= 0.);
+        assert!(events
+            .iter()
+            .any(|e| e["error"] == "failure positive control"));
+        std::fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
+        record_failure(&root, Some(&state), &anyhow::anyhow!("rotated"));
+        assert!(path.with_extension("log.previous").exists());
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
+        assert!(!root.join(LOG_FILE).exists());
+        drop(trace);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scan_report_contains_the_failed_path_and_never_writes_inside_notes() {
+        let base = std::env::temp_dir().join(format!("okilum-diagnostic-{}", uuid::Uuid::new_v4()));
+        let root = base.join("notes");
+        let state = base.join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "canonical body").unwrap();
+        let mut vault = Vault::from_note_paths(["note.md".into()]);
+        vault.root = root.clone();
+        vault.unreadable.push(okilum_core::vault::UnreadableEntry {
+            path: root.join("locked.md"),
+            operation: "read note",
+            error: "Access is denied".into(),
+        });
+        record_scan(&vault, Some(&state));
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join(LOG_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            report["unreadable"][0]["path"],
+            root.join("locked.md").to_str().unwrap()
+        );
+        assert_eq!(report["unreadable"][0]["error"], "Access is denied");
+        record_scan(&vault, Some(&root));
+        assert!(!root.join(LOG_FILE).exists());
+        assert_eq!(
+            std::fs::read(root.join("note.md")).unwrap(),
+            b"canonical body"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
