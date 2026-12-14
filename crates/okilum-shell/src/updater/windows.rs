@@ -51,6 +51,7 @@ pub(super) fn restart(cx: &mut gpui::App) {
     if !RESTART.request() {
         return;
     }
+    super::note_explicit_update_action();
     super::restart_feedback::attempt();
     super::restart_feedback::notify("verifying", "Checking the latest update before restarting…");
     if !check(true) && !check_busy() {
@@ -118,7 +119,9 @@ fn restart_verified(cx: &mut gpui::App) {
                 );
             }
             if !state.begin_restart(&id) {
-                super::restart_feedback::refused("The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.");
+                super::restart_feedback::refused(
+                    "The installer is already waiting for Okilum to close. Save or close any pending dialog, then quit Okilum to finish the update.",
+                );
                 return Ok(());
             }
         }
@@ -140,7 +143,11 @@ fn restart_verified(cx: &mut gpui::App) {
                     arm_verified(&manager, asset, || {
                         let from = manager.get_current_version_as_string();
                         let id = manager.get_app_id();
-                        let record = restart_record::prepare(&state, &from, &asset.Version, &id)?;
+                        let install = current_install_root()
+                            .map(|root| restart_record::install_id(&root))
+                            .unwrap_or_default();
+                        let record =
+                            restart_record::prepare(&state, &from, &asset.Version, &id, &install)?;
                         let mut args = record.arguments().to_vec();
                         args.append(&mut restart_args);
                         let applied =
@@ -292,14 +299,17 @@ fn classify(portable: Option<bool>, helper: Option<&str>) -> Install {
     }
 }
 
+fn current_install_root() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_owned()))
+}
+
 /// Where Update.exe can live: the install root (per-user installs) and the
 /// per-user fallback Velopack uses when the root is not writable.
 fn helper_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(root) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.to_owned()))
-    {
+    if let Some(root) = current_install_root() {
         candidates.push(root.join("Update.exe"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -447,13 +457,51 @@ fn settings() -> bool {
 }
 
 pub(super) fn start(cx: &gpui::App, attempt: Option<String>) {
-    if settings() {
-        // What the last Restart now installed; a silent Velopack rollback is shown (#3756).
-        let state = crate::reader_ui_state::state_directory(cx);
-        if let (Ok(state), Some(running), Ok(manager)) = (state, package_version(), manager()) {
-            let launch = (attempt, running, manager.get_app_id());
-            restart_record::report_in_background(state, launch, super::restart_feedback::record);
+    let mode = install();
+    // Portable ZIP copies share per-user state by default; they must never
+    // claim or delete an installed copy's pending restart record (#3320).
+    if mode == Install::Portable {
+        return;
+    }
+    let installed = mode == Install::Installed;
+    // Reconcile the last Restart now attempt even if Update.exe failed without
+    // relaunching Okilum or left the helper needing repair (#3756, #3320).
+    if let Ok(state) = crate::reader_ui_state::state_directory(cx) {
+        let running =
+            package_version().unwrap_or_else(|| env!("OKILUM_RELEASE_VERSION").to_owned());
+        let app_id = manager()
+            .ok()
+            .map_or_else(|| "BeFeast.Okilum".to_owned(), |m| m.get_app_id());
+        let launch = restart_record::Launch {
+            attempt,
+            running,
+            app_id,
+            install_root: current_install_root(),
+        };
+        let token = super::begin_restart_reconciliation();
+        if !restart_record::report_in_background_then(
+            state,
+            launch,
+            super::restart_feedback::record,
+            move |message| {
+                let failed = message.is_some();
+                let published = super::finish_restart_reconciliation(token, failed, || {
+                    if let Some(message) = message {
+                        super::status::set(super::status::CheckStatus::Note(message.clone()));
+                        super::restart_feedback::refused(message.clone());
+                        restart_record::show(message);
+                    }
+                });
+                if published && !failed && installed {
+                    super::startup_check();
+                }
+            },
+        ) && super::finish_restart_reconciliation(token, false, || {})
+            && installed
+        {
+            super::startup_check();
         }
+    } else if installed {
         super::startup_check();
     }
 }

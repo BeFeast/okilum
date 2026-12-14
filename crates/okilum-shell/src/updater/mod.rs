@@ -85,26 +85,101 @@ fn now() -> Duration {
     START.get_or_init(Instant::now).elapsed()
 }
 
-fn run_check(trigger: Trigger) {
-    schedule().lock().unwrap().run(
-        now(),
-        trigger,
+/// Holds automatic (focus/interval) update checks while startup restart
+/// reconciliation runs or after it surfaced a `NotInstalled` failure (#3320).
+#[derive(Debug, Default)]
+struct AutoCheckHold {
+    reconciling: bool,
+    failure_held: bool,
+    user_actions: u64,
+}
+impl AutoCheckHold {
+    #[cfg(any(windows, test))]
+    fn begin_reconciliation(&mut self) -> u64 {
+        self.reconciling = true;
+        self.user_actions
+    }
+    #[cfg(any(windows, test))]
+    fn finish_reconciliation(&mut self, token: u64, failed: bool) -> bool {
+        self.reconciling = false;
+        if self.user_actions != token {
+            return false;
+        }
+        self.failure_held = failed;
+        true
+    }
+    fn on_user_action(&mut self) {
+        self.user_actions = self.user_actions.wrapping_add(1);
+        self.failure_held = false;
+    }
+    fn admit(
+        &mut self,
+        schedule: &mut Schedule,
+        trigger: Trigger,
+        (now, interval): (Duration, Duration),
+        (available, auto_policy): (bool, bool),
+        start: impl FnOnce() -> bool,
+    ) -> bool {
         if trigger.manual() {
-            available()
-        } else {
-            automatic_checks_enabled()
-        },
-        recheck_interval(),
+            self.on_user_action();
+        }
+        let enabled = available
+            && (trigger.manual() || (!(self.reconciling || self.failure_held) && auto_policy));
+        schedule.run(now, trigger, enabled, interval, start)
+    }
+}
+static AUTO_CHECK_HOLD: Mutex<AutoCheckHold> = Mutex::new(AutoCheckHold {
+    reconciling: false,
+    failure_held: false,
+    user_actions: 0,
+});
+
+#[cfg(windows)]
+pub(super) fn begin_restart_reconciliation() -> u64 {
+    AUTO_CHECK_HOLD.lock().unwrap().begin_reconciliation()
+}
+#[cfg(windows)]
+pub(super) fn finish_restart_reconciliation(
+    token: u64,
+    failed: bool,
+    publish: impl FnOnce(),
+) -> bool {
+    let mut hold = AUTO_CHECK_HOLD.lock().unwrap();
+    let ok = hold.finish_reconciliation(token, failed);
+    if ok {
+        publish();
+    }
+    ok
+}
+#[cfg(windows)]
+pub(super) fn note_explicit_update_action() {
+    AUTO_CHECK_HOLD.lock().unwrap().on_user_action();
+}
+
+fn run_check(trigger: Trigger) {
+    let (mut sched, mut hold) = (schedule().lock().unwrap(), AUTO_CHECK_HOLD.lock().unwrap());
+    let policy = (available(), automatic_policy_enabled());
+    hold.admit(
+        &mut sched,
+        trigger,
+        (now(), recheck_interval()),
+        policy,
         || start_check(trigger),
     );
 }
 
-fn automatic_checks_enabled() -> bool {
+fn automatic_policy_enabled() -> bool {
     #[cfg(all(target_os = "linux", feature = "appimage-acceptance-harness"))]
     if crate::appimage_acceptance::active() {
         return false;
     }
-    available() && mode().automatic_checks()
+    mode().automatic_checks()
+}
+
+#[cfg(target_os = "macos")]
+fn automatic_checks_enabled() -> bool {
+    let hold = AUTO_CHECK_HOLD.lock().unwrap();
+    !(hold.reconciling || hold.failure_held) && available() && automatic_policy_enabled()
 }
 
 fn start_check(trigger: Trigger) -> bool {
@@ -762,6 +837,78 @@ mod tests {
         second.update(|window, _| window.activate_window());
         second.run_until_parked();
         assert_eq!(starts.get(), 2);
+    }
+
+    #[gpui::test]
+    fn window_activation_is_held_while_pending_update_failure_is_active(cx: &mut TestAppContext) {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+        let (elapsed, starts) = (Rc::new(Cell::new(Duration::ZERO)), Rc::new(Cell::new(0)));
+        let schedule = Rc::new(RefCell::new(Schedule::new(
+            Duration::ZERO,
+            scheduler::MAX_INTERVAL,
+        )));
+        let hold = Rc::new(RefCell::new(AutoCheckHold::default()));
+        let trigger = {
+            let (e, s, sc, h) = (
+                elapsed.clone(),
+                starts.clone(),
+                schedule.clone(),
+                hold.clone(),
+            );
+            move |kind| {
+                h.borrow_mut().admit(
+                    &mut sc.borrow_mut(),
+                    kind,
+                    (e.get(), scheduler::MAX_INTERVAL),
+                    (true, true),
+                    || {
+                        s.set(s.get() + 1);
+                        true
+                    },
+                )
+            }
+        };
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+            let t = trigger.clone();
+            observe_window_focus(cx, move || {
+                t(Trigger::Focus);
+            });
+        });
+        let (_, first) = cx.add_window_view(|w, cx| Root::new(cx.new(|_| Empty), w, cx));
+        let mut activate = |mins: u64| {
+            elapsed.set(Duration::from_secs(mins * 60));
+            first.deactivate_window();
+            first.update(|w, _| w.activate_window());
+            first.run_until_parked();
+        };
+        activate(0);
+        assert_eq!(starts.get(), 1, "positive control: unheld activation fires");
+
+        // Reconciliation blocks focus; manual check runs without releasing
+        // reconciliation hold and prevents late reconciliation from clobbering.
+        let token = hold.borrow_mut().begin_reconciliation();
+        activate(6);
+        assert_eq!(starts.get(), 1);
+        assert!(trigger(Trigger::Manual));
+        assert_eq!(starts.get(), 2);
+        activate(12);
+        assert_eq!(starts.get(), 2);
+        assert!(!hold.borrow_mut().finish_reconciliation(token, true));
+
+        // Displayed failure holds focus until an explicit manual action clears it.
+        let token = hold.borrow_mut().begin_reconciliation();
+        assert!(hold.borrow_mut().finish_reconciliation(token, true));
+        activate(18);
+        assert_eq!(starts.get(), 2);
+        assert!(trigger(Trigger::Manual));
+        assert_eq!(starts.get(), 3);
+        activate(24);
+        assert_eq!(starts.get(), 4);
     }
 
     #[gpui::test]
