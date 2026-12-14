@@ -68,6 +68,14 @@ jobs:
             grep -q "reader_settings_vaults::tests::${name}: test$" "$RUNNER_TEMP/shell-kit-settings-vaults-tests.txt"
           done
           cargo test --locked -p okilum-shell-kit --lib reader_settings_vaults::tests:: -- --test-threads=4
+          cargo test --locked -p okilum-shell-kit --lib reader_features::tests:: -- --list | tee "$RUNNER_TEMP/shell-kit-reader-features-tests.txt"
+          for name in \
+            missing_application_preferences_never_grant_a_module \
+            new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data \
+            invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails; do
+            grep -q "reader_features::tests::${name}: test$" "$RUNNER_TEMP/shell-kit-reader-features-tests.txt"
+          done
+          cargo test --locked -p okilum-shell-kit --lib reader_features::tests:: -- --test-threads=4
       - name: Record disk use
         if: always()
         run: df -h / "$RUNNER_TEMP"
