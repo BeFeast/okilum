@@ -142,6 +142,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(kept, {101} | set(range(105, 140)))
         self.assertEqual(sorted(int(r['tag_name'][13:]) for r in doomed), [100, 102, 103, 104])
 
+    def test_a_release_listed_on_two_pages_counts_once(self):
+        # A publication during pagination shifts pages, so Forgejo can return
+        # the same release twice; it must not push a unique build out of the
+        # newest `keep` or be deleted twice.
+        releases = [beta(b) for b in range(1, 6)]
+        releases.insert(1, dict(releases[0]))  # build 1 listed twice
+        releases.insert(0, dict(releases[-1]))  # build 5 listed twice
+        doomed, kept = release.plan_prune(releases, current=5, stable=5, keep=3)
+        self.assertEqual(kept, {3, 4, 5})
+        self.assertEqual(sorted(r['tag_name'] for r in doomed), ['macos-stable-1', 'macos-stable-2'])
+
     def test_only_published_numeric_prereleases_are_candidates(self):
         releases = [beta(b) for b in range(1, 6)] + [
             beta(0, prerelease=False),                           # promoted Stable

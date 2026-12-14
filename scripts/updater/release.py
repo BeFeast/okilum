@@ -351,13 +351,19 @@ def plan_prune(releases, current, stable, keep=KEEP_BETAS):
     above the current Stable: promotion may still fall back to any of them.
     """
     betas = []
+    seen = set()
     for release in releases:
+        # Pages can shift while a publication runs, so the same release may be
+        # listed twice; count and delete each release once.
+        if release.get('id') in seen:
+            continue
+        seen.add(release.get('id'))
         match = BUILD_TAG.fullmatch(release.get('tag_name') or '')
         if match and release.get('prerelease') is True and not release.get('draft'):
             betas.append((int(match.group(1)), release))
-    betas.sort(key=lambda entry: entry[0], reverse=True)
-    kept = {build for build, _ in betas[:keep]}
-    kept |= {build for build, _ in betas if build == current or build >= stable}
+    builds = sorted({build for build, _ in betas}, reverse=True)
+    kept = set(builds[:keep])
+    kept |= {build for build in builds if build == current or build >= stable}
     return [release for build, release in betas if build not in kept], kept
 
 
