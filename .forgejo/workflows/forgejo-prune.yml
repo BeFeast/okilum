@@ -1,12 +1,15 @@
 # Prunes old Forgejo macOS beta prereleases (macos-stable-<build>, ~200 MB each);
 # R2 keeps every build and git tags are never deleted (scripts/updater/release.py).
-# release-publish.yml starts it after each Mac build it actually published.
-# Its own concurrency group, not the shared release lock (okilum-macos-release):
-# it needs none. Promotion only targets builds newer than the current Stable, and
-# prune never deletes the Stable build, anything newer or the feed head, so a
-# publication or promotion running at the same time cannot lose its release.
+# Fully independent of publication: no publication or promotion workflow starts,
+# waits for or shares a lock with it. Retention is idempotent and bounded by its
+# rules (newest 30, the feed head, the current Stable and newer, non-prereleases,
+# drafts, other tags), so it never needs to know about a particular publication.
+# Promotion only targets builds newer than the current Stable, and a new beta is
+# the feed head, so a publication or promotion running meanwhile loses nothing.
 name: forgejo-prune
 on:
+  schedule:
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 concurrency:
   group: okilum-forgejo-prune

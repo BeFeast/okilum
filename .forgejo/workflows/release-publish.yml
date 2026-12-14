@@ -30,10 +30,6 @@ jobs:
     container:
       image: archlinux:base-devel@sha256:51dd3d24f7fba779e7c471caeee7804c50e8c134ad948e19685a1c83a42facc3
     timeout-minutes: 20
-    # `published` is 'true' only when a build was actually published; cancelled,
-    # superseded and duplicate runs succeed without it (publication.report_published).
-    outputs:
-      published: ${{ steps.publication.outputs.published }}
     steps:
       - name: Install publication tools
         # openssl signs the GitHub App JWT for the Windows hosted-artifact fetch.
@@ -65,7 +61,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CHECKOUT_SHA"
 
       - name: Publish only a complete current-main build
-        id: publication
         env:
           PLATFORM: ${{ inputs.platform }}
           SOURCE_RUN: ${{ inputs.run_id }}
@@ -132,25 +127,6 @@ jobs:
           from release import Forgejo
           Forgejo().call('POST', '/actions/workflows/releases.yml/dispatches',
                          {'ref': 'main', 'inputs': {}})
-          PY
-
-      # Old Forgejo beta prereleases (macos-stable-<build>, ~200 MB each) are pruned
-      # by forgejo-prune.yml: its own run and concurrency group, outside the shared
-      # release lock, so it never delays a publication or promotion and its failure
-      # never turns this run red. Started only after a Mac build was published.
-      - name: Start Forgejo beta pruning after a Mac publication
-        if: inputs.platform == 'macos' && needs.publish.outputs.published == 'true'
-        continue-on-error: true
-        env:
-          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORGEJO_URL: ${{ github.server_url }}
-        run: |
-          python3 - <<'PY'
-          import sys
-          sys.path.insert(0, 'scripts/updater')
-          from release import Forgejo
-          Forgejo().call('POST', '/actions/workflows/forgejo-prune.yml/dispatches',
-                         {'ref': 'main', 'inputs': {}}, timeout=30)
           PY
 
   # A failed publication of a completed build is re-dispatched from the same

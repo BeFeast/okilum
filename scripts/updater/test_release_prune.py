@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
@@ -380,38 +381,58 @@ class StreamingTimeoutTests(unittest.TestCase):
                 clock.run(release.Forgejo().call, 'GET', '/releases?page=1&limit=50')
 
 
+class DaemonThreadTests(unittest.TestCase):
+    def test_hung_request_cannot_keep_the_process_alive(self):
+        # A request that never returns is abandoned at the deadline; its worker is a
+        # daemon thread, so the interpreter still exits right after prune returns.
+        script = (
+            'import sys, threading\n'
+            f'sys.path.insert(0, {str(Path(release.__file__).parent)!r})\n'
+            'import release\n'
+            'hang = threading.Event()\n'
+            'def call(*args, timeout):\n'
+            '    hang.wait()\n'
+            'clock = release.Budget(0.2, 0.1)\n'
+            'try:\n'
+            '    clock.run(call, "GET", "/releases")\n'
+            'except TimeoutError:\n'
+            '    pass\n'
+            'workers = [t for t in threading.enumerate() if t is not threading.main_thread()]\n'
+            'assert workers and all(t.daemon for t in workers), workers\n'
+            'print("exiting", len(workers))\n')
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'exiting 1')
+        self.assertLess(time.monotonic() - started, 10)
+
+
 class WorkflowTests(unittest.TestCase):
     def load(self, name):
         return yaml.safe_load((ROOT / '.forgejo/workflows' / name).read_text())
 
-    def test_prune_has_its_own_workflow_outside_the_release_lock(self):
+    def test_prune_is_its_own_scheduled_workflow_outside_the_release_lock(self):
         prune = self.load('forgejo-prune.yml')
-        self.assertEqual(set(prune[True]), {'workflow_dispatch'})  # YAML 1.1 reads `on` as True
+        events = prune[True]  # YAML 1.1 reads `on` as True
+        self.assertEqual(set(events), {'schedule', 'workflow_dispatch'})
+        self.assertEqual(events['schedule'], [{'cron': '17 */6 * * *'}])
         self.assertEqual(prune['concurrency']['group'], 'okilum-forgejo-prune')
-        publish = self.load('release-publish.yml')
-        self.assertNotEqual(prune['concurrency']['group'], 'okilum-macos-release')
-        self.assertNotIn('okilum-forgejo-prune', publish['concurrency']['group'])
-        self.assertIn('okilum-macos-release', publish['concurrency']['group'])
+        self.assertNotIn('okilum-forgejo-prune', self.load('release-publish.yml')['concurrency']['group'])
         job = prune['jobs']['prune']
+        self.assertEqual(job['if'], "github.ref == 'refs/heads/main'")
         self.assertLessEqual(job['timeout-minutes'], 5)
+        self.assertEqual(job['permissions'], {'contents': 'write'})
         self.assertEqual(job['steps'][-1]['run'], 'python3 scripts/updater/release.py --app okilum prune')
-        # No prune job left in the locked publication run.
-        self.assertEqual(set(publish['jobs']), {'publish', 'refresh', 'retry'})
-        self.assertNotIn('okilum prune', json.dumps(publish))
 
-    def test_prune_starts_only_after_an_actual_mac_publication_and_never_fails_the_run(self):
-        jobs = self.load('release-publish.yml')['jobs']
-        publication = next(s for s in jobs['publish']['steps'] if s.get('id') == 'publication')
-        self.assertIn('publication.py publish', publication['run'])
-        self.assertEqual(jobs['publish']['outputs']['published'], '${{ steps.publication.outputs.published }}')
-        start = next(s for s in jobs['refresh']['steps'] if 'forgejo-prune.yml/dispatches' in s.get('run', ''))
-        self.assertEqual(start['if'], "inputs.platform == 'macos' && needs.publish.outputs.published == 'true'")
-        self.assertIs(start['continue-on-error'], True)
-        self.assertEqual(jobs['refresh']['needs'], 'publish')
-        self.assertNotIn('always()', jobs['refresh']['if'])
-        # Only a failed publish job is retried; neither refresh nor prune is.
-        self.assertEqual(jobs['retry']['needs'], 'publish')
-        self.assertIn("needs.publish.result == 'failure'", jobs['retry']['if'])
+    def test_no_publication_or_promotion_workflow_refers_to_pruning(self):
+        for path in sorted((ROOT / '.forgejo/workflows').glob('*.yml')):
+            if path.name == 'forgejo-prune.yml':
+                continue
+            with self.subTest(workflow=path.name):
+                text = path.read_text()
+                self.assertNotIn('forgejo-prune', text)
+                self.assertNotIn('okilum prune', text)
+                self.assertNotIn('prune_releases', text)
 
 
 class PromotePrunedBuildTests(unittest.TestCase):

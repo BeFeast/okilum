@@ -13,9 +13,9 @@ https://updates.befeast.com, one folder per app: `<app>/appcast.xml` and
 has a `macos-stable` release (Okilum's feed up to build 5873), the appcast is
 mirrored there too.
 
-`prune` deletes old Forgejo beta prereleases. It runs in its own workflow,
-forgejo-prune.yml, which release-publish.yml starts only after a Mac build was
-actually published; it holds no release lock and never fails a publication. The newest 30 `macos-stable-<build>` prereleases stay, as do the
+`prune` deletes old Forgejo beta prereleases. It runs only in its own scheduled
+workflow, forgejo-prune.yml, with no link to any publication or promotion
+workflow and no shared lock. The newest 30 `macos-stable-<build>` prereleases stay, as do the
 feed head, the current Stable build and every build newer than it, every
 non-prerelease and every other tag. R2 keeps every build; git tags are never
 deleted. It is best effort within a 120-second budget (20 s per request).
