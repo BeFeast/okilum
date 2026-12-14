@@ -1,9 +1,13 @@
-//! Reading preferences presentation; persistence belongs to reader_ui_state.
-use super::*;
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use reader_settings::setting_row;
+//! Reading preferences presentation; persistence belongs to `reader_ui_state` (#3233, epic #3241).
+use crate::prelude::*;
+use crate::reader_ui_state;
+use crate::settings_row::setting_row;
+use gpui_component::{
+    slider::{Slider, SliderEvent, SliderState},
+    IconName,
+};
 
-pub(crate) fn render(window: &mut Window, cx: &mut App) -> AnyElement {
+pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
     let width_slider = reading_width_slider(window, cx);
     v_flex()
         .gap_4()

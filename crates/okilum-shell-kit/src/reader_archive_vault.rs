@@ -358,6 +358,54 @@ pub struct ArchiveAction {
     pub tooltip: String,
 }
 
+pub type BannerAction = std::rc::Rc<dyn Fn(&mut gpui::App)>;
+
+/// Banner shown when an archive successor lookup reports a notice or fallback path map.
+pub fn render_archive_lookup_banner(
+    message: String,
+    fallback_vault_name: Option<String>,
+    on_open_path_map: Option<BannerAction>,
+    on_dismiss: BannerAction,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    use crate::prelude::*;
+    use gpui_component::IconName;
+    h_flex()
+        .debug_selector(|| "archive-lookup-notice".into())
+        .px_4()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(brand::palette(cx).border_subtle)
+        .bg(cx.theme().secondary)
+        .text_sm()
+        .text_color(cx.theme().foreground)
+        .child(div().flex_1().min_w_0().child(message))
+        .when_some(
+            fallback_vault_name.zip(on_open_path_map),
+            |row, (vault_name, on_open)| {
+                let label = open_path_map_label(&vault_name);
+                row.child(
+                    Button::new("archive-open-path-map")
+                        .debug_selector(|| "archive-open-path-map".into())
+                        .small()
+                        .label(label)
+                        .on_click(move |_, _, cx| on_open(cx)),
+                )
+            },
+        )
+        .child(
+            Button::new("archive-notice-dismiss")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Close)
+                .tooltip("Dismiss")
+                .on_click(move |_, _, cx| on_dismiss(cx)),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

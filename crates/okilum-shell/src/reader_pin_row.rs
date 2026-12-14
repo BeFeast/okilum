@@ -14,12 +14,11 @@
 //! has was moved or deleted elsewhere: it stays in the row, marked missing,
 //! until the user removes it.
 use super::*;
-use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_component::menu::PopupMenuItem;
 
 /// Height of the row; it appears only while a pinned file exists.
+#[allow(unused_imports)]
 pub(crate) use okilum_shell_viewers::reader_pin_row::{pin_label, PinnedFile, PIN_ROW_HEIGHT};
-/// A long name is cut so several pins share the row.
-const PIN_MAX_WIDTH: f32 = 220.;
 
 /// «Pin» or «Unpin» for `rel`, shared by every file menu. None where pins do
 /// not exist: a single file opened without its vault, or no file.
@@ -107,126 +106,37 @@ impl Reader {
     /// The row of pinned files, or nothing when no file is pinned.
     #[inline(never)]
     pub(crate) fn render_pin_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pins = self.pinned_files();
+        let pins: Vec<_> = self
+            .pinned_files()
+            .into_iter()
+            .map(|pin| {
+                let entry = self.list_preview_entry(&pin.path, pin.label.clone());
+                (pin, entry)
+            })
+            .collect();
         if pins.is_empty() {
             return None;
         }
-        let p = brand::palette(cx);
-        let reader_palette = brand::reader_palette(cx);
-        let current = self.selected_file().to_owned();
-        let entity = cx.entity().downgrade();
-        let mut list = h_flex()
-            .id("reader-pin-row-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_1()
-            .overflow_x_scroll();
-        for (index, pin) in pins.into_iter().enumerate() {
-            let is_current = pin.path == current;
-            let group = SharedString::from(format!("reader-pin-group-{index}"));
-            let selector = format!("reader-pin-{}", pin.path);
-            let close_selector = format!("reader-unpin-{}", pin.path);
-            let (open_path, close_path, menu_path) =
-                (pin.path.clone(), pin.path.clone(), pin.path.clone());
-            let menu_reader = entity.clone();
-            let missing = pin.missing;
-            let close = div()
-                .id(SharedString::from(format!("reader-unpin-{index}")))
-                .debug_selector(move || close_selector.clone())
-                .flex_none()
-                .rounded(px(4.))
-                .opacity(if is_current || missing { 1. } else { 0. })
-                .group_hover(group.clone(), |s| s.opacity(1.))
-                .hover(move |s| s.bg(reader_palette.hover))
-                .child(
-                    Icon::new(IconName::Close)
-                        .xsmall()
-                        .text_color(reader_palette.text_faint),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.unpin(&close_path, cx);
-                }))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(if missing {
-                        "Remove pin"
-                    } else {
-                        "Unpin"
-                    })
-                    .build(window, cx)
-                });
-            let entry = self.list_preview_entry(&pin.path, pin.label.clone());
-            let label = div()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(pin.label)
-                .when(missing, |label| label.line_through());
-            let chip =
-                h_flex()
-                    .id(SharedString::from(format!("reader-pin-{index}")))
-                    .debug_selector(move || selector.clone())
-                    .group(group)
-                    .flex_none()
-                    .max_w(px(PIN_MAX_WIDTH))
-                    .h(px(26.))
-                    .px_2()
-                    .gap_1()
-                    .rounded(px(6.))
-                    .text_size(px(13.))
-                    .cursor_pointer()
-                    .text_color(if missing {
-                        p.text_muted
-                    } else if is_current {
-                        p.text
-                    } else {
-                        p.text_muted
-                    })
-                    .when(is_current, |chip| chip.bg(p.selected))
-                    .hover(move |chip| chip.bg(reader_palette.hover).text_color(p.text))
-                    .child(
-                        Icon::default()
-                            .path(brand::READER_PIN_ICON)
-                            .xsmall()
-                            .text_color(if is_current {
-                                p.accent
-                            } else {
-                                reader_palette.text_faint
-                            }),
-                    )
-                    .child(label)
-                    .child(close)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_pinned(&open_path, window, cx)
-                    }));
-            list = list.child(
-                div()
-                    .id(("pin-menu", index))
-                    .flex_none()
-                    .child(reader_recent::list_hover(chip, &self.vault_root, entry))
-                    .context_menu(move |menu, window, cx| {
-                        pin_row_menu(menu, &menu_reader, &menu_path, missing, window, cx)
-                    }),
-            );
-        }
-        Some(
-            h_flex()
-                .id("reader-pin-row")
-                .debug_selector(|| "reader-pin-row".into())
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .h(px(PIN_ROW_HEIGHT))
-                .px_4()
-                .gap_1()
-                .border_b_1()
-                .border_color(p.border_subtle)
-                .child(list)
-                .into_any_element(),
+        let open_reader = cx.entity().downgrade();
+        let unpin_reader = cx.entity().downgrade();
+        let menu_reader = cx.entity().downgrade();
+        let vault_root = self.vault_root.clone();
+        okilum_shell_viewers::reader_pin_row::render_pin_row(
+            pins,
+            self.selected_file(),
+            Rc::new(move |el, entry| {
+                reader_recent::list_hover(el, &vault_root, entry).into_any_element()
+            }),
+            Rc::new(move |path, window, cx| {
+                let _ = open_reader.update(cx, |this, cx| this.open_pinned(path, window, cx));
+            }),
+            Rc::new(move |path, cx| {
+                let _ = unpin_reader.update(cx, |this, cx| this.unpin(path, cx));
+            }),
+            Rc::new(move |menu, path, missing, window, cx| {
+                pin_row_menu(menu, &menu_reader, path, missing, window, cx)
+            }),
+            cx,
         )
     }
 }

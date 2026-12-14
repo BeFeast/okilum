@@ -10,7 +10,31 @@ use gpui_component::{
     Icon,
 };
 
-use crate::reader_ui_state;
+use crate::{brand, reader_ui_state};
+
+/// Measure a toolbar label at the reader chrome font size.
+pub fn toolbar_text_width(text: &str, weight: gpui::FontWeight, window: &Window) -> f32 {
+    let mut font = window.text_style().font();
+    font.weight = weight;
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(
+            text.to_owned().into(),
+            px(brand::READER_CHROME_FONT_SIZE),
+            &[run],
+            None,
+        )
+        .width()
+        .as_f32()
+}
 
 /// A run of header controls. The standalone header lives inside the window's
 /// TitleBar, which starts a window move on press and zooms on double-click;

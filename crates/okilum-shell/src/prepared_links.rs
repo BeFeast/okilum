@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[allow(unused_imports)]
 pub(crate) use okilum_shell_text::prepared_links::{
     decorate_snippet, external_tooltip, presentation, snippet_links, PreparedDocument, States,
 };

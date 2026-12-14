@@ -1,29 +1,13 @@
 use super::*;
+#[allow(unused_imports)]
+pub(super) use okilum_shell_text::reader_sidebar_actions::{
+    sidebar_visible_actions, SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU,
+    SIDEBAR_ACTION_SLOT, SIDEBAR_AVATAR, SIDEBAR_NAME_CHROME, SIDEBAR_NAME_GAP, SIDEBAR_NAME_MIN,
+    VAULT_ACCENT_LINE,
+};
 #[cfg(any(unix, windows))]
 use reader_sidebar::tree_chrome::creation_destination;
 pub(super) use reader_sidebar::tree_chrome::{tree_row_base, TREE_ROW_HEIGHT};
-
-/// One row of the browsing sidebar (#369).
-#[derive(Clone)]
-pub(super) enum SideItem {
-    Empty(&'static str),
-    Tree(reader_tree::Row),
-    /// The name gets its own full-width row; options cannot shrink its input.
-    #[cfg(any(unix, windows))]
-    Create(Entity<InputState>, usize, bool),
-    #[cfg(any(unix, windows))]
-    CreateOptions(
-        usize,
-        bool,
-        Vec<String>,
-        Option<String>,
-        (SharedString, SharedString),
-    ),
-    #[cfg(any(unix, windows))]
-    CreateError(String, usize),
-    #[cfg(any(unix, windows))]
-    Rename(Entity<InputState>, usize, bool),
-}
 
 #[cfg(any(unix, windows))]
 fn append_creation_rows(
@@ -49,129 +33,37 @@ fn append_creation_rows(
     ));
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum TreeKey {
-    Down,
-    Up,
-    Right,
-    Left,
-    Open,
-    ExpandSubtree,
-    CollapseSubtree,
-}
-/// #774: the vault accent line height.
-pub(super) const VAULT_ACCENT_LINE: f32 = 2.;
-/// The project's avatar in the sidebar header (#1627).
-const SIDEBAR_AVATAR: f32 = 18.;
-
-pub(super) const HIDDEN_FILES_MENU: &str = "Show hidden files";
-/// One sidebar header action (#1512): a 28 px button and its 2 px gap.
-pub(super) const SIDEBAR_ACTION_SLOT: f32 = 30.;
-/// Gap between the name, the spacer and the action group.
-pub(super) const SIDEBAR_NAME_GAP: f32 = 4.;
-/// The name button's padding and its ▾ caret around the text.
-const SIDEBAR_NAME_CHROME: f32 = 30.;
-/// The name keeps at least this much, caret included, before an action
-/// moves into ⋯; a longer name is cut with an ellipsis first (#1512).
-pub(super) const SIDEBAR_NAME_MIN: f32 = 80.;
-
-/// The sidebar header's actions, in their fixed order (#1512). The order is
-/// also their priority: a narrow sidebar sends the trailing ones into ⋯.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SidebarAction {
-    NewNote,
-    /// Today's daily note (#3182).
-    DailyNote,
-    NewFolder,
-    CollapseAll,
-    ShowHidden,
+pub(super) fn sidebar_action_box(action: SidebarAction) -> Box<dyn Action> {
+    match action {
+        SidebarAction::NewNote => Box::new(NewNote),
+        SidebarAction::DailyNote => Box::new(OpenDailyNote),
+        SidebarAction::NewFolder => Box::new(NewFolder),
+        SidebarAction::CollapseAll => Box::new(CollapseFolders),
+        SidebarAction::ShowHidden => Box::new(ToggleHiddenFiles),
+    }
 }
 
-impl SidebarAction {
-    pub(super) const ALL: [Self; 5] = [
-        Self::NewNote,
-        Self::DailyNote,
-        Self::NewFolder,
-        Self::CollapseAll,
-        Self::ShowHidden,
-    ];
+pub(super) fn sidebar_action_tooltip(action: SidebarAction, cx: &App) -> SharedString {
+    reader_shortcuts::hint(action.label(), sidebar_action_box(action).as_ref(), cx)
+}
 
-    /// Only these leave the row for ⋯ on a narrow sidebar; they trail the
-    /// fixed ones, so the spilled tail is always a run of them.
-    pub(super) fn spills(self) -> bool {
-        matches!(self, Self::ShowHidden)
-    }
-
-    /// Creating files needs the platform file layer.
-    pub(super) fn available() -> &'static [Self] {
-        const WITHOUT_FILES: [SidebarAction; 2] =
-            [SidebarAction::CollapseAll, SidebarAction::ShowHidden];
-        if cfg!(any(unix, windows)) {
-            &Self::ALL
-        } else {
-            &WITHOUT_FILES
-        }
-    }
-
-    pub(super) fn id(self) -> &'static str {
-        match self {
-            Self::NewNote => "sidebar-new-note",
-            Self::DailyNote => "sidebar-daily-note",
-            Self::NewFolder => "sidebar-new-folder",
-            Self::CollapseAll => "sidebar-collapse-all",
-            Self::ShowHidden => "sidebar-show-hidden",
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::NewNote => "New note",
-            Self::DailyNote => "Today's note",
-            Self::NewFolder => "New folder",
-            Self::CollapseAll => "Collapse all folders",
-            Self::ShowHidden => HIDDEN_FILES_MENU,
-        }
-    }
-
-    pub(super) fn action(self) -> Box<dyn Action> {
-        match self {
-            Self::NewNote => Box::new(NewNote),
-            Self::DailyNote => Box::new(OpenDailyNote),
-            Self::NewFolder => Box::new(NewFolder),
-            Self::CollapseAll => Box::new(CollapseFolders),
-            Self::ShowHidden => Box::new(ToggleHiddenFiles),
-        }
-    }
-
-    pub(super) fn tooltip(self, cx: &App) -> SharedString {
-        reader_shortcuts::hint(self.label(), self.action().as_ref(), cx)
-    }
-
-    /// Show hidden is a toggle: its icon says whether hidden files show.
-    pub(super) fn icon(self, show_hidden: bool) -> Icon {
-        match self {
-            Self::NewNote => Icon::default().path("icons/square-pen.svg"),
-            Self::DailyNote => Icon::new(IconName::Calendar),
-            Self::NewFolder => Icon::default().path("icons/folder-plus.svg"),
-            Self::CollapseAll => Icon::default().path(brand::READER_COLLAPSE_ICON),
-            Self::ShowHidden if show_hidden => Icon::new(IconName::Eye),
-            Self::ShowHidden => Icon::new(IconName::EyeOff),
-        }
-    }
-
-    pub(super) fn run(self, reader: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
-        match self {
-            #[cfg(any(unix, windows))]
-            Self::NewNote => reader.new_note(None, window, cx),
-            #[cfg(any(unix, windows))]
-            Self::DailyNote => reader.open_daily_note(window, cx),
-            #[cfg(any(unix, windows))]
-            Self::NewFolder => reader.new_folder(None, window, cx),
-            Self::CollapseAll => reader.collapse_folders(cx),
-            Self::ShowHidden => reader.toggle_hidden_files(cx),
-            #[cfg(not(any(unix, windows)))]
-            Self::NewNote | Self::DailyNote | Self::NewFolder => {}
-        }
+pub(super) fn run_sidebar_action(
+    action: SidebarAction,
+    reader: &mut Reader,
+    window: &mut Window,
+    cx: &mut Context<Reader>,
+) {
+    match action {
+        #[cfg(any(unix, windows))]
+        SidebarAction::NewNote => reader.new_note(None, window, cx),
+        #[cfg(any(unix, windows))]
+        SidebarAction::DailyNote => reader.open_daily_note(window, cx),
+        #[cfg(any(unix, windows))]
+        SidebarAction::NewFolder => reader.new_folder(None, window, cx),
+        SidebarAction::CollapseAll => reader.collapse_folders(cx),
+        SidebarAction::ShowHidden => reader.toggle_hidden_files(cx),
+        #[cfg(not(any(unix, windows)))]
+        SidebarAction::NewNote | SidebarAction::DailyNote | SidebarAction::NewFolder => {}
     }
 }
 
@@ -180,55 +72,7 @@ pub(super) fn sidebar_action_click(
     action: SidebarAction,
 ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
-        let _ = reader.update(cx, |this, cx| action.run(this, window, cx));
-    }
-}
-
-/// How many header actions fit beside the name (#1512). New note, New
-/// folder and Collapse all always stay; only Show hidden
-/// move into ⋯, which then takes a slot of its own. The name gives way
-/// first, down to its minimum; below that it is cut with an ellipsis.
-pub(super) fn sidebar_visible_actions(
-    available: f32,
-    name: f32,
-    actions: &[SidebarAction],
-) -> usize {
-    let total = actions.len();
-    let fixed = actions.iter().filter(|action| !action.spills()).count();
-    let name = name.min(SIDEBAR_NAME_MIN);
-    (fixed..=total)
-        .rev()
-        .find(|&visible| {
-            name + (visible + usize::from(visible < total)) as f32 * SIDEBAR_ACTION_SLOT
-                <= available
-        })
-        .unwrap_or(fixed)
-}
-
-/// The sidebar name's menu (#1512).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SidebarNameItem {
-    SwitchVault,
-    RevealVault,
-    VaultSettings,
-    SwitchProject,
-    ChangeProjectIcon,
-    RevealProject,
-    LeaveProject,
-}
-
-impl SidebarNameItem {
-    pub(super) fn label(self) -> SharedString {
-        use platform::labels::Os;
-        match self {
-            Self::SwitchVault => "Open folder…".into(),
-            Self::RevealVault => Os::CURRENT.reveal_named("vault").into(),
-            Self::VaultSettings => "Vault settings".into(),
-            Self::SwitchProject => "Switch project…".into(),
-            Self::ChangeProjectIcon => "Change icon…".into(),
-            Self::RevealProject => Os::CURRENT.reveal_named("project").into(),
-            Self::LeaveProject => "Leave project".into(),
-        }
+        let _ = reader.update(cx, |this, cx| run_sidebar_action(action, this, window, cx));
     }
 }
 
@@ -1288,7 +1132,7 @@ impl Reader {
                 reader_icon_button(
                     action.id(),
                     action.icon(show_hidden),
-                    action.tooltip(cx),
+                    sidebar_action_tooltip(action, cx),
                     cx,
                 )
                 .selected(toggled)
@@ -1307,7 +1151,7 @@ impl Reader {
                             menu.item(
                                 PopupMenuItem::new(action.label())
                                     .checked(action == SidebarAction::ShowHidden && show_hidden)
-                                    .action(action.action())
+                                    .action(sidebar_action_box(action))
                                     .on_click(sidebar_action_click(menu_reader.clone(), action)),
                             )
                         })

@@ -359,128 +359,66 @@ impl Reader {
         if rows.is_empty() {
             return None;
         }
-        let collapsed = self.sidebar.open_drafts_collapsed;
         let now = reader_sidebar::now();
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().accent;
-        Some(
-            v_flex()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    Button::new("open-drafts-collapse")
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .icon(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .label("Open / Drafts")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.open_drafts_collapsed =
-                                !this.sidebar.open_drafts_collapsed;
-                            this.save_sidebar(cx);
-                            cx.notify();
-                        })),
-                )
-                .when(!collapsed, |section| {
-                    section.child(
-                        v_flex()
-                            .id("open-drafts-rows")
-                            .max_h(px(192.))
-                            .overflow_y_scroll()
-                            .children(rows.into_iter().map(|row| {
-                                let open = row.item.clone();
-                                let key = SharedString::from(match &row.item {
-                                    Item::Scratch(file) => file.to_string_lossy().into_owned(),
-                                    Item::Note(path) => path.clone(),
-                                });
-                                let entry = match &row.item {
-                                    Item::Scratch(file) => reader_title_nav::Entry {
-                                        path: file.to_string_lossy().into_owned(),
-                                        label: row.label.clone(),
-                                        vault_root: file.parent().map(Path::to_path_buf),
-                                        unsaved: true,
-                                        ..Default::default()
-                                    },
-                                    Item::Note(path) => {
-                                        self.list_preview_entry(path, row.label.clone())
-                                    }
-                                };
-                                let close_label = row.label.clone();
-                                h_flex()
-                                    .id(key)
-                                    .w_full()
-                                    .px_1()
-                                    .child(reader_recent::list_hover(
-                                        div()
-                                            .id("open")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(px(24.))
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .pl_1()
-                                            .rounded_sm()
-                                            .cursor_pointer()
-                                            .hover(move |style| style.bg(accent))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_draft_item(&open, window, cx);
-                                            }))
-                                            .child(div().w(px(8.)).flex_shrink_0().when(
-                                                row.dirty,
-                                                |marker| {
-                                                    marker.child(
-                                                        div()
-                                                            .size(px(5.))
-                                                            .rounded_full()
-                                                            .bg(cx.theme().primary),
-                                                    )
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_sm()
-                                                    .truncate()
-                                                    .child(row.label),
-                                            )
-                                            .children(row.suffix.map(|suffix| {
-                                                div().flex_shrink_0().text_sm().child(suffix)
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(reader_sidebar::age_label(
-                                                        row.modified,
-                                                        now,
-                                                    )),
-                                            ),
-                                        &self.vault_root,
-                                        entry,
-                                    ))
-                                    .child(
-                                        reader_icon_button("close", IconName::Close, "Close", cx)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.close_draft_item(
-                                                    &row.item,
-                                                    &close_label,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                            })),
-                    )
-                })
-                .into_any_element(),
+        let reader = cx.entity().downgrade();
+        let vault_root = self.vault_root.clone();
+        let view_rows = rows
+            .into_iter()
+            .map(|row| {
+                let open = row.item.clone();
+                let close_item = row.item.clone();
+                let key = SharedString::from(match &row.item {
+                    Item::Scratch(file) => file.to_string_lossy().into_owned(),
+                    Item::Note(path) => path.clone(),
+                });
+                let entry = match &row.item {
+                    Item::Scratch(file) => reader_title_nav::Entry {
+                        path: file.to_string_lossy().into_owned(),
+                        label: row.label.clone(),
+                        vault_root: file.parent().map(Path::to_path_buf),
+                        unsaved: true,
+                        ..Default::default()
+                    },
+                    Item::Note(path) => self.list_preview_entry(path, row.label.clone()),
+                };
+                let close_label = row.label.clone();
+                let open_reader = reader.clone();
+                let close_reader = reader.clone();
+                let root = vault_root.clone();
+                okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
+                    key,
+                    label: row.label,
+                    suffix: row.suffix,
+                    dirty: row.dirty,
+                    age: reader_sidebar::age_label(row.modified, now),
+                    wrap_hover: Box::new(move |el| {
+                        reader_recent::list_hover(el, &root, entry).into_any_element()
+                    }),
+                    on_open: Rc::new(move |window, cx| {
+                        let _ = open_reader.update(cx, |this, cx| {
+                            this.open_draft_item(&open, window, cx);
+                        });
+                    }),
+                    on_close: Rc::new(move |window, cx| {
+                        let _ = close_reader.update(cx, |this, cx| {
+                            this.close_draft_item(&close_item, &close_label, window, cx);
+                        });
+                    }),
+                }
+            })
+            .collect();
+        let toggle_reader = reader;
+        okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
+            self.sidebar.open_drafts_collapsed,
+            view_rows,
+            Rc::new(move |cx| {
+                let _ = toggle_reader.update(cx, |this, cx| {
+                    this.sidebar.open_drafts_collapsed = !this.sidebar.open_drafts_collapsed;
+                    this.save_sidebar(cx);
+                    cx.notify();
+                });
+            }),
+            cx,
         )
     }
 }

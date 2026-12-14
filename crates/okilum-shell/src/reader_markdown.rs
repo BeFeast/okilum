@@ -25,28 +25,8 @@ struct LocalImages {
     caption: String,
 }
 
-pub(super) fn backlink_occurrence(
-    b: &Backlink,
-) -> (String, Option<std::ops::Range<usize>>, Option<String>) {
-    let (mut context, mut link) = b.context_plain_with_link();
-    // A frontmatter relation reads as «key: Target» (#386)
-    // and lands at the top: frontmatter is not rendered.
-    let property = b.property.is_some();
-    if let Some(key) = &b.property {
-        let target = link
-            .clone()
-            .and_then(|r| context.get(r).map(str::to_owned))
-            .unwrap_or_else(|| b.link.clone());
-        let prefix = format!("{key}: ");
-        link = Some(prefix.len()..prefix.len() + target.len());
-        context = prefix + &target;
-    }
-    // Where to land: the linking line itself, which tells
-    // occurrences apart better than the link text.
-    let jump = (!property).then(|| context.chars().take(48).collect::<String>());
-    let (context, link) = text_ranges::snippet(context, link, 160);
-    (context, link, jump)
-}
+#[allow(unused_imports)]
+pub(super) use okilum_shell_text::reader_right_panel_ui::backlink_occurrence;
 
 /// Install the reader's Markdown plugins and link handler on a TextView.
 /// Recursive on purpose: a callout body is rendered by a nested TextView

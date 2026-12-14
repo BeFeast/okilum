@@ -6,9 +6,7 @@ mod frame_probe;
 mod navigation;
 use super::*;
 use navigation::{Entry, Key, Navigation, RowId};
-use okilum_core::now_feed::{
-    self, FeedOpen, LoadOutcome, PresentedGroup, PresentedItem, PresentedRow,
-};
+use okilum_core::now_feed::{self, FeedOpen, LoadOutcome, PresentedItem};
 use okilum_shell_kit::{now_feed_widgets as widgets, now_ideas as ideas};
 use std::collections::BTreeMap;
 

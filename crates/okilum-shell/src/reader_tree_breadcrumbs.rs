@@ -1,47 +1,10 @@
 //! One scroll-context row; document navigation never supplies its ancestry.
 use super::*;
-use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
-
+#[cfg(test)]
+use okilum_shell_kit::reader_tree_breadcrumbs::compact;
+#[allow(unused_imports)]
+pub(crate) use okilum_shell_kit::reader_tree_breadcrumbs::HEIGHT;
 pub(crate) use reader_tree::Ancestors;
-
-pub(crate) const HEIGHT: f32 = 28.;
-
-/// Keep both ends; every omitted segment remains an explicit menu destination.
-fn compact(widths: &[f32], available: f32) -> (Vec<usize>, Vec<usize>) {
-    let total = widths.iter().sum::<f32>() + 16. * widths.len().saturating_sub(1) as f32;
-    if widths.len() < 3 || total <= available {
-        return ((0..widths.len()).collect(), vec![]);
-    }
-    let last = widths.len() - 1;
-    let mut tail = last;
-    let mut used = widths[0] + widths[last] + 60.;
-    while tail > 2 && used + widths[tail - 1] + 16. <= available {
-        tail -= 1;
-        used += widths[tail] + 16.;
-    }
-    (
-        std::iter::once(0).chain(tail..widths.len()).collect(),
-        (1..tail).collect(),
-    )
-}
-
-const INDEX_CONTENT_HEIGHT: f32 = 20.;
-const INDEX_GLYPH_SIZE: f32 = 14.;
-
-/// The same compact Contents SVG as Icon::small, with its actual paint bounds
-/// exposed to the header regression. Inherit the button's normal/disabled tint.
-#[derive(IntoElement)]
-struct IndexGlyph;
-impl RenderOnce for IndexGlyph {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        svg()
-            .path("icons/list.svg")
-            .size(px(INDEX_GLYPH_SIZE))
-            .flex_none()
-            .text_color(window.text_style().color)
-            .debug_selector(|| "tree-vault-index-glyph".into())
-    }
-}
 
 impl Reader {
     pub(crate) fn vault_index_path(&self) -> Option<String> {
@@ -56,116 +19,9 @@ impl Reader {
         let root = self.vault_root.clone();
         let generation = self.watcher_generation;
         let reader = cx.entity().downgrade();
-        let open_reader = reader.clone();
-        let open_root = root.clone();
-        let open_path = path.clone();
-        let tooltip = path.as_ref().map_or_else(
-            || "No unambiguous index note in this vault".to_owned(),
-            |path| format!("{path}\n{}", root.join(path).display()),
-        );
         let pinned = path
             .as_ref()
             .is_some_and(|path| self.sidebar.pinned.contains(path));
-        let title = Button::new("tree-vault-index")
-            .ghost()
-            .small()
-            .accessibility_label("Vault Index")
-            .w_full()
-            .justify_start()
-            .px(px(4.))
-            // Button's built-in label centers itself in the available width.
-            // A full-width start-aligned child keeps Contents + title at the tree inset.
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .h(px(INDEX_CONTENT_HEIGHT))
-                    .items_center()
-                    .justify_start()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(16.))
-                            .h(px(INDEX_CONTENT_HEIGHT))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .debug_selector(|| "tree-vault-index-icon".into())
-                            .child(IndexGlyph),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .h(px(INDEX_CONTENT_HEIGHT))
-                            .line_height(px(INDEX_CONTENT_HEIGHT))
-                            .text_ellipsis()
-                            .debug_selector(|| "tree-vault-index-label".into())
-                            .child("Vault Index"),
-                    ),
-            )
-            .tooltip(tooltip)
-            .disabled(path.is_none())
-            .min_w_0()
-            .overflow_hidden()
-            .debug_selector(|| "tree-vault-index".into())
-            .on_click(move |_, window, cx| {
-                let Some(path) = &open_path else { return };
-                let _ = open_reader.update(cx, |this, cx| {
-                    if this.vault_root == open_root && this.watcher_generation == generation {
-                        this.select_panel_note(reader_layout::Panel::Notes, path, None, window, cx);
-                    }
-                });
-            });
-        let menu_reader = reader.clone();
-        let title = h_flex()
-            .justify_start()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(title)
-            .context_menu(move |menu, _, _| {
-                let Some(path) = path.clone() else {
-                    return menu;
-                };
-                let reveal_root = root.clone();
-                let reveal_path = path.clone();
-                let reveal_reader = menu_reader.clone();
-                let pin_root = root.clone();
-                let pin_reader = menu_reader.clone();
-                menu.item(
-                    PopupMenuItem::new(crate::platform::labels::Os::CURRENT.reveal()).on_click(
-                        move |_, window, cx| {
-                            let _ = reveal_reader.update(cx, |this, cx| {
-                                if this.vault_root == reveal_root
-                                    && this.watcher_generation == generation
-                                {
-                                    reader_files::run(
-                                        reader_files::FileAction::Reveal,
-                                        &reveal_root,
-                                        &reveal_path,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            });
-                        },
-                    ),
-                )
-                .item(
-                    PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" }).on_click(
-                        move |_, _, cx| {
-                            let _ = pin_reader.update(cx, |this, cx| {
-                                if this.vault_root == pin_root
-                                    && this.watcher_generation == generation
-                                {
-                                    this.toggle_pin(&path, cx);
-                                }
-                            });
-                        },
-                    ),
-                )
-            });
         let mut actions = h_flex().flex_none().gap_0p5();
         for &action in SidebarAction::available() {
             let tooltip = if action == SidebarAction::ShowHidden {
@@ -175,11 +31,11 @@ impl Reader {
                     } else {
                         "Show hidden files"
                     },
-                    action.action().as_ref(),
+                    reader_sidebar_view::sidebar_action_box(action).as_ref(),
                     cx,
                 )
             } else {
-                action.tooltip(cx)
+                reader_sidebar_view::sidebar_action_tooltip(action, cx)
             };
             actions = actions.child(
                 reader_icon_button(
@@ -193,30 +49,65 @@ impl Reader {
                 .on_click({
                     let reader = reader.clone();
                     move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| action.run(this, window, cx));
+                        let _ = reader.update(cx, |this, cx| {
+                            reader_sidebar_view::run_sidebar_action(action, this, window, cx)
+                        });
                     }
                 }),
             );
         }
-        h_flex()
-            .debug_selector(|| "tree-index-header".into())
-            .h(px(32.))
-            .items_center()
-            .flex_none()
-            .w_full()
-            .px_2()
-            .gap_1()
-            .child(title)
-            .when_some(self.tree.rules_of(self.tree.scope()), |row, path| {
-                row.child(reader_tree_rules::badge(
-                    path,
-                    reader.clone(),
-                    self.vault_root.clone(),
-                    generation,
-                ))
-            })
-            .child(actions)
-            .into_any_element()
+        let open_reader = reader.clone();
+        let open_root = root.clone();
+        let reveal_reader = reader.clone();
+        let reveal_root = root.clone();
+        let pin_reader = reader.clone();
+        let pin_root = root.clone();
+        okilum_shell_kit::reader_tree_breadcrumbs::render_tree_header(
+            okilum_shell_kit::reader_tree_breadcrumbs::TreeHeaderProps {
+                index_path: path,
+                vault_root: root.clone(),
+                pinned,
+                reveal_label: crate::platform::labels::Os::CURRENT.reveal(),
+                on_open_index: Rc::new(move |path, window, cx| {
+                    let _ = open_reader.update(cx, |this, cx| {
+                        if this.vault_root == open_root && this.watcher_generation == generation {
+                            this.select_panel_note(
+                                reader_layout::Panel::Notes,
+                                path,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+                on_reveal_index: Rc::new(move |path, window, cx| {
+                    let _ = reveal_reader.update(cx, |this, cx| {
+                        if this.vault_root == reveal_root && this.watcher_generation == generation {
+                            reader_files::run(
+                                reader_files::FileAction::Reveal,
+                                &reveal_root,
+                                path,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }),
+                on_toggle_pin: Rc::new(move |path, cx| {
+                    let _ = pin_reader.update(cx, |this, cx| {
+                        if this.vault_root == pin_root && this.watcher_generation == generation {
+                            this.toggle_pin(path, cx);
+                        }
+                    });
+                }),
+                rules_badge: self.tree.rules_of(self.tree.scope()).map(|path| {
+                    reader_tree_rules::badge(path, reader.clone(), root, generation)
+                        .into_any_element()
+                }),
+                actions: actions.into_any_element(),
+            },
+        )
     }
 
     fn scroll_to_tree_ancestor(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -237,149 +128,29 @@ impl Reader {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = &self.tree_sticky;
-        let earlier = &self.tree_earlier_roots;
-        if rows.is_empty() && earlier.is_empty() {
-            return div().into_any_element();
-        }
         let measured = f32::from(self.tree_scroll.0.borrow().base_handle.bounds().size.width);
         let width = if measured > 0. {
             measured
         } else {
             self.panel_widths.notes - 16.
         };
-        let widths: Vec<_> = rows
-            .iter()
-            .map(|row| toolbar_text_width(&row.label, FontWeight::NORMAL, window) + 12.)
-            .collect();
-        let indicator = format!("↑ {}", earlier.len());
-        let lead = if earlier.is_empty() {
-            0.
-        } else {
-            toolbar_text_width(&indicator, FontWeight::NORMAL, window) + 24.
-        };
-        let (visible, hidden) = compact(&widths, (width - 12. - lead).max(0.));
         let root = self.vault_root.clone();
         let generation = self.watcher_generation;
         let reader = cx.entity().downgrade();
-        let click = move |path: String| {
-            let reader = reader.clone();
-            let root = root.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        okilum_shell_kit::reader_tree_breadcrumbs::render_tree_breadcrumbs(
+            &self.tree_sticky,
+            &self.tree_earlier_roots,
+            width,
+            Rc::new(move |path, cx| {
                 let _ = reader.update(cx, |this, cx| {
                     if this.vault_root == root && this.watcher_generation == generation {
                         this.scroll_to_tree_ancestor(&path, cx);
                     }
                 });
-            }
-        };
-        let mut strip = h_flex()
-            .id("tree-scroll-breadcrumbs")
-            .debug_selector(|| "tree-scroll-breadcrumbs".into())
-            .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h(px(HEIGHT))
-            .px_1()
-            .gap_0p5()
-            .overflow_hidden()
-            .bg(brand::palette(cx).sidebar)
-            .occlude()
-            .text_size(px(12.));
-        if !earlier.is_empty() {
-            let tooltip = format!(
-                "Earlier root folders\n{}",
-                earlier
-                    .iter()
-                    .map(|row| row.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            let destinations = earlier.clone();
-            let click = click.clone();
-            strip = strip
-                .child(
-                    Button::new("tree-earlier-roots")
-                        .ghost()
-                        .xsmall()
-                        .flex_none()
-                        .label(indicator)
-                        .accessibility_label(format!("{} earlier root folders", earlier.len()))
-                        .tooltip(tooltip)
-                        .debug_selector(|| "tree-earlier-roots".into())
-                        .dropdown_menu(move |menu, _, _| {
-                            destinations.iter().fold(menu, |menu, row| {
-                                menu.item(
-                                    PopupMenuItem::new(row.label.clone())
-                                        .on_click(click(row.path.clone())),
-                                )
-                            })
-                        }),
-                )
-                .when(!rows.is_empty(), |strip| {
-                    strip.child(
-                        div()
-                            .flex_none()
-                            .text_color(brand::palette(cx).text_muted)
-                            .child("·"),
-                    )
-                });
-        }
-        for (position, index) in visible.iter().copied().enumerate() {
-            if position > 0 {
-                strip = strip.child(
-                    Icon::new(IconName::ChevronRight)
-                        .xsmall()
-                        .flex_none()
-                        .text_color(brand::palette(cx).text_muted),
-                );
-            }
-            if position == 1 && !hidden.is_empty() {
-                let omitted: Vec<_> = hidden.iter().map(|&index| rows[index].clone()).collect();
-                let click = click.clone();
-                strip = strip
-                    .child(
-                        Button::new("tree-breadcrumb-more")
-                            .ghost()
-                            .xsmall()
-                            .label("…")
-                            .tooltip("More parent folders")
-                            .flex_none()
-                            .debug_selector(|| "tree-breadcrumb-more".into())
-                            .dropdown_menu(move |menu, _, _| {
-                                omitted.iter().fold(menu, |menu, row| {
-                                    menu.item(
-                                        PopupMenuItem::new(row.label.clone())
-                                            .on_click(click(row.path.clone())),
-                                    )
-                                })
-                            }),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronRight)
-                            .xsmall()
-                            .flex_none()
-                            .text_color(brand::palette(cx).text_muted),
-                    );
-            }
-            let row = &rows[index];
-            strip = strip.child(
-                Button::new(SharedString::from(format!("tree-breadcrumb-{}", row.path)))
-                    .ghost()
-                    .xsmall()
-                    .label(row.label.clone())
-                    .tooltip(row.path.clone())
-                    .min_w_0()
-                    .overflow_hidden()
-                    .debug_selector({
-                        let path = row.path.clone();
-                        move || format!("tree-breadcrumb-{path}")
-                    })
-                    .on_click(click(row.path.clone())),
-            );
-        }
-        strip.into_any_element()
+            }),
+            window,
+            cx,
+        )
     }
 }
 
