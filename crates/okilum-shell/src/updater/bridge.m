@@ -25,8 +25,9 @@ typedef bool (*TSAutomaticAdmission)(bool automatic);
 static TSAutomaticAdmission TSAdmitAutomatic;
 static void TSSend(int kind, NSString *text) {
     // A queued Retry starts only after the abandoned Sparkle cycle finishes.
-    // Until then none of that cycle's late callbacks belongs to the new check.
-    if (TSPreparingAbandoned && kind != 12) return;
+    // Until then none of that cycle's late callbacks belongs to the new check,
+    // except focus re-checks (12) and the stuck-retry notice (15).
+    if (TSPreparingAbandoned && kind != 12 && kind != 15) return;
     if (TSReporter) TSReporter(kind, (text ?: @"").UTF8String);
 }
 
@@ -403,7 +404,7 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
     TSSend(0, nil);
 }
 - (void)updater:(SPUUpdater *)updater didAbortWithError:(NSError *)error {
-    if (TSCancelledCycle || TSScheduledCheckSkipped) return;
+    if (TSCancelledCycle || TSScheduledCheckSkipped || TSPreparingAbandoned) return;
     // "No update" can also arrive as an error; it is not a failure. An older
     // source refused at discovery means this build is already newer.
     if (([error.domain isEqualToString:SUSparkleErrorDomain] && error.code == SUNoUpdateError)
@@ -472,7 +473,7 @@ static TSTerminationDelegate *TSTermination;
         TSSend(0, nil); acknowledgement();
         return;
     }
-    if (!TSCancelledCycle && !TSScheduledCheckSkipped) {
+    if (!TSCancelledCycle && !TSScheduledCheckSkipped && !TSPreparingAbandoned) {
         if (!TSRestartAfterCycle) TSEndRestartIntent(nil);
         TSSend(2, error.localizedDescription);
     }
@@ -852,7 +853,9 @@ bool okilum_updater_check(bool download, bool foreground) {
             if (!foreground) return false;
             TSRetryAfterCycle = YES;
             TSRetryDownload = TSRetryDownload || download;
-            // Not started yet: keep the final timed-out UI, not another spinner.
+            // The abandoned Sparkle cycle may never finish. Show plain guidance
+            // immediately instead of leaving Retry visibly inert (#3708).
+            TSSend(15, nil);
             return false;
         }
         TSPreparingAbandoned = NO;
@@ -929,7 +932,9 @@ static void TSAbandonPreparing(void) {
     if (!TSDriver || (!TSDriver.preparing && !TSDriver.verifying)) return;
     if (okilum_updater_install_authorized()) return;
     TSPreparingAbandoned = YES;
-    TSCancelledCycle = YES;
+    // Only set TSCancelledCycle when a Ready installer is being skipped below;
+    // during stuck extraction there is no installer armed on Quit, so Cmd+Q
+    // must remain unblocked when the user quits to recover (#3708).
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
     TSRestartWhenReady = NO;
@@ -949,8 +954,10 @@ static void TSAbandonPreparing(void) {
         quit(NO);
     }
     // Extraction offers no cancellation callback. If Ready was already
-    // presented, Skip now; otherwise showReady... does it when it arrives.
+    // presented, Skip now; otherwise drop any pending Quit waiter so Cmd+Q
+    // is not deadlocked if the stuck cycle never finishes (#3708).
     if (TSDriver.restartReply) [TSDriver cancel];
+    else TSQuitAfterCycle = nil;
 }
 
 void okilum_updater_abandon_preparing(void) {

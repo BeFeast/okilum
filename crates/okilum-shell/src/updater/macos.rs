@@ -32,6 +32,10 @@ extern "C" fn report(kind: c_int, text: *const c_char) {
         super::run_check(super::Trigger::Focus);
         return;
     }
+    if kind == 15 {
+        status::note_retry_blocked();
+        return;
+    }
     let text = if text.is_null() {
         String::new()
     } else {
@@ -306,5 +310,25 @@ mod tests {
         assert!(!beta(), "an explicit Stable choice stays");
         unsafe { okilum_updater_forget_beta() };
         assert!(!beta());
+    }
+
+    #[test]
+    fn report_15_surfaces_reopen_note_while_preparing_is_timed_out() {
+        status::force_preparing_timeout_for_test();
+        report(15, std::ptr::null());
+        assert_eq!(
+            status::get(),
+            CheckStatus::Note(status::PREPARING_STUCK_RETRY_MESSAGE.into())
+        );
+        // Late Ready from the abandoned cycle stays ignored.
+        report(5, c"9.9.9".as_ptr());
+        assert_eq!(
+            status::get(),
+            CheckStatus::Note(status::PREPARING_STUCK_RETRY_MESSAGE.into())
+        );
+        // Queued retry starting after cycle completion reopens Checking.
+        report(9, std::ptr::null());
+        assert_eq!(status::get(), CheckStatus::Checking);
+        status::set(CheckStatus::Idle);
     }
 }
