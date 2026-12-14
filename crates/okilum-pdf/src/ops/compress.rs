@@ -6,12 +6,13 @@
 //! result is strictly smaller than the source.
 
 use crate::output::{check_cancel, verification_ink};
+use crate::signatures::scan_document_signatures;
 use crate::{
-    scan_signatures, write_output, OpenError, OutputCheck, OutputError, OutputTarget, PdfDocument,
-    PublishedOutput, SignatureScan,
+    write_output, OpenError, OutputCheck, OutputError, OutputTarget, PdfDocument, PublishedOutput,
+    SignatureScan,
 };
 use lopdf::xref::XrefEntry;
-use lopdf::{Dictionary, Document, Object, ObjectId};
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,34 +119,24 @@ fn save_compressed_copy_with_limit(
         });
     }
 
-    // 1. Refuse signed PDFs first (and drop the scan's lopdf Document before loading our own).
-    match scan_signatures(bytes) {
-        SignatureScan::Clean => {}
-        SignatureScan::Signed(_) => return Err(CompressError::Signed),
-        SignatureScan::Uncertain(reason) => {
-            if reason.contains("encrypted")
-                || matches!(
-                    PdfDocument::open(bytes.to_vec(), None),
-                    Err(OpenError::NeedsPassword)
-                )
-            {
-                return Err(CompressError::Encrypted);
-            }
-            return Err(CompressError::Unreadable(reason));
-        }
-    }
+    // 1. Fail-safe raw-byte pre-scan and object header completeness scan BEFORE
+    //    calling lopdf (early refusal; strict lopdf checks below are authoritative).
+    validate_raw_single_classic_xref(bytes)?;
+    let raw_object_ids = enumerate_raw_obj_headers(bytes)?;
 
     if cancel.load(Ordering::Acquire) {
         return Err(CompressError::Cancelled);
     }
 
-    // 2. Fail-safe raw-byte pre-scan before calling lopdf: only accept simple,
-    //    single-revision PDFs with a classic xref table.
-    validate_raw_single_classic_xref(bytes)?;
-
-    // 3. Parse with lopdf, verify xref integrity, and refuse encrypted/incremental/damaged PDFs.
+    // 2. Load with lopdf strict mode, verify structural invariants (single
+    //    classic xref section, no recovery, no ObjStm/XRef, no missing raw
+    //    objects), then inspect signatures on the validated document.
     let (proposed, graph_baseline) = {
-        let mut lopdf_doc = match Document::load_mem(bytes) {
+        let strict_options = LoadOptions {
+            strict: true,
+            ..Default::default()
+        };
+        let mut lopdf_doc = match Document::load_mem_with_options(bytes, strict_options) {
             Ok(doc) => doc,
             Err(error) => {
                 if matches!(
@@ -154,18 +145,57 @@ fn save_compressed_copy_with_limit(
                 ) {
                     return Err(CompressError::Encrypted);
                 }
-                return Err(CompressError::Unreadable(error.to_string()));
+                return Err(CompressError::DamagedStructure(format!(
+                    "strict PDF parse failed: {error}"
+                )));
             }
         };
         if lopdf_doc.was_encrypted() || lopdf_doc.trailer.has(b"Encrypt") {
             return Err(CompressError::Encrypted);
         }
-        if lopdf_doc.trailer.has(b"Prev") {
+        if lopdf_doc.xref_recovery.is_some() {
+            return Err(CompressError::DamagedStructure(
+                "xref table required recovery".into(),
+            ));
+        }
+        if lopdf_doc.xref_section_count > 1 || lopdf_doc.trailer.has(b"Prev") {
             return Err(CompressError::HasRevisionHistory);
+        }
+        if lopdf_doc.xref_section_count != 1 {
+            return Err(CompressError::DamagedStructure(format!(
+                "unexpected xref section count ({})",
+                lopdf_doc.xref_section_count
+            )));
+        }
+        if lopdf_doc.trailer.has(b"XRefStm") {
+            return Err(CompressError::UnsupportedXref);
+        }
+        if lopdf_doc.objects.values().any(is_xref_or_objstm) {
+            return Err(CompressError::UnsupportedXref);
         }
 
         verify_source_xref(bytes, &lopdf_doc)?;
+        for id in &raw_object_ids {
+            if !lopdf_doc.objects.contains_key(id) {
+                return Err(CompressError::DamagedStructure(format!(
+                    "object {} {} defined in file is missing from parsed document",
+                    id.0, id.1
+                )));
+            }
+        }
         let reachable = collect_reachable_objects(&lopdf_doc)?;
+
+        // 3. Inspect signatures directly on the strictly validated document.
+        match scan_document_signatures(&lopdf_doc) {
+            SignatureScan::Clean => {}
+            SignatureScan::Signed(_) => return Err(CompressError::Signed),
+            SignatureScan::Uncertain(reason) => {
+                if reason.contains("encrypted") {
+                    return Err(CompressError::Encrypted);
+                }
+                return Err(CompressError::Unreadable(reason));
+            }
+        }
 
         // 4. Losslessly compress uncompressed streams using FlateDecode, keeping any
         //    stream unchanged if compression does not make it smaller.
@@ -324,8 +354,14 @@ fn save_compressed_copy_with_limit(
                 return Err("document outline changed after compression".into());
             }
 
-            let reopened = Document::load_mem(verified.bytes)
-                .map_err(|error| format!("lopdf could not reopen compressed PDF: {error}"))?;
+            let reopened = Document::load_mem_with_options(
+                verified.bytes,
+                LoadOptions {
+                    strict: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| format!("lopdf strict reopen failed: {error}"))?;
             if reopened.was_encrypted() || reopened.trailer.has(b"Encrypt") {
                 return Err("compressed PDF unexpectedly carries encryption".into());
             }
@@ -374,6 +410,142 @@ fn validate_raw_single_classic_xref(bytes: &[u8]) -> Result<(), CompressError> {
         return Err(CompressError::UnsupportedXref);
     }
     Ok(())
+}
+
+/// Independent completeness scanner: enumerate every `N G obj` header in the
+/// raw file while skipping comments, strings, and `stream`..`endstream` bodies.
+/// Refuses duplicate object numbers (revision history) and unterminated streams.
+fn enumerate_raw_obj_headers(bytes: &[u8]) -> Result<BTreeSet<ObjectId>, CompressError> {
+    let mut ids = BTreeSet::new();
+    let mut seen_nums = BTreeSet::new();
+    let mut prev_uints: [Option<u32>; 2] = [None, None];
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_pdf_ws(b) {
+            i += 1;
+            continue;
+        }
+        // Skip PDF comment through end of line.
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip literal string (...) with nested parentheses and backslash escapes.
+        if b == b'(' {
+            prev_uints = [None, None];
+            let mut depth = 1usize;
+            let mut escaped = false;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                let ch = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if ch == b'\\' {
+                    escaped = true;
+                } else if ch == b'(' {
+                    depth += 1;
+                } else if ch == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip << or >> dictionary delimiters, or hex string <...>.
+        if b == b'<' {
+            prev_uints = [None, None];
+            if bytes.get(i + 1) == Some(&b'<') {
+                i += 2;
+            } else {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if is_pdf_delimiter(b) {
+            prev_uints = [None, None];
+            if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Read one regular PDF token.
+        let start = i;
+        while i < bytes.len() && !is_pdf_boundary(bytes[i]) {
+            i += 1;
+        }
+        let token = &bytes[start..i];
+
+        if token == b"stream" {
+            prev_uints = [None, None];
+            // Advance past the mandatory EOL after `stream` (`\r\n` or `\n`).
+            if bytes.get(i..i + 2) == Some(b"\r\n") {
+                i += 2;
+            } else if bytes.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+            let needle = b"endstream";
+            let mut found = None;
+            let mut search = i;
+            while let Some(rel) = bytes[search..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+            {
+                let pos = search + rel;
+                let before_ok = pos == i || is_pdf_ws(bytes[pos - 1]);
+                let end = pos + needle.len();
+                let after_ok = bytes.get(end).is_none_or(|&ch| is_pdf_boundary(ch));
+                if before_ok && after_ok {
+                    found = Some(end);
+                    break;
+                }
+                search = pos + 1;
+            }
+            let Some(after_endstream) = found else {
+                return Err(CompressError::DamagedStructure(
+                    "unterminated stream in PDF".into(),
+                ));
+            };
+            i = after_endstream;
+            continue;
+        }
+
+        if token == b"obj" {
+            if let (Some(obj_num), Some(gen_u32)) = (prev_uints[0], prev_uints[1]) {
+                if let Ok(gen_num) = u16::try_from(gen_u32) {
+                    if !seen_nums.insert(obj_num) {
+                        return Err(CompressError::HasRevisionHistory);
+                    }
+                    ids.insert((obj_num, gen_num));
+                }
+            }
+            prev_uints = [None, None];
+            continue;
+        }
+
+        if token.iter().all(|ch| ch.is_ascii_digit()) {
+            let parsed = std::str::from_utf8(token)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok());
+            prev_uints = [prev_uints[1], parsed];
+        } else {
+            prev_uints = [None, None];
+        }
+    }
+
+    Ok(ids)
 }
 
 /// Count standalone keyword lines (e.g. `%%EOF`, `startxref`, `xref`).
@@ -1259,6 +1431,120 @@ mod tests {
         assert!(
             matches!(err, CompressError::UnsupportedXref),
             "expected UnsupportedXref, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_escaped_xrefstm_with_damaged_supplemental_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("EscapedXrefStm.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Use a valid PDF name escape (/XRef#53tm) pointing to a damaged supplemental stream
+        // so any literal raw scan would miss it, and strict lopdf + decoded checks must refuse it.
+        let needle = b"trailer\n<<";
+        let pos = base
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .or_else(|| {
+                base.windows(b"trailer <<".len())
+                    .rposition(|w| w == b"trailer <<")
+            })
+            .expect("classic trailer found");
+        let dict_open = base[pos..].windows(2).position(|w| w == b"<<").unwrap() + pos + 2;
+        let mut original = Vec::with_capacity(base.len() + 28);
+        original.extend_from_slice(&base[..dict_open]);
+        original.extend_from_slice(b" /XRef#53tm 999999");
+        original.extend_from_slice(&base[dict_open..]);
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CompressError::UnsupportedXref | CompressError::DamagedStructure(_)
+            ),
+            "expected UnsupportedXref or DamagedStructure, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_escaped_prev_with_comment_after_trailer() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("EscapedPrevComment.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Append an incremental revision with a comment after `trailer`, an escaped
+        // `/P#72ev` key, and a damaged earlier `%%EOF` marker.
+        let prev_xref = parse_last_startxref(&base).unwrap();
+        let parsed = Document::load_mem(&base).unwrap();
+        let root_ref = parsed.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let size = parsed.trailer.get(b"Size").unwrap().as_i64().unwrap();
+        let mut original = base;
+        let eof_pos = original
+            .windows(5)
+            .rposition(|w| w == b"%%EOF")
+            .expect("initial %%EOF");
+        original[eof_pos..eof_pos + 5].copy_from_slice(b"%XXXX");
+        let new_xref_offset = original.len();
+        let update = format!(
+            "\nxref\n0 1\n0000000000 65535 f \ntrailer % comment between keyword and dict\n<< /Size {size} /Root {} {} R /P#72ev {prev_xref} >>\nstartxref\n{new_xref_offset}\n%%EOF\n",
+            root_ref.0, root_ref.1
+        );
+        original.extend_from_slice(update.as_bytes());
+        assert_eq!(count_eof_markers(&original), 1);
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CompressError::HasRevisionHistory
+                    | CompressError::UnsupportedXref
+                    | CompressError::DamagedStructure(_)
+            ),
+            "expected refusal for escaped /Prev with comment, got {err:?}"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
+    }
+
+    #[test]
+    fn refuses_duplicate_object_number_across_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let source = parent.join("DuplicateObj.pdf");
+        let base = build_two_page_pdf(false, false);
+
+        // Insert a stale historical copy of object 1 before the single xref table,
+        // without adding /Prev or a second xref/%%EOF, so only the raw `N G obj`
+        // completeness invariant catches the duplicate object number.
+        let xref_pos = parse_last_startxref(&base).unwrap();
+        let mut original = Vec::with_capacity(base.len() + 64);
+        original.extend_from_slice(&base[..xref_pos]);
+        original.extend_from_slice(b"1 0 obj\n<< /Type /StaleRevision >>\nendobj\n");
+        original.extend_from_slice(&base[xref_pos..]);
+
+        let original_sha = sha256_hex(&original);
+        std::fs::write(&source, &original).unwrap();
+
+        let err = save_compressed_copy_with_cancel(&source, &original, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, CompressError::HasRevisionHistory),
+            "expected HasRevisionHistory for duplicate object number, got {err:?}"
         );
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
         assert_eq!(sha256_hex(&std::fs::read(&source).unwrap()), original_sha);
