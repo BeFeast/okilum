@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 196932,
+      "max_lines": 194702,
       "measured": {
-        "lines": 196732,
-        "commit": "Extract Feedback UI and pure paste-jobs helpers into okilum-shell-platform (Refs #3241)",
+        "lines": 194504,
+        "commit": "Extract CaptureComposer, KeyboardSettings, Vaults, ServiceStorage, FolderPicker, and Reminder ConfirmDialog into split shell crates (Refs #3241)",
         "date": "2026-12-14",
-        "lowered_from": 199279,
-        "reason": "Moved the Feedback window/form UI (FeedbackWindow, FeedbackView, Drafts, actions, image/video/export handlers) from crates/okilum-shell/src/reader_feedback.rs and pure smart-paste drop placement, leftover cleanup, and background remote-image download helpers plus 5 pure unit tests from crates/okilum-shell/src/reader_editor/paste_jobs.rs into crates/okilum-shell-platform/src/{reader_feedback,reader_paste_jobs}.rs. On 83cf7abac, okilum-shell had 199,079 lines. This branch has 196,732 (-2,347), leaving 200 lines of headroom."
+        "lowered_from": 196932,
+        "reason": "Moved CaptureComposer (crates/okilum-shell/src/reader_capture.rs -> okilum-shell-platform/src/reader_capture/composer.rs), KeyboardSettings (reader_keymap/panel.rs -> okilum-shell-platform/src/reader_keymap_panel.rs), Vaults + 2 tests (reader_settings_vaults.rs -> okilum-shell-kit/src/reader_settings_vaults.rs), Storage + CLI (reader_service_storage.rs -> okilum-shell-kit/src/reader_service_storage.rs), FolderPicker + TreeDrag (reader_move_picker.rs -> okilum-shell-text/src/reader_move_picker.rs), and ConfirmDialog (reader_reminder/confirm.rs -> okilum-shell-text/src/reader_reminder_confirm.rs). On 73e514f77, okilum-shell had 196,830 lines. This branch has 194,504 (-2,326), leaving 198 lines of headroom."
       },
       "raised": [
         {

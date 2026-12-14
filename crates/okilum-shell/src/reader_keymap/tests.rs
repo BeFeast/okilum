@@ -180,7 +180,7 @@ fn keymap_2626_record_cancel_reassign_dispatch_reset_and_search_use_the_live_map
     });
     let mut panel = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| KeyboardSettings::new(None, window, cx));
+        let view = cx.new(|cx| panel::new(None, window, cx));
         panel = Some(view.clone());
         Root::new(view, window, cx)
     });

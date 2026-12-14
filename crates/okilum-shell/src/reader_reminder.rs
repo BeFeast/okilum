@@ -7,7 +7,9 @@ use gpui_component::native_menu::NativeMenu;
 use gpui_component::{notification::Notification, WindowExt};
 #[cfg(any(unix, windows))]
 use okilum_core::reminder_append::write::{self, Receipt};
-use okilum_core::{reminder_context, reminder_dates, reminder_task};
+#[cfg(test)]
+use okilum_core::reminder_task;
+use okilum_core::{reminder_context, reminder_dates};
 
 gpui::actions!(reader_reminder, [CopyLinkToLine]);
 

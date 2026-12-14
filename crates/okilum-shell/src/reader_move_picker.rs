@@ -1,54 +1,72 @@
 //! Folder destinations from the loaded inventory; writes use the shared move pipeline.
 use super::*;
-use gpui_base::ElementExt as _;
 use gpui_component::WindowExt;
 use okilum_core::vault::EntryKind;
+use okilum_shell_text::reader_move::{move_error, valid_destination};
+pub(super) use okilum_shell_text::reader_move_picker::{
+    bind_keys, CloseFolderPicker, FolderAccept, FolderNext, FolderPicker, FolderPickerHost,
+    FolderPrevious, MoveToFolder, Purpose, TreeDrag,
+};
+use std::rc::Rc;
 
-gpui::actions!(
-    tree_move,
-    [
-        MoveToFolder,
-        FolderNext,
-        FolderPrevious,
-        FolderAccept,
-        CloseFolderPicker
-    ]
-);
-
-pub(super) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("enter", FolderAccept, Some("MoveFolderPicker > Input")),
-        KeyBinding::new("down", FolderNext, Some("MoveFolderPicker > Input")),
-        KeyBinding::new("up", FolderPrevious, Some("MoveFolderPicker > Input")),
-        KeyBinding::new(
-            "escape",
-            CloseFolderPicker,
-            Some("MoveFolderPicker > Input"),
-        ),
-    ]);
-}
-
-#[derive(Clone)]
-pub(super) struct TreeDrag {
-    root: PathBuf,
-    from: String,
-    label: String,
-}
-impl Render for TreeDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = brand::palette(cx);
-        div()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(p.surface)
-            .text_color(p.text)
-            .shadow_md()
-            .child(self.label.clone())
+fn picker_host(reader: WeakEntity<Reader>) -> FolderPickerHost {
+    let close_reader = reader.clone();
+    let create_reader = reader.clone();
+    let move_reader = reader.clone();
+    let recent_reader = reader;
+    FolderPickerHost {
+        close: Rc::new(move |creating, restore_focus, window, cx| {
+            let _ = close_reader.update(cx, |reader, cx| {
+                reader.move_picker.active = None;
+                if restore_focus {
+                    // Back to the name being typed, not away from the row.
+                    if let Some(create) = reader.creation.as_ref().filter(|_| creating) {
+                        let input = create.input.clone();
+                        input.update(cx, |input, cx| input.focus(window, cx));
+                    } else {
+                        reader.focus_handle.focus(window, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }),
+        set_creation_folder: Rc::new(move |folder, window, cx| {
+            let _ = create_reader.update(cx, |reader, cx| {
+                reader.move_picker.active = None;
+                reader.set_creation_folder(folder, window, cx);
+            });
+        }),
+        move_to_folder: Rc::new(move |root, from, folder, expected, window, cx| {
+            move_reader
+                .update(cx, |r, cx| {
+                    let result = r.move_to_folder(root, from, folder, expected, window, cx);
+                    if let Err(error) = &result {
+                        r.trace_file_operation(
+                            "move",
+                            "failed",
+                            from,
+                            Some(&format!("{error:#}")),
+                            cx,
+                        );
+                    }
+                    result
+                })
+                .map_err(|_| ())
+        }),
+        record_recent: Rc::new(move |root, folder, cx| {
+            let _ = recent_reader.update(cx, |reader, _| {
+                let recent = reader
+                    .move_picker
+                    .recent
+                    .entry(root.to_path_buf())
+                    .or_default();
+                recent.retain(|p| p != folder);
+                recent.insert(0, folder.to_owned());
+                recent.truncate(8);
+            });
+        }),
     }
 }
-
-use okilum_shell_text::reader_move::{folder_label, move_error, valid_destination};
 
 /// A folder row (or the Folders header for vault root) is the only drop target.
 pub(super) fn drop_target(
@@ -217,7 +235,7 @@ impl Reader {
         let root = self.vault_root.clone();
         let picker = cx.new(|cx| {
             FolderPicker::new(
-                reader,
+                picker_host(reader),
                 root,
                 Purpose::Move(from, expected),
                 folders,
@@ -256,7 +274,7 @@ impl Reader {
         let root = self.vault_root.clone();
         let picker = cx.new(|cx| {
             FolderPicker::new(
-                reader,
+                picker_host(reader),
                 root,
                 Purpose::Create { scope },
                 folders,
@@ -279,250 +297,6 @@ impl Reader {
         {
             self.move_picker.active = None;
         }
-    }
-}
-
-/// What a chosen folder is for.
-enum Purpose {
-    /// Move this item into the folder.
-    Move(String, Option<[u8; 32]>),
-    /// Create the inline New note / New folder there; `scope` is the tree's
-    /// root, shown as «/».
-    Create { scope: String },
-}
-
-/// How the destination list names `folder`: the root is «/», the rest is
-/// relative to it.
-fn creation_folder_label(scope: &str, folder: &str) -> String {
-    if folder == scope {
-        return if scope.is_empty() {
-            "/  Vault root".into()
-        } else {
-            "/  Project root".into()
-        };
-    }
-    let relative = if scope.is_empty() {
-        folder
-    } else {
-        folder
-            .strip_prefix(scope)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(folder)
-    };
-    relative.replace('/', " › ")
-}
-
-struct FolderPicker {
-    reader: WeakEntity<Reader>,
-    root: PathBuf,
-    purpose: Purpose,
-    folders: Vec<String>,
-    matches: Vec<String>,
-    selected: usize,
-    scroll: ScrollHandle,
-    focus_on_mount: bool,
-    input: Entity<InputState>,
-    error: Option<&'static str>,
-    _subscription: Subscription,
-}
-impl FolderPicker {
-    fn new(
-        reader: WeakEntity<Reader>,
-        root: PathBuf,
-        purpose: Purpose,
-        folders: Vec<String>,
-        selected: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search folders…"));
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => {
-                    this.filter(cx);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => this.accept(window, cx),
-                _ => {}
-            });
-        let matches: Vec<String> = folders.iter().take(100).cloned().collect();
-        let selected = selected.min(matches.len().saturating_sub(1));
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_item(selected);
-        Self {
-            reader,
-            root,
-            purpose,
-            matches,
-            folders,
-            selected,
-            scroll,
-            focus_on_mount: true,
-            input,
-            error: None,
-            _subscription: subscription,
-        }
-    }
-    fn label(&self, folder: &str) -> String {
-        match &self.purpose {
-            Purpose::Move(..) => folder_label(folder),
-            Purpose::Create { scope } => creation_folder_label(scope, folder),
-        }
-    }
-    fn filter(&mut self, cx: &App) {
-        let query = self.input.read(cx).value().to_lowercase();
-        self.matches = self
-            .folders
-            .iter()
-            .filter(|f| {
-                f.to_lowercase().contains(&query) || self.label(f).to_lowercase().contains(&query)
-            })
-            .take(100)
-            .cloned()
-            .collect();
-        self.selected = 0;
-        self.scroll.scroll_to_top_of_item(0);
-        self.error = None;
-    }
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !self.matches.is_empty() {
-            self.selected = self
-                .selected
-                .saturating_add_signed(delta)
-                .min(self.matches.len() - 1);
-        }
-        self.scroll.scroll_to_item(self.selected);
-        cx.notify();
-    }
-    fn close(&self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let creating = matches!(self.purpose, Purpose::Create { .. });
-        let _ = self.reader.update(cx, |reader, cx| {
-            reader.move_picker.active = None;
-            if restore_focus {
-                // Back to the name being typed, not away from the row.
-                if let Some(create) = reader.creation.as_ref().filter(|_| creating) {
-                    let input = create.input.clone();
-                    input.update(cx, |input, cx| input.focus(window, cx));
-                } else {
-                    reader.focus_handle.focus(window, cx);
-                }
-            }
-            cx.notify();
-        });
-    }
-
-    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(folder) = self.matches.get(self.selected) else {
-            return;
-        };
-        let (from, expected) = match &self.purpose {
-            Purpose::Move(from, expected) => (from.clone(), *expected),
-            Purpose::Create { .. } => {
-                let folder = folder.clone();
-                let _ = self.reader.update(cx, |reader, cx| {
-                    reader.move_picker.active = None;
-                    reader.set_creation_folder(&folder, window, cx);
-                });
-                return;
-            }
-        };
-        let result = self.reader.update(cx, |r, cx| {
-            let result = r.move_to_folder(&self.root, &from, folder, expected, window, cx);
-            if let Err(error) = &result {
-                r.trace_file_operation("move", "failed", &from, Some(&format!("{error:#}")), cx);
-            }
-            result
-        });
-        match result {
-            Ok(Ok(())) => {
-                let _ = self.reader.update(cx, |reader, _| {
-                    let recent = reader
-                        .move_picker
-                        .recent
-                        .entry(self.root.clone())
-                        .or_default();
-                    recent.retain(|p| p != folder);
-                    recent.insert(0, folder.clone());
-                    recent.truncate(8);
-                });
-                self.close(true, window, cx);
-            }
-            Ok(Err(error)) => {
-                self.error = Some(move_error(&error));
-                cx.notify();
-            }
-            Err(_) => {
-                self.error = Some("The note window closed.");
-                cx.notify();
-            }
-        }
-    }
-}
-impl Render for FolderPicker {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_on_mount) {
-            let input = self.input.clone();
-            window.defer(cx, move |window, cx| {
-                input.update(cx, |input, cx| input.focus(window, cx))
-            });
-        }
-        let p = brand::palette(cx);
-        let creating = matches!(self.purpose, Purpose::Create { .. });
-        let labels: Vec<String> = self.matches.iter().map(|f| self.label(f)).collect();
-        v_flex()
-            .id("move-folder-popover")
-            .debug_selector(|| "move-folder-popover".into())
-            .occlude()
-            .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-            .w(px(if creating { 280. } else { 360. }))
-            .p_2()
-            .rounded_lg()
-            .shadow_lg()
-            .bg(p.surface)
-            .text_color(p.text)
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(false, window, cx)))
-            .key_context("MoveFolderPicker")
-            .gap_2()
-            .on_action(cx.listener(|this, _: &FolderAccept, window, cx| this.accept(window, cx)))
-            .on_action(cx.listener(|this, _: &FolderNext, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &FolderPrevious, _, cx| this.step(-1, cx)))
-            .on_action(
-                cx.listener(|this, _: &CloseFolderPicker, window, cx| this.close(true, window, cx)),
-            )
-            .child(Input::new(&self.input).prefix(Icon::new(IconName::Search).small()))
-            .when_some(self.error, |d, error| {
-                d.child(div().text_size(px(12.)).text_color(p.danger).child(error))
-            })
-            .child(
-                v_flex()
-                    .id("move-folder-results")
-                    .track_scroll(&self.scroll)
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .when(self.matches.is_empty(), |d| {
-                        d.child(div().py_2().text_color(p.text_muted).child("—"))
-                    })
-                    .children(labels.into_iter().enumerate().map(|(i, label)| {
-                        h_flex()
-                            .id(("move-folder", i))
-                            .debug_selector(move || format!("move-folder-{i}"))
-                            .px_2()
-                            // The destination list is compact (#1512).
-                            .when(creating, |d| d.py_1())
-                            .when(!creating, |d| d.py_2())
-                            .gap_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(i == self.selected, |d| d.bg(p.selected))
-                            .hover(move |d| d.bg(p.selected))
-                            .child(Icon::new(IconName::Folder).small())
-                            .child(div().flex_1().min_w_0().text_ellipsis().child(label))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected = i;
-                                this.accept(window, cx);
-                            }))
-                    })),
-            )
     }
 }
 
@@ -743,7 +517,7 @@ mod tests {
         let picker = reader.update_in(visual, |r, window, cx| {
             let picker = cx.new(|cx| {
                 FolderPicker::new(
-                    reader.downgrade(),
+                    picker_host(reader.downgrade()),
                     root.clone(),
                     Purpose::Move("Source/Note.md".into(), None),
                     vec!["Target".into(), "Target alternate".into()],
