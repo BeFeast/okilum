@@ -43,6 +43,8 @@ const MAX_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CTM_STACK_DEPTH: usize = 128;
 const MAX_FORM_RECURSION_DEPTH: usize = 8;
 const MAX_FORM_INVOCATIONS_PER_PAGE: usize = 10_000;
+const MAX_OPERATORS_PER_PAGE: usize = 5_000_000;
+const MAX_OPERATORS_PER_DOCUMENT: usize = 50_000_000;
 
 /// Summary of image XObjects inspected during lossy scan compression.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -636,6 +638,8 @@ fn multiply_matrix(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
 struct PlacementScan {
     placements: BTreeMap<ObjectId, DisplayedSizeInches>,
     unmeasured: BTreeSet<ObjectId>,
+    operators_visited: usize,
+    form_decodes: usize,
 }
 
 enum CachedForm {
@@ -646,28 +650,42 @@ enum CachedForm {
     ParseFailed,
 }
 
-#[derive(Default)]
-struct FormWalkCache {
+struct DocumentWalkState {
     forms: BTreeMap<ObjectId, CachedForm>,
     scanned_form_resources: BTreeSet<ObjectId>,
+    marked_unmeasured_objects: BTreeSet<ObjectId>,
+    remaining_operators: usize,
+}
+
+impl DocumentWalkState {
+    fn new(max_document_operators: usize) -> Self {
+        Self {
+            forms: BTreeMap::new(),
+            scanned_form_resources: BTreeSet::new(),
+            marked_unmeasured_objects: BTreeSet::new(),
+            remaining_operators: max_document_operators,
+        }
+    }
 }
 
 struct PageWalkBudget {
     remaining_content_bytes: usize,
     remaining_form_invocations: usize,
+    remaining_operators: usize,
     charged_forms: BTreeSet<ObjectId>,
     failed_forms: BTreeSet<ObjectId>,
-    invocations_exhausted: bool,
+    work_exhausted: bool,
 }
 
 impl PageWalkBudget {
-    fn new(content_limit: usize, max_form_invocations: usize) -> Self {
+    fn new(content_limit: usize, max_form_invocations: usize, max_page_operators: usize) -> Self {
         Self {
             remaining_content_bytes: content_limit,
             remaining_form_invocations: max_form_invocations,
+            remaining_operators: max_page_operators,
             charged_forms: BTreeSet::new(),
             failed_forms: BTreeSet::new(),
-            invocations_exhausted: false,
+            work_exhausted: false,
         }
     }
 }
@@ -677,13 +695,15 @@ fn mark_form_unmeasured(
     form_id: ObjectId,
     inherited_resources: bool,
     form_resources: &Dictionary,
+    visited: &mut BTreeSet<ObjectId>,
     unmeasured: &mut BTreeSet<ObjectId>,
 ) {
-    mark_reachable_images_unmeasured(doc, &Object::Reference(form_id), unmeasured);
+    mark_reachable_images_unmeasured(doc, &Object::Reference(form_id), visited, unmeasured);
     if inherited_resources {
         mark_reachable_images_unmeasured(
             doc,
             &Object::Dictionary(form_resources.clone()),
+            visited,
             unmeasured,
         );
     }
@@ -702,12 +722,15 @@ fn is_image_xobject(doc: &Document, id: ObjectId) -> bool {
 
 /// Mark every Image XObject reachable from `root` (skipping `/P` and `/Parent`
 /// back-pointers so page trees are not traversed upward) as unmeasured.
+///
+/// Shares `visited` across calls within one scan so each object in the document
+/// graph is expanded at most once even under repeated depth-limit or failure hits.
 fn mark_reachable_images_unmeasured(
     doc: &Document,
     root: &Object,
+    visited: &mut BTreeSet<ObjectId>,
     unmeasured: &mut BTreeSet<ObjectId>,
 ) {
-    let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     enqueue_non_parent_refs(root, &mut queue);
 
@@ -758,13 +781,14 @@ fn enqueue_non_parent_refs(object: &Object, queue: &mut VecDeque<ObjectId>) {
 fn mark_unwalked_resource_images(
     doc: &Document,
     resources: &Dictionary,
+    visited: &mut BTreeSet<ObjectId>,
     unmeasured: &mut BTreeSet<ObjectId>,
 ) {
     if let Ok(patterns) = resources.get(b"Pattern") {
-        mark_reachable_images_unmeasured(doc, patterns, unmeasured);
+        mark_reachable_images_unmeasured(doc, patterns, visited, unmeasured);
     }
     if let Ok(ext_gstate) = resources.get(b"ExtGState") {
-        mark_reachable_images_unmeasured(doc, ext_gstate, unmeasured);
+        mark_reachable_images_unmeasured(doc, ext_gstate, visited, unmeasured);
     }
     if let Some(Object::Dictionary(fonts)) = resources
         .get(b"Font")
@@ -777,7 +801,7 @@ fn mark_unwalked_resource_images(
                     font_dict.get(b"Subtype"),
                     Ok(Object::Name(name)) if name == b"Type3"
                 ) {
-                    mark_reachable_images_unmeasured(doc, font_ref, unmeasured);
+                    mark_reachable_images_unmeasured(doc, font_ref, visited, unmeasured);
                 }
             }
         }
@@ -792,6 +816,8 @@ fn collect_image_placements(
         doc,
         MAX_CONTENT_STREAM_BYTES,
         MAX_FORM_INVOCATIONS_PER_PAGE,
+        MAX_OPERATORS_PER_PAGE,
+        MAX_OPERATORS_PER_DOCUMENT,
         cancel,
     )
 }
@@ -802,20 +828,31 @@ fn collect_image_placements_with_limit(
     content_limit: usize,
     cancel: &AtomicBool,
 ) -> Result<PlacementScan, CompressError> {
-    collect_image_placements_with_limits(doc, content_limit, MAX_FORM_INVOCATIONS_PER_PAGE, cancel)
+    collect_image_placements_with_limits(
+        doc,
+        content_limit,
+        MAX_FORM_INVOCATIONS_PER_PAGE,
+        MAX_OPERATORS_PER_PAGE,
+        MAX_OPERATORS_PER_DOCUMENT,
+        cancel,
+    )
 }
 
 fn collect_image_placements_with_limits(
     doc: &Document,
     content_limit: usize,
     max_form_invocations: usize,
+    max_page_operators: usize,
+    max_document_operators: usize,
     cancel: &AtomicBool,
 ) -> Result<PlacementScan, CompressError> {
     let mut scan = PlacementScan {
         placements: BTreeMap::new(),
         unmeasured: BTreeSet::new(),
+        operators_visited: 0,
+        form_decodes: 0,
     };
-    let mut cache = FormWalkCache::default();
+    let mut doc_state = DocumentWalkState::new(max_document_operators);
 
     // Any image referenced from AcroForm (e.g., widget appearance streams /AP
     // or /DR) is outside page content streams and must stay untouched.
@@ -826,7 +863,12 @@ fn collect_image_placements_with_limits(
         .and_then(|o| resolve_object(doc, o))
     {
         if let Ok(acroform) = catalog.get(b"AcroForm") {
-            mark_reachable_images_unmeasured(doc, acroform, &mut scan.unmeasured);
+            mark_reachable_images_unmeasured(
+                doc,
+                acroform,
+                &mut doc_state.marked_unmeasured_objects,
+                &mut scan.unmeasured,
+            );
         }
     }
 
@@ -840,13 +882,23 @@ fn collect_image_placements_with_limits(
 
         // Mark any images reachable from page annotations (e.g. /AP appearance streams).
         if let Ok(annots) = page_dict.get(b"Annots") {
-            mark_reachable_images_unmeasured(doc, annots, &mut scan.unmeasured);
+            mark_reachable_images_unmeasured(
+                doc,
+                annots,
+                &mut doc_state.marked_unmeasured_objects,
+                &mut scan.unmeasured,
+            );
         }
 
         let Some(resources) = resolve_page_resources(doc, page_dict) else {
             continue;
         };
-        mark_unwalked_resource_images(doc, resources, &mut scan.unmeasured);
+        mark_unwalked_resource_images(
+            doc,
+            resources,
+            &mut doc_state.marked_unmeasured_objects,
+            &mut scan.unmeasured,
+        );
 
         let user_unit = page_dict
             .get(b"UserUnit")
@@ -857,18 +909,30 @@ fn collect_image_placements_with_limits(
             .unwrap_or(1.0);
 
         // If the page has no /Contents, nothing is drawn on it. If /Contents is
-        // present but fails to decode (or exceeds `content_limit`), fail safe by
-        // marking every image reachable from this page's /Resources as unmeasured.
+        // present but fails to decode (or exceeds `content_limit` or the
+        // document operator cap), fail safe by marking every image reachable
+        // from this page's /Resources as unmeasured.
         if !page_dict.has(b"Contents") {
             continue;
         }
-        let mut page_budget = PageWalkBudget::new(content_limit, max_form_invocations);
+        if doc_state.remaining_operators == 0 {
+            mark_reachable_images_unmeasured(
+                doc,
+                &Object::Dictionary(resources.clone()),
+                &mut doc_state.marked_unmeasured_objects,
+                &mut scan.unmeasured,
+            );
+            continue;
+        }
+        let mut page_budget =
+            PageWalkBudget::new(content_limit, max_form_invocations, max_page_operators);
         let Some(content_bytes) =
             collect_page_content_bytes(doc, page_dict, page_budget.remaining_content_bytes)
         else {
             mark_reachable_images_unmeasured(
                 doc,
                 &Object::Dictionary(resources.clone()),
+                &mut doc_state.marked_unmeasured_objects,
                 &mut scan.unmeasured,
             );
             continue;
@@ -880,6 +944,7 @@ fn collect_image_placements_with_limits(
             mark_reachable_images_unmeasured(
                 doc,
                 &Object::Dictionary(resources.clone()),
+                &mut doc_state.marked_unmeasured_objects,
                 &mut scan.unmeasured,
             );
             continue;
@@ -892,13 +957,14 @@ fn collect_image_placements_with_limits(
             user_unit,
             0,
             &mut page_budget,
-            &mut cache,
+            &mut doc_state,
             &mut scan,
             cancel,
         )? {
             mark_reachable_images_unmeasured(
                 doc,
                 &Object::Dictionary(resources.clone()),
+                &mut doc_state.marked_unmeasured_objects,
                 &mut scan.unmeasured,
             );
         }
@@ -969,8 +1035,9 @@ fn stream_decoded_bytes(stream: &Stream, limit: usize) -> Option<Vec<u8>> {
 }
 
 /// Returns `Ok(true)` if the operations were completely and reliably walked,
-/// or `Ok(false)` if a graphics-state limit or page Form invocation cap
-/// overflowed (caller must mark reachable images from `resources` as unmeasured).
+/// or `Ok(false)` if a graphics-state limit, operator work budget, or page
+/// Form invocation cap overflowed (caller must mark reachable images from
+/// `resources` as unmeasured).
 #[allow(clippy::too_many_arguments)]
 fn walk_operations(
     doc: &Document,
@@ -980,12 +1047,23 @@ fn walk_operations(
     user_unit: f64,
     depth: usize,
     page_budget: &mut PageWalkBudget,
-    cache: &mut FormWalkCache,
+    doc_state: &mut DocumentWalkState,
     scan: &mut PlacementScan,
     cancel: &AtomicBool,
 ) -> Result<bool, CompressError> {
     let mut stack = vec![initial_ctm];
     for op in operations {
+        if page_budget.remaining_operators == 0 || doc_state.remaining_operators == 0 {
+            page_budget.work_exhausted = true;
+            return Ok(false);
+        }
+        page_budget.remaining_operators -= 1;
+        doc_state.remaining_operators -= 1;
+        scan.operators_visited += 1;
+        if scan.operators_visited.is_multiple_of(4096) && cancel.load(Ordering::Acquire) {
+            return Err(CompressError::Cancelled);
+        }
+
         match op.operator.as_str() {
             "q" => {
                 if stack.len() >= MAX_CTM_STACK_DEPTH {
@@ -1014,7 +1092,13 @@ fn walk_operations(
                 ) else {
                     return Ok(false);
                 };
-                if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+                if !(a.is_finite()
+                    && b.is_finite()
+                    && c.is_finite()
+                    && d.is_finite()
+                    && e.is_finite()
+                    && f.is_finite())
+                {
                     return Ok(false);
                 }
                 if let Some(top) = stack.last_mut() {
@@ -1076,8 +1160,13 @@ fn walk_operations(
                             });
                         let form_resources = own_resources.unwrap_or(resources);
                         if let Some(own_res) = own_resources {
-                            if cache.scanned_form_resources.insert(*xobj_id) {
-                                mark_unwalked_resource_images(doc, own_res, &mut scan.unmeasured);
+                            if doc_state.scanned_form_resources.insert(*xobj_id) {
+                                mark_unwalked_resource_images(
+                                    doc,
+                                    own_res,
+                                    &mut doc_state.marked_unmeasured_objects,
+                                    &mut scan.unmeasured,
+                                );
                             }
                         }
 
@@ -1086,7 +1175,7 @@ fn walk_operations(
                         }
 
                         if page_budget.remaining_form_invocations == 0 {
-                            page_budget.invocations_exhausted = true;
+                            page_budget.work_exhausted = true;
                             return Ok(false);
                         }
                         page_budget.remaining_form_invocations -= 1;
@@ -1097,6 +1186,7 @@ fn walk_operations(
                                 *xobj_id,
                                 own_resources.is_none(),
                                 form_resources,
+                                &mut doc_state.marked_unmeasured_objects,
                                 &mut scan.unmeasured,
                             );
                             continue;
@@ -1107,6 +1197,7 @@ fn walk_operations(
                                 mark_reachable_images_unmeasured(
                                     doc,
                                     &Object::Dictionary(form_resources.clone()),
+                                    &mut doc_state.marked_unmeasured_objects,
                                     &mut scan.unmeasured,
                                 );
                             }
@@ -1136,12 +1227,13 @@ fn walk_operations(
                                 *xobj_id,
                                 own_resources.is_none(),
                                 form_resources,
+                                &mut doc_state.marked_unmeasured_objects,
                                 &mut scan.unmeasured,
                             );
                             continue;
                         };
 
-                        let form_content = match cache.forms.get(xobj_id) {
+                        let form_content = match doc_state.forms.get(xobj_id) {
                             Some(CachedForm::Parsed {
                                 content,
                                 decoded_len,
@@ -1154,6 +1246,7 @@ fn walk_operations(
                                             *xobj_id,
                                             own_resources.is_none(),
                                             form_resources,
+                                            &mut doc_state.marked_unmeasured_objects,
                                             &mut scan.unmeasured,
                                         );
                                         continue;
@@ -1168,6 +1261,7 @@ fn walk_operations(
                                     *xobj_id,
                                     own_resources.is_none(),
                                     form_resources,
+                                    &mut doc_state.marked_unmeasured_objects,
                                     &mut scan.unmeasured,
                                 );
                                 continue;
@@ -1183,10 +1277,12 @@ fn walk_operations(
                                         *xobj_id,
                                         own_resources.is_none(),
                                         form_resources,
+                                        &mut doc_state.marked_unmeasured_objects,
                                         &mut scan.unmeasured,
                                     );
                                     continue;
                                 };
+                                scan.form_decodes += 1;
                                 let decoded_len = form_bytes.len();
                                 page_budget.remaining_content_bytes = page_budget
                                     .remaining_content_bytes
@@ -1195,7 +1291,7 @@ fn walk_operations(
                                 match Content::decode(&form_bytes) {
                                     Ok(parsed) => {
                                         let content = Rc::new(parsed);
-                                        cache.forms.insert(
+                                        doc_state.forms.insert(
                                             *xobj_id,
                                             CachedForm::Parsed {
                                                 content: Rc::clone(&content),
@@ -1205,12 +1301,13 @@ fn walk_operations(
                                         content
                                     }
                                     Err(_) => {
-                                        cache.forms.insert(*xobj_id, CachedForm::ParseFailed);
+                                        doc_state.forms.insert(*xobj_id, CachedForm::ParseFailed);
                                         mark_form_unmeasured(
                                             doc,
                                             *xobj_id,
                                             own_resources.is_none(),
                                             form_resources,
+                                            &mut doc_state.marked_unmeasured_objects,
                                             &mut scan.unmeasured,
                                         );
                                         continue;
@@ -1227,11 +1324,11 @@ fn walk_operations(
                             user_unit,
                             depth + 1,
                             page_budget,
-                            cache,
+                            doc_state,
                             scan,
                             cancel,
                         )? {
-                            if page_budget.invocations_exhausted {
+                            if page_budget.work_exhausted {
                                 return Ok(false);
                             }
                             mark_form_unmeasured(
@@ -1239,6 +1336,7 @@ fn walk_operations(
                                 *xobj_id,
                                 own_resources.is_none(),
                                 form_resources,
+                                &mut doc_state.marked_unmeasured_objects,
                                 &mut scan.unmeasured,
                             );
                         }
@@ -2134,8 +2232,18 @@ mod tests {
         let scan = collect_image_placements(&doc, &AtomicBool::new(false)).unwrap();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "fan-out Form tree took {elapsed:?}, expected < 2s"
+            scan.form_decodes <= MAX_FORM_RECURSION_DEPTH,
+            "each Form in the tree must be decoded at most once (got {} decodes)",
+            scan.form_decodes
+        );
+        assert!(
+            scan.operators_visited <= MAX_FORM_INVOCATIONS_PER_PAGE * 10,
+            "fan-out walk visited {} operators, expected bounded by invocation cap",
+            scan.operators_visited
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "fan-out Form tree took {elapsed:?}, expected < 10s"
         );
         assert!(
             scan.unmeasured.contains(&leaf_img_id),
@@ -2404,5 +2512,201 @@ mod tests {
         let size_cached = scan.placements.get(&img_cached_id).unwrap();
         assert!((size_cached.width - 10.0).abs() < 1e-6);
         assert!((size_cached.height - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scan_caps_repeated_large_form_operators_per_page_and_per_document() {
+        let make_img = |doc: &mut Document| {
+            doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => 600,
+                    "Height" => 600,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                vec![0u8; 600 * 600 * 3],
+            ))
+        };
+
+        // Part 1: Deterministic per-page and per-document operator cap checks.
+        // One Form with 200 `cm` ops + 1 `/Im Do` (201 ops) shared across 4 pages:
+        // - Page 1: 5 invocations (~1,010 ops <= 2,000 page cap) -> measured.
+        // - Page 2: 20 invocations (~4,040 ops > 2,000 page cap) -> hits per-page cap.
+        // - Page 3: 8 invocations (~1,616 ops <= 2,000 page cap, cumulative > 3,500 doc cap) -> hits per-doc cap.
+        // - Page 4: 1 invocation -> doc cap already exhausted -> marked unmeasured without walking.
+        let mut doc = Document::with_version("1.4");
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let pages_id = doc.new_object_id();
+
+        let img1_id = make_img(&mut doc);
+        let img2_id = make_img(&mut doc);
+        let img3_id = make_img(&mut doc);
+        let img4_id = make_img(&mut doc);
+
+        // Form without own /Resources so each page binds its own /ImX image.
+        let mut big_form_ops = "1 0 0 1 0 0 cm\n".repeat(200);
+        big_form_ops.push_str("/ImX Do\n");
+        let mut shared_form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 144.into(), 144.into()],
+            },
+            big_form_ops.into_bytes(),
+        );
+        shared_form.compress().unwrap();
+        let shared_form_id = doc.add_object(shared_form);
+
+        let mut kids = Vec::new();
+        for (img_id, repeat) in [(img1_id, 5usize), (img2_id, 20), (img3_id, 8), (img4_id, 1)] {
+            let mut page_ops = String::from("q 144 0 0 144 0 0 cm\n");
+            for _ in 0..repeat {
+                page_ops.push_str("/BigF Do\n");
+            }
+            page_ops.push_str("Q\n");
+            let content_id = doc.add_object(Stream::new(dictionary! {}, page_ops.into_bytes()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "BigF" => shared_form_id,
+                        "ImX" => img_id,
+                    },
+                },
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => 4,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let scan = collect_image_placements_with_limits(
+            &doc,
+            MAX_CONTENT_STREAM_BYTES,
+            MAX_FORM_INVOCATIONS_PER_PAGE,
+            2_000,
+            3_500,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            scan.form_decodes, 1,
+            "shared Form must be decoded once across all pages"
+        );
+        assert!(
+            scan.operators_visited <= 3_500,
+            "document operator cap must bound total visited operators (got {})",
+            scan.operators_visited
+        );
+        assert!(!scan.unmeasured.contains(&img1_id));
+        assert!(scan.placements.contains_key(&img1_id));
+        assert!(
+            scan.unmeasured.contains(&img2_id),
+            "page exceeding per-page operator cap must mark its image unmeasured"
+        );
+        assert!(
+            scan.unmeasured.contains(&img3_id),
+            "page tripping per-document operator cap must mark its image unmeasured"
+        );
+        assert!(
+            scan.unmeasured.contains(&img4_id),
+            "subsequent page after per-document cap exhaustion must mark its image unmeasured"
+        );
+
+        // Part 2: Large Form (500 `cm` ops + `/ImHeavy Do`) invoked 200 times on each of
+        // 3 pages (300,600 ops if uncapped), bounded by per-page (50,000) and per-document
+        // (120,000) operator caps. Runs fast in debug builds while deterministically
+        // verifying single decode, bounded operator count, and unmeasured fallback.
+        let mut big_doc = Document::with_version("1.4");
+        big_doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
+        let big_pages_id = big_doc.new_object_id();
+        let big_img_id = make_img(&mut big_doc);
+        let mut heavy_ops = "1 0 0 1 0 0 cm\n".repeat(500);
+        heavy_ops.push_str("/ImHeavy Do\n");
+        let mut heavy_form = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 144.into(), 144.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "ImHeavy" => big_img_id },
+                },
+            },
+            heavy_ops.into_bytes(),
+        );
+        heavy_form.compress().unwrap();
+        let heavy_form_id = big_doc.add_object(heavy_form);
+
+        let mut big_kids = Vec::new();
+        let page_invocations = "/HeavyF Do\n".repeat(200).into_bytes();
+        for _ in 0..3 {
+            let mut content = Stream::new(dictionary! {}, page_invocations.clone());
+            content.compress().unwrap();
+            let content_id = big_doc.add_object(content);
+            let page_id = big_doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => big_pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "HeavyF" => heavy_form_id },
+                },
+                "Contents" => content_id,
+            });
+            big_kids.push(Object::Reference(page_id));
+        }
+        big_doc.objects.insert(
+            big_pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => big_kids,
+                "Count" => 3,
+            }),
+        );
+        let big_catalog_id = big_doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => big_pages_id,
+        });
+        big_doc.trailer.set("Root", big_catalog_id);
+
+        let started = std::time::Instant::now();
+        let big_scan = collect_image_placements_with_limits(
+            &big_doc,
+            MAX_CONTENT_STREAM_BYTES,
+            MAX_FORM_INVOCATIONS_PER_PAGE,
+            50_000,
+            120_000,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(big_scan.form_decodes, 1);
+        assert!(
+            big_scan.operators_visited <= 120_000,
+            "visited {} operators, expected <= 120_000",
+            big_scan.operators_visited
+        );
+        assert!(
+            big_scan.unmeasured.contains(&big_img_id),
+            "repeated heavy Form exceeding operator cap must mark image unmeasured"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "repeated heavy Form walk took {elapsed:?}, expected < 10s"
+        );
     }
 }
