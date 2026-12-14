@@ -11,6 +11,7 @@
 mod diagnostic_io;
 
 pub mod contents_tree;
+pub mod file_chrome_ui;
 pub mod hooks;
 pub mod outline_parser;
 pub mod reader_archive;
@@ -38,8 +39,10 @@ pub mod reader_plain_text;
 pub mod reader_quick_look;
 pub mod reader_read_menu;
 pub mod reader_recent_gallery;
+pub mod reader_right_panel_file;
 pub mod reader_segmented;
 pub mod reader_split;
+pub mod reader_startup_data;
 pub mod reader_status_line;
 pub mod reader_table_copy;
 #[cfg(test)]

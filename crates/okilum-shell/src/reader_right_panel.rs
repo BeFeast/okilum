@@ -15,115 +15,33 @@ pub(super) fn render_file(
     cx: &mut Context<Reader>,
 ) -> AnyElement {
     file_outline::bind(&outline, reader, cx);
-    let p = brand::palette(cx);
-    let faint = brand::reader_palette(cx).text_faint;
-    let section = |icon: &'static str, label: String| {
-        h_flex()
-            .flex_none()
-            .gap_1p5()
-            .px_4()
-            .pt_3()
-            .pb_1p5()
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(faint)
-            .child(Icon::default().path(icon).xsmall().text_color(faint))
-            .child(label)
-    };
-    // Data and service files (code viewer formats, HAR, logs, plain text):
-    // an empty «Linked from» only takes space (#2885), so it appears only
-    // when a note actually links the file; Contents uses the room otherwise.
-    // Notes and documents always keep it.
     let service = service_file(reader) && reader.pane.backlinks.is_empty();
-    // A HAR file: its Overview takes the place of Contents, which has
-    // nothing to list in either view (#2932; Source has no JSON Contents for
-    // HAR, `contents_format`).
     let har = reader
         .pane
         .file_preview
         .as_ref()
         .and_then(|preview| preview.har.clone());
-    let contents = har.is_none() && outline.read(cx).has_entries();
-    let separator = || {
-        div()
-            .flex_none()
-            .h(px(1.))
-            .mx_4()
-            .my_1()
-            .bg(p.border_subtle)
-    };
-    v_flex()
-        .w_full()
-        .h_full()
-        .flex_none()
-        .text_size(px(brand::READER_CHROME_FONT_SIZE))
-        .when_some(har.as_ref(), |panel, har| {
-            let overview = reader_har::overview::render(har, cx);
-            let empty = overview.is_none();
-            panel
-                .child(
-                    section("icons/activity.svg", "Overview".into())
-                        .debug_selector(|| "har-overview-heading".into()),
-                )
-                .children(overview)
-                .when(empty, |panel| {
-                    panel.child(
-                        div()
-                            .flex_none()
-                            .px_4()
-                            .py_1()
-                            .text_color(p.text_muted)
-                            .child(contents_empty(true)),
-                    )
-                })
-        })
-        .when(har.is_none() && (contents || service), |panel| {
-            // Editing text that does not parse: the rows are of the last valid
-            // text. The heading says so; nothing is inserted above the list.
-            let stale = outline.read(cx).last_valid_tooltip();
-            panel.child(
-                section("icons/list.svg", "Contents".into())
-                    .debug_selector(|| "file-contents-heading".into())
-                    .when_some(stale, |heading, tooltip| {
-                        heading.child(
-                            h_flex()
-                                .id("file-contents-last-valid")
-                                .debug_selector(|| "file-contents-last-valid".into())
-                                .ml_auto()
-                                .gap_1()
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(p.warning)
-                                .child(Icon::new(IconName::TriangleAlert).xsmall())
-                                .child("Last valid text")
-                                .tooltip(move |window, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tooltip.clone())
-                                        .build(window, cx)
-                                }),
-                        )
-                    }),
-            )
-        })
-        .when(contents, |panel| panel.child(outline))
-        .when(har.is_none() && service && !contents, |panel| {
-            panel.child(
-                div()
-                    .flex_none()
-                    .px_4()
-                    .py_1()
-                    .text_color(p.text_muted)
-                    .child(contents_empty(true)),
-            )
-        })
-        .when(!service, |panel| {
-            panel
-                .when(contents || har.is_some(), |panel| panel.child(separator()))
-                .child(
-                    section("icons/link.svg", reader.linked_from_title())
-                        .debug_selector(|| "file-linked-from-heading".into()),
-                )
-                .child(reader.render_backlinks(cx))
-        })
-        .into_any_element()
+    let has_contents = har.is_none() && outline.read(cx).has_entries();
+    let stale_tooltip = (har.is_none() && (has_contents || service))
+        .then(|| outline.read(cx).last_valid_tooltip())
+        .flatten();
+    let har_overview = har
+        .as_ref()
+        .and_then(|har| reader_har::overview::render(har, cx));
+    let contents = has_contents.then(|| outline.into_any_element());
+    let backlinks = (!service).then(|| reader.render_backlinks(cx));
+    okilum_shell_viewers::reader_right_panel_file::render_file_panel(
+        okilum_shell_viewers::reader_right_panel_file::FileRightPanelProps {
+            service,
+            has_har: har.is_some(),
+            har_overview,
+            contents,
+            stale_tooltip,
+            linked_from_title: reader.linked_from_title(),
+            backlinks,
+        },
+        cx,
+    )
 }
 
 /// Files the code viewer, the HAR viewer, the log viewer or the plain-text

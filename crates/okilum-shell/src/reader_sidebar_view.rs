@@ -33,19 +33,9 @@ fn append_creation_rows(
     ));
 }
 
-pub(super) fn sidebar_action_box(action: SidebarAction) -> Box<dyn Action> {
-    match action {
-        SidebarAction::NewNote => Box::new(NewNote),
-        SidebarAction::DailyNote => Box::new(OpenDailyNote),
-        SidebarAction::NewFolder => Box::new(NewFolder),
-        SidebarAction::CollapseAll => Box::new(CollapseFolders),
-        SidebarAction::ShowHidden => Box::new(ToggleHiddenFiles),
-    }
-}
-
-pub(super) fn sidebar_action_tooltip(action: SidebarAction, cx: &App) -> SharedString {
-    reader_shortcuts::hint(action.label(), sidebar_action_box(action).as_ref(), cx)
-}
+pub(super) use okilum_shell_text::reader_sidebar_menu::{
+    sidebar_action_box, sidebar_action_tooltip,
+};
 
 pub(super) fn run_sidebar_action(
     action: SidebarAction,
@@ -96,21 +86,24 @@ pub(super) fn reader_item_menu(
     }
     let selection = state.tree.selected_paths();
     if selection.len() > 1 && selection.contains(&relative) {
-        let mut menu = menu;
-        for (label, kind) in [
-            ("Move selected…", reader_batch::Kind::Move),
-            ("Rename selected…", reader_batch::Kind::Rename),
-            ("Trash selected…", reader_batch::Kind::Trash),
-        ] {
-            let reader = reader.downgrade();
-            menu = menu.item(gpui_component::menu::PopupMenuItem::new(label).on_click(
-                move |_, window, cx| {
-                    let _ =
-                        reader.update(cx, |reader, cx| reader.open_batch_dialog(kind, window, cx));
-                },
-            ));
-        }
-        return menu;
+        let reader = reader.downgrade();
+        return okilum_shell_text::reader_sidebar_menu::batch_selection_menu(
+            menu,
+            std::rc::Rc::new(move |kind, window, cx| {
+                let kind = match kind {
+                    okilum_shell_text::reader_sidebar_menu::BatchMenuKind::Move => {
+                        reader_batch::Kind::Move
+                    }
+                    okilum_shell_text::reader_sidebar_menu::BatchMenuKind::Rename => {
+                        reader_batch::Kind::Rename
+                    }
+                    okilum_shell_text::reader_sidebar_menu::BatchMenuKind::Trash => {
+                        reader_batch::Kind::Trash
+                    }
+                };
+                let _ = reader.update(cx, |reader, cx| reader.open_batch_dialog(kind, window, cx));
+            }),
+        );
     }
     let root = reader.read(cx).vault_root.clone();
     let scope = reader.read(cx).link_scope();
@@ -122,52 +115,35 @@ pub(super) fn reader_item_menu(
                 reader.read(cx).vault.entries.iter().any(|e| {
                     e.path == relative && e.kind != okilum_core::vault::EntryKind::Attachment
                 });
-            let rename_reader = reader.downgrade();
+            let weak = reader.downgrade();
+            let pin_item = reader_pin_row::pin_menu_item(&weak, &relative, cx);
+            let rename_reader = weak.clone();
             let rename_path = relative.clone();
-            let menu = menu.when(movable, |menu| {
-                menu.item(
-                    gpui_component::menu::PopupMenuItem::new("Rename…").on_click(
-                        move |_, window, cx| {
-                            let _ = rename_reader.update(cx, |this, cx| {
-                                this.begin_rename(rename_path.clone(), window, cx)
-                            });
-                        },
-                    ),
-                )
-            });
-            let move_reader = reader.downgrade();
+            let move_reader = weak.clone();
             let move_path = relative.clone();
-            let menu = menu.when(movable, |menu| {
-                menu.item(
-                    gpui_component::menu::PopupMenuItem::new("Move to…").on_click(
-                        move |_, window, cx| {
-                            let _ = move_reader.update(cx, |r, cx| {
-                                r.choose_move_folder(move_path.clone(), None, window, cx)
-                            });
-                        },
-                    ),
-                )
-            });
-            #[cfg(any(unix, windows))]
-            let menu = {
-                let reader = reader.downgrade();
-                // Pinned files stay in the row above the document (#2789).
-                let menu = match reader_pin_row::pin_menu_item(&reader, &relative, cx) {
-                    Some(pin) => menu.item(pin),
-                    None => menu,
-                };
-                menu.separator().item(
-                    gpui_component::menu::PopupMenuItem::new(
-                        crate::platform::labels::Os::CURRENT.move_to_trash(),
-                    )
-                    .on_click(move |_, window, cx| {
-                        let _ = reader.update(cx, |this, cx| {
-                            this.delete_path(relative.clone(), window, cx)
-                        });
-                    }),
-                )
-            };
-            menu
+            let delete_reader = weak;
+            let delete_path = relative;
+            okilum_shell_text::reader_sidebar_menu::writable_item_menu(
+                menu,
+                movable,
+                pin_item,
+                crate::platform::labels::Os::CURRENT.move_to_trash(),
+                std::rc::Rc::new(move |window, cx| {
+                    let _ = rename_reader.update(cx, |this, cx| {
+                        this.begin_rename(rename_path.clone(), window, cx)
+                    });
+                }),
+                std::rc::Rc::new(move |window, cx| {
+                    let _ = move_reader.update(cx, |r, cx| {
+                        r.choose_move_folder(move_path.clone(), None, window, cx)
+                    });
+                }),
+                std::rc::Rc::new(move |window, cx| {
+                    let _ = delete_reader.update(cx, |this, cx| {
+                        this.delete_path(delete_path.clone(), window, cx)
+                    });
+                }),
+            )
         };
     menu
 }

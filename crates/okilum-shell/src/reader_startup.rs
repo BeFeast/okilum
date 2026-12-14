@@ -1,14 +1,39 @@
 //! Local Reader startup. Saved managed identities are never read on this path.
 use super::{
-    reader_history,
-    reader_loading::now_start_note,
-    reader_open, reader_path_moves,
+    reader_history, reader_open,
     reader_recent_vaults::{self, Status, Unavailable},
-    reader_ui_state, Opts,
+    Opts,
 };
 use gpui::*;
 use gpui_component::Root;
+pub(crate) use okilum_shell_viewers::reader_startup_data::{
+    entry_min_size, recorded_slots, restore_order, EntryState, Notice, Preloaded,
+};
+#[cfg(test)]
+use okilum_shell_viewers::reader_startup_data::{history, restorable_windows};
+#[cfg(test)]
+pub(crate) use okilum_shell_viewers::reader_startup_data::{recent_label, Listing};
 use std::path::{Path, PathBuf};
+
+fn load_fallback_data(
+    directory: anyhow::Result<PathBuf>,
+) -> okilum_shell_viewers::reader_startup_data::FallbackData {
+    okilum_shell_viewers::reader_startup_data::load_fallback_data(
+        directory,
+        super::vault_name::read_sync_names,
+    )
+}
+
+fn load_startup_data(
+    directory: Option<PathBuf>,
+    diagnostics: Option<super::reader_diagnostics::Trace>,
+) -> Preloaded {
+    okilum_shell_viewers::reader_startup_data::load_startup_data(
+        directory,
+        diagnostics,
+        super::vault_name::read_sync_names,
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct Startup {
@@ -85,121 +110,6 @@ pub(crate) fn reopen(cx: &mut App) {
     };
     cx.set_global(Startup::default());
     launch(base, cx);
-}
-
-struct FallbackData {
-    history: anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)>,
-    names: Vec<(PathBuf, String)>,
-    status: Vec<(PathBuf, Status)>,
-    sync_names: Vec<(PathBuf, String)>,
-    listing: Listing,
-}
-
-/// Startup history and restorable windows loaded off the main thread so disk
-/// I/O overlaps with platform initialization. Saved target validation runs
-/// after the front window is visible (#3807).
-pub(crate) struct Preloaded {
-    directory: Option<PathBuf>,
-    restorable: Vec<(super::reader_open_windows::Window, bool)>,
-    sync_names: Vec<(PathBuf, String)>,
-    fallback: Option<FallbackData>,
-}
-
-fn load_fallback_data(directory: anyhow::Result<PathBuf>) -> FallbackData {
-    if let Ok(directory) = &directory {
-        reader_recent_vaults::prune_user_history(directory);
-    }
-    let history = history(directory);
-    let listing = history
-        .as_ref()
-        .map(|(dir, _, _)| Listing::read(dir))
-        .unwrap_or_default();
-    // Why a listed vault cannot be opened (#1368, #3208), each folder on its
-    // own thread with a deadline: a dead share must not hold up start screen.
-    let status: Vec<(PathBuf, Status)> = history
-        .as_ref()
-        .map(|(_, roots, restore)| {
-            let mut checked: Vec<PathBuf> = roots
-                .iter()
-                .take(2 * reader_recent_vaults::LIMIT)
-                .cloned()
-                .collect();
-            if let Some((last, Err(_))) = restore {
-                if !checked.contains(last) {
-                    checked.push(last.clone());
-                }
-            }
-            reader_recent_vaults::check_all(
-                &checked,
-                &listing.network,
-                reader_recent_vaults::CHECK_PATIENCE,
-            )
-        })
-        .unwrap_or_default();
-    let names = history
-        .as_ref()
-        .map(|(_, roots, _)| {
-            roots
-                .iter()
-                .filter(|root| {
-                    !status
-                        .iter()
-                        .any(|(c, s)| c == *root && s.unavailable().is_some())
-                })
-                .filter_map(|root| super::vault_name::read(root).map(|name| (root.clone(), name)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let sync_names = history
-        .as_ref()
-        .map(|(profile, _, _)| super::vault_name::read_sync_names(profile))
-        .unwrap_or_default();
-    FallbackData {
-        history,
-        names,
-        status,
-        sync_names,
-        listing,
-    }
-}
-
-fn load_startup_data(
-    directory: Option<PathBuf>,
-    diagnostics: Option<super::reader_diagnostics::Trace>,
-) -> Preloaded {
-    let _phase = diagnostics
-        .as_ref()
-        .map(|trace| trace.phase("startup_history_and_root_validation"));
-    let directory = directory
-        .map(Ok)
-        .unwrap_or_else(reader_history::state_directory);
-    let selection_phase = diagnostics
-        .as_ref()
-        .map(|trace| trace.phase("startup_saved_window_selection"));
-    let restorable = directory
-        .as_deref()
-        .map(|dir| restorable_windows(dir, super::reader_open_windows::load_session_windows(dir)))
-        .unwrap_or_default();
-    drop(selection_phase);
-    // Defer start-screen `check_all` (1.5 s timeout) and draft scans when restoring windows.
-    if restorable.is_empty() {
-        return Preloaded {
-            directory: None,
-            restorable,
-            sync_names: Vec::new(),
-            fallback: Some(load_fallback_data(directory)),
-        };
-    }
-    let sync_names = directory
-        .as_deref()
-        .map(super::vault_name::read_sync_names)
-        .unwrap_or_default();
-    Preloaded {
-        directory: directory.ok(),
-        restorable,
-        sync_names,
-        fallback: None,
-    }
 }
 
 /// Preload startup history and resolve the first restorable window off the
@@ -382,158 +292,6 @@ pub(crate) fn launch_with_preloaded(
     .detach();
 }
 
-/// The last vault, and whether it can be reopened.
-type Restore = (PathBuf, anyhow::Result<reader_open::OpenIntent>);
-
-/// The last vault or quick viewer to reopen, and the vaults the start screen lists.
-fn history(
-    directory: anyhow::Result<PathBuf>,
-) -> anyhow::Result<(PathBuf, Vec<PathBuf>, Option<Restore>)> {
-    let directory = directory?;
-    let (last, _) = reader_history::ReadingHistory::startup_roots(&directory)?;
-    // Folders opened as vaults, newest first (#3208). A folder that only held
-    // a file opened on its own, or a folder view, was never chosen as a vault.
-    let roots = reader_history::ReadingHistory::known_vault_roots(&directory)?;
-    // The caller tries the saved window set first. An explicit file/folder
-    // delivery supersedes this entire path; a default never redirects it.
-    let last = reader_history::ReadingHistory::default_vault(&directory)?.or(last);
-    let restore = last.map(|root| {
-        let intent = match reader_history::ReadingHistory::quick_document(&directory, &root) {
-            // A folder view (#3098): the folder again, still not a vault.
-            Ok(Some(note)) if note.is_empty() && root.is_dir() => Ok(reader_open::OpenIntent {
-                root: root.clone(),
-                single_file: true,
-                note: None,
-                created_note: false,
-            }),
-            Ok(Some(note)) if note.is_empty() => Err(anyhow::anyhow!(
-                "The last folder view is missing or inaccessible"
-            )),
-            // The recorded root is the folder the window was opened with; a
-            // document in a subfolder keeps it (#3124). Not a vault either way.
-            Ok(Some(note))
-                if matches!(root.join(&note).try_exists(), Ok(false)) && root.is_dir() =>
-            {
-                Ok(reader_open::OpenIntent {
-                    root: root.clone(),
-                    single_file: true,
-                    note: None,
-                    created_note: false,
-                })
-            }
-            Ok(Some(note)) => {
-                reader_open::OpenIntent::validate(&root.join(note), Some(&root), None).map(
-                    |intent| reader_open::OpenIntent {
-                        single_file: true,
-                        ..intent
-                    },
-                )
-            }
-            Ok(None) => {
-                let mapped =
-                    reader_path_moves::Cutover::from_archive(&root, &roots).and_then(|cutover| {
-                        let old = reader_history::ReadingHistory::last_document(&directory, &root)
-                            .ok()??;
-                        let target = cutover.target(&old)?;
-                        Some((cutover.grove, target))
-                    });
-                match mapped {
-                    Some((grove, target)) => {
-                        let note = now_start_note(&directory, &grove).unwrap_or(target);
-                        reader_open::OpenIntent::validate(&grove.join(note), Some(&grove), None)
-                    }
-                    None => reader_open::OpenIntent::validate(&root, Some(&root), None),
-                }
-            }
-            Err(error) => Err(error),
-        };
-        (root, intent)
-    });
-    Ok((directory, roots, restore))
-}
-
-/// Reconcile all saved windows of one vault against the same move evidence.
-fn restorable_windows(
-    directory: &Path,
-    windows: Vec<(super::reader_open_windows::Window, bool)>,
-) -> Vec<(super::reader_open_windows::Window, bool)> {
-    let mut counts = std::collections::BTreeMap::new();
-    for ((root, _), _) in &windows {
-        *counts.entry(root.clone()).or_insert(0) += 1;
-    }
-    // A lone vault window uses the document captured with its layout. The
-    // window list can lag a note change. Siblings retain their separate notes.
-    let mut notes = reader_ui_state::persisted_notes(directory);
-    notes.retain(|root, _| counts.get(root) == Some(&1));
-    let windows: Vec<_> = windows
-        .into_iter()
-        .map(|((root, note), single_file)| {
-            let saved = if single_file {
-                None
-            } else {
-                notes.get(&root).cloned()
-            };
-            ((root, saved.or(note)), single_file)
-        })
-        .collect();
-    let mut paths = std::collections::BTreeMap::<PathBuf, Vec<String>>::new();
-    for ((root, note), single_file) in &windows {
-        if let Some(note) = note.as_ref().filter(|_| !single_file) {
-            paths.entry(root.clone()).or_default().push(note.clone());
-        }
-    }
-    let roots = reader_path_moves::known_roots(Some(directory), true);
-    let cutovers: std::collections::BTreeMap<_, _> = paths
-        .keys()
-        .filter_map(|root| {
-            Some((
-                root.clone(),
-                reader_path_moves::Cutover::from_archive(root, &roots)?,
-            ))
-        })
-        .collect();
-    let plans: std::collections::BTreeMap<_, _> = paths
-        .into_iter()
-        .map(|(root, saved)| {
-            let plan = okilum_shell_kit::reader_sidebar::moves::resolve_startup_selection(
-                &root, directory, saved,
-            );
-            (root, plan)
-        })
-        .collect();
-    windows
-        .into_iter()
-        .map(|((root, note), single_file)| {
-            if !single_file {
-                if let Some((cutover, target)) = cutovers
-                    .get(&root)
-                    .and_then(|cutover| Some((cutover, cutover.target(note.as_deref()?)?)))
-                {
-                    let note = now_start_note(directory, &cutover.grove).unwrap_or(target);
-                    return ((cutover.grove.clone(), Some(note)), false);
-                }
-            }
-            let start = (!single_file && !notes.contains_key(&root))
-                .then(|| now_start_note(directory, &root))
-                .flatten();
-            let note = start.or_else(|| {
-                note.and_then(|note| {
-                    if let Some(target) = plans.get(&root).and_then(|plan| plan.target(&note)) {
-                        return Some(target.to_owned());
-                    }
-                    if root.join(&note).is_file() {
-                        Some(note)
-                    } else {
-                        // Keep the window in its original mode with no selected file.
-                        (!single_file).then(String::new)
-                    }
-                })
-            });
-            ((root, note), single_file)
-        })
-        .collect()
-}
-
 /// Reopen every recorded vault window, each on the note it showed (#1375),
 /// with the window that was in front (recorded last) in front again (#1325).
 /// A vault that is gone or unreadable is skipped and named in a notice; the
@@ -549,30 +307,6 @@ pub(crate) fn restore_windows(
         base,
         cx,
     )
-}
-
-/// The order windows reopen in: the front one (recorded last) first, then the
-/// others in their recorded order.
-fn restore_order<T>(mut windows: Vec<T>) -> Vec<T> {
-    if let Some(front) = windows.pop() {
-        windows.insert(0, front);
-    }
-    windows
-}
-
-/// Each recorded window's frame slot: windows of one folder share a frame key
-/// and are numbered in recorded order, the order they opened in before.
-fn recorded_slots(windows: &[(super::reader_open_windows::Window, bool)]) -> Vec<usize> {
-    windows
-        .iter()
-        .enumerate()
-        .map(|(index, ((root, _), _))| {
-            windows[..index]
-                .iter()
-                .filter(|((other, _), _)| other == root)
-                .count()
-        })
-        .collect()
 }
 
 fn restore_session_windows(
@@ -801,89 +535,6 @@ fn skipped_notice(skipped: &[PathBuf], cx: &mut App) {
     let _ = window.update(cx, |_, window, cx| {
         super::reader_toast::transient(message, window, cx)
     });
-}
-
-/// A vault on the start screen: its name (display name, else folder) and
-/// where it is, as every other place names a vault (#1364).
-#[cfg_attr(not(test), allow(dead_code))] // The row draws name and path apart (#3208).
-pub(crate) fn recent_label(root: &std::path::Path, cx: &App) -> String {
-    format!(
-        "{} — {}",
-        super::vault_name::shown(root, cx),
-        okilum_core::vault::display_path(root)
-    )
-}
-
-/// A notice the start screen shows above its list: the history could not be
-/// read, a window that is not on the list did not reopen, or the list could
-/// not be updated. A listed vault's problem is shown on its own row (#3208).
-#[derive(Clone, Debug)]
-pub(crate) struct Notice {
-    pub(crate) text: String,
-    pub(crate) root: Option<PathBuf>,
-}
-impl Notice {
-    fn unopened(root: &Path, reason: Option<String>, cx: &App) -> Self {
-        let name = super::vault_name::shown(root, cx);
-        let reason = reason.unwrap_or_else(|| "it can’t be opened right now".into());
-        Self {
-            text: format!("Couldn’t reopen “{name}”: {reason}."),
-            root: Some(root.to_path_buf()),
-        }
-    }
-}
-
-/// What the start screen lists besides the vault roots, read off the UI
-/// thread with the history (#3208).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Listing {
-    /// Unsaved untitled drafts, newest first (#1528).
-    pub(crate) drafts: Vec<super::reader_untitled::Listed>,
-    pub(crate) archived_drafts: Vec<super::reader_untitled::Listed>,
-    /// When each vault was last opened (seconds since the epoch).
-    pub(crate) last_opened: std::collections::HashMap<PathBuf, u64>,
-    pub(crate) default_root: Option<PathBuf>,
-    /// Vaults last seen on a network volume.
-    pub(crate) network: std::collections::BTreeSet<PathBuf>,
-}
-impl Listing {
-    fn read(directory: &Path) -> Self {
-        let vaults = reader_history::ReadingHistory::known_vaults(directory).unwrap_or_default();
-        Self {
-            drafts: super::reader_untitled::list(directory),
-            archived_drafts: super::reader_untitled::archive::list_archived(directory),
-            last_opened: vaults
-                .iter()
-                .filter_map(|vault| vault.last_opened.map(|at| (vault.root.clone(), at)))
-                .collect(),
-            default_root: vaults
-                .iter()
-                .find(|vault| vault.is_default)
-                .map(|vault| vault.root.clone()),
-            network: reader_history::ReadingHistory::network_roots(directory).unwrap_or_default(),
-        }
-    }
-}
-
-/// Start screen state besides the vault list.
-#[derive(Default)]
-pub(crate) struct EntryState {
-    /// The Reader state the list comes from; removing a vault writes there.
-    pub(crate) directory: Option<PathBuf>,
-    /// Whether each checked vault opens, and why not (#3208).
-    pub(crate) status: std::collections::HashMap<PathBuf, Status>,
-    pub(crate) notice: Option<Notice>,
-    pub(crate) listing: Listing,
-}
-impl EntryState {
-    pub(crate) fn unavailable(&self, root: &Path) -> Option<&Unavailable> {
-        self.status.get(root).and_then(Status::unavailable)
-    }
-}
-
-/// The start window's smallest size: the narrow layout goes down to here.
-fn entry_min_size() -> Size<Pixels> {
-    size(px(400.), px(420.))
 }
 
 fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {

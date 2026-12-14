@@ -3,19 +3,7 @@ use super::*;
 pub(super) use reader_sidebar::cutover::Cutover;
 pub(super) use reader_sidebar::moves::{resolve, save_sidebar, Plan};
 
-pub(super) fn known_roots(directory: Option<&Path>, startup: bool) -> Vec<PathBuf> {
-    let Some(directory) = directory else {
-        return Vec::new();
-    };
-    let mut roots = reader_recent_vaults::cutover_history_roots(directory, startup);
-    roots.extend(
-        reader_open_windows::load_session_windows(directory)
-            .into_iter()
-            .filter(|(_, single)| !single)
-            .map(|((root, _), _)| root),
-    );
-    roots
-}
+pub(super) use okilum_shell_viewers::reader_startup_data::known_roots;
 
 pub(super) fn live_plan(
     vault: &Vault,

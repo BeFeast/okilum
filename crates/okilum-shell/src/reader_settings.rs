@@ -2,9 +2,9 @@
 use super::*;
 use gpui_component::{
     button::ButtonGroup,
-    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    color_picker::{ColorPickerEvent, ColorPickerState},
     switch::Switch,
-    ThemeMode, WindowExt,
+    WindowExt,
 };
 use okilum_core::log::source_link;
 
@@ -262,13 +262,12 @@ fn show_section_from(
     });
 }
 
-use okilum_shell_kit::reader_settings::{
-    compact_vault_path, draft_archive_controls, image_import_settings, log_sources_heading,
-    navigation_width, note_open_mode_setting, paste_size_stepper, ui_zoom_step_setting,
-    vault_color_swatches, Section, CUSTOM_COLOR_HELP, CUSTOM_COLOR_INVALID, INBOX_HELP,
-};
 #[cfg(test)]
-use okilum_shell_kit::reader_settings::{navigation_label_width, vault_color_swatch_choices};
+use okilum_shell_kit::reader_settings::{
+    log_sources_heading, navigation_label_width, vault_color_swatch_choices,
+};
+use okilum_shell_kit::reader_settings::{Section, INBOX_HELP};
+use okilum_shell_kit::reader_settings_ui as ui;
 pub(super) use okilum_shell_kit::settings_row::setting_row;
 struct Settings {
     caption: caption::Caption,
@@ -663,160 +662,36 @@ impl Settings {
     }
     /// Where log source locations open (#1165).
     fn log_editor_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-        let current = reader_ui_state::log_editor(cx);
-        let label = |editor: &source_link::Editor| match editor {
-            source_link::Editor::VsCode => "VS Code",
-            source_link::Editor::Cursor => "Cursor",
-            source_link::Editor::Zed => "Zed",
-            source_link::Editor::JetBrains => "CLion / JetBrains",
-            source_link::Editor::Custom(_) => "Custom command",
-        };
-        let custom = match &current {
-            source_link::Editor::Custom(command) => Some(command.clone()),
-            _ => None,
-        };
         let input = self.editor_command.as_ref().map(|(input, _)| input.clone());
-        let choices = [
-            source_link::Editor::VsCode,
-            source_link::Editor::Cursor,
-            source_link::Editor::Zed,
-            source_link::Editor::JetBrains,
-            source_link::Editor::Custom(
-                input
-                    .as_ref()
-                    .map(|input| input.read(cx).value().to_string())
-                    .unwrap_or_default(),
-            ),
-        ];
-        let selected = label(&current);
-        v_flex()
-            .gap_2()
-            .child(setting_row(
-                "Open log source links in",
-                "A click on file:line in a log, such as a stack frame, opens it here.",
-                Button::new("settings-log-editor")
-                    .debug_selector(|| "settings-log-editor".into())
-                    .outline()
-                    .small()
-                    .label(selected)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        let mut menu = menu;
-                        for choice in choices.clone() {
-                            let checked = label(&choice) == selected;
-                            menu = menu.item(
-                                PopupMenuItem::new(label(&choice))
-                                    .checked(checked)
-                                    .on_click(move |_, _, cx| {
-                                        reader_ui_state::set_log_editor(&choice, cx);
-                                        cx.refresh_windows();
-                                    }),
-                            );
-                        }
-                        menu
-                    }),
-                cx,
-            ))
-            .when_some(custom.and(input), |controls, input| {
-                controls.child(setting_row(
-                    "Editor command",
-                    "Run without a shell; {file}, {line} and {col} are filled in.",
-                    div()
-                        .w(px(260.))
-                        .debug_selector(|| "settings-log-editor-command".into())
-                        .child(Input::new(&input).small()),
-                    cx,
-                ))
-            })
-            .into_any_element()
+        ui::log_editor_controls(input, cx)
     }
 
     /// #2202: the library picker and precise hex input edit one draft. Only
     /// Apply/Enter changes the saved accent; Cancel restores the saved value.
     fn custom_vault_color_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = brand::palette(cx);
-        let invalid = self.vault_color_rejected.is_some();
+        let saved = self
+            .vault(cx)
+            .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx));
+        let picker = self.vault_color_picker.as_ref().map(|(picker, _)| picker);
         let input = self
             .vault_color_input
             .as_ref()
             .map(|(input, _)| input.clone());
-        let saved = self
-            .vault(cx)
-            .and_then(|reader| reader_ui_state::vault_color(&reader.read(cx).vault_root, cx));
-        v_flex()
-            .w_full()
-            .gap_2()
-            .py_2()
-            .child("Custom colour")
-            .child(
-                div()
-                    .debug_selector(|| "settings-vault-color-custom-help".into())
-                    .text_sm()
-                    .text_color(if invalid { p.danger } else { p.text_muted })
-                    .child(if invalid {
-                        CUSTOM_COLOR_INVALID
-                    } else {
-                        CUSTOM_COLOR_HELP
-                    }),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("settings-vault-color-current")
-                            .debug_selector(|| "settings-vault-color-current".into())
-                            .size_5()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border)
-                            .bg(saved.map(|color| color.color(cx)).unwrap_or(p.accent))
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new("Current accent")
-                                    .build(window, cx)
-                            }),
-                    )
-                    .children(self.vault_color_picker.as_ref().map(|(picker, _)| {
-                        div()
-                            .debug_selector(|| "settings-vault-color-picker".into())
-                            .child(
-                                ColorPicker::new(picker)
-                                    .label("Choose colour")
-                                    .accessibility_label("Choose custom accent colour")
-                                    .small(),
-                            )
-                    }))
-                    .children(input.map(|input| {
-                        div()
-                            .w(px(110.))
-                            .debug_selector(|| "settings-vault-color-input".into())
-                            .child(Input::new(&input).small())
-                    }))
-                    .child(
-                        Button::new("settings-vault-color-apply")
-                            .debug_selector(|| "settings-vault-color-apply".into())
-                            .outline()
-                            .small()
-                            .label("Apply")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.apply_custom_vault_color(cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings-vault-color-cancel")
-                            .debug_selector(|| "settings-vault-color-cancel".into())
-                            .ghost()
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_custom_vault_color(window, cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
+        let apply = cx.entity().downgrade();
+        let cancel = cx.entity().downgrade();
+        ui::custom_vault_color_row(
+            saved,
+            self.vault_color_rejected.is_some(),
+            picker,
+            input,
+            Rc::new(move |cx| {
+                let _ = apply.update(cx, |this, cx| this.apply_custom_vault_color(cx));
+            }),
+            Rc::new(move |window, cx| {
+                let _ = cancel.update(cx, |this, cx| this.reset_custom_vault_color(window, cx));
+            }),
+            cx,
+        )
     }
 
     fn reset_custom_vault_color(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -868,73 +743,16 @@ impl Settings {
 
     /// Build paths of this vault's logs that open in a local checkout (#1165).
     fn source_map_controls(&self, root: &Path, cx: &mut Context<Self>) -> AnyElement {
-        let maps = reader_ui_state::source_maps(root, cx);
-        let muted = brand::palette(cx).text_muted;
-        let rows = maps.iter().enumerate().map(|(position, map)| {
-            let root = root.to_owned();
-            h_flex()
-                .debug_selector(move || format!("settings-source-map-{position}"))
-                .gap_2()
-                .text_sm()
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .child(map.from.clone()),
-                )
-                .child(div().text_color(muted).child("→"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(map.to.to_string_lossy().into_owned()),
-                )
-                .child(
-                    Button::new(("settings-source-map-remove", position))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .accessibility_label("Remove mapping")
-                        .tooltip("Remove mapping")
-                        .on_click(move |_, _, cx| {
-                            let mut maps = reader_ui_state::source_maps(&root, cx);
-                            if position < maps.len() {
-                                maps.remove(position);
-                            }
-                            reader_ui_state::set_source_maps(&root, maps, cx);
-                        }),
-                )
-        });
-        let input = self.map_from.clone();
         let add_root = root.to_owned();
-        v_flex()
-            .gap_2()
-            .child(setting_row(
-                "Log source paths",
-                "Stack frames from a build made elsewhere open in your local checkout.",
-                h_flex()
-                    .gap_2()
-                    .children(input.as_ref().map(|input| {
-                        div()
-                            .w(px(200.))
-                            .debug_selector(|| "settings-source-map-from".into())
-                            .child(Input::new(input).small())
-                    }))
-                    .child(
-                        Button::new("settings-source-map-add")
-                            .debug_selector(|| "settings-source-map-add".into())
-                            .ghost()
-                            .icon(IconName::FolderOpen)
-                            .accessibility_label("Choose local folder")
-                            .tooltip("Choose the local folder for this build path")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_source_map(add_root.clone(), cx)
-                            })),
-                    ),
-                cx,
-            ))
-            .children(rows)
-            .into_any_element()
+        let owner = cx.entity().downgrade();
+        ui::source_map_controls(
+            root,
+            self.map_from.as_ref(),
+            Rc::new(move |cx| {
+                let _ = owner.update(cx, |this, cx| this.add_source_map(add_root.clone(), cx));
+            }),
+            cx,
+        )
     }
 
     /// The typed build path maps to a folder the user picks.
@@ -980,64 +798,20 @@ impl Settings {
             TokenState::Known(token) => Some(token.is_some()),
             TokenState::Unread | TokenState::Reading => None,
         };
-        let status = match saved {
-            Some(true) => {
-                "A token is saved in the system credential store. Okilum also uses it to show uploaded images."
-            }
-            Some(false) => "No token saved. Uploads and uploaded images need one.",
-            None => "Checking the system credential store…",
-        };
-        let danger = brand::palette(cx).danger;
-        v_flex()
-            .gap_2()
-            .debug_selector(|| "settings-upload".into())
-            .child(setting_row(
-                "Upload pasted and dropped files to pomoi.co",
-                "Images and files are saved in the vault first, then uploaded as private links that never expire, and the note links the uploaded copy. The local file stays. Other apps need a pomoi.co sign-in to open these links.",
-                div().debug_selector(|| "settings-upload-pasted-control".into()).child(
-                    Switch::new("settings-upload-pasted")
-                        .accessibility_label("Upload pasted and dropped files to pomoi.co")
-                        .checked(reader_ui_state::upload_pasted_files(cx))
-                        .on_click(|value, _, cx| reader_ui_state::set_upload_pasted_files(*value, cx)),
-                ),
-                cx,
-            ))
-            .child(setting_row(
-                "pomoi.co token",
-                status,
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .children(self.upload_token.as_ref().map(|input| {
-                        div().w(px(220.)).child(Input::new(input).small())
-                    }))
-                    .child(
-                        Button::new("settings-upload-token-save")
-                            .debug_selector(|| "settings-upload-token-save".into())
-                            .small()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_upload_token(window, cx)
-                            })),
-                    )
-                    .when(saved == Some(true), |row| {
-                        row.child(
-                            Button::new("settings-upload-token-remove")
-                                .debug_selector(|| "settings-upload-token-remove".into())
-                                .small()
-                                .ghost()
-                                .label("Remove")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.remove_upload_token(window, cx)
-                                })),
-                        )
-                    }),
-                cx,
-            ))
-            .children(self.upload_token_error.clone().map(|error| {
-                div().text_sm().text_color(danger).child(error)
-            }))
-            .into_any_element()
+        let save = cx.entity().downgrade();
+        let remove = cx.entity().downgrade();
+        ui::upload_settings(
+            saved,
+            self.upload_token.as_ref(),
+            self.upload_token_error.clone(),
+            Rc::new(move |window, cx| {
+                let _ = save.update(cx, |this, cx| this.save_upload_token(window, cx));
+            }),
+            Rc::new(move |window, cx| {
+                let _ = remove.update(cx, |this, cx| this.remove_upload_token(window, cx));
+            }),
+            cx,
+        )
     }
 
     fn save_upload_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1171,26 +945,9 @@ impl Settings {
                 .child(self.section.label()),
         );
         match self.section {
-            Section::Features => content
-                .child("Keep the editor fast. Enable optional modules when you need them.")
-                .children(reader_features::Feature::ALL.map(|feature| {
-                    setting_row(feature.label(), feature.description(),
-                        div().debug_selector(move || format!("settings-feature-{}", feature.key())).child(
-                            Switch::new(SharedString::from(format!("feature-{}", feature.key())))
-                                .accessibility_label(feature.label())
-                                .checked(reader_features::enabled(feature, cx))
-                                .disabled(!feature.available() || (reader_features::error(cx).is_some() && !reader_features::enabled(feature, cx)))
-                                .on_click(move |value, _, cx| reader_features::set_enabled(feature, *value, cx)),
-                        ), cx)
-                }))
-                // Now is a per-vault sidebar choice, not a module (#3513).
-                .child(
-                    div()
-                        .debug_selector(|| "settings-features-now".into())
-                        .child(setting_row("Now", reader_features::NOW_GUIDANCE, div(), cx)),
-                )
-                .children(reader_features::error(cx).map(|error| div().text_color(p.danger).child(error)))
-                .into_any_element(),
+            Section::Features => {
+                ui::features_section(content, Rc::new(reader_features::set_enabled), cx)
+            }
 
             Section::Appearance => {
                 let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
@@ -1199,448 +956,135 @@ impl Settings {
                     .map(|reader| reader.read(cx).vault_root.clone());
                 self.theme_picker
                     .update(cx, |picker, cx| picker.set_vault(vault.clone(), cx));
-                content
-                    .child(setting_row(
-                        "Mode",
-                        "Light, dark, or automatic.",
-                        ButtonGroup::new("settings-theme").flex_none().children(
-                            [
-                                (
-                                    "settings-system",
-                                    "System",
-                                    Icon::default().path("icons/monitor.svg"),
-                                    None,
-                                ),
-                                (
-                                    "settings-light",
-                                    "Light",
-                                    Icon::new(IconName::Sun),
-                                    Some(ThemeMode::Light),
-                                ),
-                                (
-                                    "settings-dark",
-                                    "Dark",
-                                    Icon::new(IconName::Moon),
-                                    Some(ThemeMode::Dark),
-                                ),
-                            ]
-                            .map(|(id, label, icon, mode)| {
-                                let vault = vault.clone();
-                                let selected = current == mode;
-                                Button::new(id)
-                                    .ghost()
-                                    .debug_selector(move || id.into())
-                                    .label(label)
-                                    .icon(icon)
-                                    .selected(selected)
-                                    .when(selected, |button| button.primary())
-                                    .on_click(move |_, window, cx| {
-                                        set_appearance(mode, vault.as_deref(), window, cx)
-                                    })
-                            }),
-                        ),
-                        cx,
-                    ))
-                    .child(setting_row(
-                        "Open another vault",
-                        "Choose where another vault opens. New Window always creates a window.",
-                        h_flex().gap_1().children([
-                            ("current", "In this window"),
-                            ("new", "In a new window"),
-                            ("ask", "Ask every time"),
-                        ].into_iter().map(|(value, label)| {
-                            Button::new(SharedString::from(format!("vault-open-{value}")))
-                                .label(label)
-                                .selected(reader_ui_state::vault_open(cx) == value)
-                                .on_click(move |_, _, cx| reader_ui_state::set_vault_open(value, cx))
-                        })),
-                        cx,
-                    ))
-                    .child(reader_reading_controls::render(window, cx))
-                    .child(setting_row(
-                        "File tree labels",
-                        "Show file names as on disk, or note titles. Sorting follows the chosen label.",
-                        h_flex().gap_1().children([
-                            ("settings-tree-file-name", "File name", false),
-                            ("settings-tree-note-title", "Title", true),
-                        ].into_iter().map(|(id, label, titles)| {
-                            Button::new(id)
-                                .debug_selector(move || id.into())
-                                .label(label)
-                                .selected(reader_ui_state::tree_note_titles(cx) == titles)
-                                .on_click(move |_, _, cx| reader_ui_state::set_tree_note_titles(titles, cx))
-                        })),
-                        cx,
-                    ))
-                    .child(setting_row(
-                        "Show the open note in the file tree",
-                        "Opening a note expands its folders and selects it in the sidebar. When off, Reveal in sidebar does this on request.",
-                        div()
-                            .debug_selector(|| "settings-tree-auto-reveal-control".into())
-                            .child(
-                                Switch::new("settings-tree-auto-reveal")
-                                    .accessibility_label("Show the open note in the file tree")
-                                    .checked(reader_ui_state::tree_auto_reveal(cx))
-                                    .on_click(|value, _, cx| {
-                                        reader_ui_state::set_tree_auto_reveal(*value, cx)
-                                    }),
-                            ),
-                        cx,
-                    ))
-                    .child(setting_row(
-                        "Show labels on toolbar buttons",
-                        "Show names beside icons when there is room.",
-                        div()
-                            .debug_selector(|| "settings-toolbar-labels-control".into())
-                            .child(
-                                Switch::new("settings-toolbar-labels")
-                                    .accessibility_label("Show labels on toolbar buttons")
-                                    .checked(reader_ui_state::toolbar_labels(cx))
-                                    .on_click(|value, _, cx| {
-                                        reader_ui_state::set_toolbar_labels(*value, cx)
-                                    }),
-                            ),
-                        cx,
-                    ))
-                    .child(setting_row(
-                        "Show previews in Recent",
-                        "Display scaled-down note previews in the Recent switcher. When off, Recent shows a compact list.",
-                        div()
-                            .debug_selector(|| "settings-recent-previews-control".into())
-                            .child(
-                                Switch::new("settings-recent-previews")
-                                    .accessibility_label("Show previews in Recent")
-                                    .checked(reader_ui_state::recent_previews(cx))
-                                    .on_click(|value, _, cx| {
-                                        reader_ui_state::set_recent_previews(*value, cx)
-                                    }),
-                            ),
-                        cx,
-                    ))
-                    .child(ui_zoom_step_setting(cx))
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child("Color theme")
-                            .child(self.theme_picker.clone()),
-                    )
-                    .child(self.font_picker.clone())
-                    .into_any_element()
+                ui::appearance_section(
+                    content,
+                    current,
+                    vault,
+                    self.theme_picker.clone().into_any_element(),
+                    self.font_picker.clone().into_any_element(),
+                    Rc::new(set_appearance),
+                    window,
+                    cx,
+                )
             }
-            Section::Reader => content
-                .child(setting_row(
-                    "Reading density",
-                    "Line and paragraph spacing in Markdown notes.",
-                    okilum_shell_kit::reading_density::control(cx),
-                    cx,
-                ))
-                .into_any_element(),
+            Section::Reader => ui::reader_section(content, cx),
             Section::Keyboard => content.children(self.keyboard.clone()).into_any_element(),
-            Section::Editor => content
-                .child(note_open_mode_setting(cx))
-                .child(setting_row(
-                    "Archive closed scratch drafts",
-                    "Move empty or inactive scratch drafts to Archived drafts in Recent. Restore them at any time.",
-                    draft_archive_controls(cx),
-                    cx,
-                ))
-                .child(image_import_settings(cx))
-                .child(setting_row(
-                    "Ask before copying files larger than",
-                    "Pasting or dropping a file larger than this asks whether to copy it into the vault or link to the original.",
-                    paste_size_stepper(cx),
-                    cx,
-                ))
-                .child(self.upload_settings(cx))
-                .child(setting_row(
-                    "Close brackets and quotes",
-                    "Typing ( [ { \" ' or « adds the closing one; typing it again steps over it.",
-                    div()
-                        .debug_selector(|| "settings-auto-pair-brackets-control".into())
-                        .child(
-                            Switch::new("settings-auto-pair-brackets")
-                                .accessibility_label("Close brackets and quotes")
-                                .checked(reader_ui_state::auto_pair(cx).0)
-                                .on_click(|value, _, cx| {
-                                    let (_, markdown) = reader_ui_state::auto_pair(cx);
-                                    reader_ui_state::set_auto_pair(*value, markdown, cx)
-                                }),
-                        ),
-                    cx,
-                ))
-                .child(setting_row(
-                    "Close Markdown marks",
-                    "Typing * _ or ` adds the closing one. Typing any of them, or ~ and =, around a selection wraps it either way.",
-                    div()
-                        .debug_selector(|| "settings-auto-pair-markdown-control".into())
-                        .child(
-                            Switch::new("settings-auto-pair-markdown")
-                                .accessibility_label("Close Markdown marks")
-                                .checked(reader_ui_state::auto_pair(cx).1)
-                                .on_click(|value, _, cx| {
-                                    let (brackets, _) = reader_ui_state::auto_pair(cx);
-                                    reader_ui_state::set_auto_pair(brackets, *value, cx)
-                                }),
-                        ),
-                    cx,
-                ))
-                .child(setting_row(
-                    "Close code fences",
-                    "Typing three backticks or tildes at a line start adds the matching closing fence.",
-                    div().debug_selector(|| "settings-close-code-fences-control".into()).child(
-                        Switch::new("settings-close-code-fences")
-                            .accessibility_label("Close code fences")
-                            .checked(reader_ui_state::close_code_fences(cx))
-                            .on_click(|value, _, cx| reader_ui_state::set_close_code_fences(*value, cx)),
-                    ), cx,
-                ))
-                .into_any_element(),
+            Section::Editor => ui::editor_section(content, self.upload_settings(cx), cx),
             Section::Vaults => {
                 let card = if let Some(reader) = self.vault(cx) {
                     let state = reader.read(cx);
                     let hidden = state.sidebar.show_hidden;
                     let root = state.vault_root.clone();
-                    let name = crate::vault_name::shown(&root, cx);
-                    let rename_root = root.clone();
-                    let full_path = okilum_core::vault::display_path(&root);
-                    let short_path = compact_vault_path(&root);
-                    let color_root = root.clone();
+                    let now_enabled = state.ui_state.now_page;
+                    let is_default = self
+                        .vaults
+                        .as_ref()
+                        .is_some_and(|vaults| vaults.read(cx).is_default(&root));
+                    let current_actions = self.vaults.as_ref().map(|vaults| {
+                        reader_settings_vaults::Vaults::current_actions(vaults, &root, cx)
+                    });
+                    let stignore_row = reader_stignore::settings_row(&reader, cx);
                     let weak = reader.downgrade();
                     let now_reader = weak.clone();
-                    let now_enabled = state.ui_state.now_page;
-                    v_flex()
-                        .debug_selector(|| "settings-current-vault".into())
-                        .gap_4().p_3().border_1().border_color(p.accent).rounded(px(6.))
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .children(reader_ui_state::vault_color(&color_root, cx).map(|color| {
-                                    div().size_2().flex_none().rounded_full().bg(color.color(cx))
-                                }))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(h_flex().flex_wrap().gap_2()
-                                            .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                                            .child(div().debug_selector(|| "settings-vault-current-badge".into())
-                                                .text_xs().px_1().rounded(px(3.)).bg(p.selected).text_color(p.accent).child("Current"))
-                                            .when(self.vaults.as_ref().is_some_and(|vaults| vaults.read(cx).is_default(&color_root)), |row| {
-                                                row.child(div().debug_selector(|| "settings-vault-default-badge".into())
-                                                    .text_xs().px_1().rounded(px(3.)).bg(p.sidebar).text_color(p.text_muted).child("Default"))
-                                            }))
-                                        .child(
-                                            div()
-                                                .id("settings-vault-path")
-                                                .text_sm()
-                                                .text_color(p.text_muted)
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(short_path)
-                                                .tooltip(move |window, cx| {
-                                                    let path = full_path.clone();
-                                                    let width =
-                                                        (f32::from(window.viewport_size().width)
-                                                            - 64.)
-                                                            .clamp(160., 360.);
-                                                    gpui_component::tooltip::Tooltip::element(
-                                                        move |_, _| {
-                                                            div()
-                                                                .w(px(width))
-                                                                .whitespace_normal()
-                                                                .child(path.clone())
-                                                        },
-                                                    )
-                                                    .build(window, cx)
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("settings-rename-vault")
-                                        .ghost()
-                                        .label("Rename…")
-                                        .on_click(move |_, window, cx| {
-                                            crate::vault_name::open_rename(
-                                                rename_root.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    Button::new("settings-reveal-vault")
-                                        .ghost()
-                                        .icon(IconName::ExternalLink)
-                                        .accessibility_label("Reveal vault")
-                                        .tooltip(if cfg!(target_os = "macos") {
-                                            "Reveal in Finder"
-                                        } else if cfg!(target_os = "windows") {
-                                            "Reveal in Explorer"
-                                        } else {
-                                            "Reveal in File Manager"
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            reader_files::reveal(&root, window, cx)
-                                        }),
-                                ),
-                        )
-                        .children(self.vaults.as_ref().map(|vaults| {
-                            reader_settings_vaults::Vaults::current_actions(vaults, &color_root, cx)
-                        }))
-                        .child(setting_row(
-                            reader_sidebar::LeftMode::Now.label(),
-                            "Show the Now feed in the main pane.",
-                            div().debug_selector(|| "settings-now-sidebar".into()).child(
-                                Switch::new("settings-now-sidebar-switch")
-                                    .accessibility_label(reader_sidebar::LeftMode::Now.label())
-                                    .checked(now_enabled)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = now_reader.update(cx, |reader, cx| {
-                                            reader.set_now_enabled(!now_enabled, window, cx)
-                                        });
-                                    }),
-                            ),
-                            cx,
-                        ))
-                        .child(setting_row(
-                            "Show hidden files",
-                            "Include hidden files in this vault’s sidebar.",
-                            div()
-                                .debug_selector(|| "settings-hidden-files".into())
-                                .child(
-                                    Switch::new("settings-hidden-files-switch")
-                                        .accessibility_label("Show hidden files")
-                                        .checked(hidden)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = weak.update(cx, |reader, cx| {
-                                                reader.toggle_hidden_files(cx)
-                                            });
-                                        }),
-                                ),
-                            cx,
-                        ))
-                        .children(reader_stignore::settings_row(&reader, cx))
-                        .child(setting_row(
-                            "Vault colour",
-                            "A dot by the name and a line along the top.",
-                            vault_color_swatches(&color_root, cx),
-                            cx,
-                        ))
-                        .child(self.custom_vault_color_row(cx))
-                        .when(
-                            reader_ui_state::vault_color(&color_root, cx).is_some(),
-                            |content| {
-                                let root = color_root.clone();
-                                let tinted = reader_ui_state::title_tint(&root, cx).is_some();
-                                content.child(setting_row(
-                                    "Tint title bar",
-                                    "Colour the window's title bar for this vault.",
-                                    div().debug_selector(|| "settings-title-tint".into()).child(
-                                        Switch::new("settings-title-tint-switch")
-                                            .accessibility_label("Tint title bar")
-                                            .checked(tinted)
-                                            .on_click(move |_, _, cx| {
-                                                reader_ui_state::set_title_tint(&root, !tinted, cx)
-                                            }),
-                                    ),
-                                    cx,
-                                ))
-                            },
-                        )
-                        .child(self.template_controls(cx))
-                        .children(self.attachments.clone())
-                        .children(self.vault(cx).map(|reader| {
-                            #[cfg(any(unix, windows))]
-                            {
-                                reader_daily_notes::controls(&reader, cx)
-                            }
-                            #[cfg(not(any(unix, windows)))]
-                            {
-                                let _ = reader;
-                                div().into_any_element()
-                            }
-                        }))
-                        .children(self.vault(cx).map(|reader| {
-                            #[cfg(any(unix, windows))]
-                            {
-                                reader_reminder_settings::controls(&reader, cx)
-                            }
-                            #[cfg(not(any(unix, windows)))]
-                            {
-                                let _ = reader;
-                                div().into_any_element()
-                            }
-                        }))
-                        .into_any_element()
+                    #[cfg(any(unix, windows))]
+                    let daily_notes = reader_daily_notes::controls(&reader, cx);
+                    #[cfg(not(any(unix, windows)))]
+                    let daily_notes = div().into_any_element();
+                    #[cfg(any(unix, windows))]
+                    let reminders = reader_reminder_settings::controls(&reader, cx);
+                    #[cfg(not(any(unix, windows)))]
+                    let reminders = div().into_any_element();
+                    let custom_color = self.custom_vault_color_row(cx);
+                    let templates = self.template_controls(cx);
+                    let attachments = self
+                        .attachments
+                        .clone()
+                        .map(|entity| entity.into_any_element());
+                    ui::current_vault_card(
+                        ui::CurrentVaultCardProps {
+                            root,
+                            hidden,
+                            now_enabled,
+                            is_default,
+                            current_actions,
+                            stignore_row,
+                            custom_color,
+                            templates,
+                            attachments,
+                            daily_notes,
+                            reminders,
+                            on_rename: Rc::new(|root, window, cx| {
+                                crate::vault_name::open_rename(root, window, cx)
+                            }),
+                            on_reveal: Rc::new(|root, window, cx| {
+                                reader_files::reveal(root, window, cx)
+                            }),
+                            on_toggle_now: Rc::new(move |enabled, window, cx| {
+                                let _ = now_reader.update(cx, |reader, cx| {
+                                    reader.set_now_enabled(enabled, window, cx)
+                                });
+                            }),
+                            on_toggle_hidden: Rc::new(move |cx| {
+                                let _ =
+                                    weak.update(cx, |reader, cx| reader.toggle_hidden_files(cx));
+                            }),
+                        },
+                        cx,
+                    )
                 } else {
-                    div().child("Open a vault to change its name, colour and files.").into_any_element()
+                    div()
+                        .child("Open a vault to change its name, colour and files.")
+                        .into_any_element()
                 };
-                content.child(card).children(self.vaults.clone()).into_any_element()
+                content
+                    .child(card)
+                    .children(self.vaults.clone())
+                    .into_any_element()
             }
             Section::Logs => {
-                let feature = reader_features::Feature::Logs;
-                let remote = v_flex().gap_3().border_t_1().border_color(p.border_subtle).pt_4();
-                let content = content
-                    .child(
-                        div().text_sm().text_color(p.text_muted).child(
-                            "For log files of software you build: where file:line links open.",
-                        ),
-                    )
-                    .child(self.log_editor_controls(cx))
-                    .child(div().text_sm().child("Saved regex definitions. Create and apply them from the Regex button in a log file. One saved regex applies automatically to Plain text files; with several, choose one."))
-                    .children(reader_ui_state::log_regex_definitions(cx).into_iter().map(|definition| {
-                        let name = definition.name.clone();
-                        h_flex().gap_2()
-                            .child(div().flex_1().child(definition.name))
-                            .child(Button::new(SharedString::from(format!("delete-regex-{name}"))).small().label("Delete").on_click(cx.listener(move |_, _, _, cx| {
-                                reader_ui_state::delete_log_regex(&name, cx);
-                                cx.notify();
-                            })))
-                    }));
-                if !reader_features::enabled(feature, cx) {
-                    let error = reader_features::error(cx);
-                    return content.child(remote.items_start()
-                        .child(div().text_sm().text_color(p.text_muted)
-                            .child("Remote log sources are part of the Logs module"))
-                        .child(Button::new("settings-turn-on-logs")
-                            .label("Turn on Logs")
-                            .disabled(error.is_some())
-                            .on_click(move |_, _, cx| reader_features::set_enabled(feature, true, cx)))
-                        .children(error.map(|error| div().text_color(p.danger).child(error))))
-                        .into_any_element();
-                }
-
-                let root = self.vault(cx).map(|reader| reader.read(cx).vault_root.clone());
-                content
-                    .child(remote.debug_selector(|| "settings-log-sources".into())
-                        .child(h_flex().gap_2()
-                            .children(root.as_ref().and_then(|root| reader_ui_state::vault_color(root, cx)).map(|color| {
-                                div().size_2().flex_none().rounded_full().bg(color.color(cx))
-                            }))
-                            .child(div().debug_selector(|| "settings-log-sources-heading".into())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(log_sources_heading(root.as_deref(), cx))))
-                        .child(div().text_sm().text_color(p.text_muted)
-                            .child("Stored with this vault. Switch vault to edit another vault's sources."))
-                        .when(root.is_none(), |block| block.child("Open a vault to edit its log sources."))
-                    .child(h_flex().flex_wrap().gap_2()
-                    .child(Button::new("settings-https-log-sources").debug_selector(|| "settings-https-log-sources".into()).label("HTTPS log files…").disabled(self.vault(cx).is_none()).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(reader) = this.vault(cx) {
-                            let root = reader.read(cx).vault_root.clone();
-                            reader_log::http::show(root, cx);
-                        }
-                    })))
-                    .child(Button::new("settings-kibana-sources").debug_selector(|| "settings-kibana-sources".into()).label("Kibana sources…").disabled(self.vault(cx).is_none()).on_click(cx.listener(|this,_,_,cx| {
-                        if let Some(reader)=this.vault(cx) {
-                            let root=reader.read(cx).vault_root.clone();
-                            reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
-                        }
-                    }))))
-                    .child(div().text_sm().child("Import Discover URLs for the current vault. API keys stay in OS credential storage; loaded events stay in memory."))
-                    .children(root.map(|root| self.source_map_controls(&root, cx))))
-                    .into_any_element()
+                let log_editor = self.log_editor_controls(cx);
+                let root = self
+                    .vault(cx)
+                    .map(|reader| reader.read(cx).vault_root.clone());
+                let source_map = root
+                    .as_ref()
+                    .filter(|_| reader_features::enabled(reader_features::Feature::Logs, cx))
+                    .map(|root| self.source_map_controls(root, cx));
+                let owner_delete = cx.entity().downgrade();
+                let owner_https = cx.entity().downgrade();
+                let owner_kibana = cx.entity().downgrade();
+                ui::logs_section(
+                    content,
+                    log_editor,
+                    root,
+                    source_map,
+                    Rc::new(|cx| {
+                        reader_features::set_enabled(reader_features::Feature::Logs, true, cx)
+                    }),
+                    Rc::new(move |name, cx| {
+                        let _ = owner_delete.update(cx, |_, cx| {
+                            reader_ui_state::delete_log_regex(name, cx);
+                            cx.notify();
+                        });
+                    }),
+                    Rc::new(move |cx| {
+                        let _ = owner_https.update(cx, |this, cx| {
+                            if let Some(reader) = this.vault(cx) {
+                                let root = reader.read(cx).vault_root.clone();
+                                reader_log::http::show(root, cx);
+                            }
+                        });
+                    }),
+                    Rc::new(move |cx| {
+                        let _ = owner_kibana.update(cx, |this, cx| {
+                            if let Some(reader) = this.vault(cx) {
+                                let root = reader.read(cx).vault_root.clone();
+                                reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
+                            }
+                        });
+                    }),
+                    cx,
+                )
             }
             Section::Updates => {
                 let content =
@@ -1656,13 +1100,11 @@ impl Settings {
                         }
                     )));
                 if self.preview_channel().is_some() || updater::available() {
-                    let beta = self
-                        .preview_channel()
-                        .or_else(|| match updater::channel() {
-                            "Beta" => Some(true),
-                            "Stable" => Some(false),
-                            _ => None,
-                        });
+                    let beta = self.preview_channel().or_else(|| match updater::channel() {
+                        "Beta" => Some(true),
+                        "Stable" => Some(false),
+                        _ => None,
+                    });
                     content
                         .child(
                             h_flex()
@@ -1835,7 +1277,10 @@ impl Settings {
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Section::Sync => div().size_full().children(self.sync.clone()).into_any_element(),
+            Section::Sync => div()
+                .size_full()
+                .children(self.sync.clone())
+                .into_any_element(),
             Section::T3 => content.children(self.t3.clone()).into_any_element(),
             Section::About => content.child(about::content(cx)).into_any_element(),
             // Nothing to do here yet, and it says so (#1356): connecting an
@@ -2043,64 +1488,17 @@ impl Render for Settings {
             .min_h_0()
             .w_full()
             .items_start()
-            .child(
-                v_flex()
-                    .id("settings-navigation")
-                    .debug_selector(|| "settings-navigation".into())
-                    .w(navigation_width(window))
-                    .h_full()
-                    .overflow_y_scroll()
-                    .flex_none()
-                    .p_3()
-                    .gap_1()
-                    .children(
-                        Section::NAVIGATION
-                            .iter()
-                            .copied()
-                            .filter(|section| section.available(cx))
-                            .map(|section| {
-                                div()
-                                    .debug_selector(move || {
-                                        format!("settings-section-{}", section.label())
-                                    })
-                                    .child(
-                                        Button::new(section.label())
-                                            .w_full()
-                                            .ghost()
-                                            .accessibility_label(section.label())
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .child(section.icon().size_4()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .debug_selector(move || {
-                                                                format!(
-                                                                    "settings-label-{}",
-                                                                    section.key()
-                                                                )
-                                                            })
-                                                            .flex_none()
-                                                            .font_family(brand::SANS_FONT)
-                                                            .font_weight(FontWeight::NORMAL)
-                                                            .text_sm()
-                                                            .whitespace_nowrap()
-                                                            .child(section.label()),
-                                                    ),
-                                            )
-                                            .selected(self.section == section)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_section(section, cx);
-                                            })),
-                                    )
-                            }),
-                    ),
-            )
+            .child({
+                let owner = cx.entity().downgrade();
+                ui::navigation_sidebar(
+                    self.section,
+                    window,
+                    Rc::new(move |section, cx| {
+                        let _ = owner.update(cx, |this, cx| this.select_section(section, cx));
+                    }),
+                    cx,
+                )
+            })
             .child(
                 div()
                     .id("settings-content")

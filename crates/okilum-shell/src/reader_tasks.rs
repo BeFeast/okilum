@@ -2,20 +2,11 @@
 //! explicit, revision-checked source edit with Undo (#636). Index ownership stays
 //! with Reader snapshots.
 use super::*;
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{checkbox::Checkbox, Disableable};
-use okilum_core::tasks::Group;
 #[cfg(test)]
 use okilum_core::tasks::{Query, Task};
-use okilum_shell_text::reader_tasks::{
-    following_tasks, group_key, group_label, preceding_heading, source_label, task_label,
-};
+use okilum_shell_text::reader_tasks::{following_tasks, preceding_heading};
 pub(super) use okilum_shell_text::reader_tasks::{from_snapshot, today};
-use okilum_shell_text::reader_tasks_ui::{priority_icon, UnsupportedQuery};
-
-/// Truncated labels clip to their line box; inside buttons it collapses to
-/// 1.0 em, which cuts descenders (#912). `text_sm` with its Tailwind line.
-const TASK_LABEL_LINE: Rems = Rems(1.25);
+use okilum_shell_text::reader_tasks_ui::UnsupportedQuery;
 
 #[derive(Clone)]
 struct TasksBlock {
@@ -176,439 +167,71 @@ impl RenderOnce for TasksList {
         let Some(reader) = self.reader.upgrade() else {
             return div().into_any_element();
         };
-        let Some(index) = reader.read(cx).tasks_index.clone() else {
-            let loading = reader.read(cx).incremental_initializing
-                || reader
-                    .read(cx)
-                    .loading
-                    .as_ref()
-                    .is_some_and(|load| load.active);
-            return div()
-                .text_sm()
-                .debug_selector(move || {
-                    if loading {
-                        "tasks-indexing"
-                    } else {
-                        "tasks-unavailable"
-                    }
-                    .into()
-                })
-                .child(if loading {
-                    "Indexing tasks…"
-                } else {
-                    "Tasks unavailable: vault indexing did not complete. Reopen the vault to retry."
-                })
-                .into_any_element();
-        };
-        let offset = self.offset;
-        let now = today();
-        let state = okilum_shell_text::reader_tasks_ui::results_state(window, cx, cfg!(not(test)));
-        state.update(cx, |s, _| {
-            s.refresh_filtered(
+        let state = reader.read(cx);
+        let index = state.tasks_index.clone();
+        let loading = state.incremental_initializing
+            || state.loading.as_ref().is_some_and(|load| load.active);
+        let root = state.vault_root.clone();
+        let open_root = root.clone();
+        let open_reader = self.reader.clone();
+        let change_root = root.clone();
+        let change_reader = self.reader.clone();
+        let snooze_reader = self.reader.clone();
+        let preview_root = root;
+        okilum_shell_text::reader_tasks_ui::render_tasks_list(
+            okilum_shell_text::reader_tasks_ui::TasksListProps {
                 index,
-                now,
-                &self.query,
-                self.layout.grouping,
-                &self.search,
-                self.case_sensitive,
-            )
-        });
-        let results = state.read(cx);
-        let muted = cx.theme().muted_foreground;
-        let mut list = match okilum_shell_text::reader_tasks_ui::list_head(
-            results,
-            self.native,
-            self.title.clone(),
-            self.has_heading,
-            cx,
-        ) {
-            Ok(list) => list,
-            Err(done) => return done,
-        };
-        let rows = &results.rows;
-        let mut visible = Vec::new();
-        for row in rows.iter().take(results.shown) {
-            let first = row[0];
-            visible.push((first, row.len(), false));
-            if results
-                .expanded
-                .contains(&(results.tasks[first].path.clone(), results.tasks[first].line))
-            {
-                visible.extend(row.iter().skip(1).map(|&ix| (ix, 1, true)));
-            }
-        }
-        let mut previous_group = None;
-        for (ix, copies, is_copy) in visible {
-            let task = &results.tasks[ix];
-            let key = group_key(task, &results.groups);
-            let grouped_by_note = results
-                .groups
-                .iter()
-                .any(|g| matches!(g, Group::Filename | Group::Path));
-
-            if !is_copy && !results.groups.is_empty() && previous_group.as_ref() != Some(&key) {
-                let label = results
-                    .groups
-                    .iter()
-                    .map(|g| group_label(*g, task))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let target = task.clone();
-                let source_reader = self.reader.clone();
-                let root = reader.read(cx).vault_root.clone();
-                let heading = if grouped_by_note {
-                    Button::new(("task-group", ix))
-                        .small()
-                        .w_full()
-                        .px_0()
-                        .h_5()
-                        .ghost()
-                        .text_sm()
-                        .text_color(muted)
-                        .accessibility_label(label.clone())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .line_height(TASK_LABEL_LINE)
-                                .truncate()
-                                .debug_selector(move || format!("task-group-label-{offset}-{ix}"))
-                                .child(label),
-                        )
-                        .tooltip(format!("Open {} at line {}", task.path, task.line))
-                        .debug_selector(move || format!("task-group-{offset}-{ix}"))
-                        .on_click(move |_, window, cx| {
-                            let _ = source_reader.update(cx, |this, cx| {
-                                if this.vault_root == root {
-                                    this.prepare_task_document(&target, window, cx);
-                                }
-                            });
-                        })
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(label)
-                        .into_any_element()
-                };
-                list = list.child(div().pl_6().mt_1().child(heading));
-                previous_group = Some(key);
-            }
-            let target = task.clone();
-            let root = reader.read(cx).vault_root.clone();
-            let reader = self.reader.clone();
-            let text = task_label(task);
-            let expansion_state = state.clone();
-            let task_key = (task.path.clone(), task.line);
-            let expanded = results.expanded.contains(&task_key);
-            let overdue = !task.checked && task.due.is_some_and(|d| d < now);
-            let due_color = if overdue { cx.theme().danger } else { muted };
-            let writable = self.native && (copies == 1 || expanded);
-            let displayed_index = results.index.clone();
-            let displayed_task = task.clone();
-            let action_root = root.clone();
-            let date_root = root.clone();
-            let preview_root = root.clone();
-            let action_reader = self.reader.clone();
-            let date_reader = self.reader.clone();
-            let date_index = results.index.clone();
-            let date_task = task.clone();
-            let preview = reader_title_nav::Entry::file(&task.path, Vault::title_of(&task.path));
-            list = list.child(
-                h_flex()
-                    .id(("task-preview", ix))
-                    .w_full()
-                    .min_h(px(
-                        if self.layout.density
-                            == okilum_core::typed_view::layout::Density::Comfortable
-                        {
-                            36.
-                        } else {
-                            28.
-                        },
-                    ))
-                    .when(is_copy, |row| row.pl_6())
-                    .gap_2()
-                    .child(
-                        Checkbox::new(("task-check", ix))
-                            .checked(task.checked)
-                            .disabled(!writable)
-                            .accessibility_label(text.clone())
-                            .tooltip(if self.native && copies > 1 && !expanded {
-                                "Expand notes to change one occurrence"
-                            } else {
-                                "Change task status"
-                            })
-                            .on_click(move |checked, window, cx| {
-                                if !writable {
-                                    return;
-                                }
-                                let _ = action_reader.update(cx, |this, cx| {
-                                    if this.vault_root != action_root {
-                                        return;
-                                    }
-                                    this.apply_task_change(
-                                        displayed_index.clone(),
-                                        displayed_task.clone(),
-                                        okilum_core::task_edit::Change::Checked(*checked),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
-                    .child(
-                        Button::new(("task-title", ix))
-                            .small()
-                            .ghost()
-                            .justify_start()
-                            .px_0()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .on_click({
-                                let target = target.clone();
-                                let root = root.clone();
-                                let reader = reader.clone();
-                                move |_, window, cx| {
-                                    let _ = reader.update(cx, |this, cx| {
-                                        if this.vault_root == root {
-                                            this.prepare_task_document(&target, window, cx);
-                                        }
-                                    });
-                                }
-                            })
-                            .debug_selector(move || format!("task-title-{offset}-{ix}"))
-                            .accessibility_label(text.clone())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .line_height(TASK_LABEL_LINE)
-                                    .truncate()
-                                    .debug_selector(move || format!("task-text-{offset}-{ix}"))
-                                    .child(text),
-                            ),
-                    )
-                    .when(self.native, |row| {
-                        row.child(
-                            Button::new(("task-date", ix))
-                                .small()
-                                .ghost()
-                                .icon(IconName::Calendar)
-                                .disabled(!writable)
-                                .tooltip("Reschedule task")
-                                .debug_selector(move || format!("task-date-{offset}-{ix}"))
-                                .dropdown_menu(move |mut menu, window, cx| {
-                                    use okilum_core::task_edit::Change;
-                                    let tomorrow = today().next_day().unwrap_or(today());
-                                    for (label, change) in [
-                                        ("Due today", Change::Due(today())),
-                                        ("Due tomorrow", Change::Due(tomorrow)),
-                                        ("Snooze until tomorrow", Change::Scheduled(tomorrow)),
-                                    ] {
-                                        let reader = date_reader.clone();
-                                        let expected_root = date_root.clone();
-                                        let index = date_index.clone();
-                                        let task = date_task.clone();
-                                        menu = menu.item(PopupMenuItem::new(label).on_click(
-                                            move |_, window, cx| {
-                                                if !writable {
-                                                    return;
-                                                }
-                                                let _ = reader.update(cx, |this, cx| {
-                                                    if this.vault_root != expected_root {
-                                                        return;
-                                                    }
-                                                    this.apply_task_change(
-                                                        index.clone(),
-                                                        task.clone(),
-                                                        change,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ));
-                                    }
-                                    let snooze_reader = date_reader.clone();
-                                    let snooze_index = date_index.clone();
-                                    let snooze_task = date_task.clone();
-                                    let date_menu = cx.entity().downgrade();
-                                    menu = menu.submenu(
-                                        "Snooze until…",
-                                        window,
-                                        cx,
-                                        move |menu, window, cx| {
-                                            let action =
-                                                snooze_reader.upgrade().and_then(|reader| {
-                                                    reader_task_actions::TaskAction::capture(
-                                                        reader.read(cx),
-                                                        snooze_index.clone(),
-                                                        snooze_task.clone(),
-                                                    )
-                                                });
-                                            snooze_calendar(
-                                                menu,
-                                                action,
-                                                snooze_reader.clone(),
-                                                date_menu.clone(),
-                                                writable,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    );
-                                    let reader = date_reader.clone();
-                                    let expected_root = date_root.clone();
-                                    let index = date_index.clone();
-                                    let task = date_task.clone();
-                                    okilum_shell_text::reader_tasks_ui::due_calendar(
-                                        menu,
-                                        date_task.due.unwrap_or_else(today),
-                                        writable,
-                                        move |date, window, cx| {
-                                            let _ = reader.update(cx, |this, cx| {
-                                                if this.vault_root == expected_root {
-                                                    this.apply_task_change(
-                                                        index.clone(),
-                                                        task.clone(),
-                                                        Change::Due(date),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                }),
-                        )
-                    })
-                    .when(task.priority != 3, |row| {
-                        row.child(priority_icon(task.priority, muted))
-                    })
-                    .when(!grouped_by_note || is_copy, |row| {
-                        row.child(
-                            Button::new(("task-source", ix))
-                                .small()
-                                .text_sm()
-                                .ghost()
-                                .max_w(px(240.))
-                                .flex_shrink_0()
-                                .accessibility_label(source_label(task))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .line_height(TASK_LABEL_LINE)
-                                        .truncate()
-                                        .child(source_label(task)),
-                                )
-                                .text_color(muted)
-                                .tooltip(format!("Open {} at line {}", task.path, task.line))
-                                .debug_selector(move || format!("task-source-{offset}-{ix}"))
-                                .on_click(move |_, window, cx| {
-                                    let _ = reader.update(cx, |this, cx| {
-                                        if this.vault_root == root {
-                                            this.prepare_task_document(&target, window, cx);
-                                        }
-                                    });
-                                }),
-                        )
-                    })
-                    .when(copies > 1, |row| {
-                        row.child(
-                            Button::new(("task-copies", ix))
-                                .small()
-                                .text_sm()
-                                .ghost()
-                                .label(format!(
-                                    "{} ×{} notes",
-                                    if expanded { "▾" } else { "▸" },
-                                    copies
-                                ))
-                                .tooltip("Show every source of this identical task")
-                                .on_click(move |_, _, cx| {
-                                    expansion_state.update(cx, |s, cx| {
-                                        if !s.expanded.remove(&task_key) {
-                                            s.expanded.insert(task_key.clone());
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    })
-                    .when_some(task.scheduled, |row, scheduled| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(muted)
-                                .bg(muted.opacity(0.08))
-                                .debug_selector(move || format!("task-scheduled-{offset}-{ix}"))
-                                .child(format!(
-                                    "Snoozed until {}",
-                                    scheduled
-                                        .format(&time::macros::format_description!(
-                                            "[day padding:none] [month repr:short] [year]"
-                                        ))
-                                        .unwrap_or_default()
-                                )),
-                        )
-                    })
-                    .when_some(task.due, |row, due| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .text_xs()
-                                .text_color(due_color)
-                                .bg(due_color.opacity(0.10))
-                                .child(if due == now {
-                                    "Today".to_owned()
-                                } else if Some(due) == now.next_day() {
-                                    "Tomorrow".to_owned()
-                                } else {
-                                    due.format(&time::macros::format_description!(
-                                        "[day padding:none] [month repr:short] [year]"
-                                    ))
-                                    .unwrap_or_default()
-                                }),
-                        )
-                    })
-                    .map(|row| reader_recent::list_hover(row, &preview_root, preview).segment(ix)),
-            );
-        }
-        if rows.len() > results.shown {
-            list = list.child(
-                Button::new("tasks-more")
-                    .small()
-                    .ghost()
-                    .label(format!(
-                        "Show {} more",
-                        (rows.len() - results.shown).min(20)
-                    ))
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| {
-                            s.shown += 20;
-                            cx.notify();
+                loading,
+                native: self.native,
+                search: self.search,
+                case_sensitive: self.case_sensitive,
+                title: self.title,
+                layout: self.layout,
+                has_heading: self.has_heading,
+                query: self.query,
+                offset: self.offset,
+                watch_calendar: cfg!(not(test)),
+                on_open: std::rc::Rc::new(move |target, window, cx| {
+                    let _ = open_reader.update(cx, |this, cx| {
+                        if this.vault_root == open_root {
+                            this.prepare_task_document(&target, window, cx);
+                        }
+                    });
+                }),
+                on_change: std::rc::Rc::new(move |index, task, change, window, cx| {
+                    let _ = change_reader.update(cx, |this, cx| {
+                        if this.vault_root == change_root {
+                            this.apply_task_change(index, task, change, window, cx);
+                        }
+                    });
+                }),
+                snooze_submenu: std::rc::Rc::new(
+                    move |menu, index, task, date_menu, writable, window, cx| {
+                        let action = snooze_reader.upgrade().and_then(|reader| {
+                            reader_task_actions::TaskAction::capture(reader.read(cx), index, task)
                         });
-                    }),
-            );
-        }
-        list.into_any_element()
+                        snooze_calendar(
+                            menu,
+                            action,
+                            snooze_reader.clone(),
+                            date_menu,
+                            writable,
+                            window,
+                            cx,
+                        )
+                    },
+                ),
+                decorate_row: std::rc::Rc::new(move |row, task, ix| {
+                    let preview =
+                        reader_title_nav::Entry::file(&task.path, Vault::title_of(&task.path));
+                    reader_recent::list_hover(row, &preview_root, preview)
+                        .segment(ix)
+                        .into_any_element()
+                }),
+            },
+            window,
+            cx,
+        )
     }
 }
 

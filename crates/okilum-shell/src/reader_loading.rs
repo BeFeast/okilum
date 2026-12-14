@@ -369,13 +369,7 @@ fn prepare_first_with_last_document(
     Ok(event)
 }
 
-pub(super) fn now_start_note(directory: &Path, root: &Path) -> Option<String> {
-    let saved = reader_sidebar::State::load(&reader_sidebar::State::path(directory, root));
-    if saved.now_enabled() && saved.left_mode == reader_sidebar::LeftMode::Now {
-        return okilum_core::vault_descriptor::start_note(root);
-    }
-    None
-}
+pub(super) use okilum_shell_viewers::reader_startup_data::now_start_note;
 
 fn prepare_first_existing_document(
     opts: &Opts,

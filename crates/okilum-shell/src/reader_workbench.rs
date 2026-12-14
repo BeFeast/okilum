@@ -1,127 +1,14 @@
 //! Now/Tree navigation and publication over accepted source snapshots (#1927).
 use super::*;
-use chrono::{Datelike as _, TimeZone as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use okilum_core::workbench::{self, Activity, Index, Unit};
+use crate::reader_sidebar_view::run_sidebar_action;
+use okilum_core::workbench::Index;
+#[cfg(test)]
+use okilum_core::workbench::{self, Unit};
+#[cfg(test)]
+use okilum_shell_text::now_workbench_ui::units;
+use okilum_shell_text::now_workbench_ui::{self as ui, clock};
+pub(super) use okilum_shell_text::now_workbench_ui::{from_snapshot, shown_time, update_index};
 use reader_sidebar::LeftMode;
-
-fn clock() -> (u64, u64, u64) {
-    let now = chrono::Local::now();
-    let date = now.date_naive();
-    let boundary = |date: chrono::NaiveDate| {
-        chrono::Local
-            .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
-            .earliest()
-            .map_or(now.timestamp(), |t| t.timestamp())
-            .max(0) as u64
-    };
-    (
-        now.timestamp().max(0) as u64,
-        boundary(date),
-        boundary(date.pred_opt().unwrap_or(date)),
-    )
-}
-
-/// Manifest IO remains on the loading worker, never in render or mode switching.
-fn units(root: &Path) -> Vec<Unit> {
-    let discovery = okilum_t3::projects::discover(root);
-    discovery
-        .projects
-        .into_iter()
-        .filter_map(|project| {
-            let path = project
-                .folder
-                .strip_prefix(root)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let doc = okilum_t3::area_files::read(&project.folder, "project")
-                .ok()
-                .flatten()
-                .map(|doc| doc.value)
-                .unwrap_or_default();
-            let terminal = ["status", "lifecycle"].iter().any(|key| {
-                doc.get(*key)
-                    .and_then(serde_yaml::Value::as_str)
-                    .is_some_and(workbench::terminal)
-            });
-            let status = doc
-                .get("status")
-                .and_then(serde_yaml::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            // Manifests park a project with `status` or its delivery `profile`.
-            let parked = ["status", "profile"].iter().any(|key| {
-                doc.get(*key)
-                    .and_then(serde_yaml::Value::as_str)
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("parked"))
-            });
-            let name = doc
-                .get("slug")
-                .and_then(serde_yaml::Value::as_str)
-                .or_else(|| {
-                    doc.get("repo")
-                        .and_then(|r| r.get("name"))
-                        .and_then(serde_yaml::Value::as_str)
-                })
-                .unwrap_or(&project.name);
-            Some(Unit {
-                title: workbench::short_project_name(&path, name),
-                path,
-                terminal,
-                status,
-                manager: matches!(project.manager, okilum_t3::projects::Manager::Thread(_)),
-                parked,
-            })
-        })
-        .collect()
-}
-
-pub(super) fn from_snapshot(
-    snapshot: &okilum_core::vault::warm::Snapshot,
-    root: &Path,
-    projection: &reader_view_query::Index,
-) -> Arc<Index> {
-    let (now, midnight, yesterday) = clock();
-    Arc::new(Index::from_snapshot(
-        snapshot,
-        units(root),
-        projection.projection.as_deref().ok(),
-        now,
-        midnight,
-        yesterday,
-    ))
-}
-
-pub(super) fn update_index(
-    index: &mut Index,
-    snapshot: &okilum_core::vault::warm::Snapshot,
-    projection: &reader_view_query::Index,
-    removed: &std::collections::BTreeSet<String>,
-    changed: &std::collections::BTreeSet<String>,
-) {
-    index.apply_snapshot(
-        snapshot,
-        projection.projection.as_deref().ok(),
-        removed,
-        changed,
-    );
-    let (now, midnight, yesterday) = clock();
-    index.observed_at = now;
-    index.refresh(now, midnight, yesterday);
-}
-
-pub(super) fn shown_time(seconds: u64) -> String {
-    chrono::Local
-        .timestamp_opt(seconds.min(i64::MAX as u64) as i64, 0)
-        .single()
-        .map(|time| time.format("%H:%M").to_string())
-        .unwrap_or_else(|| "—".into())
-}
-
-fn location(path: &str) -> String {
-    path.trim_end_matches(".md").replace('/', " › ")
-}
 
 impl Reader {
     /// T3 activity of the discovered projects, keyed by vault-relative path.
@@ -373,43 +260,20 @@ impl Reader {
     }
 
     pub(super) fn render_now_offer(&self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .id("second-brain-offer")
-            .debug_selector(|| "second-brain-offer".into())
-            .px_3()
-            .py_1()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .child("Make Now your default view?"),
-            )
-            .child(
-                Button::new("second-brain-enable")
-                    .ghost()
-                    .small()
-                    .label("Use Now")
-                    .tooltip("Show Now for this vault")
-                    .debug_selector(|| "second-brain-enable".into())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.set_now_enabled(true, window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("second-brain-dismiss")
-                    .ghost()
-                    .small()
-                    .label("Not now")
-                    .debug_selector(|| "second-brain-dismiss".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.now_offer_answered = true;
-                        this.save_sidebar(cx);
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+        let enable = cx.entity().downgrade();
+        let dismiss = cx.entity().downgrade();
+        ui::render_now_offer(
+            std::rc::Rc::new(move |window, cx| {
+                let _ = enable.update(cx, |this, cx| this.set_now_enabled(true, window, cx));
+            }),
+            std::rc::Rc::new(move |cx| {
+                let _ = dismiss.update(cx, |this, cx| {
+                    this.sidebar.now_offer_answered = true;
+                    this.save_sidebar(cx);
+                    cx.notify();
+                });
+            }),
+        )
     }
 
     pub(super) fn toggle_now_section(&mut self, key: &str, expanded: bool, cx: &mut Context<Self>) {
@@ -453,202 +317,7 @@ impl Reader {
         open: bool,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let selector = format!("now-heading-{key}");
-        h_flex()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .w_full()
-            .flex_none()
-            .h(px(28.))
-            .gap_1()
-            .px_2()
-            .cursor_pointer()
-            .text_size(px(10.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(brand::palette(cx).text_muted)
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .xsmall(),
-            )
-            .child(title)
-            .child(div().flex_1())
-            .child(count.to_string())
-    }
-
-    fn now_project_row(
-        &self,
-        activity: &Activity,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tokens = brand::palette(cx);
-        let reader = cx.entity().downgrade();
-        let root = self.vault_root.clone();
-        let generation = self.watcher_generation;
-        let open = activity.open.clone();
-        let selector = if selected {
-            "now-current-project".to_owned()
-        } else {
-            format!("now-project-{}", activity.unit.path)
-        };
-        let status = activity.unit.status.to_ascii_lowercase();
-        let color = match status.as_str() {
-            "parked" | "paused" | "on-hold" | "blocked" => tokens.warning,
-            "planned" | "planning" => tokens.text_muted,
-            _ => tokens.accent,
-        };
-        let preview = self.list_preview_entry(&open, activity.unit.title.clone());
-        let row = h_flex()
-            .id(SharedString::from(format!(
-                "now-project-{}",
-                activity.unit.path
-            )))
-            .debug_selector(move || selector.clone())
-            .w_full()
-            .min_w_0()
-            .h(px(26.))
-            .px_3()
-            .gap_1p5()
-            .rounded(px(3.))
-            .cursor_pointer()
-            .when(selected, |row| row.bg(tokens.selected))
-            .hover(|row| {
-                row.bg(if selected {
-                    tokens.selected
-                } else {
-                    brand::reader_palette(cx).hover
-                })
-            })
-            .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(activity.unit.title.clone()),
-            )
-            .when_some(activity.group.status.clone(), |row, status| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.))
-                        .text_color(tokens.text_muted)
-                        .child(status),
-                )
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.))
-                    .text_color(tokens.text_muted)
-                    .child(activity.activity_label(
-                        self.workbench_ready.as_ref().map_or(0, |i| i.view.built_at),
-                    )),
-            )
-            .when(activity.unit.manager, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .px_1()
-                        .rounded(px(2.))
-                        .text_size(px(9.))
-                        .text_color(tokens.text_muted)
-                        .bg(tokens.border_subtle)
-                        .child("M")
-                        .debug_selector(|| "now-manager-badge".into()),
-                )
-            })
-            .on_click(move |_, window, cx| {
-                let _ = reader.update(cx, |this, cx| {
-                    if this.vault_root == root && this.watcher_generation == generation {
-                        this.open_note(&open, None, window, cx);
-                    }
-                });
-            });
-        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
-    }
-
-    fn now_note_row(
-        &self,
-        path: &str,
-        title: String,
-        secondary: String,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let reader = cx.entity().downgrade();
-        let root = self.vault_root.clone();
-        let generation = self.watcher_generation;
-        let selected = path == self.pane.current_rel;
-        let tooltip = location(path);
-        let path = path.to_owned();
-        let mut preview = self.list_preview_entry(&path, title.clone());
-        preview.folder = self.tree.is_directory(&path);
-        let row = v_flex()
-            .id(SharedString::from(format!("now-note-{path}")))
-            .w_full()
-            .min_w_0()
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(selected, |row| row.bg(brand::palette(cx).selected))
-            .debug_selector(move || {
-                if selected {
-                    "now-current-note".into()
-                } else {
-                    "now-note".into()
-                }
-            })
-            .when(preview.folder, |row| {
-                row.tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                })
-            })
-            .hover(|style| {
-                style.bg(if selected {
-                    brand::palette(cx).selected
-                } else {
-                    brand::reader_palette(cx).hover
-                })
-            })
-            .child(
-                div()
-                    .w_full()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(title),
-            )
-            .when(!secondary.is_empty(), |row| {
-                row.child(
-                    div()
-                        .w_full()
-                        .text_size(px(10.))
-                        .text_color(brand::palette(cx).text_muted)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(secondary),
-                )
-            })
-            .on_click(move |_, window, cx| {
-                let _ = reader.update(cx, |this, cx| {
-                    if this.vault_root != root || this.watcher_generation != generation {
-                        return;
-                    }
-                    if this.vault.entries.iter().any(|entry| {
-                        entry.path == path && entry.kind == okilum_core::vault::EntryKind::Directory
-                    }) {
-                        this.reveal_in_tree(&path, window, cx);
-                    } else {
-                        this.open_note(&path, None, window, cx);
-                    }
-                });
-            });
-        reader_recent::list_hover(row, &self.vault_root, preview).into_any_element()
+        ui::now_heading_row(key, title, count, open, cx)
     }
 
     pub(super) fn now_tree_footer(
@@ -669,40 +338,20 @@ impl Reader {
         live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tokens = brand::palette(cx);
         let reader = cx.entity().downgrade();
-        let menu_reader = reader.clone();
-        let settings_reader = reader.clone();
+        let rescan_reader = reader.clone();
+        let new_note_reader = reader.clone();
+        let daily_reader = reader.clone();
         let reveal_reader = reader.clone();
-        h_flex()
-            .w_full()
-            .flex_none()
-            .h(px(28.))
-            .px_3()
-            .gap_1()
-            .text_size(px(10.))
-            .text_color(tokens.text_muted)
-            .child(div().size(px(5.)).rounded_full().bg(if live {
-                tokens.success
-            } else {
-                tokens.text_muted
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(label),
-            )
-            .child(self.now_ideas_button(cx))
-            .child(
-                Button::new("now-rescan")
-                    .ghost()
-                    .xsmall()
-                    .label("Rescan")
-                    .debug_selector(|| "now-rescan".into())
-                    .on_click(cx.listener(|this, _, window, cx| {
+        let collapse_reader = reader.clone();
+        let settings_reader = reader;
+        ui::now_toolbar(
+            ui::NowToolbarProps {
+                label,
+                live,
+                ideas_button: self.now_ideas_button(cx).into_any_element(),
+                on_rescan: std::rc::Rc::new(move |window, cx| {
+                    let _ = rescan_reader.update(cx, |this, cx| {
                         this.refresh_inventory_with_read(
                             okilum_core::Changes::default(),
                             true,
@@ -711,69 +360,50 @@ impl Reader {
                         );
                         this.refresh_waiting(window, cx);
                         this.refresh_now_feed(cx);
-                    })),
-            )
-            .child(
-                Button::new("now-menu")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("Now actions")
-                    .debug_selector(|| "now-menu".into())
-                    .dropdown_menu(move |menu, _, _| {
-                        let collapse_reader = menu_reader.clone();
-                        let settings_reader = settings_reader.clone();
-                        let reveal_reader = reveal_reader.clone();
-                        menu.item(
-                            PopupMenuItem::new("New note").on_click(sidebar_action_click(
-                                menu_reader.clone(),
-                                SidebarAction::NewNote,
-                            )),
-                        )
-                        .item(
-                            PopupMenuItem::new("Today's note").on_click(sidebar_action_click(
-                                menu_reader.clone(),
-                                SidebarAction::DailyNote,
-                            )),
-                        )
-                        .item(PopupMenuItem::new("Reveal current note in Tree").on_click(
-                            move |_, window, cx| {
-                                let _ = reveal_reader.update(cx, |this, cx| {
-                                    let path = this.pane.current_rel.clone();
-                                    this.reveal_in_tree(&path, window, cx);
-                                });
-                            },
-                        ))
-                        .item(
-                            PopupMenuItem::new("Collapse sections").on_click(move |_, _, cx| {
-                                let _ = collapse_reader.update(cx, |this, cx| {
-                                    let keys: &[&str] = if this.now_feed_ready() {
-                                        &[
-                                            "feed-urgent",
-                                            "feed-answer",
-                                            "feed-hands",
-                                            "feed-available",
-                                            "feed-waiting",
-                                        ]
-                                    } else {
-                                        &["waiting", "active", "changes", "pins"]
-                                    };
-                                    this.sidebar
-                                        .now_collapsed
-                                        .extend(keys.iter().map(|key| (*key).to_owned()));
-                                    this.save_sidebar(cx);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new("Vault settings").on_click(move |_, _, cx| {
-                                reader_settings::show_vault(Some(settings_reader.clone()), cx)
-                            }),
-                        )
-                    }),
-            )
-            .into_any_element()
+                    });
+                }),
+                on_new_note: std::rc::Rc::new(move |window, cx| {
+                    let _ = new_note_reader.update(cx, |this, cx| {
+                        run_sidebar_action(SidebarAction::NewNote, this, window, cx)
+                    });
+                }),
+                on_daily_note: std::rc::Rc::new(move |window, cx| {
+                    let _ = daily_reader.update(cx, |this, cx| {
+                        run_sidebar_action(SidebarAction::DailyNote, this, window, cx)
+                    });
+                }),
+                on_reveal: std::rc::Rc::new(move |window, cx| {
+                    let _ = reveal_reader.update(cx, |this, cx| {
+                        let path = this.pane.current_rel.clone();
+                        this.reveal_in_tree(&path, window, cx);
+                    });
+                }),
+                on_collapse: std::rc::Rc::new(move |cx| {
+                    let _ = collapse_reader.update(cx, |this, cx| {
+                        let keys: &[&str] = if this.now_feed_ready() {
+                            &[
+                                "feed-urgent",
+                                "feed-answer",
+                                "feed-hands",
+                                "feed-available",
+                                "feed-waiting",
+                            ]
+                        } else {
+                            &["waiting", "active", "changes", "pins"]
+                        };
+                        this.sidebar
+                            .now_collapsed
+                            .extend(keys.iter().map(|key| (*key).to_owned()));
+                        this.save_sidebar(cx);
+                        cx.notify();
+                    });
+                }),
+                on_vault_settings: std::rc::Rc::new(move |cx| {
+                    reader_settings::show_vault(Some(settings_reader.clone()), cx);
+                }),
+            },
+            cx,
+        )
     }
 
     pub(super) fn render_workbench(
@@ -788,22 +418,20 @@ impl Reader {
         if self.now_feed_ready() {
             return self.render_now_feed(window, cx);
         }
-        let Some(index) = &self.workbench_ready else {
+        let Some(index) = self.workbench_ready.clone() else {
             return div()
                 .p_2()
                 .text_color(tokens.text_muted)
                 .child("Preparing Now…")
                 .into_any_element();
         };
-        let view = &index.view;
-        if view.layout_unavailable {
+        if index.view.layout_unavailable {
             return div()
                 .p_2()
                 .text_color(tokens.text_muted)
                 .child("Vault layout is unavailable")
                 .into_any_element();
         }
-        let reader = cx.entity().downgrade();
         let network = self.loading.as_ref().is_some_and(|load| load.network);
         let fresh = format!(
             "{} · snapshot {}",
@@ -811,260 +439,22 @@ impl Reader {
             self.workbench_time(index.observed_at)
         );
         let freshness = self.now_toolbar(fresh, !network, cx);
-        let current_unit = index.unit_for(&self.pane.current_rel);
-        let order = view.ordered(&self.now_t3_activity());
-        // Groups follow their newest project: `order.active` is newest first,
-        // so a group's first appearance is its rank. No alphabetical pinning.
-        // (context label, optional (domain, context domain)).
-        type GroupKey<'a> = (&'a str, Option<(&'a str, &'a str)>);
-        let mut groups: Vec<(GroupKey, Vec<&Activity>)> = Vec::new();
-        for activity in &order.active {
-            let group = if view.managed {
-                match index.activity_context(activity) {
-                    Some((context, domain)) => (context.name, Some((domain, context.domain))),
-                    None => ("—", None),
-                }
-            } else {
-                (activity.legacy_domain(), None)
-            };
-            match groups.iter_mut().find(|(key, _)| *key == group) {
-                Some((_, rows)) => rows.push(activity),
-                None => groups.push((group, vec![activity])),
-            }
-        }
-        // Equally recent groups: named contexts before unassigned, by name.
-        groups.sort_by(|(a, a_rows), (b, b_rows)| {
-            let tie = |&(label, domain): &GroupKey| {
-                (view.managed && domain.is_none(), String::from(label))
-            };
-            b_rows[0]
-                .modified
-                .cmp(&a_rows[0].modified)
-                .then_with(|| tie(a).cmp(&tie(b)))
-        });
-        let mut active = v_flex().w_full().min_w_0().pb_2();
-        for ((label, domain), rows) in groups {
-            active = active.child(
-                h_flex()
-                    .px_3()
-                    .h(px(24.))
-                    .gap_1()
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_muted)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(label.to_owned()),
-                    )
-                    .when_some(domain, |header, (name, _)| {
-                        header.child(
-                            div()
-                                .flex_none()
-                                .max_w(px(100.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(name.to_owned()),
-                        )
-                    })
-                    .child(rows.len().to_string()),
-            );
-            let key = if let Some((_, domain_id)) = domain {
-                format!("active-context-{domain_id}:{label}")
-            } else if view.managed {
-                "active-context-unassigned".into()
-            } else {
-                format!("domain-{label}")
-            };
-            let shown = if self.sidebar.now_expanded.contains(&key) {
-                rows.len()
-            } else {
-                4
-            };
-            for row in rows.iter().take(shown) {
-                active = active.child(self.now_project_row(
-                    row,
-                    current_unit == Some(row.unit.path.as_str()),
-                    cx,
-                ));
-            }
-            // The current context stays visible in a compact group, in its
-            // place after the newest rows rather than above them.
-            if let Some(row) = rows
-                .iter()
-                .skip(shown)
-                .find(|row| current_unit == Some(row.unit.path.as_str()))
-            {
-                active = active.child(self.now_project_row(row, true, cx));
-            }
-            if rows.len() > shown {
-                let reader = reader.clone();
-                let names = rows
-                    .iter()
-                    .skip(shown)
-                    .take(3)
-                    .map(|row| row.unit.title.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let preview: String = names.chars().take(30).collect();
-                let preview = if names.chars().count() > 30 {
-                    format!("{preview}…")
-                } else {
-                    preview
-                };
-                active = active.child(
-                    Button::new(SharedString::from(key.clone()))
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .label(format!("{preview}  +{}", rows.len() - shown))
-                        .tooltip(names)
-                        .text_size(px(10.))
-                        .debug_selector(|| "now-more-projects".into())
-                        .on_click(move |_, _, cx| {
-                            let _ = reader
-                                .update(cx, |this, cx| this.toggle_now_section(&key, true, cx));
-                        }),
-                );
-            }
-        }
-        if order.active.is_empty() {
-            active = active.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(11.))
-                    .text_color(tokens.text_muted)
-                    .child(if view.managed {
-                        "No context activity this week"
-                    } else {
-                        "No project activity this week"
-                    }),
-            );
-        }
-        if !order.older.is_empty() {
-            active = active.child(self.now_heading(
-                "older".into(),
-                "More in the last 14 days".into(),
-                order.older.len(),
-                true,
-                cx,
-            ));
-            if self.sidebar.now_expanded.contains("older") {
-                for row in &order.older {
-                    active = active.child(self.now_project_row(
-                        row,
-                        current_unit == Some(row.unit.path.as_str()),
-                        cx,
-                    ));
-                }
-            }
-        }
-        // Parked, finished and dormant projects: collapsed at the bottom.
-        if !order.other.is_empty() {
-            active = active.child(self.now_heading(
-                "other".into(),
-                "OTHER".into(),
-                order.other.len(),
-                true,
-                cx,
-            ));
-            if self.sidebar.now_expanded.contains("other") {
-                for row in &order.other {
-                    active = active.child(self.now_project_row(
-                        row,
-                        current_unit == Some(row.unit.path.as_str()),
-                        cx,
-                    ));
-                }
-            }
-        }
-        let mut changes = v_flex().w_full().min_w_0().pb_2();
-        for period in &view.days {
-            let key = format!("day-{}", period.label);
-            changes = changes.child(self.now_heading(
-                key.clone(),
-                period.label.into(),
-                period.count,
-                false,
-                cx,
-            ));
-            if self.sidebar.now_collapsed.contains(&key) {
-                continue;
-            }
-            let more = format!("more-{}", period.label);
-            let shown = if self.sidebar.now_expanded.contains(&more) {
-                period.groups.len()
-            } else {
-                8
-            };
-            for group in period.groups.iter().take(shown) {
-                let (key, title) = if let Some(path) = &group.legacy_path {
-                    (
-                        format!("place-{}-{path}", period.label),
-                        path.rsplit('/').next().unwrap_or(path).to_owned(),
-                    )
-                } else {
-                    let title = group.group.label();
-                    (format!("change-group-{}-{title}", period.label), title)
-                };
-                changes =
-                    changes.child(self.now_heading(key.clone(), title, group.count, true, cx));
-                if self.sidebar.now_expanded.contains(&key) {
-                    for row in &group.rows {
-                        let title = if row.count > 1 {
-                            format!("{} · {} files", row.title, row.count)
-                        } else {
-                            row.title.clone()
-                        };
-                        changes = changes.child(self.now_note_row(
-                            &row.path,
-                            title,
-                            format!(
-                                "{} · {}",
-                                self.workbench_time(row.modified),
-                                location(group.legacy_path.as_deref().unwrap_or_else(|| {
-                                    row.path.rsplit_once('/').map_or("", |(parent, _)| parent)
-                                }))
-                            ),
-                            cx,
-                        ));
-                    }
-                }
-            }
-            if period.groups.len() > shown {
-                let reader = reader.clone();
-                changes = changes.child(
-                    Button::new(SharedString::from(more.clone()))
-                        .ghost()
-                        .small()
-                        .label(format!(
-                            "+{} {}",
-                            period.groups.len() - shown,
-                            if view.managed { "groups" } else { "places" }
-                        ))
-                        .on_click(move |_, _, cx| {
-                            let _ = reader
-                                .update(cx, |this, cx| this.toggle_now_section(&more, true, cx));
-                        }),
-                );
-            }
-        }
-        let mut pins = v_flex().w_full().min_w_0().pb_2();
-        // Missing pins are listed in the pinned row only (#2789).
-        let present: Vec<&String> = self
+        let warning = self.render_now_feed_warning(cx);
+        let waiting = self.render_now_waiting(cx);
+        let t3_activity = self.now_t3_activity();
+        let pinned_rows: Vec<(String, String, bool)> = self
             .sidebar
             .pinned
             .iter()
             .filter(|path| !self.pin_missing(path))
+            .map(|path| {
+                (
+                    path.clone(),
+                    self.vault.note_title(path),
+                    self.tree.is_directory(path),
+                )
+            })
             .collect();
-        for path in present.iter().copied() {
-            pins =
-                pins.child(self.now_note_row(path, self.vault.note_title(path), String::new(), cx));
-        }
         let file_count = self
             .vault
             .entries
@@ -1072,67 +462,79 @@ impl Reader {
             .filter(|entry| entry.kind != okilum_core::vault::EntryKind::Directory)
             .count();
         let footer = self.now_tree_footer(format!("Tree · {file_count} files"), cx);
-        v_flex()
-            .id("now-feed-pane")
-            .debug_selector(|| "now-feed-pane".into())
-            .w_full()
-            .h_full()
-            .min_h_0()
-            .text_size(px(brand::READER_CHROME_FONT_SIZE))
-            .child(freshness)
-            .children(self.render_now_feed_warning(cx))
-            .children(self.render_now_waiting(cx))
-            .child(self.now_heading(
-                "active".into(),
-                "IN PROGRESS".into(),
-                order.active.len(),
-                false,
-                cx,
-            ))
-            .when(!self.sidebar.now_collapsed.contains("active"), |panel| {
-                panel.child(
-                    div()
-                        .id("now-project-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.workbench_scroll)
-                        .child(active),
-                )
-            })
-            .child(self.now_heading(
-                "changes".into(),
-                "CHANGES".into(),
-                view.days.iter().map(|p| p.count).sum(),
-                false,
-                cx,
-            ))
-            .when(!self.sidebar.now_collapsed.contains("changes"), |panel| {
-                panel.child(
-                    div()
-                        .id("now-change-scroll")
-                        .min_h_0()
-                        .max_h(px(200.))
-                        .overflow_y_scroll()
-                        .child(changes),
-                )
-            })
-            .child(self.now_heading("pins".into(), "PINNED".into(), present.len(), false, cx))
-            .when(!self.sidebar.now_collapsed.contains("pins"), |panel| {
-                panel.child(
-                    div()
-                        .id("now-pin-scroll")
-                        .min_h_0()
-                        .max_h(px(120.))
-                        .overflow_y_scroll()
-                        .child(pins),
-                )
-            })
-            .when(self.sidebar.now_collapsed.contains("active"), |panel| {
-                panel.child(div().flex_1())
-            })
-            .child(footer)
-            .into_any_element()
+        let times = self.workbench_times.clone();
+        let directories: std::collections::HashSet<String> = self
+            .vault
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == okilum_core::vault::EntryKind::Directory)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let root = self.vault_root.clone();
+        let generation = self.watcher_generation;
+        let toggle_reader = cx.entity().downgrade();
+        let open_reader = cx.entity().downgrade();
+        let open_root = root.clone();
+        let activate_reader = cx.entity().downgrade();
+        let activate_root = root.clone();
+        let hover_root = root;
+        let recent = self.sidebar.recent.clone();
+        ui::render_workbench_body(
+            ui::WorkbenchBodyProps {
+                index: &index,
+                t3_activity: &t3_activity,
+                current_rel: &self.pane.current_rel,
+                now_expanded: &self.sidebar.now_expanded,
+                now_collapsed: &self.sidebar.now_collapsed,
+                pinned_rows,
+                scroll: &self.workbench_scroll,
+                freshness,
+                warning,
+                waiting,
+                footer,
+                format_time: std::rc::Rc::new(move |seconds| {
+                    times
+                        .get(&seconds)
+                        .cloned()
+                        .unwrap_or_else(|| shown_time(seconds))
+                }),
+                is_directory: std::rc::Rc::new(move |path| directories.contains(path)),
+                on_toggle_section: std::rc::Rc::new(move |key, expanded, cx| {
+                    let _ = toggle_reader
+                        .update(cx, |this, cx| this.toggle_now_section(&key, expanded, cx));
+                }),
+                on_open_project: std::rc::Rc::new(move |open, window, cx| {
+                    let _ = open_reader.update(cx, |this, cx| {
+                        if this.vault_root == open_root && this.watcher_generation == generation {
+                            this.open_note(&open, None, window, cx);
+                        }
+                    });
+                }),
+                on_activate_note: std::rc::Rc::new(move |path, window, cx| {
+                    let _ = activate_reader.update(cx, |this, cx| {
+                        if this.vault_root != activate_root || this.watcher_generation != generation
+                        {
+                            return;
+                        }
+                        if this.vault.entries.iter().any(|entry| {
+                            entry.path == path
+                                && entry.kind == okilum_core::vault::EntryKind::Directory
+                        }) {
+                            this.reveal_in_tree(&path, window, cx);
+                        } else {
+                            this.open_note(&path, None, window, cx);
+                        }
+                    });
+                }),
+                decorate: std::rc::Rc::new(move |row, path, title, is_folder| {
+                    let mut preview =
+                        okilum_shell_kit::recent_hover::file_entry(path, title.to_owned(), &recent);
+                    preview.folder = is_folder;
+                    reader_recent::list_hover(row, &hover_root, preview).into_any_element()
+                }),
+            },
+            cx,
+        )
     }
 }
 

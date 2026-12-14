@@ -1,12 +1,21 @@
 //! Tasks block widgets: the unsupported Dataview notice, the count badge, the
 //! priority icon, the per-window results state and the Snooze calendar
 //! (epic #3241). The app crate keeps the Reader-bound list and its edits.
+#![allow(clippy::type_complexity)]
 use crate::prelude::*;
 use crate::reader_tasks::{
-    count_text, query_source_markdown, CalendarDay, Results, CALENDAR_CHECK_INTERVAL,
+    count_text, group_key, group_label, query_source_markdown, source_label, task_label, today,
+    CalendarDay, Results, CALENDAR_CHECK_INTERVAL,
 };
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use okilum_core::tasks::Group;
+use gpui_component::{
+    checkbox::Checkbox,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    Disableable as _,
+};
+use okilum_core::tasks::{Group, Index as TasksIndex, Task as TaskItem};
+use std::rc::Rc;
+
+const TASK_LABEL_LINE: Rems = Rems(1.25);
 
 #[derive(Clone, IntoElement)]
 pub struct UnsupportedQuery {
@@ -370,4 +379,411 @@ pub fn list_head(
         );
     }
     Ok(list)
+}
+
+pub type TaskOpenCallback = Rc<dyn Fn(TaskItem, &mut Window, &mut App)>;
+pub type TaskChangeCallback =
+    Rc<dyn Fn(Arc<TasksIndex>, TaskItem, okilum_core::task_edit::Change, &mut Window, &mut App)>;
+pub type TaskSnoozeSubmenuCallback = Rc<
+    dyn Fn(
+        PopupMenu,
+        Arc<TasksIndex>,
+        TaskItem,
+        WeakEntity<PopupMenu>,
+        bool,
+        &mut Window,
+        &mut Context<PopupMenu>,
+    ) -> PopupMenu,
+>;
+pub type TaskRowDecorator = Rc<dyn Fn(Stateful<Div>, &TaskItem, usize) -> AnyElement>;
+
+pub struct TasksListProps {
+    pub index: Option<Arc<TasksIndex>>,
+    pub loading: bool,
+    pub native: bool,
+    pub search: String,
+    pub case_sensitive: bool,
+    pub title: Option<String>,
+    pub layout: okilum_core::typed_view::layout::Defaults,
+    pub has_heading: bool,
+    pub query: String,
+    pub offset: usize,
+    pub watch_calendar: bool,
+    pub on_open: TaskOpenCallback,
+    pub on_change: TaskChangeCallback,
+    pub snooze_submenu: TaskSnoozeSubmenuCallback,
+    pub decorate_row: TaskRowDecorator,
+}
+
+pub fn render_tasks_list(props: TasksListProps, window: &mut Window, cx: &mut App) -> AnyElement {
+    let Some(index) = props.index else {
+        let loading = props.loading;
+        return div()
+            .text_sm()
+            .debug_selector(move || {
+                if loading {
+                    "tasks-indexing"
+                } else {
+                    "tasks-unavailable"
+                }
+                .into()
+            })
+            .child(if loading {
+                "Indexing tasks…"
+            } else {
+                "Tasks unavailable: vault indexing did not complete. Reopen the vault to retry."
+            })
+            .into_any_element();
+    };
+    let offset = props.offset;
+    let now = today();
+    let state = results_state(window, cx, props.watch_calendar);
+    state.update(cx, |s, _| {
+        s.refresh_filtered(
+            index,
+            now,
+            &props.query,
+            props.layout.grouping,
+            &props.search,
+            props.case_sensitive,
+        )
+    });
+    let results = state.read(cx);
+    let muted = cx.theme().muted_foreground;
+    let mut list = match list_head(
+        results,
+        props.native,
+        props.title.clone(),
+        props.has_heading,
+        cx,
+    ) {
+        Ok(list) => list,
+        Err(done) => return done,
+    };
+    let rows = &results.rows;
+    let mut visible = Vec::new();
+    for row in rows.iter().take(results.shown) {
+        let first = row[0];
+        visible.push((first, row.len(), false));
+        if results
+            .expanded
+            .contains(&(results.tasks[first].path.clone(), results.tasks[first].line))
+        {
+            visible.extend(row.iter().skip(1).map(|&ix| (ix, 1, true)));
+        }
+    }
+    let mut previous_group = None;
+    for (ix, copies, is_copy) in visible {
+        let task = &results.tasks[ix];
+        let key = group_key(task, &results.groups);
+        let grouped_by_note = results
+            .groups
+            .iter()
+            .any(|g| matches!(g, Group::Filename | Group::Path));
+
+        if !is_copy && !results.groups.is_empty() && previous_group.as_ref() != Some(&key) {
+            let label = results
+                .groups
+                .iter()
+                .map(|g| group_label(*g, task))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let target = task.clone();
+            let on_open = props.on_open.clone();
+            let heading = if grouped_by_note {
+                Button::new(("task-group", ix))
+                    .small()
+                    .w_full()
+                    .px_0()
+                    .h_5()
+                    .ghost()
+                    .text_sm()
+                    .text_color(muted)
+                    .accessibility_label(label.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(TASK_LABEL_LINE)
+                            .truncate()
+                            .debug_selector(move || format!("task-group-label-{offset}-{ix}"))
+                            .child(label),
+                    )
+                    .tooltip(format!("Open {} at line {}", task.path, task.line))
+                    .debug_selector(move || format!("task-group-{offset}-{ix}"))
+                    .on_click(move |_, window, cx| on_open(target.clone(), window, cx))
+                    .into_any_element()
+            } else {
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(label)
+                    .into_any_element()
+            };
+            list = list.child(div().pl_6().mt_1().child(heading));
+            previous_group = Some(key);
+        }
+        let target = task.clone();
+        let text = task_label(task);
+        let expansion_state = state.clone();
+        let task_key = (task.path.clone(), task.line);
+        let expanded = results.expanded.contains(&task_key);
+        let overdue = !task.checked && task.due.is_some_and(|d| d < now);
+        let due_color = if overdue { cx.theme().danger } else { muted };
+        let writable = props.native && (copies == 1 || expanded);
+        let displayed_index = results.index.clone();
+        let displayed_task = task.clone();
+        let on_change = props.on_change.clone();
+        let on_change_date = props.on_change.clone();
+        let snooze_submenu = props.snooze_submenu.clone();
+        let on_open_title = props.on_open.clone();
+        let on_open_source = props.on_open.clone();
+        let date_index = results.index.clone();
+        let date_task = task.clone();
+        let row = h_flex()
+            .id(("task-preview", ix))
+            .w_full()
+            .min_h(px(
+                if props.layout.density == okilum_core::typed_view::layout::Density::Comfortable {
+                    36.
+                } else {
+                    28.
+                },
+            ))
+            .when(is_copy, |row| row.pl_6())
+            .gap_2()
+            .child(
+                Checkbox::new(("task-check", ix))
+                    .checked(task.checked)
+                    .disabled(!writable)
+                    .accessibility_label(text.clone())
+                    .tooltip(if props.native && copies > 1 && !expanded {
+                        "Expand notes to change one occurrence"
+                    } else {
+                        "Change task status"
+                    })
+                    .on_click(move |checked, window, cx| {
+                        if !writable {
+                            return;
+                        }
+                        on_change(
+                            displayed_index.clone(),
+                            displayed_task.clone(),
+                            okilum_core::task_edit::Change::Checked(*checked),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+            .child(
+                Button::new(("task-title", ix))
+                    .small()
+                    .ghost()
+                    .justify_start()
+                    .px_0()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .on_click({
+                        let target = target.clone();
+                        move |_, window, cx| on_open_title(target.clone(), window, cx)
+                    })
+                    .debug_selector(move || format!("task-title-{offset}-{ix}"))
+                    .accessibility_label(text.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(TASK_LABEL_LINE)
+                            .truncate()
+                            .debug_selector(move || format!("task-text-{offset}-{ix}"))
+                            .child(text),
+                    ),
+            )
+            .when(props.native, |row| {
+                row.child(
+                    Button::new(("task-date", ix))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Calendar)
+                        .disabled(!writable)
+                        .tooltip("Reschedule task")
+                        .debug_selector(move || format!("task-date-{offset}-{ix}"))
+                        .dropdown_menu(move |mut menu, window, cx| {
+                            use okilum_core::task_edit::Change;
+                            let tomorrow = today().next_day().unwrap_or(today());
+                            for (label, change) in [
+                                ("Due today", Change::Due(today())),
+                                ("Due tomorrow", Change::Due(tomorrow)),
+                                ("Snooze until tomorrow", Change::Scheduled(tomorrow)),
+                            ] {
+                                let on_change = on_change_date.clone();
+                                let index = date_index.clone();
+                                let task = date_task.clone();
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, window, cx| {
+                                        if !writable {
+                                            return;
+                                        }
+                                        on_change(index.clone(), task.clone(), change, window, cx);
+                                    },
+                                ));
+                            }
+                            let snooze_submenu = snooze_submenu.clone();
+                            let snooze_index = date_index.clone();
+                            let snooze_task = date_task.clone();
+                            let date_menu = cx.entity().downgrade();
+                            menu = menu.submenu(
+                                "Snooze until…",
+                                window,
+                                cx,
+                                move |menu, window, cx| {
+                                    snooze_submenu(
+                                        menu,
+                                        snooze_index.clone(),
+                                        snooze_task.clone(),
+                                        date_menu.clone(),
+                                        writable,
+                                        window,
+                                        cx,
+                                    )
+                                },
+                            );
+                            let on_change = on_change_date.clone();
+                            let index = date_index.clone();
+                            let task = date_task.clone();
+                            due_calendar(
+                                menu,
+                                date_task.due.unwrap_or_else(today),
+                                writable,
+                                move |date, window, cx| {
+                                    on_change(
+                                        index.clone(),
+                                        task.clone(),
+                                        Change::Due(date),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+            })
+            .when(task.priority != 3, |row| {
+                row.child(priority_icon(task.priority, muted))
+            })
+            .when(!grouped_by_note || is_copy, |row| {
+                row.child(
+                    Button::new(("task-source", ix))
+                        .small()
+                        .text_sm()
+                        .ghost()
+                        .max_w(px(240.))
+                        .flex_shrink_0()
+                        .accessibility_label(source_label(task))
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(TASK_LABEL_LINE)
+                                .truncate()
+                                .child(source_label(task)),
+                        )
+                        .text_color(muted)
+                        .tooltip(format!("Open {} at line {}", task.path, task.line))
+                        .debug_selector(move || format!("task-source-{offset}-{ix}"))
+                        .on_click(move |_, window, cx| on_open_source(target.clone(), window, cx)),
+                )
+            })
+            .when(copies > 1, |row| {
+                row.child(
+                    Button::new(("task-copies", ix))
+                        .small()
+                        .text_sm()
+                        .ghost()
+                        .label(format!(
+                            "{} ×{} notes",
+                            if expanded { "▾" } else { "▸" },
+                            copies
+                        ))
+                        .tooltip("Show every source of this identical task")
+                        .on_click(move |_, _, cx| {
+                            expansion_state.update(cx, |s, cx| {
+                                if !s.expanded.remove(&task_key) {
+                                    s.expanded.insert(task_key.clone());
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+            .when_some(task.scheduled, |row, scheduled| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(muted)
+                        .bg(muted.opacity(0.08))
+                        .debug_selector(move || format!("task-scheduled-{offset}-{ix}"))
+                        .child(format!(
+                            "Snoozed until {}",
+                            scheduled
+                                .format(&time::macros::format_description!(
+                                    "[day padding:none] [month repr:short] [year]"
+                                ))
+                                .unwrap_or_default()
+                        )),
+                )
+            })
+            .when_some(task.due, |row, due| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(due_color)
+                        .bg(due_color.opacity(0.10))
+                        .child(if due == now {
+                            "Today".to_owned()
+                        } else if Some(due) == now.next_day() {
+                            "Tomorrow".to_owned()
+                        } else {
+                            due.format(&time::macros::format_description!(
+                                "[day padding:none] [month repr:short] [year]"
+                            ))
+                            .unwrap_or_default()
+                        }),
+                )
+            });
+        list = list.child((props.decorate_row)(row, task, ix));
+    }
+    if rows.len() > results.shown {
+        list = list.child(
+            Button::new("tasks-more")
+                .small()
+                .ghost()
+                .label(format!(
+                    "Show {} more",
+                    (rows.len() - results.shown).min(20)
+                ))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| {
+                        s.shown += 20;
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    list.into_any_element()
 }
