@@ -40,6 +40,11 @@ fn marker(image: &Path) -> PathBuf {
 fn build_record(image: &Path) -> PathBuf {
     image.with_file_name(".appimage-build")
 }
+/// Build of a staged update's incoming bytes, kept separate from the committed
+/// `.appimage-build` record until startup confirmation (#3326).
+fn incoming_build_record(image: &Path) -> PathBuf {
+    image.with_file_name(".appimage-build-incoming")
+}
 fn identity(metadata: &fs::Metadata) -> String {
     format!(
         "{} {} {} {}",
@@ -49,26 +54,50 @@ fn identity(metadata: &fs::Metadata) -> String {
         metadata.ino()
     )
 }
-fn recorded_build(image: &Path) -> Option<u64> {
-    regular(&build_record(image)).ok()?;
-    let text = fs::read_to_string(build_record(image)).ok()?;
+fn read_build_record(record_path: &Path, current_identity: &str) -> Option<u64> {
+    regular(record_path).ok()?;
+    let text = fs::read_to_string(record_path).ok()?;
     let (build, recorded) = text.trim().split_once(' ')?;
-    let current = fs::symlink_metadata(image).ok()?;
-    (recorded == identity(&current)).then_some(())?;
+    (recorded == current_identity).then_some(())?;
     build.parse().ok()
+}
+fn committed_build(image: &Path) -> Option<u64> {
+    let current = fs::symlink_metadata(image).ok()?;
+    let current_identity = identity(&current);
+    read_build_record(&build_record(image), &current_identity)
+}
+fn recorded_build(image: &Path) -> Option<u64> {
+    let current = fs::symlink_metadata(image).ok()?;
+    let current_identity = identity(&current);
+    read_build_record(&build_record(image), &current_identity)
+        .or_else(|| read_build_record(&incoming_build_record(image), &current_identity))
+}
+fn clear_incoming_build(image: &Path) {
+    let incoming = incoming_build_record(image);
+    if regular(&incoming).is_ok() {
+        let _ = fs::remove_file(&incoming);
+        if let Some(parent) = image.parent() {
+            let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+        }
+    }
 }
 /// `bytes` is the file that is, or is about to be renamed to, `image`.
 fn write_build(image: &Path, build: u64, bytes: &Path) -> Result<()> {
-    write_build_record(&build_record(image), build, bytes)
+    write_build_record(&build_record(image), build, bytes)?;
+    clear_incoming_build(image);
+    Ok(())
 }
 
 pub(crate) fn write_build_record(record_path: &Path, build: u64, bytes: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(bytes)?;
-    let mut record =
-        tempfile::NamedTempFile::new_in(record_path.parent().context("Missing parent")?)?;
+    let parent = record_path.parent().context("Missing parent")?;
+    let mut record = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
     record.write_all(format!("{build} {}", identity(&metadata)).as_bytes())?;
     record.as_file().sync_all()?;
     record.persist(record_path)?;
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -83,15 +112,46 @@ pub(crate) fn restore_build_record(image: &Path, build: u64) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn clear_build_records(image: &Path) {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return;
+    }
+    let committed = build_record(image);
+    if regular(&committed).is_ok() {
+        let _ = fs::remove_file(&committed);
+    }
+    clear_incoming_build(image);
+}
+
+pub(crate) fn promote_incoming_build(image: &Path) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(());
+    }
+    let incoming = incoming_build_record(image);
+    if regular(&incoming).is_err() {
+        return Ok(());
+    }
+    let current = fs::symlink_metadata(image)?;
+    let current_identity = identity(&current);
+    if let Some(build) = read_build_record(&incoming, &current_identity) {
+        write_build(image, build, image)?;
+    } else {
+        clear_incoming_build(image);
+    }
+    Ok(())
+}
+
 /// Before the update helper renames `staged` over `image`, record the incoming
-/// build for the staged file's identity, which the rename preserves. Until the
-/// rename, or if it never happens, the record does not match `image` and the
-/// build is unknown, exactly as before the update was armed.
+/// build separately from the committed `.appimage-build` record (#3326). Until
+/// the rename, `.appimage-build` continues to identify the currently installed
+/// bytes; after the rename and before startup confirmation, the incoming record
+/// identifies the new bytes; on auto-rollback or pre-apply abort, the committed
+/// record still matches the original inode.
 pub(crate) fn note_incoming(image: &Path, staged: &Path, build: u64) -> Result<()> {
     if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
         return Ok(());
     }
-    write_build(image, build, staged)
+    write_build_record(&incoming_build_record(image), build, staged)
 }
 
 /// Record the build now running from `running` when it is our managed image
@@ -103,7 +163,10 @@ pub fn record_running(home: &Path, running: &Path, build: u64) -> Result<()> {
     }
     regular(&image)?;
     owned(&image)?;
-    if recorded_build(&image) != Some(build) {
+    let current_identity = identity(&fs::symlink_metadata(&image)?);
+    if read_build_record(&build_record(&image), &current_identity) != Some(build)
+        || incoming_build_record(&image).symlink_metadata().is_ok()
+    {
         write_build(&image, build, &image)?;
     }
     Ok(())
@@ -160,7 +223,7 @@ fn stage_copy(
 pub(crate) fn recorded_install(home: &Path, image: &Path) -> bool {
     paths(home).is_ok_and(|(managed, _)| managed == image)
         && owned(image).is_ok()
-        && recorded_build(image).is_some()
+        && committed_build(image).is_some()
 }
 
 /// The kernel refuses `exec` of `directory` (a `noexec` mount, or a directory
@@ -231,6 +294,7 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         "AppImage is not executable"
     );
     if crate::desktop::external_launcher(home, source)?.is_some() {
+        let _ = record_running(home, source, build);
         crate::desktop::install(home, source)?;
         return Ok(source.to_path_buf());
     }
@@ -393,6 +457,9 @@ pub fn install(home: &Path, source: &Path, build: u64) -> Result<PathBuf> {
         if regular(&build_record(&old)).is_ok() {
             fs::remove_file(build_record(&old))?;
         }
+        if regular(&incoming_build_record(&old)).is_ok() {
+            fs::remove_file(incoming_build_record(&old))?;
+        }
         if old_launcher.symlink_metadata().is_ok()
             && crate::recovery::validate_owned_launcher(&old_launcher).is_ok()
         {
@@ -478,6 +545,15 @@ fn open_install_lock(image: &Path) -> Result<fs::File> {
         .open(image.with_file_name(".install-lock"))?)
 }
 
+pub(crate) fn lock_install_if_managed(image: &Path) -> Result<Option<fs::File>> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(None);
+    }
+    let lock = open_install_lock(image)?;
+    lock.lock()?;
+    Ok(Some(lock))
+}
+
 /// `Ok(None)` when there is no managed image. On `Ok(Some)` the locks are held
 /// and the image is a regular owned file with no backup hard link.
 fn lock_owned(home: &Path) -> Result<Option<UninstallGuard>> {
@@ -517,6 +593,7 @@ fn delete_owned(home: &Path, guard: UninstallGuard) -> Result<()> {
     fs::remove_file(&image)?;
     fs::remove_file(marker(&image))?;
     let _ = fs::remove_file(build_record(&image));
+    let _ = fs::remove_file(incoming_build_record(&image));
     let _ = fs::remove_file(image.with_file_name(".install-lock"));
     fs::remove_file(crate::update_lock_path(&image)?)?;
     if launcher.symlink_metadata().is_ok() {
@@ -959,7 +1036,7 @@ mod tests {
             .join(".local/share/okilum/.okilum-update-x/new.AppImage");
         executable(&staged, b"7540");
         note_incoming(&image, &staged, 7540).unwrap();
-        assert_eq!(recorded_build(&image), None); // not applied yet
+        assert_eq!(recorded_build(&image), Some(7538)); // committed build intact before rename
         executable(&external, b"7539");
         assert_eq!(install(home.path(), &external, 7539).unwrap(), image);
         assert_eq!(fs::read(&image).unwrap(), b"7538");
@@ -972,6 +1049,7 @@ mod tests {
         // Not our managed install: nothing recorded.
         note_incoming(&external, &staged, 9999).unwrap();
         assert!(!build_record(&external).exists());
+        assert!(!incoming_build_record(&external).exists());
     }
 
     /// #3308: exec denial (the kernel error a noexec mount returns) must not
@@ -1420,5 +1498,60 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
         );
         assert_eq!(launch.stdout, b"previous image launched\n");
         assert_eq!(fs::read(&image).unwrap(), original);
+    }
+
+    #[test]
+    fn auto_rollback_preserves_committed_build_metadata_against_older_download() {
+        let home = tempfile::tempdir().unwrap();
+        let v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&v1, b"v1-7600");
+        let image = install(home.path(), &v1, 7600).unwrap();
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // Arm v2 (7700): hard-link backup and note incoming build.
+        let stage = crate::stage_directory(&image).unwrap();
+        let previous = stage.path().join("previous.AppImage");
+        let staged_new = stage.path().join("new.AppImage");
+        fs::hard_link(&image, &previous).unwrap();
+        executable(&staged_new, b"v2-7700");
+        note_incoming(&image, &staged_new, 7700).unwrap();
+
+        // Before rename, committed build must still identify the installed v1.
+        assert_eq!(
+            recorded_build(&image),
+            Some(7600),
+            "note_incoming must not clobber the committed build before apply"
+        );
+
+        // After rename and before confirmation, downgrade protection must see 7700.
+        fs::rename(&staged_new, &image).unwrap();
+        assert_eq!(recorded_build(&image), Some(7700));
+
+        // Auto-rollback restores the previous inode; even before relaunching v1,
+        // the committed build record must still identify v1 (7600), never unknown.
+        fs::rename(&previous, &image).unwrap();
+        assert_eq!(
+            recorded_build(&image),
+            Some(7600),
+            "auto-rollback must leave committed build 7600 intact without waiting for relaunch"
+        );
+
+        // An unrelated older downloaded AppImage must not overwrite the restored v1.
+        let older = home.path().join("Downloads/older-7400.AppImage");
+        executable(&older, b"older-7400");
+        assert_eq!(install(home.path(), &older, 7400).unwrap(), image);
+        assert_eq!(fs::read(&image).unwrap(), b"v1-7600");
+        assert_eq!(recorded_build(&image), Some(7600));
+
+        // When an update does confirm, incoming build is promoted and cleaned up.
+        let staged_v3 = stage.path().join("v3.AppImage");
+        executable(&staged_v3, b"v3-7800");
+        note_incoming(&image, &staged_v3, 7800).unwrap();
+        assert!(incoming_build_record(&image).is_file());
+        fs::rename(&staged_v3, &image).unwrap();
+        assert_eq!(recorded_build(&image), Some(7800));
+        promote_incoming_build(&image).unwrap();
+        assert!(!incoming_build_record(&image).exists());
+        assert_eq!(recorded_build(&image), Some(7800));
     }
 }

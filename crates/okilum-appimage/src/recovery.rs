@@ -202,13 +202,31 @@ recovery_notice_sh() {
         kdialog --title "Okilum update recovery" --sorry "$1"
     fi
 }
+clear_incoming_build_record_sh() {
+    test "${1##*/}" = Okilum.AppImage || return 0
+    _ci_parent=${1%/*}
+    if is_owned_regular_0600 "$_ci_parent/.appimage-build-incoming"; then
+        rm -f -- "$_ci_parent/.appimage-build-incoming" && sync -- "$_ci_parent" || :
+    fi
+}
+commit_incoming_build_record_sh() {
+    test "${1##*/}" = Okilum.AppImage || return 0
+    _cb_parent=${1%/*}
+    is_owned_regular_0600 "$_cb_parent/.appimage-build-incoming" || return 0
+    mv -fT -- "$_cb_parent/.appimage-build-incoming" "$_cb_parent/.appimage-build" &&
+        sync -- "$_cb_parent" ||
+        printf '%s\n' 'Could not commit the incoming AppImage build record' >&2
+}
 restore_previous_build_record_sh() {
     test "${2##*/}" = Okilum.AppImage || return 0
+    _br_parent=${2%/*}
+    clear_incoming_build_record_sh "$2"
     is_owned_regular_0600 "$1/previous-build-record" || return 0
     # The verified backup is the original inode, so its saved identity is
     # valid again as soon as the backup has been renamed to the target.
-    _br_parent=${2%/*}
-    mv -fT -- "$1/previous-build-record" "$_br_parent/.appimage-build" &&
+    (umask 077; cat -- "$1/previous-build-record" > "$_br_parent/.appimage-build.tmp") &&
+        sync -- "$_br_parent/.appimage-build.tmp" &&
+        mv -fT -- "$_br_parent/.appimage-build.tmp" "$_br_parent/.appimage-build" &&
         sync -- "$_br_parent" ||
         printf '%s\n' 'Could not restore the previous AppImage build record' >&2
 }
@@ -455,6 +473,7 @@ commit_confirmed() {{
         sync -- "$_cc_stage/completed.tmp"
         mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"
     fi
+    commit_incoming_build_record_sh "$target"
     rm -f -- "$state"
     sync -- "$_cc_stage" "$parent"
 }}
@@ -524,6 +543,7 @@ if test -e "$state" || test -L "$state"; then
     if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
         sync -- "$stage"
+        clear_incoming_build_record_sh "$target"
         rm -f -- "$state"
         sync -- "$parent"
         exec 9>&-
@@ -584,9 +604,64 @@ if ! flock -x -w 15 9; then
     printf '%s\n' "Another AppImage update operation is active" >&2
     exit 1
 fi
+if test -e "$state" || test -L "$state"; then
+    exec 9>&-
+    printf '%s\n' "Another AppImage update operation is active" >&2
+    exit 1
+fi
+best_stage=""
+for candidate in "$parent"/.okilum-update-*; do
+    is_bound_stage "$candidate" "$target_name" || continue
+    is_owned_regular_file "$candidate/completed" || continue
+    is_owned_regular_file "$candidate/previous.AppImage" || continue
+    test -x "$candidate/previous.AppImage" || continue
+    if test -z "$best_stage" || test "$candidate/completed" -nt "$best_stage/completed"; then
+        best_stage=$candidate
+    fi
+done
+if test -z "$best_stage"; then
+    exec 9>&-
+    printf '%s\n' "No previous AppImage update found to restore." >&2
+    exit 1
+fi
+if ! is_owned_regular_file "$target"; then
+    exec 9>&-
+    printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
+    exit 1
+fi
+if is_owned_regular_0600 "$best_stage/expected-sha256"; then
+    _exp_sha=$(cat -- "$best_stage/expected-sha256")
+    _cur_sha=$(sha256sum < "$target")
+    if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
+        exec 9>&-
+        printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
+        exit 1
+    fi
+fi
+if is_owned_regular_0600 "$best_stage/previous-sha256"; then
+    _prev_exp=$(cat -- "$best_stage/previous-sha256")
+    _prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
+    if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
+        exec 9>&-
+        printf '%s\n' "Previous AppImage checksum mismatch" >&2
+        exit 1
+    fi
+fi
+mv -f -- "$best_stage/previous.AppImage" "$target"
+sync -- "$target" "$parent"
+if is_owned_regular_0600 "$best_stage/previous-build-record"; then
+    restore_previous_build_record_sh "$best_stage" "$target"
+elif test "${{target##*/}}" = Okilum.AppImage; then
+    clear_incoming_build_record_sh "$target"
+    if is_owned_regular_file "$parent/.appimage-build"; then
+        rm -f -- "$parent/.appimage-build" && sync -- "$parent" || :
+    fi
+fi
+if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
+    printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
+fi
 exec 9>&-
-printf '%s\n' "No interrupted AppImage update found to restore." >&2
-exit 1
+{ROLLED_BACK_ENV}="$best_stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
 "#
     )
 }
@@ -843,6 +918,7 @@ pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path)
     if !fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file()) {
         crate::atomic_receipt(&stage.join("completed"), b"committed\n")?;
     }
+    let _ = crate::installation::promote_incoming_build(target);
     remove_apply_state_for_stage(target, stage)?;
     File::open(stage)?.sync_all()?;
     File::open(parent)?.sync_all()?;
@@ -926,10 +1002,10 @@ fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
     fs::rename(&previous, target)?;
     File::open(target)?.sync_all()?;
     File::open(parent)?.sync_all()?;
-    if let Ok(build_text) = fs::read_to_string(stage.join("previous-build")) {
-        if let Ok(old_build) = build_text.trim().parse::<u64>() {
-            let _ = crate::installation::restore_build_record(target, old_build);
-        }
+    if let Some(old_build) = read_previous_build_number(stage) {
+        let _ = crate::installation::restore_build_record(target, old_build);
+    } else {
+        let _ = crate::installation::promote_incoming_build(target);
     }
     if let Ok(state_path) = apply_state_path(target) {
         if read_apply_state(&state_path)?.is_some() {
@@ -964,6 +1040,7 @@ fn recover_pre_rename_link(target: &Path, parent: &Path, stage: &Path) -> Result
         fs::remove_file(&previous)
             .with_context(|| format!("Remove abandoned update link {}", previous.display()))?;
         File::open(stage)?.sync_all()?;
+        let _ = crate::installation::promote_incoming_build(target);
         remove_apply_state_for_stage(target, stage)?;
         File::open(parent)?.sync_all()?;
         return Ok(true);
@@ -1120,8 +1197,141 @@ pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
     }
 }
 
+fn read_previous_build_number(stage: &Path) -> Option<u64> {
+    if let Ok(build_text) = fs::read_to_string(stage.join("previous-build")) {
+        if let Ok(build) = build_text.trim().parse::<u64>() {
+            return Some(build);
+        }
+    }
+    let record_text = fs::read_to_string(stage.join("previous-build-record")).ok()?;
+    record_text.trim().split_once(' ')?.0.parse::<u64>().ok()
+}
+
+fn read_sha256_file(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file()
+                    && meta.nlink() == 1
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o077 == 0,
+                "Refusing unsafe checksum file: {}",
+                path.display()
+            );
+            let text = fs::read_to_string(path)?;
+            let digest = text.trim().to_owned();
+            ensure!(
+                crate::hex(&digest, 64),
+                "Invalid checksum in {}",
+                path.display()
+            );
+            Ok(Some(digest))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<RecoveryOutcome> {
+    ensure!(target.is_absolute(), "APPIMAGE path must be absolute");
+    let parent = target.parent().context("Missing AppImage parent")?;
+    let target_meta = fs::symlink_metadata(target)?;
+    ensure!(
+        target_meta.is_file()
+            && target_meta.nlink() == 1
+            && target_meta.uid() == unsafe { libc::geteuid() },
+        "Refusing restore on linked, symlinked, or foreign AppImage: {}",
+        target.display()
+    );
+    let _install_lock = crate::installation::lock_install_if_managed(target)?;
+    let Some(_lock) = acquire_lock_wait(target, wait_for_lock)? else {
+        return Ok(RecoveryOutcome::HelperActive);
+    };
+    if read_apply_state(&apply_state_path(target)?)?.is_some() {
+        return Ok(RecoveryOutcome::HelperStarting);
+    }
+    let mut completed = Vec::new();
+    for stage in crate::owned_stages(target)? {
+        let Ok(done_meta) = fs::symlink_metadata(stage.join("completed")) else {
+            continue;
+        };
+        if !done_meta.is_file()
+            || done_meta.nlink() != 1
+            || done_meta.uid() != unsafe { libc::geteuid() }
+        {
+            continue;
+        }
+        let previous = stage.join("previous.AppImage");
+        let Ok(prev_meta) = fs::symlink_metadata(&previous) else {
+            continue;
+        };
+        if prev_meta.is_file()
+            && prev_meta.nlink() == 1
+            && prev_meta.uid() == unsafe { libc::geteuid() }
+            && prev_meta.permissions().mode() & 0o111 != 0
+        {
+            completed.push((done_meta.modified()?, stage));
+        }
+    }
+    completed.sort();
+    let Some((_, stage)) = completed.pop() else {
+        return Ok(RecoveryOutcome::Ready);
+    };
+    let target_meta = fs::symlink_metadata(target)?;
+    ensure!(
+        target_meta.is_file()
+            && target_meta.nlink() == 1
+            && target_meta.uid() == unsafe { libc::geteuid() },
+        "Refusing restore on linked, symlinked, or foreign AppImage: {}",
+        target.display()
+    );
+    let previous = stage.join("previous.AppImage");
+    let expected_json = stage.join("expected.json");
+    if let Some(expected_sha) = read_sha256_file(&stage.join("expected-sha256"))? {
+        ensure!(
+            crate::sha(target)? == expected_sha,
+            "installed AppImage changed outside the updater"
+        );
+    } else if fs::symlink_metadata(&expected_json).is_ok_and(|m| m.is_file()) {
+        let expected: crate::Release = serde_json::from_slice(&fs::read(&expected_json)?)?;
+        ensure!(
+            crate::sha(target)? == expected.sha256,
+            "installed AppImage changed outside the updater"
+        );
+    }
+    if let Some(previous_sha) = read_sha256_file(&stage.join("previous-sha256"))? {
+        ensure!(
+            crate::sha(&previous)? == previous_sha,
+            "previous AppImage checksum mismatch"
+        );
+    }
+    fs::rename(&previous, target)?;
+    File::open(target)?.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    if let Some(old_build) = read_previous_build_number(&stage) {
+        crate::installation::restore_build_record(target, old_build)?;
+    } else {
+        crate::installation::clear_build_records(target);
+    }
+    let log = stage.join("apply.log");
+    if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log)
+        {
+            let _ = writeln!(file, "Explicitly restored previous AppImage");
+        }
+    }
+    Ok(RecoveryOutcome::RestoredPrevious { stage })
+}
+
 pub fn restore_previous_update(target: &Path) -> Result<RecoveryOutcome> {
-    recover_internal(target, true, Duration::from_secs(15))
+    match recover_internal(target, true, Duration::from_secs(15))? {
+        RecoveryOutcome::Ready => restore_completed_previous(target, Duration::from_secs(15)),
+        outcome => Ok(outcome),
+    }
 }
 
 pub(crate) fn has_live_unconfirmed_probe(target: &Path) -> Result<bool> {
@@ -1308,6 +1518,40 @@ fn exec_image(
     command.exec()
 }
 
+fn resolve_restore_target(path: PathBuf) -> PathBuf {
+    use base64::Engine as _;
+    use std::os::unix::ffi::OsStringExt;
+    if path.file_name() != Some(std::ffi::OsStr::new("previous.AppImage")) {
+        return path;
+    }
+    let Some(stage) = path.parent() else {
+        return path;
+    };
+    let Some(parent) = stage.parent() else {
+        return path;
+    };
+    if !crate::is_private_stage_dir(stage).unwrap_or(false) {
+        return path;
+    }
+    let Ok(bytes) = fs::read(stage.join(crate::STAGE_TARGET_FILE)) else {
+        return path;
+    };
+    let Ok(parsed) = serde_json::from_slice::<crate::StageTarget>(&bytes) else {
+        return path;
+    };
+    let Ok(name_bytes) = base64::engine::general_purpose::STANDARD.decode(&parsed.name_b64) else {
+        return path;
+    };
+    let candidate = parent.join(OsString::from_vec(name_bytes));
+    if crate::classify_stage_binding(stage, &candidate) == crate::StageBinding::Owned
+        && fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file())
+    {
+        candidate
+    } else {
+        path
+    }
+}
+
 /// Handle `okilum --restore-previous-update` before single-instance handoff or GPUI startup.
 pub fn cli_restore_previous_update() -> Option<i32> {
     let mut after_dd = false;
@@ -1321,10 +1565,13 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     if !requested {
         return None;
     }
-    let target = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| {
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        crate::installation::paths(&home).ok().map(|(img, _)| img)
-    });
+    let target = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .map(resolve_restore_target)
+        .or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            crate::installation::paths(&home).ok().map(|(img, _)| img)
+        });
     let Some(target) = target else {
         let _ = writeln!(
             std::io::stderr(),
@@ -1351,7 +1598,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
         Ok(RecoveryOutcome::Ready) => {
             let _ = writeln!(
                 std::io::stderr(),
-                "No interrupted AppImage update found to restore."
+                "No previous AppImage update found to restore."
             );
             Some(1)
         }
@@ -2494,5 +2741,126 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         crate::desktop::remove(home.path()).unwrap();
         crate::installation::remove(home.path()).unwrap();
         assert!(!image.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn explicit_restore_of_completed_update_updates_metadata_while_older_download_stays_blocked() {
+        let home = tempfile::tempdir().unwrap();
+        let v1_receipt = home.path().join("v1-launched");
+        let v1_bytes = format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" \"$*\" > '{}'\n",
+            v1_receipt.display()
+        );
+        let v2_bytes = b"#!/bin/sh\nprintf 'v2'\n";
+
+        let download_v1 = home.path().join("Downloads/v1.AppImage");
+        executable(&download_v1, v1_bytes.as_bytes());
+        let image = crate::installation::install(home.path(), &download_v1, 7600).unwrap();
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+
+        // Simulate a completed self-update from 7600 -> 7700 (no .apply-state).
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        let previous = stage.join("previous.AppImage");
+        fs::hard_link(&image, &previous).unwrap();
+        crate::installation::write_build_record(&stage.join("previous-build-record"), 7600, &image)
+            .unwrap();
+        fs::write(stage.join("previous-build"), b"7600").unwrap();
+        let staged_v2 = stage.join("new.AppImage");
+        executable(&staged_v2, v2_bytes);
+        let v2_sha = crate::sha(&staged_v2).unwrap();
+        let expected = test_release(&v2_sha);
+        fs::write(
+            stage.join("expected.json"),
+            serde_json::to_vec(&expected).unwrap(),
+        )
+        .unwrap();
+        fs::rename(&staged_v2, &image).unwrap();
+        crate::installation::record_running(home.path(), &image, 7700).unwrap();
+        fs::write(stage.join("completed"), b"committed\n").unwrap();
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7700));
+        assert!(!apply_state_path(&image).unwrap().exists());
+
+        // Normal launch of an unrelated older downloaded AppImage must stay blocked.
+        let older = home.path().join("Downloads/older-7400.AppImage");
+        executable(&older, b"#!/bin/sh\nprintf 'older'\n");
+        assert_eq!(
+            crate::installation::install(home.path(), &older, 7400).unwrap(),
+            image
+        );
+        assert_eq!(fs::read(&image).unwrap(), v2_bytes);
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7700));
+
+        // Resolving previous.AppImage inside an owned stage targets the managed image,
+        // while an unrelated older download stays unresolved to itself.
+        assert_eq!(resolve_restore_target(previous.clone()), image);
+        assert_eq!(resolve_restore_target(older.clone()), older);
+
+        // Explicit restore respects the update lock.
+        let active_lock = crate::update_lock(&image).unwrap();
+        assert_eq!(
+            restore_completed_previous(&image, Duration::from_millis(50)).unwrap(),
+            RecoveryOutcome::HelperActive
+        );
+        assert_eq!(fs::read(&image).unwrap(), v2_bytes);
+        drop(active_lock);
+
+        // Explicit restore via restore_previous_update restores v1 under the update lock
+        // and updates committed build metadata to 7600.
+        assert_eq!(
+            restore_previous_update(&image).unwrap(),
+            RecoveryOutcome::RestoredPrevious {
+                stage: stage.clone()
+            }
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1_bytes.as_bytes());
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+        assert!(!previous.exists());
+
+        // Second restore sees no remaining previous.AppImage.
+        assert_eq!(
+            restore_previous_update(&image).unwrap(),
+            RecoveryOutcome::Ready
+        );
+
+        // After explicit restore, the unrelated older download (7400) is still blocked by 7600.
+        assert_eq!(
+            crate::installation::install(home.path(), &older, 7400).unwrap(),
+            image
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1_bytes.as_bytes());
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+
+        // Also verify explicit restore through okilum-launch --restore-previous-update.
+        let stage2 = crate::stage_directory(&image).unwrap().keep();
+        fs::hard_link(&image, stage2.join("previous.AppImage")).unwrap();
+        crate::installation::write_build_record(
+            &stage2.join("previous-build-record"),
+            7600,
+            &image,
+        )
+        .unwrap();
+        fs::write(stage2.join("previous-build"), b"7600").unwrap();
+        let staged_v2_again = stage2.join("new.AppImage");
+        executable(&staged_v2_again, v2_bytes);
+        fs::rename(&staged_v2_again, &image).unwrap();
+        crate::installation::record_running(home.path(), &image, 7700).unwrap();
+        fs::write(stage2.join("completed"), b"committed\n").unwrap();
+
+        let launcher = launcher_path(&image);
+        let output = Command::new(&launcher)
+            .args([RESTORE_FLAG, "--vault", "keep"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "launcher explicit restore failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&image).unwrap(), v1_bytes.as_bytes());
+        assert_eq!(crate::installation::recorded_build_for(&image), Some(7600));
+        assert_eq!(
+            fs::read_to_string(&v1_receipt).unwrap(),
+            format!("{}|--vault keep\n", stage2.display())
+        );
     }
 }

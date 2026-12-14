@@ -50,9 +50,12 @@ update check: a running build newer than signed Stable whose immutable archive
 proves this exact beta build/source moves to Beta. That covers a beta tester
 whose build was promoted before first discovery and a beta downloaded by hand.
 
-The managed install `~/.local/share/okilum/Okilum.AppImage` records its build in
+The managed install `~/.local/share/okilum/Okilum.AppImage` records its committed build in
 `.appimage-build` (written on install, on a managed launch and after an applied
-update's startup confirmation). An AppImage launched from another path replaces
+update's startup confirmation). While a self-update is armed or awaiting startup
+confirmation, the incoming build is recorded separately in `.appimage-build-incoming`
+so downgrade protection sees the new build immediately after rename while auto-rollback
+or pre-apply abort leaves the committed `.appimage-build` intact (#3326). An AppImage launched from another path replaces
 the managed copy only when it is strictly newer or the installed build is
 unknown; otherwise it just execs the managed copy. A launcher pinned to an old
 download therefore can no longer undo self-updates (#2455). A foreign
@@ -126,8 +129,11 @@ The helper's lock and gate are copied above stderr before spawn, so a source on
 fd 0–2 cannot be replaced by the child's stdio.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
-A successful replacement retains the previous file for manual recovery. Restore
-that file to the original path while Okilum is closed. A crash before arming leaves
+A successful replacement retains the previous file for explicit rollback: run
+`okilum --restore-previous-update` (or launch `Okilum.AppImage` / `previous.AppImage`
+with `--restore-previous-update`) to atomically restore the retained `previous.AppImage`
+under the update lock, update `.appimage-build` to the restored build, and launch it
+without weakening downgrade protection for ordinary older downloads (#3326). A crash before arming leaves
 the installed file intact; a shutdown timeout refuses the replacement. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
