@@ -526,7 +526,13 @@ mod tests {
                     rel: "Other.md".into(),
                     position: Default::default(),
                 };
-                target.copy(&v.vault_root, v.link_scope(), window, cx);
+                crate::reader_context_menu::copy_link_target(
+                    &target,
+                    &v.vault_root,
+                    v.link_scope(),
+                    window,
+                    cx,
+                );
                 copied.push(("link address", take(cx)));
                 v.toggle_source(window, cx);
                 copied

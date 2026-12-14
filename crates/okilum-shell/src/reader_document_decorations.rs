@@ -1,21 +1,14 @@
 //! Read-only document decorations shared by Reader, imported documents and
 //! Live Preview. Canonical source and its editor projection stay independent.
 use super::*;
-use okilum_core::agent_imports::Expansion;
+use okilum_shell_text::reader_document_decorations_ui::{
+    expansion, find_link, fragment_style, parse, render_line_shell, DecoratedParagraph,
+    LineRenderProps,
+};
+pub(super) use okilum_shell_text::reader_document_decorations_ui::{
+    prepare_imported_documents, render_ignored,
+};
 use reader_agent_imports::ImportLink;
-use std::collections::BTreeMap;
-
-#[derive(Clone)]
-struct Directive {
-    target: String,
-    occurrence: usize,
-    /// `@@name` (#2939): shown as text with a hint, never a link or expansion.
-    ignored: bool,
-}
-#[derive(Clone)]
-struct DecoratedParagraph {
-    directives: Vec<Directive>,
-}
 
 /// Install once on each document surface. Imported documents override the
 /// context with their own canonical path; decorations never inherit the host's
@@ -44,7 +37,14 @@ pub(super) fn install(
                     let origin = source
                         .clone()
                         .unwrap_or_else(|| current.root.join(&current.path));
-                    find_link(current, &origin, directive)
+                    find_link(
+                        &current.root,
+                        &current.path,
+                        current.imports.links(),
+                        current.imports.tree(),
+                        &origin,
+                        directive,
+                    )
                 })
                 .collect();
             let mut column = v_flex().w_full();
@@ -93,159 +93,6 @@ pub(super) fn install(
     )
 }
 
-// A part inherits its document's style. Document edge padding must appear
-// only once around the whole note, never around every inline decoration.
-fn fragment_style(style: gpui_base::TextViewStyle) -> gpui_base::TextViewStyle {
-    style.with_top_padding(px(0.)).with_bottom_padding(px(0.))
-}
-
-fn parse(
-    node: &markdown_ast::Node,
-    cx: &gpui_component::text::MarkdownParseContext<'_>,
-) -> Option<MarkdownNode> {
-    let markdown_ast::Node::Paragraph(_) = node else {
-        return None;
-    };
-    let source = cx.node_source(node)?;
-    let base = node.position()?.start.offset;
-    // The whole fragment proves fence/indent exclusion; parsing only the
-    // paragraph could turn an indented or nested code example into a directive.
-    let all = okilum_core::agent_imports::parse_bounded(
-        cx.source(),
-        okilum_core::agent_imports::Limits::default().imports,
-    );
-    let ignored = okilum_core::agent_imports::ignored_bounded(
-        cx.source(),
-        okilum_core::agent_imports::Limits::default().imports,
-    );
-    let within = |import: &&okilum_core::agent_imports::Import| {
-        base <= import.target_bytes.start && import.target_bytes.end <= base + source.len()
-    };
-    let mut imports: Vec<_> = all
-        .iter()
-        .filter(within)
-        .map(|import| (import, false))
-        .chain(ignored.iter().filter(within).map(|import| (import, true)))
-        .collect();
-    if imports.is_empty() {
-        return None;
-    }
-    imports.sort_by_key(|(import, _)| import.line.start);
-    let directives = imports
-        .iter()
-        .map(|(import, ignored)| Directive {
-            target: import.target.clone(),
-            occurrence: all
-                .iter()
-                .take_while(|other| other.line.start < import.line.start)
-                .filter(|other| other.target == import.target)
-                .count(),
-            ignored: *ignored,
-        })
-        .collect();
-    let mut result = MarkdownNode::new("agent-imports", DecoratedParagraph { directives })
-        .text(source.to_owned())
-        .markdown(source.to_owned());
-    let mut cursor = 0;
-    for (index, (import, _)) in imports.iter().enumerate() {
-        let start = import.line.start.saturating_sub(base);
-        let end = import.line.end - base;
-        result = result
-            .markdown_part(format!("part-{index}"), source[cursor..start].to_owned())
-            .plain_part(format!("directive-{index}"), source[start..end].to_owned());
-        cursor = end;
-    }
-    Some(result.markdown_part(
-        format!("part-{}", imports.len()),
-        source[cursor..].to_owned(),
-    ))
-}
-
-fn nodes_for<'a>(nodes: &'a [Expansion], source: &Path) -> Option<&'a [Expansion]> {
-    if nodes.first().is_some_and(|node| node.source == source) {
-        return Some(nodes);
-    }
-    nodes
-        .iter()
-        .filter_map(|node| node.result.as_ref().ok())
-        .find_map(|imported| nodes_for(&imported.children, source))
-}
-fn find_link(current: &AgentDocument, source: &Path, directive: &Directive) -> Option<ImportLink> {
-    if source == current.root.join(&current.path) {
-        current
-            .imports
-            .links()
-            .iter()
-            .filter(|link| link.import.target == directive.target)
-            .nth(directive.occurrence)
-            .cloned()
-    } else {
-        let node = nodes_for(current.imports.tree(), source)?
-            .iter()
-            .filter(|node| node.import.target == directive.target)
-            .nth(directive.occurrence)?;
-        Some(ImportLink {
-            source: node.source.clone(),
-            import: node.import.clone(),
-            destination: node
-                .result
-                .as_ref()
-                .map(|imported| imported.path.clone())
-                .map_err(Clone::clone),
-        })
-    }
-}
-fn expansion<'a>(nodes: &'a [Expansion], link: &ImportLink) -> Option<&'a Expansion> {
-    nodes_for(nodes, &link.source)?
-        .iter()
-        .find(|node| node.import == link.import)
-}
-
-pub(super) fn prepare_imported_documents(
-    vault: &Vault,
-    root: &Path,
-    nodes: &[Expansion],
-) -> BTreeMap<PathBuf, SharedString> {
-    let mut documents = BTreeMap::new();
-    fn visit(
-        vault: &Vault,
-        root: &Path,
-        nodes: &[Expansion],
-        documents: &mut BTreeMap<PathBuf, SharedString>,
-    ) {
-        for imported in nodes.iter().filter_map(|node| node.result.as_ref().ok()) {
-            if let Ok(path) = imported.path.strip_prefix(root) {
-                let rel = okilum_core::vault::note_path(path);
-                documents.entry(imported.path.clone()).or_insert_with(|| {
-                    okilum_core::render::reader_document_from_source(vault, &rel, &imported.text)
-                        .rendered
-                        .into()
-                });
-                visit(vault, root, &imported.children, documents);
-            }
-        }
-    }
-    visit(vault, root, nodes, &mut documents);
-    documents
-}
-
-/// An `@@name` line (#2939): plain text, never a link or disclosure, with the
-/// hint that Claude Code ignores it and how to write the import instead.
-pub(super) fn render_ignored(label: AnyElement, target: &str, cx: &App) -> AnyElement {
-    let selector = format!("agent-ignored-{target}");
-    v_flex()
-        .w_full()
-        .child(label)
-        .child(
-            div()
-                .debug_selector(move || selector.clone())
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(okilum_core::agent_imports::ignored_message(target)),
-        )
-        .into_any_element()
-}
-
 pub(super) fn render_line(
     this: &Reader,
     link: ImportLink,
@@ -266,84 +113,47 @@ pub(super) fn render_line(
     let open_link = link.clone();
     let toggle_reader = reader.clone();
     let id = format!("{}:{}", link.source.display(), link.import.line.start);
-    let selector = format!("agent-line-{}", link.import.target);
-    let toggle_selector = format!("agent-disclosure-{}", link.import.target);
-    let mut column = v_flex()
-        .id(SharedString::from(format!("import-inline-{id}")))
-        .w_full()
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new(SharedString::from(format!("import-fold-{id}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .tooltip(if expanded {
-                            "Collapse import"
-                        } else {
-                            "Expand import (read-only)"
-                        })
-                        .debug_selector(move || toggle_selector.clone())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = toggle_reader.update(cx, |this, cx| {
-                                this.sync_agent_document(cx);
-                                let Some(current) = &mut this.agent_document else {
-                                    return;
-                                };
-                                if !Arc::ptr_eq(&token, &current.token) {
-                                    return;
-                                }
-                                if !current.expanded_lines.remove(&key) {
-                                    current.expanded_lines.insert(key.clone());
-                                }
-                                if !current.imports.expanded() {
-                                    current.imports.set_expanded(true);
-                                    this.prepare_agent_document(cx);
-                                }
-                                cx.notify();
-                            });
-                        }),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("import-open-{id}")))
-                        .debug_selector(move || selector.clone())
-                        .cursor_pointer()
-                        .text_color(brand::palette(cx).link)
-                        .child(label.unwrap_or_else(|| {
-                            div()
-                                .child(format!("@{}", link.import.target))
-                                .into_any_element()
-                        }))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            let _ = open_reader.update(cx, |this, cx| {
-                                this.open_agent_import(
-                                    open_token.clone(),
-                                    open_link.clone(),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                ),
-        );
-    if let Err(error) = &link.destination {
-        column = column.child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{error:?}")),
-        );
-    }
-    if expanded {
-        let body = match expansion(current.imports.tree(), &link).map(|node| &node.result) {
+    let destination_error = link
+        .destination
+        .as_ref()
+        .err()
+        .map(|error| format!("{error:?}"));
+    let target = link.import.target.clone();
+    let body_id = id.clone();
+    render_line_shell(
+        LineRenderProps {
+            id,
+            target,
+            expanded,
+            destination_error,
+            live_preview: this.live_preview_shown(),
+        },
+        label,
+        Rc::new(move |cx| {
+            let _ = toggle_reader.update(cx, |this, cx| {
+                this.sync_agent_document(cx);
+                let Some(current) = &mut this.agent_document else {
+                    return;
+                };
+                if !Arc::ptr_eq(&token, &current.token) {
+                    return;
+                }
+                if !current.expanded_lines.remove(&key) {
+                    current.expanded_lines.insert(key.clone());
+                }
+                if !current.imports.expanded() {
+                    current.imports.set_expanded(true);
+                    this.prepare_agent_document(cx);
+                }
+                cx.notify();
+            });
+        }),
+        Rc::new(move |window, cx| {
+            let _ = open_reader.update(cx, |this, cx| {
+                this.open_agent_import(open_token.clone(), open_link.clone(), window, cx)
+            });
+        }),
+        || match expansion(current.imports.tree(), &link).map(|node| &node.result) {
             Some(Ok(imported)) => match current.imported_documents.get(&imported.path) {
                 Some(markdown) => {
                     // Imported documents have navigation and rendering authority,
@@ -352,7 +162,7 @@ pub(super) fn render_line(
                     let root = this.vault_root.clone();
                     let view = markdown_plugins(
                         TextView::markdown(
-                            SharedString::from(format!("import-body-{id}")),
+                            SharedString::from(format!("import-body-{body_id}")),
                             markdown.clone(),
                         ),
                         Arc::new(move |url, _, window, cx| {
@@ -400,51 +210,9 @@ pub(super) fn render_line(
                 .child(format!("Import unavailable: {error:?}"))
                 .into_any_element(),
             None => div().child("Loading import…").into_any_element(),
-        };
-        column = column.child(
-            div()
-                .debug_selector({
-                    let target = link.import.target.clone();
-                    move || format!("agent-expanded-{target}")
-                })
-                .ml_3()
-                .pl_3()
-                .border_l_1()
-                .border_color(cx.theme().border)
-                .child(body),
-        );
-    }
-    if this.live_preview_shown() {
-        // Register before painting the document, so its native link press
-        // handlers run first. Stop the host editor only after child controls
-        // recorded their press; an ancestor Div handler runs too early for
-        // TextView's inline link tracking.
-        div()
-            .relative()
-            .w_full()
-            .child(
-                canvas(
-                    |bounds, window, _| bounds.intersect(&window.content_mask().bounds),
-                    |_, visible, window, _| {
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                            if phase.bubble()
-                                && event.button == MouseButton::Left
-                                && visible.contains(&event.position)
-                            {
-                                cx.stop_propagation();
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-            .child(column)
-            .into_any_element()
-    } else {
-        column.into_any_element()
-    }
+        },
+        cx,
+    )
 }
 
 impl Reader {

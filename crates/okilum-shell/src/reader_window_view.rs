@@ -1,30 +1,11 @@
 use super::*;
 
-pub(super) const READER_HEADER_HEIGHT: f32 = 46.;
-pub(super) const READER_SIDE_PADDING: f32 = 40.;
-
-/// Left gutter of the note text, the same in Reader, Source and Live Preview
-/// so text does not move between them. It holds a revealed heading marker
-/// (`##`) in Live Preview (#1034): 48 px, narrowing linearly to 24 px at the
-/// 600 px minimum window so narrow windows keep their text width.
-pub(super) fn note_gutter(window: &Window) -> Pixels {
-    let width = f32::from(window.viewport_size().width);
-    px((24. + (width - 600.) * 24. / 400.).clamp(24., 48.))
-}
-
-/// Reader window title bar: the native traffic lights are vertically centred
-/// on the 46px Reader header (#365). The toolkit default centres them on its
-/// 34px bar (y = 9 for a 16px button group).
-pub(crate) fn reader_titlebar_options() -> TitlebarOptions {
-    const TRAFFIC_LIGHT_GROUP_HEIGHT: f32 = 16.;
-    TitlebarOptions {
-        traffic_light_position: Some(point(
-            px(9.),
-            px((READER_HEADER_HEIGHT - TRAFFIC_LIGHT_GROUP_HEIGHT) / 2.),
-        )),
-        ..TitleBar::title_bar_options()
-    }
-}
+pub(crate) use okilum_shell_kit::reader_window_chrome::reader_titlebar_options;
+#[cfg(not(target_os = "linux"))]
+use okilum_shell_kit::reader_window_chrome::ReaderPanelDrag;
+pub(super) use okilum_shell_kit::reader_window_chrome::{
+    note_gutter, READER_HEADER_HEIGHT, READER_SIDE_PADDING,
+};
 
 pub(super) use okilum_shell_kit::reader_chrome::{
     header_controls, preserve_reader_selection, reader_icon_button,
@@ -180,16 +161,6 @@ pub(super) fn reader_more_menu(
         })
 }
 
-#[cfg(not(target_os = "linux"))]
-#[derive(Clone)]
-struct ReaderPanelDrag;
-#[cfg(not(target_os = "linux"))]
-impl Render for ReaderPanelDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
 impl Reader {
     /// Left and right margins of the note text across the whole document
     /// pane: Reader's centred column (reading width) with its gutter and right
@@ -243,175 +214,96 @@ impl Reader {
         let backlinks_open = self
             .panels
             .visible(reader_layout::Panel::Backlinks, available);
-        h_flex()
-            .id("reader-header")
-            .debug_selector(|| "reader-header".into())
-            .w_full()
-            .when(cfg!(windows) && !self.embedded_in_workspace, |row| {
-                // The toolkit's bar content does not shrink. Reserve its native
-                // control areas so a long breadcrumb/status cannot push them offscreen.
-                let controls = window.window_controls();
-                let count = 1 + usize::from(controls.minimize) + usize::from(controls.maximize);
-                let reserved = px(12.) + gpui_component::TITLE_BAR_HEIGHT * count as f32;
-                row.w((window.viewport_size().width - reserved).max(px(0.)))
+        let show_single_switch = self.single_file && self.can_switch_window_mode();
+        let quick_viewer_vault = show_single_switch
+            .then(|| {
+                self.quick_viewer_vault.as_ref().map(|vault| {
+                    (
+                        reader_archive_vault::open_in_vault_label(&vault.name),
+                        vault_name::path_tooltip(&vault.root),
+                    )
+                })
             })
-            .min_w_0()
-            .h(px(READER_HEADER_HEIGHT))
-            .gap(px(2.))
-            .pr(px(10.))
-            .when(self.embedded_in_workspace, |row| row.pl(px(10.)))
-            .text_size(px(brand::READER_CHROME_FONT_SIZE))
-            .child(
-                header_controls()
-                    .when(self.project_navigation.active.is_none(), |controls| {
-                        controls.child(
-                            preserve_reader_selection(
-                                "reader-notes-preserve",
-                                reader_icon_button(
-                                    "reader-notes",
-                                    IconName::PanelLeft,
-                                    reader_shortcuts::hint("Notes", &ToggleNotes, cx),
-                                    cx,
-                                )
-                                .debug_selector(|| "reader-notes".into())
-                                .selected(notes_open)
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.toggle_panel(reader_layout::Panel::Notes, window, cx)
-                                    },
-                                )),
-                            )
-                            .context_menu(okilum_shell_kit::reader_chrome::notes_menu),
-                        )
-                    })
-                    .child(title_nav)
-                    .child(self.render_toolbar_search(
-                        self.single_file || available < reader_title_nav::COMPACT_BELOW,
-                        cx,
-                    )),
-            )
-            .child(div().flex_1().min_w_0())
-            .child(
-                header_controls()
-                    .flex_shrink(1.)
-                    .min_w_0()
-                    .when(
-                        !self.single_file && self.archive_state.is_archive(),
-                        |controls| {
-                            controls.child(
-                                div()
-                                    .id("archive-badge")
-                                    .debug_selector(|| "archive-badge".into())
-                                    .flex_none()
-                                    .px_2()
-                                    .py_0p5()
-                                    .mr_1()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(brand::palette(cx).border_subtle)
-                                    .bg(cx.theme().secondary)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(reader_archive_vault::READ_ONLY_ARCHIVE_LABEL),
-                            )
-                        },
-                    )
-                    .when(
-                        self.single_file && self.can_switch_window_mode(),
-                        |controls| {
-                            if let Some(vault) = &self.quick_viewer_vault {
-                                controls.child(
-                                    Button::new("open-in-vault")
-                                        .debug_selector(|| "open-in-vault".into())
-                                        .label(reader_archive_vault::open_in_vault_label(
-                                            &vault.name,
-                                        ))
-                                        .tooltip(vault_name::path_tooltip(&vault.root))
-                                        .small()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_quick_viewer_in_vault(window, cx);
-                                        })),
-                                )
-                            } else {
-                                controls.child(
-                                    Button::new("open-folder-as-vault")
-                                        .debug_selector(|| "open-folder-as-vault".into())
-                                        .label("Open folder as vault")
-                                        .small()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.switch_window_mode(window, cx);
-                                        })),
-                                )
-                            }
-                        },
-                    )
-                    .child(self.render_loading(cx))
-                    .child(everywhere)
-                    .child(reader_feedback::button(cx))
-                    .child(reader_more_menu(
-                        self.vault_root.clone(),
-                        self.selected_file().to_owned(),
-                        self.sidebar.show_hidden,
-                        self.can_switch_window_mode()
-                            .then(|| self.window_mode_label()),
-                        cx.entity().downgrade(),
-                        cx,
-                    ))
-                    .child(preserve_reader_selection(
-                        "reader-backlinks-preserve",
-                        reader_icon_button(
-                            "reader-backlinks",
-                            IconName::PanelRight,
-                            reader_shortcuts::hint("On this page", &ToggleBacklinks, cx),
-                            cx,
-                        )
-                        .selected(backlinks_open)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_panel(reader_layout::Panel::Backlinks, window, cx)
-                        })),
-                    )),
-            )
-            .into_any_element()
+            .flatten();
+        let r = cx.entity().downgrade();
+        let (r_notes, r_open_vault, r_switch, r_backlinks) = (r.clone(), r.clone(), r.clone(), r);
+        okilum_shell_kit::reader_window_chrome::render_header_row(
+            okilum_shell_kit::reader_window_chrome::HeaderRowProps {
+                embedded_in_workspace: self.embedded_in_workspace,
+                show_notes_toggle: self.project_navigation.active.is_none(),
+                notes_open,
+                notes_tooltip: reader_shortcuts::hint("Notes", &ToggleNotes, cx),
+                backlinks_open,
+                backlinks_tooltip: reader_shortcuts::hint("On this page", &ToggleBacklinks, cx),
+                show_archive_badge: !self.single_file && self.archive_state.is_archive(),
+                archive_badge_label: reader_archive_vault::READ_ONLY_ARCHIVE_LABEL,
+                show_open_folder_as_vault: show_single_switch && quick_viewer_vault.is_none(),
+                quick_viewer_vault,
+            },
+            okilum_shell_kit::reader_window_chrome::HeaderRowElements {
+                title_nav,
+                toolbar_search: self.render_toolbar_search(
+                    self.single_file || available < reader_title_nav::COMPACT_BELOW,
+                    cx,
+                ),
+                loading: self.render_loading(cx).into_any_element(),
+                everywhere,
+                feedback: reader_feedback::button(cx).into_any_element(),
+                more_menu: reader_more_menu(
+                    self.vault_root.clone(),
+                    self.selected_file().to_owned(),
+                    self.sidebar.show_hidden,
+                    self.can_switch_window_mode()
+                        .then(|| self.window_mode_label()),
+                    cx.entity().downgrade(),
+                    cx,
+                )
+                .into_any_element(),
+            },
+            okilum_shell_kit::reader_window_chrome::HeaderRowCallbacks {
+                on_toggle_notes: Rc::new(move |window, cx| {
+                    let _ = r_notes.update(cx, |this, cx| {
+                        this.toggle_panel(reader_layout::Panel::Notes, window, cx)
+                    });
+                }),
+                on_open_in_vault: Rc::new(move |window, cx| {
+                    let _ = r_open_vault
+                        .update(cx, |this, cx| this.open_quick_viewer_in_vault(window, cx));
+                }),
+                on_switch_window_mode: Rc::new(move |window, cx| {
+                    let _ = r_switch.update(cx, |this, cx| this.switch_window_mode(window, cx));
+                }),
+                on_toggle_backlinks: Rc::new(move |window, cx| {
+                    let _ = r_backlinks.update(cx, |this, cx| {
+                        this.toggle_panel(reader_layout::Panel::Backlinks, window, cx)
+                    });
+                }),
+            },
+            window,
+            cx,
+        )
     }
 
     #[inline(never)]
     fn render_toolbar_search(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let hint = reader_shortcuts::hint("Search in vault", &FullTextSearch, cx);
-        let button = if compact {
-            reader_icon_button("reader-search", IconName::Search, hint, cx)
+        let vault_label = if compact {
+            String::new()
         } else {
-            let name = vault_name::shown(&self.vault_root, cx);
-            Button::new("reader-search")
-                .secondary()
-                .h(px(28.))
-                .w(px(204.))
-                .tooltip(hint)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1p5()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(IconName::Search).small())
-                        .child(div().min_w_0().truncate().child(format!("Search {name}…"))),
-                )
+            vault_name::shown(&self.vault_root, cx)
         };
-        let single_file = self.single_file;
-        div()
-            .id("sidebar-search")
-            .debug_selector(|| "sidebar-search".into())
-            .track_focus(&self.sidebar_search_focus)
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.open_quick_open(!single_file, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(button.debug_selector(|| "reader-search".into()).on_click(
-                cx.listener(|this, _, window, cx| this.open_quick_open(true, window, cx)),
-            ))
-            .into_any_element()
+        let reader = cx.entity().downgrade();
+        okilum_shell_kit::reader_window_chrome::render_toolbar_search(
+            compact,
+            hint,
+            vault_label,
+            self.single_file,
+            &self.sidebar_search_focus,
+            Rc::new(move |full_text, window, cx| {
+                let _ = reader.update(cx, |this, cx| this.open_quick_open(full_text, window, cx));
+            }),
+            cx,
+        )
     }
 
     pub(super) fn render_breadcrumbs(
@@ -430,190 +322,65 @@ impl Reader {
     ) -> AnyElement {
         #[cfg(any(unix, windows))]
         if let Some(rename) = self.renaming.as_ref().filter(|r| r.in_header) {
-            return v_flex()
-                .id("note-title-rename")
-                .key_context("InlineRename")
-                .flex_1()
-                .min_w_0()
-                .on_action(|_: &gpui_component::input::Enter, _, cx| cx.stop_propagation())
-                .child(Input::new(&rename.input).small().appearance(false))
-                .when_some(rename.error.clone(), |view, error| {
-                    view.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(cx.theme().danger)
-                            .child(error),
-                    )
-                })
-                .into_any_element();
+            return okilum_shell_kit::reader_window_chrome::render_inline_rename(
+                &rename.input,
+                rename.error.clone(),
+                cx,
+            );
         }
-        let p = brand::palette(cx);
-        let faint = brand::reader_palette(cx).text_faint;
-        // Each folder crumb carries its root-relative path (#366).
-        let folders: Vec<(String, String)> = self
-            .selected_file()
-            .rsplit_once('/')
-            .map(|(dir, _)| {
-                let mut path = String::new();
-                dir.split('/')
-                    .map(|name| {
-                        if !path.is_empty() {
-                            path.push('/');
-                        }
-                        path.push_str(name);
-                        (name.to_owned(), path.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         let current = self.selected_file().to_owned();
         let current_menu = current.clone();
         let file_root = self.vault_root.clone();
+        let crumb_root = self.vault_root.clone();
         let link_scope = self.link_scope();
-        let title_reader = cx.entity().downgrade();
-        let root = self.selected_title();
-        let parent_menu = folders.clone();
+        let reader = cx.entity().downgrade();
+        let title_reader = reader.clone();
+        let click_reader = reader.clone();
+        let deleted_reader = reader.clone();
         let deleted = self
             .deleted_current()
             .is_some_and(|deleted| deleted.disk == reader_deleted_note::Disk::Missing);
-        h_flex()
-            .id("reader-breadcrumbs")
-            .flex_1()
-            .min_w_0()
-            .gap_1()
-            .px_2()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .when(collapse_parents, |row| {
-                use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-                let reader = cx.entity().downgrade();
-                row.child(
-                    reader_icon_button(
-                        "note-parent-folders",
-                        IconName::FolderOpen,
-                        "Parent folders",
-                        cx,
-                    )
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (name, path) in &parent_menu {
-                            let reader = reader.clone();
-                            let path = path.clone();
-                            menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                                move |_, window, cx| {
-                                    let _ = reader.update(cx, |this, cx| {
-                                        this.reveal_in_tree(&path, window, cx)
-                                    });
-                                },
-                            ));
-                        }
-                        menu
-                    }),
-                )
-            })
-            .children(folders.into_iter().filter(|_| !collapse_parents).flat_map(
-                |(folder, path)| {
-                    let menu_path = path.clone();
-                    let selector = path.clone();
-                    let menu_root = self.vault_root.clone();
-                    [
-                        div()
-                            .id(SharedString::from(format!("reader-crumb-{path}")))
-                            .debug_selector(move || format!("reader-crumb-{selector}"))
-                            .flex_shrink(1.)
-                            .min_w(px(24.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |d| d.text_color(p.text))
-                            // Keep the crumb press local to this control.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.reveal_in_tree(&path, window, cx)
-                            }))
-                            .context_menu(move |menu, window, cx| {
-                                reader_files::menu(
-                                    menu,
-                                    menu_root.clone(),
-                                    menu_path.clone(),
-                                    link_scope,
-                                    window,
-                                    cx,
-                                )
-                            })
-                            .child(folder)
-                            .into_any_element(),
-                        Icon::new(IconName::ChevronRight)
-                            .xsmall()
-                            .text_color(faint)
-                            .into_any_element(),
-                    ]
-                },
-            ))
-            .child(
-                div()
-                    .id("reader-document-root")
-                    .debug_selector(|| "reader-document-root".into())
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .max_w_full()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text)
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| {
+        okilum_shell_kit::reader_window_chrome::render_breadcrumbs_row(
+            self.selected_file(),
+            self.selected_title(),
+            collapse_parents,
+            deleted,
+            state,
+            okilum_shell_kit::reader_window_chrome::BreadcrumbsCallbacks {
+                on_reveal_in_tree: Rc::new(move |path, window, cx| {
+                    let _ = reader.update(cx, |this, cx| this.reveal_in_tree(path, window, cx));
+                }),
+                on_crumb_context_menu: Rc::new(move |menu, path, window, cx| {
+                    reader_files::menu(menu, crumb_root.clone(), path, link_scope, window, cx)
+                }),
+                on_title_click: Rc::new(move |window, cx| {
+                    let _ = click_reader.update(cx, |this, cx| {
                         #[cfg(any(unix, windows))]
                         if this.pane.file_preview.is_none() {
                             this.rename_note_title(window, cx);
                             return;
                         }
                         this.reveal_in_tree(&current, window, cx)
-                    }))
-                    .child(self.selected_title())
-                    // A note deleted outside Okilum is struck through (#1986).
-                    .when(deleted, |title| {
-                        title.line_through().text_color(p.text_muted)
-                    })
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(root.clone()).build(window, cx)
-                    })
-                    .context_menu(move |menu, window, cx| {
-                        let pin = reader_pin_row::pin_menu_item(&title_reader, &current_menu, cx);
-                        reader_files::menu(
-                            menu,
-                            file_root.clone(),
-                            current_menu.clone(),
-                            link_scope,
-                            window,
-                            cx,
-                        )
-                        .when_some(pin, |menu, pin| menu.separator().item(pin))
-                    }),
-            )
-            .children(state)
-            .when(deleted, |row| {
-                row.child(
-                    div()
-                        .id("reader-document-deleted")
-                        .debug_selector(|| "reader-document-deleted".into())
-                        .flex_none()
-                        .text_color(p.text_muted)
-                        .cursor_pointer()
-                        .hover(move |d| d.text_color(p.text))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| this.reshow_deleted_notice(cx)))
-                        .child("Deleted")
-                        .tooltip(|window, cx| {
-                            gpui_component::tooltip::Tooltip::new(
-                                "Deleted from disk: restore it or save it elsewhere",
-                            )
-                            .build(window, cx)
-                        }),
-                )
-            })
-            .into_any_element()
+                    });
+                }),
+                on_title_context_menu: Rc::new(move |menu, window, cx| {
+                    let pin = reader_pin_row::pin_menu_item(&title_reader, &current_menu, cx);
+                    reader_files::menu(
+                        menu,
+                        file_root.clone(),
+                        current_menu.clone(),
+                        link_scope,
+                        window,
+                        cx,
+                    )
+                    .when_some(pin, |menu, pin| menu.separator().item(pin))
+                }),
+                on_reshow_deleted: Rc::new(move |cx| {
+                    let _ = deleted_reader.update(cx, |this, cx| this.reshow_deleted_notice(cx));
+                }),
+            },
+            cx,
+        )
     }
 
     /// The right panel's header: its title only.
@@ -638,34 +405,7 @@ impl Reader {
             .active
             .as_ref()
             .map(|project| okilum_shell_kit::project_avatar::project_avatar(project, 16., cx));
-        h_flex()
-            .debug_selector(|| "reader-backlinks-header".into())
-            .h(px(READER_HEADER_HEIGHT))
-            .flex_none()
-            .gap_1()
-            .px_3()
-            .border_b_1()
-            .border_color(brand::palette(cx).border_subtle)
-            .text_size(px(brand::READER_CHROME_FONT_SIZE))
-            .when_some(avatar, |header, avatar| {
-                header.child(
-                    div()
-                        .debug_selector(|| "manager-project-avatar".into())
-                        .flex_none()
-                        .mr_1()
-                        .child(avatar),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .into_any_element()
+        okilum_shell_kit::reader_window_chrome::render_panel_header(title, avatar, cx)
     }
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -896,88 +636,39 @@ impl Reader {
     /// table scrolls sideways only when it still does not fit.
     fn render_table_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.pane.table_overlay.clone()?;
-        let p = brand::palette(cx);
         let mut style = reader_text_zoom::document_style(cx);
         style.heading_base_font_size = px(reader_ui_state::font_size(cx));
         let entity = cx.entity().downgrade();
-        let scrim = brand::reader_palette(cx).scrim;
+        let close_reader = entity.clone();
+        let body = reader_plugins(
+            self.vault_root.clone(),
+            TextView::new(&state)
+                .font_family(reader_fonts::note(cx))
+                .scrollable(true)
+                .selectable(true)
+                .selection_format(self.sel_format)
+                .style(style)
+                .text_size(px(reader_ui_state::font_size(cx)))
+                .px(px(24.))
+                .py(px(16.))
+                .size_full(),
+            entity,
+            self.sel_format,
+            self.pane.link_presentations.clone(),
+            &self.pane.link_identities,
+            false,
+        )
+        .into_any_element();
         Some(
-            div()
-                .id("table-overlay")
-                .on_prepaint(gpui_base::GlobalState::record_native_overlay)
-                .absolute()
-                .inset_0()
-                // Nothing under the scrim reacts to the pointer.
-                .occlude()
-                .flex()
-                .justify_center()
-                .bg(scrim)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| this.close_table_overlay(window, cx)),
-                )
-                .child(
-                    v_flex()
-                        .id("table-overlay-panel")
-                        .m(px(24.))
-                        .w_full()
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.border)
-                        .rounded(px(12.))
-                        .shadow_lg()
-                        .overflow_hidden()
-                        // Clicks inside the panel never close it.
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .h(px(READER_HEADER_HEIGHT))
-                                .pl_4()
-                                .pr_2()
-                                .border_b_1()
-                                .border_color(p.border_subtle)
-                                .text_size(px(brand::READER_CHROME_FONT_SIZE))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Table"),
-                                )
-                                .child(
-                                    reader_icon_button(
-                                        "table-overlay-close",
-                                        IconName::Close,
-                                        reader_shortcuts::hint("Close", &Dismiss, cx),
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| this.close_table_overlay(window, cx),
-                                    )),
-                                ),
-                        )
-                        .child(
-                            div().flex_1().min_h_0().child(reader_plugins(
-                                self.vault_root.clone(),
-                                TextView::new(&state)
-                                    .font_family(reader_fonts::note(cx))
-                                    .scrollable(true)
-                                    .selectable(true)
-                                    .selection_format(self.sel_format)
-                                    .style(style)
-                                    .text_size(px(reader_ui_state::font_size(cx)))
-                                    .px(px(24.))
-                                    .py(px(16.))
-                                    .size_full(),
-                                entity,
-                                self.sel_format,
-                                self.pane.link_presentations.clone(),
-                                &self.pane.link_identities,
-                                false,
-                            )),
-                        ),
-                )
-                .into_any_element(),
+            okilum_shell_kit::reader_window_chrome::render_table_overlay_shell(
+                reader_shortcuts::hint("Close", &Dismiss, cx),
+                body,
+                Rc::new(move |window, cx| {
+                    let _ =
+                        close_reader.update(cx, |this, cx| this.close_table_overlay(window, cx));
+                }),
+                cx,
+            ),
         )
     }
 
