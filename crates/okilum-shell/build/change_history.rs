@@ -93,17 +93,16 @@ pub fn bound<'a>(titles: impl IntoIterator<Item = &'a str>) -> String {
         .filter(|title| !title.trim().is_empty())
         .map(cap_title)
         .collect();
+    let all = titles.join("\n");
+    if all.len() <= MAX_TOTAL_BYTES {
+        return all;
+    }
+    // Truncation is needed: keep the newest titles that fit with "\n…".
+    let reserve = 1 + OVERFLOW_MARKER.len();
     let mut out = String::new();
-    for (index, title) in titles.iter().enumerate() {
+    for title in &titles {
         let separator = usize::from(!out.is_empty());
-        let last = index + 1 == titles.len();
-        // Keep room for "\n…" unless this is the last title.
-        let reserve = if last { 0 } else { 1 + OVERFLOW_MARKER.len() };
         if out.len() + separator + title.len() + reserve > MAX_TOTAL_BYTES {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(OVERFLOW_MARKER);
             break;
         }
         if separator == 1 {
@@ -111,6 +110,10 @@ pub fn bound<'a>(titles: impl IntoIterator<Item = &'a str>) -> String {
         }
         out.push_str(title);
     }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(OVERFLOW_MARKER);
     out
 }
 
@@ -235,6 +238,31 @@ mod tests {
         let out = git(&subjects, true);
         assert!(out.len() <= MAX_TOTAL_BYTES);
         assert!(out.ends_with(&format!("\n{OVERFLOW_MARKER}")));
+    }
+
+    #[test]
+    fn full_length_titles_that_fill_the_cap_exactly_are_all_kept() {
+        // Review case: 67 titles of 240 ASCII characters, then 235 and 1:
+        // 67 * 240 + 235 + 1 + 68 newlines = 16,384 bytes.
+        let full = "f".repeat(MAX_TITLE_CHARS);
+        let mut titles = vec![full.as_str(); 67];
+        let tail = "g".repeat(235);
+        titles.push(&tail);
+        titles.push("h");
+        let subjects = titles.join("\n");
+        assert_eq!(subjects.len(), MAX_TOTAL_BYTES);
+        let out = git(&subjects, true);
+        assert_eq!(out, subjects);
+        assert!(!out.ends_with(OVERFLOW_MARKER));
+        // One byte over the cap: the oldest titles go and the marker ends it.
+        let over = format!("{subjects}h");
+        assert_eq!(over.len(), MAX_TOTAL_BYTES + 1);
+        let out = git(&over, true);
+        assert!(out.len() <= MAX_TOTAL_BYTES, "{}", out.len());
+        assert_eq!(
+            out,
+            format!("{}\n{OVERFLOW_MARKER}", vec![full.as_str(); 67].join("\n"))
+        );
     }
 
     #[test]
