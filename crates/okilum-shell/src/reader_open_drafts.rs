@@ -359,57 +359,57 @@ impl Reader {
         if rows.is_empty() {
             return None;
         }
-        let now = reader_sidebar::now();
         let reader = cx.entity().downgrade();
-        let vault_root = self.vault_root.clone();
-        let view_rows = rows
-            .into_iter()
-            .map(|row| {
-                let open = row.item.clone();
-                let close_item = row.item.clone();
-                let key = SharedString::from(match &row.item {
-                    Item::Scratch(file) => file.to_string_lossy().into_owned(),
-                    Item::Note(path) => path.clone(),
-                });
-                let entry = match &row.item {
-                    Item::Scratch(file) => reader_title_nav::Entry {
-                        path: file.to_string_lossy().into_owned(),
-                        label: row.label.clone(),
-                        vault_root: file.parent().map(Path::to_path_buf),
-                        unsaved: true,
-                        ..Default::default()
-                    },
-                    Item::Note(path) => self.list_preview_entry(path, row.label.clone()),
-                };
-                let close_label = row.label.clone();
-                let open_reader = reader.clone();
-                let close_reader = reader.clone();
-                let root = vault_root.clone();
-                okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
-                    key,
-                    label: row.label,
-                    suffix: row.suffix,
-                    dirty: row.dirty,
-                    age: reader_sidebar::age_label(row.modified, now),
-                    wrap_hover: Box::new(move |el| {
-                        reader_recent::list_hover(el, &root, entry).into_any_element()
-                    }),
-                    on_open: Rc::new(move |window, cx| {
-                        let _ = open_reader.update(cx, |this, cx| {
-                            this.open_draft_item(&open, window, cx);
-                        });
-                    }),
-                    on_close: Rc::new(move |window, cx| {
-                        let _ = close_reader.update(cx, |this, cx| {
-                            this.close_draft_item(&close_item, &close_label, window, cx);
-                        });
-                    }),
-                }
-            })
-            .collect();
+        let view_rows = (!self.sidebar.open_drafts_collapsed).then(|| {
+            let now = reader_sidebar::now();
+            let vault_root = self.vault_root.clone();
+            rows.into_iter()
+                .map(|row| {
+                    let open = row.item.clone();
+                    let close_item = row.item.clone();
+                    let key = SharedString::from(match &row.item {
+                        Item::Scratch(file) => file.to_string_lossy().into_owned(),
+                        Item::Note(path) => path.clone(),
+                    });
+                    let entry = match &row.item {
+                        Item::Scratch(file) => reader_title_nav::Entry {
+                            path: file.to_string_lossy().into_owned(),
+                            label: row.label.clone(),
+                            vault_root: file.parent().map(Path::to_path_buf),
+                            unsaved: true,
+                            ..Default::default()
+                        },
+                        Item::Note(path) => self.list_preview_entry(path, row.label.clone()),
+                    };
+                    let close_label = row.label.clone();
+                    let open_reader = reader.clone();
+                    let close_reader = reader.clone();
+                    let root = vault_root.clone();
+                    okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
+                        key,
+                        label: row.label,
+                        suffix: row.suffix,
+                        dirty: row.dirty,
+                        age: reader_sidebar::age_label(row.modified, now),
+                        wrap_hover: Box::new(move |el| {
+                            reader_recent::list_hover(el, &root, entry).into_any_element()
+                        }),
+                        on_open: Rc::new(move |window, cx| {
+                            let _ = open_reader.update(cx, |this, cx| {
+                                this.open_draft_item(&open, window, cx);
+                            });
+                        }),
+                        on_close: Rc::new(move |window, cx| {
+                            let _ = close_reader.update(cx, |this, cx| {
+                                this.close_draft_item(&close_item, &close_label, window, cx);
+                            });
+                        }),
+                    }
+                })
+                .collect()
+        });
         let toggle_reader = reader;
-        okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
-            self.sidebar.open_drafts_collapsed,
+        Some(okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
             view_rows,
             Rc::new(move |cx| {
                 let _ = toggle_reader.update(cx, |this, cx| {
@@ -419,7 +419,7 @@ impl Reader {
                 });
             }),
             cx,
-        )
+        ))
     }
 }
 

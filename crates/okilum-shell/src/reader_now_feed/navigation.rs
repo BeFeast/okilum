@@ -26,6 +26,7 @@ impl Reader {
                 cx.propagate();
                 return;
             }
+            KeyOutcome::PropagateAndNotify => cx.propagate(),
             KeyOutcome::Handled => {}
             KeyOutcome::FocusField(field) => field.focus(window, cx),
             KeyOutcome::ActivateItem(open) => self.activate_feed_item(&open, window, cx),

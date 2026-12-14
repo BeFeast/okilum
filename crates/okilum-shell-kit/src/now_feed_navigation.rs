@@ -55,8 +55,10 @@ pub enum Key {
 
 /// Effect of handling a navigation key in [`Navigation::handle_key`].
 pub enum KeyOutcome {
-    /// No stops or unfocused tab: propagate the key event.
+    /// No stops or unfocused tab: propagate the key event without notifying.
     Propagate,
+    /// Tab on a selected row without a focus field: propagate the key event and notify.
+    PropagateAndNotify,
     /// Selection changed (or key consumed with no side effect).
     Handled,
     /// Focus an inline input field belonging to the selected row.
@@ -136,7 +138,7 @@ impl Navigation {
                 if let Some(field) = self.stops[index].field.clone() {
                     KeyOutcome::FocusField(field)
                 } else {
-                    KeyOutcome::Propagate
+                    KeyOutcome::PropagateAndNotify
                 }
             }
             (Key::Enter, Action::Item { open, .. }) => KeyOutcome::ActivateItem(open.clone()),
