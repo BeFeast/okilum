@@ -89,9 +89,8 @@ impl log::Log for PlatformLogger {
 }
 
 impl Trace {
-    /// Test seam: the app crate's tests start a trace without its version
-    /// report, so the process start line carries only the OS.
-    #[cfg(feature = "test-support")]
+    /// Test seam: start a trace with only the OS in the process start line.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(state: Option<PathBuf>, root: Option<PathBuf>) -> Self {
         Self::new_at(
             state,
