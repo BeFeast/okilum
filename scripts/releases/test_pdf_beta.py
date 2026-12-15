@@ -297,8 +297,8 @@ def artifact_zip(name, data):
 
 class StageBeta(unittest.TestCase):
     def run_record(self, **overrides):
-        return {'id': 9, 'run_number': BUILD, 'run_attempt': 1, 'path': m.WORKFLOW,
-                'head_branch': 'main', 'head_sha': SOURCE, 'event': 'push',
+        return {'id': 9, 'run_number': BUILD, 'run_attempt': 1, 'path': m.BETA_WORKFLOW,
+                'head_branch': 'okilum-pdf-beta/' + SOURCE, 'head_sha': SOURCE, 'event': 'push',
                 'status': 'completed', 'conclusion': 'success'} | overrides
 
     def api(self, runs, artifacts):
@@ -328,10 +328,15 @@ class StageBeta(unittest.TestCase):
                 'macos-unsigned': (m.MAC_ZIP, b'PK mac'),
                 'windows-unsigned': (m.WIN_SETUP, b'MZ setup')}
 
-    def test_stages_exact_main_push_artifacts_into_publishable_layout(self):
+    def test_stages_exact_source_producer_into_publishable_layout(self):
         blobs, records = self.artifacts(self.payloads())
-        decoy = self.run_record(id=10, head_branch='agent-checks-fast/x', run_number=BUILD + 1)
-        api = self.api([decoy, self.run_record()], records)
+        # Only the beta caller run on the source's own write-once ref is the producer: a
+        # packaging run of okilum-pdf.yml, a main push, or another source's ref are not.
+        decoys = [self.run_record(id=10, path=m.WORKFLOW, head_branch='agent-checks-fast/x'),
+                  self.run_record(id=11, path=m.WORKFLOW, head_branch='main'),
+                  self.run_record(id=12, head_branch='main'),
+                  self.run_record(id=13, head_branch='okilum-pdf-beta/' + OTHER)]
+        api = self.api([*decoys, self.run_record()], records)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             m.stage_beta(SOURCE, root, 0, api=api, fetch=lambda token, ident: blobs[ident])
@@ -361,6 +366,52 @@ class StageBeta(unittest.TestCase):
             m.stage_beta(SOURCE, Path(tmp), 0, api=self.api([self.run_record()], records[:-1]), fetch=fetch)
         with self.assertRaisesRegex(ValueError, 'SHA'):
             m.stage_beta('main', Path(self.id()), 0, api=self.api([], []), fetch=fetch)
+
+
+class DispatchBeta(unittest.TestCase):
+    def client(self, refs):
+        class Api:
+            token = 'token'
+
+            def __init__(self):
+                self.calls = []
+
+            def request(self, path, method='GET', body=None):
+                self.calls.append((path, method, body))
+                return refs if path.startswith('git/matching-refs/') else {}
+        return Api()
+
+    def test_creates_write_once_ref_after_mirror_has_source(self):
+        api, mirrored = self.client([]), []
+        m.dispatch_beta(SOURCE, api, mirror=lambda client, source: mirrored.append((client, source)))
+        self.assertEqual(mirrored, [(api, SOURCE)])
+        self.assertEqual(api.calls[0], ('git/matching-refs/heads/okilum-pdf-beta/' + SOURCE, 'GET', None))
+        self.assertEqual(api.calls[-1], ('git/refs', 'POST',
+                                         {'ref': 'refs/heads/okilum-pdf-beta/' + SOURCE, 'sha': SOURCE}))
+
+    def test_prefix_matches_of_other_refs_are_ignored(self):
+        api = self.client([{'ref': 'refs/heads/okilum-pdf-beta/' + SOURCE + '-old', 'object': {'sha': OTHER}}])
+        m.dispatch_beta(SOURCE, api, mirror=lambda client, source: None)
+        self.assertEqual(api.calls[-1][1], 'POST')
+
+    def test_existing_ref_is_reused_never_moved(self):
+        ref = {'ref': 'refs/heads/okilum-pdf-beta/' + SOURCE, 'object': {'sha': SOURCE}}
+        api = self.client([ref])
+        m.dispatch_beta(SOURCE, api, mirror=lambda client, source: self.fail('no mirror wait'))
+        self.assertEqual([c[1] for c in api.calls], ['GET'])
+        moved = self.client([dict(ref, object={'sha': OTHER})])
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            m.dispatch_beta(SOURCE, moved, mirror=lambda client, source: None)
+        self.assertEqual([c[1] for c in moved.calls], ['GET'])
+
+    def test_invalid_source_never_reaches_github(self):
+        for source in ('main', 'A' * 40, 'a' * 39, '../' + 'a' * 37):
+            with self.subTest(source), self.assertRaisesRegex(ValueError, 'SHA'):
+                m.dispatch_beta(source, self.client([]), mirror=lambda client, s: None)
+
+    def test_ref_name_is_the_one_the_producer_runs_on(self):
+        workflow = Path(__file__).resolve().parents[2] / m.BETA_WORKFLOW
+        self.assertIn(f"branches: ['{m.BETA_BRANCH}**']", workflow.read_text())
 
 
 class ConditionalR2Wire(unittest.TestCase):

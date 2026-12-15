@@ -15,6 +15,9 @@ import zipfile
 SCRIPTS = Path(__file__).resolve().parents[1]
 VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
 WORKFLOW = '.github/workflows/okilum-pdf.yml'
+# The beta producer calls WORKFLOW from a write-once okilum-pdf-beta/<source> ref.
+BETA_WORKFLOW = '.github/workflows/okilum-pdf-beta.yml'
+BETA_BRANCH = 'okilum-pdf-beta/'
 APPIMAGE = 'Okilum-PDF-x86_64.AppImage'
 MAC_ZIP = 'Okilum-PDF-macos-arm64.zip'
 WINDOWS_ID = 'BeFeast.OkilumPdf'
@@ -51,7 +54,7 @@ def github():
     return transport.GitHub(), download
 
 
-def producer(api, source, branch, wait_seconds):
+def producer(api, source, branch, wait_seconds, workflow=WORKFLOW):
     """The one completed push run of the hosted workflow for exactly this source and ref."""
     if not re.fullmatch('[0-9a-f]{40}', source):
         raise ValueError('Expected full source commit SHA')
@@ -60,7 +63,7 @@ def producer(api, source, branch, wait_seconds):
         result = api.request(f'actions/runs?head_sha={source}&event=push&per_page=100')
         matches = [
             run for run in result['workflow_runs']
-            if run['path'] == WORKFLOW and run['head_branch'] == branch
+            if run['path'] == workflow and run['head_branch'] == branch
             and run['head_sha'] == source and run['event'] == 'push'
         ]
         if len(matches) > 1:
@@ -100,13 +103,40 @@ def stage(tag, source, directory, wait_seconds):
     print(f"Staged signed macOS and tested hosted packages from GitHub run {run['id']}")
 
 
+def dispatch_beta(source, api=None, mirror=None):
+    """Start the exact-source beta producer by creating its write-once GitHub ref.
+
+    A main push trigger on GitHub would build only the tip when the mirror pushes
+    several merges at once. The ref keeps the producer's head_sha equal to this
+    source; an existing ref is reused and never moved.
+    """
+    if not re.fullmatch('[0-9a-f]{40}', source):
+        raise ValueError('Expected full source commit SHA')
+    if api is None:
+        api, _ = github()
+    if mirror is None:
+        sys.path.insert(0, str(SCRIPTS / 'releases'))
+        from hourly_beta import wait_for_mirror as mirror
+    branch = BETA_BRANCH + source
+    refs = api.request('git/matching-refs/heads/' + branch)
+    exact = [ref for ref in refs if ref['ref'] == 'refs/heads/' + branch]
+    if exact:
+        if len(exact) != 1 or exact[0]['object']['sha'] != source:
+            raise ValueError('PDF beta producer ref has changed')
+        print(f'PDF beta producer ref {branch} already exists; reuse its run')
+        return
+    mirror(api, source)
+    api.request('git/refs', 'POST', {'ref': 'refs/heads/' + branch, 'sha': source})
+    print(f'Created {branch}; its push starts the PDF beta producer')
+
+
 def stage_beta(source, directory, wait_seconds, api=None, fetch=None):
-    """Receive the unsigned packages of the hosted main push run for exactly this source."""
+    """Receive the unsigned packages of the exact-source beta producer run."""
     if not re.fullmatch('[0-9a-f]{40}', source):
         raise ValueError('Expected full source commit SHA')
     if api is None:
         api, fetch = github()
-    run = producer(api, source, 'main', wait_seconds)
+    run = producer(api, source, BETA_BRANCH + source, wait_seconds, BETA_WORKFLOW)
     receive(api, fetch, run, source, BETA_KINDS, directory)
     print(f"Staged unsigned PDF beta build {run['run_number']} from GitHub run {run['id']}")
 
@@ -369,12 +399,13 @@ def publish_beta(source, root, store=None, env=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for command in ('version', 'stage', 'publish', 'stage-beta', 'publish-beta'):
+    for command in ('version', 'stage', 'publish', 'dispatch-beta', 'stage-beta', 'publish-beta'):
         command_parser = commands.add_parser(command)
         if not command.endswith('-beta'):
             command_parser.add_argument('--tag', required=True)
         if command != 'version':
             command_parser.add_argument('--source', required=True)
+        if command not in ('version', 'dispatch-beta'):
             command_parser.add_argument('--directory', type=Path, required=True)
         if command.startswith('stage'):
             command_parser.add_argument('--wait-seconds', type=int, default=4800)
@@ -383,6 +414,8 @@ def main():
         print(version(args.tag))
     elif args.command == 'stage':
         stage(args.tag, args.source, args.directory, args.wait_seconds)
+    elif args.command == 'dispatch-beta':
+        dispatch_beta(args.source)
     elif args.command == 'stage-beta':
         stage_beta(args.source, args.directory, args.wait_seconds)
     elif args.command == 'publish-beta':

@@ -30,6 +30,11 @@ class ReleasePathsTests(unittest.TestCase):
                 events = yaml.load(path.read_text(), Loader=yaml.BaseLoader)['on']
                 if path.name == 'okilum-pdf-release.yml':
                     self.assertEqual(events, {'push': {'tags': ['okilum-pdf-v*']}})
+                elif path.name == 'okilum-pdf-beta.yml':
+                    # The unsigned PDF beta (#3913) is delivery too, filtered to the PDF app.
+                    self.assertEqual(set(events), {'push'})
+                    self.assertEqual(set(events['push']), {'branches', 'paths'})
+                    self.assertEqual(events['push']['branches'], ['main'])
                 else:
                     self.assertNotIn('push', events)
         for name in ('fast.yml', 'feedback-ci.yml'):

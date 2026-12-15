@@ -1,0 +1,79 @@
+# Unsigned okilum-pdf beta on each main push that touches the PDF app (#3913).
+# The exact pushed commit is built on GitHub from a write-once
+# okilum-pdf-beta/<source> ref, received by digest, and published under
+# updates.befeast.com/okilum-pdf/beta/ (docs/pdf-app-packaging.md). Signed
+# stable feeds are never written here.
+name: okilum-pdf-beta
+on:
+  push:
+    branches: [main]
+    # Same filter as the hosted packaging matrix (.github/workflows/okilum-pdf.yml).
+    paths:
+      - '.github/workflows/okilum-pdf.yml'
+      - '.github/workflows/okilum-pdf-beta.yml'
+      - '.forgejo/workflows/okilum-pdf-release.yml'
+      - '.forgejo/workflows/okilum-pdf-beta.yml'
+      - 'scripts/pdf-app/**'
+      - 'scripts/arch/PKGBUILD.pdf'
+      - 'scripts/arch/build.sh'
+      - 'scripts/appimage/build.sh'
+      - 'scripts/pdfium-setup.py'
+      - 'scripts/windows/pack.sh'
+      - 'crates/okilum-pdf*/**'
+concurrency:
+  # One beta at a time, oldest push first; nothing cancels a running beta. Builds
+  # therefore reach the feed in order, and the conditional manifest write still
+  # refuses any rollback.
+  group: okilum-pdf-beta
+  cancel-in-progress: false
+jobs:
+  stage:
+    runs-on: bridge
+    timeout-minutes: 100
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a first-parent main source
+        run: |
+          git fetch --no-tags origin main
+          git rev-list --first-parent origin/main | grep -qx "$GITHUB_SHA"
+      - name: Start the exact-source hosted producer
+        env:
+          MIRROR_TOKEN: ${{ secrets.OKILUM_GITHUB_MIRROR }}
+          OKILUM_GITHUB_APP_ID: ${{ secrets.OKILUM_GITHUB_APP_ID }}
+          OKILUM_GITHUB_APP_INSTALLATION_ID: ${{ secrets.OKILUM_GITHUB_APP_INSTALLATION_ID }}
+          OKILUM_GITHUB_APP_KEY: ${{ secrets.OKILUM_GITHUB_APP_KEY }}
+        run: python3 scripts/pdf-app/pdf-release.py dispatch-beta --source "$GITHUB_SHA"
+      - name: Receive the unsigned packages by exact source and digest
+        env:
+          MIRROR_TOKEN: ${{ secrets.OKILUM_GITHUB_MIRROR }}
+          OKILUM_GITHUB_APP_ID: ${{ secrets.OKILUM_GITHUB_APP_ID }}
+          OKILUM_GITHUB_APP_INSTALLATION_ID: ${{ secrets.OKILUM_GITHUB_APP_INSTALLATION_ID }}
+          OKILUM_GITHUB_APP_KEY: ${{ secrets.OKILUM_GITHUB_APP_KEY }}
+        run: python3 scripts/pdf-app/pdf-release.py stage-beta --source "$GITHUB_SHA" --directory dist/pdf-beta
+      - uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: okilum-pdf-beta
+          path: dist/pdf-beta/
+          if-no-files-found: error
+          retention-days: 3
+  publish:
+    needs: stage
+    runs-on: publish
+    timeout-minutes: 15
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          name: okilum-pdf-beta
+          path: dist/pdf-beta
+      - name: Publish the unsigned beta
+        env:
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 scripts/pdf-app/pdf-release.py publish-beta --source "$GITHUB_SHA" --directory dist/pdf-beta
