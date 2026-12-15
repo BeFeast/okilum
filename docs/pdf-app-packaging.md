@@ -53,9 +53,14 @@ for that exact `main` push. It writes under
 
 - `builds/<build>/` holds the AppImage, Arch package, unsigned macOS ZIP,
   unsigned Windows `Setup.exe`, `SHA256SUMS` and `NOTES.md`. These objects
-  are write-once; a resumed run must find identical bytes.
+  are created with `If-None-Match: *`. A run that loses the create, whether it
+  is a resumed run or a concurrent one, must find identical bytes.
 - `beta.json` is written last, with `channel: beta`, `signed: false`, version
-  `0.0.<build>`, build, source, and each asset's URL, SHA-256 and size.
+  `0.0.<build>`, build, source, and each asset's URL, SHA-256 and size. The
+  write is conditional on the ETag read before the guard (`If-Match`, or
+  `If-None-Match: *` for the first beta). If another publisher moved it first,
+  the write gets 412, the guard runs again on the new manifest, and the write
+  is retried at most five times.
 
 The build is the hosted run number, the same number the package version
 carries. A build lower than the live `beta.json`, or the same build from

@@ -29,6 +29,7 @@ BETA_PREFIX = 'okilum-pdf/beta'
 BETA_MANIFEST = f'{BETA_PREFIX}/beta.json'
 BETA_KINDS = ('appimage', 'arch', 'macos-unsigned', 'windows-unsigned')
 IMMUTABLE = 'public, max-age=31536000, immutable'
+BETA_CAS_ATTEMPTS = 5
 
 
 def version(tag):
@@ -207,12 +208,67 @@ def publish(tag, source, root):
 
 
 def put_once(store, key, data, content_type='application/octet-stream'):
-    """Write an immutable object once; a resumed run must find identical bytes."""
+    """Create an immutable object atomically (If-None-Match: *); a loser must find identical bytes."""
+    if store.call('PUT', key, data, content_type, IMMUTABLE, create_only=True) is not None:
+        return
     existing = store.call('GET', key)
-    if existing is None:
-        store.put(key, data, content_type, IMMUTABLE)
-    elif sha256(existing).hexdigest() != sha256(data).hexdigest():
+    if existing is None or sha256(existing).hexdigest() != sha256(data).hexdigest():
         raise ValueError(f'Previously staged PDF artifact has different bytes: {key}')
+
+
+def conditional_store():
+    """The release R2 client plus ETag reads and If-Match writes for the beta manifest."""
+    sys.path.insert(0, str(SCRIPTS / 'updater'))
+    import datetime
+    import hmac
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    import release
+
+    class ConditionalR2(release.R2):
+        def request(self, method, key, data=b'', headers=None):
+            """(status, body, etag); 404 and 412 are results, other errors fail."""
+            url = f'{self.endpoint}/{release.BUCKET}/{urllib.parse.quote(key)}'
+            now = datetime.datetime.now(datetime.timezone.utc)
+            stamp, day = now.strftime('%Y%m%dT%H%M%SZ'), now.strftime('%Y%m%d')
+            signed = {'host': urllib.parse.urlparse(url).netloc, 'x-amz-date': stamp,
+                      'x-amz-content-sha256': sha256(data).hexdigest(),
+                      **{k.lower(): v for k, v in (headers or {}).items()}}
+            names = ';'.join(sorted(signed))
+            canonical = '\n'.join([method, urllib.parse.urlparse(url).path, '',
+                                   *(f'{k}:{signed[k]}' for k in sorted(signed)), '', names,
+                                   signed['x-amz-content-sha256']])
+            scope = f'{day}/auto/s3/aws4_request'
+            to_sign = '\n'.join(['AWS4-HMAC-SHA256', stamp, scope, sha256(canonical.encode()).hexdigest()])
+            signing = f'AWS4{self.secret}'.encode()
+            for part in (day, 'auto', 's3', 'aws4_request'):
+                signing = hmac.new(signing, part.encode(), 'sha256').digest()
+            signed['authorization'] = (
+                f'AWS4-HMAC-SHA256 Credential={self.key}/{scope}, SignedHeaders={names}, '
+                f"Signature={hmac.new(signing, to_sign.encode(), 'sha256').hexdigest()}")
+            del signed['host']
+            request = urllib.request.Request(url, data=data or None, method=method, headers=signed)
+            try:
+                with urllib.request.urlopen(request, timeout=300) as response:
+                    return response.status, response.read(), response.headers.get('ETag')
+            except urllib.error.HTTPError as error:
+                if error.code in (404, 412):
+                    return error.code, None, None
+                raise RuntimeError(f'R2 {method} {key}: {error.code} {error.read()[:500]!r}') from None
+
+        def read(self, key):
+            status, body, etag = self.request('GET', key)
+            return (None, None) if status == 404 else (body, etag)
+
+        def replace(self, key, data, content_type, cache, etag):
+            """Write only if the object still has `etag` (None: only if it is still absent)."""
+            condition = {'If-Match': etag} if etag else {'If-None-Match': '*'}
+            status, _, _ = self.request('PUT', key, data, {
+                'content-type': content_type, 'cache-control': cache, **condition})
+            return status != 412
+
+    return ConditionalR2()
 
 
 def beta_release(root, source):
@@ -285,12 +341,10 @@ def publish_beta(source, root, store=None, env=None):
         raise ValueError('PDF beta publication requires the exact main push')
     release = beta_release(root, source)
     if store is None:
-        sys.path.insert(0, str(SCRIPTS / 'updater'))
-        from release import R2
-        store = R2()
+        store = conditional_store()
     build = release['build']
-    previous = json.loads(store.call('GET', BETA_MANIFEST) or b'null')
-    if beta_decision(previous, source, build) == 'done':
+    body, etag = store.read(BETA_MANIFEST)
+    if beta_decision(json.loads(body or b'null'), source, build) == 'done':
         print(f'PDF beta build {build} already published')
         return
     prefix = f'{BETA_PREFIX}/builds/{build}'
@@ -298,9 +352,18 @@ def publish_beta(source, root, store=None, env=None):
         put_once(store, f'{prefix}/{name}', data)
     put_once(store, f'{prefix}/SHA256SUMS', release['sha256sums'], 'text/plain; charset=utf-8')
     put_once(store, f'{prefix}/NOTES.md', release['notes'], 'text/markdown; charset=utf-8')
-    store.put(BETA_MANIFEST, json.dumps(release['manifest'], indent=2).encode(),
-              'application/json', 'no-cache')
-    print(f'Published unsigned PDF beta build {build} ({source})')
+    manifest = json.dumps(release['manifest'], indent=2).encode()
+    # Compare-and-swap on the manifest read above: a concurrent publisher that moved it
+    # first makes this write fail with 412, and the guard is re-evaluated on its result.
+    for _ in range(BETA_CAS_ATTEMPTS):
+        if store.replace(BETA_MANIFEST, manifest, 'application/json', 'no-cache', etag):
+            print(f'Published unsigned PDF beta build {build} ({source})')
+            return
+        body, etag = store.read(BETA_MANIFEST)
+        if beta_decision(json.loads(body or b'null'), source, build) == 'done':
+            print(f'PDF beta build {build} was published concurrently')
+            return
+    raise RuntimeError('PDF beta manifest kept changing; not published')
 
 
 def main():

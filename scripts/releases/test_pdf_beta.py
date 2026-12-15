@@ -38,17 +38,55 @@ def staged(root, build=BUILD):
 
 
 class Store:
-    def __init__(self, objects=None):
+    """Fake R2 with real conditional semantics; `race` runs once before the first write of a key."""
+
+    def __init__(self, objects=None, race=None):
         self.objects = dict(objects or {})
+        self.versions = {key: 1 for key in self.objects}
         self.writes = []
+        self.race = dict(race or {})
 
-    def call(self, method, key):
-        assert method == 'GET'
-        return self.objects.get(key)
+    def _interfere(self, key):
+        hook = self.race.pop(key, None)
+        if hook:
+            hook(self)
 
-    def put(self, key, data, content_type, cache=None):
+    def _store(self, key, data, cache):
         self.writes.append((key, cache))
         self.objects[key] = data
+        self.versions[key] = self.versions.get(key, 0) + 1
+
+    def etag(self, key):
+        return f'"{key}#{self.versions[key]}"' if key in self.objects else None
+
+    def call(self, method, key, data=b'', content_type=None, cache=None, *, create_only=False):
+        if method == 'GET':
+            return self.objects.get(key)
+        assert method == 'PUT'
+        self._interfere(key)
+        if create_only and key in self.objects:
+            return None
+        self._store(key, data, cache)
+        return b''
+
+    def put(self, key, data, content_type, cache=None):
+        self._interfere(key)
+        self._store(key, data, cache)
+
+    def read(self, key):
+        return self.objects.get(key), self.etag(key)
+
+    def replace(self, key, data, content_type, cache, etag):
+        self._interfere(key)
+        if self.etag(key) != etag:
+            return False
+        self._store(key, data, cache)
+        return True
+
+    def other_writer(self, key, data):
+        """A concurrent publisher's write, outside this run's write log."""
+        self.objects[key] = data
+        self.versions[key] = self.versions.get(key, 0) + 1
 
 
 def manifest(build, source):
@@ -183,6 +221,61 @@ class PublishBeta(unittest.TestCase):
         m.publish_beta(SOURCE, self.root, store, env())
         self.assertEqual(json.loads(store.objects[m.BETA_MANIFEST])['build'], BUILD)
 
+    def test_concurrent_newer_manifest_is_never_rolled_back(self):
+        # Another publisher moves beta.json to a newer build after this run read it.
+        newer = manifest(BUILD + 1, OTHER)
+        store = Store({m.BETA_MANIFEST: manifest(BUILD - 1, OTHER)},
+                      race={m.BETA_MANIFEST: lambda s: s.other_writer(m.BETA_MANIFEST, newer)})
+        with self.assertRaisesRegex(ValueError, 'roll back'):
+            m.publish_beta(SOURCE, self.root, store, env())
+        self.assertEqual(store.objects[m.BETA_MANIFEST], newer)
+
+    def test_concurrent_first_manifest_is_never_overwritten_by_older(self):
+        newer = manifest(BUILD + 2, OTHER)
+        store = Store(race={m.BETA_MANIFEST: lambda s: s.other_writer(m.BETA_MANIFEST, newer)})
+        with self.assertRaisesRegex(ValueError, 'roll back'):
+            m.publish_beta(SOURCE, self.root, store, env())
+        self.assertEqual(store.objects[m.BETA_MANIFEST], newer)
+
+    def test_concurrent_same_build_other_source_is_refused(self):
+        rival = manifest(BUILD, OTHER)
+        store = Store(race={m.BETA_MANIFEST: lambda s: s.other_writer(m.BETA_MANIFEST, rival)})
+        with self.assertRaisesRegex(ValueError, 'different source'):
+            m.publish_beta(SOURCE, self.root, store, env())
+        self.assertEqual(store.objects[m.BETA_MANIFEST], rival)
+
+    def test_concurrent_older_manifest_is_retried_and_replaced(self):
+        store = Store({m.BETA_MANIFEST: manifest(BUILD - 2, OTHER)},
+                      race={m.BETA_MANIFEST: lambda s: s.other_writer(
+                          m.BETA_MANIFEST, manifest(BUILD - 1, OTHER))})
+        m.publish_beta(SOURCE, self.root, store, env())
+        self.assertEqual(json.loads(store.objects[m.BETA_MANIFEST])['build'], BUILD)
+
+    def test_concurrent_identical_publish_is_done(self):
+        store = Store()
+        m.publish_beta(SOURCE, self.root, store, env())
+        same = store.objects[m.BETA_MANIFEST]
+        replay = Store({k: v for k, v in store.objects.items() if k != m.BETA_MANIFEST},
+                       race={m.BETA_MANIFEST: lambda s: s.other_writer(m.BETA_MANIFEST, same)})
+        m.publish_beta(SOURCE, self.root, replay, env())
+        self.assertEqual(replay.objects[m.BETA_MANIFEST], same)
+
+    def test_concurrent_create_of_build_file_keeps_first_bytes(self):
+        # A rival creates the object between this run's existence check and its write.
+        key = f'{m.BETA_PREFIX}/builds/{BUILD}/{m.APPIMAGE}'
+        store = Store(race={key: lambda s: s.other_writer(key, b'rival bytes')})
+        with self.assertRaisesRegex(ValueError, 'different bytes'):
+            m.publish_beta(SOURCE, self.root, store, env())
+        self.assertEqual(store.objects[key], b'rival bytes')
+        self.assertNotIn(m.BETA_MANIFEST, store.objects)
+
+    def test_concurrent_create_of_identical_build_file_is_accepted(self):
+        key = f'{m.BETA_PREFIX}/builds/{BUILD}/{m.APPIMAGE}'
+        store = Store(race={key: lambda s: s.other_writer(key, b'appimage')})
+        m.publish_beta(SOURCE, self.root, store, env())
+        self.assertNotIn(key, [k for k, _ in store.writes])
+        self.assertEqual(json.loads(store.objects[m.BETA_MANIFEST])['build'], BUILD)
+
     def test_requires_exact_main_push(self):
         for bad in (env(ref='refs/heads/feature'), env(ref='refs/tags/okilum-pdf-v1.0.0'),
                     env(event='workflow_dispatch'), env(source=OTHER)):
@@ -268,6 +361,71 @@ class StageBeta(unittest.TestCase):
             m.stage_beta(SOURCE, Path(tmp), 0, api=self.api([self.run_record()], records[:-1]), fetch=fetch)
         with self.assertRaisesRegex(ValueError, 'SHA'):
             m.stage_beta('main', Path(self.id()), 0, api=self.api([], []), fetch=fetch)
+
+
+class ConditionalR2Wire(unittest.TestCase):
+    """The real client sends If-Match/If-None-Match and maps 412 to a lost race."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        env = {'R2_ENDPOINT': 'https://r2.invalid', 'R2_ACCESS_KEY_ID': 'k', 'R2_SECRET_ACCESS_KEY': 's'}
+        self.patch_env = patch.dict('os.environ', env)
+        self.patch_env.start()
+        self.store = m.conditional_store()
+        self.sent = []
+
+    def tearDown(self):
+        self.patch_env.stop()
+
+    def opener(self, status=200, etag='"e1"', body=b'{}'):
+        import urllib.error
+        sent = self.sent
+
+        class Response:
+            def __init__(self):
+                self.status, self.headers = status, {'ETag': etag}
+
+            def read(self):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def urlopen(request, timeout):
+            sent.append(request)
+            if status >= 400:
+                raise urllib.error.HTTPError(request.full_url, status, 'x', {}, io.BytesIO(b''))
+            return Response()
+        return urlopen
+
+    def test_read_returns_etag_and_missing(self):
+        from unittest.mock import patch
+        with patch('urllib.request.urlopen', self.opener()):
+            self.assertEqual(self.store.read(m.BETA_MANIFEST), (b'{}', '"e1"'))
+        with patch('urllib.request.urlopen', self.opener(status=404)):
+            self.assertEqual(self.store.read(m.BETA_MANIFEST), (None, None))
+
+    def test_replace_is_conditional_and_signed(self):
+        from unittest.mock import patch
+        with patch('urllib.request.urlopen', self.opener()):
+            self.assertTrue(self.store.replace(m.BETA_MANIFEST, b'x', 'application/json', 'no-cache', '"e1"'))
+        headers = {k.lower(): v for k, v in self.sent[-1].header_items()}
+        self.assertEqual(headers['if-match'], '"e1"')
+        self.assertIn('if-match', headers['authorization'])
+        self.assertNotIn('if-none-match', headers)
+        with patch('urllib.request.urlopen', self.opener(status=412)):
+            self.assertFalse(self.store.replace(m.BETA_MANIFEST, b'x', 'application/json', 'no-cache', None))
+        headers = {k.lower(): v for k, v in self.sent[-1].header_items()}
+        self.assertEqual(headers['if-none-match'], '*')
+        self.assertNotIn('if-match', headers)
+
+    def test_other_errors_fail(self):
+        from unittest.mock import patch
+        with patch('urllib.request.urlopen', self.opener(status=500)), self.assertRaises(RuntimeError):
+            self.store.read(m.BETA_MANIFEST)
 
 
 if __name__ == '__main__':
