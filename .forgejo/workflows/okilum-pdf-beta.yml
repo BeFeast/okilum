@@ -64,6 +64,8 @@ jobs:
     needs: stage
     runs-on: publish
     timeout-minutes: 15
+    permissions:
+      actions: write
     steps:
       - uses: https://code.forgejo.org/actions/checkout@v4
         with:
@@ -78,3 +80,15 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 scripts/pdf-app/pdf-release.py publish-beta --source "$GITHUB_SHA" --directory dist/pdf-beta
+      - name: Refresh the GitHub rolling Beta notes with the new PDF beta
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_URL: ${{ github.server_url }}
+        run: |
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts/updater')
+          from release import Forgejo
+          Forgejo().call('POST', '/actions/workflows/releases.yml/dispatches',
+                         {'ref': 'main', 'inputs': {}})
+          PY
