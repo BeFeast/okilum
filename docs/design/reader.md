@@ -228,10 +228,17 @@ original combined titlebar and document controls:
   (`reader-layout.json`). Until R2/R3 ship useful panel content, R1 keeps the
   current defaults (both closed). From R2 the sidebar defaults to open on docked
   widths; from R3 the right panel does too.
-- **Notes auto-hide (#3789).** Right-click the Notes button and choose **Auto-hide
-  Notes**. Move to the left edge of the document area or use the Notes button or
-  shortcut to reveal the sidebar. It collapses when the pointer moves outside
-  it. The setting applies to all Reader windows and is saved across restarts.
+- **Dockable panel edge tabs and Pin / Auto-hide (#3636, #3789).** Every
+  dockable workspace panel (**Vault**, **On this page**, **Note history**,
+  **Manager** when available, and future panels registered in `DOCK_PANELS`)
+  gets its own labeled edge tab along the bottom edge dock strip, visible even
+  when collapsed. Each tab carries an independent visible **Pinned / Auto-hide**
+  control and context menu (the Notes header button keeps **Auto-hide Notes**
+  and migrates existing Notes preferences to **Vault**). Hovering or clicking a
+  tab (or hovering the window edge, or pressing the panel shortcut) reveals an
+  unpinned panel as a floating overlay; moving from the tab into the panel keeps
+  it open, and leaving collapses only unpinned panels while preserving pinned
+  siblings, resizing, focus, and independent preferences across restarts.
 
 ### Compact window (< 1000 px document area, reference 900 px)
 

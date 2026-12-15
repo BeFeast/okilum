@@ -7,6 +7,109 @@ pub enum Panel {
     Backlinks,
 }
 
+/// Which workspace edge a dockable tool panel attaches to (#3636).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DockEdge {
+    Left,
+    Right,
+}
+
+/// Stable identity of every dockable workspace tool panel (#3636).
+/// Future panels registered in `DOCK_PANELS` inherit edge tabs, independent
+/// Pin / Auto-hide controls, hover/click reveal, collapse on leave, and persistence.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPanelId {
+    Vault,
+    OnThisPage,
+    NoteHistory,
+    Manager,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockPanelSpec {
+    pub id: DockPanelId,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub edge: DockEdge,
+    pub side: Panel,
+}
+
+pub const DOCK_PANELS: &[DockPanelSpec] = &[
+    DockPanelSpec {
+        id: DockPanelId::Vault,
+        key: "vault",
+        label: "Vault",
+        icon: "icons/vault.svg",
+        edge: DockEdge::Left,
+        side: Panel::Notes,
+    },
+    DockPanelSpec {
+        id: DockPanelId::OnThisPage,
+        key: "on_this_page",
+        label: "On this page",
+        icon: "icons/list.svg",
+        edge: DockEdge::Right,
+        side: Panel::Backlinks,
+    },
+    DockPanelSpec {
+        id: DockPanelId::NoteHistory,
+        key: "note_history",
+        label: "Note history",
+        icon: "icons/clock.svg",
+        edge: DockEdge::Right,
+        side: Panel::Backlinks,
+    },
+    DockPanelSpec {
+        id: DockPanelId::Manager,
+        key: "manager",
+        label: "Manager",
+        icon: "icons/message-square.svg",
+        edge: DockEdge::Right,
+        side: Panel::Backlinks,
+    },
+];
+
+impl DockPanelId {
+    pub const fn spec(self) -> &'static DockPanelSpec {
+        match self {
+            Self::Vault => &DOCK_PANELS[0],
+            Self::OnThisPage => &DOCK_PANELS[1],
+            Self::NoteHistory => &DOCK_PANELS[2],
+            Self::Manager => &DOCK_PANELS[3],
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        self.spec().key
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.spec().label
+    }
+
+    pub const fn edge(self) -> DockEdge {
+        self.spec().edge
+    }
+
+    pub const fn side(self) -> Panel {
+        self.spec().side
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        DOCK_PANELS
+            .iter()
+            .find(|spec| spec.key == key)
+            .map(|spec| spec.id)
+    }
+}
+
 /// Wide visibility is independent; compact presentation exposes only the last
 /// requested side. Viewport changes never mutate the user's wide choices.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -14,27 +117,106 @@ pub struct Panels {
     pub notes: bool,
     pub backlinks: bool,
     pub active: Panel,
+    /// Selected right-edge tool panel when docked (`None` means `OnThisPage`).
+    #[serde(default)]
+    pub right_panel: Option<DockPanelId>,
     /// A temporary window-local view; saved preferences retain the original sides.
     #[serde(skip)]
     pub maximized_restore: Option<(bool, bool, Panel)>,
-    /// Window-local reveal. None uses regular manual panel visibility.
+    /// Window-local auto-hide flag for the left edge (synced from persisted prefs).
     #[serde(skip)]
-    pub notes_reveal: Option<bool>,
+    pub auto_hide_left: bool,
+    /// Window-local auto-hide flag for the active docked right panel.
+    #[serde(skip)]
+    pub auto_hide_right: bool,
+    /// Window-local temporary reveal of an unpinned left-edge panel.
+    #[serde(skip)]
+    pub revealed_left: Option<DockPanelId>,
+    /// Window-local temporary reveal of an unpinned right-edge panel.
+    #[serde(skip)]
+    pub revealed_right: Option<DockPanelId>,
 }
 impl Panels {
     pub fn set_notes_auto_hide(&mut self, enabled: bool) {
-        self.notes_reveal = enabled.then_some(self.notes_reveal.unwrap_or(false));
+        self.set_edge_auto_hide(DockEdge::Left, enabled);
+    }
+
+    pub fn set_edge_auto_hide(&mut self, edge: DockEdge, enabled: bool) {
+        match edge {
+            DockEdge::Left => {
+                self.auto_hide_left = enabled;
+                if !enabled {
+                    self.revealed_left = None;
+                }
+            }
+            DockEdge::Right => {
+                self.auto_hide_right = enabled;
+            }
+        }
     }
 
     pub fn reveal_notes(&mut self, reveal: bool) -> bool {
-        let Some(current) = &mut self.notes_reveal else {
-            return false;
-        };
-        if *current == reveal || (reveal && self.maximized_restore.is_some()) {
+        if !self.auto_hide_left {
             return false;
         }
-        *current = reveal;
+        if reveal {
+            self.reveal_panel(DockPanelId::Vault)
+        } else {
+            self.collapse_edge_reveal(DockEdge::Left)
+        }
+    }
+
+    pub fn reveal_panel(&mut self, panel: DockPanelId) -> bool {
+        if self.maximized_restore.is_some() {
+            return false;
+        }
+        let slot = match panel.edge() {
+            DockEdge::Left => &mut self.revealed_left,
+            DockEdge::Right => &mut self.revealed_right,
+        };
+        if *slot == Some(panel) {
+            return false;
+        }
+        *slot = Some(panel);
         true
+    }
+
+    pub fn collapse_edge_reveal(&mut self, edge: DockEdge) -> bool {
+        let slot = match edge {
+            DockEdge::Left => &mut self.revealed_left,
+            DockEdge::Right => &mut self.revealed_right,
+        };
+        slot.take().is_some()
+    }
+
+    pub fn revealed(&self, edge: DockEdge) -> Option<DockPanelId> {
+        match edge {
+            DockEdge::Left => self.revealed_left,
+            DockEdge::Right => self.revealed_right,
+        }
+    }
+
+    pub fn has_any_reveal(&self) -> bool {
+        self.revealed_left.is_some() || self.revealed_right.is_some()
+    }
+
+    pub fn is_floating(&self, panel: Panel, available: f32) -> bool {
+        overlay(available)
+            || match panel {
+                Panel::Notes => self.revealed_left.is_some(),
+                Panel::Backlinks => self.revealed_right.is_some(),
+                Panel::Closed => false,
+            }
+    }
+
+    pub fn selected_right_panel(&self, manager_available: bool) -> DockPanelId {
+        if manager_available {
+            return DockPanelId::Manager;
+        }
+        match self.right_panel {
+            Some(DockPanelId::NoteHistory) => DockPanelId::NoteHistory,
+            _ => DockPanelId::OnThisPage,
+        }
     }
 
     pub fn maximized(&self) -> bool {
@@ -46,7 +228,8 @@ impl Panels {
             return;
         }
         self.maximized_restore = Some((self.notes, self.backlinks, self.active));
-        self.reveal_notes(false);
+        self.revealed_left = None;
+        self.revealed_right = None;
         self.notes = false;
         self.backlinks = false;
         self.active = Panel::Closed;
@@ -65,7 +248,10 @@ impl Panels {
     pub fn preferences(&self) -> Self {
         let mut saved = self.clone();
         saved.restore_maximized();
-        saved.notes_reveal = None;
+        saved.auto_hide_left = false;
+        saved.auto_hide_right = false;
+        saved.revealed_left = None;
+        saved.revealed_right = None;
         saved
     }
 
@@ -73,7 +259,8 @@ impl Panels {
     /// Keep the wide choices; only explicit opens activate a compact overlay.
     pub fn viewport_changed(&mut self, previous: f32, current: f32) {
         if !overlay(previous) && overlay(current) {
-            self.reveal_notes(false);
+            self.revealed_left = None;
+            self.revealed_right = None;
             self.active = Panel::Closed;
             if let Some((_, _, active)) = &mut self.maximized_restore {
                 *active = Panel::Closed;
@@ -82,38 +269,63 @@ impl Panels {
     }
 
     pub fn visible(&self, panel: Panel, available: f32) -> bool {
-        if let (Panel::Notes, Some(reveal)) = (panel, self.notes_reveal) {
-            return reveal;
-        }
-        let enabled = match panel {
-            Panel::Notes => self.notes,
-            Panel::Backlinks => self.backlinks,
+        match panel {
+            Panel::Notes => {
+                if self.revealed_left.is_some() {
+                    return self.maximized_restore.is_none();
+                }
+                if self.auto_hide_left {
+                    return false;
+                }
+                self.notes
+                    && (!overlay(available)
+                        || (self.revealed_right.is_none() && self.active == Panel::Notes))
+            }
+            Panel::Backlinks => {
+                if self.revealed_right.is_some() {
+                    return self.maximized_restore.is_none();
+                }
+                if self.auto_hide_right {
+                    return false;
+                }
+                self.backlinks
+                    && (!overlay(available)
+                        || (self.revealed_left.is_none() && self.active == Panel::Backlinks))
+            }
             Panel::Closed => false,
-        };
-        enabled
-            && (!overlay(available) || (self.notes_reveal != Some(true) && self.active == panel))
+        }
     }
 
     pub fn open_from_toggle(&mut self, panel: Panel) {
-        if panel == Panel::Notes && self.notes_reveal.is_some() {
-            self.restore_maximized();
-            self.reveal_notes(true);
-        } else {
-            self.open(panel);
+        match panel {
+            Panel::Notes if self.auto_hide_left => {
+                self.restore_maximized();
+                self.reveal_panel(DockPanelId::Vault);
+            }
+            Panel::Backlinks if self.auto_hide_right => {
+                self.restore_maximized();
+                let target = self.right_panel.unwrap_or(DockPanelId::OnThisPage);
+                self.reveal_panel(target);
+            }
+            _ => self.open(panel),
         }
     }
 
     pub fn close_from_ui(&mut self, panel: Panel) {
-        if panel == Panel::Notes && self.notes_reveal.is_some() {
-            self.reveal_notes(false);
-        } else {
-            self.close(panel);
+        match panel {
+            Panel::Notes if self.revealed_left.is_some() || self.auto_hide_left => {
+                self.collapse_edge_reveal(DockEdge::Left);
+            }
+            Panel::Backlinks if self.revealed_right.is_some() || self.auto_hide_right => {
+                self.collapse_edge_reveal(DockEdge::Right);
+            }
+            _ => self.close(panel),
         }
     }
 
     pub fn dismiss_notes_overlay(&mut self) {
-        if self.notes_reveal.is_some() {
-            self.reveal_notes(false);
+        if self.revealed_left.is_some() || self.auto_hide_left {
+            self.collapse_edge_reveal(DockEdge::Left);
         } else {
             self.active = Panel::Closed;
         }
@@ -127,7 +339,7 @@ impl Panels {
         match panel {
             Panel::Notes => self.notes = true,
             Panel::Backlinks => {
-                self.reveal_notes(false);
+                self.revealed_left = None;
                 self.backlinks = true;
             }
             Panel::Closed => return,
@@ -149,8 +361,10 @@ impl Panels {
         }
     }
     pub fn dismiss_target(&self, available: f32) -> Panel {
-        if self.notes_reveal == Some(true) {
+        if self.revealed_left.is_some() {
             Panel::Notes
+        } else if self.revealed_right.is_some() {
+            Panel::Backlinks
         } else if self.visible(self.active, available) {
             self.active
         } else if self.visible(Panel::Notes, available) {
@@ -160,6 +374,17 @@ impl Panels {
         } else {
             Panel::Closed
         }
+    }
+    /// Document margins consumed by docked (pinned, non-floating) panels only.
+    pub fn docked_widths(&self, preferred: &Widths, available: f32) -> Widths {
+        let mut widths = self.widths(preferred, available);
+        if self.is_floating(Panel::Notes, available) {
+            widths.notes = 0.;
+        }
+        if self.is_floating(Panel::Backlinks, available) {
+            widths.backlinks = 0.;
+        }
+        widths
     }
     pub fn widths(&self, preferred: &Widths, available: f32) -> Widths {
         let mut result = Widths {
@@ -541,5 +766,52 @@ mod ui_zoom_layout_tests {
         assert!(panels.visible(Panel::Backlinks, compact));
         assert!(panels.visible(Panel::Notes, 1440.));
         assert!(panels.visible(Panel::Backlinks, 1440.));
+    }
+
+    #[test]
+    fn dock_panel_mixed_pin_and_auto_hide_states_are_independent() {
+        let mut panels = Panels {
+            notes: true,
+            backlinks: true,
+            active: Panel::Notes,
+            ..Default::default()
+        };
+        let preferred = Widths::default();
+        // Vault auto-hide, On this page pinned.
+        panels.set_edge_auto_hide(DockEdge::Left, true);
+        panels.set_edge_auto_hide(DockEdge::Right, false);
+        assert!(!panels.visible(Panel::Notes, 1366.));
+        assert!(panels.visible(Panel::Backlinks, 1366.));
+        let docked = panels.docked_widths(&preferred, 1366.);
+        assert_eq!(docked.notes, 0.);
+        assert_eq!(docked.backlinks, DEFAULT_PANEL_WIDTH);
+
+        // Revealing Vault floats on the left without disturbing pinned right panel.
+        assert!(panels.reveal_panel(DockPanelId::Vault));
+        assert!(panels.visible(Panel::Notes, 1366.));
+        assert!(panels.is_floating(Panel::Notes, 1366.));
+        assert!(!panels.is_floating(Panel::Backlinks, 1366.));
+        let docked = panels.docked_widths(&preferred, 1366.);
+        assert_eq!(docked.notes, 0.);
+        assert_eq!(docked.backlinks, DEFAULT_PANEL_WIDTH);
+
+        // Collapsing left reveal keeps right pinned panel open.
+        assert!(panels.collapse_edge_reveal(DockEdge::Left));
+        assert!(!panels.visible(Panel::Notes, 1366.));
+        assert!(panels.visible(Panel::Backlinks, 1366.));
+
+        // Revealing unpinned Note history on the right floats over pinned On this page;
+        // collapsing right reveal restores pinned On this page.
+        assert!(panels.reveal_panel(DockPanelId::NoteHistory));
+        assert_eq!(
+            panels.revealed(DockEdge::Right),
+            Some(DockPanelId::NoteHistory)
+        );
+        assert!(panels.visible(Panel::Backlinks, 1366.));
+        assert!(panels.is_floating(Panel::Backlinks, 1366.));
+        assert!(panels.collapse_edge_reveal(DockEdge::Right));
+        assert_eq!(panels.revealed(DockEdge::Right), None);
+        assert!(panels.visible(Panel::Backlinks, 1366.));
+        assert!(!panels.is_floating(Panel::Backlinks, 1366.));
     }
 }

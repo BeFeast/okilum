@@ -331,9 +331,9 @@ impl RightPanelHost for Reader {
     }
 
     fn active_timeline_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.active_timeline()
-            .is_some()
-            .then(|| self.render_timeline(cx))
+        (self.visible_right_dock_panel() == reader_layout::DockPanelId::NoteHistory
+            && self.active_timeline().is_some())
+        .then(|| self.render_timeline(cx))
     }
 
     fn selected_file(&self) -> &str {

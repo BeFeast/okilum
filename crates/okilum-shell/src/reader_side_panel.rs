@@ -109,7 +109,9 @@ impl Render for SidePanel {
                 if left {
                     reader.render_sidebar(window, cx)
                 } else if let Some(outline) = file_outline.filter(|_| {
-                    reader.pane.file_preview.is_some() && reader.active_timeline().is_none()
+                    reader.pane.file_preview.is_some()
+                        && reader.visible_right_dock_panel()
+                            != reader_layout::DockPanelId::NoteHistory
                 }) {
                     reader_right_panel::render_file(reader, outline, cx)
                 } else {

@@ -235,6 +235,7 @@ impl Reader {
                 notes_tooltip: reader_shortcuts::hint("Notes", &ToggleNotes, cx),
                 backlinks_open,
                 backlinks_tooltip: reader_shortcuts::hint("On this page", &ToggleBacklinks, cx),
+                right_panel: self.visible_right_dock_panel(),
                 show_archive_badge: !self.single_file && self.archive_state.is_archive(),
                 archive_badge_label: reader_archive_vault::READ_ONLY_ARCHIVE_LABEL,
                 show_open_folder_as_vault: show_single_switch && quick_viewer_vault.is_none(),
@@ -406,6 +407,54 @@ impl Reader {
             .as_ref()
             .map(|project| okilum_shell_kit::project_avatar::project_avatar(project, 16., cx));
         okilum_shell_kit::reader_window_chrome::render_panel_header(title, avatar, cx)
+    }
+
+    fn render_dock_strip(&self, available: f32, cx: &mut Context<Self>) -> AnyElement {
+        let items = self
+            .available_dock_panels()
+            .into_iter()
+            .map(|id| {
+                let tooltip = match id {
+                    reader_layout::DockPanelId::Vault => {
+                        reader_shortcuts::hint("Vault", &ToggleNotes, cx)
+                    }
+                    reader_layout::DockPanelId::OnThisPage => {
+                        reader_shortcuts::hint("On this page", &ToggleBacklinks, cx)
+                    }
+                    reader_layout::DockPanelId::NoteHistory => {
+                        reader_shortcuts::hint("Note history", &NoteSourceHistory, cx)
+                    }
+                    reader_layout::DockPanelId::Manager => {
+                        reader_shortcuts::hint("Manager", &ToggleBacklinks, cx)
+                    }
+                };
+                okilum_shell_kit::reader_chrome::DockTabItem {
+                    id,
+                    open: self.dock_panel_is_open(id, available),
+                    auto_hide: reader_ui_state::panel_auto_hide(id, cx),
+                    tooltip,
+                }
+            })
+            .collect();
+        let click_reader = cx.entity().downgrade();
+        let pin_reader = cx.entity().downgrade();
+        okilum_shell_kit::reader_chrome::render_dock_strip(
+            items,
+            self.dock_tab_bounds.clone(),
+            okilum_shell_kit::reader_chrome::DockStripCallbacks {
+                on_click_tab: Rc::new(move |panel, window, cx| {
+                    let _ = click_reader.update(cx, |this, cx| {
+                        this.click_dock_tab(panel, window, cx);
+                    });
+                }),
+                on_toggle_auto_hide: Rc::new(move |panel, window, cx| {
+                    let _ = pin_reader.update(cx, |this, cx| {
+                        this.toggle_dock_panel_auto_hide(panel, window, cx);
+                    });
+                }),
+            },
+            cx,
+        )
     }
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -816,9 +865,7 @@ impl Render for Reader {
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);
         self.restore_ui_split(window, cx);
-        self.panels.set_notes_auto_hide(
-            self.project_navigation.active.is_none() && reader_ui_state::notes_auto_hide(cx),
-        );
+        self.sync_dock_panel_auto_hide(window, cx);
         if restore_tree_focus
             && self.project_navigation.active.is_none()
             && self.panels.visible(
@@ -1013,7 +1060,13 @@ impl Reader {
             panel_widths,
         } = frame;
         let bounds_view = cx.entity().downgrade();
-        let main = self.render_document_column(center, overlay, &panel_widths, cx);
+        let dock_tab_bounds = self.dock_tab_bounds.clone();
+        let right_auto_hide_panel = {
+            let selected = self.selected_right_dock_panel();
+            reader_ui_state::panel_auto_hide(selected, cx).then_some(selected)
+        };
+        let docked_widths = workspace_panels.docked_widths(&self.panel_widths, available);
+        let main = self.render_document_column(center, overlay, &docked_widths, cx);
         let mut panel_bodies =
             [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks].map(|panel| {
                 workspace_panels.visible(panel, available).then(|| {
@@ -1036,10 +1089,11 @@ impl Reader {
             .map(|panel| {
                 let left = panel == reader_layout::Panel::Notes;
                 let resize_view = cx.entity().downgrade();
-                let contextual_header =
-                    self.project_navigation.active.is_some() || self.active_timeline().is_some();
+                let contextual_header = self.project_navigation.active.is_some()
+                    || self.visible_right_dock_panel() == reader_layout::DockPanelId::NoteHistory;
                 let header = (left || (!manager_headerless && contextual_header))
                     .then(|| self.render_panel_header(panel, panel_widths.get(panel), window, cx));
+                let floating = workspace_panels.is_floating(panel, available);
                 v_flex()
                     .id(if left {
                         "reader-notes-panel"
@@ -1067,7 +1121,7 @@ impl Reader {
                         cx.theme().background
                     })
                     .border_color(brand::palette(cx).border_subtle)
-                    .when(overlay, |p| p.shadow_lg())
+                    .when(floating, |p| p.shadow_lg())
                     .children(header)
                     .child(
                         div()
@@ -1705,24 +1759,35 @@ impl Reader {
                                     }
                                     this.document_painted |= document_ready;
                                 });
-                                if workspace_panels.notes_reveal.is_some() {
-                                    let hover_view = view.clone();
-                                    okilum_shell_kit::reader_chrome::track_notes_pointer(
-                                        bounds,
-                                        panel_widths.notes,
-                                        window,
-                                        move |reveal, window, cx| {
-                                            let _ = hover_view.update(cx, |this, cx| {
-                                                if this.panels.reveal_notes(reveal) {
-                                                    if !reveal {
-                                                        this.focus_after_layout_change(window, cx);
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            });
-                                        },
-                                    );
-                                }
+                                let dock_config =
+                                    okilum_shell_kit::reader_chrome::DockPointerConfig {
+                                        body_bounds: bounds,
+                                        left_width: panel_widths.notes,
+                                        right_width: panel_widths.backlinks,
+                                        left_auto_hide: workspace_panels.auto_hide_left,
+                                        right_auto_hide_panel,
+                                        revealed_left: workspace_panels
+                                            .revealed(reader_layout::DockEdge::Left),
+                                        revealed_right: workspace_panels
+                                            .revealed(reader_layout::DockEdge::Right),
+                                        tab_bounds: dock_tab_bounds.clone(),
+                                    };
+                                let reveal_view = view.clone();
+                                let collapse_view = view.clone();
+                                okilum_shell_kit::reader_chrome::track_dock_pointer(
+                                    dock_config,
+                                    window,
+                                    move |panel, window, cx| {
+                                        let _ = reveal_view.update(cx, |this, cx| {
+                                            this.hover_reveal_dock_panel(panel, window, cx);
+                                        });
+                                    },
+                                    move |edge, window, cx| {
+                                        let _ = collapse_view.update(cx, |this, cx| {
+                                            this.collapse_dock_reveal(edge, window, cx);
+                                        });
+                                    },
+                                );
                                 let drag_view = view.clone();
                                 window.on_mouse_event(
                                     move |event: &MouseMoveEvent, phase, window, cx| {
@@ -1816,6 +1881,7 @@ impl Reader {
                         .size_full(),
                     ),
             )
+            .child(self.render_dock_strip(available, cx))
             .when(self.recent_switcher.visible(), |view| {
                 view.child(self.render_recent(cx))
             })

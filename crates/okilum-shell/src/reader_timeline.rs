@@ -65,7 +65,16 @@ impl Reader {
             selection: uuid::Uuid::new_v4(),
             _subscription: None,
         });
-        self.panels.open(reader_layout::Panel::Backlinks);
+        if reader_ui_state::panel_auto_hide(reader_layout::DockPanelId::NoteHistory, cx) {
+            self.panels.restore_maximized();
+            self.panels
+                .reveal_panel(reader_layout::DockPanelId::NoteHistory);
+        } else {
+            self.panels.right_panel = Some(reader_layout::DockPanelId::NoteHistory);
+            self.panels
+                .collapse_edge_reveal(reader_layout::DockEdge::Right);
+            self.panels.open(reader_layout::Panel::Backlinks);
+        }
         self.focus_handle.focus(window, cx);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -437,6 +446,15 @@ impl Reader {
             Rc::new(move |window, cx| {
                 let _ = close_reader.update(cx, |r, cx| {
                     r.pane.timeline = None;
+                    if r.panels.right_panel == Some(reader_layout::DockPanelId::NoteHistory) {
+                        r.panels.right_panel = Some(reader_layout::DockPanelId::OnThisPage);
+                    }
+                    if r.panels.revealed(reader_layout::DockEdge::Right)
+                        == Some(reader_layout::DockPanelId::NoteHistory)
+                    {
+                        r.panels
+                            .collapse_edge_reveal(reader_layout::DockEdge::Right);
+                    }
                     r.focus_handle.focus(window, cx);
                     cx.notify();
                 });

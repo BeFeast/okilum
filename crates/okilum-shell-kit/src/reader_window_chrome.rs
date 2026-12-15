@@ -21,7 +21,10 @@ use std::rc::Rc;
 
 use crate::{
     brand,
-    reader_chrome::{header_controls, notes_menu, preserve_reader_selection, reader_icon_button},
+    reader_chrome::{
+        header_controls, notes_menu, panel_menu, preserve_reader_selection, reader_icon_button,
+    },
+    reader_layout::DockPanelId,
 };
 
 pub const READER_HEADER_HEIGHT: f32 = 46.;
@@ -408,6 +411,7 @@ pub struct HeaderRowProps {
     pub notes_tooltip: SharedString,
     pub backlinks_open: bool,
     pub backlinks_tooltip: SharedString,
+    pub right_panel: DockPanelId,
     pub show_archive_badge: bool,
     pub archive_badge_label: &'static str,
     pub quick_viewer_vault: Option<(String, String)>,
@@ -530,17 +534,22 @@ pub fn render_header_row(
                 .child(elements.everywhere)
                 .child(elements.feedback)
                 .child(elements.more_menu)
-                .child(preserve_reader_selection(
-                    "reader-backlinks-preserve",
-                    reader_icon_button(
-                        "reader-backlinks",
-                        IconName::PanelRight,
-                        props.backlinks_tooltip,
-                        cx,
+                .child(
+                    preserve_reader_selection(
+                        "reader-backlinks-preserve",
+                        reader_icon_button(
+                            "reader-backlinks",
+                            IconName::PanelRight,
+                            props.backlinks_tooltip,
+                            cx,
+                        )
+                        .selected(props.backlinks_open)
+                        .on_click(move |_, window, cx| on_toggle_backlinks(window, cx)),
                     )
-                    .selected(props.backlinks_open)
-                    .on_click(move |_, window, cx| on_toggle_backlinks(window, cx)),
-                )),
+                    .context_menu(move |menu, window, cx| {
+                        panel_menu(props.right_panel, menu, window, cx)
+                    }),
+                ),
         )
         .into_any_element()
 }

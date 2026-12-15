@@ -286,6 +286,8 @@ impl Reader {
         let mut panels = self.panels.clone();
         if self.project_navigation.active.is_some() {
             panels.notes = false;
+            panels.auto_hide_left = false;
+            panels.revealed_left = None;
             if panels.active == reader_layout::Panel::Notes {
                 panels.active = reader_layout::Panel::Closed;
             }

@@ -281,6 +281,9 @@ struct Saved {
     /// request.
     tree_auto_reveal: bool,
     notes_auto_hide: bool,
+    /// Per-panel auto-hide preferences keyed by `DockPanelId::key()` (#3636).
+    /// Absent means pinned (`false`); legacy `notes_auto_hide` migrates to `"vault"`.
+    panel_auto_hide: BTreeMap<String, bool>,
     /// Show scaled-down file previews in the Recent overlay (#3434); off shows a compact list.
     recent_previews: bool,
     /// Show a transient toast naming each executed keyboard shortcut (#3750); off by default.
@@ -392,6 +395,7 @@ impl Default for Saved {
             tree_note_titles: false,
             tree_auto_reveal: false,
             notes_auto_hide: false,
+            panel_auto_hide: Default::default(),
             recent_previews: true,
             shortcut_toast: false,
             draft_archive_days: Some(DEFAULT_DRAFT_ARCHIVE_DAYS),
@@ -453,6 +457,7 @@ struct Store {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     notes_auto_hide_changed: bool,
+    panel_auto_hide_changed: BTreeSet<String>,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -538,6 +543,13 @@ fn read(path: &Path) -> anyhow::Result<Saved> {
             crate::code_view::View::Formatted
         });
     }
+    // #3636: migrate legacy Notes-only auto-hide into the shared per-panel map.
+    if saved.notes_auto_hide {
+        saved
+            .panel_auto_hide
+            .entry(reader_layout::DockPanelId::Vault.key().into())
+            .or_insert(true);
+    }
     // #2572: both old panes now open the unified Vaults pane. Normalize on
     // every read so merging another process's state cannot resurrect the key.
     saved.settings_section = migrated_settings_section(&saved.settings_section).into();
@@ -613,6 +625,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         tree_note_titles_changed: false,
         tree_auto_reveal_changed: false,
         notes_auto_hide_changed: false,
+        panel_auto_hide_changed: Default::default(),
         recent_previews_changed: false,
         shortcut_toast_changed: false,
         draft_archive_days_changed: false,
@@ -909,6 +922,7 @@ struct WriteJob {
     tree_note_titles_changed: bool,
     tree_auto_reveal_changed: bool,
     notes_auto_hide_changed: bool,
+    panel_auto_hide_changed: BTreeSet<String>,
     recent_previews_changed: bool,
     shortcut_toast_changed: bool,
     draft_archive_days_changed: bool,
@@ -1054,6 +1068,13 @@ impl WriteJob {
         }
         if self.notes_auto_hide_changed {
             latest.notes_auto_hide = self.saved.notes_auto_hide;
+        }
+        for key in &self.panel_auto_hide_changed {
+            if let Some(value) = self.saved.panel_auto_hide.get(key) {
+                latest.panel_auto_hide.insert(key.clone(), *value);
+            } else {
+                latest.panel_auto_hide.remove(key);
+            }
         }
         if self.shortcut_toast_changed {
             latest.shortcut_toast = self.saved.shortcut_toast;
@@ -1251,6 +1272,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.tree_note_titles_changed
             && !state.tree_auto_reveal_changed
             && !state.notes_auto_hide_changed
+            && state.panel_auto_hide_changed.is_empty()
             && !state.recent_previews_changed
             && !state.shortcut_toast_changed
             && !state.draft_archive_days_changed
@@ -1306,6 +1328,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         tree_note_titles_changed: state.tree_note_titles_changed,
         tree_auto_reveal_changed: state.tree_auto_reveal_changed,
         notes_auto_hide_changed: state.notes_auto_hide_changed,
+        panel_auto_hide_changed: state.panel_auto_hide_changed.clone(),
         recent_previews_changed: state.recent_previews_changed,
         shortcut_toast_changed: state.shortcut_toast_changed,
         draft_archive_days_changed: state.draft_archive_days_changed,
@@ -1644,20 +1667,41 @@ pub fn set_tree_auto_reveal(value: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub fn notes_auto_hide(cx: &App) -> bool {
-    cx.try_global::<Store>()
-        .is_some_and(|state| state.saved.notes_auto_hide)
+pub fn panel_auto_hide(panel: reader_layout::DockPanelId, cx: &App) -> bool {
+    cx.try_global::<Store>().is_some_and(|state| {
+        state
+            .saved
+            .panel_auto_hide
+            .get(panel.key())
+            .copied()
+            .unwrap_or_else(|| {
+                panel == reader_layout::DockPanelId::Vault && state.saved.notes_auto_hide
+            })
+    })
 }
 
-pub fn set_notes_auto_hide(value: bool, cx: &mut App) {
-    if !installed(cx) || notes_auto_hide(cx) == value {
+pub fn set_panel_auto_hide(panel: reader_layout::DockPanelId, value: bool, cx: &mut App) {
+    if !installed(cx) || panel_auto_hide(panel, cx) == value {
         return;
     }
     let state = cx.global_mut::<Store>();
-    state.saved.notes_auto_hide = value;
-    state.notes_auto_hide_changed = true;
+    let key = panel.key().to_owned();
+    state.saved.panel_auto_hide.insert(key.clone(), value);
+    state.panel_auto_hide_changed.insert(key);
+    if panel == reader_layout::DockPanelId::Vault {
+        state.saved.notes_auto_hide = value;
+        state.notes_auto_hide_changed = true;
+    }
     schedule(cx);
     cx.refresh_windows();
+}
+
+pub fn notes_auto_hide(cx: &App) -> bool {
+    panel_auto_hide(reader_layout::DockPanelId::Vault, cx)
+}
+
+pub fn set_notes_auto_hide(value: bool, cx: &mut App) {
+    set_panel_auto_hide(reader_layout::DockPanelId::Vault, value, cx);
 }
 
 pub fn recent_previews(cx: &App) -> bool {
@@ -2527,6 +2571,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.tree_note_titles_changed = false;
         state.tree_auto_reveal_changed = false;
         state.notes_auto_hide_changed = false;
+        state.panel_auto_hide_changed.clear();
         state.recent_previews_changed = false;
         state.shortcut_toast_changed = false;
         state.draft_archive_days_changed = false;
@@ -3780,6 +3825,7 @@ mod tests {
                 tree_note_titles_changed: false,
                 tree_auto_reveal_changed: false,
                 notes_auto_hide_changed: false,
+                panel_auto_hide_changed: Default::default(),
                 recent_previews_changed: false,
                 shortcut_toast_changed: false,
                 draft_archive_days_changed: false,
@@ -4035,6 +4081,7 @@ mod tests {
                     tree_note_titles_changed: false,
                     tree_auto_reveal_changed: false,
                     notes_auto_hide_changed: false,
+                    panel_auto_hide_changed: Default::default(),
                     recent_previews_changed: false,
                     shortcut_toast_changed: false,
                     draft_archive_days_changed: false,
@@ -4164,4 +4211,52 @@ pub fn set_settings_section(value: &str, cx: &mut App) {
     state.saved.settings_section = value.into();
     state.settings_section_changed = true;
     schedule(cx);
+}
+
+#[cfg(test)]
+mod dock_panel_auto_hide_tests {
+    use super::*;
+    use crate::reader_layout::DockPanelId;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn legacy_notes_auto_hide_migrates_to_vault_panel_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader-ui.json");
+        std::fs::write(&path, r#"{"version":1,"notes_auto_hide":true}"#).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::Vault.key()),
+            Some(&true)
+        );
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::OnThisPage.key()),
+            None
+        );
+        assert_eq!(
+            saved.panel_auto_hide.get(DockPanelId::NoteHistory.key()),
+            None
+        );
+        assert_eq!(saved.panel_auto_hide.get(DockPanelId::Manager.key()), None);
+    }
+
+    #[gpui::test]
+    fn per_panel_auto_hide_preferences_persist_independently(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            install(dir.path(), cx);
+            set_panel_auto_hide(DockPanelId::Vault, true, cx);
+            set_panel_auto_hide(DockPanelId::NoteHistory, true, cx);
+            set_panel_auto_hide(DockPanelId::OnThisPage, true, cx);
+            set_panel_auto_hide(DockPanelId::OnThisPage, false, cx);
+            set_panel_auto_hide(DockPanelId::Manager, true, cx);
+            flush(cx);
+        });
+        let saved = read(&dir.path().join("reader-ui.json")).unwrap();
+        assert_eq!(saved.panel_auto_hide.get("vault"), Some(&true));
+        assert_eq!(saved.panel_auto_hide.get("note_history"), Some(&true));
+        assert_eq!(saved.panel_auto_hide.get("on_this_page"), Some(&false));
+        assert_eq!(saved.panel_auto_hide.get("manager"), Some(&true));
+        assert!(saved.notes_auto_hide);
+    }
 }

@@ -825,6 +825,7 @@ struct Reader {
     // the previous frame's dock/overlay width for the new viewport.
     body_viewport_width: Pixels,
     resizing_panel: Option<reader_layout::Panel>,
+    dock_tab_bounds: okilum_shell_kit::reader_chrome::DockTabBounds,
     /// Maximize or a panel hide left focus where it was; if that change stops
     /// drawing the focused element, the focus-lost listener moves focus to
     /// the document (#2957).

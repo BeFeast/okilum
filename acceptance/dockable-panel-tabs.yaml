@@ -1,0 +1,155 @@
+# #3636: All dockable workspace panels (Vault, On this page, Note history) have
+# labeled edge tabs visible even when collapsed, with independent Pin / Auto-hide
+# controls, hover/click reveal, safe pointer transition, collapse only unpinned,
+# keyboard shortcuts, mixed states, and persistence across restart.
+appearance: light
+note: |
+  # Panel Tabs Exercise
+
+  ## First Section
+
+  The quick brown fox verifies dockable panel tabs.
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [290, 90, 780, 540]
+ready_text: quick brown fox
+rig:
+  persistent_pointer: true
+steps:
+  - id: edge-tabs-visible-left
+    region: &left_dock [0, 736, 220, 32]
+    text: [Vault, Pinned]
+
+  - id: edge-tabs-visible-outline
+    region: &outline_dock [960, 736, 214, 32]
+    text: [page, Pinned]
+
+  - id: edge-tabs-visible-history
+    region: &history_dock [1160, 736, 206, 32]
+    text: [Note history, Pinned]
+
+  - id: vault-set-auto-hide
+    click_word: {word: Pinned, region: *left_dock}
+    region: &left_panel [0, 65, 275, 220]
+    text_absent: scenario
+
+  - id: leave-collapses-vault-keeps-pinned-right
+    hover_direct: [560, 360]
+    region: *left_dock
+    text: [Vault, Auto-hide]
+
+  - id: pinned-right-still-open
+    region: &right_panel [1086, 65, 280, 260]
+    text: First Section
+
+  - id: hover-vault-tab-reveals
+    hover_direct: [40, 751]
+    region: *left_panel
+    text: scenario
+
+  - id: transition-into-vault-stays-open
+    hover_direct: [120, 300]
+    region: *left_panel
+    text: scenario
+
+  - id: leave-vault-collapses-again
+    hover_direct: [560, 360]
+    region: *left_panel
+    text_absent: scenario
+
+  - id: history-set-auto-hide
+    click_word: {word: Pinned, region: *history_dock}
+    region: *right_panel
+    text: First Section
+
+  - id: history-tab-shows-auto-hide
+    hover_direct: [560, 360]
+    region: *history_dock
+    text: [Note history, Auto-hide]
+
+  - id: hover-history-tab-reveals
+    hover_direct: [1225, 751]
+    region: [1086, 46, 280, 260]
+    text: Note history
+
+  - id: transition-into-history-stays-open
+    hover_direct: [1215, 240]
+    region: [1086, 46, 280, 260]
+    text: Note history
+
+  - id: leave-history-restores-pinned-outline
+    hover_direct: [560, 360]
+    region: *right_panel
+    text: First Section
+
+  - id: outline-set-auto-hide
+    click_word: {word: Pinned, region: *outline_dock}
+    region: *right_panel
+    text_absent: First Section
+
+  - id: leave-collapses-outline-and-tabs-visible
+    hover_direct: [560, 360]
+    region: *outline_dock
+    text: [page, Auto-hide]
+
+  - id: collapsed-history-tab-visible
+    region: *history_dock
+    text: [Note history, Auto-hide]
+
+  - id: hover-outline-tab-reveals
+    hover_direct: [1015, 751]
+    region: *right_panel
+    text: First Section
+
+  - id: leave-outline-collapses
+    hover_direct: [560, 360]
+    region: *right_panel
+    text_absent: First Section
+
+  - id: shortcut-reveals-vault
+    keys: [bar]
+    mods: [ctrl, shift]
+    region: *left_panel
+    text: scenario
+
+  - id: move-after-shortcut-collapses-vault
+    hover_direct: [565, 360]
+    region: *left_panel
+    text_absent: scenario
+
+  - id: pin-history-independently
+    click_word: {word: Auto-hide, region: *history_dock}
+    region: [1086, 46, 280, 260]
+    text: Note history
+
+  - id: pinned-history-stays-open-on-leave
+    hover_direct: [560, 360]
+    region: [1086, 46, 280, 260]
+    text: Note history
+
+  - id: pinned-history-tab-shows-pinned
+    region: *history_dock
+    text: [Note history, Pinned]
+
+  - id: restart-preserves-tabs-left
+    restart: true
+    region: *left_dock
+    text: [Vault, Auto-hide]
+
+  - id: restart-vault-still-collapsed
+    region: *left_panel
+    text_absent: scenario
+
+  - id: restart-history-still-pinned
+    region: *history_dock
+    text: [Note history, Pinned]
+
+  - id: restart-outline-still-auto-hide
+    region: *outline_dock
+    text: [page, Auto-hide]
+
+  - id: restart-hover-vault-still-reveals
+    hover_direct: [40, 751]
+    region: *left_panel
+    text: scenario
