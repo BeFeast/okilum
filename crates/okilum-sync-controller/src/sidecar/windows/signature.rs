@@ -1,6 +1,7 @@
 //! Production Authenticode trust plus the release-configured publisher and
 //! issuer chain. The same open file excludes replacement through trust and signer reads.
 use super::super::supervisor::ipc::windows_discovery::ImagePolicy;
+use crate::sidecar::windows_transition::{transition_config, Signer, Signers};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::OpenOptions,
@@ -26,10 +27,15 @@ use windows::{
 /// Names are held as canonical X.500 text decoded by CryptoAPI, so a policy
 /// matches the certificate regardless of the ASN.1 string type (UTF8String,
 /// PrintableString, BMPString) the CA chose for each attribute value.
+///
+/// A release that crosses a publisher or issuer-chain change also carries the
+/// other side of that transition (#3317): the outgoing release names the
+/// incoming publisher, so its helper accepts the new app's Stop, and the
+/// incoming release names the outgoing one, so it authenticates the retained
+/// helper and runtime before that Stop. Leaf renewal needs neither.
 #[derive(Clone)]
 pub struct AuthenticodePolicy {
-    subject: String,
-    issuers: Vec<String>,
+    signers: Signers,
 }
 const NAME_TEXT: CERT_STRING_TYPE =
     CERT_STRING_TYPE(CERT_X500_NAME_STR.0 | CERT_NAME_STR_REVERSE_FLAG);
@@ -95,38 +101,51 @@ fn canonical_name(encoded: &[u8]) -> Result<String> {
     );
     Ok(String::from_utf16(&wide[..wide.len() - 1])?)
 }
+/// RFC2253 names decoded to the canonical text the chain check compares.
+fn signer(subject: &str, issuers_json: &str) -> Result<Signer> {
+    let issuers: Vec<String> = serde_json::from_str(issuers_json)?;
+    ensure!(
+        (1..=16).contains(&issuers.len()),
+        "Authenticode policy needs its complete issuer chain"
+    );
+    Signer::new(
+        parse_name(subject)?,
+        issuers
+            .iter()
+            .map(|name| parse_name(name))
+            .collect::<Result<_>>()?,
+    )
+}
 impl AuthenticodePolicy {
     /// RFC2253 publisher and complete issuer-chain names from release config.
     /// Annual leaf-certificate renewal preserves this policy.
     pub fn new(subject: &str, issuers_json: &str) -> Result<Self> {
-        let issuers: Vec<String> = serde_json::from_str(issuers_json)?;
-        ensure!(
-            (1..=16).contains(&issuers.len()),
-            "Authenticode policy needs its complete issuer chain"
-        );
+        Self::with_transition(subject, issuers_json, None)
+    }
+    /// This build's policy plus, only in a transition release, the other side.
+    pub fn with_transition(
+        subject: &str,
+        issuers_json: &str,
+        transition: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let transition = transition
+            .map(|(subject, issuers)| signer(subject, issuers))
+            .transpose()?;
         Ok(Self {
-            subject: parse_name(subject)?,
-            issuers: issuers
-                .iter()
-                .map(|name| parse_name(name))
-                .collect::<Result<_>>()?,
+            signers: Signers::new(signer(subject, issuers_json)?, transition)?,
         })
     }
-    /// The leaf must be the configured publisher and the configured issuers an
-    /// ordered prefix of the rest: Windows may extend a trusted chain past the
-    /// configured root, for example through a cross-signed root certificate.
     fn matches_chain(&self, actual: &[String]) -> bool {
-        actual.len() > self.issuers.len()
-            && actual[0] == self.subject
-            && actual[1..]
-                .iter()
-                .zip(&self.issuers)
-                .all(|(actual, expected)| actual == expected)
+        self.signers.accepts(actual)
     }
     pub fn from_build() -> Result<Self> {
-        Self::new(
+        Self::with_transition(
             option_env!("OKILUM_WINDOWS_SIGN_SUBJECT").context("this build has no Authenticode publisher policy; install the signed beta build before connecting Sync")?,
             option_env!("OKILUM_WINDOWS_SIGN_ISSUER_CHAIN").context("this build has no Authenticode issuer-chain policy; install the signed beta build before connecting Sync")?,
+            transition_config(
+                option_env!("OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT"),
+                option_env!("OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN"),
+            )?,
         )
     }
 }
@@ -242,8 +261,7 @@ pub(super) fn fixture_policy(path: &Path) -> Result<AuthenticodePolicy> {
         .collect::<Result<Vec<_>>>()?;
     ensure!(names.len() > 1, "signed fixture has no issuer chain");
     Ok(AuthenticodePolicy {
-        subject: names[0].clone(),
-        issuers: names[1..].to_vec(),
+        signers: Signers::new(Signer::new(names[0].clone(), names[1..].to_vec())?, None)?,
     })
 }
 
@@ -317,6 +335,38 @@ mod tests {
         ]));
         assert!(!policy.matches_chain(&[cross, issuing, root]));
         assert!(!policy.matches_chain(&[leaf]));
+        Ok(())
+    }
+    /// #3317: a transition release accepts exactly its own chain and the
+    /// configured other side, never a mix of the two.
+    #[test]
+    fn windows_authenticode_transition_accepts_both_configured_chains_only() -> Result<()> {
+        const OTHER: &str = "CN=Other Publisher,O=Other,C=US";
+        const OTHER_ISSUERS: [&str; 1] = ["CN=Other Root CA,C=US"];
+        let issuers = serde_json::to_string(&ISSUERS)?;
+        let other_issuers = serde_json::to_string(&OTHER_ISSUERS)?;
+        let policy = AuthenticodePolicy::with_transition(
+            PUBLISHER,
+            &issuers,
+            Some((OTHER, &other_issuers)),
+        )?;
+        let release = [PUBLISHER, ISSUERS[0], ISSUERS[1]]
+            .map(|name| parse_name(name).unwrap())
+            .to_vec();
+        let outgoing = [OTHER, OTHER_ISSUERS[0]]
+            .map(|name| parse_name(name).unwrap())
+            .to_vec();
+        assert!(policy.matches_chain(&release));
+        assert!(policy.matches_chain(&outgoing));
+        assert!(!release_policy()?.matches_chain(&outgoing));
+        assert!(!policy.matches_chain(&[release[0].clone(), outgoing[1].clone()]));
+        assert!(!policy.matches_chain(&[outgoing[0].clone(), release[1].clone()]));
+        assert!(AuthenticodePolicy::with_transition(
+            PUBLISHER,
+            &issuers,
+            Some((PUBLISHER, &issuers))
+        )
+        .is_err());
         Ok(())
     }
     #[test]

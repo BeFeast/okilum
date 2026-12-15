@@ -419,12 +419,30 @@ pub(super) fn prepare(state: &Path, sources: &Sources, deadline: Instant) -> Res
     }
     guard_config_before_helper_digest(&state, &record)?;
     align_helper_digest(&state, sources, &mut record)?;
-    let runtime_parent = state.join("runtime");
+    // Once a selection may be published, it is the runtime's receipt. A newer
+    // app with another CLIENT_VERSION must not recompute the path (#3317).
+    let selection = if matches!(record.phase, Phase::Configured | Phase::Ready) {
+        WindowsStore::open_existing(&text(&state)?)?
+            .read_selection(Instant::now() + Duration::from_secs(5))?
+    } else {
+        None
+    };
+    let runtime_source = crate::sidecar::windows_transition::runtime_source(
+        &state,
+        record.phase == Phase::Ready,
+        &record.runtime_hash,
+        selection.as_ref(),
+        CLIENT_VERSION,
+    )?;
+    let runtime = runtime_source.executable().to_owned();
+    let runtime_parent = runtime
+        .parent()
+        .context("runtime directory missing")?
+        .to_owned();
+    // A receipt's directory already exists: this only re-checks its private
+    // DACL, exactly as an unchanged version always did.
+    private::directory(&state.join("runtime"))?;
     private::directory(&runtime_parent)?;
-    let runtime_parent =
-        runtime_parent.join(format!("{CLIENT_VERSION}-{}", &record.runtime_hash[..16]));
-    private::directory(&runtime_parent)?;
-    let runtime = runtime_parent.join("syncthing.exe");
     let helper_parent = state.join("helper");
     private::directory(&helper_parent)?;
     let helper_parent = helper_parent.join(&record.helper_hash);
@@ -559,11 +577,7 @@ pub(super) fn prepare(state: &Path, sources: &Sources, deadline: Instant) -> Res
             ),
         };
         identity.verify_local()?;
-        let selection = Selection::new(
-            &format!("{CLIENT_VERSION}-{}", &record.runtime_hash[..16]),
-            &record.runtime_hash,
-            &runtime,
-        )?;
+        let selection = Selection::new(runtime_source.version(), &record.runtime_hash, &runtime)?;
         WindowsStore::open_existing(&text(&state)?)?.publish_selection(deadline, &selection)?;
         let launch = crate::managed_launch::initialize(&ManagedInstance {
             home: state.join("config").canonicalize()?,

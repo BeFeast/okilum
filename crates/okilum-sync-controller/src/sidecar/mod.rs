@@ -20,6 +20,7 @@ pub mod supervisor;
 pub mod update;
 pub mod windows;
 pub(crate) mod windows_preparation;
+pub(crate) mod windows_transition;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

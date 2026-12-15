@@ -55,3 +55,17 @@ publisher/issuer chain before selecting a staged runtime. The release build
 receives `OKILUM_WINDOWS_SIGN_SUBJECT` and `OKILUM_WINDOWS_SIGN_ISSUER_CHAIN` (a JSON
 array of RFC2253 intermediate/root subjects, leaf issuer first). Those identities
 come from the release configuration; annual leaf renewal does not change policy.
+
+A release that changes the publisher or issuer chain is a two-release transition
+(#3317): helper refresh must authenticate the outgoing helper before its Stop,
+and that helper must accept the incoming app as its client. Build both releases
+with the other side in `OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT` and
+`OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN` (same formats; both or neither,
+a half configuration fails the policy): the last outgoing release names the
+incoming publisher, the first incoming release names the outgoing one. Without
+that, refresh fails closed and the old background task keeps its own Sync.
+A prepared runtime is always read through its published selection, never
+recomputed from the current `CLIENT_VERSION`. Helper refresh never switches the
+selected runtime (Windows has no runtime-update host yet), so a runtime bump keeps
+every previous body pin that installs may still select after the new one in
+`RUNTIME_PINS` (`crates/okilum-sync-controller/src/sidecar/windows_transition.rs`).
