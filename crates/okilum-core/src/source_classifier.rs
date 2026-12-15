@@ -335,8 +335,25 @@ fn classify_parsed_reusing<'a>(
     } else {
         "---"
     };
-    for (count, node) in root.descendants().enumerate() {
-        if count >= MAX_NODES || node.ancestors().take(MAX_DEPTH + 2).count() > MAX_DEPTH + 1 {
+    // A top-level table is drawn as one rendered block and its cells are never
+    // classified, so its rows count as one node (#3933): a long table must not
+    // turn the whole note into raw source. Depth is still checked everywhere,
+    // and MAX_BYTES bounds the walk.
+    let mut count = 0;
+    for node in root.descendants() {
+        // `ancestors` starts with the node itself.
+        let mut depth = 0;
+        let mut in_table = false;
+        for ancestor in node.ancestors().take(MAX_DEPTH + 2) {
+            depth += 1;
+            in_table |= depth > 1
+                && matches!(ancestor.data.borrow().value, NodeValue::Table(_))
+                && ancestor
+                    .parent()
+                    .is_some_and(|p| matches!(p.data.borrow().value, NodeValue::Document));
+        }
+        count += usize::from(!in_table);
+        if count > MAX_NODES || depth > MAX_DEPTH + 1 {
             return fallback(snapshot, SourceReason::StructureLimit);
         }
     }

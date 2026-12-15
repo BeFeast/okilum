@@ -769,6 +769,60 @@ mod tests {
         );
     }
 
+    /// #3933: a long, wide table (9 columns, 300 rows, Cyrillic cells with
+    /// `**bold**`) has more AST nodes than `MAX_NODES`. It stays one rendered
+    /// block and the rest of the note keeps its Live Preview; the same rows
+    /// inside a quote are not a rendered block and still hit the limit.
+    #[test]
+    fn a_table_longer_than_the_node_limit_stays_a_rendered_block() {
+        use crate::source_classifier::{SourceReason, MAX_NODES};
+        let mut table = String::from("| A | B | C | D | E | F | G | H | I |\n");
+        table.push_str(&"| --- ".repeat(9));
+        table.push('|');
+        for row in 0..300 {
+            table.push_str("\n|");
+            for column in 0..9 {
+                table.push_str(&format!(
+                    " **{row}** ячейка {column} — $1.{row} ~0{column} |"
+                ));
+            }
+        }
+        let text = format!("# Wide table\n\nKilo **before**.\n\n{table}\n\nLima after.\n");
+        let arena = comrak::Arena::new();
+        let mut options = comrak::Options::default();
+        options.extension.table = true;
+        let nodes = comrak::parse_document(&arena, &text, &options)
+            .descendants()
+            .count();
+        assert!(
+            nodes > 2 * MAX_NODES,
+            "the fixture exceeds the limit: {nodes}"
+        );
+        let source = snapshot(&text, 1);
+        let classified = classify(&source);
+        assert!(
+            !classified.reasons().contains(&SourceReason::StructureLimit),
+            "{:?}",
+            classified.reasons()
+        );
+        let markers = classified.decorations_for(&source).unwrap();
+        let tables: Vec<_> = markers
+            .iter()
+            .filter(|m| m.kind == Kind::Table)
+            .map(|m| &text[m.range.clone()])
+            .collect();
+        assert_eq!(tables, [table.as_str()]);
+        assert!(markers.iter().any(|m| m.kind == Kind::HeadingMark));
+
+        let quoted = text.replace("\n|", "\n> |");
+        let source = snapshot(&quoted, 1);
+        assert_eq!(
+            classify(&source).reasons(),
+            &[SourceReason::StructureLimit],
+            "a quoted table is classified content and keeps the limit"
+        );
+    }
+
     #[test]
     fn delayed_metadata_requires_exact_revision_and_bytes() {
         let source = snapshot("- проверка\r\n", 1);
