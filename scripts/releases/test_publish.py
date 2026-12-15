@@ -101,10 +101,11 @@ class CatalogTests(unittest.TestCase):
             p.execute(store, None, None)
             from unittest.mock import Mock
             api = Mock()
-            api.call.return_value = {'tag_name': 'beta'}
+            api.call.return_value = {'id': 1, 'tag_name': 'beta', 'body': p.beta_notes(release)}
             p.execute(store, api, None)
             mirror.assert_called_once_with(release, False)
             github.assert_called_once()
+            self.assertEqual([c.args[0] for c in api.call.call_args_list], ['GET'])
             preflight.assert_not_called()
             self.assertEqual(store.writes, [f'{catalog.PREFIX}/beta.json'])
 

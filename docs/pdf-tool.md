@@ -5,6 +5,32 @@ Slice S1 of the PDF tool epic (#3369). The core crate is `crates/okilum-pdf`
 check and the spike results that later slices (page operations, unlock,
 forms) build on.
 
+## Install the unsigned beta
+
+Each `main` change to the PDF app publishes an unsigned beta of the standalone
+tool (`okilum-pdf`). Its downloads and checksums are listed in the
+[Okilum PDF section of the GitHub Beta release](https://github.com/BeFeast/okilum/releases/tag/beta)
+and in [`beta.json`](https://updates.befeast.com/okilum-pdf/beta/beta.json).
+Every build folder has `SHA256SUMS` and `NOTES.md`. A beta gets no in-app
+updates; to update, install the newer beta over the old one. The layout is
+described in [PDF packaging](pdf-app-packaging.md#unsigned-beta).
+
+Check a download first: `sha256sum -c SHA256SUMS` (macOS: `shasum -a 256 -c SHA256SUMS`)
+in the folder that holds the files.
+
+- **Linux AppImage (x86-64):** `chmod +x Okilum-PDF-x86_64.AppImage`, then run it.
+- **Arch Linux (x86-64):** `sudo pacman -U okilum-pdf-0.0.<build>-1-x86_64.pkg.tar.zst`.
+  The package is not in a signed repository; pacman installs the local file.
+- **macOS (Apple silicon):** unzip `Okilum-PDF-macos-arm64.zip` and move
+  Okilum PDF to Applications. The beta is not notarized, so on first launch
+  Control-click the app, choose Open, and confirm. If macOS still refuses,
+  allow it in System Settings → Privacy & Security.
+- **Windows x64:** run `BeFeast.OkilumPdf-okilum-pdf-Setup.exe`. SmartScreen
+  warns because the installer is unsigned: choose More info, then Run anyway.
+
+Signed releases (`okilum-pdf-vMAJOR.MINOR.PATCH`, `release.json`) are a
+separate channel; see [PDF packaging](pdf-app-packaging.md#release).
+
 ## Fixture matrix
 
 Fixtures are generated at test time; no PDF binaries are added to git. The

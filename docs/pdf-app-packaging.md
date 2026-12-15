@@ -82,5 +82,14 @@ another source, is refused; the same build and source is a no-op. The beta
 never writes `release.json`, `appcast.xml` or the Velopack feed, and it has no
 in-app update feed.
 
+After publishing, the workflow dispatches `releases`. The GitHub rolling Beta
+then lists the newest PDF beta in an "Okilum PDF (unsigned beta)" section
+(`publish.py pdf_beta_section`). The section is rendered only from a
+well-formed unsigned `beta.json` whose URLs all point into its own build
+folder. If the manifest is missing or malformed, the section is left out and
+the Okilum Beta is not blocked. When the Okilum heads have not changed, only
+the release body is updated. Install steps:
+[Install the unsigned beta](pdf-tool.md#install-the-unsigned-beta).
+
 A failed producer is not retried automatically: its ref already exists, so the
 next PDF change on `main` ships the next beta.

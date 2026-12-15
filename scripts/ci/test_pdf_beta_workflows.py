@@ -85,6 +85,15 @@ class PdfBetaWorkflows(unittest.TestCase):
         for signing in ('SPARKLE', 'windows-signer', 'SIGN', 'NOTARY'):
             self.assertNotIn(signing, whole)
 
+    def test_publish_then_refreshes_rolling_beta_notes(self):
+        steps = FORGEJO['jobs']['publish']['steps']
+        publish = next(i for i, step in enumerate(steps) if 'publish-beta' in step.get('run', ''))
+        refresh = next(i for i, step in enumerate(steps)
+                       if "/actions/workflows/releases.yml/dispatches" in step.get('run', ''))
+        self.assertLess(publish, refresh)
+        self.assertIn("{'ref': 'main', 'inputs': {}}", steps[refresh]['run'])
+        self.assertEqual(FORGEJO['jobs']['publish']['permissions'], {'actions': 'write'})
+
     def test_hosted_producer_runs_only_from_write_once_beta_refs(self):
         self.assertEqual(CALLER['on'], {'push': {'branches': ['okilum-pdf-beta/**']}})
         self.assertEqual(CALLER['permissions'], {'contents': 'read'})
