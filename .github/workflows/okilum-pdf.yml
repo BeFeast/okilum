@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/okilum-pdf.yml'
       - '.forgejo/workflows/okilum-pdf-release.yml'
+      - '.forgejo/workflows/okilum-pdf-beta.yml'
+      - '.github/workflows/okilum-pdf-beta.yml'
       - 'scripts/pdf-app/**'
       - 'scripts/arch/PKGBUILD.pdf'
       - 'scripts/arch/build.sh'
@@ -14,6 +16,8 @@ on:
       - 'scripts/windows/pack.sh'
       - 'crates/okilum-pdf*/**'
   workflow_dispatch:
+  # okilum-pdf-beta.yml runs this matrix for one exact main source (unsigned beta).
+  workflow_call:
 permissions:
   contents: read
 env:
