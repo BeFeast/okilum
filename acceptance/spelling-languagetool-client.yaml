@@ -28,6 +28,8 @@ steps:
     click: [1033, 261]
     wait: 0.5
     text: note text is sent to the server below
+    # Settings writes are debounced; a loaded rig has taken over 4 s.
+    state_json_timeout: 10
     state_json:
       reader-ui.json:
         spellcheck.enabled: true
