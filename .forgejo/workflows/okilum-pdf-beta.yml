@@ -38,7 +38,8 @@ jobs:
       - name: Require a first-parent main source
         run: |
           git fetch --no-tags origin main
-          git rev-list --first-parent origin/main | grep -qx "$GITHUB_SHA"
+          # No `grep -q`: under pipefail its early exit makes rev-list die of SIGPIPE (141).
+          git rev-list --first-parent origin/main | grep -Fx "$GITHUB_SHA" >/dev/null
       - name: Start the exact-source hosted producer
         env:
           MIRROR_TOKEN: ${{ secrets.OKILUM_GITHUB_MIRROR }}

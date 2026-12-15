@@ -1,5 +1,8 @@
 """okilum-pdf unsigned beta wiring (#3913): exact-source producer, ordered publication."""
 from pathlib import Path
+import os
+import subprocess
+import tempfile
 import unittest
 import yaml
 
@@ -39,7 +42,39 @@ class PdfBetaWorkflows(unittest.TestCase):
         stage = next(i for i, line in enumerate(lines) if 'stage-beta --source "$GITHUB_SHA"' in line)
         self.assertLess(first_parent, dispatch)
         self.assertLess(dispatch, stage)
-        self.assertIn('grep -qx "$GITHUB_SHA"', lines[first_parent])
+
+    def test_first_parent_check_runs_under_pipefail_on_long_history(self):
+        # Forgejo runs steps with `bash -e -o pipefail`. With `grep -q`, the first match
+        # closes the pipe while rev-list is still writing: SIGPIPE, exit 141 (#3913 first
+        # live beta). The history here is longer than a pipe buffer, like real main.
+        step = next(line for line in run_lines(FORGEJO, 'stage') if '--first-parent origin/main' in line)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.org',
+                       GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.org',
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+            origin, work = Path(tmp, 'origin.git'), Path(tmp, 'work')
+
+            def git(*args, cwd=origin, **kwargs):
+                return subprocess.run(['git', *args], cwd=cwd, env=env, check=True,
+                                      capture_output=True, text=True, **kwargs).stdout.strip()
+            subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)], env=env, check=True)
+            stream = []
+            for n in range(1, 3001):
+                stream.append(f'commit refs/heads/main\nmark :{n}\ncommitter t <t@example.org> {n} +0000\n'
+                              f'data 2\nc\n' + (f'from :{n - 1}\n' if n > 1 else '') + '\n')
+            stream.append('commit refs/heads/side\nmark :9999\ncommitter t <t@example.org> 1 +0000\n'
+                          'data 2\ns\nfrom :10\n\n')
+            git('fast-import', '--quiet', input=''.join(stream))
+            subprocess.run(['git', 'clone', '-q', str(origin), str(work)], env=env, check=True)
+            tip, side = git('rev-parse', 'main'), git('rev-parse', 'side')
+
+            def check(sha):
+                return subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step], cwd=work,
+                                      env=dict(env, GITHUB_SHA=sha), capture_output=True).returncode
+            self.assertEqual(check(tip), 0)
+            self.assertEqual(check(git('rev-parse', 'main~2000')), 0)
+            self.assertNotEqual(check(side), 0)
+            self.assertNotEqual(check('f' * 40), 0)
 
     def test_publish_writes_only_the_beta(self):
         self.assertEqual(FORGEJO['jobs']['publish']['needs'], 'stage')
