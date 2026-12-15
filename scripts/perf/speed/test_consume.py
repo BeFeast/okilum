@@ -205,7 +205,11 @@ class ReferenceStrictVsHostedCeilings(unittest.TestCase):
             hosted_report = consume.consume_reports(
                 CANDIDATE_SHA, [("github-hosted", "hosted", path)], self.budgets
             )
-            self.assertEqual(hosted_report["result"], "PASS")
+            # Within its runner ceiling, but a hosted runner never stands in for a
+            # reference machine: the candidate as a whole stays UNAVAILABLE.
+            self.assertEqual(hosted_report["reports"][0]["status"], "PASS")
+            self.assertEqual(hosted_report["result"], "UNAVAILABLE")
+            self.assertIn("reference-machine", hosted_report["reason"])
             self.assertEqual(hosted_report["p1_regressions"], [])
             self.assertEqual(hosted_report["ceiling_failures"], [])
             self.assertEqual(
@@ -301,12 +305,13 @@ class ReportOnlyCliBehavior(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ok = Path(tmp) / "ok.json"
             ok.write_text(json.dumps(make_summary()))
-            code_ro, out_ro, _ = self.run_cli(
-                ["--candidate-sha", CANDIDATE_SHA, "--report", f"linux-gpu:reference={ok}"]
-            )
-            code_enf, out_enf, _ = self.run_cli(
-                ["--candidate-sha", CANDIDATE_SHA, "--report", f"linux-gpu:reference={ok}", "--enforce"]
-            )
+            both = [
+                "--candidate-sha", CANDIDATE_SHA,
+                "--report", f"linux-gpu:reference={ok}",
+                "--report", f"m4:reference={ok}",
+            ]
+            code_ro, out_ro, _ = self.run_cli(both)
+            code_enf, out_enf, _ = self.run_cli(both + ["--enforce"])
             self.assertEqual(code_ro, 0)
             self.assertEqual(code_enf, 0)
             self.assertIn("**PASS** (report-only)", out_ro)
@@ -322,9 +327,162 @@ class ReportOnlyCliBehavior(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             data = json.loads(out_json.read_text())
-            self.assertEqual(data["result"], "PASS")
+            self.assertEqual(data["result"], "UNAVAILABLE")
+            self.assertEqual(data["reports"][0]["status"], "PASS")
             self.assertEqual(data["reports"][0]["label"], "hosted")
             self.assertEqual(data["reports"][0]["profile"], "hosted")
+
+
+class RequiredReferenceEvidence(unittest.TestCase):
+    budgets = judge.load_budgets(HERE / "budgets.json")
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = consume.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_requires_every_measured_reference_machine(self):
+        self.assertEqual(consume.REFERENCE_MACHINES, ("linux-gpu", "m4"))
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.json"
+            ok.write_text(json.dumps(make_summary()))
+            out_json = Path(tmp) / "out.json"
+            args = ["--candidate-sha", CANDIDATE_SHA, "--report", f"linux-gpu:reference={ok}",
+                    "--output-json", str(out_json)]
+            code, stdout, _ = self.run_cli(args)
+            self.assertEqual(code, 0)
+            data = json.loads(out_json.read_text())
+            self.assertEqual(data["result"], "UNAVAILABLE")
+            self.assertEqual(data["missing_reference"], ["m4"])
+            self.assertEqual(data["unavailable_reports"], ["m4"])
+            self.assertIn("| m4 | reference", stdout)
+            self.assertIn("✗ no report", stdout)
+            self.assertIn("required reference-machine report not supplied", stdout)
+            enforced, _, _ = self.run_cli(args + ["--enforce"])
+            self.assertEqual(enforced, 2)
+
+    def test_explicit_required_set_overrides_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.json"
+            ok.write_text(json.dumps(make_summary()))
+            code, stdout, _ = self.run_cli([
+                "--candidate-sha", CANDIDATE_SHA, "--report", f"linux-gpu:reference={ok}",
+                "--require-reference", "linux-gpu", "--enforce",
+            ])
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("**PASS** (enforced)", stdout)
+
+    def test_required_machine_under_runner_profile_does_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.json"
+            ok.write_text(json.dumps(make_summary()))
+            result = consume.consume_reports(
+                CANDIDATE_SHA,
+                [("linux-gpu", "reference", ok), ("m4", "hosted", ok)],
+                self.budgets,
+                required_reference=("linux-gpu", "m4"),
+            )
+        self.assertEqual(result["result"], "UNAVAILABLE")
+        self.assertEqual(result["missing_reference"], ["m4"])
+        statuses = {e["label"]: (e["profile"], e["status"]) for e in result["reports"]}
+        self.assertEqual(statuses["m4"], ("hosted", "PASS"))
+        self.assertEqual(statuses["m4 (reference)"], ("reference", "UNAVAILABLE"))
+
+    def test_stale_or_unavailable_reference_never_makes_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stale = tmp_path / "stale.json"
+            stale.write_text(json.dumps(make_summary(OTHER_SHA)))
+            hosted = tmp_path / "hosted.json"
+            hosted.write_text(json.dumps(make_summary()))
+            result = consume.consume_reports(
+                CANDIDATE_SHA,
+                [("linux-gpu", "reference", stale), ("m4", "reference", tmp_path / "absent.json"),
+                 ("github-hosted", "hosted", hosted)],
+                self.budgets,
+                required_reference=("linux-gpu", "m4"),
+            )
+        self.assertEqual(result["result"], "STALE")
+        self.assertEqual(result["missing_reference"], [])
+        self.assertEqual(result["stale_reports"], ["linux-gpu"])
+        self.assertEqual(result["unavailable_reports"], ["m4"])
+
+    def test_p1_on_one_reference_surfaces_even_when_other_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slow = Path(tmp) / "slow.json"
+            slow.write_text(json.dumps(make_summary(cold_start_ms=measured(313.5), typing_ms=measured(50.2))))
+            result = consume.consume_reports(
+                CANDIDATE_SHA, [("m4", "reference", slow)], self.budgets,
+                required_reference=("linux-gpu", "m4"),
+            )
+        self.assertEqual(result["result"], "P1_REGRESSION")
+        self.assertEqual(result["p1_regressions"], ["m4"])
+        self.assertEqual(result["missing_reference"], ["linux-gpu"])
+        self.assertEqual(result["reports"][0]["p1_metrics"], ["cold_start_ms", "typing_ms"])
+
+    def test_duplicate_labels_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.json"
+            ok.write_text(json.dumps(make_summary()))
+            with self.assertRaisesRegex(ValueError, "duplicate report label"):
+                consume.consume_reports(
+                    CANDIDATE_SHA, [("m4", "reference", ok), ("m4", "reference", ok)], self.budgets
+                )
+            code, _, err = self.run_cli([
+                "--candidate-sha", CANDIDATE_SHA,
+                "--report", f"m4:reference={ok}", "--report", f"m4:reference={ok}",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("duplicate report label", err)
+
+
+class StableSpeedWorkflowConsumer(unittest.TestCase):
+    """The hosted run feeds its own exact-source summary through consume.py, report-only."""
+
+    workflow = (HERE.parents[2] / ".github/workflows/stable-speed.yml").read_text()
+
+    def consume_step(self):
+        marker = "- name: Consume for Stable (report-only, #3561)"
+        self.assertIn(marker, self.workflow)
+        tail = self.workflow.split(marker, 1)[1]
+        step = tail.split("\n      - ", 1)[0]
+        return "\n".join(line for line in step.splitlines() if not line.lstrip().startswith("#"))
+
+    def test_consumes_the_exact_source_summary_without_enforcing(self):
+        step = self.consume_step()
+        self.assertIn("if: ${{ !cancelled() }}", step)
+        self.assertIn("SOURCE_SHA: ${{ steps.source.outputs.sha }}", step)
+        self.assertIn('--candidate-sha "$SOURCE_SHA"', step)
+        self.assertIn('--report "github-hosted:hosted=$RUNNER_TEMP/speed/summary.json"', step)
+        self.assertIn('--markdown "$GITHUB_STEP_SUMMARY"', step)
+        self.assertNotIn("--enforce", step)
+        self.assertNotIn("inputs.enforce", step)
+
+    def test_older_source_without_consumer_is_reported_not_failed(self):
+        step = self.consume_step()
+        self.assertIn("scripts/perf/speed/consume.py", step)
+        self.assertIn("predates the Stable consumer", step)
+
+    def test_consumer_output_is_uploaded(self):
+        self.assertIn("${{ runner.temp }}/speed/stable-consume.json", self.workflow)
+
+    def test_missing_summary_is_unavailable_not_pass(self):
+        # The step passes the summary path even when the collector wrote none.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_json = Path(tmp) / "out.json"
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = consume.main([
+                    "--candidate-sha", CANDIDATE_SHA,
+                    "--report", f"github-hosted:hosted={Path(tmp) / 'speed' / 'summary.json'}",
+                    "--output-json", str(out_json),
+                ])
+            data = json.loads(out_json.read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(data["result"], "UNAVAILABLE")
+        self.assertEqual(data["reports"][0]["status"], "UNAVAILABLE")
+        self.assertIn("report unavailable", data["reports"][0]["reason"])
 
 
 if __name__ == "__main__":

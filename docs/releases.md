@@ -24,17 +24,26 @@ and wait for that source's full-suite result. Certification is on demand only:
 nothing certifies main automatically any more, and Beta never reads it.
 
 Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
-GitHub mirror with `source` set to the candidate SHA, collect any available
-exact-source reference-machine reports (real-GPU Linux baseline:
-`docs/performance/stable-speed-2026-12-13-linux-gpu.md`; Xvfb CT series:
+GitHub mirror with `source` set to the candidate SHA, collect the
+exact-source reference-machine reports (`linux-gpu`, real-GPU Linux:
+`docs/performance/stable-speed-2026-12-13-linux-gpu.md`; `m4`, Mac M4 Pro:
+`docs/performance/stable-speed-m4-2026-12-14.md`; Xvfb CT series:
 `docs/performance/stable-speed-2026-12-04.md`), and consume them together with
 `scripts/perf/speed/consume.py --candidate-sha <full SHA> --report <label>:<profile>=<path> ...`
-to include the verdict table in the Stable report:
+to include the verdict table in the Stable report. The hosted run already
+consumes its own summary (`github-hosted:hosted`) in a report-only step and
+uploads `stable-consume.json`; the Stable report re-runs the consumer with the
+reference reports added:
 
 - **Exact-source SHA matching:** every consumed report must carry a valid 40-char
   `source_commit` equal to the candidate SHA. Reports from an older or newer
   commit are rejected as `STALE` and never substituted; missing or malformed
   provenance is `UNAVAILABLE`.
+- **Reference evidence is required:** each reference machine with a recorded
+  baseline (`linux-gpu`, `m4`; the Windows VM joins after #3559) must supply an
+  exact-source `reference` report. A missing one is its own `UNAVAILABLE` row,
+  and without a passing reference report the verdict is never `PASS`: hosted
+  and `xvfb-ct` reports cannot stand in for a reference machine.
 - **Unavailable evidence:** absent reports, unreadable/corrupt JSON, failed
   positive controls, or missing/non-finite metrics are surfaced explicitly as
   `UNAVAILABLE` and never treated as a silent pass.
@@ -43,6 +52,11 @@ to include the verdict table in the Stable report:
   (`< 300 ms` cold start, `< 16 ms` typing to `presented_ns`, `< 1000 ms`
   10 MiB open over tiny control, `< 100 ms` 10k-note search). Any breach on a
   reference machine flags `P1_REGRESSION` and requires a P1 regression follow-up.
+  The Stable report names that follow-up issue for each P1 metric (Linux: cold
+  start #3563, typing #3564). The 2026-12-14 M4 baseline is already over on cold
+  start (313.5 ms) and typing (50.2 ms, mostly synthetic HID delivery), so a
+  Stable candidate with an M4 report reads `P1_REGRESSION` until those metrics
+  pass; thresholds do not move, and the follow-up stays open until they do.
   Software-rendered runners (`hosted` on GitHub `ubuntu-24.04` Xvfb, `xvfb-ct`
   on the Linux reference CT) are judged only against their runner-specific
   regression ceilings in `scripts/perf/speed/budgets.json` (`CEILING_FAIL`),

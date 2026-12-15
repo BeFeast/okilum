@@ -13,6 +13,11 @@ Evaluates one or more collector summaries (``summary.json``) or judge reports
 - Reference-machine reports (profile ``reference``) are judged against the
   strict product budgets in ``budgets.json`` (``< 300 / < 16 / < 1000 /
   < 100 ms``). Any breach flags ``P1_REGRESSION``.
+- Reference-machine evidence is required: a Stable candidate is never
+  ``PASS`` without an exact-source ``reference`` report. Each label named by
+  ``--require-reference`` (default: the measured reference machines in
+  ``REFERENCE_MACHINES``) must be supplied with the ``reference`` profile;
+  an absent one is listed as ``UNAVAILABLE``.
 - Software-rendered runner reports (profiles ``hosted`` and ``xvfb-ct``) are
   judged only against their runner-specific regression ceiling; strict product
   budgets are recorded as informational only. A ceiling breach flags
@@ -39,6 +44,9 @@ import judge  # noqa: E402
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 PROFILES = ("reference", *judge.CEILING_KEYS)
+# Reference machines with a recorded baseline (#3557/#3562/#3564 Linux real
+# GPU, #3558 Mac M4). Stable needs an exact-source report from each of them.
+REFERENCE_MACHINES = ("linux-gpu", "m4")
 PROFILE_LABELS = {
     "reference": "strict product budget",
     "hosted": judge.CEILING_KEYS["hosted"][1],
@@ -218,21 +226,68 @@ def evaluate_report(candidate_sha, label, profile, path, budgets):
     return base
 
 
-def consume_reports(candidate_sha, report_specs, budgets):
-    """Consume all report specs for one Stable candidate SHA."""
+def missing_reference_entry(label, supplied_profile):
+    """An explicit UNAVAILABLE row for a required reference machine."""
+    if supplied_profile is None:
+        reason = "required reference-machine report not supplied"
+    else:
+        reason = f"required reference-machine report supplied as {supplied_profile!r}, not 'reference'"
+    return {
+        "label": label,
+        "profile": "reference",
+        "threshold_label": PROFILE_LABELS["reference"],
+        "path": None,
+        "source_commit": None,
+        "source_match": False,
+        "status": "UNAVAILABLE",
+        "reason": reason,
+        "rows": [],
+        "p1_metrics": [],
+        "over_ceiling": [],
+        "over_product": [],
+        "no_evidence": [],
+        "required_reference": True,
+    }
+
+
+def consume_reports(candidate_sha, report_specs, budgets, required_reference=()):
+    """Consume all report specs for one Stable candidate SHA.
+
+    ``required_reference`` names reference machines whose exact-source report
+    must be among ``report_specs`` with the ``reference`` profile.
+    """
     normalized_candidate = normalize_sha(candidate_sha)
     if normalized_candidate is None:
         raise ValueError(f"candidate_sha must be a 40-char hex SHA, got {candidate_sha!r}")
+    labels = [label for label, _, _ in report_specs]
+    duplicates = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate report label(s): {', '.join(duplicates)}")
 
     entries = [
         evaluate_report(normalized_candidate, label, profile, path, budgets)
         for label, profile, path in report_specs
     ]
+    supplied = {label: profile for label, profile, _ in report_specs}
+    missing_required = []
+    for label in dict.fromkeys(required_reference):
+        if supplied.get(label) != "reference":
+            missing_required.append(label)
+            if label in supplied:
+                # Keep the supplied entry under its own profile; add the gap separately.
+                entries.append(missing_reference_entry(f"{label} (reference)", supplied[label]))
+            else:
+                entries.append(missing_reference_entry(label, None))
     p1_regressions = [e["label"] for e in entries if e["status"] == "P1_REGRESSION"]
     ceiling_failures = [e["label"] for e in entries if e["status"] == "CEILING_FAIL"]
     stale_reports = [e["label"] for e in entries if e["status"] == "STALE"]
     unavailable_reports = [e["label"] for e in entries if e["status"] == "UNAVAILABLE"]
-    reference_reports = [e["label"] for e in entries if e["profile"] == "reference"]
+    reference_reports = [
+        e["label"] for e in entries if e["profile"] == "reference" and not e.get("required_reference")
+    ]
+    reference_passes = [
+        e["label"] for e in entries if e["profile"] == "reference" and e["status"] == "PASS"
+    ]
 
     if not entries:
         overall = "UNAVAILABLE"
@@ -249,6 +304,9 @@ def consume_reports(candidate_sha, report_specs, budgets):
     elif unavailable_reports:
         overall = "UNAVAILABLE"
         reason = f"evidence unavailable on: {', '.join(unavailable_reports)}"
+    elif not reference_passes:
+        overall = "UNAVAILABLE"
+        reason = "no exact-source reference-machine report: strict product budgets were not judged"
     else:
         overall = "PASS"
         reason = None
@@ -260,6 +318,8 @@ def consume_reports(candidate_sha, report_specs, budgets):
         "reason": reason,
         "has_reference": bool(reference_reports),
         "reference_reports": reference_reports,
+        "required_reference": list(dict.fromkeys(required_reference)),
+        "missing_reference": missing_required,
         "p1_regressions": p1_regressions,
         "ceiling_failures": ceiling_failures,
         "stale_reports": stale_reports,
@@ -289,7 +349,12 @@ def markdown(summary, enforce):
     if not summary["reports"]:
         lines.append("| (none) | — | — | **UNAVAILABLE** | no speed-budget reports supplied |")
     for entry in summary["reports"]:
-        src_col = "✓ match" if entry["source_match"] else f"✗ `{entry['source_commit'] or 'missing'}`"
+        if entry["source_match"]:
+            src_col = "✓ match"
+        elif entry.get("required_reference"):
+            src_col = "✗ no report"
+        else:
+            src_col = f"✗ `{entry['source_commit'] or 'missing'}`"
         detail = entry.get("reason") or "all metrics within threshold"
         lines.append(
             f"| {entry['label']} | {entry['profile']} ({entry['threshold_label']}) | {src_col} | **{entry['status']}** | {detail} |"
@@ -353,6 +418,15 @@ def main(argv=None):
         metavar="[LABEL:]PROFILE=PATH",
         help="Speed report to consume (repeatable; profile is reference, hosted, or xvfb-ct)",
     )
+    parser.add_argument(
+        "--require-reference",
+        action="append",
+        metavar="LABEL",
+        help=(
+            "Reference machine whose exact-source report Stable needs (repeatable;"
+            f" default: {', '.join(REFERENCE_MACHINES)})"
+        ),
+    )
     parser.add_argument("--budgets", type=Path, default=HERE / "budgets.json")
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--markdown", type=Path)
@@ -365,7 +439,8 @@ def main(argv=None):
     try:
         budgets = judge.load_budgets(args.budgets)
         specs = [parse_report_spec(item) for item in args.report]
-        summary = consume_reports(args.candidate_sha, specs, budgets)
+        required = REFERENCE_MACHINES if args.require_reference is None else args.require_reference
+        summary = consume_reports(args.candidate_sha, specs, budgets, required)
     except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
