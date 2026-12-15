@@ -584,7 +584,7 @@ pub enum CheckError {
     Unauthorized(String),
     /// 413.
     TooLarge,
-    /// 429, with `Retry-After` in seconds when the server sent one.
+    /// 429, with numeric `Retry-After` bounded to one second through one day.
     RateLimited(Option<Duration>),
     /// 5xx.
     Server(u16),
@@ -651,7 +651,8 @@ pub fn parse(
         429 => {
             let wait = retry_after
                 .and_then(|value| value.trim().parse::<u64>().ok())
-                .map(Duration::from_secs);
+                // Bound the shared pause before adding it to an Instant.
+                .map(|seconds| Duration::from_secs(seconds.clamp(1, 86_400)));
             return Err(CheckError::RateLimited(wait));
         }
         500..=599 => return Err(CheckError::Server(status)),

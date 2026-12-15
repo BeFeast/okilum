@@ -260,6 +260,29 @@ fn rate_limit_stops_the_check_with_retry_after() {
 }
 
 #[test]
+fn rate_limit_bounds_the_spelling_deadline() {
+    for (header, expected) in [
+        ("18446744073709551615", Some(86_400)),
+        ("999999999999", Some(86_400)),
+        ("0", Some(1)),
+        ("invalid", None),
+    ] {
+        let mock = serve(move |_| {
+            let mut answer = Answer::status(429, "Too many requests");
+            answer.headers.push(("Retry-After", header.into()));
+            answer
+        });
+        let Err(CheckError::RateLimited(wait)) = run(&mock, "speling") else {
+            panic!("expected a rate limit for {header}");
+        };
+        assert_eq!(wait, expected.map(Duration::from_secs), "{header}");
+        if let Some(wait) = wait {
+            assert!(std::time::Instant::now().checked_add(wait).is_some());
+        }
+    }
+}
+
+#[test]
 fn chunks_are_capped_and_offsets_shifted() {
     // Answer like LanguageTool: flag each "speling" in the request's text.
     let mock = serve(|seen| {
