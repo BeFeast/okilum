@@ -8,7 +8,10 @@ mod password;
 mod tools;
 mod view;
 
-use gpui::{prelude::*, px, size, App, Bounds, Window, WindowBounds, WindowKind, WindowOptions};
+use gpui::{
+    prelude::*, px, size, App, Bounds, Menu, MenuItem, Window, WindowBounds, WindowKind,
+    WindowOptions,
+};
 use okilum_pdf::{configure_library_location, LibraryLocation};
 use std::ffi::OsString;
 use std::io::Write;
@@ -17,6 +20,21 @@ use view::PdfAppView;
 
 pub const APP_NAME: &str = "Okilum PDF";
 pub const APP_ID: &str = "com.befeast.okilum.pdf";
+
+gpui::actions!(okilum_pdf_app, [Quit]);
+
+fn install_app_menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| {
+        // Let action dispatch release its view borrow before shutdown callbacks run.
+        cx.defer(|cx| cx.quit());
+    });
+    cx.bind_keys([gpui::key_binding("secondary-q", Quit, None)]);
+    cx.set_menus([Menu {
+        name: APP_NAME.into(),
+        items: vec![MenuItem::action("Quit Okilum PDF", Quit)],
+        disabled: false,
+    }]);
+}
 
 const USAGE: &str = "\
 Okilum PDF — local-first PDF tool
@@ -114,6 +132,7 @@ fn main() {
     let _ = configure_library_location(LibraryLocation::new("okilum-pdf"));
 
     gpui_platform::application().run(move |cx: &mut App| {
+        install_app_menu(cx);
         let bounds = Bounds::centered(None, size(px(1366.), px(768.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -146,6 +165,28 @@ fn initial_paths(args: Vec<OsString>) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn quit_action_has_an_unscoped_shortcut(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            install_app_menu(cx);
+            assert!(cx.is_action_available(&Quit), "Quit must dispatch globally");
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let shortcut = gpui::Keystroke::parse(if cfg!(target_os = "macos") {
+                "cmd-q"
+            } else {
+                "ctrl-q"
+            })
+            .unwrap();
+            assert!(keymap.bindings_for_action(&Quit).any(|binding| {
+                binding.predicate().is_none()
+                    && binding.match_keystrokes(std::slice::from_ref(&shortcut)) == Some(false)
+            }));
+        });
+    }
+
     #[test]
     fn bare_cli_filename_has_an_output_parent() {
         let name = "Report.pdf";
