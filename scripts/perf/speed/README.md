@@ -98,6 +98,7 @@ Stable promotion consumes one or more exact-source reports (`summary.json` from
 python3 scripts/perf/speed/consume.py \
   --candidate-sha <40-char candidate sha> \
   --report linux-gpu:reference=/path/to/linux-gpu-summary.json \
+  --report m4:reference=/path/to/m4-summary.json \
   --report hosted=/path/to/hosted-summary.json \
   --report linux-ct:xvfb-ct=/path/to/ct-summary.json
 ```
@@ -110,6 +111,13 @@ Rules enforced by `consume.py`:
 - **Unavailable evidence:** zero reports, missing files, corrupt JSON, or any
   metric without finite `measured` samples produces `UNAVAILABLE` (never a
   silent pass).
+- **Reference machines are required:** each label in `REFERENCE_MACHINES`
+  (`linux-gpu`, `m4`; override with repeated `--require-reference LABEL`) must
+  be supplied with the `reference` profile, otherwise it appears as its own
+  `UNAVAILABLE` row ("required reference-machine report not supplied"). With
+  no passing exact-source reference report the result is never `PASS`:
+  hosted and `xvfb-ct` reports cannot stand in for a reference machine.
+  Duplicate labels are an error.
 - **Profiles:** `reference` judges against the strict `product_budget_ms`
   thresholds and flags breaches as `P1_REGRESSION`. `hosted` and `xvfb-ct`
   judge only against their runner-specific ceilings (`CEILING_FAIL`), keeping
@@ -118,6 +126,12 @@ Rules enforced by `consume.py`:
   verdict so Stable promotion is never blocked until Oleg authorizes enforcement
   in `docs/releases.md`. With `--enforce`, exit codes are `0` (`PASS`), `1`
   (`P1_REGRESSION` / `CEILING_FAIL`), or `2` (`STALE` / `UNAVAILABLE`).
+- **Hosted workflow:** `stable-speed.yml` runs `consume.py` on its own
+  `summary.json` (`github-hosted:hosted`) after `judge.py`, appends the table to
+  the job summary and uploads `stable-consume.json`. That step never passes
+  `--enforce`; the workflow's `enforce` input still applies to the hosted
+  ceilings in `judge.py` only. Its verdict reads `UNAVAILABLE` until the
+  reference reports are added in the Stable report.
 
 ## Files
 

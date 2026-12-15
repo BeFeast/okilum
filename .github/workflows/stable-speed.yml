@@ -104,6 +104,23 @@ jobs:
           test -f "$RUNNER_TEMP/speed/summary.json" || { echo "NO EVIDENCE: no collector summary" >&2; exit 2; }
           python3 scripts/perf/speed/judge.py "$RUNNER_TEMP/speed/summary.json" \
             --report "$RUNNER_TEMP/speed/report.json" --markdown "$GITHUB_STEP_SUMMARY" "${flags[@]}"
+      - name: Consume for Stable (report-only, #3561)
+        # The exact-source Stable verdict for this hosted report. A hosted runner
+        # is no reference machine, so without their reports it reads UNAVAILABLE.
+        # Never --enforce: blocking Stable needs Oleg's authorization in docs/releases.md.
+        if: ${{ !cancelled() }}
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/perf/speed/consume.py ]; then
+            echo "source predates the Stable consumer (#3561): no Stable verdict" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/speed"
+          python3 scripts/perf/speed/consume.py --candidate-sha "$SOURCE_SHA" \
+            --report "github-hosted:hosted=$RUNNER_TEMP/speed/summary.json" \
+            --output-json "$RUNNER_TEMP/speed/stable-consume.json" --markdown "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -111,6 +128,7 @@ jobs:
           path: |
             ${{ runner.temp }}/speed/summary.json
             ${{ runner.temp }}/speed/report.json
+            ${{ runner.temp }}/speed/stable-consume.json
             ${{ runner.temp }}/speed/**/sample.json
             ${{ runner.temp }}/speed/**/app.log
             ${{ runner.temp }}/speed/**/home/okilum/reader-diagnostic.log
