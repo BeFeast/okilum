@@ -40,3 +40,30 @@ Published paths under `https://updates.befeast.com/okilum-pdf/`:
 
 The PDF desktop app can be upgraded by installing the newer package. The
 packaging slice publishes feeds for clients and has no in-app update UI.
+
+## Unsigned beta
+
+`scripts/pdf-app/pdf-release.py stage-beta --source <sha> --directory D`
+receives the unsigned packages (`okilum-pdf-{appimage,arch,macos-unsigned,windows-unsigned}-<sha>`)
+of the one hosted `okilum-pdf.yml` push run on `main` for exactly that commit.
+The run must have passed on its original attempt, and every artifact must
+match its GitHub digest. `publish-beta --source <sha> --directory D` runs only
+for that exact `main` push. It writes under
+`https://updates.befeast.com/okilum-pdf/beta/`:
+
+- `builds/<build>/` holds the AppImage, Arch package, unsigned macOS ZIP,
+  unsigned Windows `Setup.exe`, `SHA256SUMS` and `NOTES.md`. These objects
+  are created with `If-None-Match: *`. A run that loses the create, whether it
+  is a resumed run or a concurrent one, must find identical bytes.
+- `beta.json` is written last, with `channel: beta`, `signed: false`, version
+  `0.0.<build>`, build, source, and each asset's URL, SHA-256 and size. The
+  write is conditional on the ETag read before the guard (`If-Match`, or
+  `If-None-Match: *` for the first beta). If another publisher moved it first,
+  the write gets 412, the guard runs again on the new manifest, and the write
+  is retried at most five times.
+
+The build is the hosted run number, the same number the package version
+carries. A build lower than the live `beta.json`, or the same build from
+another source, is refused; the same build and source is a no-op. The beta
+never writes `release.json`, `appcast.xml` or the Velopack feed, and it has no
+in-app update feed. Running it on each `main` push is a separate workflow change.
