@@ -9,7 +9,11 @@ predates this handoff. The waiter pushes the tooling commit to a write-once
 GitHub ref (the product source is its ancestor, so it is reachable there) and
 dispatches .github/workflows/forgejo-windows-release.yml on that ref. The
 dispatch names the product source, the Forgejo build number (5000 + run
-number), the mode and the Authenticode policy the build embeds. The hosted job
+number), the mode and the Authenticode policy the build embeds, including an
+optional publisher transition (#3921; scripts/windows/sign_policy.py). Before
+anything is pushed the waiter refuses a publisher or issuer-chain change that is
+not a complete two-release transition against the newest beta's recorded policy.
+The hosted job
 checks out the tooling and the product separately, cross-compiles the product
 and, unless the Forgejo signer packs, packs it with Velopack. The waiter accepts
 exactly one run of its ref, proven by that attempt's jobs, and only an artifact
@@ -23,7 +27,8 @@ signs and packs).
 
     windows_handoff.py inputs --tooling DIR --product DIR   (GitHub, checks the dispatch)
     windows_handoff.py previous --directory DIR             (GitHub, public-feed delta base)
-    windows_handoff.py record --output FILE                 (GitHub, artifact identity)
+    windows_handoff.py record --output FILE --policy FILE   (GitHub, artifact identity and signing policy)
+    windows_handoff.py recorded-policy --build N --output FILE  (signer, the policy a re-signed build embeds)
     windows_handoff.py run --source SHA --tooling SHA --build N --signed BOOL --archive BOOL \
         --directory target --receipt FILE --budget S        (Forgejo bridge waiter)
 
@@ -78,6 +83,10 @@ _transport.loader.exec_module(transport)
 _artifact = importlib.util.spec_from_file_location('windows_artifact_download', HERE / 'appimage_artifact.py')
 artifact = importlib.util.module_from_spec(_artifact)
 _artifact.loader.exec_module(artifact)
+_policy = importlib.util.spec_from_file_location('windows_sign_policy', HERE.parent / 'windows/sign_policy.py')
+sign_policy = importlib.util.module_from_spec(_policy)
+_policy.loader.exec_module(sign_policy)
+POLICY = sign_policy.FILE
 
 
 def check_inputs(env):
@@ -112,6 +121,7 @@ def head(directory):
 def check_checkouts(env, tooling, product, head=head):
     """The workflow tooling is the dispatched commit; the product is the requested source."""
     values = check_inputs(env)
+    sign_policy.from_env(env)
     if head(tooling) != values['GITHUB_SHA']:
         raise ValueError('Tooling checkout is not the dispatched workflow commit')
     if head(product) != values['SOURCE']:
@@ -145,6 +155,40 @@ def previous(directory, store=None):
     publish = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(publish)
     publish.prepare(Path(directory), store or PublicFeed())
+
+
+def recorded_policy(store, build):
+    """The Authenticode policy publication recorded for a build; None before #3921."""
+    data = store.call('GET', f"{CHANNEL['prefix']}/builds/{build}/release.json")
+    if data is None:
+        return None
+    metadata = json.loads(data)
+    if not isinstance(metadata, dict):
+        raise ValueError(f'Malformed release record of build {build}')
+    value = metadata.get('sign_policy')
+    return None if value is None else sign_policy.load(value)
+
+
+def previous_policy(store):
+    """(build, recorded policy) of the newest beta; (None, None) without a beta feed."""
+    try:
+        data = store.call('GET', f"{CHANNEL['prefix']}/beta/releases.beta.json")
+        if data is None:
+            return None, None
+        build = int(feed_version(data).split('.')[2])
+        return build, recorded_policy(store, build)
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f'Cannot read the previous beta signing policy: {error}') from None
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise ValueError('Malformed previous beta feed') from None
+
+
+def check_transition(policy, store, log=print):
+    """The guard: a changed publisher or chain needs both halves of the transition."""
+    build, previous = previous_policy(store)
+    if build is not None and previous is None and all(sign_policy.main(policy)):
+        log(f'::notice::Beta {build} has no recorded signing policy; the transition guard starts here', flush=True)
+    sign_policy.check_previous(policy, previous, build)
 
 
 def label(producer, attempt, invocation):
@@ -247,7 +291,8 @@ def wait(api, branch, tooling, mode, *, clock=time.monotonic, sleep=time.sleep, 
 def safe_name(name):
     path = PurePosixPath(name)
     if (path.is_absolute() or '..' in path.parts or '\\' in name
-            or not path.parts or path.parts[0] not in ('windows-dist', 'windows-release', HANDOFF)):
+            or not path.parts or path.parts[0] not in ('windows-dist', 'windows-release', HANDOFF, POLICY)
+            or (path.parts[0] in (HANDOFF, POLICY) and len(path.parts) != 1)):
         raise ValueError(f'Unexpected hosted Windows artifact entry: {name!r}')
     return path
 
@@ -258,8 +303,12 @@ def feed_version(data):
     return '.'.join(map(str, max(versions)))
 
 
-def unpack(data, digest, expected, directory):
-    """Stage only the expected exact-source, exact-build tree; anything else fails closed."""
+def unpack(data, digest, expected, directory, policy=None):
+    """Stage only the expected exact-source, exact-build tree; anything else fails closed.
+
+    The recorded signing policy is validated when present and, given the
+    dispatched `policy`, required and equal to it.
+    """
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest or ''):
         raise ValueError('Hosted Windows artifact has no digest')
     if digest != 'sha256:' + hashlib.sha256(data).hexdigest():
@@ -274,6 +323,12 @@ def unpack(data, digest, expected, directory):
         recorded = json.loads(archive.read(HANDOFF))
         if recorded != expected:
             raise ValueError(f'Hosted Windows artifact names another build: {recorded}')
+        if POLICY in names:
+            built = sign_policy.load(json.loads(archive.read(POLICY)))
+            if policy is not None and built != sign_policy.check(policy):
+                raise ValueError('Hosted Windows build embedded another signing policy')
+        elif policy is not None:
+            raise ValueError('Hosted Windows artifact lacks its signing policy record')
         required = {f'windows-dist/okilum-{version}-x86_64.zip'}
         release = {name for name in names if paths[name].parts[0] == 'windows-release'}
         if mode == 'payload':
@@ -323,9 +378,9 @@ def select_artifact(api, run, expected):
     return item
 
 
-def stage(api, run, expected, directory, fetch):
+def stage(api, run, expected, directory, fetch, policy=None):
     item = select_artifact(api, run, expected)
-    return unpack(fetch(item['id']), item['digest'], expected, directory)
+    return unpack(fetch(item['id']), item['digest'], expected, directory, policy)
 
 
 def receipt(run, item, branch, expected):
@@ -386,16 +441,21 @@ def fetch_published(data, run_id, build, root, *, api=None, fetch=None, sleep=ti
     (Path(root) / 'portable').mkdir(parents=True, exist_ok=True)
     portable[0].replace(Path(root) / 'portable' / portable[0].name)
     release.replace(Path(root) / 'windows')
+    if (staging / POLICY).exists():
+        # Beside signing.json, where publish.py records it in release.json.
+        (staging / POLICY).replace(Path(root) / 'windows' / POLICY)
     return expected['source']
 
 
-def run(args, env=os.environ, *, api=None, fetch=None, push=None, clock=time.monotonic,
+def run(args, env=os.environ, *, api=None, fetch=None, push=None, feed=None, clock=time.monotonic,
         sleep=time.sleep, invocation=None):
     started = clock()
     deadline = started + args.budget
     if not SHA.fullmatch(args.source) or not SHA.fullmatch(args.tooling):
         raise ValueError('Expected full product source and tooling SHAs')
     mode = mode_for(args.signed == 'true', args.archive == 'true', env)
+    policy = sign_policy.from_env(env)
+    check_transition(policy, feed or PublicFeed())
     api = api or transport.GitHub()
     push = push or transport.push_head
     producer, attempt = env['GITHUB_RUN_ID'], env.get('GITHUB_RUN_ATTEMPT') or '1'
@@ -412,8 +472,9 @@ def run(args, env=os.environ, *, api=None, fetch=None, push=None, clock=time.mon
         pushed = True
         inputs = {'source': args.source, 'build': str(args.build), 'mode': mode,
                   'producer': producer, 'attempt': attempt, 'invocation': invocation,
-                  'sign_subject': env.get('OKILUM_WINDOWS_SIGN_SUBJECT', ''),
-                  'sign_issuer_chain': env.get('OKILUM_WINDOWS_SIGN_ISSUER_CHAIN', '')}
+                  'sign_subject': policy['subject'], 'sign_issuer_chain': policy['issuer_chain'],
+                  'sign_transition_subject': policy['transition_subject'],
+                  'sign_transition_issuer_chain': policy['transition_issuer_chain']}
         # Exactly one POST; an ambiguous failure is not retried (no duplicate builds).
         api.request(f'actions/workflows/{Path(WORKFLOW).name}/dispatches', 'POST',
                     {'ref': branch, 'inputs': inputs})
@@ -434,7 +495,7 @@ def run(args, env=os.environ, *, api=None, fetch=None, push=None, clock=time.mon
             return 0
         # The signer's payload, or a QA build kept as a Forgejo artifact.
         fetch = fetch or (lambda artifact_id: artifact.download(api.token, artifact_id))
-        staged = unpack(fetch(item['id']), item['digest'], expected, args.directory)
+        staged = unpack(fetch(item['id']), item['digest'], expected, args.directory, policy)
         print(f'Staged hosted Windows build {args.build} ({mode}) from {args.source}: '
               f'{len(staged)} files, {hosted.get("html_url")}', flush=True)
         return 0
@@ -447,6 +508,20 @@ def run(args, env=os.environ, *, api=None, fetch=None, push=None, clock=time.mon
                       f'{transport.safe_diagnostic(error, api.token)}', flush=True)
 
 
+def write_recorded_policy(build, output, store=None, log=print):
+    """A re-signed build keeps the policy its original build embedded (#3921)."""
+    try:
+        policy = recorded_policy(store or PublicFeed(), build)
+    except (urllib.error.URLError, OSError) as error:
+        raise ValueError(f'Cannot read the signing policy of build {build}: {error}') from None
+    if policy is None:
+        log(f'::notice::Build {build} has no recorded signing policy; the re-signed build records none', flush=True)
+        return 0
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    Path(output).write_text(json.dumps(sign_policy.record(policy)))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -457,6 +532,10 @@ def main(argv=None):
     prev.add_argument('--directory', required=True)
     record = sub.add_parser('record')
     record.add_argument('--output', required=True)
+    record.add_argument('--policy', required=True)
+    recorded = sub.add_parser('recorded-policy')
+    recorded.add_argument('--build', type=int, required=True)
+    recorded.add_argument('--output', required=True)
     build = sub.add_parser('run')
     build.add_argument('--source', required=True)
     build.add_argument('--tooling', required=True)
@@ -477,7 +556,10 @@ def main(argv=None):
             return 0
         if args.command == 'record':
             Path(args.output).write_text(json.dumps(identity(os.environ)))
+            Path(args.policy).write_text(json.dumps(sign_policy.record(sign_policy.from_env(os.environ))))
             return 0
+        if args.command == 'recorded-policy':
+            return write_recorded_policy(args.build, args.output)
         if args.build <= 0 or args.budget <= 0:
             parser.error('build and budget must be positive')
         return run(args)

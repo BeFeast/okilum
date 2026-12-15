@@ -11,6 +11,13 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'updater'))
 from release import R2
 import catalog
+import importlib.util
+
+# By path: callers load this file by path too, and scripts/windows on sys.path
+# would shadow their own `publish` module.
+_policy = importlib.util.spec_from_file_location('windows_sign_policy', Path(__file__).with_name('sign_policy.py'))
+sign_policy = importlib.util.module_from_spec(_policy)
+_policy.loader.exec_module(sign_policy)
 
 CONTRACT = json.loads(Path(__file__).with_name('channel.json').read_text())
 PREFIX = CONTRACT['prefix']
@@ -61,7 +68,7 @@ def publish(root, build, source, store, portable=None, archive_only=False):
         raise ValueError('Setup is not a PE executable')
     metadata = {'build': build, 'version': version, 'source': source,
                 'setup_sha256': hashlib.sha256(setup).hexdigest(),
-                'feed': feed, **signing(root)}
+                'feed': feed, **signing(root), **recorded_policy(root)}
     # Retain an immutable installer and complete feed for exact-build promotion.
     store.put(f'{PREFIX}/builds/{build}/Setup.exe', setup, 'application/octet-stream')
     store.put(f'{PREFIX}/builds/{build}/release.json', json.dumps(metadata).encode(), 'application/json')
@@ -94,6 +101,19 @@ def signing(root):
     if record['signed'] and not re.fullmatch(r'[0-9a-f]{64}', record.get('certificate_sha256', '')):
         raise ValueError('Signed build without a signer certificate fingerprint')
     return {'signed': record['signed'], 'signer_sha256': record.get('certificate_sha256', '')}
+
+
+def recorded_policy(root):
+    """The Authenticode policy the build embedded (#3921); the next build's transition
+    guard reads it from release.json. Builds before #3921 have no record."""
+    path = root / sign_policy.FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except ValueError:
+        raise ValueError('Malformed signing policy record') from None
+    return {'sign_policy': sign_policy.record(sign_policy.load(data))}
 
 
 def prepare(root, store):
