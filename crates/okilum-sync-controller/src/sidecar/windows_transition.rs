@@ -161,24 +161,27 @@ pub(crate) fn pinned_runtime(
     );
     let certificate = u32_at(&bytes, optional + 144)? as usize;
     let certificate_size = u32_at(&bytes, optional + 148)? as usize;
-    let pin = *pins
-        .iter()
-        .find(|pin| pin.body_size == certificate)
-        .context("Windows Sync runtime differs from every pinned upstream executable body")?;
+    // PE FileAlignment padding lets two releases share a body size, so the
+    // size only selects the layout; the pin is the (size, hash) pair.
     ensure!(
-        pe <= pin.body_size.saturating_sub(264)
+        pins.iter().any(|pin| pin.body_size == certificate),
+        "Windows Sync runtime differs from every pinned upstream executable body"
+    );
+    ensure!(
+        pe <= certificate.saturating_sub(264)
             && certificate_size >= 8
             && certificate.checked_add(certificate_size) == Some(bytes.len()),
         "unsupported Windows Sync PE certificate layout"
     );
     let packaged_hash = format!("{:x}", Sha256::digest(&bytes));
-    bytes.truncate(pin.body_size);
+    bytes.truncate(certificate);
     bytes[optional + 64..optional + 68].fill(0);
     bytes[optional + 144..optional + 152].fill(0);
-    ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == pin.body_hash,
-        "Windows Sync runtime differs from the pinned upstream executable body"
-    );
+    let body_hash = format!("{:x}", Sha256::digest(&bytes));
+    let pin = *pins
+        .iter()
+        .find(|pin| pin.body_size == certificate && pin.body_hash == body_hash)
+        .context("Windows Sync runtime differs from the pinned upstream executable body")?;
     Ok((pin, packaged_hash))
 }
 

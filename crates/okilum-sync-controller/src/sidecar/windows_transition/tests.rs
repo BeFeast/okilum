@@ -274,11 +274,31 @@ fn runtime_pins_accept_the_outgoing_body_only_as_a_listed_transition() -> Result
     Ok(())
 }
 
+/// Review r1: PE FileAlignment padding lets two releases share a body size.
+/// The retained runtime must match its own (size, hash) pin even when a newer
+/// pin with the same size is listed first.
+#[test]
+fn runtime_pins_sharing_a_body_size_match_on_the_body_hash() -> Result<()> {
+    let old = image(4096, 0x11);
+    let new = image(4096, 0x22);
+    let old_pin = pin("v2.1.6", &old, 4096);
+    let new_pin = pin("v2.2.0", &new, 4096);
+    assert_ne!(old_pin.body_hash, new_pin.body_hash);
+    assert_eq!(pinned_runtime(old.clone(), &[new_pin, old_pin])?.0, old_pin);
+    assert_eq!(pinned_runtime(new.clone(), &[new_pin, old_pin])?.0, new_pin);
+    assert!(pinned_runtime(old.clone(), &[new_pin]).is_err());
+    let mut tampered = old;
+    tampered[2048] ^= 1;
+    assert!(pinned_runtime(tampered, &[new_pin, old_pin]).is_err());
+    Ok(())
+}
+
 #[test]
 fn bundled_runtime_pin_is_the_client_version() {
     assert_eq!(RUNTIME_PINS[0].version, crate::daemon::CLIENT_VERSION);
     assert_eq!(smallest_runtime_body(RUNTIME_PINS), 27_432_960);
     let mut versions: Vec<_> = RUNTIME_PINS.iter().map(|pin| pin.version).collect();
+    versions.sort_unstable();
     versions.dedup();
     assert_eq!(versions.len(), RUNTIME_PINS.len());
 }

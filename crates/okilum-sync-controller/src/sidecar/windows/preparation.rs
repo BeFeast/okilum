@@ -423,7 +423,7 @@ pub(super) fn prepare(state: &Path, sources: &Sources, deadline: Instant) -> Res
     // app with another CLIENT_VERSION must not recompute the path (#3317).
     let selection = if matches!(record.phase, Phase::Configured | Phase::Ready) {
         WindowsStore::open_existing(&text(&state)?)?
-            .read_selection(Instant::now() + Duration::from_secs(5))?
+            .read_selection(deadline.min(Instant::now() + Duration::from_secs(5)))?
     } else {
         None
     };

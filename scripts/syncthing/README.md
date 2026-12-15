@@ -64,6 +64,10 @@ with the other side in `OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT` and
 a half configuration fails the policy): the last outgoing release names the
 incoming publisher, the first incoming release names the outgoing one. Without
 that, refresh fails closed and the old background task keeps its own Sync.
+Helper refresh keeps the selected runtime, which stays signed by the outgoing
+publisher: a later release that drops the transition settings rejects that
+retained runtime again (fail closed). Keep the transition settings for as long
+as installs may still select an outgoing-signed runtime.
 A prepared runtime is always read through its published selection, never
 recomputed from the current `CLIENT_VERSION`. Helper refresh never switches the
 selected runtime (Windows has no runtime-update host yet), so a runtime bump keeps
