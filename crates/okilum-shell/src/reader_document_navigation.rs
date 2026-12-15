@@ -310,8 +310,11 @@ impl Reader {
                 if let Some(term) = jump_term {
                     s.set_search_query(term, cx);
                 }
+                s.set_spell_marks(Vec::new(), None, cx);
             });
         }
+        self.spellcheck.reset_for_note_open();
+        self.sync_reader_spellcheck(cx);
         self.trace_note_body(source.len(), window, cx);
         self.pane.outline = if self.pane.use_html {
             Vec::new()

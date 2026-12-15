@@ -1,0 +1,303 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -1574,16 +1574,19 @@
+             "code",
+             self.state.clone(),
+             vec![],
+-            node_cx.search_styles(
++            node_cx.spell_styles(
+                 &self.state,
+-                node_cx
+-                    .code_block_highlighter
+-                    .as_ref()
+-                    .map(|highlighter| display.highlighted_styles(highlighter))
+-                    .unwrap_or_default()
+-                    .into_iter()
+-                    .map(|(range, style)| (range, InlineHighlight::from(style)))
+-                    .collect(),
++                node_cx.search_styles(
++                    &self.state,
++                    node_cx
++                        .code_block_highlighter
++                        .as_ref()
++                        .map(|highlighter| display.highlighted_styles(highlighter))
++                        .unwrap_or_default()
++                        .into_iter()
++                        .map(|(range, style)| (range, InlineHighlight::from(style)))
++                        .collect(),
++                ),
+             ),
+             node_cx.link_click_handler.clone(),
+         )
+@@ -1745,6 +1748,108 @@
+     out
+ }
+ 
++/// Assign global rendered-source byte ranges to inline segments (#3928).
++pub(super) fn spell_marks(blocks: &[BlockNode], ranges: &[Range<usize>]) -> Vec<SearchMatch> {
++    if ranges.is_empty() {
++        return Vec::new();
++    }
++    fn overlaps(range: &Range<usize>, start: usize, len: usize) -> Option<Range<usize>> {
++        let end = start + len;
++        if range.end <= start || range.start >= end {
++            return None;
++        }
++        let local_start = range.start.max(start) - start;
++        let local_end = range.end.min(end) - start;
++        (local_start < local_end).then_some(local_start..local_end)
++    }
++    fn segment(
++        at: usize,
++        text: &str,
++        state: &Arc<Mutex<InlineState>>,
++        block: usize,
++        ranges: &[Range<usize>],
++        out: &mut Vec<SearchMatch>,
++    ) {
++        for range in ranges {
++            if let Some(local) = overlaps(range, at, text.len()) {
++                if text.is_char_boundary(local.start) && text.is_char_boundary(local.end) {
++                    out.push(SearchMatch {
++                        segment: Arc::as_ptr(state) as usize,
++                        range: local,
++                        block,
++                    });
++                }
++            }
++        }
++    }
++    fn paragraph(
++        p: &Paragraph,
++        block: usize,
++        at: &mut usize,
++        ranges: &[Range<usize>],
++        out: &mut Vec<SearchMatch>,
++    ) {
++        let mut text = String::new();
++        for child in &p.children {
++            text.push_str(&child.text);
++            if child.image.is_some() {
++                segment(*at, &text, &child.state, block, ranges, out);
++                *at += text.len();
++                text.clear();
++            }
++        }
++        segment(*at, &text, &p.state, block, ranges, out);
++        *at += text.len();
++    }
++    fn visit(
++        node: &BlockNode,
++        block: usize,
++        at: &mut usize,
++        ranges: &[Range<usize>],
++        out: &mut Vec<SearchMatch>,
++    ) {
++        match node {
++            BlockNode::Paragraph(p) | BlockNode::Heading { children: p, .. } => {
++                paragraph(p, block, at, ranges, out)
++            }
++            BlockNode::Root { children, .. }
++            | BlockNode::Blockquote { children, .. }
++            | BlockNode::List { children, .. }
++            | BlockNode::ListItem { children, .. } => {
++                for child in children {
++                    visit(child, block, at, ranges, out);
++                }
++            }
++            BlockNode::CodeBlock(code) => {
++                let text = code.code();
++                segment(*at, &text, &code.state, block, ranges, out);
++                *at += text.len();
++            }
++            BlockNode::Custom(node) => {
++                for part in &node.parts {
++                    for child in part.document.blocks.iter() {
++                        visit(child, block, at, ranges, out);
++                    }
++                }
++            }
++            BlockNode::Table(table) => {
++                for row in &table.children {
++                    for cell in &row.children {
++                        paragraph(&cell.children, block, at, ranges, out);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++    let mut at = 0;
++    let mut out = Vec::new();
++    for (block, node) in blocks.iter().enumerate() {
++        visit(node, block, &mut at, ranges, &mut out);
++    }
++    out
++}
++
+ /// The secondary-press listener for a whole table, when a
+ /// [`crate::text::TextView::on_table_secondary_press`] hook is installed.
+ /// The snapshot is the table's cached frame data, so it costs nothing per frame.
+@@ -1786,6 +1891,9 @@
+     pub(super) search_segments: Arc<HashMap<usize, Vec<usize>>>,
+     pub(super) search_current: usize,
+     pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
++    pub(super) spell: Arc<Vec<SearchMatch>>,
++    pub(super) spell_segments: Arc<HashMap<usize, Vec<usize>>>,
++    pub(super) spell_color: Option<gpui::Hsla>,
+     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
+     pub(crate) style: TextViewStyle,
+     pub(crate) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
+@@ -1840,6 +1948,39 @@
+         )
+     }
+ 
++    fn spell_styles(
++        &self,
++        state: &Arc<Mutex<InlineState>>,
++        styles: Vec<(Range<usize>, InlineHighlight)>,
++    ) -> Vec<(Range<usize>, InlineHighlight)> {
++        let Some(color) = self.spell_color else {
++            return styles;
++        };
++        let key = Arc::as_ptr(state) as usize;
++        combine_highlights(
++            styles,
++            self.spell_segments
++                .get(&key)
++                .into_iter()
++                .flatten()
++                .filter_map(|&index| {
++                    let hit = self.spell.get(index)?;
++                    Some((
++                        hit.range.clone(),
++                        HighlightStyle {
++                            underline: Some(gpui::UnderlineStyle {
++                                thickness: gpui::px(1.),
++                                color: Some(color),
++                                wavy: true,
++                            }),
++                            ..Default::default()
++                        }
++                        .into(),
++                    ))
++                }),
++        )
++    }
++
+     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
+         self.link_refs.insert(identifier, link);
+     }
+@@ -2038,7 +2179,10 @@
+                             ix,
+                             inline_node.state.clone(),
+                             links.clone(),
+-                            node_cx.search_styles(&inline_node.state, highlights.clone()),
++                            node_cx.spell_styles(
++                                &inline_node.state,
++                                node_cx.search_styles(&inline_node.state, highlights.clone()),
++                            ),
+                             node_cx.link_click_handler.clone(),
+                         )
+                         .search_scroll(node_cx.search_scroll.clone())
+@@ -2144,7 +2288,10 @@
+                     ix,
+                     self.state.clone(),
+                     links,
+-                    node_cx.search_styles(&self.state, highlights),
++                    node_cx.spell_styles(
++                        &self.state,
++                        node_cx.search_styles(&self.state, highlights),
++                    ),
+                     node_cx.link_click_handler.clone(),
+                 )
+                 .search_scroll(node_cx.search_scroll.clone())
+@@ -2189,7 +2336,10 @@
+                         text: text.clone().into(),
+                         links: links.clone(),
+                         tags: tags.clone(),
+-                        highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
++                        highlights: node_cx.spell_styles(
++                            &inline_node.state,
++                            node_cx.search_styles(&inline_node.state, highlights.clone()),
++                        ),
+                     });
+                 }
+ 
+@@ -2253,7 +2403,10 @@
+                 text: text.into(),
+                 links,
+                 tags,
+-                highlights: node_cx.search_styles(&self.state, highlights),
++                highlights: node_cx.spell_styles(
++                    &self.state,
++                    node_cx.search_styles(&self.state, highlights),
++                ),
+             });
+         }
+ 
+
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -154,6 +154,9 @@
+     search_reveal_pending: bool,
+     search_geometry_pending: bool,
+     search_geometry: Option<SearchGeometry>,
++    spell_marks: Arc<Vec<node::SearchMatch>>,
++    spell_segments: Arc<std::collections::HashMap<usize, Vec<usize>>>,
++    spell_color: Option<gpui::Hsla>,
+     pub(super) parsed_content: ParsedContent,
+     /// Content format (markdown / html), used for bounded synchronous parsing
+     /// of small full-replace updates.
+@@ -306,6 +309,9 @@
+             search_reveal_pending: false,
+             search_geometry_pending: false,
+             search_geometry: None,
++            spell_marks: Arc::default(),
++            spell_segments: Arc::default(),
++            spell_color: None,
+             parsed_content: Default::default(),
+             format,
+             parsed_error: None,
+@@ -326,6 +332,29 @@
+         this
+     }
+ 
++    /// Flattened rendered text; spell and search mark ranges are byte offsets here.
++    pub fn match_source(&self) -> &str {
++        self.parsed_content.document.source.as_str()
++    }
++
++    /// Wavy underlines for LanguageTool matches in rendered coordinates.
++    pub fn set_spell_marks(
++        &mut self,
++        ranges: Vec<std::ops::Range<usize>>,
++        color: Option<gpui::Hsla>,
++        cx: &mut Context<Self>,
++    ) {
++        let marks = node::spell_marks(&self.parsed_content.document.blocks, &ranges);
++        let mut segments = std::collections::HashMap::<usize, Vec<usize>>::new();
++        for (index, hit) in marks.iter().enumerate() {
++            segments.entry(hit.segment).or_default().push(index);
++        }
++        self.spell_marks = Arc::new(marks);
++        self.spell_segments = Arc::new(segments);
++        self.spell_color = if ranges.is_empty() { None } else { color };
++        cx.notify();
++    }
++
+     /// Search visible text in Markdown and HTML without rewriting source.
+     /// Matches are Unicode-case-insensitive by default and never span separate text blocks
+     /// or an inline image. An empty query clears only search decoration.
+@@ -1191,6 +1215,9 @@
+         node_cx.search = self.search_matches.clone();
+         node_cx.search_segments = self.search_segments.clone();
+         node_cx.search_current = self.search_current;
++        node_cx.spell = self.spell_marks.clone();
++        node_cx.spell_segments = self.spell_segments.clone();
++        node_cx.spell_color = self.spell_color;
+         // Align the containing block before its layout; glyph geometry from
+         // this frame must describe the scroll position used in that frame.
+         if self.search_reveal_pending {

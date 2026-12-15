@@ -47,6 +47,7 @@ mod reader_actions;
 mod reader_agent_document;
 #[cfg(not(all(unix, feature = "brain")))]
 mod reader_app_menu;
+mod reader_spellcheck;
 use okilum_shell_viewers::{
     reader_audio, reader_canvas, reader_drawing, reader_html, reader_image, reader_media,
     reader_plain_text, reader_segmented, reader_status_line, reader_url,
@@ -783,6 +784,7 @@ struct Reader {
     /// Inline marks of the published language matches on the open source
     /// editor, keyed by that editor and the published capture.
     agent_language_marks: Option<AgentLanguageMarks>,
+    spellcheck: reader_spellcheck::ReaderSpellcheck,
     /// Editor, source revision and language publication the native hover
     /// was last valid for; a change clears its cached popup (#2953).
     hover_revision: Option<(
