@@ -5,6 +5,11 @@
 //! Checking is opt-in: with `enabled` off (the default) Okilum sends no note
 //! text anywhere, whatever the per-mode switches say.
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub mod languagetool;
 
 /// LanguageTool's public check endpoint (`/v2/check` form API).
 pub const LANGUAGETOOL_ENDPOINT: &str = "https://api.languagetool.org/v2/check";
@@ -143,6 +148,52 @@ impl Settings {
     }
 }
 
+/// Whether a note in `mode` is checked at all: the service switch plus at
+/// least one of that mode's switches. Nothing is sent otherwise.
+pub fn wants_check(settings: &Settings, mode: Mode) -> bool {
+    settings.active(mode, Action::Show) || settings.active(mode, Action::Correct)
+}
+
+/// Quiet time after the last edit before a note is sent.
+pub const DEBOUNCE: Duration = Duration::from_millis(800);
+
+/// One note's checks: each new request cancels the one before it, so only
+/// the latest text is ever sent or applied.
+#[derive(Default)]
+pub struct Scheduler {
+    current: Arc<AtomicU64>,
+}
+
+/// A started check. [`Ticket::cancelled`] turns true once a newer check
+/// starts or the scheduler cancels; it is cheap to call from any thread.
+#[derive(Clone)]
+pub struct Ticket {
+    generation: u64,
+    current: Arc<AtomicU64>,
+}
+
+impl Scheduler {
+    /// Start a check and cancel the previous one.
+    pub fn begin(&self) -> Ticket {
+        let generation = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+        Ticket {
+            generation,
+            current: self.current.clone(),
+        }
+    }
+
+    /// Cancel the running check, if any (the note closed, a switch went off).
+    pub fn cancel(&self) {
+        self.current.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Ticket {
+    pub fn cancelled(&self) -> bool {
+        self.current.load(Ordering::SeqCst) != self.generation
+    }
+}
+
 /// Accept an `https` URL, or `http` only to a loopback host (a self-hosted
 /// LanguageTool server). Returns the trimmed URL.
 pub fn validate_endpoint(input: &str) -> Result<String, &'static str> {
@@ -228,6 +279,39 @@ mod tests {
                 assert_eq!(flipped.active(mode, action), flipped.switch(mode, action));
             }
         }
+    }
+
+    #[test]
+    fn checks_need_the_service_and_a_mode_switch() {
+        let mut settings = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        assert!(wants_check(&settings, Mode::Read));
+        settings.read = ModeOptions {
+            show: false,
+            correct: false,
+        };
+        assert!(!wants_check(&settings, Mode::Read));
+        assert!(wants_check(&settings, Mode::Edit));
+        settings.read.correct = true;
+        assert!(wants_check(&settings, Mode::Read));
+        settings.enabled = false;
+        assert!(!wants_check(&settings, Mode::Read));
+        assert!(!wants_check(&settings, Mode::Edit));
+    }
+
+    #[test]
+    fn a_newer_check_cancels_the_older() {
+        let scheduler = Scheduler::default();
+        let first = scheduler.begin();
+        assert!(!first.cancelled());
+        let second = scheduler.begin();
+        assert!(first.cancelled());
+        assert!(!second.cancelled());
+        scheduler.cancel();
+        assert!(second.cancelled());
+        assert!(!scheduler.begin().cancelled());
     }
 
     #[test]

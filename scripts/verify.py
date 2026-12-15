@@ -1038,6 +1038,122 @@ def start_feedback_intake(output):
     return server, endpoint
 
 
+LANGUAGETOOL_MISSPELLINGS = {'sentense': 'sentence', 'speling': 'spelling', 'teh': 'the', 'biuld': 'build'}
+LANGUAGETOOL_AUTH_REFUSED = ("Error: org.languagetool.server.AuthException: No user found for given "
+                             "username and given api key")
+
+
+def start_languagetool_mock(output, spec):
+    """Loopback LanguageTool `/v2/check` (#3927). Flags a few fixed misspellings in
+    the request's checked text only, with UTF-16 offsets over text plus markup as
+    LanguageTool counts them, and records every request's form in
+    `languagetool-requests.jsonl`. `{username, api_key}` makes other credentials
+    a 403 like Premium's."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs
+
+    spec = spec if isinstance(spec, dict) else {}
+    require(set(spec) <= {'username', 'api_key'}, f'Unknown languagetool_mock keys: {spec}')
+    log = output / 'languagetool-requests.jsonl'
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def reply(self, status, body, ctype='application/json'):
+            data = body.encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length', '0'))
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode('utf-8'),
+                                                 keep_blank_values=True).items()}
+            parts = json.loads(form['data'])['annotation'] if 'data' in form else [{'text': form.get('text', '')}]
+            record = {'path': self.path, 'fields': sorted(form), 'form': form,
+                      'checked_text': ''.join(p.get('text', '') for p in parts),
+                      'markup': [p['markup'] for p in parts if 'markup' in p]}
+            with lock, log.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+            if 'username' in form or 'apiKey' in form:
+                if (form.get('username'), form.get('apiKey')) != (spec.get('username'), spec.get('api_key')):
+                    return self.reply(403, LANGUAGETOOL_AUTH_REFUSED, 'text/plain')
+            matches, offset = [], 0
+            for part in parts:
+                piece = part.get('text', part.get('markup', ''))
+                if 'text' in part:
+                    for found in re.finditer(r'[A-Za-z]+', piece):
+                        fix = LANGUAGETOOL_MISSPELLINGS.get(found.group(0).lower())
+                        if fix:
+                            matches.append({
+                                'message': 'Possible spelling mistake found.',
+                                'shortMessage': 'Spelling mistake',
+                                'replacements': [{'value': fix}],
+                                'offset': offset + len(piece[:found.start()].encode('utf-16-le')) // 2,
+                                'length': len(found.group(0)),
+                                'rule': {'id': 'MORFOLOGIK_RULE_EN_US', 'issueType': 'misspelling'},
+                            })
+                offset += len(piece.encode('utf-16-le')) // 2
+            self.reply(200, json.dumps({'language': {'code': 'en-US'}, 'matches': matches}))
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f'http://127.0.0.1:{server.server_address[1]}/v2/check', log
+
+
+def check_languagetool_requests(log, rule):
+    """{count, last: {form field: value}, markup_contains: [...], checked_absent: [...]}."""
+    require(set(rule) <= {'count', 'last', 'markup_contains', 'checked_absent'},
+            f'Unknown languagetool_requests keys: {rule}')
+    records = [json.loads(line) for line in log.read_text(encoding='utf-8').splitlines()] if log.exists() else []
+    check = {'count': len(records)}
+    if 'count' in rule:
+        require(len(records) == rule['count'], check)
+    if records:
+        last = records[-1]
+        check['last_fields'] = last['fields']
+        check['last_markup'] = last['markup']
+        check['last_checked_text'] = last['checked_text']
+        for key, value in rule.get('last', {}).items():
+            require(last['form'].get(key) == value, {**check, 'expected_field': key,
+                                                      'found': last['form'].get(key)})
+        for markup in rule.get('markup_contains', ()):
+            require(any(markup in m for m in last['markup']), {**check, 'expected_markup': markup})
+        for word in rule.get('checked_absent', ()):
+            require(word not in last['checked_text'], {**check, 'checked_word': word})
+    else:
+        require(not ({'last', 'markup_contains', 'checked_absent'} & set(rule)), check)
+    return check
+
+
+def click_word(rig, spec, shot, default_region):
+    """`click_word` as a mapping {word, below, region, offset} (#3927): click the centre of
+    the first OCR word box (plus `offset`) that matches after trimming border noise.
+    `below` picks the first match under that word, for repeated labels. The string form
+    (one exact, unique match) is unchanged."""
+    require(set(spec) <= {'word', 'below', 'region', 'offset'}, f'Unknown click_word keys: {spec}')
+    subprocess.run(['grim', str(shot)], env=rig.env, check=True)
+    found = words(shot, spec.get('region', default_region or [0, 0, 1366, 768]))
+    def clean(text):
+        # Button and input borders often OCR as `_\\` or `|` glued to the word.
+        return re.sub(r'^[^0-9A-Za-z]+|[^0-9A-Za-z]+$', '', text)
+    floor = -1
+    if 'below' in spec:
+        anchor = next((w for w in found if clean(w['text']) == spec['below']), None)
+        require(anchor is not None, {'click_word_missing': spec['below'], 'words': [w['text'] for w in found]})
+        floor = anchor['bottom']
+    match = next((w for w in found if clean(w['text']) == spec['word'] and w['top'] > floor), None)
+    require(match is not None, {'click_word_missing': spec['word'], 'words': [w['text'] for w in found]})
+    dx, dy = spec.get('offset', (0, 0))
+    point = ((match['left'] + match['right']) // 2 + dx, (match['top'] + match['bottom']) // 2 + dy)
+    rig.click(*point)
+    return point
+
+
 def _count_color_pixels(image_path, rgb):
     r, g, b = rgb
     raw = capture(
@@ -1858,6 +1974,8 @@ def run_app(args, scenario, output, result):
         t3 = None
         t3_opened_url = None
         feedback_intake_server = None
+        languagetool_server = None
+        languagetool_log = None
         feedback_intake_endpoint = None
         update_proxy = None
         side_procs = []
@@ -1891,6 +2009,9 @@ def run_app(args, scenario, output, result):
                 rig.env['OKILUM_VERIFY_FEEDBACK_ATTACH'] = str(feedback_attach)
                 rig.env['OKILUM_VERIFY_FEEDBACK_MANIFEST'] = str(feedback_manifest)
                 rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'
+            if scenario.get('languagetool_mock'):
+                languagetool_server, result['languagetool_endpoint'], languagetool_log = (
+                    start_languagetool_mock(output, scenario['languagetool_mock']))
             if scenario.get('feedback_intake'):
                 feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output)
                 result['feedback_intake_endpoint'] = feedback_intake_endpoint
@@ -2145,7 +2266,11 @@ def run_app(args, scenario, output, result):
                                     check['cursor_screenshot'] = str(cursor_shot)
                                 # Give the client time to request the compositor grab before motion.
                                 rig.drag(x, y, x + dx, y + dy, press_delay=.12)
-                            if 'click_word' in step:
+                            if isinstance(step.get('click_word'), dict):
+                                check['click_word'] = click_word(
+                                    rig, step['click_word'], output / f'{name}-before-click.png',
+                                    scenario.get('region'))
+                            elif 'click_word' in step:
                                 rig.shot(shot)
                                 found = words(shot, step.get('click_region', step.get('region', scenario['region'])))
                                 matches = [word for word in found if word['text'] == step['click_word']]
@@ -2187,6 +2312,10 @@ def run_app(args, scenario, output, result):
                                 typed = (step['type'].replace('{vault}', str(vault))
                                          .replace('{companion}', str(companion or ''))
                                          .replace('{scratch}', str(root)))
+                                if '{languagetool_endpoint}' in typed:
+                                    require('languagetool_endpoint' in result,
+                                            '{languagetool_endpoint} needs languagetool_mock')
+                                    typed = typed.replace('{languagetool_endpoint}', result['languagetool_endpoint'])
                                 if '{kibana_endpoint}' in typed:
                                     require('kibana_endpoint' in result, '{kibana_endpoint} needs a kibana fixture')
                                     typed = typed.replace('{kibana_endpoint}', result['kibana_endpoint'])
@@ -2498,6 +2627,29 @@ def run_app(args, scenario, output, result):
                                     break
                                 time.sleep(.1)
                             require(matched, {**check, 'expected_state_json': step['state_json']})
+                        if 'state_text_absent' in step:
+                            # {state-relative file: [strings that must not be in it]}.
+                            check['state_text_absent'] = {}
+                            for rel, needles in step['state_text_absent'].items():
+                                require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
+                                        f'State path must stay inside state: {rel}')
+                                path = state / rel
+                                body = path.read_text(errors='replace') if path.is_file() else ''
+                                check['state_text_absent'][rel] = {'bytes': len(body), 'exists': path.is_file()}
+                                for needle in needles:
+                                    require(needle not in body, {**check, 'found_in_state': needle})
+                        if 'languagetool_requests' in step:
+                            require(languagetool_log is not None, 'languagetool_requests needs languagetool_mock')
+                            deadline = time.monotonic() + float(step.get('languagetool_timeout', 6))
+                            while True:
+                                try:
+                                    check['languagetool_requests'] = check_languagetool_requests(
+                                        languagetool_log, step['languagetool_requests'])
+                                    break
+                                except Exception:
+                                    if time.monotonic() > deadline:
+                                        raise
+                                    time.sleep(.2)
                         if 'vault_file_bytes' in step:
                             check['vault_file_bytes'] = {}
                             for pattern, original in step['vault_file_bytes'].items():
@@ -2751,6 +2903,9 @@ def run_app(args, scenario, output, result):
                     update_proxy.close()
             if t3 is not None:
                 t3.close()
+            if languagetool_server is not None:
+                languagetool_server.shutdown()
+                languagetool_server.server_close()
             if feedback_intake_server is not None:
                 feedback_intake_server.shutdown()
                 feedback_intake_server.server_close()

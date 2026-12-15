@@ -1,0 +1,105 @@
+# Issue #3927 (slice 2 of #3919): Settings → Spelling tests the LanguageTool
+# server with a fixed sample (code and URLs sent as markup, never checked),
+# and an optional Premium username + API key that the rig's missing Secret
+# Service refuses is used for this session only, never written to the UI
+# state file, and sent as form fields on the next check.
+note: |
+  # Spelling client
+
+  This note has a speling mistake.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: spelling
+languagetool_mock:
+  username: verify-user@example.org
+  api_key: verify-key-3927
+region: [292, 100, 782, 560]
+ready_text: Spelling client
+steps:
+  - id: open-spelling-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text: [Check spelling with LanguageTool, Okilum sends no note text anywhere]
+  - id: service-on
+    click: [1033, 261]
+    wait: 0.5
+    text: note text is sent to the server below
+    state_json:
+      reader-ui.json:
+        spellcheck.enabled: true
+  - id: focus-endpoint
+    click: [790, 397]
+    wait: 0.3
+  - id: type-mock-endpoint
+    keys: [a]
+    mods: [ctrl]
+    type: '{languagetool_endpoint}'
+    wait: 0.3
+  - id: save-endpoint
+    click: [1030, 397]
+    wait: 0.5
+    text_absent: Use https, or http only
+    languagetool_requests:
+      count: 0
+  - id: scroll-to-premium
+    scroll: [760, 500, 900]
+    wait: 0.6
+    text_order:
+      - LanguageTool Premium
+      - Username and API key
+      - No API key
+      - Test the server
+  - id: check-sample-free
+    click_word: {word: Check, below: Test}
+    wait: 1.5
+    text: possible mistake in the sample
+    languagetool_requests:
+      count: 1
+      last: {language: auto}
+      markup_contains: ['`cargo biuld`', 'https://example.org/teh']
+      checked_absent: [biuld, teh, example]
+  - id: focus-username
+    click_word: {word: Account, below: Premium}
+    wait: 0.3
+  - id: type-username
+    type: verify-user@example.org
+    wait: 0.3
+  - id: focus-key
+    click_word: {word: Paste, below: Premium}
+    wait: 0.3
+  - id: type-key
+    type: verify-key-3927
+    wait: 0.3
+  - id: save-key-refused
+    click_word: {word: Save, below: Premium}
+    wait: 1.5
+    text: [use this key for this session only]
+    text_absent: verify-key-3927
+  - id: scroll-before-use-for-session
+    scroll: [760, 500, 900]
+    wait: 0.6
+  - id: use-for-session
+    click_word: {word: Use, below: Premium}
+    wait: 0.8
+    text: in use for this session only
+    state_text_absent:
+      reader-ui.json: [verify-key-3927, verify-user]
+  - id: scroll-before-check-sample-premium
+    scroll: [760, 500, 900]
+    wait: 0.6
+  - id: check-sample-premium
+    click_word: {word: Check, below: Test}
+    wait: 1.5
+    text: possible mistake in the sample
+    languagetool_requests:
+      count: 2
+      last:
+        language: auto
+        username: verify-user@example.org
+        apiKey: verify-key-3927
+    state_text_absent:
+      reader-ui.json: [verify-key-3927]

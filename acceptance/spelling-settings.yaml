@@ -87,7 +87,8 @@ steps:
       - Highlight mistakes while editing
       - Offer corrections while editing
   - id: edit-correct-off
-    click: [1033, 593]
+    # The switch right of "Offer corrections while editing" (#3927 added rows below).
+    click_word: {word: corrections, below: Edit, offset: [469, 11]}
     wait: 0.5
     state_json:
       reader-ui.json:
