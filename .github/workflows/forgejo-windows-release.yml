@@ -48,6 +48,13 @@ on:
       sign_issuer_chain:
         description: 'OKILUM_WINDOWS_SIGN_ISSUER_CHAIN embedded by the build'
         default: ''
+      # A publisher or issuer-chain change (#3317, #3921): both or neither.
+      sign_transition_subject:
+        description: 'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT embedded by the build'
+        default: ''
+      sign_transition_issuer_chain:
+        description: 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN embedded by the build'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -158,6 +165,12 @@ jobs:
       PRODUCER: ${{ inputs.producer }}
       ATTEMPT: ${{ inputs.attempt }}
       INVOCATION: ${{ inputs.invocation }}
+      # The Authenticode policy Cargo embeds in the app and the supervisor; the
+      # inputs check validates it and `record` writes it beside the identity.
+      OKILUM_WINDOWS_SIGN_SUBJECT: ${{ inputs.sign_subject }}
+      OKILUM_WINDOWS_SIGN_ISSUER_CHAIN: ${{ inputs.sign_issuer_chain }}
+      OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT: ${{ inputs.sign_transition_subject }}
+      OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN: ${{ inputs.sign_transition_issuer_chain }}
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "4"
       XWIN_CACHE_DIR: ${{ github.workspace }}/target/xwin-sdk
@@ -237,9 +250,6 @@ jobs:
           scripts/vendor-setup.sh --verify
       - name: Cross-compile Reader and install packager
         working-directory: product
-        env:
-          OKILUM_WINDOWS_SIGN_SUBJECT: ${{ inputs.sign_subject }}
-          OKILUM_WINDOWS_SIGN_ISSUER_CHAIN: ${{ inputs.sign_issuer_chain }}
         run: |
           export OKILUM_BUILD_VERSION="$BUILD"
           export OKILUM_RELEASE_VERSION="0.1.$BUILD"
@@ -262,7 +272,7 @@ jobs:
           python3 -m unittest discover -s scripts/windows -p 'test_*.py'
       - name: Record the handoff identity
         working-directory: product
-        run: python3 ../tooling/scripts/releases/windows_handoff.py record --output target/handoff.json
+        run: python3 ../tooling/scripts/releases/windows_handoff.py record --output target/handoff.json --policy target/sign-policy.json
       # The signer needs the whole payload; a packed beta needs only the release
       # and the portable ZIP (~145 MB less for release-publish to fetch).
       - name: Upload the signer payload
@@ -272,6 +282,7 @@ jobs:
           name: windows-beta
           path: |
             product/target/handoff.json
+            product/target/sign-policy.json
             product/target/windows-dist/
           retention-days: 3
           if-no-files-found: error
@@ -282,6 +293,7 @@ jobs:
           name: windows-beta
           path: |
             product/target/handoff.json
+            product/target/sign-policy.json
             product/target/windows-dist/okilum-*-x86_64.zip
             product/target/windows-release/
           retention-days: 3

@@ -122,6 +122,10 @@ jobs:
           # Embedded by the build (the Sync sidecar's Authenticode policy); not secrets.
           OKILUM_WINDOWS_SIGN_SUBJECT: ${{ vars.OKILUM_WINDOWS_SIGN_SUBJECT }}
           OKILUM_WINDOWS_SIGN_ISSUER_CHAIN: ${{ vars.OKILUM_WINDOWS_SIGN_ISSUER_CHAIN }}
+          # Set only around a publisher or issuer-chain change (#3317, #3921):
+          # both or neither. The waiter refuses a change without the transition.
+          OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT: ${{ vars.OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT }}
+          OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN: ${{ vars.OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN }}
           SIGNED: ${{ steps.signing.outputs.on }}
           ARCHIVE: ${{ inputs.source != '' }}
         timeout-minutes: 56
@@ -141,6 +145,14 @@ jobs:
         with:
           name: windows-payload
           path: target/windows-dist/
+          retention-days: 1
+      # The exact policy the payload embeds, for its release.json (#3921).
+      - name: Hand the payload's signing policy to the signer
+        if: steps.signing.outputs.on == 'true'
+        uses: https://code.forgejo.org/actions/upload-artifact@v3
+        with:
+          name: windows-sign-policy
+          path: target/sign-policy.json
           retention-days: 1
 
       # A branch or pull-request build (QA, never published) is staged by the
@@ -241,6 +253,17 @@ jobs:
         with:
           name: windows-payload
           path: target/windows-dist
+      # The policy the payload embeds (#3921): the build's own record, or for a
+      # re-sign the one publication recorded for the original build.
+      - name: Receive the payload's signing policy
+        if: needs.select.outputs.resign == ''
+        uses: https://code.forgejo.org/actions/download-artifact@v3
+        with:
+          name: windows-sign-policy
+          path: target/sign-policy
+      - name: Read the re-signed build's signing policy
+        if: needs.select.outputs.resign != ''
+        run: python3 scripts/releases/windows_handoff.py recorded-policy --build "${{ needs.select.outputs.resign }}" --output target/sign-policy/sign-policy.json
       - name: Restore previous beta package for delta
         if: inputs.source == ''
         env:
@@ -264,6 +287,9 @@ jobs:
             echo "$RESIGN_SOURCE" > target/windows-release/release-source.txt
           else
             git rev-parse HEAD > target/windows-release/release-source.txt
+          fi
+          if [ -f target/sign-policy/sign-policy.json ]; then
+            cp target/sign-policy/sign-policy.json target/windows-release/sign-policy.json
           fi
           python3 -m unittest discover -s scripts/windows -p 'test_*.py'
       - name: Upload installer for Windows QA

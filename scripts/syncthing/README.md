@@ -68,6 +68,22 @@ Helper refresh keeps the selected runtime, which stays signed by the outgoing
 publisher: a later release that drops the transition settings rejects that
 retained runtime again (fail closed). Keep the transition settings for as long
 as installs may still select an outgoing-signed runtime.
+The release workflows take the pair from the Forgejo variables
+`OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT` and `_ISSUER_CHAIN` (#3921): the
+Windows beta waiter forwards them to the hosted build, which embeds them in the
+app and the supervisor. Each build records its policy (`sign-policy.json`,
+kept by publication in `builds/<build>/release.json`), and the waiter refuses,
+before anything is built, a half pair, a pair naming the build's own policy, or a
+publisher or issuer-chain change against the newest beta unless that beta named
+the new policy and this build names the old one
+(`scripts/windows/sign_policy.py`). So the procedure is: set the transition
+variables to the incoming policy and ship one beta (the last outgoing release);
+then set the main variables to the incoming policy and the transition variables
+to the outgoing one and ship (the first incoming release). A re-sign keeps the
+record of the build it re-signs. Betas published before #3921 have no record;
+the guard starts with the first recorded one. Stable promotion is not checked:
+promote a last outgoing release to Stable before any incoming one, and keep the
+incoming transition variables until Stable has an incoming release too.
 A prepared runtime is always read through its published selection, never
 recomputed from the current `CLIENT_VERSION`. Helper refresh never switches the
 selected runtime (Windows has no runtime-update host yet), so a runtime bump keeps

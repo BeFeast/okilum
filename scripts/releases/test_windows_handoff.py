@@ -32,6 +32,46 @@ ENV = {'GITHUB_RUN_ID': '77', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_REF': 'refs/hea
        'OKILUM_WINDOWS_SIGN_ISSUER_CHAIN': '["CN=Example CA,C=PL"]'}
 
 
+SUBJECT = ENV['OKILUM_WINDOWS_SIGN_SUBJECT']
+CHAIN = ENV['OKILUM_WINDOWS_SIGN_ISSUER_CHAIN']
+NEW_SUBJECT = 'CN=New Publisher,C=IL'
+NEW_CHAIN = '["CN=New CA,C=US", "CN=New Root,C=US"]'
+TRANSITION = {'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': NEW_SUBJECT,
+              'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': NEW_CHAIN}
+
+
+def policy(subject=SUBJECT, chain=CHAIN, transition_subject='', transition_chain=''):
+    return {'subject': subject, 'issuer_chain': chain, 'transition_subject': transition_subject,
+            'transition_issuer_chain': transition_chain}
+
+
+def policy_record(**changes):
+    return json.dumps({'schema': 1, **policy(**changes)})
+
+
+class FakeFeed:
+    """The public root: the newest beta and the policy its release.json recorded."""
+
+    def __init__(self, build=25000, recorded=None, release=True, error=None):
+        self.build, self.recorded, self.release, self.error = build, recorded, release, error
+        self.calls = []
+
+    def call(self, method, path):
+        self.calls.append((method, path))
+        if self.error:
+            raise self.error
+        if method != 'GET':
+            raise ValueError('read-only')
+        if path == 'okilum/windows/beta/releases.beta.json':
+            return None if self.build is None else feed(f'0.1.{self.build}').encode()
+        if path == f'okilum/windows/builds/{self.build}/release.json' and self.release:
+            data = {'build': self.build, 'signed': True}
+            if self.recorded is not None:
+                data['sign_policy'] = {'schema': 1, **self.recorded}
+            return json.dumps(data).encode()
+        return None
+
+
 def identity(mode='delta', **changes):
     return {'source': SHA, 'tooling': TOOLING, 'build': BUILD, 'mode': mode, 'producer': '77',
             'attempt': '1', 'invocation': NONCE, **changes}
@@ -42,7 +82,7 @@ def feed(*versions):
 
 
 def entries(mode='delta', **changes):
-    files = {handoff.HANDOFF: json.dumps(identity(mode)),
+    files = {handoff.HANDOFF: json.dumps(identity(mode)), handoff.POLICY: policy_record(),
              'windows-dist/okilum.exe': b'MZexe', 'windows-dist/okilum-sync-supervisor.exe': b'MZhelper',
              f'windows-dist/okilum-{VERSION}-x86_64.zip': b'zip', 'windows-dist/gpui-shaders/src/shaders.hlsl': b'h'}
     if mode != 'payload':
@@ -208,7 +248,8 @@ class WorkflowTests(unittest.TestCase):
     def test_dispatch_inputs_match_the_waiter(self):
         inputs = set(self.on['workflow_dispatch']['inputs'])
         self.assertEqual(inputs, {'source', 'build', 'mode', 'producer', 'attempt', 'invocation',
-                                  'sign_subject', 'sign_issuer_chain'})
+                                  'sign_subject', 'sign_issuer_chain',
+                                  'sign_transition_subject', 'sign_transition_issuer_chain'})
         # The PR lane keeps its push trigger; main pushes seed the beta caches.
         self.assertEqual(self.on['push'], {'branches': ['forgejo-windows-release-pr/**', 'main']})
 
@@ -330,6 +371,7 @@ class WorkflowTests(unittest.TestCase):
         main = "github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
         self.assertEqual(uploads, {
             'windows-payload': "steps.signing.outputs.on == 'true'",
+            'windows-sign-policy': "steps.signing.outputs.on == 'true'",
             'okilum-windows-velopack': "steps.signing.outputs.on != 'true' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')",
             'windows-handoff': f"steps.signing.outputs.on != 'true' && {main}"})
         step = next(s for s in self.release['steps'] if 'windows_handoff.py run' in s.get('run', ''))
@@ -484,7 +526,7 @@ class RunTests(unittest.TestCase):
     def push(self, branch, sha, token):
         self.pushed.append((branch, sha))
 
-    def go(self, api, files, env=ENV, **changes):
+    def go(self, api, files, env=ENV, feed=None, **changes):
         data = archive(files)
         api.artifacts = [uploaded(data)]
         clock = Clock()
@@ -494,7 +536,8 @@ class RunTests(unittest.TestCase):
             return data
         with contextlib.redirect_stdout(io.StringIO()):
             return handoff.run(args(directory=str(self.directory), receipt=str(self.receipt), **changes),
-                               dict(env), api=api, fetch=fetch, push=self.push, clock=clock,
+                               dict(env), api=api, fetch=fetch, push=self.push, feed=feed or FakeFeed(),
+                               clock=clock,
                                sleep=clock.sleep, invocation=NONCE)
 
     def test_pushes_the_tooling_commit_dispatches_once_on_its_ref_and_writes_a_receipt(self):
@@ -507,7 +550,8 @@ class RunTests(unittest.TestCase):
             'ref': BRANCH, 'inputs': {
                 'source': SHA, 'build': str(BUILD), 'mode': 'delta', 'producer': '77', 'attempt': '1',
                 'invocation': NONCE, 'sign_subject': ENV['OKILUM_WINDOWS_SIGN_SUBJECT'],
-                'sign_issuer_chain': ENV['OKILUM_WINDOWS_SIGN_ISSUER_CHAIN']}})])
+                'sign_issuer_chain': ENV['OKILUM_WINDOWS_SIGN_ISSUER_CHAIN'],
+                'sign_transition_subject': '', 'sign_transition_issuer_chain': ''}})])
         self.assertEqual(api.calls[-1], ('DELETE', 'git/refs/heads/' + BRANCH, None))
         # A main beta copies nothing: publication fetches and re-verifies the bytes.
         self.assertEqual(self.fetched, [])
@@ -609,7 +653,8 @@ class ReceiptTests(unittest.TestCase):
                                  'windows/BeFeast.Okilum-0.1.25123-beta-delta.nupkg',
                                  'windows/BeFeast.Okilum-0.1.25123-beta-full.nupkg',
                                  'windows/BeFeast.Okilum-beta-Setup.exe',
-                                 'windows/release-source.txt', 'windows/releases.beta.json'])
+                                 'windows/release-source.txt', 'windows/releases.beta.json',
+                                 'windows/sign-policy.json'])
 
     def test_receipt_of_another_run_build_mode_or_shape_is_refused(self):
         for name, change in {'run': {'producer': '78'}, 'build': {'build': BUILD + 1},
@@ -648,6 +693,207 @@ class ReceiptTests(unittest.TestCase):
         for artifacts in ([receipt, copies[0]], [receipt, {**receipt, 'id': 4}]):
             with self.subTest(artifacts=artifacts), self.assertRaises(ValueError):
                 publication.windows_receipt(artifacts, 77)
+
+
+class TransitionForwardingTests(unittest.TestCase):
+    """#3921: the transition pair reaches Cargo for the app and the supervisor; blank stays blank."""
+
+    def setUp(self):
+        self.github = yaml.safe_load((ROOT / handoff.WORKFLOW).read_text())
+        self.beta = self.github['jobs'][handoff.JOB]
+        self.forgejo = yaml.safe_load((ROOT / '.forgejo/workflows/windows-diagnostic.yml').read_text())['jobs']
+
+    def dispatched(self, env, **kwargs):
+        run = RunTests('test_branch_build_packs_without_delta')
+        run.setUp()
+        self.addCleanup(run.tmp.cleanup)
+        api = FakeApi()
+        files = entries(**{handoff.POLICY: json.dumps(handoff.sign_policy.record(handoff.sign_policy.from_env(env)))})
+        self.assertEqual(run.go(api, files, env=env, **kwargs), 0)
+        return next(c for c in api.calls if c[1].endswith('/dispatches'))[2]['inputs']
+
+    def test_waiter_dispatches_both_transition_values(self):
+        inputs = self.dispatched({**ENV, **TRANSITION})
+        self.assertEqual((inputs['sign_transition_subject'], inputs['sign_transition_issuer_chain']),
+                         (NEW_SUBJECT, NEW_CHAIN))
+        self.assertEqual((inputs['sign_subject'], inputs['sign_issuer_chain']), (SUBJECT, CHAIN))
+
+    def test_blank_transition_stays_blank(self):
+        for blank in ({}, {'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': '', 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': ' '}):
+            with self.subTest(blank=blank):
+                inputs = self.dispatched({**ENV, **blank})
+                self.assertEqual((inputs['sign_transition_subject'], inputs['sign_transition_issuer_chain']), ('', ''))
+        self.assertEqual(handoff.sign_policy.from_env({}), policy('', ''))
+
+    def test_hosted_build_step_embeds_all_four_values(self):
+        inputs = self.github['on' if 'on' in self.github else True]['workflow_dispatch']['inputs']
+        for name in ('sign_transition_subject', 'sign_transition_issuer_chain'):
+            self.assertEqual(inputs[name]['default'], '')
+        expected = {variable: f'${{{{ inputs.sign_{name} }}}}' for name, variable in handoff.sign_policy.ENV.items()}
+        # Job-wide: the inputs check, Cargo (the app and the supervisor) and the record see one policy.
+        self.assertEqual({k: v for k, v in self.beta['env'].items() if k.startswith('OKILUM_WINDOWS_SIGN')}, expected)
+        build = next(s for s in self.beta['steps'] if s.get('name') == handoff.BUILD_STEP)
+        self.assertFalse(any(k.startswith('OKILUM_WINDOWS_SIGN') for k in (build.get('env') or {})))
+        self.assertIn('bash scripts/build-windows-ci.sh', build['run'])
+        script = (ROOT / 'scripts/build-windows-ci.sh').read_text()
+        for crate in ('okilum-shell', 'okilum-sync-supervisor'):
+            self.assertIn(crate, script)
+        record = next(s for s in self.beta['steps'] if 'windows_handoff.py record' in s.get('run', ''))
+        self.assertIn('--policy target/sign-policy.json', record['run'])
+        for upload in (s for s in self.beta['steps'] if 'upload-artifact' in s.get('uses', '')):
+            self.assertIn('product/target/sign-policy.json', upload['with']['path'].split())
+
+    def test_forgejo_waiter_forwards_the_transition_variables(self):
+        step = next(s for s in self.forgejo['release']['steps'] if 'windows_handoff.py run' in s.get('run', ''))
+        for variable in handoff.sign_policy.ENV.values():
+            self.assertEqual(step['env'][variable], f'${{{{ vars.{variable} }}}}')
+
+    def test_signed_release_records_the_payload_policy(self):
+        steps = self.forgejo['package']['steps']
+        received = next(s for s in steps if s.get('name') == "Receive the payload's signing policy")
+        self.assertEqual((received['if'], received['with']), ("needs.select.outputs.resign == ''",
+                         {'name': 'windows-sign-policy', 'path': 'target/sign-policy'}))
+        resigned = next(s for s in steps if s.get('name') == "Read the re-signed build's signing policy")
+        self.assertEqual(resigned['if'], "needs.select.outputs.resign != ''")
+        self.assertIn('windows_handoff.py recorded-policy --build', resigned['run'])
+        self.assertIn('--output target/sign-policy/sign-policy.json', resigned['run'])
+        package = next(s for s in steps if s.get('name') == 'Sign, package and verify')
+        self.assertIn('cp target/sign-policy/sign-policy.json target/windows-release/sign-policy.json', package['run'])
+        upload = next(s for s in self.forgejo['release']['steps'] if s.get('with', {}).get('name') == 'windows-sign-policy')
+        self.assertEqual(upload['with']['path'], 'target/sign-policy.json')
+
+    def test_record_writes_the_exact_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**InputTests.GOOD, **ENV, **TRANSITION}
+            out, recorded = Path(tmp) / 'handoff.json', Path(tmp) / 'sign-policy.json'
+            from unittest import mock
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(handoff.main(['record', '--output', str(out), '--policy', str(recorded)]), 0)
+            self.assertEqual(json.loads(recorded.read_text()),
+                             {'schema': 1, **policy(transition_subject=NEW_SUBJECT, transition_chain=NEW_CHAIN)})
+            self.assertEqual(json.loads(out.read_text()), identity())
+
+
+class TransitionPolicyTests(unittest.TestCase):
+    """#3921: both or neither, and a changed publisher is a complete two-release transition."""
+
+    def test_half_or_self_transition_fails_before_anything_is_pushed(self):
+        cases = {'subject only': {'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': NEW_SUBJECT},
+                 'chain only': {'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': NEW_CHAIN},
+                 'blank chain': {**TRANSITION, 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': '  '},
+                 'not a chain': {**TRANSITION, 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': 'CN=New CA'},
+                 'empty chain': {**TRANSITION, 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': '[]'},
+                 'itself': {'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': SUBJECT,
+                            'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': '[ "CN=Example CA,C=PL" ]'},
+                 'no own policy': {**TRANSITION, 'OKILUM_WINDOWS_SIGN_SUBJECT': ''}}
+        for name, changes in cases.items():
+            run = RunTests('test_branch_build_packs_without_delta')
+            run.setUp()
+            self.addCleanup(run.tmp.cleanup)
+            with self.subTest(name), self.assertRaises(ValueError):
+                run.go(FakeApi(), entries(), env={**ENV, **changes})
+            self.assertEqual(run.pushed, [])
+            # The hosted inputs check refuses the same policy before Cargo.
+            with self.subTest(name, side='hosted'), self.assertRaises(ValueError):
+                handoff.check_checkouts({**InputTests.GOOD, **ENV, **changes}, 'tooling', 'product',
+                                        head={'tooling': TOOLING, 'product': SHA}.get)
+
+    def guard(self, current, previous, build=25000):
+        handoff.check_transition(handoff.sign_policy.from_env(current), FakeFeed(build, previous),
+                                 log=lambda *a, **k: None)
+
+    def test_unchanged_publisher_needs_no_transition(self):
+        self.guard(ENV, policy())
+        self.guard(ENV, policy(chain='["CN=Example CA,C=PL"]'))  # spacing is not a change
+        # The last outgoing release: same publisher, names the incoming one.
+        self.guard({**ENV, **TRANSITION}, policy())
+
+    def test_complete_two_release_transition_passes(self):
+        outgoing = policy(transition_subject=NEW_SUBJECT, transition_chain=NEW_CHAIN)
+        incoming = {**ENV, 'OKILUM_WINDOWS_SIGN_SUBJECT': NEW_SUBJECT, 'OKILUM_WINDOWS_SIGN_ISSUER_CHAIN': NEW_CHAIN,
+                    'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': SUBJECT, 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': CHAIN}
+        self.guard(incoming, outgoing)
+        # Later incoming releases keep or drop the transition: same publisher as their predecessor.
+        recorded = handoff.sign_policy.from_env(incoming)
+        self.guard(incoming, recorded)
+        self.guard({**incoming, 'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': '',
+                    'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': ''}, recorded)
+
+    def test_changed_publisher_or_chain_without_both_halves_is_refused(self):
+        new_publisher = {**ENV, 'OKILUM_WINDOWS_SIGN_SUBJECT': NEW_SUBJECT, 'OKILUM_WINDOWS_SIGN_ISSUER_CHAIN': NEW_CHAIN}
+        back = {'OKILUM_WINDOWS_SIGN_TRANSITION_SUBJECT': SUBJECT, 'OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN': CHAIN}
+        new_chain = {**ENV, 'OKILUM_WINDOWS_SIGN_ISSUER_CHAIN': NEW_CHAIN}
+        outgoing = policy(transition_subject=NEW_SUBJECT, transition_chain=NEW_CHAIN)
+        cases = {
+            'no transition at all': (new_publisher, policy(), 'last outgoing.*first incoming'),
+            'outgoing never named it': ({**new_publisher, **back}, policy(), 'last outgoing'),
+            'incoming does not name the outgoing': (new_publisher, outgoing, 'first incoming'),
+            'outgoing named another publisher': ({**new_publisher, **back},
+                                                 policy(transition_subject='CN=Other,C=IL', transition_chain=NEW_CHAIN),
+                                                 'last outgoing'),
+            'issuer chain only': (new_chain, policy(), 'last outgoing.*first incoming'),
+            'subject only': ({**ENV, 'OKILUM_WINDOWS_SIGN_SUBJECT': NEW_SUBJECT}, policy(), 'transition'),
+        }
+        for name, (current, previous, message) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                self.guard(current, previous)
+
+    def test_waiter_refuses_an_unguarded_change_before_pushing(self):
+        run = RunTests('test_branch_build_packs_without_delta')
+        run.setUp()
+        self.addCleanup(run.tmp.cleanup)
+        env = {**ENV, 'OKILUM_WINDOWS_SIGN_SUBJECT': NEW_SUBJECT}
+        api = FakeApi()
+        with self.assertRaisesRegex(ValueError, 'without a transition'):
+            run.go(api, entries(), env=env, feed=FakeFeed(25000, policy()))
+        self.assertEqual((run.pushed, api.calls), ([], []))
+
+    def test_unrecorded_or_missing_previous_policy_starts_the_guard(self):
+        changed = {**ENV, 'OKILUM_WINDOWS_SIGN_SUBJECT': NEW_SUBJECT}
+        logged = []
+        for store in (FakeFeed(None), FakeFeed(25000, None), FakeFeed(25000, release=False)):
+            handoff.check_transition(handoff.sign_policy.from_env(changed), store, log=lambda *a, **k: logged.append(a))
+        self.assertEqual(len(logged), 2)
+        # No policy on either side: nothing to refresh.
+        self.guard({}, policy())
+        self.guard(changed, policy('', ''))
+
+    def test_unreadable_or_malformed_previous_record_fails_closed(self):
+        cases = [FakeFeed(error=urllib.error.URLError('down')),
+                 FakeFeed(error=ConnectionResetError('reset')),
+                 FakeFeed(25000, {'subject': SUBJECT}),
+                 FakeFeed(25000, policy(transition_subject=NEW_SUBJECT))]
+        for store in cases:
+            with self.subTest(store=store.recorded or store.error), self.assertRaises(ValueError):
+                handoff.check_transition(handoff.sign_policy.from_env(ENV), store, log=lambda *a, **k: None)
+
+    def test_staged_build_must_record_the_dispatched_policy(self):
+        dispatched = handoff.sign_policy.from_env({**ENV, **TRANSITION})
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, files in {'missing': entries(**{handoff.POLICY: None}),
+                                'other': entries(),
+                                'malformed': entries(**{handoff.POLICY: '{"schema": 1}'}),
+                                'nested': entries(**{f'{handoff.POLICY}/x': b'x'})}.items():
+                data = archive(files)
+                with self.subTest(name), self.assertRaises(ValueError):
+                    handoff.unpack(data, digest(data), identity(), Path(tmp) / name, dispatched)
+            files = entries(**{handoff.POLICY: json.dumps(handoff.sign_policy.record(dispatched))})
+            data = archive(files)
+            handoff.unpack(data, digest(data), identity(), Path(tmp) / 'good', dispatched)
+            self.assertEqual(handoff.sign_policy.load(json.loads((Path(tmp) / 'good' / handoff.POLICY).read_text())),
+                             dispatched)
+
+    def test_resign_keeps_the_original_builds_policy(self):
+        recorded = policy(transition_subject=NEW_SUBJECT, transition_chain=NEW_CHAIN)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'sign-policy/sign-policy.json'
+            self.assertEqual(handoff.write_recorded_policy(25000, out, FakeFeed(25000, recorded), log=lambda *a, **k: None), 0)
+            self.assertEqual(json.loads(out.read_text()), {'schema': 1, **recorded})
+            out.unlink()
+            self.assertEqual(handoff.write_recorded_policy(25000, out, FakeFeed(25000, None), log=lambda *a, **k: None), 0)
+            self.assertFalse(out.exists())
+            with self.assertRaises(ValueError):
+                handoff.write_recorded_policy(25000, out, FakeFeed(error=urllib.error.URLError('down')))
 
 
 class PublicFeedTests(unittest.TestCase):
