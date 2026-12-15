@@ -2472,6 +2472,32 @@ def run_app(args, scenario, output, result):
                                                      if p.is_file())
                                     check[key][pattern] = matches
                                     require(len(matches) == count, check)
+                        if 'state_json' in step:
+                            # {state-relative file: {dotted.key: expected}}, polled
+                            # until every value matches (settings writes are debounced).
+                            check['state_json'] = {}
+                            deadline = time.monotonic() + float(step.get('state_json_timeout', 4))
+                            while True:
+                                matched = True
+                                for rel, expected in step['state_json'].items():
+                                    require(not Path(rel).is_absolute() and '..' not in Path(rel).parts,
+                                            f'State path must stay inside state: {rel}')
+                                    try:
+                                        data = json.loads((state / rel).read_text())
+                                    except (OSError, ValueError):
+                                        data = None
+                                    found = {}
+                                    for dotted, value in expected.items():
+                                        current = data
+                                        for part in dotted.split('.'):
+                                            current = current.get(part) if isinstance(current, dict) else None
+                                        found[dotted] = current
+                                        matched &= current == value
+                                    check['state_json'][rel] = found
+                                if matched or time.monotonic() > deadline:
+                                    break
+                                time.sleep(.1)
+                            require(matched, {**check, 'expected_state_json': step['state_json']})
                         if 'vault_file_bytes' in step:
                             check['vault_file_bytes'] = {}
                             for pattern, original in step['vault_file_bytes'].items():

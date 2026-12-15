@@ -88,6 +88,7 @@ pub mod search_label;
 // #2755/#2770: the Settings window caption and its macOS drag workaround.
 pub mod settings_caption;
 pub mod settings_row;
+pub mod spelling_settings;
 pub mod theme_picker_card;
 pub mod ui_zoom;
 pub mod ui_zoom_diagnostics;

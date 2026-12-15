@@ -303,6 +303,8 @@ pub enum Section {
     Reader,
     /// Editing notes: pasting and dropping files (#1611).
     Editor,
+    /// Third-party spellcheck service and its Read/Edit switches (#3926).
+    Spelling,
     Keyboard,
     /// Current vault settings and the other known vaults (#2572).
     Vaults,
@@ -321,6 +323,7 @@ impl Section {
         Self::Appearance,
         Self::Reader,
         Self::Editor,
+        Self::Spelling,
         Self::Keyboard,
         Self::Vaults,
         Self::T3,
@@ -345,6 +348,7 @@ impl Section {
             Self::Features => "features",
             Self::T3 => "t3",
             Self::Editor => "editor",
+            Self::Spelling => "spelling",
             Self::Keyboard => "keyboard",
             Self::Appearance => "appearance",
             Self::Reader => "reader",
@@ -363,6 +367,7 @@ impl Section {
             Some("features") => Self::Features,
             Some("t3") => Self::T3,
             Some("editor") => Self::Editor,
+            Some("spelling") => Self::Spelling,
             Some("keyboard") => Self::Keyboard,
             Some("appearance") => Self::Appearance,
             Some("reader") => Self::Reader,
@@ -383,6 +388,7 @@ impl Section {
             Self::Appearance => Icon::new(IconName::Palette),
             Self::Reader => Icon::new(IconName::BookOpen),
             Self::Editor => Icon::new(IconName::FileText),
+            Self::Spelling => Icon::default().path("icons/spell-check.svg"),
             Self::Keyboard => Icon::new(IconName::Settings),
             Self::Vaults => Icon::new(IconName::Folder),
             Self::Logs => Icon::new(IconName::SquareTerminal),
@@ -401,6 +407,7 @@ impl Section {
             Self::Appearance => "Appearance",
             Self::Reader => "Reader",
             Self::Editor => "Editor",
+            Self::Spelling => "Spelling",
             Self::Keyboard => "Keyboard Shortcuts",
             Self::Vaults => "Vaults",
             Self::Logs => "Logs",

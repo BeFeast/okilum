@@ -7,6 +7,7 @@ use gpui_component::{
 use okilum_core::log::source_link;
 
 use okilum_shell_kit::settings_caption as caption;
+use okilum_shell_kit::spelling_settings::SpellingSettings;
 
 gpui::actions!(okilum_settings, [OpenSettings, CloseSettings]);
 
@@ -281,6 +282,7 @@ struct Settings {
     theme_picker: Entity<theme_picker::ThemePicker>,
     font_picker: Entity<reader_fonts::Picker>,
     keyboard: Option<Entity<reader_keymap::KeyboardSettings>>,
+    spelling: Option<Entity<SpellingSettings>>,
     #[cfg(all(target_os = "linux", feature = "settings-ui-harness"))]
     preview_beta: Option<bool>,
     reader: Option<WeakEntity<Reader>>,
@@ -444,6 +446,7 @@ impl Settings {
             theme_picker: cx.new(|cx| theme_picker::ThemePicker::new(None, cx)),
             font_picker: cx.new(|_| reader_fonts::Picker::default()),
             keyboard: None,
+            spelling: None,
             #[cfg(all(target_os = "linux", feature = "settings-ui-harness"))]
             preview_beta: match std::env::var("OKILUM_DEBUG_UPDATER_UI").as_deref() {
                 Ok("sparkle" | "velopack") => Some(false),
@@ -968,6 +971,7 @@ impl Settings {
             }
             Section::Reader => ui::reader_section(content, cx),
             Section::Keyboard => content.children(self.keyboard.clone()).into_any_element(),
+            Section::Spelling => content.children(self.spelling.clone()).into_any_element(),
             Section::Editor => ui::editor_section(content, self.upload_settings(cx), cx),
             Section::Vaults => {
                 let card = if let Some(reader) = self.vault(cx) {
@@ -1191,6 +1195,9 @@ impl Render for Settings {
         #[cfg(any(unix, windows))]
         if let Some(reader) = self.vault(cx) {
             reader.update(cx, |reader, _| reader.ensure_daily_prefs());
+        }
+        if self.section == Section::Spelling && self.spelling.is_none() {
+            self.spelling = Some(cx.new(|cx| SpellingSettings::new(window, cx)));
         }
         if self.section == Section::Editor && self.upload_token.is_none() {
             self.upload_token = Some(cx.new(|cx| {

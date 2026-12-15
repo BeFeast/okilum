@@ -140,6 +140,10 @@ const IMAGES: &[(&str, &[u8])] = &[
         include_bytes!("../../okilum-shell/assets/icons/arrow-down-circle.svg"),
     ),
     (
+        "icons/spell-check.svg",
+        include_bytes!("../../okilum-shell/assets/icons/spell-check.svg"),
+    ),
+    (
         "icons/trash.svg",
         include_bytes!("../../okilum-shell/assets/icons/trash.svg"),
     ),

@@ -1,0 +1,98 @@
+# Issue #3926 (slice 1 of #3919): Settings → Spelling configures LanguageTool,
+# is off by default, refuses a plain-http remote server, and its Read/Edit
+# "highlight" and "correct" switches each change on their own.
+note: |
+  # Spelling settings
+
+  This note has a speling mistake.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: spelling
+region: [292, 100, 782, 545]
+ready_text: Spelling settings
+steps:
+  - id: open-spelling-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text: [Check spelling with LanguageTool, Okilum sends no note text anywhere]
+    text_order:
+      - Spelling
+      - Check spelling with LanguageTool
+      - Server
+      - Read mode
+      - Highlight mistakes while reading
+      - Offer corrections while reading
+  - id: read-highlight-off
+    click: [1033, 533]
+    wait: 0.5
+    state_json:
+      reader-ui.json:
+        spellcheck.enabled: false
+        spellcheck.read.show: false
+        spellcheck.read.correct: false
+        spellcheck.edit.show: true
+        spellcheck.edit.correct: true
+  - id: service-on
+    click: [1033, 261]
+    wait: 0.5
+    text: note text is sent to the server below
+    text_absent: Okilum sends no note text anywhere
+    state_json:
+      reader-ui.json:
+        spellcheck.enabled: true
+        spellcheck.read.show: false
+        spellcheck.edit.show: true
+        spellcheck.edit.correct: true
+  - id: focus-endpoint
+    click: [790, 397]
+    wait: 0.3
+  - id: remote-http-refused
+    keys: [a]
+    mods: [ctrl]
+    type: http://lt.example.org/v2/check
+    wait: 0.3
+  - id: save-refused
+    click: [1030, 397]
+    wait: 0.5
+    text: Use https, or http only for a server on this computer
+    state_json:
+      reader-ui.json:
+        spellcheck.endpoint: https://api.languagetool.org/v2/check
+  - id: focus-endpoint-again
+    click: [790, 397]
+    wait: 0.3
+  - id: local-server
+    keys: [a]
+    mods: [ctrl]
+    type: http://localhost:8081/v2/check
+    wait: 0.3
+  - id: save-local
+    click: [1030, 397]
+    wait: 0.5
+    text_absent: Use https, or http only
+    state_json:
+      reader-ui.json:
+        spellcheck.endpoint: http://localhost:8081/v2/check
+        spellcheck.language: auto
+        spellcheck.enabled: true
+  - id: scroll-to-edit-mode
+    scroll: [760, 500, 300]
+    wait: 0.6
+    text_order:
+      - Edit mode
+      - Highlight mistakes while editing
+      - Offer corrections while editing
+  - id: edit-correct-off
+    click: [1033, 593]
+    wait: 0.5
+    state_json:
+      reader-ui.json:
+        spellcheck.enabled: true
+        spellcheck.read.show: false
+        spellcheck.read.correct: false
+        spellcheck.edit.show: true
+        spellcheck.edit.correct: false

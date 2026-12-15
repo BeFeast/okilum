@@ -229,6 +229,19 @@ fn lenient_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
     })
 }
 
+/// Spellcheck settings of another shape (a newer provider, a wrong type)
+/// fall back to the defaults for this key only (#3926).
+fn lenient_spellcheck<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<okilum_core::spellcheck::Settings, D::Error> {
+    Ok(
+        okilum_core::spellcheck::Settings::deserialize(serde_json::Value::deserialize(
+            deserializer,
+        )?)
+        .unwrap_or_default(),
+    )
+}
+
 /// The UI zoom step; a value of another type or range keeps the default
 /// for this field only, never rejecting the whole state.
 fn lenient_zoom_step<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
@@ -312,6 +325,9 @@ struct Saved {
     /// are saved, and link the uploaded copy (#1073). Off by default.
     upload_pasted_files: bool,
     image_import: crate::note_paste_settings::Options,
+    /// Spellcheck service and per-mode switches (#3926); off by default.
+    #[serde(deserialize_with = "lenient_spellcheck")]
+    spellcheck: okilum_core::spellcheck::Settings,
     /// Explicit read-mode choices, independently remembered for each file type.
     code_views: BTreeMap<String, crate::code_view::View>,
     #[serde(default, skip_serializing)]
@@ -393,6 +409,7 @@ impl Default for Saved {
             paste_ask_above_mb: crate::note_paste_settings::DEFAULT_ASK_ABOVE_MB,
             upload_pasted_files: false,
             image_import: Default::default(),
+            spellcheck: Default::default(),
             code_views: BTreeMap::new(),
             json_raw: None,
             log_editor: "vscode".into(),
@@ -451,6 +468,7 @@ struct Store {
     paste_ask_changed: bool,
     upload_pasted_changed: bool,
     image_import_changed: bool,
+    spellcheck_changed: bool,
     code_views_changed: BTreeSet<String>,
     log_editor_changed: bool,
     source_maps_changed: BTreeSet<PathBuf>,
@@ -610,6 +628,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         paste_ask_changed: false,
         upload_pasted_changed: false,
         image_import_changed: false,
+        spellcheck_changed: false,
         code_views_changed: BTreeSet::new(),
         log_editor_changed: false,
         source_maps_changed: Default::default(),
@@ -905,6 +924,7 @@ struct WriteJob {
     paste_ask_changed: bool,
     upload_pasted_changed: bool,
     image_import_changed: bool,
+    spellcheck_changed: bool,
     code_views_changed: BTreeSet<String>,
     log_editor_changed: bool,
     source_maps_changed: BTreeSet<PathBuf>,
@@ -1069,6 +1089,9 @@ impl WriteJob {
         }
         if self.image_import_changed {
             latest.image_import = self.saved.image_import;
+        }
+        if self.spellcheck_changed {
+            latest.spellcheck = self.saved.spellcheck.clone();
         }
         if self.close_code_fences_changed {
             latest.close_code_fences = self.saved.close_code_fences;
@@ -1239,6 +1262,7 @@ fn job(cx: &App) -> Option<WriteJob> {
             && !state.writing_modes_changed
             && !state.auto_pair_changed
             && !state.image_import_changed
+            && !state.spellcheck_changed
             && !state.close_code_fences_changed
             && !state.emoji_completion_changed
             && !state.paste_ask_changed
@@ -1297,6 +1321,7 @@ fn job(cx: &App) -> Option<WriteJob> {
         paste_ask_changed: state.paste_ask_changed,
         upload_pasted_changed: state.upload_pasted_changed,
         image_import_changed: state.image_import_changed,
+        spellcheck_changed: state.spellcheck_changed,
         code_views_changed: state.code_views_changed.clone(),
         log_editor_changed: state.log_editor_changed,
         source_maps_changed: state.source_maps_changed.clone(),
@@ -1931,6 +1956,25 @@ pub fn image_import_options(cx: &App) -> crate::note_paste_settings::Options {
         .map_or_else(Default::default, |s| s.saved.image_import.normalized())
 }
 
+/// Application-wide spellcheck configuration (#3926), validated on read.
+pub fn spellcheck(cx: &App) -> okilum_core::spellcheck::Settings {
+    cx.try_global::<Store>().map_or_else(Default::default, |s| {
+        s.saved.spellcheck.clone().normalized()
+    })
+}
+
+pub fn set_spellcheck(value: okilum_core::spellcheck::Settings, cx: &mut App) {
+    let value = value.normalized();
+    if !installed(cx) || spellcheck(cx) == value {
+        return;
+    }
+    let state = cx.global_mut::<Store>();
+    state.saved.spellcheck = value;
+    state.spellcheck_changed = true;
+    schedule(cx);
+    cx.refresh_windows();
+}
+
 pub fn set_image_import_options(value: crate::note_paste_settings::Options, cx: &mut App) {
     let value = value.normalized();
     if !installed(cx) || image_import_options(cx) == value {
@@ -2498,6 +2542,7 @@ fn mark_saved(generation: u64, cx: &mut App) {
         state.paste_ask_changed = false;
         state.upload_pasted_changed = false;
         state.image_import_changed = false;
+        state.spellcheck_changed = false;
         state.code_views_changed.clear();
         state.log_editor_changed = false;
         state.source_maps_changed.clear();
@@ -2813,6 +2858,50 @@ mod tests {
             flush(cx);
             assert_eq!(read(&path).unwrap().image_import.quality, 40);
         });
+    }
+
+    #[gpui::test]
+    fn spellcheck_settings_persist_merge_and_survive_bad_values(cx: &mut TestAppContext) {
+        use okilum_core::spellcheck::{Action, Mode, Settings};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("state");
+        let path = directory.join("reader-ui.json");
+        cx.update(|cx| {
+            install(&directory, cx);
+            assert_eq!(spellcheck(cx), Settings::default());
+            let changed = Settings {
+                enabled: true,
+                endpoint: "http://localhost:8081/v2/check".into(),
+                language: "de-DE".into(),
+                ..Settings::default()
+            }
+            .with_switch(Mode::Read, Action::Show, false);
+            set_spellcheck(changed.clone(), cx);
+            flush(cx);
+            install(&directory, cx);
+            assert_eq!(spellcheck(cx), changed);
+            // Another process's layout write keeps this process's spellcheck.
+            let mut other = read(&path).unwrap();
+            other.spellcheck = Settings::default();
+            std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+            record(
+                &temp.path().join("another-vault"),
+                Layout::default(),
+                true,
+                cx,
+            );
+            flush(cx);
+            assert_eq!(read(&path).unwrap().spellcheck, Settings::default());
+        });
+        // A provider from a newer build falls back for this key only.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["spellcheck"] = serde_json::json!({"provider": "future", "enabled": true});
+        value["toolbar_labels"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let saved = read(&path).unwrap();
+        assert_eq!(saved.spellcheck, Settings::default());
+        assert!(saved.toolbar_labels);
     }
     use super::*;
 
@@ -3706,6 +3795,7 @@ mod tests {
                 paste_ask_changed: false,
                 upload_pasted_changed: false,
                 image_import_changed: false,
+                spellcheck_changed: false,
                 code_views_changed: BTreeSet::new(),
                 log_editor_changed: false,
                 source_maps_changed: Default::default(),
@@ -3960,6 +4050,7 @@ mod tests {
                     paste_ask_changed: false,
                     upload_pasted_changed: false,
                     image_import_changed: false,
+                    spellcheck_changed: false,
                     code_views_changed: Default::default(),
                     log_editor_changed: false,
                     source_maps_changed: Default::default(),
