@@ -169,6 +169,19 @@ Kibana sources (#3538):
   source_below, sorted: {field, order}}` waits for that file and checks one line per loaded row,
   each with `_index`, `_id` and `_source`, no duplicates (`acceptance/kibana-discover-import.yaml`).
 
+LanguageTool and OCR clicks (#3927):
+
+- `languagetool_mock: {username, api_key}` starts a loopback `/v2/check` that flags a few
+  fixed misspellings in checked text only (UTF-16 offsets over text plus markup) and answers
+  other credentials with 403; `type: '{languagetool_endpoint}'` enters its URL. A step's
+  `languagetool_requests: {count, last: {field: value}, markup_contains, checked_absent}`
+  checks the recorded forms (`acceptance/spelling-languagetool-client.yaml`).
+- `state_text_absent: {<state file>: [strings]}` fails if a state file contains a string
+  (a secret that must stay in the credential store or memory).
+- `click_word` also takes a mapping `{word, below, region, offset}`: the first OCR match
+  after trimming border noise (`\_Check`), under the word `below` when given, for
+  repeated labels. The string form keeps needing one exact, unique match.
+
 Word geometry:
 
 - `layout:` on a step is a list of `{a, b, axis, min, max, more_than, less_than}` rules
