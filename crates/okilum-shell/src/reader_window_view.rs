@@ -234,7 +234,11 @@ impl Reader {
                 notes_open,
                 notes_tooltip: reader_shortcuts::hint("Notes", &ToggleNotes, cx),
                 backlinks_open,
-                backlinks_tooltip: reader_shortcuts::hint("On this page", &ToggleBacklinks, cx),
+                backlinks_tooltip: reader_shortcuts::hint(
+                    self.visible_right_dock_panel().label(),
+                    &ToggleBacklinks,
+                    cx,
+                ),
                 right_panel: self.visible_right_dock_panel(),
                 show_archive_badge: !self.single_file && self.archive_state.is_archive(),
                 archive_badge_label: reader_archive_vault::READ_ONLY_ARCHIVE_LABEL,
@@ -410,49 +414,21 @@ impl Reader {
     }
 
     fn render_dock_strip(&self, available: f32, cx: &mut Context<Self>) -> AnyElement {
-        let items = self
-            .available_dock_panels()
-            .into_iter()
-            .map(|id| {
-                let tooltip = match id {
-                    reader_layout::DockPanelId::Vault => {
-                        reader_shortcuts::hint("Vault", &ToggleNotes, cx)
-                    }
-                    reader_layout::DockPanelId::OnThisPage => {
-                        reader_shortcuts::hint("On this page", &ToggleBacklinks, cx)
-                    }
-                    reader_layout::DockPanelId::NoteHistory => {
-                        reader_shortcuts::hint("Note history", &NoteSourceHistory, cx)
-                    }
-                    reader_layout::DockPanelId::Manager => {
-                        reader_shortcuts::hint("Manager", &ToggleBacklinks, cx)
-                    }
-                };
-                okilum_shell_kit::reader_chrome::DockTabItem {
-                    id,
-                    open: self.dock_panel_is_open(id, available),
-                    auto_hide: reader_ui_state::panel_auto_hide(id, cx),
-                    tooltip,
-                }
-            })
-            .collect();
-        let click_reader = cx.entity().downgrade();
-        let pin_reader = cx.entity().downgrade();
-        okilum_shell_kit::reader_chrome::render_dock_strip(
-            items,
-            self.dock_tab_bounds.clone(),
-            okilum_shell_kit::reader_chrome::DockStripCallbacks {
-                on_click_tab: Rc::new(move |panel, window, cx| {
-                    let _ = click_reader.update(cx, |this, cx| {
-                        this.click_dock_tab(panel, window, cx);
-                    });
-                }),
-                on_toggle_auto_hide: Rc::new(move |panel, window, cx| {
-                    let _ = pin_reader.update(cx, |this, cx| {
-                        this.toggle_dock_panel_auto_hide(panel, window, cx);
-                    });
-                }),
+        use okilum_shell_kit::reader_chrome::{render_dock_strip, DockStripCallbacks};
+        use reader_layout::DockPanelId::*;
+        let callbacks =
+            DockStripCallbacks::new(cx, Self::click_dock_tab, Self::toggle_dock_panel_auto_hide);
+        render_dock_strip(
+            self.dock_context(),
+            &self.workspace_panels(),
+            available,
+            |id| match id {
+                Vault => reader_shortcuts::hint(id.label(), &ToggleNotes, cx),
+                NoteHistory => reader_shortcuts::hint(id.label(), &NoteSourceHistory, cx),
+                OnThisPage | Manager => reader_shortcuts::hint(id.label(), &ToggleBacklinks, cx),
             },
+            self.dock_tab_bounds.clone(),
+            callbacks,
             cx,
         )
     }
@@ -1062,7 +1038,7 @@ impl Reader {
         let bounds_view = cx.entity().downgrade();
         let dock_tab_bounds = self.dock_tab_bounds.clone();
         let right_auto_hide_panel = {
-            let selected = self.selected_right_dock_panel();
+            let selected = self.dock_context().selected(&self.panels);
             reader_ui_state::panel_auto_hide(selected, cx).then_some(selected)
         };
         let docked_widths = workspace_panels.docked_widths(&self.panel_widths, available);

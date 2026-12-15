@@ -65,16 +65,9 @@ impl Reader {
             selection: uuid::Uuid::new_v4(),
             _subscription: None,
         });
-        if reader_ui_state::panel_auto_hide(reader_layout::DockPanelId::NoteHistory, cx) {
-            self.panels.restore_maximized();
-            self.panels
-                .reveal_panel(reader_layout::DockPanelId::NoteHistory);
-        } else {
-            self.panels.right_panel = Some(reader_layout::DockPanelId::NoteHistory);
-            self.panels
-                .collapse_edge_reveal(reader_layout::DockEdge::Right);
-            self.panels.open(reader_layout::Panel::Backlinks);
-        }
+        let history = reader_layout::DockPanelId::NoteHistory;
+        self.panels
+            .open_tool(history, reader_ui_state::panel_auto_hide(history, cx));
         self.focus_handle.focus(window, cx);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {

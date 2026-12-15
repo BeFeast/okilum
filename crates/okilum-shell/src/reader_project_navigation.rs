@@ -283,16 +283,8 @@ impl Reader {
     /// Project workspace never allocates a second folder browser, even if an
     /// older layout or another command leaves Notes enabled in raw panel state.
     pub(super) fn workspace_panels(&self) -> reader_layout::Panels {
-        let mut panels = self.panels.clone();
-        if self.project_navigation.active.is_some() {
-            panels.notes = false;
-            panels.auto_hide_left = false;
-            panels.revealed_left = None;
-            if panels.active == reader_layout::Panel::Notes {
-                panels.active = reader_layout::Panel::Closed;
-            }
-        }
-        panels
+        self.panels
+            .workspace(self.project_navigation.active.is_some())
     }
 
     pub(super) fn active_project_folder_in_vault(&self) -> Option<String> {

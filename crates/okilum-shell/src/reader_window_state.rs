@@ -753,71 +753,17 @@ impl Reader {
         cx.notify();
     }
 
-    pub(super) fn is_dock_panel_available(&self, panel: reader_layout::DockPanelId) -> bool {
-        match panel {
-            reader_layout::DockPanelId::Vault => self.project_navigation.active.is_none(),
-            reader_layout::DockPanelId::OnThisPage => self.project_navigation.active.is_none(),
-            reader_layout::DockPanelId::NoteHistory => {
-                self.project_navigation.active.is_none()
-                    && !self.pane.current_rel.is_empty()
-                    && self.pane.file_preview.is_none()
-                    && self.session_directory.is_some()
-            }
-            reader_layout::DockPanelId::Manager => self.project_navigation.active.is_some(),
+    pub(super) fn dock_context(&self) -> reader_layout::DockContext {
+        reader_layout::DockContext {
+            project: self.project_navigation.active.is_some(),
+            history: !self.pane.current_rel.is_empty()
+                && self.pane.file_preview.is_none()
+                && self.session_directory.is_some(),
         }
-    }
-
-    pub(super) fn available_dock_panels(&self) -> Vec<reader_layout::DockPanelId> {
-        reader_layout::DOCK_PANELS
-            .iter()
-            .map(|spec| spec.id)
-            .filter(|&panel| self.is_dock_panel_available(panel))
-            .collect()
-    }
-
-    pub(super) fn selected_right_dock_panel(&self) -> reader_layout::DockPanelId {
-        let manager = self.project_navigation.active.is_some();
-        let selected = self.panels.selected_right_panel(manager);
-        if selected == reader_layout::DockPanelId::NoteHistory
-            && !self.is_dock_panel_available(reader_layout::DockPanelId::NoteHistory)
-        {
-            return reader_layout::DockPanelId::OnThisPage;
-        }
-        selected
     }
 
     pub(super) fn visible_right_dock_panel(&self) -> reader_layout::DockPanelId {
-        if let Some(revealed) = self.panels.revealed(reader_layout::DockEdge::Right) {
-            if self.is_dock_panel_available(revealed) {
-                return revealed;
-            }
-        }
-        if self.project_navigation.active.is_some() {
-            return reader_layout::DockPanelId::Manager;
-        }
-        if self.panels.right_panel == Some(reader_layout::DockPanelId::NoteHistory)
-            && self.is_dock_panel_available(reader_layout::DockPanelId::NoteHistory)
-        {
-            return reader_layout::DockPanelId::NoteHistory;
-        }
-        reader_layout::DockPanelId::OnThisPage
-    }
-
-    pub(super) fn dock_panel_is_open(
-        &self,
-        panel: reader_layout::DockPanelId,
-        available: f32,
-    ) -> bool {
-        let workspace = self.workspace_panels();
-        match panel.edge() {
-            reader_layout::DockEdge::Left => {
-                workspace.visible(reader_layout::Panel::Notes, available)
-            }
-            reader_layout::DockEdge::Right => {
-                workspace.visible(reader_layout::Panel::Backlinks, available)
-                    && self.visible_right_dock_panel() == panel
-            }
-        }
+        self.dock_context().visible_right(&self.panels)
     }
 
     pub(super) fn sync_dock_panel_auto_hide(
@@ -825,30 +771,14 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let left_auto = self.is_dock_panel_available(reader_layout::DockPanelId::Vault)
-            && reader_ui_state::panel_auto_hide(reader_layout::DockPanelId::Vault, cx);
-        self.panels
-            .set_edge_auto_hide(reader_layout::DockEdge::Left, left_auto);
-
-        let selected_right = self.selected_right_dock_panel();
-        let right_auto = reader_ui_state::panel_auto_hide(selected_right, cx);
-        self.panels
-            .set_edge_auto_hide(reader_layout::DockEdge::Right, right_auto);
-
-        if let Some(revealed) = self.panels.revealed(reader_layout::DockEdge::Right) {
-            if !self.is_dock_panel_available(revealed)
-                || !reader_ui_state::panel_auto_hide(revealed, cx)
-            {
-                self.panels
-                    .collapse_edge_reveal(reader_layout::DockEdge::Right);
-            }
-        }
-
-        // Restore pinned Note history after restart once the note is loaded.
-        if self.panels.right_panel == Some(reader_layout::DockPanelId::NoteHistory)
+        let dock = self.dock_context();
+        dock.sync(&mut self.panels, |id| {
+            reader_ui_state::panel_auto_hide(id, cx)
+        });
+        // Restore pinned history after restart once the note is loaded.
+        if dock.selected(&self.panels) == reader_layout::DockPanelId::NoteHistory
             && self.panels.backlinks
-            && !right_auto
-            && self.is_dock_panel_available(reader_layout::DockPanelId::NoteHistory)
+            && !self.panels.auto_hide_right
             && self.active_timeline().is_none()
         {
             self.open_timeline(window, cx);
@@ -861,7 +791,7 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_dock_panel_available(panel) || !reader_ui_state::panel_auto_hide(panel, cx) {
+        if !self.dock_context().available(panel) || !reader_ui_state::panel_auto_hide(panel, cx) {
             return;
         }
         if panel == reader_layout::DockPanelId::NoteHistory && self.active_timeline().is_none() {
@@ -891,84 +821,53 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_dock_panel_available(panel) {
+        let dock = self.dock_context();
+        if !dock.available(panel) {
+            return;
+        }
+        let auto = reader_ui_state::panel_auto_hide(panel, cx);
+        let width = f32::from(self.body_bounds.size.width);
+        if !auto
+            && self.panels.revealed(panel.edge()).is_none()
+            && dock.is_open(&self.workspace_panels(), panel, width)
+        {
+            self.close_panel(panel.side(), window, cx);
             return;
         }
         self.ui_state.interacted = true;
         self.resizing_panel = None;
-        let auto_hide = reader_ui_state::panel_auto_hide(panel, cx);
-        let available = f32::from(self.body_bounds.size.width);
+        self.open_dock_tool(panel, auto, window, cx);
+    }
 
-        if auto_hide {
-            self.panels.restore_maximized();
-            if panel == reader_layout::DockPanelId::NoteHistory && self.active_timeline().is_none()
-            {
-                self.open_timeline(window, cx);
-            } else {
-                self.panels.reveal_panel(panel);
-            }
-            if panel == reader_layout::DockPanelId::Vault {
-                if self.can_focus_now_feed() {
-                    self.now_feed_focus.focus(window, cx);
-                } else {
-                    self.focus_sidebar_search(window, cx);
-                }
-            } else {
-                self.focus_handle.focus(window, cx);
-            }
-            cx.notify();
+    fn open_dock_tool(
+        &mut self,
+        panel: reader_layout::DockPanelId,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use reader_layout::DockPanelId::*;
+        if panel == NoteHistory && self.active_timeline().is_none() {
+            self.open_timeline(window, cx);
             return;
         }
-
-        // Pinned panel: toggle if already active and open on its edge, otherwise open/switch to it.
-        match panel.edge() {
-            reader_layout::DockEdge::Left => {
-                if self.panels.visible(reader_layout::Panel::Notes, available) {
-                    self.close_panel(reader_layout::Panel::Notes, window, cx);
-                } else {
-                    self.panels.open(reader_layout::Panel::Notes);
-                    if self.can_focus_now_feed() {
-                        self.now_feed_focus.focus(window, cx);
-                    } else {
-                        self.focus_sidebar_search(window, cx);
-                    }
-                    cx.notify();
-                }
-            }
-            reader_layout::DockEdge::Right => {
-                let already_open = self.dock_panel_is_open(panel, available)
-                    && self
-                        .panels
-                        .revealed(reader_layout::DockEdge::Right)
-                        .is_none();
-                if already_open {
-                    self.close_panel(reader_layout::Panel::Backlinks, window, cx);
-                } else {
-                    self.panels
-                        .collapse_edge_reveal(reader_layout::DockEdge::Right);
-                    if panel == reader_layout::DockPanelId::NoteHistory {
-                        self.panels.right_panel = Some(reader_layout::DockPanelId::NoteHistory);
-                        if self.active_timeline().is_none() {
-                            self.open_timeline(window, cx);
-                        } else {
-                            self.panels.open(reader_layout::Panel::Backlinks);
-                            self.focus_handle.focus(window, cx);
-                            cx.notify();
-                        }
-                    } else {
-                        if panel == reader_layout::DockPanelId::OnThisPage {
-                            self.panels.right_panel = Some(reader_layout::DockPanelId::OnThisPage);
-                            if self.active_timeline().is_some_and(|t| t.selected.is_some()) {
-                                self.back_from_timeline(window, cx);
-                            }
-                        }
-                        self.panels.open(reader_layout::Panel::Backlinks);
-                        self.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }
-                }
-            }
+        if panel == OnThisPage
+            && !auto
+            && self.active_timeline().is_some_and(|t| t.selected.is_some())
+        {
+            self.back_from_timeline(window, cx);
         }
+        self.panels.open_tool(panel, auto);
+        if panel == Vault {
+            if self.can_focus_now_feed() {
+                self.now_feed_focus.focus(window, cx);
+            } else {
+                self.focus_sidebar_search(window, cx);
+            }
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_dock_panel_auto_hide(
@@ -977,60 +876,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next_auto_hide = !reader_ui_state::panel_auto_hide(panel, cx);
+        let auto = !reader_ui_state::panel_auto_hide(panel, cx);
         self.ui_state.interacted = true;
-        reader_ui_state::set_panel_auto_hide(panel, next_auto_hide, cx);
-        if next_auto_hide {
-            // Switching Pinned -> Auto-hide: collapse docked state if this panel
-            // was open on its edge; hovering its tab or edge will reveal it.
-            match panel.edge() {
-                reader_layout::DockEdge::Left => {
-                    self.panels
-                        .set_edge_auto_hide(reader_layout::DockEdge::Left, true);
-                    self.panels
-                        .collapse_edge_reveal(reader_layout::DockEdge::Left);
-                }
-                reader_layout::DockEdge::Right => {
-                    if self.selected_right_dock_panel() == panel {
-                        self.panels
-                            .set_edge_auto_hide(reader_layout::DockEdge::Right, true);
-                    }
-                    if self.panels.revealed(reader_layout::DockEdge::Right) == Some(panel) {
-                        self.panels
-                            .collapse_edge_reveal(reader_layout::DockEdge::Right);
-                    }
-                }
+        reader_ui_state::set_panel_auto_hide(panel, auto, cx);
+        if auto {
+            if self.panels.revealed(panel.edge()) == Some(panel) {
+                self.panels.collapse_edge_reveal(panel.edge());
             }
             self.focus_after_layout_change(window, cx);
+        } else if panel == reader_layout::DockPanelId::NoteHistory
+            && self.active_timeline().is_none()
+        {
+            self.open_timeline(window, cx);
         } else {
-            // Switching Auto-hide -> Pinned: dock and open this panel in place.
-            match panel.edge() {
-                reader_layout::DockEdge::Left => {
-                    self.panels
-                        .set_edge_auto_hide(reader_layout::DockEdge::Left, false);
-                    self.panels.open(reader_layout::Panel::Notes);
-                }
-                reader_layout::DockEdge::Right => {
-                    self.panels
-                        .collapse_edge_reveal(reader_layout::DockEdge::Right);
-                    self.panels
-                        .set_edge_auto_hide(reader_layout::DockEdge::Right, false);
-                    if panel == reader_layout::DockPanelId::NoteHistory {
-                        self.panels.right_panel = Some(reader_layout::DockPanelId::NoteHistory);
-                        if self.active_timeline().is_none() {
-                            self.open_timeline(window, cx);
-                        } else {
-                            self.panels.open(reader_layout::Panel::Backlinks);
-                        }
-                    } else {
-                        if panel == reader_layout::DockPanelId::OnThisPage {
-                            self.panels.right_panel = Some(reader_layout::DockPanelId::OnThisPage);
-                        }
-                        self.panels.open(reader_layout::Panel::Backlinks);
-                    }
-                }
-            }
+            self.panels.open_tool(panel, false);
         }
+        self.dock_context().sync(&mut self.panels, |id| {
+            reader_ui_state::panel_auto_hide(id, cx)
+        });
         cx.notify();
     }
 
@@ -1040,47 +903,24 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if panel == reader_layout::Panel::Notes && self.project_navigation.active.is_some() {
+        use reader_layout::Panel;
+        if panel == Panel::Notes && self.project_navigation.active.is_some() {
             self.show_vault_files(window, cx);
             return;
         }
-        self.ui_state.interacted = true;
-        self.resizing_panel = None;
         if self
             .panels
             .visible(panel, f32::from(self.body_bounds.size.width))
         {
             self.close_panel(panel, window, cx);
-        } else {
-            if panel == reader_layout::Panel::Backlinks {
-                let target = self.selected_right_dock_panel();
-                if target == reader_layout::DockPanelId::NoteHistory
-                    && self.active_timeline().is_none()
-                {
-                    self.open_timeline(window, cx);
-                    return;
-                }
-                if reader_ui_state::panel_auto_hide(target, cx) {
-                    self.panels.restore_maximized();
-                    self.panels.reveal_panel(target);
-                } else {
-                    self.panels.open(panel);
-                }
-            } else {
-                self.panels.open_from_toggle(panel);
-            }
-            if panel == reader_layout::Panel::Notes {
-                if self.can_focus_now_feed() {
-                    self.now_feed_focus.focus(window, cx);
-                    cx.notify();
-                } else {
-                    self.focus_sidebar_search(window, cx);
-                }
-            } else {
-                self.focus_handle.focus(window, cx);
-                cx.notify();
-            }
+            return;
         }
+        let id = match panel {
+            Panel::Notes => reader_layout::DockPanelId::Vault,
+            Panel::Backlinks => self.dock_context().selected(&self.panels),
+            Panel::Closed => return,
+        };
+        self.click_dock_tab(id, window, cx);
     }
 
     pub(super) fn maximize_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1150,7 +990,7 @@ impl Reader {
     /// focusing it would leave key dispatch at the window root, outside every
     /// Reader context, until a click; the last three take the Reader's handle.
     pub(crate) fn focus_document(&self, window: &mut Window, cx: &mut App) {
-        if self.main_area_without_document() {
+        if self.viewing_t3_dashboard() || self.main_area_without_document() {
             // Nothing that owns focus is drawn there; the Reader's handle
             // keeps its key contexts in the dispatch path.
             self.focus_handle.focus(window, cx);

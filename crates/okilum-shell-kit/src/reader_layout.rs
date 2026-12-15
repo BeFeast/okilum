@@ -110,6 +110,58 @@ impl DockPanelId {
     }
 }
 
+/// Which tools can be shown for the current Reader content.
+#[derive(Clone, Copy)]
+pub struct DockContext {
+    pub project: bool,
+    pub history: bool,
+}
+
+impl DockContext {
+    pub fn available(self, id: DockPanelId) -> bool {
+        match id {
+            DockPanelId::Vault | DockPanelId::OnThisPage => !self.project,
+            DockPanelId::NoteHistory => !self.project && self.history,
+            DockPanelId::Manager => self.project,
+        }
+    }
+
+    pub fn selected(self, panels: &Panels) -> DockPanelId {
+        let id = panels.selected_right_panel(self.project);
+        if self.available(id) {
+            id
+        } else {
+            DockPanelId::OnThisPage
+        }
+    }
+
+    pub fn visible_right(self, panels: &Panels) -> DockPanelId {
+        panels
+            .revealed(DockEdge::Right)
+            .filter(|&id| self.available(id))
+            .unwrap_or_else(|| self.selected(panels))
+    }
+
+    pub fn is_open(self, panels: &Panels, id: DockPanelId, width: f32) -> bool {
+        panels.visible(id.side(), width)
+            && (id.edge() == DockEdge::Left || self.visible_right(panels) == id)
+    }
+
+    pub fn sync(self, panels: &mut Panels, auto_hide: impl Fn(DockPanelId) -> bool) {
+        panels.set_edge_auto_hide(
+            DockEdge::Left,
+            !self.project && auto_hide(DockPanelId::Vault),
+        );
+        panels.set_edge_auto_hide(DockEdge::Right, auto_hide(self.selected(panels)));
+        if panels
+            .revealed(DockEdge::Right)
+            .is_some_and(|id| !self.available(id) || !auto_hide(id))
+        {
+            panels.collapse_edge_reveal(DockEdge::Right);
+        }
+    }
+}
+
 /// Wide visibility is independent; compact presentation exposes only the last
 /// requested side. Viewport changes never mutate the user's wide choices.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -137,6 +189,19 @@ pub struct Panels {
     pub revealed_right: Option<DockPanelId>,
 }
 impl Panels {
+    pub fn open_tool(&mut self, id: DockPanelId, auto_hide: bool) {
+        if auto_hide {
+            self.restore_maximized();
+            self.reveal_panel(id);
+        } else {
+            self.collapse_edge_reveal(id.edge());
+            if matches!(id, DockPanelId::OnThisPage | DockPanelId::NoteHistory) {
+                self.right_panel = Some(id);
+            }
+            self.open(id.side());
+        }
+    }
+
     pub fn set_notes_auto_hide(&mut self, enabled: bool) {
         self.set_edge_auto_hide(DockEdge::Left, enabled);
     }
@@ -296,19 +361,17 @@ impl Panels {
         }
     }
 
-    pub fn open_from_toggle(&mut self, panel: Panel) {
-        match panel {
-            Panel::Notes if self.auto_hide_left => {
-                self.restore_maximized();
-                self.reveal_panel(DockPanelId::Vault);
+    pub fn workspace(&self, project: bool) -> Self {
+        let mut panels = self.clone();
+        if project {
+            panels.notes = false;
+            panels.auto_hide_left = false;
+            panels.revealed_left = None;
+            if panels.active == Panel::Notes {
+                panels.active = Panel::Closed;
             }
-            Panel::Backlinks if self.auto_hide_right => {
-                self.restore_maximized();
-                let target = self.right_panel.unwrap_or(DockPanelId::OnThisPage);
-                self.reveal_panel(target);
-            }
-            _ => self.open(panel),
         }
+        panels
     }
 
     pub fn close_from_ui(&mut self, panel: Panel) {
@@ -813,5 +876,37 @@ mod ui_zoom_layout_tests {
         assert_eq!(panels.revealed(DockEdge::Right), None);
         assert!(panels.visible(Panel::Backlinks, 1366.));
         assert!(!panels.is_floating(Panel::Backlinks, 1366.));
+    }
+
+    #[test]
+    fn manager_reveal_never_replaces_the_selected_note_tool() {
+        use DockPanelId::*;
+        let note = DockContext {
+            project: false,
+            history: true,
+        };
+        let project = DockContext {
+            project: true,
+            history: false,
+        };
+        let mut panels = Panels::default();
+        panels.open_tool(NoteHistory, false);
+        let auto = |id| id == Manager;
+        project.sync(&mut panels, auto);
+        assert_eq!(project.selected(&panels), Manager);
+        assert!(!project.is_open(&panels, Manager, 1366.));
+        panels.open_tool(Manager, true);
+        assert!(project.is_open(&panels, Manager, 1366.));
+        note.sync(&mut panels, auto);
+        assert_eq!(panels.revealed(DockEdge::Right), None);
+        assert!(note.is_open(&panels, NoteHistory, 1366.));
+        assert_eq!(
+            DockContext {
+                history: false,
+                ..note
+            }
+            .selected(&panels),
+            OnThisPage
+        );
     }
 }

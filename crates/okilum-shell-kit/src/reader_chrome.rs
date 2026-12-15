@@ -14,7 +14,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::{
     brand,
-    reader_layout::{DockEdge, DockPanelId},
+    reader_layout::{DockContext, DockEdge, DockPanelId, Panels, DOCK_PANELS},
     reader_ui_state,
 };
 
@@ -36,6 +36,26 @@ pub type DockPanelAction = Rc<dyn Fn(DockPanelId, &mut Window, &mut App)>;
 pub struct DockStripCallbacks {
     pub on_click_tab: DockPanelAction,
     pub on_toggle_auto_hide: DockPanelAction,
+}
+
+impl DockStripCallbacks {
+    pub fn new<T: 'static>(
+        cx: &Context<T>,
+        click: fn(&mut T, DockPanelId, &mut Window, &mut Context<T>),
+        pin: fn(&mut T, DockPanelId, &mut Window, &mut Context<T>),
+    ) -> Self {
+        let bind =
+            |action: fn(&mut T, DockPanelId, &mut Window, &mut Context<T>)| -> DockPanelAction {
+                let view = cx.entity().downgrade();
+                Rc::new(move |panel, window, cx| {
+                    let _ = view.update(cx, |this, cx| action(this, panel, window, cx));
+                })
+            };
+        Self {
+            on_click_tab: bind(click),
+            on_toggle_auto_hide: bind(pin),
+        }
+    }
 }
 
 /// Measure a toolbar label at the reader chrome font size.
@@ -255,7 +275,10 @@ fn render_dock_tab(
 /// Left-edge panels sit on the left; right-edge panels sit on the right.
 /// Collapsed tabs stay visible with their independent Pin / Auto-hide control.
 pub fn render_dock_strip(
-    items: Vec<DockTabItem>,
+    dock: DockContext,
+    panels: &Panels,
+    width: f32,
+    hint: impl Fn(DockPanelId) -> SharedString,
     tab_bounds: DockTabBounds,
     callbacks: DockStripCallbacks,
     cx: &App,
@@ -264,7 +287,17 @@ pub fn render_dock_strip(
     let p = brand::palette(cx);
     let mut left_tabs = Vec::new();
     let mut right_tabs = Vec::new();
-    for item in items {
+    for id in DOCK_PANELS
+        .iter()
+        .map(|spec| spec.id)
+        .filter(|&id| dock.available(id))
+    {
+        let item = DockTabItem {
+            id,
+            open: dock.is_open(panels, id, width),
+            auto_hide: reader_ui_state::panel_auto_hide(id, cx),
+            tooltip: hint(id),
+        };
         match item.id.edge() {
             DockEdge::Left => {
                 left_tabs.push(render_dock_tab(item, tab_bounds.clone(), &callbacks, cx))
