@@ -308,6 +308,25 @@ def word_gap(found, rule):
     return b['left'] - a['right'] if rule.get('axis', 'y') == 'x' else b['top'] - a['top']
 
 
+def check_word_pixels(path, found, rules, check):
+    """`word_pixels:` colour counts over named words: {word, expression, min, max, below}.
+    The region is the word's OCR box (first exact match after trimming punctuation),
+    extended `below` pixels (default 8) to take in an underline. Every count is
+    recorded, so a check under a word can be paired with a control word."""
+    check['word_pixels'] = []
+    for rule in rules:
+        box = next((w for w in found if w['text'].strip('.,:;') == rule['word']), None)
+        require(box is not None, {'word_pixels_missing': rule['word'],
+                                  'words': [w['text'] for w in found]})
+        below = int(rule.get('below', 8))
+        region = [box['left'], box['top'], box['right'] - box['left'],
+                  box['bottom'] - box['top'] + below]
+        count = pixels(path, region, rule['expression'])
+        check['word_pixels'].append({'word': rule['word'], 'region': region, 'pixels': count})
+    for rule, entry in zip(rules, check['word_pixels']):
+        require(rule.get('min', 0) <= entry['pixels'] <= rule.get('max', float('inf')), check)
+
+
 def check_layout(found, rules, check, prior_words):
     """`layout:` rules over OCR boxes: {a, b, axis, min, max, more_than, less_than}.
     `more_than`/`less_than` compare with control * ratio + by. A comparison
@@ -2596,6 +2615,9 @@ def run_app(args, scenario, output, result):
                             found = words(shot, step.get('region', scenario['region']))
                             check_layout(found, step['layout'], check, layout_words)
                             layout_words[name] = found
+                        if 'word_pixels' in step:
+                            found = words(shot, step.get('region', scenario['region']))
+                            check_word_pixels(shot, found, step['word_pixels'], check)
                         for key, directory in [('vault_files', vault), ('state_files', state),
                                                ('outside_files', outside_dir),
                                                ('config_files', config_home)]:

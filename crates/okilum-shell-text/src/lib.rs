@@ -62,6 +62,7 @@ pub mod reader_right_panel_ui;
 pub mod reader_shortcuts;
 pub mod reader_sidebar_actions;
 pub mod reader_sidebar_menu;
+pub mod reader_spellcheck;
 pub mod reader_split_ui;
 pub mod reader_tasks;
 pub mod reader_tasks_ui;

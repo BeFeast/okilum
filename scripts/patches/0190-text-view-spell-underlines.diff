@@ -1,0 +1,736 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 74feedeb..5f073ea5 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -7,7 +7,7 @@ use crate::text::{
+     document::ParsedDocument,
+     markdown_ext::MarkdownParseContext,
+     node::{
+-        self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Span,
++        self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, SourceRun, Span,
+         Table, TableRow, TextMark,
+     },
+ };
+@@ -684,6 +684,11 @@ fn merge_children_with_mark(
+     // (`**a <u>b</u> c**`) see their partners.
+     let mut child_paragraph = Paragraph::default();
+     text.push_str(&parse_inline_children(&mut child_paragraph, children, cx));
++    // The children's text is appended below in order, so their source runs
++    // keep their place, shifted by what the paragraph already holds.
++    let base = paragraph.text_len();
++    let child_len = child_paragraph.text_len();
++    let child_runs = std::mem::take(&mut child_paragraph.source_runs);
+     {
+         for node in child_paragraph.children {
+             let merged_offset = merged_text.len();
+@@ -716,6 +721,14 @@ fn merge_children_with_mark(
+     }
+ 
+     push_merged(paragraph, merged_text, merged_marks, mark);
++    if paragraph.text_len() == base + child_len {
++        paragraph
++            .source_runs
++            .extend(child_runs.into_iter().map(|run| SourceRun {
++                text: run.text.start + base..run.text.end + base,
++                source: run.source,
++            }));
++    }
+     text
+ }
+ 
+@@ -930,6 +943,15 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+                 .filter(|r| r.start > 0 || at_boundary)
+                 .map(|r| (r, TextMark::default().tag()))
+                 .collect();
++            if let Some(span) = span
++                && !text.is_empty()
++            {
++                let at = paragraph.text_len();
++                paragraph.source_runs.push(SourceRun {
++                    text: at..at + text.len(),
++                    source: span.start..span.end,
++                });
++            }
+             if tag_marks.is_empty() {
+                 paragraph.push_str(&text);
+             } else {
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 403a1956..182dbe71 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -930,16 +930,30 @@ pub(crate) struct Paragraph {
+     /// A browser gives it no paragraph margin of its own, so it sits directly
+     /// against the next such text; see [`BlockNode::joins_bare_text`].
+     pub(crate) bare: bool,
++    /// Where Markdown text nodes came from: each run's text (offsets in the
++    /// concatenated text of `children`) was parsed from the source bytes at
++    /// `source`. Used to place source-range decorations (#3928).
++    pub(crate) source_runs: Vec<SourceRun>,
+ 
+     pub(crate) state: Arc<Mutex<InlineState>>,
+ }
+ 
++/// One Markdown text node of a [`Paragraph`]: rendered text range and the
++/// source span it was parsed from. The two can differ in length (escapes,
++/// entities, soft breaks), so a position inside is found by alignment.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct SourceRun {
++    pub(crate) text: Range<usize>,
++    pub(crate) source: Range<usize>,
++}
++
+ impl PartialEq for Paragraph {
+     fn eq(&self, other: &Self) -> bool {
+         self.span == other.span
+             && self.children == other.children
+             && self.link_refs == other.link_refs
+             && self.bare == other.bare
++            && self.source_runs == other.source_runs
+     }
+ }
+ 
+@@ -950,6 +964,7 @@ impl Paragraph {
+             children: vec![InlineNode::new(&text)],
+             link_refs: HashMap::new(),
+             bare: false,
++            source_runs: Vec::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+         }
+     }
+@@ -1293,6 +1308,7 @@ impl Paragraph {
+                 children: vec![],
+                 link_refs: Default::default(),
+                 bare: false,
++                source_runs: Vec::new(),
+                 state: Arc::new(Mutex::new(InlineState::default())),
+             },
+         )
+@@ -1337,6 +1353,12 @@ impl Paragraph {
+     }
+ 
+     pub(crate) fn merge(&mut self, other: Self) {
++        let at = self.text_len();
++        self.source_runs
++            .extend(other.source_runs.into_iter().map(|run| SourceRun {
++                text: run.text.start + at..run.text.end + at,
++                source: run.source,
++            }));
+         self.children.extend(other.children);
+     }
+ }
+@@ -1574,16 +1596,19 @@ impl CodeBlock {
+             "code",
+             self.state.clone(),
+             vec![],
+-            node_cx.search_styles(
++            node_cx.spell_styles(
+                 &self.state,
+-                node_cx
+-                    .code_block_highlighter
+-                    .as_ref()
+-                    .map(|highlighter| display.highlighted_styles(highlighter))
+-                    .unwrap_or_default()
+-                    .into_iter()
+-                    .map(|(range, style)| (range, InlineHighlight::from(style)))
+-                    .collect(),
++                node_cx.search_styles(
++                    &self.state,
++                    node_cx
++                        .code_block_highlighter
++                        .as_ref()
++                        .map(|highlighter| display.highlighted_styles(highlighter))
++                        .unwrap_or_default()
++                        .into_iter()
++                        .map(|(range, style)| (range, InlineHighlight::from(style)))
++                        .collect(),
++                ),
+             ),
+             node_cx.link_click_handler.clone(),
+         )
+@@ -1745,6 +1770,210 @@ pub(super) fn search_matches(
+     out
+ }
+ 
++/// Pieces where `rendered` holds an exact copy of `source` bytes, as
++/// `(rendered offset, source offset, len)`. `rendered` is what one Markdown
++/// text node shows and `source` the span it was parsed from: the parser drops
++/// escape backslashes, decodes character references, turns line endings into
++/// spaces and strips continuation-line indentation. Anything else ends the
++/// alignment, so a piece is never a guess.
++pub(super) fn aligned_pieces(rendered: &str, source: &str) -> Vec<(usize, usize, usize)> {
++    fn reference_len(source: &str) -> Option<usize> {
++        let rest = source.strip_prefix('&')?;
++        let end = rest.char_indices().take(33).find(|&(_, c)| c == ';')?.0;
++        let name = &rest[..end];
++        let valid = match name.strip_prefix('#') {
++            Some(number) => match number.strip_prefix(['x', 'X']) {
++                Some(hex) => !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()),
++                None => !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()),
++            },
++            None => !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()),
++        };
++        valid.then_some(end + 2)
++    }
++    let mut out: Vec<(usize, usize, usize)> = Vec::new();
++    let (mut i, mut j) = (0, 0);
++    while i < rendered.len() && j < source.len() {
++        let (Some(c), Some(d)) = (rendered[i..].chars().next(), source[j..].chars().next()) else {
++            break;
++        };
++        // A character reference whose text does not follow literally.
++        if d == '&'
++            && let Some(len) = reference_len(&source[j..])
++            && !rendered[i..].starts_with(&source[j..j + len])
++        {
++            j += len;
++            i += c.len_utf8();
++            continue;
++        }
++        if c == d {
++            match out.last_mut() {
++                Some((r, s, len)) if *r + *len == i && *s + *len == j => *len += c.len_utf8(),
++                _ => out.push((i, j, c.len_utf8())),
++            }
++            i += c.len_utf8();
++            j += d.len_utf8();
++            continue;
++        }
++        if d == '\\' && source[j + 1..].starts_with(c) {
++            j += 1;
++        } else if c == ' ' && (d == '\n' || d == '\r') {
++            j += if source[j..].starts_with("\r\n") { 2 } else { 1 };
++            i += 1;
++        } else if d == ' ' || d == '\t' || d == '\r' || d == '\n' {
++            j += 1;
++        } else {
++            break;
++        }
++    }
++    out
++}
++
++/// Place source byte ranges (offsets into the Markdown the document was
++/// parsed from) on the inline segments that render them (#3928). Only bytes
++/// the reader shows as an exact copy of the source are marked; a range over
++/// markup, a code block, or text an extension rewrote is dropped.
++pub(super) fn spell_marks(
++    blocks: &[BlockNode],
++    source: &str,
++    ranges: &[Range<usize>],
++) -> Vec<SearchMatch> {
++    let mut ranges: Vec<Range<usize>> = ranges
++        .iter()
++        .filter(|range| {
++            range.start < range.end
++                && source.is_char_boundary(range.start)
++                && source.is_char_boundary(range.end)
++                && range.end <= source.len()
++        })
++        .cloned()
++        .collect();
++    if ranges.is_empty() {
++        return Vec::new();
++    }
++    ranges.sort_by_key(|range| range.start);
++    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
++    for range in ranges {
++        match merged.last_mut() {
++            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
++            _ => merged.push(range),
++        }
++    }
++    let ranges = merged;
++
++    fn overlapping<'a>(ranges: &'a [Range<usize>], span: &Range<usize>) -> &'a [Range<usize>] {
++        let from = ranges.partition_point(|range| range.end <= span.start);
++        let to = ranges.partition_point(|range| range.start < span.end);
++        &ranges[from..to.max(from)]
++    }
++    fn paragraph(
++        p: &Paragraph,
++        block: usize,
++        source: &str,
++        ranges: &[Range<usize>],
++        out: &mut Vec<SearchMatch>,
++    ) {
++        if p.source_runs
++            .iter()
++            .all(|run| overlapping(ranges, &run.source).is_empty())
++        {
++            return;
++        }
++        // Segments as `Paragraph::render` builds them: children up to and
++        // including an inline image share the image's state, the rest the
++        // paragraph's own.
++        let mut text = String::new();
++        let mut segments: Vec<(Range<usize>, &Arc<Mutex<InlineState>>)> = Vec::new();
++        let mut start = 0;
++        for child in &p.children {
++            text.push_str(&child.text);
++            if child.image.is_some() {
++                segments.push((start..text.len(), &child.state));
++                start = text.len();
++            }
++        }
++        segments.push((start..text.len(), &p.state));
++        for run in &p.source_runs {
++            let hits = overlapping(ranges, &run.source);
++            if hits.is_empty() {
++                continue;
++            }
++            let (Some(shown), Some(from)) = (text.get(run.text.clone()), source.get(run.source.clone()))
++            else {
++                continue;
++            };
++            for (r, s, len) in aligned_pieces(shown, from) {
++                let piece_source = run.source.start + s..run.source.start + s + len;
++                for hit in overlapping(hits, &piece_source) {
++                    let lo = hit.start.max(piece_source.start);
++                    let hi = hit.end.min(piece_source.end);
++                    if lo >= hi {
++                        continue;
++                    }
++                    let at = run.text.start + r + (lo - piece_source.start);
++                    let range = at..at + (hi - lo);
++                    let Some((segment, state)) = segments
++                        .iter()
++                        .find(|(segment, _)| segment.start <= range.start && range.end <= segment.end)
++                    else {
++                        continue;
++                    };
++                    out.push(SearchMatch {
++                        segment: Arc::as_ptr(state) as usize,
++                        range: range.start - segment.start..range.end - segment.start,
++                        block,
++                    });
++                }
++            }
++        }
++    }
++    fn visit(
++        node: &BlockNode,
++        block: usize,
++        source: &str,
++        ranges: &[Range<usize>],
++        out: &mut Vec<SearchMatch>,
++    ) {
++        if let Some(span) = node.span()
++            && overlapping(ranges, &(span.start..span.end)).is_empty()
++        {
++            return;
++        }
++        match node {
++            BlockNode::Paragraph(p) | BlockNode::Heading { children: p, .. } => {
++                paragraph(p, block, source, ranges, out)
++            }
++            BlockNode::Root { children, .. }
++            | BlockNode::Blockquote { children, .. }
++            | BlockNode::List { children, .. }
++            | BlockNode::ListItem { children, .. } => {
++                for child in children {
++                    visit(child, block, source, ranges, out);
++                }
++            }
++            BlockNode::Custom(node) => {
++                for part in &node.parts {
++                    for child in part.document.blocks.iter() {
++                        visit(child, block, source, ranges, out);
++                    }
++                }
++            }
++            BlockNode::Table(table) => {
++                for row in &table.children {
++                    for cell in &row.children {
++                        paragraph(&cell.children, block, source, ranges, out);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++    let mut out = Vec::new();
++    for (block, node) in blocks.iter().enumerate() {
++        visit(node, block, source, &ranges, &mut out);
++    }
++    out
++}
++
+ /// The secondary-press listener for a whole table, when a
+ /// [`crate::text::TextView::on_table_secondary_press`] hook is installed.
+ /// The snapshot is the table's cached frame data, so it costs nothing per frame.
+@@ -1786,6 +2015,9 @@ pub(crate) struct NodeContext {
+     pub(super) search_segments: Arc<HashMap<usize, Vec<usize>>>,
+     pub(super) search_current: usize,
+     pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
++    pub(super) spell: Arc<Vec<SearchMatch>>,
++    pub(super) spell_segments: Arc<HashMap<usize, Vec<usize>>>,
++    pub(super) spell_color: Option<gpui::Hsla>,
+     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
+     pub(crate) style: TextViewStyle,
+     pub(crate) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
+@@ -1840,6 +2072,39 @@ impl NodeContext {
+         )
+     }
+ 
++    fn spell_styles(
++        &self,
++        state: &Arc<Mutex<InlineState>>,
++        styles: Vec<(Range<usize>, InlineHighlight)>,
++    ) -> Vec<(Range<usize>, InlineHighlight)> {
++        let Some(color) = self.spell_color else {
++            return styles;
++        };
++        let key = Arc::as_ptr(state) as usize;
++        combine_highlights(
++            styles,
++            self.spell_segments
++                .get(&key)
++                .into_iter()
++                .flatten()
++                .filter_map(|&index| {
++                    let hit = self.spell.get(index)?;
++                    Some((
++                        hit.range.clone(),
++                        HighlightStyle {
++                            underline: Some(gpui::UnderlineStyle {
++                                thickness: gpui::px(1.),
++                                color: Some(color),
++                                wavy: true,
++                            }),
++                            ..Default::default()
++                        }
++                        .into(),
++                    ))
++                }),
++        )
++    }
++
+     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
+         self.link_refs.insert(identifier, link);
+     }
+@@ -2038,7 +2303,10 @@ impl Paragraph {
+                             ix,
+                             inline_node.state.clone(),
+                             links.clone(),
+-                            node_cx.search_styles(&inline_node.state, highlights.clone()),
++                            node_cx.spell_styles(
++                                &inline_node.state,
++                                node_cx.search_styles(&inline_node.state, highlights.clone()),
++                            ),
+                             node_cx.link_click_handler.clone(),
+                         )
+                         .search_scroll(node_cx.search_scroll.clone())
+@@ -2144,7 +2412,10 @@ impl Paragraph {
+                     ix,
+                     self.state.clone(),
+                     links,
+-                    node_cx.search_styles(&self.state, highlights),
++                    node_cx.spell_styles(
++                        &self.state,
++                        node_cx.search_styles(&self.state, highlights),
++                    ),
+                     node_cx.link_click_handler.clone(),
+                 )
+                 .search_scroll(node_cx.search_scroll.clone())
+@@ -2189,7 +2460,10 @@ impl Paragraph {
+                         text: text.clone().into(),
+                         links: links.clone(),
+                         tags: tags.clone(),
+-                        highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
++                        highlights: node_cx.spell_styles(
++                            &inline_node.state,
++                            node_cx.search_styles(&inline_node.state, highlights.clone()),
++                        ),
+                     });
+                 }
+ 
+@@ -2253,7 +2527,10 @@ impl Paragraph {
+                 text: text.into(),
+                 links,
+                 tags,
+-                highlights: node_cx.search_styles(&self.state, highlights),
++                highlights: node_cx.spell_styles(
++                    &self.state,
++                    node_cx.search_styles(&self.state, highlights),
++                ),
+             });
+         }
+ 
+@@ -3684,6 +3961,7 @@ mod tests {
+             children,
+             link_refs: HashMap::new(),
+             bare: false,
++            source_runs: Vec::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+         };
+         if let Ok(mut state) = paragraph.state.lock() {
+@@ -4169,6 +4447,7 @@ mod tests {
+             children: vec![InlineNode::image(image)],
+             link_refs: HashMap::new(),
+             bare: false,
++            source_runs: Vec::new(),
+             state: Arc::new(Mutex::new(InlineState::default())),
+         }
+     }
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 77b431bb..5a7ae7de 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -154,6 +154,11 @@ pub struct TextViewState {
+     search_reveal_pending: bool,
+     search_geometry_pending: bool,
+     search_geometry: Option<SearchGeometry>,
++    spell_marks: Arc<Vec<node::SearchMatch>>,
++    spell_segments: Arc<std::collections::HashMap<usize, Vec<usize>>>,
++    spell_color: Option<gpui::Hsla>,
++    spell_source: Option<SharedString>,
++    spell_ranges: Arc<Vec<std::ops::Range<usize>>>,
+     pub(super) parsed_content: ParsedContent,
+     /// Content format (markdown / html), used for bounded synchronous parsing
+     /// of small full-replace updates.
+@@ -306,6 +311,11 @@ impl TextViewState {
+             search_reveal_pending: false,
+             search_geometry_pending: false,
+             search_geometry: None,
++            spell_marks: Arc::default(),
++            spell_segments: Arc::default(),
++            spell_color: None,
++            spell_source: None,
++            spell_ranges: Arc::default(),
+             parsed_content: Default::default(),
+             format,
+             parsed_error: None,
+@@ -326,6 +336,69 @@ impl TextViewState {
+         this
+     }
+ 
++    /// Wavy underlines (LanguageTool matches, #3928) over byte `ranges` of
++    /// `source`, the Markdown text given to [`Self::set_text_with_source`].
++    /// They are placed on the parsed document when its source is `source`,
++    /// now or when a pending parse lands, and never on another text. An
++    /// empty `ranges` or no `color` clears them. Setting the same marks again
++    /// does nothing, so callers may sync from render.
++    pub fn set_spell_marks(
++        &mut self,
++        source: SharedString,
++        ranges: Arc<Vec<std::ops::Range<usize>>>,
++        color: Option<gpui::Hsla>,
++        cx: &mut Context<Self>,
++    ) {
++        let (source, ranges, color) = match color {
++            Some(color) if !ranges.is_empty() => (Some(source), ranges, Some(color)),
++            _ => (None, Arc::default(), None),
++        };
++        let same_source = match (&self.spell_source, &source) {
++            (None, None) => true,
++            (Some(a), Some(b)) => a.as_ptr() == b.as_ptr() && a.len() == b.len() || a == b,
++            _ => false,
++        };
++        if same_source && self.spell_ranges == ranges && self.spell_color == color {
++            return;
++        }
++        self.spell_source = source;
++        self.spell_ranges = ranges;
++        self.spell_color = color;
++        self.refresh_spell();
++        cx.notify();
++    }
++
++    /// The spell marks as placed on the parsed document, as
++    /// `(block, segment-local range)` pairs; for tests and probes.
++    pub fn spell_mark_ranges(&self) -> Vec<(usize, std::ops::Range<usize>)> {
++        self.spell_marks
++            .iter()
++            .map(|hit| (hit.block, hit.range.clone()))
++            .collect()
++    }
++
++    fn refresh_spell(&mut self) {
++        let marks = match &self.spell_source {
++            Some(source)
++                if self.spell_color.is_some()
++                    && self.parsed_content.document.source.as_str() == source.as_str() =>
++            {
++                node::spell_marks(
++                    &self.parsed_content.document.blocks,
++                    source.as_str(),
++                    &self.spell_ranges,
++                )
++            }
++            _ => Vec::new(),
++        };
++        let mut segments = std::collections::HashMap::<usize, Vec<usize>>::new();
++        for (index, hit) in marks.iter().enumerate() {
++            segments.entry(hit.segment).or_default().push(index);
++        }
++        self.spell_marks = Arc::new(marks);
++        self.spell_segments = Arc::new(segments);
++    }
++
+     /// Search visible text in Markdown and HTML without rewriting source.
+     /// Matches are Unicode-case-insensitive by default and never span separate text blocks
+     /// or an inline image. An empty query clears only search decoration.
+@@ -496,6 +569,7 @@ impl TextViewState {
+                 self.prepare_list_for_document();
+                 self.displayed_source_copy = self.pending_source_copy.clone();
+                 self.refresh_search();
++                self.refresh_spell();
+                 self.parsed_error = None;
+                 self.compatible_layout_update = parsed_update.selection_compatible;
+                 if parsed_update.full_parse {
+@@ -945,6 +1019,7 @@ impl TextViewState {
+                     self.prepare_list_for_document();
+                     self.displayed_source_copy = self.pending_source_copy.clone();
+                     self.refresh_search();
++                    self.refresh_spell();
+                     self.parsed_error = None;
+                     self.invalidate_measured_heights();
+                     if !self.is_selecting {
+@@ -1191,6 +1266,9 @@ impl Render for TextViewState {
+         node_cx.search = self.search_matches.clone();
+         node_cx.search_segments = self.search_segments.clone();
+         node_cx.search_current = self.search_current;
++        node_cx.spell = self.spell_marks.clone();
++        node_cx.spell_segments = self.spell_segments.clone();
++        node_cx.spell_color = self.spell_color;
+         // Align the containing block before its layout; glyph geometry from
+         // this frame must describe the scroll position used in that frame.
+         if self.search_reveal_pending {
+@@ -1703,6 +1781,137 @@ mod tests {
+         });
+     }
+ 
++    /// Each placed spell mark as (block, the rendered text it underlines).
++    fn spell_marked(state: &TextViewState) -> Vec<(usize, String)> {
++        fn texts(node: &node::BlockNode, out: &mut Vec<(usize, String)>) {
++            match node {
++                node::BlockNode::Paragraph(p) | node::BlockNode::Heading { children: p, .. } => {
++                    let text: String = p.children.iter().map(|c| c.text.to_string()).collect();
++                    out.push((Arc::as_ptr(&p.state) as usize, text));
++                }
++                node::BlockNode::Root { children, .. }
++                | node::BlockNode::Blockquote { children, .. }
++                | node::BlockNode::List { children, .. }
++                | node::BlockNode::ListItem { children, .. } => {
++                    children.iter().for_each(|child| texts(child, out))
++                }
++                node::BlockNode::Table(table) => {
++                    for row in &table.children {
++                        for cell in &row.children {
++                            let p = &cell.children;
++                            let text: String =
++                                p.children.iter().map(|c| c.text.to_string()).collect();
++                            out.push((Arc::as_ptr(&p.state) as usize, text));
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        let mut segments = Vec::new();
++        state
++            .parsed_content
++            .document
++            .blocks
++            .iter()
++            .for_each(|block| texts(block, &mut segments));
++        state
++            .spell_marks
++            .iter()
++            .map(|hit| {
++                let text = segments
++                    .iter()
++                    .find(|(ptr, _)| *ptr == hit.segment)
++                    .map(|(_, text)| text[hit.range.clone()].to_string())
++                    .unwrap_or_default();
++                (hit.block, text)
++            })
++            .collect()
++    }
++
++    fn every(source: &str, word: &str) -> Arc<Vec<std::ops::Range<usize>>> {
++        Arc::new(source.match_indices(word).map(|(at, w)| at..at + w.len()).collect())
++    }
++
++    /// Source ranges land on the rendered word they cover, not on the bytes
++    /// at the same offset of the stripped text (review R1 of #3934).
++    #[gpui::test]
++    fn spell_marks_follow_source_offsets_through_markup(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let source = "# Spelling read\n\nThis note has a speling mistake.\n";
++        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++        state.update(cx, |state, cx| {
++            let ranges = every(source, "speling");
++            state.set_spell_marks(source.into(), ranges, Some(gpui::red()), cx);
++            assert_eq!(spell_marked(state), vec![(1, "speling".to_string())]);
++            assert_eq!(state.spell_mark_ranges(), vec![(1, 16..23)]);
++        });
++    }
++
++    #[gpui::test]
++    fn spell_marks_place_repeats_markup_escapes_and_unicode(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let source = concat!(
++            "Naïve 猫 speling, *speling* and **spe**ling.\n",
++            "Soft\n   speling after \\*star\\* &amp; speling [speling](https://speling.test) `speling`.\n\n",
++            "- item speling\n\n",
++            "| a |\n| --- |\n| ünï speling |\n\n",
++            "```\nspeling\n```\n",
++        );
++        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++        state.update(cx, |state, cx| {
++            let mut ranges = (*every(source, "speling")).clone();
++            // LanguageTool reads `spe**ling` as one word: one range over markup.
++            let split = source.find("spe**ling").unwrap();
++            ranges.push(split..split + "spe**ling".len());
++            state.set_spell_marks(source.into(), Arc::new(ranges), Some(gpui::red()), cx);
++            let marked = spell_marked(state);
++            let words: Vec<&str> = marked.iter().map(|(_, word)| word.as_str()).collect();
++            // Prose, emphasis, a word split by strong markup (two pieces),
++            // the soft-wrapped line, after an escape and a reference, link
++            // text, a list item and a table cell. Not the link URL, inline
++            // code or the fenced block.
++            assert_eq!(
++                words,
++                vec![
++                    "speling", "speling", "spe", "ling", "speling", "speling", "speling",
++                    "speling", "speling"
++                ],
++                "{marked:?}"
++            );
++            assert_eq!(marked.iter().filter(|(block, _)| *block == 0).count(), 7);
++        });
++    }
++
++    #[gpui::test]
++    fn spell_marks_wait_for_the_parse_of_their_source(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("old speling", cx)));
++        let source = format!("{}\n\nnew speling", "filler\n\n".repeat(600));
++        state.update(cx, |state, cx| {
++            state.set_text(&source, cx);
++            state.set_spell_marks(
++                source.clone().into(),
++                every(&source, "speling"),
++                Some(gpui::red()),
++                cx,
++            );
++            assert!(state.spell_marks.is_empty(), "old document keeps no marks");
++        });
++        cx.run_until_parked();
++        state.update(cx, |state, cx| {
++            assert_eq!(spell_marked(state), vec![(600, "speling".to_string())]);
++            state.set_text("replacement speling", cx);
++            cx.notify();
++        });
++        cx.run_until_parked();
++        state.update(cx, |state, cx| {
++            assert!(state.spell_marks.is_empty(), "marks never move to other text");
++            state.set_spell_marks("".into(), Arc::default(), None, cx);
++            assert!(state.spell_color.is_none());
++        });
++    }
++
+     #[gpui::test]
+     fn search_preserves_source_selection_and_wraps(cx: &mut TestAppContext) {
+         cx.update(crate::init);
