@@ -21,6 +21,8 @@ mod open_note_sync;
 mod paste_jobs;
 mod paste_upload;
 mod recovery;
+mod spelling;
+pub(crate) use spelling::{ApplySpellingCorrection, ShowSpellingCorrections};
 mod status;
 mod tables;
 #[cfg(test)]
@@ -260,6 +262,8 @@ pub(super) struct Editing {
     external: external_edit::Sessions,
     /// The note list under a `[[` being typed (#1921).
     link_complete: link_complete::State,
+    /// Edit-mode spelling marks and checks (#3929).
+    spelling: spelling::Spelling,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -617,6 +621,7 @@ impl Editing {
             code_indentation,
             external,
             link_complete,
+            spelling,
             _subscriptions,
         } = self;
         (store, move |store| Self {
@@ -659,6 +664,7 @@ impl Editing {
             code_indentation,
             external,
             link_complete,
+            spelling,
             _subscriptions,
         })
     }
@@ -1691,6 +1697,11 @@ impl Reader {
         );
         let (menu_facts, menu_watch) =
             reader_reminder::MenuFacts::watch(self, &input, !plain_file, cx);
+        let spelling_watch = if plain_file {
+            Vec::new()
+        } else {
+            spelling::watch(&input, cx)
+        };
         let live_preview =
             live_preview::LivePreview::new(self, cx.entity_id(), &store, &input, !plain_file);
         let reader = cx.entity();
@@ -1739,7 +1750,8 @@ impl Reader {
             code_indentation: Default::default(),
             external: Default::default(),
             link_complete: Default::default(),
-            _subscriptions: vec![
+            spelling: Default::default(),
+            _subscriptions: [
                 changed,
                 blur,
                 clicked,
@@ -1747,7 +1759,10 @@ impl Reader {
                 highlighting,
                 menu_watch,
                 pasted,
-            ],
+            ]
+            .into_iter()
+            .chain(spelling_watch)
+            .collect(),
         });
         if plain_file {
             self.install_file_editor_chrome(read_state, window, cx);
@@ -1782,6 +1797,7 @@ impl Reader {
         self.ui_state.read_chosen = None;
         self.ui_state.auto_edit = self.ui_state.opening_by_default;
         self.start_editor_layout_diagnostics(input.clone(), cx);
+        self.start_spelling(cx);
         input.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -3352,7 +3368,9 @@ impl Reader {
             .context_menu({
                 let facts = editing.menu_facts.clone();
                 let markdown = editing.markdown;
+                let spelling = editing.spelling.shared();
                 move |menu, _, cx| {
+                    let menu = spelling::menu(menu, &spelling, facts.caret());
                     let menu = context_menu::editor_menu(menu, &facts, markdown, cx);
                     if markdown && facts.editable() {
                         menu.separator().submenu(

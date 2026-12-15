@@ -122,6 +122,14 @@ impl MenuFacts {
         !capabilities.is_disabled() && !capabilities.is_readonly()
     }
 
+    /// The caret and the text revision it is in, as last mirrored.
+    pub(super) fn caret(&self) -> Option<(gpui_component::input::projection::SourceStamp, usize)> {
+        self.2
+            .borrow()
+            .as_ref()
+            .map(|source| (source.source.stamp, source.cursor))
+    }
+
     #[cfg(test)]
     pub(super) fn date(&self) -> Option<time::Date> {
         self.0.get().date

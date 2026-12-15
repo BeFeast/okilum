@@ -2015,6 +2015,7 @@ pub fn set_spellcheck(value: okilum_core::spellcheck::Settings, cx: &mut App) {
     let state = cx.global_mut::<Store>();
     state.saved.spellcheck = value;
     state.spellcheck_changed = true;
+    crate::spellcheck_service::settings_changed(cx);
     schedule(cx);
     cx.refresh_windows();
 }

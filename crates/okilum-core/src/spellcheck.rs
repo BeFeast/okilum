@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod languagetool;
+pub mod marks;
 
 /// LanguageTool's public check endpoint (`/v2/check` form API).
 pub const LANGUAGETOOL_ENDPOINT: &str = "https://api.languagetool.org/v2/check";

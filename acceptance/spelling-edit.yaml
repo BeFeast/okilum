@@ -1,0 +1,88 @@
+# Issue #3929 (slice 4 of #3919): in Edit mode, with Settings → Spelling on and
+# both Edit switches on, a misspelling typed into a new paragraph is sent to
+# LanguageTool after the typing pause (only that paragraph), comes back
+# underlined, and the mistake's message and replacement are offered at the
+# caret (Alt+Enter) and on right-click. Choosing the replacement edits the
+# note through the editor's Undo; one Undo brings the misspelling and its
+# underline back.
+note: |
+  # Spelling edit
+
+  Clean first paragraph.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  spellcheck:
+    enabled: true
+    endpoint: '{languagetool_endpoint}'
+    language: auto
+    read: {show: true, correct: false}
+    edit: {show: true, correct: true}
+languagetool_mock: true
+region: [292, 100, 782, 560]
+ready_text: Clean first paragraph
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.5
+    text: Clean first paragraph
+    pixels: &underline
+      region: [292, 100, 782, 560]
+      expression: 'r>0.7 && g<0.45 && b<0.45 ? 1 : 0'
+      min: 0
+      max: 4
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+    wait: 0.3
+  - id: type-mistake
+    keys: [Return]
+    type: A speling slip
+    wait: 2.5
+    text: A speling slip
+    languagetool_requests:
+      count: 2
+      checked_absent: [Clean first paragraph]
+    pixels:
+      <<: *underline
+      min: 12
+      max: 4000
+  - id: caret-on-mistake
+    keys: [Left, Left]
+    mods: [ctrl]
+    wait: 0.3
+  - id: corrections-at-caret
+    keys: [Return]
+    mods: [alt]
+    wait: 0.8
+    text: [Possible spelling mistake found, spelling]
+  - id: close-menu
+    keys: [Escape]
+    wait: 0.5
+    text_absent: Possible spelling mistake found
+  - id: right-click-mistake
+    # The misspelt word of the typed paragraph ("A speling slip").
+    right_click: [400, 206]
+    wait: 0.8
+    text: [Possible spelling mistake found, Cut, Copy]
+  - id: apply-correction
+    click_word: {word: spelling, below: Possible}
+    wait: 2.5
+    text: A spelling slip
+    text_absent: [speling, Possible spelling mistake found]
+    languagetool_requests:
+      count: 3
+    pixels: *underline
+  - id: undo-restores-mistake
+    keys: [z]
+    mods: [ctrl]
+    wait: 2.5
+    text: A speling slip
+    languagetool_requests:
+      count: 4
+    pixels:
+      <<: *underline
+      min: 12
+      max: 4000

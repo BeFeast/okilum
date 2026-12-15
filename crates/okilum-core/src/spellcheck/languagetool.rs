@@ -457,11 +457,25 @@ pub struct Plan {
 /// preferring paragraph breaks, then line ends. Chunks with nothing to check
 /// (only code, front matter or blank lines) are not sent.
 pub fn plan(source: &str, max_bytes: usize, max_chunks: usize) -> Plan {
+    plan_within(source, 0..source.len(), max_bytes, max_chunks)
+}
+
+/// [`plan`] for the part of the note in `range` only (Edit mode checks the
+/// paragraphs that changed, #3929). The whole note is still annotated, so a
+/// paragraph inside a code fence or front matter stays markup.
+pub fn plan_within(source: &str, range: Range<usize>, max_bytes: usize, max_chunks: usize) -> Plan {
     let segments = annotate(source);
     let mut plan = Plan::default();
-    let mut start = 0;
-    while start < source.len() {
-        let end = chunk_end(source, start, max_bytes.max(4));
+    let mut limit = range.end.min(source.len());
+    while !source.is_char_boundary(limit) {
+        limit += 1;
+    }
+    let mut start = range.start.min(limit);
+    while !source.is_char_boundary(start) {
+        start -= 1;
+    }
+    while start < limit {
+        let end = chunk_end(&source[..limit], start, max_bytes.max(4));
         let parts = slice(&segments, start..end);
         let checkable = parts
             .iter()
@@ -780,7 +794,18 @@ pub fn check(
     source: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Checked>, CheckError> {
-    let plan = plan(source, MAX_CHUNK_BYTES, MAX_CHUNKS);
+    check_within(request, source, 0..source.len(), cancelled)
+}
+
+/// [`check`] for the part of the note in `range`; match ranges stay byte
+/// ranges of the whole note.
+pub fn check_within(
+    request: &Request<'_>,
+    source: &str,
+    range: Range<usize>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Checked>, CheckError> {
+    let plan = plan_within(source, range, MAX_CHUNK_BYTES, MAX_CHUNKS);
     let mut checked = Checked {
         unchecked_from: plan.unchecked_from,
         ..Checked::default()
@@ -954,6 +979,26 @@ mod tests {
         let plan = super::plan(&long, 301, 10);
         assert!(plan.chunks.iter().all(|c| c.range.len() <= 301));
         assert_eq!(plan.chunks.last().unwrap().range.end, long.len());
+    }
+
+    #[test]
+    fn a_planned_range_keeps_the_whole_notes_markup() {
+        // #3929: Edit mode sends only the changed paragraph, but a paragraph
+        // inside a fence is still code, and offsets stay those of the note.
+        let source = "Intro speling.\n\n```\nfenced speling\n\nstill code\n```\n\nLast teh line.\n";
+        let fenced = source.find("still code").unwrap();
+        let inside = plan_within(source, fenced..fenced + 10, MAX_CHUNK_BYTES, MAX_CHUNKS);
+        assert!(inside.chunks.is_empty(), "{inside:?}");
+        let last = source.find("Last").unwrap();
+        let plan = plan_within(source, last..source.len(), MAX_CHUNK_BYTES, MAX_CHUNKS);
+        assert_eq!(plan.chunks.len(), 1);
+        assert_eq!(plan.chunks[0].range, last..source.len());
+        assert!(plan.chunks[0].data.contains("Last teh line."));
+        assert!(!plan.chunks[0].data.contains("Intro"));
+        // A range ending inside a character is widened to its end.
+        let text = "Ünïcode wörds\n";
+        let plan = plan_within(text, 0..1, MAX_CHUNK_BYTES, MAX_CHUNKS);
+        assert_eq!(plan.chunks[0].range, 0..'Ü'.len_utf8());
     }
 
     #[test]

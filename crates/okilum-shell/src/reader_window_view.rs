@@ -1239,6 +1239,16 @@ impl Reader {
                     let _ = (this, action, window, cx);
                 },
             ))
+            .on_action(cx.listener(
+                |this, action: &crate::reader_editor::ApplySpellingCorrection, window, cx| {
+                    this.apply_spelling_correction(action, window, cx)
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::reader_editor::ShowSpellingCorrections, window, cx| {
+                    this.show_spelling_corrections(window, cx)
+                },
+            ))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
                 this.open_quick_open(false, window, cx)
             }))

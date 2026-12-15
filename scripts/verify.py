@@ -2012,6 +2012,13 @@ def run_app(args, scenario, output, result):
             if scenario.get('languagetool_mock'):
                 languagetool_server, result['languagetool_endpoint'], languagetool_log = (
                     start_languagetool_mock(output, scenario['languagetool_mock']))
+                # `preferences` may name the mock's URL, so a scenario starts
+                # with Settings → Spelling already pointing at it (#3929).
+                ui_file = state / 'reader-ui.json'
+                ui_text = ui_file.read_text(encoding='utf-8')
+                if '{languagetool_endpoint}' in ui_text:
+                    ui_file.write_text(ui_text.replace(
+                        '{languagetool_endpoint}', result['languagetool_endpoint']), encoding='utf-8')
             if scenario.get('feedback_intake'):
                 feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output)
                 result['feedback_intake_endpoint'] = feedback_intake_endpoint

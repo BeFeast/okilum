@@ -16,6 +16,7 @@ use okilum_core::spellcheck::{
     languagetool::{self, CheckError, Checked, Credentials},
     Mode, Scheduler, Settings, Ticket,
 };
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// Distinct from anything a browser saves for languagetool.org.
@@ -174,8 +175,34 @@ impl NoteChecks {
         Some(run(
             settings,
             text,
+            None,
             self.scheduler.begin(),
             spellcheck::DEBOUNCE,
+            cx,
+        ))
+    }
+
+    /// Check the paragraphs of `text` in `range` now: the caller has already
+    /// waited for typing to pause (Edit mode, #3929). Replaces the pending
+    /// check like [`Self::request`]; `None` when the settings send nothing.
+    pub fn check_range(
+        &self,
+        mode: Mode,
+        text: String,
+        range: Range<usize>,
+        cx: &mut App,
+    ) -> Option<CheckTask> {
+        let settings = crate::reader_ui_state::spellcheck(cx);
+        if !spellcheck::wants_check(&settings, mode) {
+            self.scheduler.cancel();
+            return None;
+        }
+        Some(run(
+            settings,
+            text,
+            Some(range),
+            self.scheduler.begin(),
+            Duration::ZERO,
             cx,
         ))
     }
@@ -193,12 +220,30 @@ pub fn check_sample(cx: &mut App) -> Option<CheckTask> {
         return None;
     }
     let ticket = Scheduler::default().begin();
-    Some(run(settings, SAMPLE.into(), ticket, Duration::ZERO, cx))
+    Some(run(
+        settings,
+        SAMPLE.into(),
+        None,
+        ticket,
+        Duration::ZERO,
+        cx,
+    ))
+}
+
+/// Bumped whenever Settings → Spelling changes, so open notes can follow a
+/// switch without polling the settings.
+#[derive(Default)]
+pub struct SettingsRevision(pub u64);
+impl Global for SettingsRevision {}
+
+pub(crate) fn settings_changed(cx: &mut App) {
+    cx.default_global::<SettingsRevision>().0 += 1;
 }
 
 fn run(
     settings: Settings,
     text: String,
+    range: Option<Range<usize>>,
     ticket: Ticket,
     debounce: Duration,
     cx: &mut App,
@@ -230,7 +275,8 @@ fn run(
                     credentials: credentials.as_ref(),
                     timeout: languagetool::TIMEOUT,
                 };
-                languagetool::check(&request, &text, &|| checking.cancelled())
+                let range = range.unwrap_or(0..text.len());
+                languagetool::check_within(&request, &text, range, &|| checking.cancelled())
             })
             .await;
         if let Err(CheckError::RateLimited(wait)) = &result {
