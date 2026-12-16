@@ -1169,8 +1169,10 @@ def click_word(rig, spec, shot, default_region, right=False):
     """`click_word` as a mapping {word, below, region, offset} (#3927): click the centre of
     the first OCR word box (plus `offset`) that matches after trimming border noise.
     `below` picks the first match under that word, for repeated labels. The string form
-    (one exact, unique match) is unchanged."""
-    require(set(spec) <= {'word', 'below', 'region', 'offset'}, f'Unknown click_word keys: {spec}')
+    (one exact, unique match) is unchanged. `hold` keeps a modifier (`ctrl`) pressed
+    during a left click, as for Ctrl+click on a link in the source editor (#3950)."""
+    require(set(spec) <= {'word', 'below', 'region', 'offset', 'hold'}, f'Unknown click_word keys: {spec}')
+    require(not (right and 'hold' in spec), 'hold is only for left clicks')
     subprocess.run(['grim', str(shot)], env=rig.env, check=True)
     found = words(shot, spec.get('region', default_region or [0, 0, 1366, 768]))
     def clean(text):
@@ -1185,7 +1187,10 @@ def click_word(rig, spec, shot, default_region, right=False):
     require(match is not None, {'click_word_missing': spec['word'], 'words': [w['text'] for w in found]})
     dx, dy = spec.get('offset', (0, 0))
     point = ((match['left'] + match['right']) // 2 + dx, (match['top'] + match['bottom']) // 2 + dy)
-    (rig.right_click if right else rig.click)(*point)
+    if right:
+        rig.right_click(*point)
+    else:
+        rig.click(*point, hold=spec.get('hold'))
     return point
 
 

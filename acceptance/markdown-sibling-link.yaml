@@ -1,0 +1,76 @@
+# Issue #3950: a note in a subfolder links to sibling notes with ordinary
+# Markdown links whose destination is a bare file name, one plain and one
+# percent-encoded Cyrillic (`[Russian original](%D0%91.md)` → `Б.md`).
+# Link labels are Latin so the English OCR can click them.
+# State: `docs/topic/a.md` is open in Read; `b.md` and `Б.md` sit beside it.
+# Action: in Read click each link (Back between); then in Edit Ctrl+click each.
+# Visible: each target note's heading, not "Link unavailable".
+appearance: light
+open: docs/topic/a.md
+note: |
+  # Starter
+
+  This starter is not the source note.
+generate:
+  - path: docs/topic/a.md
+    kind: text
+    text: |
+      # Sibling Source
+
+      [Plain sibling](b.md)
+
+      [Russian original](%D0%91.md)
+  - path: docs/topic/b.md
+    kind: text
+    text: "# Plain Sibling Opened\n\nThe plain sibling target.\n"
+  - path: docs/topic/Б.md
+    kind: text
+    text: "# Cyrillic Sibling Opened\n\nThe Cyrillic sibling target.\n"
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [300, 90, 800, 540]
+ready_text: Sibling Source
+wait_for_vault: 30
+steps:
+  - id: links-visible
+    text: Russian original
+  - id: open-plain
+    click_word: Plain
+    wait: 2
+    text: Plain Sibling Opened
+  - id: back
+    keys: [Left]
+    mods: [alt]
+    wait: 1.5
+    text: Sibling Source
+  - id: open-cyrillic
+    click_word: Russian
+    wait: 2
+    text: Cyrillic Sibling Opened
+  - id: back-again
+    keys: [Left]
+    mods: [alt]
+    wait: 1.5
+    text: Sibling Source
+  # Edit: the source shows `[Plain sibling](b.md)`; Ctrl+click follows the link.
+  - id: edit-source
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: (b.md)
+  - id: edit-open-plain
+    click_word: {word: Plain, hold: ctrl}
+    wait: 2
+    text: Plain Sibling Opened
+  # Back returns to the source in Edit.
+  - id: edit-back
+    keys: [Left]
+    mods: [alt]
+    wait: 1.5
+    text: (%D0%91.md)
+  - id: edit-open-cyrillic
+    click_word: {word: Russian, hold: ctrl}
+    wait: 2
+    text: Cyrillic Sibling Opened

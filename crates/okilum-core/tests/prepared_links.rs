@@ -488,3 +488,65 @@ fn a_non_utf8_note_leaves_links_between_readable_notes_working() {
         "Link unavailable while the vault is loading."
     );
 }
+
+/// #3950: a note in a subfolder links to sibling notes with ordinary Markdown
+/// links whose destination is a bare file name (`[opus55.md](opus55.md)`), plain
+/// and percent-encoded Cyrillic. Both the Read click (prepared state) and the
+/// Edit Ctrl+click (`document_links::resolve`) must open the sibling. The
+/// Windows hosted runner runs this (`windows_` filter in forgejo-native-core).
+#[test]
+fn windows_sibling_markdown_links_open_the_sibling_note() {
+    let dir = tempfile::Builder::new()
+        .prefix("okilum-sibling-")
+        .tempdir()
+        .unwrap();
+    let folder = dir.path().join("jira").join("SFDCI-189-agent-blocks");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source =
+        "# English\n\n[opus55.md](opus55.md)\n\n[Б.md](%D0%91.md)\n\n[missing.md](missing.md)\n";
+    std::fs::write(folder.join("opus55.en.md"), source).unwrap();
+    std::fs::write(folder.join("opus55.md"), "# Russian original\n").unwrap();
+    std::fs::write(folder.join("Б.md"), "# Б\n").unwrap();
+    let from = "jira/SFDCI-189-agent-blocks/opus55.en.md";
+
+    for (label, root) in [
+        ("as given", dir.path().to_path_buf()),
+        ("canonical", dir.path().canonicalize().unwrap()),
+    ] {
+        let (vault, sources) = Vault::scan_snapshot_with(&root, &mut |_, _| Ok(())).unwrap();
+        assert!(vault.paths_complete(), "{label}");
+        let parsed = document_links::parse(source);
+        let targets: Vec<_> = parsed.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(targets, ["opus55.md", "%D0%91.md", "missing.md"], "{label}");
+        for (link, expected) in [
+            ("opus55.md", "jira/SFDCI-189-agent-blocks/opus55.md"),
+            ("%D0%91.md", "jira/SFDCI-189-agent-blocks/Б.md"),
+        ] {
+            let edit = document_links::resolve(link, false, &vault, from);
+            assert_eq!(
+                (edit.status, edit.candidates.as_slice()),
+                ("resolved", [expected.to_owned()].as_slice()),
+                "{label}: Edit Ctrl+click on {link}: {edit:?}"
+            );
+            let mut prep = LinkPreparation::new(&vault, from, |path| {
+                let bytes = sources
+                    .get(path)
+                    .ok_or_else(|| format!("Document source is unavailable: {path}"))?;
+                Ok(target(&String::from_utf8_lossy(bytes)))
+            });
+            let (read, state) = prep.link(link, false);
+            assert_eq!(
+                (state.status, read.candidates.as_slice()),
+                (LinkStatus::Resolved, [expected.to_owned()].as_slice()),
+                "{label}: Read click on {link}: {read:?} {state:?}"
+            );
+        }
+        // A missing sibling keeps today's missing-document behaviour.
+        let mut prep = LinkPreparation::new(&vault, from, |_| Ok(target("")));
+        assert_eq!(
+            prep.link("missing.md", false).1.status,
+            LinkStatus::MissingDocument,
+            "{label}"
+        );
+    }
+}
