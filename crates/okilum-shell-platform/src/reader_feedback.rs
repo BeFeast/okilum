@@ -4,10 +4,12 @@ use crate::prelude::*;
 use crate::reader_owned_windows;
 use gpui_component::{
     checkbox::Checkbox,
-    input::{Input, InputState, Paste, Textarea, TextareaState},
+    input::{Editor, EditorState, Input, InputState, Paste, WrappingIndent},
     Selectable as _,
 };
-use okilum_shell_kit::{reader_chrome::reader_icon_button, reader_layout};
+use okilum_shell_kit::{
+    edit_editor_spelling::EditEditorSpelling, reader_chrome::reader_icon_button, reader_layout,
+};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
@@ -289,6 +291,7 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         } else {
             cx.new(|cx| FeedbackView::new(meta, window, cx))
         };
+        view.update(cx, |view, cx| view.wire_spelling(cx));
         let paths: Vec<_> = okilum_shell_feedback::verify_attachment_paths()
             .into_iter()
             .filter(|path| path.is_file())
@@ -467,8 +470,14 @@ pub enum ImageInput {
     Captured(crate::own_window_capture::Captured),
 }
 pub type Sender = Arc<dyn Fn(Report) -> anyhow::Result<Receipt> + Send + Sync>;
+fn feedback_spelling(view: &mut FeedbackView) -> &mut EditEditorSpelling {
+    &mut view.spelling
+}
+
 pub struct FeedbackView {
-    pub text: Entity<TextareaState>,
+    pub text: Entity<EditorState>,
+    spelling: EditEditorSpelling,
+    _spelling_subs: Vec<gpui::Subscription>,
     pub reporter: Entity<InputState>,
     pub identity: identity::Data,
     identity_store: Option<identity::Store>,
@@ -544,8 +553,13 @@ impl FeedbackView {
             },
         );
         let text = cx.new(|cx| {
-            let mut text = TextareaState::new(window, cx)
-                .auto_grow(3, 8)
+            let mut text = EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .searchable(false)
+                .replaceable(false)
+                .soft_wrap(true)
+                .wrapping_indent(WrappingIndent::None)
                 .placeholder(placeholder(sprint_enabled()));
             text.set_ime_settle(std::time::Duration::from_millis(500));
             text
@@ -620,6 +634,8 @@ impl FeedbackView {
         let live_logs_subscription = cx.observe(&live_logs, |_, _, cx| cx.notify());
         Self {
             text,
+            spelling: EditEditorSpelling::default(),
+            _spelling_subs: Vec::new(),
             reporter,
             identity,
             identity_store,
@@ -679,6 +695,17 @@ impl FeedbackView {
             _draft_checkpoint: None,
         }
     }
+
+    fn wire_spelling(&mut self, cx: &mut Context<Self>) {
+        if !self._spelling_subs.is_empty() {
+            return;
+        }
+        let host = cx.entity();
+        self._spelling_subs = EditEditorSpelling::watch(&host, &self.text, cx, feedback_spelling);
+        self.spelling
+            .settings_changed(&self.text, &host, cx, feedback_spelling);
+    }
+
     fn schedule_checkpoint(&mut self, cx: &mut Context<Self>) {
         // Coalesce authored text changes. Send and window close synchronously
         // flush the latest state before crossing their lifecycle boundaries.
@@ -908,9 +935,16 @@ impl FeedbackView {
         let value = self.text.read(cx).value();
         let selection = self.text.read(cx).selected_range();
         let scroll = self.text.read(cx).scroll_offset();
+        self.spelling = EditEditorSpelling::default();
+        self._spelling_subs.clear();
         self.text = cx.new(|cx| {
-            let mut text = TextareaState::new(window, cx)
-                .auto_grow(3, 8)
+            let mut text = EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .searchable(false)
+                .replaceable(false)
+                .soft_wrap(true)
+                .wrapping_indent(WrappingIndent::None)
                 .placeholder(placeholder(sprint_enabled()));
             text.set_ime_settle(std::time::Duration::from_millis(500));
             text.set_value(value, window, cx);
@@ -918,6 +952,7 @@ impl FeedbackView {
             text.set_scroll_offset(scroll, cx);
             text
         });
+        self.wire_spelling(cx);
         self._text = cx.subscribe(
             &self.text,
             |this, _, event: &gpui_component::input::InputEvent, cx| {
@@ -1764,7 +1799,12 @@ impl Render for FeedbackView {
                             this.send(cx);
                         }
                     }))
-                    .child(Textarea::new(&self.text).disabled(busy)),
+                    .child(
+                        Editor::new(&self.text)
+                            .disabled(busy)
+                            .h(px(88.))
+                            .flex_shrink_0(),
+                    ),
             )
             .child(div().text_sm().text_color(p.text_muted).child(if cfg!(target_os = "macos") {
                 "Enter to send · ⌘Enter for a new line"
