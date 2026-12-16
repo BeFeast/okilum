@@ -1,10 +1,15 @@
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 307b02e8..675310db 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -727,7 +727,6 @@
-                 if !phase.bubble() { return; }
+@@ -1869,9 +1869,7 @@ impl Element for Inline {
+                     return;
+                 }
                  let current = if hitbox.is_hovered(window) && event.pressed_button.is_none() {
-                     Self::link_for_position(&layout, &links, event.position)
+-                    Self::link_for_position(&layout, &links, event.position)
 -                        .filter(|link| !link.presentation.inert)
-                         .map(|link| link.url)
-                 } else { None };
-                 let previous = {
+-                        .map(|link| link.url)
++                    Self::link_for_position(&layout, &links, event.position).map(|link| link.url)
+                 } else {
+                     None
+                 };

@@ -1,31 +1,31 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index d358374b..6f71b135 100644
+index 30dd964f..8674b8aa 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -428,6 +428,12 @@ pub struct InputBaseState<M: InputModeKind> {
-     pub(super) selection_reversed: bool,
+@@ -523,6 +523,12 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) selected_unit: Option<SelectionUnit>,
      /// The marked range is the temporary insert text on IME typing.
-     pub(super) ime_marked_range: Option<Selection>,
+     pub(super) ime_marked_range: Option<CursorSelection>,
 +    /// When the last IME composition ended (commit or unmark), on the
 +    /// executor clock so tests can advance it.
 +    pub(super) ime_committed_at: Option<std::time::Instant>,
 +    /// How long after a commit Enter and Tab still count as part of the
 +    /// composition: they carry no indentation and accept no completion.
 +    pub(super) ime_settle: Duration,
+     /// Text before an unannounced IME composition, until the next change.
+     ime_original_text: Option<Rope>,
      pub(super) last_layout: Option<LastLayout>,
-     // Previous painted geometry for anchoring only; never used for hit testing.
-     pub(super) projection_anchor_layout: Option<LastLayout>,
-@@ -816,6 +822,8 @@ impl<M: InputModeKind> InputBaseState<M> {
-             selected_word_range: None,
-             selection_reversed: false,
+@@ -1133,6 +1139,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+             selections: Selections::default(),
+             selected_unit: None,
              ime_marked_range: None,
 +            ime_committed_at: None,
 +            ime_settle: Duration::ZERO,
+             ime_original_text: None,
              input_bounds: Bounds::default(),
              selecting: false,
-             drag_anchors: Vec::new(),
-@@ -1632,6 +1640,33 @@ impl<M: InputModeKind> InputBaseState<M> {
-         cx.notify();
+@@ -1819,6 +1827,33 @@ impl<M: InputModeKind> InputBaseState<M> {
+         }
      }
  
 +    /// Set how long after an IME commit Enter and Tab still belong to the
@@ -39,7 +39,7 @@ index d358374b..6f71b135 100644
 +
 +    /// True while an IME composition (marked text) is active.
 +    pub fn ime_composing(&self) -> bool {
-+        self.ime_marked_range.is_some()
++        self.is_composing()
 +    }
 +
 +    /// True while composing and for the settle window after a commit
@@ -58,7 +58,7 @@ index d358374b..6f71b135 100644
      /// Set whether to show whitespace characters.
      #[doc(hidden)]
      pub fn show_whitespaces(mut self, show: bool) -> Self {
-@@ -2229,7 +2264,12 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -2722,7 +2757,12 @@ impl<M: InputModeKind> InputBaseState<M> {
      }
  
      pub(super) fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
@@ -72,44 +72,111 @@ index d358374b..6f71b135 100644
              return;
          }
  
-@@ -2246,7 +2286,7 @@ impl<M: InputModeKind> InputBaseState<M> {
- 
-         if insert_newline {
-             // Get current line indent
--            let indent = if self.is_code_editor() {
-+            let indent = if self.is_code_editor() && !settling {
-                 self.indent_of_next_line()
-             } else {
-                 "".to_string()
-@@ -3971,8 +4011,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
-             .map(|range| self.range_to_utf16(&range.into()))
-     }
- 
--    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
--        self.ime_marked_range = None;
-+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-+        if self.ime_marked_range.take().is_some() {
+@@ -2747,7 +2787,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(selections.len());
+                 let newline = self.insertion_newline();
+                 for sel in &selections {
+-                    let indent = if self.is_code_editor() {
++                    let indent = if self.is_code_editor() && !settling {
+                         self.indent_of_next_line_at(sel.cursor_offset())
+                     } else {
+                         String::new()
+@@ -2764,7 +2804,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 // Skipped inside strings and comments: splitting there would
+                 // restructure literal text.
+                 let mut split = false;
+-                if self.is_code_editor() && self.active_selection().is_empty() {
++                if self.is_code_editor() && !settling && self.active_selection().is_empty() {
+                     if let Some(rules) = self.mode.language_config() {
+                         if self.mode.is_smart_indent()
+                             && M::editing_syntax_context(self, self.cursor())
+@@ -2817,7 +2857,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 }
+                 if !split {
+                     // Get current line indent
+-                    let indent = if self.is_code_editor() {
++                    let indent = if self.is_code_editor() && !settling {
+                         self.indent_of_next_line()
+                     } else {
+                         "".to_string()
+@@ -5878,6 +5918,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+         let had_marked_range = self.ime_marked_range.take().is_some();
+         if had_marked_range {
 +            self.note_ime_commit(cx);
-+        }
-         self.sync_projection_active();
+             self.exact_clipboard.invalidate();
+         }
          self.undo_manager.commit_transaction();
-     }
-@@ -4130,7 +4172,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+@@ -6017,6 +6058,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+                 }
+             }
+             if ends_composition {
++                self.note_ime_commit(cx);
+                 self.undo_manager.commit_transaction();
+             }
+ 
+@@ -6133,7 +6175,9 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+         self.update_fold_candidates_incremental(&range, new_text);
          M::refresh_language_features(self, window, cx);
-         self.selected_range = (new_offset..new_offset).into();
-         self.cursor_bidi_affinity = Affinity::After;
+         self.set_cursor_to(new_offset);
 -        self.ime_marked_range.take();
 +        if self.ime_marked_range.take().is_some() {
 +            self.note_ime_commit(cx);
 +        }
-         self.update_preferred_column();
-         self.update_search(cx);
-         if self.is_multi_line() {
+         // A commit ends the IME composition: macOS delivers `insertText:` for
+         // the confirmed candidate without a following `unmarkText`, so close
+         // the transaction here. Leaving it open would keep merging every later
+@@ -16596,6 +16640,45 @@ mod tests {
+             assert!(view.input.read(cx).source_offset_for_point(origin).is_some());
+         });
+     }
++
++    #[gpui::test]
++    fn ime_settle_guards_enter_and_tab_until_window_elapses(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let executor = cx.executor();
++        let view = InputView::build_editor(cx, |state| state);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let settle = Duration::from_millis(80);
++        v.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.set_ime_settle(settle);
++                state.set_value("    hi", window, cx);
++                state.set_selected_range(6..6, cx);
++                assert!(!state.ime_composing());
++                assert!(!state.ime_settling(cx));
++                state.replace_and_mark_text_in_range(None, "漢", None, window, cx);
++                assert!(state.ime_composing());
++                assert!(state.ime_settling(cx));
++                // Commit the composition: settling stays true for `settle`.
++                state.replace_text_in_range(None, "漢", window, cx);
++                assert!(!state.ime_composing());
++                assert!(state.ime_settling(cx));
++                // Enter during settle inserts a plain newline with no auto-indent.
++                state.enter(&Enter { secondary: false, shift: false }, window, cx);
++                assert_eq!(state.value().as_ref(), "    hi漢\n");
++            });
++        });
++        executor.advance_clock(settle);
++        v.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                assert!(!state.ime_settling(cx));
++                // Positive control: after the settle window, Enter carries the line's indent.
++                state.set_value("    hi", window, cx);
++                state.set_selected_range(6..6, cx);
++                state.enter(&Enter { secondary: false, shift: false }, window, cx);
++                assert_eq!(state.value().as_ref(), "    hi\n    ");
++            });
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
 diff --git a/crates/base/src/input/editor/indent.rs b/crates/base/src/input/editor/indent.rs
-index aff732f2..ced22b25 100644
+index 0be48107..b8c6b07c 100644
 --- a/crates/base/src/input/editor/indent.rs
 +++ b/crates/base/src/input/editor/indent.rs
-@@ -201,8 +201,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -241,8 +241,9 @@ impl<M: InputModeKind> InputBaseState<M> {
          window: &mut Window,
          cx: &mut Context<Self>,
      ) {
@@ -120,4 +187,4 @@ index aff732f2..ced22b25 100644
 +        if !self.ime_settling(cx) && M::accept_inline_completion(self, window, cx) {
              return;
          }
-         self.indent(false, window, cx);
+         if !self.indent_with_tab {

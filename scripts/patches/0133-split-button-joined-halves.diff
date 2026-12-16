@@ -1,8 +1,8 @@
 diff --git a/crates/component/src/button/button.rs b/crates/component/src/button/button.rs
-index 05f0f4cf..34b2bf03 100644
+index c820ccd7..a2b98008 100644
 --- a/crates/component/src/button/button.rs
 +++ b/crates/component/src/button/button.rs
-@@ -809,6 +809,27 @@ enum ButtonStyleState {
+@@ -1025,6 +1025,27 @@ enum ButtonStyleState {
  }
  
  impl ButtonVariant {
@@ -31,21 +31,21 @@ index 05f0f4cf..34b2bf03 100644
          match (self, state) {
              (Self::Default, ButtonStyleState::Normal) => cx.theme().input_background().into(),
 diff --git a/crates/component/src/button/dropdown_button.rs b/crates/component/src/button/dropdown_button.rs
-index 482d0848..06e98e74 100644
+index 13cc8464..413045d6 100644
 --- a/crates/component/src/button/dropdown_button.rs
 +++ b/crates/component/src/button/dropdown_button.rs
 @@ -1,7 +1,8 @@
  use gpui::Corners;
  use gpui::{
 -    Anchor, App, Context, Edges, ElementId, InteractiveElement as _, IntoElement, ParentElement,
--    RenderOnce, StyleRefinement, Styled, Window, div, prelude::FluentBuilder,
+-    RenderOnce, SharedString, StyleRefinement, Styled, Window, div, prelude::FluentBuilder,
 +    AbsoluteLength, Anchor, App, Context, DefiniteLength, Edges, ElementId,
 +    InteractiveElement as _, IntoElement, Length, ParentElement, Pixels, RenderOnce,
-+    StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
++    SharedString, StyleRefinement, Styled, Window, div, prelude::FluentBuilder, px,
  };
- 
- use crate::{
-@@ -14,6 +15,16 @@ use super::{Button, ButtonVariant, ButtonVariants};
+ use gpui_base::LogicalStyledExt as _;
+ use rust_i18n::t;
+@@ -16,6 +17,16 @@ use super::{Button, ButtonVariant, ButtonVariants};
  /// Group name shared by both halves, so hovering one can style the other.
  const HALVES_GROUP: &str = "dropdown-button";
  
@@ -62,7 +62,7 @@ index 482d0848..06e98e74 100644
  /// A split button: an action button with an attached menu trigger.
  ///
  /// The two halves stay visually joined. A `ghost` split is transparent at
-@@ -146,7 +157,7 @@ impl Selectable for DropdownButton {
+@@ -160,7 +171,7 @@ impl Selectable for DropdownButton {
  }
  
  impl RenderOnce for DropdownButton {
@@ -71,7 +71,7 @@ index 482d0848..06e98e74 100644
          debug_assert!(
              self.button.is_some() || self.menu.is_some(),
              "a DropdownButton needs a `button`, a `dropdown_menu`, or both"
-@@ -161,11 +172,38 @@ impl RenderOnce for DropdownButton {
+@@ -175,12 +186,39 @@ impl RenderOnce for DropdownButton {
          let is_ghost = variant.is_ghost();
          let menu_open = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
          let is_menu_open = *menu_open.read(cx);
@@ -106,11 +106,12 @@ index 482d0848..06e98e74 100644
              .id(self.id)
              .when(is_ghost, |this| this.group(HALVES_GROUP))
              .h_flex()
+             .flex_row_dir(cx)
 +            .items_stretch()
              .refine_style(&self.style)
              .when_some(self.button, |this, button| {
                  let disabled = self.disabled || button.is_disabled();
-@@ -183,12 +221,22 @@ impl RenderOnce for DropdownButton {
+@@ -198,12 +236,22 @@ impl RenderOnce for DropdownButton {
                          .when(self.outline, |this| this.outline())
                          .with_size(size)
                          .with_variant(variant)
@@ -133,7 +134,7 @@ index 482d0848..06e98e74 100644
              .when_some(self.menu, |this, menu| {
                  this.child(
                      Button::new("popup")
-@@ -210,6 +258,9 @@ impl RenderOnce for DropdownButton {
+@@ -230,6 +278,9 @@ impl RenderOnce for DropdownButton {
                          .when(self.outline, |this| this.outline())
                          .with_size(size)
                          .with_variant(variant)

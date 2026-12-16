@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn archive_skips_a_loading_single_file_draft(cx: &mut gpui::TestAppContext) {
+    async fn archive_skips_a_loading_single_file_draft(cx: &mut gpui::TestAppContext) {
         let temp = tempfile::tempdir().unwrap();
         let session = temp.path().canonicalize().unwrap().join("state");
         let file = create(&session, None).unwrap();
@@ -266,7 +266,7 @@ mod tests {
         let candidates = [file.clone()];
         let now = reader_sidebar::now();
 
-        cx.update(|cx| {
+        let window_task = cx.update(|cx| {
             crate::test_init(cx);
             cx.set_global(reader_open::Readers::default());
             cx.set_reduce_motion(true);
@@ -281,7 +281,10 @@ mod tests {
                 Some(session.clone()),
             )
             .unwrap();
-            let window = reader_open::open_reader_window(opts, None, None, None, cx).unwrap();
+            reader_open::open_reader_window(opts, None, None, None, cx)
+        });
+        let window = window_task.await.unwrap();
+        cx.update(|cx| {
             let root = window.downcast::<Root>().unwrap();
             let reader = root
                 .read(cx)

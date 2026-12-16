@@ -736,12 +736,8 @@ mod tests {
         manager: Entity<ProjectView>,
     }
     impl Render for DialogHost {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .relative()
-                .size_full()
-                .child(self.manager.clone())
-                .children(Root::render_dialog_layer(window, cx))
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(self.manager.clone())
         }
     }
 

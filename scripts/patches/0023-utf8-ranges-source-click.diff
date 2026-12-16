@@ -1,106 +1,11 @@
-diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
-index 5d070365..217b5861 100644
---- a/crates/base/src/input/base/element.rs
-+++ b/crates/base/src/input/base/element.rs
-@@ -1329,6 +1329,7 @@ impl<M: InputModeKind> TextElement<M> {
-         if is_single_line {
-             let text: SharedString = display_text.to_string().into();
-             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
-+            debug_assert!(aligned_runs.is_none(), "source runs must use UTF-8 byte boundaries of the shaped string");
-             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
-             let shape_start = attribution::now();
-                 let shaped_line = window
-@@ -1401,8 +1402,9 @@ impl<M: InputModeKind> TextElement<M> {
-                 };
-
-                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
--                let line_runs =
--                    align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-+                let aligned_runs = align_runs_to_char_boundaries(&sub_line, &line_runs);
-+                debug_assert!(aligned_runs.is_none(), "source runs must use UTF-8 byte boundaries of the shaped string");
-+                let line_runs = aligned_runs.unwrap_or(line_runs);
-                 let shape_start = attribution::now();
-                 let shaped_line = window
-                     .text_system()
-@@ -2609,9 +2611,9 @@ fn clip_styles_to_ranges(
- ///
- /// Returns `None` when the runs are already aligned (the common case).
- pub(super) fn align_runs_to_char_boundaries(text: &str, runs: &[TextRun]) -> Option<Vec<TextRun>> {
--    let mut end = 0;
-+    let mut end: usize = 0;
-     let aligned = runs.iter().all(|run| {
--        end += run.len;
-+        end = end.saturating_add(run.len);
-         end <= text.len() && text.is_char_boundary(end)
-     });
-     if aligned {
-@@ -2620,9 +2622,9 @@ pub(super) fn align_runs_to_char_boundaries(text: &str, runs: &[TextRun]) -> Opt
-
-     let mut result = Vec::with_capacity(runs.len());
-     let mut cursor = 0;
--    let mut raw_end = 0;
-+    let mut raw_end: usize = 0;
-     for run in runs {
--        raw_end = (raw_end + run.len).min(text.len());
-+        raw_end = raw_end.saturating_add(run.len).min(text.len());
-         let mut end = raw_end;
-         while !text.is_char_boundary(end) {
-             end += 1;
-diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 7e35b6ab..5874f7e4 100644
---- a/crates/base/src/input/base/state.rs
-+++ b/crates/base/src/input/base/state.rs
-@@ -498,6 +498,7 @@ impl InputPresentation {
-
- impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
- impl<M: InputModeKind> EventEmitter<SourceMutation> for InputBaseState<M> {}
-+impl<M: InputModeKind> EventEmitter<crate::input::projection::SourceClick> for InputBaseState<M> {}
- impl<M: InputModeKind> EventEmitter<ClipboardPasteEvent> for InputBaseState<M> {}
-
- impl<M: InputModeKind> InputBaseState<M> {
-@@ -1924,6 +1925,14 @@ impl<M: InputModeKind> InputBaseState<M> {
-             return;
-         };
-
-+        if self.projection.enabled {
-+            cx.emit(crate::input::projection::SourceClick {
-+                stamp: self.source_stamp(),
-+                offset: crate::input::projection::SourceByte(offset),
-+                event: event.clone(),
-+            });
-+        }
-+
-         if M::on_click(self, event, offset, window, cx) {
-             return;
-         }
-diff --git a/crates/base/src/input/projection.rs b/crates/base/src/input/projection.rs
-index 3b3ca671..371c7b50 100644
---- a/crates/base/src/input/projection.rs
-+++ b/crates/base/src/input/projection.rs
-@@ -69,6 +69,15 @@ pub struct SourceSnapshot {
-     pub text: Arc<str>,
- }
-
-+/// A native click resolved against the current source layout. Consumers must
-+/// compare the stamp before using the byte offset; delivery may be deferred.
-+#[derive(Clone, Debug)]
-+pub struct SourceClick {
-+    pub stamp: SourceStamp,
-+    pub offset: SourceByte,
-+    pub event: gpui::MouseDownEvent,
-+}
-+
- /// Metric-changing styles supported by the first candidate. All runs share the
- /// editor's font size and line height. Color-only decoration is intentionally
- /// outside this metric contract.
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 24c768b4..86b3bd06 100644
+index 6b41ba4e..bc1bb247 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -108,17 +108,27 @@ pub(super) fn combine_highlights(
-     combined
+@@ -288,17 +288,35 @@ where
+     combined.into()
  }
-
+ 
 -/// Builds the [`TextRun`]s for `text_len` bytes of inline text: each
 +/// Builds the [`TextRun`]s for this exact inline string: each
  /// highlight refines `default_style` over its range, and a highlight that
@@ -114,20 +19,28 @@ index 24c768b4..86b3bd06 100644
      let mut runs = Vec::with_capacity(highlights.len() * 2 + 1);
      let mut ix = 0;
      for (range, highlight) in highlights {
-+        debug_assert!(range.start <= range.end && range.start >= ix
-+            && text.is_char_boundary(range.start) && text.is_char_boundary(range.end),
-+            "inline highlight must refer to this exact UTF-8 string");
++        debug_assert!(
++            range.start <= range.end
++                && range.start >= ix
++                && text.is_char_boundary(range.start)
++                && text.is_char_boundary(range.end),
++            "inline highlight must refer to this exact UTF-8 string"
++        );
 +        let floor = |offset: usize| {
 +            let mut offset = offset.min(text.len());
-+            while !text.is_char_boundary(offset) { offset -= 1; }
++            while !text.is_char_boundary(offset) {
++                offset -= 1;
++            }
 +            offset
 +        };
 +        let range = floor(range.start).max(ix)..floor(range.end).max(ix);
-+        if range.is_empty() { continue; }
++        if range.is_empty() {
++            continue;
++        }
          if ix < range.start {
              runs.push(default_style.clone().to_run(range.start - ix));
          }
-@@ -132,8 +142,8 @@ pub(super) fn text_runs(
+@@ -319,8 +337,8 @@ pub(super) fn text_runs(
          runs.push(run);
          ix = range.end;
      }
@@ -138,56 +51,211 @@ index 24c768b4..86b3bd06 100644
      }
      runs
  }
-@@ -515,7 +525,7 @@ impl Element for Inline {
-         cx: &mut App,
-     ) -> (LayoutId, Self::RequestLayoutState) {
-         let text_style = window.text_style();
--        let runs = text_runs(self.text.len(), &text_style, &self.highlights);
-+        let runs = text_runs(&self.text, &text_style, &self.highlights);
-
-         self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
-         let (layout_id, _) =
-@@ -1194,7 +1204,7 @@ mod tests {
+@@ -1388,11 +1406,11 @@ impl Element for Inline {
+             .and_then(|state| state.hovered_link.clone());
+         let runs = match hovered_link {
+             Some((range, color)) => text_runs(
+-                self.text.len(),
++                &self.text,
+                 &text_style,
+                 &hovered_link_highlights(&self.highlights, &range, color),
+             ),
+-            None => text_runs(self.text.len(), &text_style, &self.highlights),
++            None => text_runs(&self.text, &text_style, &self.highlights),
+         };
+ 
+         if !HAND_OVER_SHAPED_TEXT {
+@@ -2377,7 +2395,7 @@ mod line_bounds_tests {
+                 "trailing newline\n",
+             ] {
+                 for wrap_width in [40., 100., 1000.] {
+-                    let runs = text_runs(text.len(), &style, &[]);
++                    let runs = text_runs(text, &style, &[]);
+                     let styled =
+                         StyledText::new(SharedString::from(text.to_string())).with_runs(runs);
+                     let layout = styled.layout().clone();
+@@ -2483,7 +2501,7 @@ mod row_selection_tests {
+                 "Reply sent.\nSending still requires the applicable approval.",
+             ] {
+                 for wrap_width in [100., 200., 1000.] {
+-                    let runs = text_runs(text.len(), &style, &[]);
++                    let runs = text_runs(text, &style, &[]);
+                     let styled =
+                         StyledText::new(SharedString::from(text.to_string())).with_runs(runs);
+                     let layout = styled.layout().clone();
+@@ -2619,7 +2637,7 @@ mod row_selection_tests {
+ 
+             for (text, highlights) in cases {
+                 for wrap_width in [40., 100., 1000.] {
+-                    let runs = text_runs(text.len(), &style, highlights);
++                    let runs = text_runs(text, &style, highlights);
+                     let styled =
+                         StyledText::new(SharedString::from((*text).to_string())).with_runs(runs);
+                     let layout = styled.layout().clone();
+@@ -2731,7 +2749,7 @@ mod range_highlight_tests {
+                 ..Default::default()
+             };
+             let styled = StyledText::new(SharedString::from(text)).with_runs(text_runs(
+-                text.len(),
++                text,
+                 &style,
+                 &[],
+             ));
+@@ -2785,7 +2803,7 @@ mod range_highlight_tests {
+                 "trailing newline\n",
+             ] {
+                 for wrap_width in [40., 100., 1000.] {
+-                    let runs = text_runs(text.len(), &style, &[]);
++                    let runs = text_runs(text, &style, &[]);
+                     let styled =
+                         StyledText::new(SharedString::from(text.to_string())).with_runs(runs);
+                     let layout = styled.layout().clone();
+@@ -3197,7 +3215,7 @@ mod tests {
          };
          let highlights = vec![(4..8, mono(HighlightStyle::default()))];
-
+ 
 -        let runs = text_runs(12, &style, &highlights);
 +        let runs = text_runs("abcdefghijkl", &style, &highlights);
-
+ 
          let families = runs
              .iter()
+@@ -3206,6 +3224,17 @@ mod tests {
+         assert_eq!(families, vec![(4, "Body"), (4, "Mono"), (4, "Body")]);
+     }
+ 
++    #[test]
++    #[should_panic(expected = "inline highlight must refer to this exact UTF-8 string")]
++    fn text_runs_rejects_mid_codepoint_utf8_range_in_debug() {
++        let style = TextStyle {
++            font_family: "Body".into(),
++            ..Default::default()
++        };
++        let text = "aé";
++        let _ = text_runs(text, &style, &[(1..2, mono(HighlightStyle::default()))]);
++    }
++
+     #[test]
+     fn rows_align_the_way_gpui_paints_them() {
+         let width = px(100.);
 diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
-index 0e956be4..ba153c9e 100644
+index 5ab7f742..cd47daac 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
-@@ -456,7 +456,7 @@ fn layout_flow(
-                         let links = slice_ranges(links, local_start, local_end, |range, link| {
-                             (range, link.clone())
-                         });
+@@ -1197,7 +1197,7 @@ fn layout_measured_flow(
+     // `FontMetrics::descent` remains signed. Start with the same shaped
+     // body metrics used below for every text fragment rather than mixing
+     // those two conventions through `TextSystem::baseline_offset`.
+-    let body_runs = text_runs(1, text_style, &[]);
++    let body_runs = text_runs(" ", text_style, &[]);
+     let body_line = shape_line(" ".into(), font_size, &body_runs, window);
+     let body_baseline = centered_baseline(&body_line, line_height);
+     // Like a plain text line, the body line box is the line height even
+@@ -1241,7 +1241,7 @@ fn layout_measured_flow(
+                             end,
+                             |range, link| (range, link.clone()),
+                         );
 -                        let runs = text_runs(subtext.len(), text_style, &highlights);
 +                        let runs = text_runs(&subtext, text_style, &highlights);
-                         let shaped_line = shape_line(subtext.clone(), font_size, &runs, window);
-                         let width = shaped_line.width();
-                         line_width += width;
-@@ -650,7 +650,7 @@ fn push_text_wrap_fragments<'a>(
-         }
-         let span = &text[start..end];
-         let runs = text_runs(
--            span.len(),
-+            span,
-             text_style,
-             &[(0..span.len(), highlight.clone())],
-         );
+                         let segment_font_size = font_size * *scale;
+                         let shaped_line =
+                             shape_line(subtext.clone(), segment_font_size, &runs, window);
+@@ -2111,7 +2111,7 @@ fn shaped_spans(
+                         end,
+                         |range, style| (range, style.clone()),
+                     );
+-                    let runs = text_runs(end - start, text_style, &highlights);
++                    let runs = text_runs(&text[start..end], text_style, &highlights);
+                     let line = shape_line(
+                         SharedString::from(text[start..end].to_string()),
+                         font_size * *scale,
+@@ -2300,7 +2300,7 @@ fn push_text_wrap_fragments<'a>(
+         let measured_font_size = highlight.font_size(font_size, rem_size);
+         let measure = |text: &str| {
+             let runs = text_runs(
+-                text.len(),
++                text,
+                 text_style,
+                 &[(0..text.len(), highlight.clone())],
+             );
+@@ -4009,7 +4009,7 @@ mod tests {
+                 // Derive the ordinary body glyph baseline directly from that
+                 // native-compatible shaped line, rather than `baseline_offset`,
+                 // whose FontMetrics descent is intentionally signed.
+-                let body_runs = text_runs(1, &style, &[]);
++                let body_runs = text_runs("a", &style, &[]);
+                 let body_line = shape_line("a".into(), px(body_size), &body_runs, window);
+                 let body_line_height = plain_line_height(&style, window.rem_size(), window);
+                 let plain_body_baseline = (body_line_height - body_line.ascent - body_line.descent)
+@@ -4025,7 +4025,7 @@ mod tests {
+                     |fragment: &(&str, Pixels, Pixels, Size<Pixels>)| {
+                         let runs = if fragment.0 == "code" {
+                             text_runs(
+-                                fragment.0.len(),
++                                fragment.0,
+                                 &style,
+                                 &[(
+                                     0..fragment.0.len(),
+@@ -4036,7 +4036,7 @@ mod tests {
+                                 )],
+                             )
+                         } else {
+-                            text_runs(fragment.0.len(), &style, &[])
++                            text_runs(fragment.0, &style, &[])
+                         };
+                         let shaped = shape_line(fragment.0.into(), fragment.1, &runs, window);
+                         fragment.2
+@@ -4083,9 +4083,9 @@ mod tests {
+             highlight: Option<&InlineHighlight>,
+         ) -> (Pixels, Pixels, Pixels) {
+             let runs = if let Some(highlight) = highlight {
+-                text_runs(text.len(), style, &[(0..text.len(), highlight.clone())])
++                text_runs(text, style, &[(0..text.len(), highlight.clone())])
+             } else {
+-                text_runs(text.len(), style, &[])
++                text_runs(text, style, &[])
+             };
+             let shaped = shape_line(text.into(), font_size, &runs, window);
+             let baseline =
+@@ -4119,7 +4119,7 @@ mod tests {
+                     let layout = layout_flow(&items, &[None], &style, None, window, cx);
+                     let body_line_height = plain_line_height(&style, window.rem_size(), window);
+                     assert_eq!(layout.size.height, body_line_height);
+-                    let body_runs = text_runs(1, &style, &[]);
++                    let body_runs = text_runs("m", &style, &[]);
+                     let body_line = shape_line("m".into(), px(body_size), &body_runs, window);
+                     let plain_body_baseline =
+                         (body_line_height - body_line.ascent - body_line.descent) / 2.
+@@ -4258,9 +4258,9 @@ mod tests {
+             highlight: Option<&InlineHighlight>,
+         ) -> Pixels {
+             let runs = if let Some(highlight) = highlight {
+-                text_runs(text.len(), style, &[(0..text.len(), highlight.clone())])
++                text_runs(text, style, &[(0..text.len(), highlight.clone())])
+             } else {
+-                text_runs(text.len(), style, &[])
++                text_runs(text, style, &[])
+             };
+             let shaped = shape_line(text.into(), font_size, &runs, window);
+             origin_y + (box_size.height - shaped.ascent - shaped.descent) / 2. + shaped.ascent
+@@ -4281,7 +4281,7 @@ mod tests {
+             let body_line = shape_line(
+                 "x".into(),
+                 font_size,
+-                &text_runs(1, &style, &[]),
++                &text_runs("x", &style, &[]),
+                 window,
+             );
+             let plain_body_baseline = (body_line_height - body_line.ascent - body_line.descent)
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index baf3d591..07502262 100644
+index 45240d96..aac897f8 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1863,7 +1863,7 @@ fn measure_table_columns(
-                         })
-                     })
-                     .collect::<Vec<_>>();
--                let runs = text_runs(line.len(), &text_style, &line_highlights);
-+                let runs = text_runs(line, &text_style, &line_highlights);
-                 let line_w = window
-                     .text_system()
-                     .layout_line(line, font_size, &runs, None)
+@@ -4093,7 +4093,7 @@ fn measure_table_text_columns(
+                     );
+                     let insets = code_insets(&highlights, font_size * scale, window.rem_size());
+                     line_w += insets.left + insets.right;
+-                    let runs = text_runs(range.len(), text_style, &highlights);
++                    let runs = text_runs(&line[range.clone()], text_style, &highlights);
+                     line_w += window
+                         .text_system()
+                         .layout_line(&line[range], font_size * scale, &runs, None)

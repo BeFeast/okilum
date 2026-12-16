@@ -41,7 +41,7 @@ pub(super) fn ensure_keys(cx: &mut App) {
         return;
     }
     cx.set_global(KeysBound);
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "secondary-/",
         ToggleCodeComment,
         Some(KEYS),

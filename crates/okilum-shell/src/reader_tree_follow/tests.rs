@@ -170,7 +170,7 @@ fn auto_reveal_waits_while_the_tree_is_scrolled(cx: &mut TestAppContext) {
     let tree = visual
         .debug_bounds("sidebar-tree-body")
         .expect("the tree is shown");
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: tree.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
         ..Default::default()

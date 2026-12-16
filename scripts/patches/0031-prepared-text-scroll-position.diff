@@ -1,12 +1,11 @@
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 4cb78a46..8fe877b5 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -410,6 +410,29 @@
-             return None;
-         }
-         Some(self.parsed_error.as_ref().map_or(Ok(()), |error| Err(error.to_string())))
-+    }
-+
+@@ -1152,6 +1152,29 @@ impl TextViewState {
+         )
+     }
+ 
 +    /// Restore a prepared document before its first layout, without painting
 +    /// the top first. The host must wait for successful preparation.
 +    pub fn scroll_to_prepared_position(
@@ -28,6 +27,63 @@ diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
 +        self.list_state.scroll_to(position);
 +        cx.notify();
 +        true
++    }
++
+     /// Remove all range highlights.
+     pub fn clear_range_highlights(&mut self, cx: &mut Context<Self>) {
+         if self.range_highlights.take().is_some() {
+@@ -2745,6 +2768,54 @@ mod tests {
+         });
      }
  
-     /// Get the text content.
++    #[gpui::test]
++    fn scroll_to_prepared_position_waits_for_preparation_and_clamps_offset(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(crate::init);
++        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("", cx)));
++        let large = (0..1200)
++            .map(|i| format!("Paragraph {i} text.\n\n"))
++            .collect::<String>();
++        state.update(cx, |state, cx| {
++            state.set_text(&large, cx);
++            assert!(
++                !state.scroll_to_prepared_position(
++                    gpui::ListOffset {
++                        item_ix: 10,
++                        offset_in_item: px(12.),
++                    },
++                    cx,
++                ),
++                "must refuse while preparation is still pending"
++            );
++        });
++        cx.run_until_parked();
++        state.update(cx, |state, cx| {
++            assert!(state.scroll_to_prepared_position(
++                gpui::ListOffset {
++                    item_ix: 10,
++                    offset_in_item: px(12.),
++                },
++                cx,
++            ));
++            let top = state.list_state.logical_scroll_top();
++            assert_eq!(top.item_ix, 10);
++            assert_eq!(top.offset_in_item, px(12.));
++            // Out-of-range item_ix clamps to the last block with zero offset.
++            assert!(state.scroll_to_prepared_position(
++                gpui::ListOffset {
++                    item_ix: 999_999,
++                    offset_in_item: px(40.),
++                },
++                cx,
++            ));
++            let clamped = state.list_state.logical_scroll_top();
++            assert_eq!(clamped.item_ix, state.parsed_content.document.blocks.len() - 1);
++            assert_eq!(clamped.offset_in_item, px(0.));
++        });
++    }
++
+     #[gpui::test]
+     fn inline_source_ranges_follow_streamed_tail_reparsing(cx: &mut TestAppContext) {
+         cx.update(crate::init);

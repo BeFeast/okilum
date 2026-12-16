@@ -1,8 +1,8 @@
 //! Authored-navigation inventory, not presentation/root/frame authority.
 //! The consumer must supply its actual live binding. No resolution or open action.
 use gpui::EntityId;
-use gpui_component::input::projection::SourceSnapshot;
 use okilum_core::{document_links, source_classifier};
+use okilum_shell_editor::projection::SourceSnapshot;
 use serde_json::Value;
 use std::sync::Arc;
 

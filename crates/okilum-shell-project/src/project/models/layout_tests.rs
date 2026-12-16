@@ -152,7 +152,7 @@ fn interleaved_open(visual: &mut VisualTestContext) {
 }
 
 fn scroll(visual: &mut VisualTestContext, viewport: Bounds<Pixels>, delta: f32) {
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: viewport.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
         ..Default::default()

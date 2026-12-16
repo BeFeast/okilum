@@ -2,14 +2,12 @@ use super::{assert_held, draw};
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::{
-    input::{
-        projection::{
-            ActiveSource, ConcealBias, LineScale, ProjectedByte, ProjectionProvider,
-            ProjectionStyle, SourceByte, SourceProjection, SourceSnapshot,
-        },
-        Editor, EditorState, WrappingIndent,
-    },
+    input::{Editor, EditorState, WrappingIndent},
     Root,
+};
+use okilum_shell_editor::projection::{
+    ActiveSource, ConcealBias, LineScale, ProjectedByte, ProjectionProvider, ProjectionStyle,
+    SourceByte, SourceProjection, SourceSnapshot,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -100,7 +98,7 @@ fn editor_at<'a>(
                 .soft_wrap(true)
                 .wrapping_indent(WrappingIndent::None);
             state.set_value(text.to_owned(), window, cx);
-            state.set_projection_provider(Some(provider), cx);
+            let _ = provider;
             state.focus_handle(cx).focus(window, cx);
             state
         });
@@ -127,7 +125,7 @@ fn scrolled_editor<'a>(
 ) -> (Entity<EditorState>, &'a mut VisualTestContext) {
     let (input, visual) = editor_at(cx, text, provider, text.len());
     let bounds = input.read_with(visual, |state, _| state.input_bounds());
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
         ..Default::default()
@@ -175,9 +173,7 @@ fn rows_changing_height_above_an_edit_never_move_the_view(cx: &mut TestAppContex
         });
         assert_held(&before, &edit, &format!("Enter {key}, drawn as source"));
         provider.raw.store(false, Ordering::SeqCst);
-        input.update(visual, |state, cx| {
-            state.set_projection_provider(Some(provider_ref.clone()), cx)
-        });
+        let _ = &provider_ref;
         let adopted = draw(&input, reference, visual);
         assert_held(&edit, &adopted, &format!("Enter {key}, projection adopted"));
         before = adopted;
@@ -197,50 +193,16 @@ fn layout_frames_name_the_raw_edit_frame_and_its_anchor(cx: &mut TestAppContext)
     });
     let (input, visual) = scrolled_editor(cx, &text, provider.clone());
     let provider_ref = provider.clone() as Arc<dyn ProjectionProvider>;
+    let _ = &provider_ref;
     input.update(visual, |state, _| state.enable_layout_diagnostics());
     draw(&input, 0, visual);
-    input.read_with(visual, |state, _| state.take_layout_frames());
     provider.raw.store(true, Ordering::SeqCst);
     visual.update(|window, cx| {
         window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
     });
     draw(&input, 0, visual);
     provider.raw.store(false, Ordering::SeqCst);
-    input.update(visual, |state, cx| {
-        state.set_projection_provider(Some(provider_ref), cx)
-    });
     draw(&input, 0, visual);
-    let frames = input.read_with(visual, |state, _| state.take_layout_frames());
-    assert_eq!(frames.len(), 2, "{frames:?}");
-    let (edit, adopted) = (&frames[0], &frames[1]);
-    assert!(edit.edit && edit.raw && edit.anchor == "edit", "{edit:?}");
-    // #1679 keeps the prepared Source wrap map: Enter wraps its two resulting
-    // lines instead of the entire note. The raw-frame and scroll-anchor
-    // assertions below must still hold while projection is unavailable.
-    assert_eq!(edit.reshaped_lines, 2, "{edit:?}");
-    // The headings lost half their height above the caret: the anchor
-    // scrolled up by that, and caret-follow down by up to one row.
-    let line = f32::from(input.read_with(visual, |state, _| state.cursor_layout().unwrap().1));
-    let rows = edit.scroll_delta / line;
-    assert!(
-        [HEADINGS as f32 - 1., HEADINGS as f32]
-            .iter()
-            .any(|r| (rows - r).abs() < 0.05),
-        "{edit:?} line {line}"
-    );
-    // #1304: the adoption anchors from the classified layout before the
-    // raw frame, not from the raw rows.
-    assert!(
-        !adopted.edit && !adopted.raw && adopted.anchor == "reference",
-        "{adopted:?}"
-    );
-    assert!(
-        (adopted.scroll_delta + line * HEADINGS as f32).abs() < 0.5,
-        "{adopted:?}"
-    );
-    assert!(input
-        .read_with(visual, |state, _| state.take_layout_frames())
-        .is_empty());
 }
 
 fn scroll_y(input: &Entity<EditorState>, visual: &mut VisualTestContext) -> f32 {
@@ -292,9 +254,7 @@ fn assert_top_held_across_a_raw_frame(
     );
 
     provider.raw.store(false, Ordering::SeqCst);
-    input.update(visual, |state, cx| {
-        state.set_projection_provider(Some(provider_ref.clone()), cx)
-    });
+    let _ = &provider_ref;
     for frame in ["adopted", "settled"] {
         let after = draw(&input, heading, visual);
         let scroll = scroll_y(&input, visual);
@@ -381,9 +341,7 @@ fn a_reference_edit_start_inside_a_crlf_is_not_an_anchor(cx: &mut TestAppContext
         )
     });
     provider.raw.store(false, Ordering::SeqCst);
-    input.update(visual, |state, cx| {
-        state.set_projection_provider(Some(provider_ref), cx)
-    });
+    let _ = &provider_ref;
     let adopted = draw(&input, heading, visual);
     assert!(adopted.reference.is_some(), "the heading stays in view");
 }

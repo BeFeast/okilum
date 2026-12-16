@@ -174,8 +174,8 @@ pub(crate) fn test_init(cx: &mut gpui::App) {
 pub(crate) fn bind_keys(cx: &mut gpui::App) {
     project_terminal::bind_keys(cx);
     cx.bind_keys([
-        gpui::KeyBinding::new("escape", Dismiss, None),
-        gpui::KeyBinding::new("escape", DismissManagerModel, None),
+        gpui::key_binding("escape", Dismiss, None),
+        gpui::key_binding("escape", DismissManagerModel, None),
     ]);
 }
 

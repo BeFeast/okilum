@@ -382,10 +382,10 @@ gpui::actions!(
 pub fn bind_keys(cx: &mut App) {
     let context = Some("VaultSwitcher > Input");
     cx.bind_keys([
-        KeyBinding::new("down", NextVault, context),
-        KeyBinding::new("up", PreviousVault, context),
-        KeyBinding::new("enter", AcceptVault, context),
-        KeyBinding::new("escape", DismissVaults, Some("VaultSwitcher")),
+        gpui::key_binding("down", NextVault, context),
+        gpui::key_binding("up", PreviousVault, context),
+        gpui::key_binding("enter", AcceptVault, context),
+        gpui::key_binding("escape", DismissVaults, Some("VaultSwitcher")),
     ]);
 }
 

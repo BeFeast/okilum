@@ -1,0 +1,46 @@
+# #3941: copy in Live Preview puts the exact Markdown source on the clipboard,
+# including markers hidden at the time of the copy. Select the rendered line
+# with the caret outside the bold run, copy, paste on a new line, save; the
+# file holds the source line twice.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  # Copy source
+
+  Alpha **bold** omega
+region: [300, 60, 900, 640]
+ready_text: Alpha bold omega
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Copy source
+  - id: caret-on-line
+    click_word: omega
+  - id: line-start
+    keys: [Home]
+  - id: select-line
+    keys: [End]
+    mods: [shift]
+  - id: copy
+    keys: [c]
+    mods: [ctrl]
+  - id: new-line
+    keys: [End, Return]
+  - id: paste
+    keys: [v]
+    mods: [ctrl]
+    text: Alpha bold omega
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Copy source
+
+        Alpha **bold** omega
+        Alpha **bold** omega

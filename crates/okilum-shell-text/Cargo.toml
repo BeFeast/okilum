@@ -26,6 +26,7 @@ futures = "0.3"
 gpui = { package = "okilum-gpui", path = "../okilum-gpui" }
 gpui-base = { path = "../../vendor/gpui-component/crates/base" }
 gpui-component = { workspace = true, features = ["tree-sitter-languages"] }
+jiff = "1.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "ico", "bmp", "tiff", "webp"] }
 merman = "=0.9.2"
 okilum-core = { workspace = true, default-features = false }
@@ -46,8 +47,8 @@ sysinfo = { version = "=0.31.4", default-features = false, features = ["system"]
 tempfile = "3"
 # reader_properties reads the local UTC offset once, before threads start.
 time = { version = "0.3", features = ["formatting", "parsing", "local-offset"] }
-tree-sitter = "0.26"
-tree-sitter-mermaid = "=0.2.0"
+tree-sitter = "0.27"
+tree-sitter-mermaid = "=0.3.1"
 tree-sitter-xml = "=0.7.0"
 unicode-segmentation = "1.12.0"
 unicode-width = "=0.2.2"
@@ -68,4 +69,4 @@ okilum-shell-platform = { path = "../okilum-shell-platform", features = ["test-s
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }

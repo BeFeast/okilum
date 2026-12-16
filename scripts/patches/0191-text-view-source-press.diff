@@ -1,17 +1,8 @@
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 9476c077..7e5a7eeb 100644
+index 399d71a2..c5684c77 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -1111,13 +1111,16 @@ impl Element for Inline {
-             });
-         }
- 
--        if let Some(handler) = GlobalState::global(cx).text_view_state()
-+        if let Some(handler) = GlobalState::global(cx)
-+            .text_view_state()
-             .and_then(|view| view.read(cx).text_secondary_press.clone())
-         {
-             let links = self.links.clone();
+@@ -1951,6 +1951,8 @@ impl Element for Inline {
              let layout = text_layout.clone();
              let hitbox = hitbox.clone();
              let text = self.text.clone();
@@ -20,7 +11,7 @@ index 9476c077..7e5a7eeb 100644
              window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                  if !phase.bubble() || event.button != MouseButton::Right || !hitbox.is_hovered(window) {
                      return;
-@@ -1127,7 +1130,53 @@ impl Element for Inline {
+@@ -1962,7 +1964,53 @@ impl Element for Inline {
                  if links.iter().any(|(range, _)| range.contains(&offset)) {
                      return;
                  }
@@ -60,7 +51,7 @@ index 9476c077..7e5a7eeb 100644
 +                if view.read(cx).has_selection(cx) {
 +                    return;
 +                }
-+                let Some(offset) = layout.index_for_position(event.position).ok() else {
++                let Some(offset) = aligned_index_for_position(&layout, align, event.position).ok() else {
 +                    return;
 +                };
 +                if links.iter().any(|(range, _)| range.contains(&offset)) {
@@ -76,10 +67,10 @@ index 9476c077..7e5a7eeb 100644
              });
          }
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 182dbe71..357574f8 100644
+index 6fc4055c..82257367 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1974,6 +1974,97 @@ pub(super) fn spell_marks(
+@@ -3565,6 +3565,98 @@ pub(super) fn spell_marks(
      out
  }
  
@@ -95,9 +86,9 @@ index 182dbe71..357574f8 100644
 +) -> Option<usize> {
 +    fn paragraph(p: &Paragraph, source: &str, segment: usize, offset: usize) -> Option<usize> {
 +        let owned = Arc::as_ptr(&p.state) as usize == segment
-+            || p.children
-+                .iter()
-+                .any(|child| child.image.is_some() && Arc::as_ptr(&child.state) as usize == segment);
++            || p.children.iter().any(|child| {
++                child.image.is_some() && Arc::as_ptr(&child.state) as usize == segment
++            });
 +        if !owned {
 +            return None;
 +        }
@@ -151,11 +142,12 @@ index 182dbe71..357574f8 100644
 +            }
 +            BlockNode::Root { children, .. }
 +            | BlockNode::Blockquote { children, .. }
++            | BlockNode::Surface { children, .. }
 +            | BlockNode::List { children, .. }
 +            | BlockNode::ListItem { children, .. } => children
 +                .iter()
 +                .find_map(|child| visit(child, source, segment, offset)),
-+            BlockNode::Custom(node) => node.parts.iter().find_map(|part| {
++            BlockNode::Custom { node, .. } => node.parts.iter().find_map(|part| {
 +                part.document
 +                    .blocks
 +                    .iter()
@@ -174,30 +166,30 @@ index 182dbe71..357574f8 100644
 +        .find_map(|block| visit(block, source, segment, offset))
 +}
 +
- /// The secondary-press listener for a whole table, when a
- /// [`crate::text::TextView::on_table_secondary_press`] hook is installed.
- /// The snapshot is the table's cached frame data, so it costs nothing per frame.
+ /// The press listener for table cell (`row`, `column`), when a
+ /// [`crate::text::TextView::on_table_cell_press`] hook is installed.
+ fn cell_press(
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 5a7ae7de..b8f3b1ab 100644
+index f6a1cfe9..a52e2a94 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -130,6 +130,7 @@ pub struct TextViewState {
+@@ -164,6 +164,7 @@ pub struct TextViewState {
          Option<std::sync::Arc<super::text_view::LinkSecondaryPressFn>>,
      pub(super) text_secondary_press:
          Option<std::sync::Arc<super::text_view::TextSecondaryPressFn>>,
 +    pub(super) text_click: Option<std::sync::Arc<super::text_view::TextClickFn>>,
      pub(super) code_block_secondary_press:
          Option<std::sync::Arc<super::text_view::CodeBlockSecondaryPressFn>>,
-     pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
-@@ -293,6 +294,7 @@ impl TextViewState {
+     pub(super) image_source: Option<std::sync::Arc<super::text_view::ImageSourceFn>>,
+@@ -333,6 +334,7 @@ impl TextViewState {
              table_secondary_press: None,
              link_secondary_press: None,
              text_secondary_press: None,
 +            text_click: None,
              code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-@@ -377,6 +379,19 @@ impl TextViewState {
+             link_pointer: Default::default(),
+@@ -484,6 +486,19 @@ impl TextViewState {
              .collect()
      }
  
@@ -217,43 +209,43 @@ index 5a7ae7de..b8f3b1ab 100644
      fn refresh_spell(&mut self) {
          let marks = match &self.spell_source {
              Some(source)
-@@ -1912,6 +1927,31 @@ mod tests {
-         });
-     }
- 
-+    #[gpui::test]
-+    fn source_offset_at_maps_repeated_paragraphs_and_skips_code(cx: &mut TestAppContext) {
-+        cx.update(crate::init);
-+        let source = "A [label](dest) speling slip.\n\nA label speling slip.\n\nCode `speling` here.\n";
-+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
-+        state.read_with(cx, |state, _| {
-+            let blocks = &state.parsed_content.document.blocks;
-+            let seg = |i: usize| match &blocks[i] {
-+                node::BlockNode::Paragraph(p) => Arc::as_ptr(&p.state) as usize,
-+                other => panic!("expected paragraph at {i}, got {other:?}"),
-+            };
-+            // Both paragraphs render "A label speling slip." with "speling" at rendered offset 8..15.
-+            let (s0, off0) = state.source_offset_at(seg(0), 10).expect("first speling");
-+            let (s1, off1) = state.source_offset_at(seg(1), 10).expect("second speling");
-+            assert_eq!(s0.as_str(), source);
-+            assert_eq!(s1.as_str(), source);
-+            let first = source.find("speling").unwrap();
-+            let second = source[first + 1..].find("speling").unwrap() + first + 1;
-+            assert_eq!(off0, first + 2);
-+            assert_eq!(off1, second + 2);
-+            // Inline code has no source run, so clicking inside `speling` returns None.
-+            assert!(state.source_offset_at(seg(2), 7).is_none());
-+        });
-+    }
+@@ -5578,5 +5593,31 @@ mod tests {
+                 assert!(state.spell_color.is_none());
+             });
+         }
 +
-     #[gpui::test]
-     fn search_preserves_source_selection_and_wraps(cx: &mut TestAppContext) {
-         cx.update(crate::init);
++        #[gpui::test]
++        fn source_offset_at_maps_repeated_paragraphs_and_skips_code(cx: &mut TestAppContext) {
++            cx.update(crate::init);
++            let source =
++                "A [label](dest) speling slip.\n\nA label speling slip.\n\nCode `speling` here.\n";
++            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++            state.read_with(cx, |state, _| {
++                let blocks = &state.parsed_content.document.blocks;
++                let seg = |i: usize| match &blocks[i] {
++                    node::BlockNode::Paragraph(p) => Arc::as_ptr(&p.state) as usize,
++                    other => panic!("expected paragraph at {i}, got {other:?}"),
++                };
++                // Both paragraphs render "A label speling slip." with "speling" at rendered offset 8..15.
++                let (s0, off0) = state.source_offset_at(seg(0), 10).expect("first speling");
++                let (s1, off1) = state.source_offset_at(seg(1), 10).expect("second speling");
++                assert_eq!(s0.as_str(), source);
++                assert_eq!(s1.as_str(), source);
++                let first = source.find("speling").unwrap();
++                let second = source[first + 1..].find("speling").unwrap() + first + 1;
++                assert_eq!(off0, first + 2);
++                assert_eq!(off1, second + 2);
++                // Inline code has no source run, so clicking inside `speling` returns None.
++                assert!(state.source_offset_at(seg(2), 7).is_none());
++            });
++        }
+     }
+ }
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index af3a5bc8..b446c785 100644
+index 8517edfc..a26257e3 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -155,17 +155,30 @@ impl LinkSecondaryPress {
+@@ -165,17 +165,30 @@ impl LinkSecondaryPress {
  pub(crate) type LinkSecondaryPressFn =
      dyn Fn(&LinkSecondaryPress, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
  
@@ -288,7 +280,7 @@ index af3a5bc8..b446c785 100644
      }
  
      /// The displayed text of the pressed inline element (one paragraph,
-@@ -178,11 +191,24 @@ impl TextSecondaryPress {
+@@ -188,11 +201,24 @@ impl TextSecondaryPress {
      pub fn offset(&self) -> usize {
          self.offset
      }
@@ -313,39 +305,39 @@ index af3a5bc8..b446c785 100644
  pub(crate) type CodeBlockSecondaryPressFn =
      dyn Fn(&CodeBlock, &gpui::MouseDownEvent, &mut Window, &mut App) + Send + Sync;
  
-@@ -248,6 +274,7 @@ pub struct TextView {
+@@ -428,6 +454,7 @@ pub struct TextView {
      table_secondary_press: Option<Arc<TableSecondaryPressFn>>,
      link_secondary_press: Option<Arc<LinkSecondaryPressFn>>,
      text_secondary_press: Option<Arc<TextSecondaryPressFn>>,
 +    text_click: Option<Arc<TextClickFn>>,
      code_block_secondary_press: Option<Arc<CodeBlockSecondaryPressFn>>,
      link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-     link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
-@@ -300,6 +327,7 @@ impl TextView {
+     link_hook: Option<Arc<LinkFn>>,
+@@ -490,6 +517,7 @@ impl TextView {
              table_secondary_press: None,
              link_secondary_press: None,
              text_secondary_press: None,
 +            text_click: None,
              code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-@@ -329,6 +357,7 @@ impl TextView {
+             link_hook: None,
+@@ -529,6 +557,7 @@ impl TextView {
              table_secondary_press: None,
              link_secondary_press: None,
              text_secondary_press: None,
 +            text_click: None,
              code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-@@ -358,6 +387,7 @@ impl TextView {
+             link_hook: None,
+@@ -568,6 +597,7 @@ impl TextView {
              table_secondary_press: None,
              link_secondary_press: None,
              text_secondary_press: None,
 +            text_click: None,
              code_block_secondary_press: None,
              link_click_handler: None,
-             link_hover_handler: None,
-@@ -527,6 +557,19 @@ impl TextView {
+             link_hook: None,
+@@ -814,6 +844,19 @@ impl TextView {
          self
      }
  
@@ -365,19 +357,19 @@ index af3a5bc8..b446c785 100644
      /// Observe secondary (right) presses anywhere on a rendered code block,
      /// for a code block context menu. The press still propagates; layout is
      /// unchanged.
-@@ -834,6 +877,7 @@ impl Element for TextView {
+@@ -1307,6 +1350,7 @@ impl Element for TextView {
              state.table_secondary_press = self.table_secondary_press.clone();
              state.link_secondary_press = self.link_secondary_press.clone();
              state.text_secondary_press = self.text_secondary_press.clone();
 +            state.text_click = self.text_click.clone();
              state.code_block_secondary_press = self.code_block_secondary_press.clone();
              state.link_click_handler = self.link_click_handler.clone();
-             state.link_hover_handler = self.link_hover_handler.clone();
+             state.link_hook = self.link_hook.clone();
 diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
-index d4b27747..f1fc8adb 100644
+index 8d0aefe3..e50d9e26 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -151,6 +151,17 @@ impl TextView {
+@@ -221,6 +221,17 @@ impl TextView {
          self.inner = self.inner.on_text_secondary_press(f);
          self
      }

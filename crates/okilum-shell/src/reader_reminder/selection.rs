@@ -1,6 +1,6 @@
 //! Retained selection authority for the existing reminder writer and menu.
 use super::*;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) use okilum_shell_text::reader_reminder_dates::{date_at, date_at_caret};

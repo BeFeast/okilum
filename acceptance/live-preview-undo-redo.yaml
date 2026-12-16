@@ -1,0 +1,52 @@
+# #3941: typing, a selection-replacing edit, Undo twice and Redo once in Live
+# Preview. Each state is visible, and the saved file holds the redone text.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |-
+  # Undo redo
+
+  Kilo **lima** mike
+region: [300, 60, 900, 640]
+ready_text: Kilo lima mike
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Undo redo
+  - id: go-to-end
+    keys: [End]
+    mods: [ctrl]
+  - id: type
+    type: ' november'
+    text: Kilo lima mike november
+  - id: select-word
+    keys: [Left]
+    mods: [ctrl, shift]
+  - id: replace-selection
+    type: oscar
+    text: Kilo lima mike oscar
+    text_absent: november
+  - id: undo-replace
+    keys: [z]
+    mods: [ctrl]
+    text: Kilo lima mike
+    text_absent: oscar
+  - id: undo-type
+    keys: [z]
+    mods: [ctrl]
+    text: Kilo lima mike
+    text_absent: november
+  - id: redo
+    keys: [y]
+    mods: [ctrl]
+    text: ovember
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Undo redo
+
+        Kilo **lima** mike november

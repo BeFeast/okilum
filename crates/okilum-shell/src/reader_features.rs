@@ -93,7 +93,7 @@ pub(crate) fn open_brain_window(inbox: Option<(PathBuf, String)>, cx: &mut App) 
         ))),
         ..TitleBar::window_options()
     };
-    let _ = cx.open_window(options, |window, cx| {
+    cx.open_window(options, |window, cx| {
         window.set_window_title("Okilum — Second brain");
         let view = cx.new(|cx| match inbox {
             Some((root, path)) => workspace::for_inbox(root, path, window, cx),
@@ -107,7 +107,8 @@ pub(crate) fn open_brain_window(inbox: Option<(PathBuf, String)>, cx: &mut App) 
             ),
         });
         cx.new(|cx| Root::new(view, window, cx))
-    });
+    })
+    .detach();
 }
 
 /// Legacy component fixtures exercise modules explicitly. Profile acceptance

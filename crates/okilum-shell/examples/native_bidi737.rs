@@ -4,30 +4,16 @@
 mod adapter;
 use gpui::*;
 use gpui_component::{
-    input::{
-        projection::{ProjectionProvider, SourceSnapshot},
-        Editor, EditorState, WrappingIndent,
-    },
+    input::{Editor, EditorState, WrappingIndent},
     Root,
 };
-use std::sync::Arc;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 
 const TEXT: &str = "abc שלום xyz\nשלום abc עולם\n**שלום** and русский текст\n";
 actions!(bidi_fixture, [Record, Toggle]);
-struct ExactSource;
-impl ProjectionProvider for ExactSource {
-    fn compose(
-        &self,
-        _: &SourceSnapshot,
-        _: &gpui_component::input::projection::ActiveSource,
-    ) -> Option<Arc<dyn gpui_component::input::projection::SourceProjection>> {
-        None
-    }
-}
 struct Fixture {
     editor: Entity<EditorState>,
     live: bool,
-    classified: Option<gpui_component::input::projection::SourceStamp>,
     _subscription: Subscription,
 }
 impl Fixture {
@@ -55,18 +41,6 @@ impl Render for Fixture {
             .on_action(cx.listener(|this, _: &Record, _, cx| this.record(cx)))
             .on_action(cx.listener(|this, _: &Toggle, _, cx| {
                 this.live = !this.live;
-                let provider = if this.live {
-                    let editor = this.editor.read(cx);
-                    Some(
-                        Arc::new(adapter::CachedProvider::classify(editor.source_snapshot()))
-                            as Arc<dyn ProjectionProvider>,
-                    )
-                } else {
-                    None
-                };
-                this.editor.update(cx, |editor, cx| {
-                    editor.set_projection_provider(provider, cx);
-                });
                 this.record(cx);
             }))
             .child(
@@ -99,8 +73,8 @@ fn main() {
             };
             gpui_component::Theme::change(mode, None, cx);
             cx.bind_keys([
-                KeyBinding::new("ctrl-alt-r", Record, None),
-                KeyBinding::new("ctrl-alt-l", Toggle, None),
+                gpui::key_binding("ctrl-alt-r", Record, None),
+                gpui::key_binding("ctrl-alt-l", Toggle, None),
             ]);
             cx.open_window(
                 WindowOptions {
@@ -122,7 +96,6 @@ fn main() {
                         // Mirror the app's Source editor (reader_editor.rs) for #879.
                         if std::env::var_os("OKILUM_BIDI_APP").is_some() {
                             editor = editor.document_newlines(true).language("markdown");
-                            editor.set_projection_provider(Some(Arc::new(ExactSource)), cx);
                         }
                         editor.set_value(
                             std::env::var("OKILUM_BIDI_TEXT").unwrap_or_else(|_| TEXT.into()),
@@ -143,38 +116,13 @@ fn main() {
                     editor.read(cx).focus_handle(cx).focus(window, cx);
                     let fixture = cx.new(|cx| {
                         let live = std::env::var_os("OKILUM_BIDI_LIVE").is_some();
-                        if live {
-                            let state = editor.read(cx);
-                            let provider = Arc::new(adapter::CachedProvider::classify(
-                                state.source_snapshot(),
-                            ));
-                            editor.update(cx, |state, cx| {
-                                state.set_projection_provider(Some(provider), cx);
-                            });
-                        }
                         let subscription = cx.observe(&editor, |this: &mut Fixture, _, cx| {
-                            let state = this.editor.read(cx);
-                            let stamp = state.source_stamp();
-                            if this.live && this.classified != Some(stamp) {
-                                let provider = Arc::new(adapter::CachedProvider::classify(
-                                    state.source_snapshot(),
-                                ));
-                                this.classified = Some(stamp);
-                                this.editor.update(cx, |state, cx| {
-                                    state.set_projection_provider(Some(provider), cx);
-                                });
-                            }
+                            let _ = this.editor.read(cx).source_stamp();
                             this.record(cx);
                         });
-                        let classified = if live {
-                            Some(editor.read(cx).source_stamp())
-                        } else {
-                            None
-                        };
                         Fixture {
                             editor,
                             live,
-                            classified,
                             _subscription: subscription,
                         }
                     });
@@ -183,7 +131,7 @@ fn main() {
                     cx.new(|cx| Root::new(fixture, window, cx))
                 },
             )
-            .unwrap();
+            .detach();
             cx.activate(true);
         });
 }

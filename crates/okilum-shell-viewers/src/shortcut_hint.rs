@@ -28,10 +28,15 @@ pub fn formatted_keys(keymap: &gpui::Keymap, action: &dyn Action, os: Os) -> Vec
 fn display_keys<'a>(bindings: impl Iterator<Item = &'a gpui::KeyBinding>, os: Os) -> Vec<String> {
     let mut keys = Vec::new();
     for binding in bindings {
+        let gpui_os = match os {
+            Os::Mac => gpui::OperatingSystem::Mac,
+            Os::Linux => gpui::OperatingSystem::Linux,
+            Os::Windows => gpui::OperatingSystem::Windows,
+        };
         let text = binding
             .keystrokes()
             .iter()
-            .map(|key| os.shortcut(&key.unparse()))
+            .map(|key| os.shortcut(&key.unparse(gpui_os)))
             .collect::<Vec<_>>()
             .join(" ");
         if !keys.contains(&text) {
@@ -79,7 +84,7 @@ pub fn shortcut_caps(action: &dyn Action, cx: &App) -> Option<Vec<String>> {
             binding
                 .keystrokes()
                 .iter()
-                .map(|key| key.unparse())
+                .map(|key| key.unparse(okilum_shell_editor::editor_ext::host_os()))
                 .collect::<Vec<_>>()
         })
         .find(|keys| {
@@ -149,7 +154,9 @@ pub fn content_shortcuts(action: &dyn Action, editing: bool, cx: &App) -> String
         let key = binding
             .keystrokes()
             .iter()
-            .map(|key| Os::CURRENT.shortcut(&key.unparse()))
+            .map(|key| {
+                Os::CURRENT.shortcut(&key.unparse(okilum_shell_editor::editor_ext::host_os()))
+            })
             .collect::<Vec<_>>()
             .join(" ");
         if !shown.contains(&key) {

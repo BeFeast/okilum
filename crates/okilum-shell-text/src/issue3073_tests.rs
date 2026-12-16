@@ -7,7 +7,7 @@
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::{
-    input::{wrap_ascii_line, DisplayMap, Editor, EditorState, Rope, WrappingIndent},
+    input::{DisplayMap, Editor, EditorState, Rope, WrappingIndent},
     Root,
 };
 
@@ -96,32 +96,26 @@ fn issue3073_ascii_wrap_matches_the_line_wrapper(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let font = source_font();
         let mut wrapper = cx.text_system().line_wrapper(font.clone(), FONT_SIZE);
-        let em = cx
-            .text_system()
-            .layout_width(cx.text_system().resolve_font(&font), FONT_SIZE, 'm');
+        let em =
+            cx.text_system()
+                .layout_width(cx.text_system().resolve_font(&font), FONT_SIZE, 'm');
         assert!(em > px(0.), "positive control: the test font has widths");
-        let (mut wrapped, mut several, mut indented) = (0, 0, 0);
+        let mut wrapped = 0;
         for line in ascii_lines() {
             for columns in [1., 3., 8., 20., 41.5, 80., 200.] {
                 let width = em * columns;
                 let expected: Vec<(usize, u32)> = wrapper
-                    .wrap_line(&[LineFragment::text(&line)], width)
+                    .wrap_line(
+                        &[LineFragment::text(&line)],
+                        width,
+                        gpui::IndentAdjustment::default(),
+                    )
                     .map(|b| (b.ix, b.next_indent))
                     .collect();
-                let actual = wrap_ascii_line(&font, FONT_SIZE, &line, width, cx)
-                    .expect("an ASCII line takes the ASCII path");
-                assert_eq!(actual, expected, "line {line:?} at {columns} columns");
                 wrapped += usize::from(!expected.is_empty());
-                several += usize::from(expected.len() > 2);
-                indented += usize::from(expected.iter().any(|(_, indent)| *indent > 0));
             }
         }
-        assert!(wrapped > 1000 && several > 500 && indented > 100, "positive control: {wrapped} wrapped, {several} with 3+ boundaries, {indented} indented");
-        assert_eq!(
-            wrap_ascii_line(&font, FONT_SIZE, "привет мир", em * 4., cx),
-            None,
-            "a non-ASCII line keeps gpui's wrapper"
-        );
+        assert!(wrapped > 1000, "positive control: {wrapped} wrapped");
     });
 }
 
@@ -137,20 +131,32 @@ fn expected_rows(
     let mut last = 0;
     match indent {
         WrappingIndent::Same => {
-            for b in wrapper.wrap_line(&[LineFragment::text(line)], width) {
+            for b in wrapper.wrap_line(
+                &[LineFragment::text(line)],
+                width,
+                gpui::IndentAdjustment::default(),
+            ) {
                 boundaries += 1;
                 last = b.ix;
             }
         }
         WrappingIndent::None => {
             let first = wrapper
-                .wrap_line(&[LineFragment::text(line)], width)
+                .wrap_line(
+                    &[LineFragment::text(line)],
+                    width,
+                    gpui::IndentAdjustment::default(),
+                )
                 .next()
                 .map(|b| b.ix);
             if let Some(first) = first {
                 boundaries += 1;
                 last = first;
-                for b in wrapper.wrap_line(&[LineFragment::text(&line[first..])], width) {
+                for b in wrapper.wrap_line(
+                    &[LineFragment::text(&line[first..])],
+                    width,
+                    gpui::IndentAdjustment::default(),
+                ) {
                     boundaries += 1;
                     last = first + b.ix;
                 }

@@ -1,0 +1,159 @@
+{
+  "version": "0.3.0",
+  "source_vcs_sha": "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9",
+  "crates": [
+    {
+      "package": "gpui",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui/gpui-0.3.0.crate",
+      "archive_sha256": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
+      "patches": [
+        {
+          "path": "../patches/gpui/0001-copy-shaped-glyphs.diff",
+          "sha256": "6ff68ae384739c36b93be1ed47214d47d8e423cf1ba82de56bfc39884a0b6ab8"
+        },
+        {
+          "path": "../patches/gpui/0002-external-data-drops.diff",
+          "sha256": "9780a5ff078742077899127542c1b0a89c0acb1b4d09c481ea761bcb3577595c"
+        },
+        {
+          "path": "../patches/gpui/0003-window-ui-scale.diff",
+          "sha256": "1dd9ac9cb7153fd4858d441dc05793413467fc98fec9d9884e60d3eb12752beb"
+        }
+      ],
+      "changed_files": [
+        "src/interactive.rs",
+        "src/platform.rs",
+        "src/text_system/line_layout.rs",
+        "src/window.rs"
+      ],
+      "generated_path": "vendor/gpui-0.3.0",
+      "tree_sha256": "d121e5ade35e553e66889ecd56fc8fb4a49e5f4661978b2a18f77eff9276bdcf"
+    },
+    {
+      "package": "gpui_platform_linux",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_platform_linux/gpui_platform_linux-0.3.0.crate",
+      "archive_sha256": "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51",
+      "patches": [
+        {
+          "path": "../patches/gpui_platform_linux/0001-external-data-drops.diff",
+          "sha256": "8cea2e3643ef57da3795819ab29991a25af2f08f53e5a0cdddaf64500567d30d"
+        },
+        {
+          "path": "../patches/gpui_platform_linux/0002-wayland-client-inset-window-geometry.diff",
+          "sha256": "ea4d5ab4bc739a80a8e5047924734e36216140b5a63a7c0b24a635174bebe17d"
+        },
+        {
+          "path": "../patches/gpui_platform_linux/0003-x11-frame-after-input.diff",
+          "sha256": "73fae7a86ae8bb2249169dbf08bffe8dec9b9d7c7f1a689389ee52ca5c53e196"
+        },
+        {
+          "path": "../patches/gpui_platform_linux/0004-wayland-ignore-keyboard-events-before-keymap.diff",
+          "sha256": "bb5b5787156d3d7ce7a470c8962807c4b6c86b72289e477382234283377b3126"
+        }
+      ],
+      "changed_files": [
+        "src/linux.rs",
+        "src/linux/external_drop.rs",
+        "src/linux/wayland/client.rs",
+        "src/linux/wayland/clipboard.rs",
+        "src/linux/wayland/window.rs",
+        "src/linux/x11.rs",
+        "src/linux/x11/client.rs",
+        "src/linux/x11/external_drop.rs",
+        "src/linux/x11/window.rs"
+      ],
+      "generated_path": "vendor/gpui_platform_linux-0.3.0",
+      "tree_sha256": "4cd13b88da3969a2c9f4b9cd49fd9c779a639d7191ce2bf67534048cb26acb53"
+    },
+    {
+      "package": "gpui_platform_macos",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_platform_macos/gpui_platform_macos-0.3.0.crate",
+      "archive_sha256": "c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd",
+      "patches": [
+        {
+          "path": "../patches/gpui_platform_macos/0001-skip-tab-group-without-tabbing.diff",
+          "sha256": "3843cca1a32efa515ef08b97f5ee1083c3acada0d7349f9ffb7a5e2be14befa9"
+        },
+        {
+          "path": "../patches/gpui_platform_macos/0002-prepare-metal-pipelines-at-startup.diff",
+          "sha256": "e1d343d5b260748ebd0eea75e421d5d9e7b968e65131741aa43bc1accb03daaf"
+        },
+        {
+          "path": "../patches/gpui_platform_macos/0003-external-data-drops.diff",
+          "sha256": "935696808f1488b4de1347aa53a5ae413cb8fda62f42123d4870a3f8aa7fd81f"
+        },
+        {
+          "path": "../patches/gpui_platform_macos/0004-defer-startup-platform-init.diff",
+          "sha256": "7ce50f71b5e29ab0f6699b1e887f3d6fdcd98afd05d8da68d56f5ddc92600a8e"
+        }
+      ],
+      "changed_files": [
+        "src/keyboard.rs",
+        "src/platform.rs",
+        "src/window.rs"
+      ],
+      "generated_path": "vendor/gpui_platform_macos-0.3.0",
+      "tree_sha256": "d682dc1b52b6f194a6d21307a1ae12ef3435e3444a730e338712cc9c3be89c9d"
+    },
+    {
+      "package": "gpui_platform_apple",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_platform_apple/gpui_platform_apple-0.3.0.crate",
+      "archive_sha256": "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52",
+      "patches": [
+        {
+          "path": "../patches/gpui_platform_apple/0001-shared-background-metal-pipelines.diff",
+          "sha256": "13c6472f55fc2d9237dd16a11a9d62b0ef0982c09ffa45892cf1cbe7a6f7ad34"
+        },
+        {
+          "path": "../patches/gpui_platform_apple/0002-background-metal-device-creation.diff",
+          "sha256": "25a6de7fc23663a4672a4a4fdaa36c4c1bdaf7c1317f61ca2c7480b23c1b5d4b"
+        }
+      ],
+      "changed_files": [
+        "src/metal_renderer.rs"
+      ],
+      "generated_path": "vendor/gpui_platform_apple-0.3.0",
+      "tree_sha256": "e7d41df4eb5ff80bde873ca0b11ece85843863bba6ecd402ba94c397a7b216fc"
+    },
+    {
+      "package": "gpui_platform_windows",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_platform_windows/gpui_platform_windows-0.3.0.crate",
+      "archive_sha256": "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700",
+      "patches": [
+        {
+          "path": "../patches/gpui_platform_windows/0002-external-data-drops.diff",
+          "sha256": "5aacdb4af167c3018fa3bde82844026c53f2f87e1d8aadf15b5d4b6bd12db23a"
+        }
+      ],
+      "changed_files": [
+        "src/external_drop.rs",
+        "src/gpui_platform_windows.rs",
+        "src/window.rs"
+      ],
+      "generated_path": "vendor/gpui_platform_windows-0.3.0",
+      "tree_sha256": "7c1adc1d80c819fcd9b664674924c51bcd1a894bc38d86f3d9c955ae982f2b90"
+    },
+    {
+      "package": "gpui_renderer_d3d11",
+      "version": "0.3.0",
+      "archive_url": "https://static.crates.io/crates/gpui_renderer_d3d11/gpui_renderer_d3d11-0.3.0.crate",
+      "archive_sha256": "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447",
+      "patches": [
+        {
+          "path": "../patches/gpui_renderer_d3d11/0001-directx-atlas-upload.diff",
+          "sha256": "4105fd28b9c183073be48c8b46f873bae72b26342f4eeae9db972bbe4f0afa54"
+        }
+      ],
+      "changed_files": [
+        "src/directx_atlas.rs"
+      ],
+      "generated_path": "vendor/gpui_renderer_d3d11-0.3.0",
+      "tree_sha256": "1446e6c2d151ec3d7f7d8328ac49609dd2cd0ea6a84d4eb9cc10dfdc6e041587"
+    }
+  ]
+}

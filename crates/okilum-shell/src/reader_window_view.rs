@@ -472,7 +472,7 @@ impl Reader {
         let measured_column = column_bounds.clone();
         h_flex()
             .id("reader-scroll-surface")
-            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 // The TextView handles events in its own column. Only forward
                 // the surrounding document margins, never double-scroll text.
                 let body = this.body_bounds;
@@ -808,15 +808,11 @@ impl Render for Reader {
         let _render_timing =
             platform::text_diagnostics::time(platform::text_diagnostics::Work::UiRender);
         platform::shaped_line_cache::ShapedLineCache::note_scale_factor(window, cx);
-        if self.toast_subscription.is_none() {
-            let notifications = Root::read(window, cx).notification.clone();
-            self.toast_subscription = Some(cx.observe(&notifications, |_, _, cx| cx.notify()));
-        }
         self.sync_notice_toast(window, cx);
-        // Root owns overlay state, but the window content renders these layers.
-        let sheet_layer = Root::render_sheet_layer(window, cx);
-        let dialog_layer = Root::render_dialog_layer(window, cx);
-        let notification_layer = Root::render_notification_layer(window, cx);
+        // Kit 1.0.0 Root renders sheet, dialog and notification layers itself.
+        let sheet_layer: Option<AnyElement> = None;
+        let dialog_layer: Option<AnyElement> = None;
+        let notification_layer: Option<AnyElement> = None;
         let sync_started = std::time::Instant::now();
         let sync_timing =
             platform::text_diagnostics::time(platform::text_diagnostics::Work::ReaderUiSync);
@@ -1701,7 +1697,7 @@ impl Reader {
                                             cx.stop_propagation();
                                         }),
                                     )
-                                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation()),
+                                    .on_scroll(|_, _, cx| cx.stop_propagation()),
                             )
                         },
                     )
@@ -1911,7 +1907,7 @@ impl Reader {
                     this.clear_hover(cx);
                 }
             }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 if this.pane.link_card.is_active()
                     || this.pane.hover_preview.is_active()
                         && !this.pane.hover_preview.contains(event.position)

@@ -2,7 +2,7 @@
 //! task; both the document revision and its bytes are checked after background
 //! classification. Caret-only movement does not authorize another table.
 use super::*;
-use gpui_component::input::projection::SourceMutationReason;
+use okilum_shell_editor::projection::SourceMutationReason;
 
 const PAUSE: std::time::Duration = std::time::Duration::from_millis(750);
 

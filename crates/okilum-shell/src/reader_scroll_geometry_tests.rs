@@ -1,7 +1,7 @@
 //! Reader wheel regressions assert painted text, not only the list's offset.
 use super::{bind_keys, reader_ui_state, Opts, Reader, Root};
 use gpui::{
-    point, px, size, App, AppContext as _, Pixels, Point, ScrollDelta, ScrollWheelEvent, TouchPhase,
+    point, px, size, App, AppContext as _, Pixels, Point, ScrollDelta, ScrollEvent, TouchPhase,
 };
 
 /// Locate the actual painted text in a short paragraph fixture. A viewport
@@ -95,7 +95,7 @@ fn wheel_crossing_document_top_preserves_painted_text_motion(cx: &mut gpui::Test
     for x in [column.center().x, document.left() + px(20.)] {
         let mut expected_y = anchor.2.y;
         for delta in [-1., -1., -20., 20., 1., 1.] {
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: point(x, document.top() + px(120.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                 touch_phase: TouchPhase::Moved,

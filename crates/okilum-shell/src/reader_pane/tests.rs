@@ -562,8 +562,9 @@ fn pane773_modified_click_on_a_note_link_opens_it_beside(cx: &mut gpui::TestAppC
             .url
             .clone()
     });
+    let secondary = visual.update(|_, cx| gpui::Modifiers::secondary_key(cx));
     assert_eq!(
-        super::Destination::of_click(gpui::Modifiers::secondary_key()),
+        super::Destination::of_click(secondary),
         super::Destination::Beside
     );
     visual.update(|window, cx| {

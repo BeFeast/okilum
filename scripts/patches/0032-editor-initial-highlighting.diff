@@ -1,22 +1,8 @@
-diff --git a/crates/base/src/input/editor/highlighting.rs b/crates/base/src/input/editor/highlighting.rs
---- a/crates/base/src/input/editor/highlighting.rs
-+++ b/crates/base/src/input/editor/highlighting.rs
-@@ -29,6 +29,11 @@
- /// behavior. Base only asks for styled ranges and fold candidates.
- pub trait InputHighlighter {
-     fn language(&self) -> SharedString;
-+
-+    /// Whether the current syntax parse is still running.
-+    fn is_pending(&self) -> bool {
-+        false
-+    }
- 
-     fn update(
-         &mut self,
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index c3c20381..4bac2bb5 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -783,6 +783,32 @@
+@@ -1270,6 +1270,33 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.mode.ensure_highlighter_factory(factory);
      }
  
@@ -28,6 +14,7 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
 +                old_text: &self.text,
 +                new_text: &self.text,
 +                change_text: "",
++                input_edit: None,
 +                force: false,
 +            },
 +            window,
@@ -47,68 +34,60 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
 +    }
 +
      pub fn set_editor_style(&mut self, style: InputEditorStyle) {
-         if self.editor_style.foreground != style.foreground
-             || self.editor_style.background != style.background
+         self.editor_style = style.clone();
+         self.projected_editor_style = style;
+diff --git a/crates/base/src/input/editor/highlighting.rs b/crates/base/src/input/editor/highlighting.rs
+index e443de31..84c4313d 100644
+--- a/crates/base/src/input/editor/highlighting.rs
++++ b/crates/base/src/input/editor/highlighting.rs
+@@ -30,6 +30,11 @@ impl HighlightStyleResolver for NoHighlightStyles {
+ pub trait InputHighlighter {
+     fn language(&self) -> SharedString;
+ 
++    /// Whether the current syntax parse is still running.
++    fn is_pending(&self) -> bool {
++        false
++    }
++
+     fn update(
+         &mut self,
+         edit: Option<InputEdit>,
 diff --git a/crates/component/src/highlighter/input_adapter.rs b/crates/component/src/highlighter/input_adapter.rs
+index f95d9df6..39c60951 100644
 --- a/crates/component/src/highlighter/input_adapter.rs
 +++ b/crates/component/src/highlighter/input_adapter.rs
-@@ -1,5 +1,5 @@
- use std::{
--    cell::RefCell,
-+    cell::{Cell, RefCell},
-     ops::Range,
-     rc::Rc,
-     sync::{
-@@ -19,7 +19,7 @@
- 
- use super::{LanguageRegistry, SyntaxHighlighter};
+@@ -22,7 +22,7 @@ use super::{
+     highlighter::{INJECTION_PARSE_TIMEOUT, collect_changed_ranges, parse_input_bytes},
+ };
  
 -pub(crate) fn input_highlighter_factory() -> InputHighlighterFactory {
 +pub fn input_highlighter_factory() -> InputHighlighterFactory {
      Rc::new(|language| {
-         let config = LanguageRegistry::singleton().language(language)?;
-         config.has_grammar().then(|| {
-@@ -31,6 +31,7 @@
- struct TreeSitterInputHighlighter {
-     inner: Rc<RefCell<SyntaxHighlighter>>,
-     parse_task: Rc<RefCell<Option<Task<()>>>>,
+         LanguageRegistry::singleton().has_parser(language).then(|| {
+             Box::new(TreeSitterInputHighlighter::new(language)) as Box<dyn InputHighlighter>
+@@ -50,6 +50,7 @@ struct TreeSitterInputHighlighter {
+     /// parse that misses the budget is restored as the empty placeholder
+     /// tree, so keying "first parse" off `tree()` would miss it.
+     parsed: Rc<Cell<bool>>,
 +    pending: Rc<Cell<bool>>,
  }
  
  impl TreeSitterInputHighlighter {
-@@ -38,6 +39,7 @@
-         Self {
+@@ -58,6 +59,7 @@ impl TreeSitterInputHighlighter {
              inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
              parse_task: Rc::new(RefCell::new(None)),
+             parsed: Rc::new(Cell::new(false)),
 +            pending: Rc::new(Cell::new(false)),
          }
      }
- }
-@@ -56,6 +58,10 @@
- impl InputHighlighter for TreeSitterInputHighlighter {
-     fn language(&self) -> SharedString {
-         self.inner.borrow().language().clone()
-+    }
-+
-+    fn is_pending(&self) -> bool {
-+        self.pending.get()
-     }
  
-     fn update(
-@@ -70,6 +76,7 @@
-         const SYNC_PARSE_MAX_BYTES: usize = 256 * 1024;
-         const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
- 
-+        let initial_parse = self.inner.borrow().tree().is_none();
-         let edit = edit.map(to_tree_sitter_edit);
-         let completed = {
-             let mut highlighter = self.inner.borrow_mut();
-@@ -81,10 +88,13 @@
-             }
-         };
+@@ -85,11 +87,14 @@ impl TreeSitterInputHighlighter {
+         cx: &mut gpui::Context<EditorState>,
+     ) {
          if completed {
 +            self.pending.set(false);
              self.parse_task.borrow_mut().take();
+             self.parsed.set(true);
              return;
          }
  
@@ -116,20 +95,16 @@ diff --git a/crates/component/src/highlighter/input_adapter.rs b/crates/componen
 +        let pending = self.pending.clone();
          let highlighter = self.inner.clone();
          let parse_task = self.parse_task.clone();
-         let language = highlighter.borrow().language().clone();
-@@ -102,7 +112,10 @@
+         let parsed = self.parsed.clone();
+@@ -119,6 +124,7 @@ impl TreeSitterInputHighlighter {
+             let (language, old_tree, injection_data) = {
+                 let inner = highlighter.borrow();
+                 if !inner.text().eq(&text) {
++                    pending.set(false);
+                     return;
                  }
-             }
-             let _cancel_guard = CancelOnDrop(cancel.clone());
--            cx.background_executor().timer(PARSE_DEBOUNCE).await;
-+            // Initial presentation has no typing burst to debounce.
-+            if !initial_parse {
-+                cx.background_executor().timer(PARSE_DEBOUNCE).await;
-+            }
- 
-             let parse_cancel = cancel.clone();
-             let result = cx
-@@ -147,6 +160,7 @@
+                 (
+@@ -180,6 +186,7 @@ impl TreeSitterInputHighlighter {
                  })
                  .await;
  
@@ -137,28 +112,111 @@ diff --git a/crates/component/src/highlighter/input_adapter.rs b/crates/componen
              if let Some((tree, injections, folds)) = result {
                  highlighter
                      .borrow_mut()
-@@ -154,6 +168,8 @@
+@@ -188,6 +195,10 @@ impl TreeSitterInputHighlighter {
                  let _ = entity.update(cx, |state, cx| {
                      state.apply_highlighter_fold_candidates(folds, cx);
                  });
 +            } else {
++                // A cancelled or failed parse repaints the editor instead of
++                // leaving it waiting for colours that will not land.
 +                let _ = entity.update(cx, |_, cx| cx.notify());
              }
          });
          parse_task.borrow_mut().replace(task);
+@@ -210,6 +221,10 @@ impl InputHighlighter for TreeSitterInputHighlighter {
+         self.inner.borrow().language().clone()
+     }
+ 
++    fn is_pending(&self) -> bool {
++        self.pending.get()
++    }
++
+     fn update(
+         &mut self,
+         edit: Option<BaseInputEdit>,
+@@ -584,6 +599,46 @@ mod tests {
+                 "the background parse landed without the debounce"
+             );
+         }
++
++        #[gpui::test]
++        fn prepare_highlighting_tracks_pending_state_across_sync_and_background_parse(
++            cx: &mut TestAppContext,
++        ) {
++            // Small file parses synchronously in prepare_highlighting: never pending.
++            let (small, cx) = editor(cx, String::new());
++            cx.update(|window, cx| {
++                small.update(cx, |state, cx| {
++                    state.ensure_highlighter_factory(crate::highlighter::input_highlighter_factory());
++                    state.set_value(functions(3), window, cx);
++                    state.prepare_highlighting(window, cx);
++                    assert!(
++                        !state.highlighting_pending(),
++                        "sync parse must clear highlighting_pending"
++                    );
++                });
++            });
++
++            // File exceeding SYNC_PARSE_MAX_BYTES starts a background parse: pending until done.
++            let (large, cx) = editor(cx, String::new());
++            cx.update(|window, cx| {
++                large.update(cx, |state, cx| {
++                    state.ensure_highlighter_factory(crate::highlighter::input_highlighter_factory());
++                    state.set_value(functions(10_000), window, cx);
++                    state.prepare_highlighting(window, cx);
++                    assert!(
++                        state.highlighting_pending(),
++                        "background parse must report highlighting_pending while in flight"
++                    );
++                });
++            });
++            cx.cx.run_until_parked();
++            cx.update(|_, cx| {
++                assert!(
++                    !large.read(cx).highlighting_pending(),
++                    "highlighting_pending must clear once background parse completes"
++                );
++            });
++        }
+     }
+ 
+     #[cfg(feature = "tree-sitter-rust")]
 diff --git a/crates/component/src/highlighter/mod.rs b/crates/component/src/highlighter/mod.rs
+index f8ec7f77..5237955f 100644
 --- a/crates/component/src/highlighter/mod.rs
 +++ b/crates/component/src/highlighter/mod.rs
-@@ -9,10 +9,10 @@
+@@ -11,16 +11,18 @@ pub(crate) use diagnostic_styles::*;
  #[cfg(feature = "tree-sitter")]
  mod input_adapter;
  #[cfg(feature = "tree-sitter")]
 -pub(crate) use input_adapter::input_highlighter_factory;
 +pub use input_adapter::input_highlighter_factory;
  
- #[cfg(not(feature = "tree-sitter"))]
+ // The lighter highlighter, used when tree-sitter is not enabled.
+ #[cfg(all(feature = "syntect", not(feature = "tree-sitter")))]
+ mod syntect_backend;
+ #[cfg(all(feature = "syntect", not(feature = "tree-sitter")))]
+-pub(crate) use syntect_backend::{highlight_code, input_highlighter_factory};
++pub(crate) use syntect_backend::highlight_code;
++#[cfg(all(feature = "syntect", not(feature = "tree-sitter")))]
++pub use syntect_backend::input_highlighter_factory;
+ 
+ #[cfg(not(any(feature = "tree-sitter", feature = "syntect")))]
 -pub(crate) fn input_highlighter_factory() -> gpui_base::input::InputHighlighterFactory {
 +pub fn input_highlighter_factory() -> gpui_base::input::InputHighlighterFactory {
      std::rc::Rc::new(|_| None)
  }
  
+diff --git a/crates/component/src/highlighter/syntect_backend.rs b/crates/component/src/highlighter/syntect_backend.rs
+index 35c5ab60..b2bbb406 100644
+--- a/crates/component/src/highlighter/syntect_backend.rs
++++ b/crates/component/src/highlighter/syntect_backend.rs
+@@ -38,7 +38,7 @@ const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
+ /// Highlight names, ordered and non-overlapping.
+ type Highlights = Vec<(Range<usize>, &'static str)>;
+ 
+-pub(crate) fn input_highlighter_factory() -> InputHighlighterFactory {
++pub fn input_highlighter_factory() -> InputHighlighterFactory {
+     Rc::new(|language| {
+         find_syntax(language)
+             .map(|syntax| Box::new(SyntectInputHighlighter::new(language, syntax)) as _)

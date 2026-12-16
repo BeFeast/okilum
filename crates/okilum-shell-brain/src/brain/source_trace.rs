@@ -2,6 +2,7 @@
 //! Source mutation and actual component paint spans come from the shared recorder.
 use super::*;
 use gpui_component::input::attribution;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use sha2::{Digest, Sha256};
 
 actions!(brain, [DumpManagedSourceTrace]);
@@ -28,7 +29,7 @@ fn install_requested(requested: bool, cx: &mut App) {
         );
     }
     if enabled {
-        cx.bind_keys([KeyBinding::new(
+        cx.bind_keys([gpui::key_binding(
             "f8",
             DumpManagedSourceTrace,
             Some("OkilumWorkspace"),
@@ -70,7 +71,7 @@ impl BrainView {
         Some(
             json!({"event":"managed_source_snapshot", "schema":"managed-source-trace/v1",
             "entity":self.source.entity_id().as_u64(), "document":stamp.document,
-            "generation":stamp.generation, "presentation_epoch":state.presentation_epoch(),
+            "generation":stamp.generation, "presentation_epoch":0u64,
             "workspace":self.expected_workspace, "path":source["path"],
             "source_bytes":value.len(), "source_sha256":format!("{:x}",Sha256::digest(value.as_bytes())),
             "selection_utf8":[selected.start,selected.end], "cursor_utf8":state.cursor(),

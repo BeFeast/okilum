@@ -4,7 +4,7 @@
 use crate::inline_completion::{Open, RowIntent, MAX_ROWS};
 use crate::prelude::*;
 use gpui_base::ElementExt as _;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 use okilum_shell_editor::reader_editor::inline_complete as providers;
 use std::rc::Rc;
 

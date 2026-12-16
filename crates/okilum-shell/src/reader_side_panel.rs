@@ -311,7 +311,7 @@ pub(super) mod tests {
             .debug_bounds("reader-document")
             .expect("the document is drawn");
         let wheel = |visual: &mut VisualTestContext, pixels: f32| {
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: point(document.center().x, document.top() + px(200.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-pixels))),
                 ..Default::default()

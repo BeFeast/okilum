@@ -22,6 +22,7 @@ use gpui_component::input::{EditorState, RopeExt as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::text::TextViewState;
 use okilum_core::spellcheck::{languagetool::Checked, Mode};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_kit::spellcheck_service::{NoteChecks, SettingsRevision};
 use std::ops::Range;
 use std::sync::Arc;

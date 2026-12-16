@@ -31,7 +31,7 @@ pub(super) fn init(cx: &mut App) {
     );
 }
 
-pub(super) fn bottom_space(window: &Window, cx: &App) -> Pixels {
+pub(super) fn bottom_space(window: &mut Window, cx: &mut App) -> Pixels {
     okilum_shell_platform::reader_toast::bottom_space(
         reader_bottom_space(window.viewport_size().height),
         window,

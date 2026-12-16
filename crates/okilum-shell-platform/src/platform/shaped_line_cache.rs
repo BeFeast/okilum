@@ -527,7 +527,7 @@ mod tests {
             .chunks(2)
             .map(|glyphs| ShapedRun {
                 font_id: FontId(3),
-                glyphs: glyphs.to_vec(),
+                glyphs: gpui::ShapedGlyphs::from_vec(glyphs.to_vec()),
             })
             .collect();
         (one, seven)
@@ -543,12 +543,14 @@ mod tests {
             let original = copy_layout(&source);
             let mut copied = copy_layout(&source);
             for (to, from) in copied.runs.iter_mut().zip(&source.runs) {
-                to.glyphs = bulk_copy(&from.glyphs);
+                to.glyphs = gpui::ShapedGlyphs::from_vec(bulk_copy(&from.glyphs));
                 assert_ne!(to.glyphs.as_ptr(), from.glyphs.as_ptr());
             }
             assert!(native_ascii::exact_geometry(&copied, &source));
-            copied.runs[0].glyphs[0].position.x += px(1.);
-            copied.runs[0].glyphs[0].index += 1;
+            let mut first = std::mem::take(&mut copied.runs[0].glyphs).into_vec();
+            first[0].position.x += px(1.);
+            first[0].index += 1;
+            copied.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(first);
             assert!(!native_ascii::exact_geometry(&copied, &source));
             assert!(native_ascii::exact_geometry(&source, &original));
         }
@@ -594,6 +596,11 @@ mod tests {
         }
         let (one, seven) = native_geometry_batches();
         type Change = fn(&mut LineLayout);
+        fn mutate_glyphs(run: &mut ShapedRun, f: impl FnOnce(&mut Vec<ShapedGlyph>)) {
+            let mut v = std::mem::take(&mut run.glyphs).into_vec();
+            f(&mut v);
+            run.glyphs = gpui::ShapedGlyphs::from_vec(v);
+        }
         let changes: [(&str, Change); 14] = [
             ("font_size", |line| line.font_size = next(line.font_size)),
             ("width", |line| line.width = next(line.width)),
@@ -602,23 +609,37 @@ mod tests {
             ("len", |line| line.len += 1),
             ("per-glyph font", |line| line.runs[3].font_id = FontId(77)),
             ("glyph id", |line| {
-                line.runs[3].glyphs[0].id = gpui::GlyphId(999)
+                mutate_glyphs(&mut line.runs[3], |v| v[0].id = gpui::GlyphId(999));
             }),
-            ("source index", |line| line.runs[3].glyphs[0].index += 1),
+            ("source index", |line| {
+                mutate_glyphs(&mut line.runs[3], |v| v[0].index += 1);
+            }),
             ("x", |line| {
-                line.runs[3].glyphs[0].position.x = next(line.runs[3].glyphs[0].position.x)
+                mutate_glyphs(&mut line.runs[3], |v| {
+                    v[0].position.x = next(v[0].position.x)
+                });
             }),
             ("y", |line| {
-                line.runs[3].glyphs[0].position.y = next(line.runs[3].glyphs[0].position.y)
+                mutate_glyphs(&mut line.runs[3], |v| {
+                    v[0].position.y = next(v[0].position.y)
+                });
             }),
-            ("is_emoji", |line| line.runs[3].glyphs[0].is_emoji = true),
-            ("order", |line| line.runs[3].glyphs.swap(0, 1)),
+            ("is_emoji", |line| {
+                mutate_glyphs(&mut line.runs[3], |v| v[0].is_emoji = true);
+            }),
+            ("order", |line| {
+                mutate_glyphs(&mut line.runs[3], |v| v.swap(0, 1));
+            }),
             ("dropped glyph", |line| {
-                line.runs[3].glyphs.pop();
+                let mut v = std::mem::take(&mut line.runs[3].glyphs).into_vec();
+                v.pop();
+                line.runs[3].glyphs = gpui::ShapedGlyphs::from_vec(v);
             }),
             ("duplicated glyph", |line| {
-                let glyph = line.runs[3].glyphs[0];
-                line.runs[3].glyphs.insert(1, glyph);
+                let mut v = std::mem::take(&mut line.runs[3].glyphs).into_vec();
+                let glyph = v[0];
+                v.insert(1, glyph);
+                line.runs[3].glyphs = gpui::ShapedGlyphs::from_vec(v);
             }),
         ];
         for (field, change) in changes {
@@ -644,7 +665,7 @@ mod tests {
                 at,
                 ShapedRun {
                     font_id: FontId(3),
-                    glyphs: Vec::new(),
+                    glyphs: gpui::ShapedGlyphs::default(),
                 },
             );
             assert!(
@@ -941,7 +962,9 @@ mod tests {
                 }
                 // Negative controls use the exact same acceptance predicate.
                 let mut wrong = copy_layout(&actual);
-                wrong.runs[0].glyphs.last_mut().unwrap().position.x += px(16.);
+                let mut v = std::mem::take(&mut wrong.runs[0].glyphs).into_vec();
+                v.last_mut().unwrap().position.x += px(16.);
+                wrong.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(v);
                 assert!(
                     !native_ascii::exact_geometry(&wrong, &direct),
                     "shifted far-end glyph must fail"
@@ -951,7 +974,9 @@ mod tests {
                     "shifted far-end glyph must fail independently of native batching"
                 );
                 let mut dropped = copy_layout(&actual);
-                dropped.runs[0].glyphs.pop();
+                let mut v = std::mem::take(&mut dropped.runs[0].glyphs).into_vec();
+                v.pop();
+                dropped.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(v);
                 assert!(
                     !native_ascii::exact_geometry(&dropped, &direct),
                     "a lost glyph must fail"

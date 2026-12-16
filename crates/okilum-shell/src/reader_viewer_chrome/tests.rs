@@ -362,7 +362,7 @@ fn file_header_mount_is_pinned_for_image_and_excalidraw_and_notes_keep_maximize(
         }
         let content_before = measured_bounds(visual, marker)
             .unwrap_or_else(|| panic!("scrollable content mounted for {name}: {marker}"));
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(before.center().x, before.bottom() + px(100.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-800.))),
             ..Default::default()

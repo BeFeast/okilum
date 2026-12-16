@@ -66,7 +66,12 @@ pub fn install(action_label: fn(&str) -> String, cx: &mut App) {
 /// Platform-formatted key chord for `keystroke` (e.g. `⇧⌘L` on macOS,
 /// `Ctrl+Shift+L` on Linux and Windows).
 pub fn format_chord(keystroke: &Keystroke, os: Os) -> String {
-    os.shortcut(&keystroke.unparse())
+    let gpui_os = match os {
+        Os::Mac => gpui::OperatingSystem::Mac,
+        Os::Linux => gpui::OperatingSystem::Linux,
+        Os::Windows => gpui::OperatingSystem::Windows,
+    };
+    os.shortcut(&keystroke.unparse(gpui_os))
 }
 
 /// Display name for `action`, reusing the keyboard shortcut catalog lookup.
@@ -275,8 +280,8 @@ pub fn settings_row(cx: &App) -> AnyElement {
 mod tests {
     use super::*;
     use gpui::{
-        actions, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, Render,
-        TestAppContext, VisualTestContext,
+        actions, Context, Entity, FocusHandle, Focusable, IntoElement, Render, TestAppContext,
+        VisualTestContext,
     };
     use gpui_component::input::{Input, InputState};
     use std::cell::Cell;
@@ -346,12 +351,12 @@ mod tests {
             reader_ui_state::install(&state_dir, cx);
             install(test_action_label, cx);
             cx.bind_keys([
-                KeyBinding::new("ctrl-shift-l", FirstAction, None),
-                KeyBinding::new("ctrl-shift-k", SecondAction, None),
-                KeyBinding::new("f2", SecondAction, None),
-                KeyBinding::new("down", NavAction, Some("ShortcutToastTest")),
-                KeyBinding::new("j", NavAction, Some("ShortcutToastTest")),
-                KeyBinding::new("enter", NavAction, Some("ShortcutToastTest")),
+                gpui::key_binding("ctrl-shift-l", FirstAction, None),
+                gpui::key_binding("ctrl-shift-k", SecondAction, None),
+                gpui::key_binding("f2", SecondAction, None),
+                gpui::key_binding("down", NavAction, Some("ShortcutToastTest")),
+                gpui::key_binding("j", NavAction, Some("ShortcutToastTest")),
+                gpui::key_binding("enter", NavAction, Some("ShortcutToastTest")),
             ]);
         });
         let first_runs = Rc::new(Cell::new(0));

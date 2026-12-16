@@ -1,7 +1,7 @@
 //! Inline completion queries, candidate ranking, and revision-bound rows.
 use crate::reader_document::checked_path;
-use gpui_component::input::projection::SourceStamp;
 use okilum_core::{vault::warm::SourceRevision, Vault};
+use okilum_shell_editor::projection::SourceStamp;
 use okilum_shell_editor::reader_editor::{
     inline_complete::{self as providers, Kind},
     lists::{self, Edit},

@@ -23,9 +23,9 @@ pub(crate) fn install(cx: &mut App) {
     #[cfg(all(target_os = "linux", not(test)))]
     install_opaque_settings_rule(cx);
     cx.bind_keys([
-        KeyBinding::new("secondary-,", OpenSettings, None),
-        KeyBinding::new("secondary-w", CloseSettings, Some("OkilumSettings")),
-        KeyBinding::new("escape", CloseSettings, Some("OkilumSettings")),
+        gpui::key_binding("secondary-,", OpenSettings, None),
+        gpui::key_binding("secondary-w", CloseSettings, Some("OkilumSettings")),
+        gpui::key_binding("escape", CloseSettings, Some("OkilumSettings")),
     ]);
     cx.on_action(|_: &OpenSettings, cx| show(None, cx));
 }
@@ -215,8 +215,9 @@ fn show_section_from(
             }
         }
         let options = window_options(owner, cx);
-        let mut opened = None;
-        match cx.open_window(options, |window, cx| {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let opened_in = opened.clone();
+        let open_task = cx.open_window(options, move |window, cx| {
             window.set_window_title("Okilum Settings");
             reader_owned_windows::attach(owner, window, cx);
             let settings = cx.new(|cx| {
@@ -235,29 +236,33 @@ fn show_section_from(
                 .ok();
                 false
             });
-            opened = Some(settings.downgrade());
+            *opened_in.borrow_mut() = Some(settings.downgrade());
             settings.read(cx).focus.clone().focus(window, cx);
             cx.new(|cx| Root::new(settings, window, cx))
-        }) {
+        });
+        cx.spawn(async move |cx| match open_task.await {
             Ok(handle) => {
-                let weak = opened.take().expect("opened Settings view");
-                reader_owned_windows::register(
-                    owner,
-                    handle.into(),
-                    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-                        weak.update(cx, |settings, cx| settings.close_procedure(window, cx))
-                            .ok();
-                    }),
-                    cx,
-                );
-                if !cx.has_global::<SettingsOwners>() {
-                    cx.set_global(SettingsOwners::default());
-                }
-                cx.global_mut::<SettingsOwners>().0.insert(owner_id, handle);
-                cx.set_global(SettingsWindow(Some(handle)));
+                cx.update(|cx| {
+                    let weak = opened.borrow_mut().take().expect("opened Settings view");
+                    reader_owned_windows::register(
+                        owner,
+                        handle.into(),
+                        std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                            weak.update(cx, |settings, cx| settings.close_procedure(window, cx))
+                                .ok();
+                        }),
+                        cx,
+                    );
+                    if !cx.has_global::<SettingsOwners>() {
+                        cx.set_global(SettingsOwners::default());
+                    }
+                    cx.global_mut::<SettingsOwners>().0.insert(owner_id, handle);
+                    cx.set_global(SettingsWindow(Some(handle)));
+                });
             }
             Err(error) => diagnostic_error!("Could not open Settings: {error}"),
-        }
+        })
+        .detach();
     });
 }
 
@@ -1370,11 +1375,6 @@ impl Render for Settings {
                     None::<AnyElement>
                 }
             })
-            .children(Root::render_sheet_layer(window, cx))
-            .when(self.section.key() != "sync", |view| {
-                view.children(Root::render_dialog_layer(window, cx))
-            })
-            .children(Root::render_notification_layer(window, cx))
     }
 }
 
@@ -2145,7 +2145,7 @@ mod tests {
         // Vault settings now scroll at the default window size.
         let content = visual.debug_bounds("settings-content").unwrap();
         let later = visual.debug_bounds("reminder-later").unwrap();
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: content.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), content.center().y - later.center().y)),
             ..Default::default()

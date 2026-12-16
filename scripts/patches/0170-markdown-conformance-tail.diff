@@ -1,11 +1,92 @@
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index 7de699e8..ec14a129 100644
+index ecc54fe1..accbf433 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -722,9 +722,26 @@ const INLINE_HTML_ELEMENTS: &[&str] = &[
-     "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time", "u", "var",
- ];
- 
+@@ -2232,18 +2232,22 @@ fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) ->
+     // with every block up to the one that closes it and the Markdown between
+     // them, into one HTML fragment (`join_open_table`).
+     let mut pending: std::collections::VecDeque<Node> = root.children.into();
++    let mut open_marks = Vec::new();
+     let mut blocks = Vec::with_capacity(pending.len());
+     while let Some(node) = pending.pop_front() {
+         let div = html_block_div(&node);
+         let align = open_divs.iter().rev().find_map(|align| *align);
+-        let block = if let Some((count, block)) = join_open_table(source, &node, &pending, cx) {
+-            pending.drain(..count);
+-            block
+-        } else {
+-            match node {
+-                Node::Blockquote(quote) if has_surfaces => blockquote_to_node(source, quote, cx),
+-                node => ast_to_node(source, node, cx),
+-            }
++        let Some(block) =
++            container_block(source, node, &mut pending, &mut open_marks, cx, |node, cx| {
++                match node {
++                    Node::Blockquote(quote) if has_surfaces => {
++                        blockquote_to_node(source, quote, cx)
++                    }
++                    node => ast_to_node(source, node, cx),
++                }
++            })
++        else {
++            continue;
+         };
+         blocks.push(
+             match div {
+@@ -2419,9 +2423,9 @@ fn track_open_tables(html: &str, depth: &mut usize) {
+ fn join_open_table(
+     source: &str,
+     first: &Node,
+-    following: &std::collections::VecDeque<Node>,
++    following: &mut std::collections::VecDeque<Node>,
+     cx: &mut NodeContext,
+-) -> Option<(usize, BlockNode)> {
++) -> Option<BlockNode> {
+     let Node::Html(html) = first else {
+         return None;
+     };
+@@ -2443,17 +2447,183 @@ fn join_open_table(
+     let last = last?;
+     let start = html.position.as_ref()?.start.clone();
+     let end = following[last].position()?.end.clone();
+-    let fragment = source.get(start.offset..end.offset)?;
+-    let parsed = super::html::parse(fragment, cx).ok()?;
+-    Some((
+-        last + 1,
+-        BlockNode::Root {
+-            children: Arc::unwrap_or_clone(parsed.blocks),
+-            align: None,
+-            indent: false,
+-            span: new_span(Some(markdown::unist::Position { start, end }), cx),
+-        },
+-    ))
++    // Raw HTML blocks go in verbatim; the Markdown blocks between them are
++    // written as HTML, so Markdown inside a cell (`*em*`, an indented code
++    // block) is still Markdown.
++    let mut fragment = String::new();
++    fragment.push_str(&html.value);
++    fragment.push('\n');
++    for node in following.drain(..=last) {
++        match node {
++            Node::Html(html) => {
++                fragment.push_str(&html.value);
++                fragment.push('\n');
++            }
++            other => {
++                let block = ast_to_node(source, other, cx);
++                crate::text::render_model::write_block(&mut fragment, &block, cx, false);
++            }
++        }
++    }
++    let parsed = super::html::parse(&fragment, cx).ok()?;
++    Some(BlockNode::Root {
++        children: Arc::unwrap_or_clone(parsed.blocks),
++        align: None,
++        indent: false,
++        span: new_span(Some(markdown::unist::Position { start, end }), cx),
++    })
++}
++
 +fn has_unquoted_gt(s: &str) -> bool {
 +    let mut quote: Option<u8> = None;
 +    for b in s.bytes() {
@@ -20,39 +101,33 @@ index 7de699e8..ec14a129 100644
 +    false
 +}
 +
- fn inline_html_tag(value: &str, cx: &mut NodeContext) -> Option<InlineHtmlTag> {
-     let tag = value.trim();
-     let inner = tag.strip_prefix('<')?.strip_suffix('>')?;
++/// A raw HTML block that is one inline formatting tag on its own (`<del>`
++/// or `</del>` between blank lines): whether it closes the element, its name
++/// and, for an open tag, its mark.
++fn standalone_mark_tag(node: &Node) -> Option<(bool, String, Option<TextMark>)> {
++    let Node::Html(html) = node else {
++        return None;
++    };
++    let inner = html.value.trim().strip_prefix('<')?.strip_suffix('>')?;
 +    if has_unquoted_gt(inner) {
 +        return None;
 +    }
-     let (closing, inner) = match inner.strip_prefix('/') {
-         Some(rest) => (true, rest),
-         None => (false, inner),
-@@ -998,7 +1015,7 @@ fn ast_to_document(source: &str, root: mdast::Node, cx: &mut NodeContext) -> Par
-         _ => panic!("expected root node"),
-     };
- 
--    let blocks = root_blocks(source, root.children, cx);
-+    let blocks = parse_block_children(source, root.children, cx);
-     ParsedDocument {
-         source: source.to_string().into(),
-         blocks: Arc::new(blocks),
-@@ -1041,38 +1058,123 @@ fn track_open_tables(html: &str, depth: &mut usize) {
-     }
- }
- 
--/// The root's children as blocks. Markdown ends an HTML block at a blank
--/// line, but a browser parses the whole document as one, so a `<table>` with
--/// blank lines inside it falls apart into pieces. An HTML block that leaves a
--/// table open is joined, with every block up to the one that closes it and the
--/// Markdown between them, into one HTML fragment. The blocks keep the span of
--/// the whole range. A table that is never closed stays as it was.
++    let (closing, name, attrs) = inline_html_tag(node)?;
++    let mark = match closing {
++        true => None,
++        false => Some(inline_html_mark(&name, attrs)?),
++    };
++    Some((closing, name, mark))
++}
++
 +/// Apply an outer block-level inline HTML mark (`<del>`, `<mark>`,
 +/// `<span style="color:…">`, ...) to every inline run in `paragraph`, keeping
 +/// inner marks on top so nested colours or links win.
 +fn apply_mark_to_paragraph(paragraph: &mut Paragraph, mark: &TextMark) {
 +    for node in &mut paragraph.children {
++        if node.custom.is_some() {
++            continue;
++        }
 +        if let Some(image) = &mut node.image {
 +            if image.link.is_none()
 +                && let Some(link) = &mark.link
@@ -82,6 +157,7 @@ index 7de699e8..ec14a129 100644
 +    match block {
 +        BlockNode::Root { children, .. }
 +        | BlockNode::Blockquote { children, .. }
++        | BlockNode::Surface { children, .. }
 +        | BlockNode::List { children, .. }
 +        | BlockNode::ListItem { children, .. } => {
 +            for child in children {
@@ -102,122 +178,69 @@ index 7de699e8..ec14a129 100644
 +    }
 +}
 +
-+/// A container's block children.
- ///
--/// Only tables are joined: elsewhere (a `<div>` around Markdown, say) the
--/// blocks between are Markdown, and CommonMark renders them as such.
--fn root_blocks(source: &str, children: Vec<Node>, cx: &mut NodeContext) -> Vec<BlockNode> {
-+/// 1. Markdown ends an HTML block at a blank line, but a browser parses the
-+///    whole document as one, so a `<table>` with blank lines inside it falls
-+///    apart into pieces. An HTML block that leaves a table open is joined with
-+///    every block up to the one that closes it into one HTML fragment, keeping
-+///    raw HTML blocks verbatim and rendering intervening Markdown blocks as
-+///    HTML so Markdown inside cells (`*em*`, `==mark==`) and indented code
-+///    blocks still parse as Markdown.
++
++/// The block one child `node` of a container becomes, or `None` for a
++/// standalone formatting tag, which only changes `open_marks`.
++///
++/// 1. An HTML block that leaves a table open is joined with the blocks up to
++///    the one that closes it (`join_open_table`).
 +/// 2. A standalone inline-HTML open tag block (`<del>\n\n*foo*\n\n</del>`,
-+///    CommonMark example 167) keeps its mark on a stack across sibling blocks
-+///    until the matching close tag block.
-+fn parse_block_children(
++///    CommonMark example 167) keeps its mark on a stack across the sibling
++///    blocks until its close tag block, as a browser applies it.
++fn container_block(
 +    source: &str,
-+    children: Vec<Node>,
++    node: Node,
++    pending: &mut std::collections::VecDeque<Node>,
++    open_marks: &mut Vec<(String, TextMark)>,
 +    cx: &mut NodeContext,
-+) -> Vec<BlockNode> {
-     let mut pending: std::collections::VecDeque<Node> = children.into();
-     let mut blocks = Vec::with_capacity(pending.len());
-+    let mut open_marks: Vec<(String, TextMark)> = Vec::new();
-     while let Some(node) = pending.pop_front() {
--        if let Some(joined) = join_open_table(source, &node, &pending, cx) {
--            let (count, block) = joined;
--            pending.drain(..count);
--            blocks.push(block);
--            continue;
-+        let mut block = if let Some(joined) = join_open_table(source, &node, &mut pending, cx) {
-+            joined
-+        } else {
-+            if let Node::Html(html) = &node
-+                && let Some(tag) = inline_html_tag(&html.value, cx)
-+            {
-+                match tag {
-+                    InlineHtmlTag::Open { name, mark } => open_marks.push((name, mark)),
-+                    InlineHtmlTag::Close { name } => {
-+                        if let Some(at) = open_marks.iter().rposition(|(open, _)| *open == name) {
-+                            open_marks.remove(at);
-+                        }
-+                    }
-+                }
-+                continue;
-+            }
-+            ast_to_node(source, node, cx)
-+        };
-+        if !open_marks.is_empty() {
-+            let mark = open_marks
-+                .iter()
-+                .fold(TextMark::default(), |mut acc, (_, m)| {
-+                    acc.merge(m.clone());
-+                    acc
-+                });
-+            if mark != TextMark::default() {
-+                apply_mark_to_block(&mut block, &mark);
-+            }
-         }
--        blocks.push(ast_to_node(source, node, cx));
-+        blocks.push(block);
-     }
-     blocks
- }
- 
--/// The block for `first` (an HTML block opening a table) and the `count`
--/// following nodes that belong to the same table, if it is closed later.
-+/// The block for `first` (an HTML block opening a table) and the following
-+/// nodes that belong to the same table, if it is closed later.
- fn join_open_table(
-     source: &str,
-     first: &Node,
--    following: &std::collections::VecDeque<Node>,
-+    following: &mut std::collections::VecDeque<Node>,
-     cx: &mut NodeContext,
--) -> Option<(usize, BlockNode)> {
++    convert: impl FnOnce(Node, &mut NodeContext) -> BlockNode,
 +) -> Option<BlockNode> {
-     let Node::Html(html) = first else {
-         return None;
-     };
-@@ -1094,15 +1196,26 @@ fn join_open_table(
-     let last = last?;
-     let start = html.position.as_ref()?.start.clone();
-     let end = following[last].position()?.end.clone();
--    let fragment = source.get(start.offset..end.offset)?;
--    let parsed = super::html::parse(fragment, cx).ok()?;
--    Some((
--        last + 1,
--        BlockNode::Root {
--            children: Arc::unwrap_or_clone(parsed.blocks),
--            span: new_span(Some(markdown::unist::Position { start, end }), cx),
--        },
--    ))
-+    let mut fragment = String::new();
-+    fragment.push_str(&html.value);
-+    fragment.push('\n');
-+    for node in following.drain(..=last) {
-+        match node {
-+            Node::Html(html) => {
-+                fragment.push_str(&html.value);
-+                fragment.push('\n');
-+            }
-+            other => {
-+                let block = ast_to_node(source, other, cx);
-+                crate::text::render_model::write_block(&mut fragment, &block, cx, false);
++    match standalone_mark_tag(&node) {
++        Some((false, name, Some(mark))) => {
++            open_marks.push((name, mark));
++            return None;
++        }
++        Some((true, name, _)) => {
++            if let Some(at) = open_marks.iter().rposition(|(open, _)| *open == name) {
++                open_marks.remove(at);
++                return None;
 +            }
 +        }
++        _ => {}
 +    }
-+    let parsed = super::html::parse(&fragment, cx).ok()?;
-+    Some(BlockNode::Root {
-+        children: Arc::unwrap_or_clone(parsed.blocks),
-+        span: new_span(Some(markdown::unist::Position { start, end }), cx),
-+    })
++    let mut block = match join_open_table(source, &node, pending, cx) {
++        Some(block) => block,
++        None => convert(node, cx),
++    };
++    let mark = open_marks
++        .iter()
++        .fold(TextMark::default(), |mut acc, (_, mark)| {
++            acc.merge(mark.clone());
++            acc
++        });
++    if mark != TextMark::default() {
++        apply_mark_to_block(&mut block, &mark);
++    }
++    Some(block)
++}
++
++/// A container's block children, through [`container_block`].
++fn parse_block_children(source: &str, children: Vec<Node>, cx: &mut NodeContext) -> Vec<BlockNode> {
++    let mut pending: std::collections::VecDeque<Node> = children.into();
++    let mut open_marks = Vec::new();
++    let mut blocks = Vec::with_capacity(pending.len());
++    while let Some(node) = pending.pop_front() {
++        if let Some(block) = container_block(source, node, &mut pending, &mut open_marks, cx, |node, cx| {
++            ast_to_node(source, node, cx)
++        }) {
++            blocks.push(block);
++        }
++    }
++    blocks
  }
  
  fn new_span(pos: Option<markdown::unist::Position>, cx: &NodeContext) -> Option<Span> {
-@@ -1137,11 +1250,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+@@ -2515,11 +2685,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
              BlockNode::Paragraph(paragraph)
          }
          Node::Blockquote(val) => {
@@ -230,10 +253,10 @@ index 7de699e8..ec14a129 100644
              BlockNode::Blockquote {
                  children,
                  span: new_span(val.position, cx),
-@@ -1169,11 +1278,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
-             }
+@@ -2555,11 +2721,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
          }
          Node::ListItem(val) => {
+             let task_marker = task_marker_span(source, &val, cx);
 -            let children = val
 -                .children
 -                .into_iter()
@@ -243,27 +266,58 @@ index 7de699e8..ec14a129 100644
              BlockNode::ListItem {
                  children,
                  spread: val.spread,
-@@ -2096,4 +2201,54 @@ mod tests {
-             assert_eq!((code.as_str(), copy.as_str()), (shown, copied), "{source:?}");
-         }
+@@ -2950,6 +3112,74 @@ mod tests {
+         assert_eq!(alt.as_deref(), Some("foo bar"));
      }
+ 
++    fn first_parsed_paragraph(source: &str) -> Paragraph {
++        fn find(block: &BlockNode) -> Option<Paragraph> {
++            match block {
++                BlockNode::Paragraph(paragraph) => Some(paragraph.clone()),
++                BlockNode::Root { children, .. } => children.iter().find_map(find),
++                _ => None,
++            }
++        }
++        let mut cx = NodeContext::default();
++        let document = parse(source, &mut cx).unwrap();
++        document
++            .blocks
++            .iter()
++            .find_map(find)
++            .unwrap_or_else(|| panic!("no paragraph in {source:?}"))
++    }
 +
++    /// An inline formatting tag that stands alone between blank lines marks
++    /// the blocks up to its close tag (CommonMark example 167).
 +    #[test]
 +    fn test_block_level_inline_html_marks_across_blank_lines() {
-+        let paragraph = first_paragraph("<del>\n\n*foo*\n\n</del>\n");
++        let paragraph = first_parsed_paragraph("<del>\n\n*foo*\n\n</del>\n");
 +        let mark = mark_at(&paragraph, "foo");
 +        assert!(mark.strikethrough, "outer <del> applies across blank lines");
 +        assert!(mark.italic, "inner *foo* emphasis is preserved");
 +
-+        let coloured = first_paragraph("<span style=\"color:red\">\n\n*Crimson*\n\n</span>\n");
++        let coloured = first_parsed_paragraph("<span style=\"color:red\">\n\n*Crimson*\n\n</span>\n");
 +        let mark = mark_at(&coloured, "Crimson");
 +        assert_eq!(mark.color, Some(gpui::rgb(0xff0000).into()));
 +        assert!(mark.italic);
++
++        // Inside a block quote too; the mark ends at its close tag.
++        let mut cx = NodeContext::default();
++        let document = parse("> <b>\n>\n> x\n>\n> </b>\n>\n> y\n", &mut cx).unwrap();
++        let BlockNode::Blockquote { children, .. } = &document.blocks[0] else {
++            panic!("expected block quote");
++        };
++        let [BlockNode::Paragraph(x), BlockNode::Paragraph(y)] = children.as_slice() else {
++            panic!("expected two paragraphs, got {children:?}");
++        };
++        assert!(mark_at(x, "x").bold);
++        assert!(!mark_at(y, "y").bold);
 +    }
 +
++    /// Markdown inside the cell of a raw HTML table is Markdown.
 +    #[test]
 +    fn test_html_table_with_blank_lines_renders_inner_markdown() {
-+        fn first_table<'a>(block: &'a BlockNode) -> Option<&'a Table> {
++        fn first_table(block: &BlockNode) -> Option<&Table> {
 +            match block {
 +                BlockNode::Root { children, .. } => children.iter().find_map(first_table),
 +                BlockNode::Table(table) => Some(table),
@@ -284,22 +338,11 @@ index 7de699e8..ec14a129 100644
 +        assert!(mark_at(cell, "bold").bold);
 +    }
 +
-+    #[test]
-+    fn test_inline_html_tag_with_quoted_gt() {
-+        let paragraph = first_paragraph(
-+            "Link <a href=\"https://example.com\" title=\"a > b\">quoted</a> end",
-+        );
-+        let mark = mark_at(&paragraph, "quoted");
-+        assert_eq!(
-+            mark.link.as_ref().map(|link| link.url.as_ref()),
-+            Some("https://example.com")
-+        );
-+        assert!(has_unquoted_gt("del >foo</del"));
-+        assert!(!has_unquoted_gt("a href=\"x\" title=\"a > b\""));
-+    }
- }
+     /// An unclosed tag ends with its paragraph; a stray close tag is dropped.
+     #[test]
+     fn test_inline_html_unbalanced_tags() {
 diff --git a/crates/base/src/text/render_model.rs b/crates/base/src/text/render_model.rs
-index d8c6d795..cf94651e 100644
+index aac1ea52..6a26947d 100644
 --- a/crates/base/src/text/render_model.rs
 +++ b/crates/base/src/text/render_model.rs
 @@ -26,7 +26,7 @@ fn escape(text: &str) -> String {

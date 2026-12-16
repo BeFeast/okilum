@@ -146,7 +146,7 @@ impl KeyboardSettings {
         {
             return;
         }
-        let key = match normalize_key(&key.unparse()) {
+        let key = match normalize_key(&key.unparse(okilum_shell_editor::editor_ext::host_os())) {
             Ok(key) => key,
             Err(error) => {
                 self.error = Some(error.to_string());

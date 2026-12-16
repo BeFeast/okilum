@@ -34,7 +34,7 @@ pub fn install(cx: &mut App) {
 pub fn install_without_menus(cx: &mut App) {
     cx.default_global::<Coordinator>();
     cx.on_action(|_: &Quit, cx| cx.defer(request));
-    cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+    cx.bind_keys([gpui::key_binding("secondary-q", Quit, None)]);
 }
 
 /// Also called again when an updater menu item changes its checked state.

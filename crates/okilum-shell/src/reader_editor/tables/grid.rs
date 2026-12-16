@@ -5,9 +5,9 @@ use super::*;
 #[path = "idle.rs"]
 mod idle;
 use crate::source_presentation::{CachedProvider, ProjectionColors};
-use gpui_component::input::projection::SourceStamp;
 use gpui_component::input::{InputEvent, Redo, Textarea, TextareaState, Undo};
 use gpui_component::Sizable as _;
+use okilum_shell_editor::projection::SourceStamp;
 use okilum_shell_text::table_grid::{GridProvider, HistoryDirection, SourceHistory};
 
 struct Binding {
@@ -58,8 +58,14 @@ impl TableGrid {
             _source: cx.subscribe_in(
                 &input,
                 window,
-                |this, _, event: &SourceMutation, window, cx| {
-                    this.source_changed(*event, window, cx);
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        let mutation = SourceMutation {
+                            stamp: input.read(cx).source_stamp(),
+                            reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+                        };
+                        this.source_changed(mutation, window, cx);
+                    }
                 },
             ),
             idle: None,
@@ -141,8 +147,6 @@ impl TableGrid {
         let Some(cells) = model::CellGrid::new(&document[range.clone()]) else {
             return false;
         };
-        self.input
-            .update(cx, |state, _| state.preserve_source_anchor(range.start));
         self.source_history.sync(stamp);
         self.source_history.end_group();
         self.binding = Some(Binding {
@@ -268,8 +272,6 @@ impl TableGrid {
             return;
         }
         let anchor = self.binding.as_ref().unwrap().table.start;
-        self.input
-            .update(cx, |state, _| state.preserve_source_anchor(anchor));
         self.close(cx);
         self.input.update(cx, |state, cx| {
             state.set_selected_range_preserving_view(offset..offset, anchor, cx);
@@ -302,7 +304,18 @@ impl TableGrid {
         let Some(provider) = self.provider.clone() else {
             return;
         };
-        if self.installed_epoch == Some(self.input.read(cx).presentation_epoch()) {
+        let live_host = self.reader.upgrade().and_then(|r| {
+            r.read(cx)
+                .pane
+                .editing
+                .as_ref()
+                .map(|e| e.live_host.clone())
+        });
+        let current_epoch = live_host
+            .as_ref()
+            .map(|h| h.read(cx).presentation_epoch())
+            .unwrap_or(0);
+        if self.installed_epoch == Some(current_epoch) {
             return;
         }
         let palette = brand::palette(cx);
@@ -330,15 +343,13 @@ impl TableGrid {
             self.input.read(cx).source_snapshot(),
             binding.table.clone(),
         ));
-        let anchor = binding.table.start;
-        self.input.update(cx, |input, cx| {
-            // The asynchronously prepared grid changes the block's height.
-            // Keep the visible block in place instead of anchoring the blurred
-            // source editor's old caret below the table.
-            input.preserve_source_anchor(anchor);
-            input.set_projection_provider(Some(provider), cx)
-        });
-        self.installed_epoch = Some(self.input.read(cx).presentation_epoch());
+        let _ = binding.table.start;
+        if let Some(host) = live_host {
+            host.update(cx, |host, cx| {
+                host.set_projection_provider(Some(provider), cx);
+            });
+            self.installed_epoch = Some(host.read(cx).presentation_epoch());
+        }
     }
 
     pub(in crate::reader_editor) fn close(&mut self, cx: &mut Context<Self>) {
@@ -349,15 +360,25 @@ impl TableGrid {
         self.source_press = None;
         self.preparing = None;
         self.session = self.session.wrapping_add(1);
-        let owns_presentation =
-            self.installed_epoch == Some(self.input.read(cx).presentation_epoch());
+        let live_host = self.reader.upgrade().and_then(|r| {
+            r.read(cx)
+                .pane
+                .editing
+                .as_ref()
+                .map(|e| e.live_host.clone())
+        });
+        let owns_presentation = live_host
+            .as_ref()
+            .is_some_and(|h| self.installed_epoch == Some(h.read(cx).presentation_epoch()));
         self.installed_epoch = None;
         // Restore the standard reveal policy before dropping the lease. A
         // newer LivePreview worker may replace this cached provider normally.
         self.provider = None;
-        if let Some(provider) = self.base.take().filter(|_| owns_presentation) {
-            self.input.update(cx, |input, cx| {
-                input.set_projection_provider(Some(provider), cx)
+        if let (Some(provider), Some(host)) =
+            (self.base.take().filter(|_| owns_presentation), live_host)
+        {
+            host.update(cx, |host, cx| {
+                host.set_projection_provider(Some(provider), cx);
             });
         }
         self.subscriptions.clear();

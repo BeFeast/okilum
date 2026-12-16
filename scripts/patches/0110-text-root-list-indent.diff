@@ -1,7 +1,23 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 1bf448ec..789fc7b1 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -5507,6 +5507,10 @@ impl BlockNode {
+                 start,
+                 ..
+             } => div()
++                // Nested wrappers already contribute one step per list level.
++                .when(options.depth == 0, |list| {
++                    list.pl(node_cx.style.root_list_indent())
++                })
+                 .w_full()
+                 .min_w_0()
+                 .pb(mb)
 diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
+index c8a2d881..4098c01b 100644
 --- a/crates/base/src/text/style.rs
 +++ b/crates/base/src/text/style.rs
-@@ -19,6 +19,8 @@
+@@ -21,6 +21,8 @@ pub struct TextViewStyle {
      code_background: Hsla,
      border: Hsla,
      paragraph_gap: Rems,
@@ -10,7 +26,7 @@ diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
      /// Space before the first block, included in its scrollable height.
      top_padding: Pixels,
      /// Scrollable space after the final document block.
-@@ -37,6 +39,7 @@
+@@ -50,6 +52,7 @@ pub struct TextViewStyle {
  impl PartialEq for TextViewStyle {
      fn eq(&self, other: &Self) -> bool {
          self.paragraph_gap == other.paragraph_gap
@@ -18,15 +34,15 @@ diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
              && self.top_padding == other.top_padding
              && self.bottom_padding == other.bottom_padding
              && self.foreground == other.foreground
-@@ -94,6 +97,7 @@
+@@ -105,6 +108,7 @@ impl TextViewStyle {
              code_background: colors.accent,
              border: colors.border,
-             paragraph_gap: rems(1.),
+             paragraph_gap: rems(0.75),
 +            root_list_indent: rems(0.),
              top_padding: px(0.),
              bottom_padding: px(0.),
-             heading_base_font_size: px(14.),
-@@ -111,6 +115,17 @@
+             heading: Arc::new(|_| StyleRefinement::default()),
+@@ -125,6 +129,17 @@ impl TextViewStyle {
          }
      }
  
@@ -44,41 +60,58 @@ diff --git a/crates/base/src/text/style.rs b/crates/base/src/text/style.rs
      /// Sets space before the first block, scrolling with that block.
      pub fn with_top_padding(mut self, padding: Pixels) -> Self {
          self.top_padding = padding.max(px(0.));
-diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
---- a/crates/base/src/text/node.rs
-+++ b/crates/base/src/text/node.rs
-@@ -2969,6 +2969,10 @@
-                 children, ordered, ..
-             } => v_flex()
-                 .id((if *ordered { "ol" } else { "ul" }, ix))
-+                // Nested wrappers already contribute one rem per list level.
-+                .when(options.depth == 0, |list| {
-+                    list.pl(node_cx.style.root_list_indent())
-+                })
-                 .w_full()
-                 .min_w_0()
-                 .pb(mb)
+@@ -766,4 +781,17 @@ mod tests {
+         assert_eq!(style.code_background(), theme.tokens.colors.accent);
+         assert_eq!(style.border(), theme.tokens.colors.border);
+     }
++
++    #[test]
++    fn root_list_indent_is_opt_in_and_part_of_style_equality() {
++        let base = TextViewStyle::default();
++        assert_eq!(base.root_list_indent(), rems(0.));
++        let indented = base.clone().with_root_list_indent(rems(0.5));
++        assert_eq!(indented.root_list_indent(), rems(0.5));
++        assert!(indented != base);
++        assert_eq!(
++            base.clone().with_root_list_indent(rems(-1.)).root_list_indent(),
++            rems(0.)
++        );
++    }
+ }
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index 56f743c5..02fe3293 100644
+--- a/crates/component/src/text/compat.rs
++++ b/crates/component/src/text/compat.rs
+@@ -434,6 +434,7 @@ pub(super) fn resolve_component_style(
+         || heading_base_font_size != TextViewStyle::default().heading_base_font_size;
+     let style = themed
+         .with_paragraph_gap(legacy.paragraph_gap)
++        .with_root_list_indent(legacy.root_list_indent)
+         .with_top_padding(legacy.top_padding)
+         .with_bottom_padding(legacy.bottom_padding)
+         .with_heading(move |level| {
 diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/style.rs
+index cdc9dae7..5df82d3e 100644
 --- a/crates/component/src/text/style.rs
 +++ b/crates/component/src/text/style.rs
-@@ -13,6 +13,8 @@
+@@ -13,6 +13,8 @@ use crate::highlighter::HighlightTheme;
  pub struct TextViewStyle {
-     /// Gap of each paragraphs, default is 1 rem.
+     /// Gap of each paragraphs, default is 0.75 rem.
      pub paragraph_gap: Rems,
 +    /// Additional outer-list inset; zero by default. Nested spacing is unchanged.
 +    pub root_list_indent: Rems,
      /// Space before the first block, included in its scrollable height.
      pub top_padding: Pixels,
      /// Scrollable space after the final document block.
-@@ -64,6 +66,7 @@
+@@ -66,6 +68,7 @@ impl Default for TextViewStyle {
      fn default() -> Self {
          Self {
-             paragraph_gap: rems(1.),
+             paragraph_gap: rems(0.75),
 +            root_list_indent: rems(0.),
              top_padding: px(0.),
              bottom_padding: px(0.),
              heading_base_font_size: px(14.),
-@@ -83,6 +86,7 @@
+@@ -84,6 +87,7 @@ impl Default for TextViewStyle {
  impl PartialEq for TextViewStyle {
      fn eq(&self, other: &Self) -> bool {
          self.paragraph_gap == other.paragraph_gap
@@ -86,14 +119,15 @@ diff --git a/crates/component/src/text/style.rs b/crates/component/src/text/styl
              && self.top_padding == other.top_padding
              && self.bottom_padding == other.bottom_padding
              && self.heading_base_font_size == other.heading_base_font_size
-diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
---- a/crates/component/src/text/compat.rs
-+++ b/crates/component/src/text/compat.rs
-@@ -312,6 +312,7 @@
- 
-     let mut style = themed
-         .with_paragraph_gap(legacy.paragraph_gap)
-+        .with_root_list_indent(legacy.root_list_indent)
-         .with_top_padding(legacy.top_padding)
-         .with_bottom_padding(legacy.bottom_padding)
-         .with_heading_base_font_size(legacy.heading_base_font_size)
+diff --git a/crates/component/tests/integration/theme_compat.rs b/crates/component/tests/integration/theme_compat.rs
+index 7d7e3d86..080a4581 100644
+--- a/crates/component/tests/integration/theme_compat.rs
++++ b/crates/component/tests/integration/theme_compat.rs
+@@ -7,6 +7,7 @@ fn legacy_text_view_style_struct_literal_shape_is_unchanged() {
+     let defaults = TextViewStyle::default();
+     let _ = TextViewStyle {
+         paragraph_gap: defaults.paragraph_gap,
++        root_list_indent: defaults.root_list_indent,
+         top_padding: defaults.top_padding,
+         bottom_padding: defaults.bottom_padding,
+         heading_base_font_size: defaults.heading_base_font_size,

@@ -106,7 +106,7 @@ fn expanding_clicking_and_scrolling_use_the_real_editor_lines(cx: &mut TestAppCo
     outline.read_with(visual, |view, _| assert_eq!(view.current, Some(2)));
     // A real wheel scroll is independent of the outline's jump API and caret.
     let editor = visual.debug_bounds("outline-editor-viewport").unwrap();
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: editor.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
         ..Default::default()

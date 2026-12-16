@@ -56,16 +56,22 @@ pub fn show(vault: PathBuf, cx: &mut App) {
         window_min_size: Some(size(px(900.), px(600.))),
         ..TitleBar::window_options()
     };
-    if let Ok(handle) = cx.open_window(options, move |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         window.set_window_title("HTTPS log files");
         let panel = cx.new(|cx| Panel::new(vault, state, window, cx));
         cx.new(|cx| Root::new(panel, window, cx))
-    }) {
-        if cx.try_global::<Windows>().is_none() {
-            cx.set_global(Windows::default());
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = open_task.await {
+            cx.update(|cx| {
+                if cx.try_global::<Windows>().is_none() {
+                    cx.set_global(Windows::default());
+                }
+                cx.global_mut::<Windows>().0.insert(scope, handle);
+            });
         }
-        cx.global_mut::<Windows>().0.insert(scope, handle);
-    }
+    })
+    .detach();
 }
 struct Panel {
     vault: PathBuf,

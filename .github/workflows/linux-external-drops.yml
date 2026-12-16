@@ -3,8 +3,9 @@ on:
   push:
     branches: ['main', 't3/linux-external-data-drops']
     paths:
-      - 'scripts/patches/gpui-pre*/**'
-      - 'scripts/gpui-pre*/**'
+      - 'scripts/patches/gpui*/**'
+      - 'scripts/gpui-0.3.0/**'
+      - 'scripts/gpui-0.3.0-setup.py'
       - 'scripts/*setup*'
       - 'crates/okilum-shell-platform/src/note_paste*'
       - 'crates/okilum-shell-platform/src/note_paste/**'

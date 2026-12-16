@@ -466,7 +466,7 @@ mod tests {
             !initially_visible,
             "positive control: long conflict needs scrolling"
         );
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: panel.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()

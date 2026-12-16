@@ -28,7 +28,7 @@ actions!(reader_har, [CopyHarDetail]);
 
 /// Cmd/Ctrl+C copies the selected detail row's value (#2888).
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "secondary-c",
         CopyHarDetail,
         Some(DETAIL_CONTEXT),

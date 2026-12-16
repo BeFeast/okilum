@@ -460,26 +460,26 @@ pub fn copy_text_node(text: &str, window: &mut Window, cx: &mut App) {
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("up", TreeUp, Some("ReaderCode > ReaderStructure")),
-        KeyBinding::new("down", TreeDown, Some("ReaderCode > ReaderStructure")),
-        KeyBinding::new("left", TreeLeft, Some("ReaderCode > ReaderStructure")),
-        KeyBinding::new("right", TreeRight, Some("ReaderCode > ReaderStructure")),
-        KeyBinding::new("enter", ShowNodeRaw, Some("ReaderCode > ReaderStructure")),
+        gpui::key_binding("up", TreeUp, Some("ReaderCode > ReaderStructure")),
+        gpui::key_binding("down", TreeDown, Some("ReaderCode > ReaderStructure")),
+        gpui::key_binding("left", TreeLeft, Some("ReaderCode > ReaderStructure")),
+        gpui::key_binding("right", TreeRight, Some("ReaderCode > ReaderStructure")),
+        gpui::key_binding("enter", ShowNodeRaw, Some("ReaderCode > ReaderStructure")),
     ]);
     for context in ["ReaderCode", "ReaderCode > Input"] {
-        let modifier = if cfg!(target_os = "macos") {
-            "ctrl"
+        let [k1, k2, k3, k4] = if cfg!(target_os = "macos") {
+            ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
         } else {
-            "alt"
+            ["alt-1", "alt-2", "alt-3", "alt-4"]
         };
         cx.bind_keys([
-            KeyBinding::new(&format!("{modifier}-1"), ShowTable, Some(context)),
-            KeyBinding::new(&format!("{modifier}-2"), ShowTree, Some(context)),
-            KeyBinding::new(&format!("{modifier}-3"), ShowFormatted, Some(context)),
-            KeyBinding::new(&format!("{modifier}-4"), ShowRaw, Some(context)),
-            KeyBinding::new("ctrl-shift-c", CopyNode, Some(context)),
-            KeyBinding::new("alt-pageup", PreviousPart, Some(context)),
-            KeyBinding::new("alt-pagedown", NextPart, Some(context)),
+            gpui::key_binding(k1, ShowTable, Some(context)),
+            gpui::key_binding(k2, ShowTree, Some(context)),
+            gpui::key_binding(k3, ShowFormatted, Some(context)),
+            gpui::key_binding(k4, ShowRaw, Some(context)),
+            gpui::key_binding("ctrl-shift-c", CopyNode, Some(context)),
+            gpui::key_binding("alt-pageup", PreviousPart, Some(context)),
+            gpui::key_binding("alt-pagedown", NextPart, Some(context)),
         ]);
         let folds = if cfg!(target_os = "macos") {
             ["ctrl-{", "ctrl-{"]
@@ -492,10 +492,10 @@ pub fn bind_keys(cx: &mut App) {
             ["ctrl-shift-]", "ctrl-}"]
         };
         for key in folds {
-            cx.bind_keys([KeyBinding::new(key, FoldAll, Some(context))]);
+            cx.bind_keys([gpui::key_binding(key, FoldAll, Some(context))]);
         }
         for key in unfolds {
-            cx.bind_keys([KeyBinding::new(key, UnfoldAll, Some(context))]);
+            cx.bind_keys([gpui::key_binding(key, UnfoldAll, Some(context))]);
         }
     }
 }

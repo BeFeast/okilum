@@ -1,132 +1,53 @@
---- a/crates/base/src/text/text_view.rs
-+++ b/crates/base/src/text/text_view.rs
-@@ -33,6 +33,9 @@
- pub(crate) type CodeBlockHighlighterFn =
-     dyn Fn(&CodeBlock) -> Vec<(Range<usize>, gpui::HighlightStyle)> + Send + Sync;
- 
-+/// Lazy display-only language resolver. Source and selection remain unchanged.
-+pub type CodeBlockLanguageFn = dyn Fn(&CodeBlock) -> Option<SharedString> + Send + Sync;
-+
- /// Application-wide defaults for TextViews that do not provide explicit
- /// presentation or syntax-highlighting overrides.
- #[derive(Clone, Default)]
-@@ -136,6 +139,7 @@
-     scrollable: bool,
-     max_lines: Option<usize>,
-     code_block_actions: Option<Arc<CodeBlockActionsFn>>,
-+    code_block_language: Option<Arc<CodeBlockLanguageFn>>,
-     code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
-     table_actions: Option<Arc<TableActionsFn>>,
-     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-@@ -181,6 +185,7 @@
-             scrollable: false,
-             max_lines: None,
-             code_block_actions: None,
-+            code_block_language: None,
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-@@ -203,6 +208,7 @@
-             scrollable: false,
-             max_lines: None,
-             code_block_actions: None,
-+            code_block_language: None,
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-@@ -225,6 +231,7 @@
-             scrollable: false,
-             max_lines: None,
-             code_block_actions: None,
-+            code_block_language: None,
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-@@ -294,6 +301,13 @@
-         self
-     }
- 
-+    /// Resolve a display language lazily for visible code blocks. Reuse the
-+    /// same Arc to retain cached results. Source/selection language is unchanged.
-+    pub fn code_block_language(mut self, resolver: Arc<CodeBlockLanguageFn>) -> Self {
-+        self.code_block_language = Some(resolver);
-+        self
-+    }
-+
-     /// Set custom block actions for code blocks.
-     ///
-     /// The closure receives the [`CodeBlock`],
-@@ -580,6 +594,7 @@
- 
-         state.update(cx, |state, cx| {
-             state.code_block_actions = self.code_block_actions.clone();
-+            state.code_block_language = self.code_block_language.clone();
-             state.code_block_highlighter = code_block_highlighter.clone();
-             state.table_actions = self.table_actions.clone();
-             state.link_click_handler = self.link_click_handler.clone();
---- a/crates/base/src/text/state.rs
-+++ b/crates/base/src/text/state.rs
-@@ -17,8 +17,8 @@
-     async_util::{Receiver, Sender, unbounded},
-     input::{self, SelectAll},
-     text::{
--        CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, MarkdownExtensions,
--        TableActionsFn, TextViewStyle,
-+        CodeBlockActionsFn, CodeBlockHighlighterFn, CodeBlockLanguageFn, LinkClickHandlerFn,
-+        MarkdownExtensions, TableActionsFn, TextViewStyle,
-         document::ParsedDocument,
-         format,
-         node::{self, NodeContext},
-@@ -107,6 +107,7 @@
-     /// Whether the last painted frame clipped content due to `max_lines`.
-     pub(super) clamped: bool,
-     pub(super) text_view_style: TextViewStyle,
-+    pub(super) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
-     pub(super) code_block_actions: Option<std::sync::Arc<CodeBlockActionsFn>>,
-     pub(super) code_block_highlighter: Option<std::sync::Arc<CodeBlockHighlighterFn>>,
-     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
-@@ -227,6 +228,7 @@
-             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
-             text_view_style: TextViewStyle::default(),
-             code_block_actions: None,
-+            code_block_language: None,
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-@@ -911,6 +913,7 @@
-         let mut node_cx = self.parsed_content.node_cx.clone();
- 
-         node_cx.code_block_actions = self.code_block_actions.clone();
-+        node_cx.code_block_language = self.code_block_language.clone();
-         node_cx.code_block_highlighter = self.code_block_highlighter.clone();
-         node_cx.table_actions = self.table_actions.clone();
-         node_cx.link_click_handler = self.link_click_handler.clone();
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 3a08562a..56be8324 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -1968,11 +1968,17 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
+         },
+         Node::Code(raw) => {
+             let copy_code = exact_code_content(source, &raw);
++            let fenced = raw
++                .position
++                .as_ref()
++                .and_then(|p| source.get(p.start.offset..p.end.offset))
++                .is_some_and(|s| s.starts_with("```") || s.starts_with("~~~"));
+             let span = new_span(raw.position, cx);
+             let segments = code_source_segments(source, &raw.value, span, cx.offset);
+             BlockNode::CodeBlock(
+                 CodeBlock::new(raw.value.into(), raw.lang.map(Into::into), span)
+                     .with_copy_code(copy_code.into())
++                    .with_fenced(fenced)
+                     .with_meta(raw.meta.map(Into::into))
+                     .source_segments(segments),
+             )
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index f9423b5e..2a7ff7dc 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -14,11 +14,11 @@
+@@ -17,10 +17,11 @@ use gpui::{
  use markdown::mdast;
  
  use crate::{
--    StyledExt, h_flex,
-+    ElementExt as _, StyledExt, h_flex,
+-    GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex,
++    ElementExt as _, GlobalState, ScrollableMask, Scrollbar, StyledExt, h_flex,
      scrollable_mask::horizontal_scroll_area,
      text::{
--        CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, MarkdownExtensions,
--        MarkdownNode, TableActionsFn,
-+        CodeBlockActionsFn, CodeBlockHighlighterFn, CodeBlockLanguageFn, LinkClickHandlerFn,
-+        MarkdownExtensions, MarkdownNode, TableActionsFn,
-         document::NodeRenderOptions,
-         inline::{Inline, InlineHighlight, InlineState, combine_highlights, text_runs},
-         inline_flow::{InlineFlow, InlineFlowItem},
-@@ -1157,13 +1157,28 @@
+-        CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
++        CodeBlockActionsFn, CodeBlockHighlighterFn, CodeBlockLanguageFn, Link, LinkClickHandlerFn,
++        LinkFn,
+         MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandlerFn,
+         document::{NodeRenderOptions, PrevBlock, flow_position},
+         hit_test::PaintedImage,
+@@ -2670,6 +2671,8 @@ impl Paragraph {
  #[derive(Debug, Clone)]
  pub struct CodeBlock {
      copy_code: Option<SharedString>,
 +    fenced: bool,
 +    language_cache: Arc<Mutex<Option<CachedCodeLanguage>>>,
      lang: Option<SharedString>,
+     meta: Option<SharedString>,
      state: Arc<Mutex<InlineState>>,
-     highlight_cache: Arc<Mutex<Option<CachedCodeBlockHighlights>>>,
+@@ -2680,7 +2683,21 @@ pub struct CodeBlock {
      pub span: Option<Span>,
  }
  
@@ -134,6 +55,7 @@
 +    resolver: Arc<CodeBlockLanguageFn>,
 +    language: Option<SharedString>,
 +}
++
 +impl std::fmt::Debug for CachedCodeLanguage {
 +    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 +        f.debug_tuple("CachedCodeLanguage")
@@ -147,7 +69,7 @@
      highlighter: Arc<CodeBlockHighlighterFn>,
      styles: Vec<(Range<usize>, HighlightStyle)>,
  }
-@@ -1182,10 +1197,19 @@
+@@ -2700,10 +2717,20 @@ impl PartialEq for CodeBlock {
              && self.code() == other.code()
              && self.span == other.span
              && self.copy_code == other.copy_code
@@ -159,6 +81,7 @@
 +    pub fn is_fenced(&self) -> bool {
 +        self.fenced
 +    }
++
 +    pub(crate) fn with_fenced(mut self, fenced: bool) -> Self {
 +        self.fenced = fenced;
 +        self
@@ -167,16 +90,16 @@
      /// Get the language of the code block.
      pub fn lang(&self) -> Option<SharedString> {
          self.lang.clone()
-@@ -1235,6 +1259,8 @@
-             state,
-             highlight_cache: Arc::new(Mutex::new(None)),
+@@ -2770,6 +2797,8 @@ impl CodeBlock {
+ 
+         Self {
              copy_code: None,
 +            fenced: false,
 +            language_cache: Arc::new(Mutex::new(None)),
-             span: span.map(|s| s.into()),
-         }
-     }
-@@ -1246,6 +1272,7 @@
+             lang,
+             meta: None,
+             state,
+@@ -2818,6 +2847,7 @@ impl CodeBlock {
          if let Ok(cache) = self.highlight_cache.lock()
              && let Some(cache) = cache.as_ref()
              && Arc::ptr_eq(&cache.highlighter, highlighter)
@@ -184,18 +107,18 @@
          {
              return cache.styles.clone();
          }
-@@ -1258,6 +1285,7 @@
+@@ -2829,6 +2859,7 @@ impl CodeBlock {
+             .collect::<Vec<_>>();
          if let Ok(mut cache) = self.highlight_cache.lock() {
              *cache = Some(CachedCodeBlockHighlights {
-                 highlighter: highlighter.clone(),
 +                language: self.lang.clone(),
+                 highlighter: highlighter.clone(),
                  styles: styles.clone(),
              });
-         }
-@@ -1322,6 +1350,20 @@
-         cx: &mut App,
+@@ -2895,11 +2926,25 @@ impl CodeBlock {
      ) -> AnyElement {
          let style = &node_cx.style;
+         let leaf_key = self.span.map(|span| TextLeafKey::block(span.start));
 +        let resolver = node_cx
 +            .code_block_language
 +            .clone()
@@ -209,106 +132,260 @@
 +                    .and_then(|c| c.language.clone())
 +            });
 +        }
-+        let block = self.clone();
- 
-         div()
-             .w_full()
-@@ -1334,6 +1376,32 @@
-                     .w_full()
-                     .min_w_0()
-                     .p_3()
-+                    // Reserve header space before lazy inference: no layout jump.
-+                    .when(resolver.is_some(), |el| el.pt(px(36.)))
-+                    .on_prepaint(move |bounds, window, cx| {
-+                        let Some(resolver) = &resolver else {
-+                            return;
-+                        };
-+                        let visible = bounds.intersect(&window.content_mask().bounds);
-+                        if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
-+                            return;
-+                        }
-+                        let cached = block.language_cache.lock().is_ok_and(|cache| {
-+                            cache
-+                                .as_ref()
-+                                .is_some_and(|c| Arc::ptr_eq(&c.resolver, resolver))
++        let block_for_prepaint = self.clone();
+         // The language sits quietly in the top-right corner, where custom
+         // actions go instead when the caller provides them; the top padding
+         // keeps the first line clear of it. Like the actions, it stays out of
+         // the scrolled content so it holds its corner.
+-        let lang_label = self
++        let lang_label = display
+             .lang()
+             .filter(|lang| !lang.is_empty() && node_cx.code_block_actions.is_none())
+             .map(|lang| {
+@@ -2925,6 +2970,32 @@ impl CodeBlock {
+                 px(14.)
+             })
+             .pb(px(14.))
++            // Reserve header space before lazy inference: no layout jump.
++            .when(resolver.is_some(), |el| el.pt(px(36.)))
++            .on_prepaint(move |bounds, window, cx| {
++                let Some(resolver) = &resolver else {
++                    return;
++                };
++                let visible = bounds.intersect(&window.content_mask().bounds);
++                if visible.size.width <= px(0.) || visible.size.height <= px(0.) {
++                    return;
++                }
++                let cached = block_for_prepaint.language_cache.lock().is_ok_and(|cache| {
++                    cache
++                        .as_ref()
++                        .is_some_and(|c| Arc::ptr_eq(&c.resolver, resolver))
++                });
++                if !cached {
++                    let language = resolver(&block_for_prepaint);
++                    if let Ok(mut cache) = block_for_prepaint.language_cache.lock() {
++                        *cache = Some(CachedCodeLanguage {
++                            resolver: resolver.clone(),
++                            language,
 +                        });
-+                        if !cached {
-+                            let language = resolver(&block);
-+                            if let Ok(mut cache) = block.language_cache.lock() {
-+                                *cache = Some(CachedCodeLanguage {
-+                                    resolver: resolver.clone(),
-+                                    language,
-+                                });
-+                            }
-+                            window.defer(cx, |window, _| window.refresh());
-+                        }
-+                    })
-                     .bg(style.code_background())
-                     .font_family(cx.theme().tokens.typography.mono.clone())
-                     .text_size(cx.theme().tokens.typography.mono_md.size)
-@@ -1349,7 +1417,7 @@
-                                 node_cx
-                                     .code_block_highlighter
-                                     .as_ref()
--                                    .map(|highlighter| self.highlighted_styles(highlighter))
-+                                    .map(|highlighter| display.highlighted_styles(highlighter))
-                                     .unwrap_or_default()
-                                     .into_iter()
-                                     .map(|(range, style)| (range, InlineHighlight::from(style)))
-@@ -1367,7 +1435,7 @@
-                                 .top_2()
-                                 .right_2()
-                                 .rounded(cx.theme().tokens.radius.md)
--                                .child(actions(&self, window, cx)),
-+                                .child(actions(&display, window, cx)),
-                         )
-                     }),
-             )
-@@ -1480,6 +1548,7 @@
-     pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
-     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
-     pub(crate) style: TextViewStyle,
++                    }
++                    window.defer(cx, |window, _| window.refresh());
++                }
++            })
+             .bg(style.code_background())
+             .border_1()
+             .border_color(style.border())
+@@ -2941,7 +3012,7 @@ impl CodeBlock {
+                         node_cx
+                             .code_block_highlighter
+                             .as_ref()
+-                            .map(|highlighter| self.highlighted_styles(highlighter))
++                            .map(|highlighter| display.highlighted_styles(highlighter))
+                             .unwrap_or_default()
+                             .into_iter()
+                             .map(|(range, style)| (range, InlineHighlight::from(style)))
+@@ -2964,7 +3035,7 @@ impl CodeBlock {
+                 .top_2()
+                 .right_2()
+                 .rounded(cx.theme().tokens.radius.md)
+-                .child(actions(&self, window, cx))
++                .child(actions(&display, window, cx))
+         });
+         // The id scopes the caller's action ids per code block, so plain ids
+         // like `"copy"` don't collide across blocks.
+@@ -3134,6 +3205,7 @@ pub(crate) struct NodeContext {
+     /// The footnotes of the Markdown document being parsed; empty otherwise.
+     pub(crate) footnotes: super::format::markdown::Footnotes,
+     pub(crate) style: Arc<TextViewStyle>,
 +    pub(crate) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
      pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
      pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
      pub(crate) table_actions: Option<Arc<TableActionsFn>>,
-@@ -2550,7 +2619,8 @@
-                                     if now != measured {
--                                        window.on_next_frame(move |window, cx| {
-+                                        // The owning view renders the table again; a full
-+                                        // refresh would also redraw every cached view (#1290).
-+                                        window.on_next_frame(move |_, cx| {
-                                             cx.notify(owner);
--                                            window.refresh();
-                                         });
-                                     }
-                                 },
---- a/crates/base/src/text/format/markdown.rs
-+++ b/crates/base/src/text/format/markdown.rs
-@@ -480,13 +480,19 @@
-         },
-         Node::Code(raw) => {
-             let copy_code = exact_code_content(source, &raw);
-+            let fenced = raw
-+                .position
-+                .as_ref()
-+                .and_then(|p| source.get(p.start.offset..p.end.offset))
-+                .is_some_and(|s| s.starts_with("```") || s.starts_with("~~~"));
-             BlockNode::CodeBlock(
-                 CodeBlock::new(
-                     raw.value.into(),
-                     raw.lang.map(|s| s.into()),
-                     new_span(raw.position, cx),
-                 )
--                .with_copy_code(copy_code.into()),
-+                .with_copy_code(copy_code.into())
-+                .with_fenced(fenced),
-             )
+@@ -4884,9 +4956,10 @@ impl BlockNode {
+                             // Paint cannot invalidate itself; ask for the frame
+                             // after this one.
+                             if now != measured {
+-                                window.on_next_frame(move |window, cx| {
++                                // The owning view renders the table again; a full
++                                // refresh would also redraw every cached view (#1290).
++                                window.on_next_frame(move |_, cx| {
+                                     cx.notify(owner);
+-                                    window.refresh();
+                                 });
+                             }
+                         },
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 18934a55..a908b90f 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -23,7 +23,8 @@ use crate::{
+     async_util::{Receiver, Sender, unbounded},
+     input::{self, SelectAll, a11y_text::A11yTextRuns},
+     text::{
+-        CodeBlockActionsFn, CodeBlockHighlighterFn, LinkClickHandlerFn, LinkFn, MarkdownExtensions,
++        CodeBlockActionsFn, CodeBlockHighlighterFn, CodeBlockLanguageFn, LinkClickHandlerFn,
++        LinkFn, MarkdownExtensions,
+         RangeHighlight, RangeHighlightError, RenderedText, SourceHit, TableActionsFn,
+         TaskToggleHandlerFn, TextViewStyle,
+         document::ParsedDocument,
+@@ -141,6 +142,7 @@ pub struct TextViewState {
+     /// Whether the last painted frame clipped content due to `max_lines`.
+     pub(super) clamped: bool,
+     pub(super) text_view_style: Arc<TextViewStyle>,
++    pub(super) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
+     pub(super) code_block_actions: Option<std::sync::Arc<CodeBlockActionsFn>>,
+     pub(super) code_block_highlighter: Option<std::sync::Arc<CodeBlockHighlighterFn>>,
+     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
+@@ -282,6 +284,7 @@ impl TextViewState {
+             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
+             text_view_style: Arc::default(),
+             code_block_actions: None,
++            code_block_language: None,
+             code_block_highlighter: None,
+             table_actions: None,
+             link_click_handler: None,
+@@ -1661,6 +1664,7 @@ impl Render for TextViewState {
+             footnotes: Default::default(),
+             style: self.text_view_style.clone(),
+             code_block_actions: self.code_block_actions.clone(),
++            code_block_language: self.code_block_language.clone(),
+             code_block_highlighter: self.code_block_highlighter.clone(),
+             table_actions: self.table_actions.clone(),
+             link_click_handler: self.link_click_handler.clone(),
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index fc007bb3..f0c78b20 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -27,6 +27,9 @@ pub(crate) type CodeBlockActionsFn =
+ pub(crate) type CodeBlockHighlighterFn =
+     dyn Fn(&CodeBlock) -> Vec<(Range<usize>, gpui::HighlightStyle)> + Send + Sync;
+ 
++/// Lazy display-only language resolver. Source and selection remain unchanged.
++pub type CodeBlockLanguageFn = dyn Fn(&CodeBlock) -> Option<SharedString> + Send + Sync;
++
+ /// Application-wide defaults for TextViews that do not provide explicit
+ /// presentation or syntax-highlighting overrides.
+ #[derive(Clone, Default)]
+@@ -306,6 +309,7 @@ pub struct TextView {
+     scrollable: bool,
+     max_lines: Option<usize>,
+     code_block_actions: Option<Arc<CodeBlockActionsFn>>,
++    code_block_language: Option<Arc<CodeBlockLanguageFn>>,
+     code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
+     table_actions: Option<Arc<TableActionsFn>>,
+     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+@@ -361,6 +365,7 @@ impl TextView {
+             scrollable: false,
+             max_lines: None,
+             code_block_actions: None,
++            code_block_language: None,
+             code_block_highlighter: None,
+             table_actions: None,
+             link_click_handler: None,
+@@ -393,6 +398,7 @@ impl TextView {
+             scrollable: false,
+             max_lines: None,
+             code_block_actions: None,
++            code_block_language: None,
+             code_block_highlighter: None,
+             table_actions: None,
+             link_click_handler: None,
+@@ -425,6 +431,7 @@ impl TextView {
+             scrollable: false,
+             max_lines: None,
+             code_block_actions: None,
++            code_block_language: None,
+             code_block_highlighter: None,
+             table_actions: None,
+             link_click_handler: None,
+@@ -598,6 +605,13 @@ impl TextView {
+         self
+     }
+ 
++    /// Resolve a display language lazily for visible code blocks. Reuse the
++    /// same Arc to retain cached results. Source/selection language is unchanged.
++    pub fn code_block_language(mut self, resolver: Arc<CodeBlockLanguageFn>) -> Self {
++        self.code_block_language = Some(resolver);
++        self
++    }
++
+     /// Set custom actions to be rendered below each Markdown table.
+     ///
+     /// The closure receives the [`TableData`],
+@@ -1031,6 +1045,7 @@ impl Element for TextView {
+                 state.preserve_selection_for_reflow();
+             }
+             state.code_block_actions = self.code_block_actions.clone();
++            state.code_block_language = self.code_block_language.clone();
+             state.code_block_highlighter = code_block_highlighter;
+             state.table_actions = self.table_actions.clone();
+             state.link_click_handler = self.link_click_handler.clone();
+@@ -1495,6 +1510,60 @@ mod tests {
          }
-         Node::Heading(val) => {
+     }
+ 
++    #[gpui::test]
++    fn code_block_language_resolves_lazily_without_mutating_source(cx: &mut TestAppContext) {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++
++        struct CodeLangRoot {
++            state: Entity<TextViewState>,
++            resolver: Arc<super::CodeBlockLanguageFn>,
++            seen: Arc<std::sync::Mutex<Vec<(bool, Option<SharedString>)>>>,
++        }
++
++        impl Render for CodeLangRoot {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                let seen = self.seen.clone();
++                div().w(px(400.)).h(px(200.)).child(
++                    TextView::new(&self.state)
++                        .code_block_language(self.resolver.clone())
++                        .code_block_actions(move |block, _, _| {
++                            seen.lock()
++                                .unwrap()
++                                .push((block.is_fenced(), block.lang()));
++                            div().child("Copy")
++                        }),
++                )
++            }
++        }
++
++        cx.update(crate::init);
++        let calls = Arc::new(AtomicUsize::new(0));
++        let calls_for_resolver = calls.clone();
++        let resolver: Arc<super::CodeBlockLanguageFn> = Arc::new(move |block| {
++            calls_for_resolver.fetch_add(1, Ordering::SeqCst);
++            block.is_fenced().then(|| SharedString::from("rust"))
++        });
++        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
++        let (root, cx) = cx.add_window_view(|_, cx| CodeLangRoot {
++            state: cx.new(|cx| TextViewState::markdown("```\nfn main() {}\n```\n", cx)),
++            resolver,
++            seen: seen.clone(),
++        });
++        let cx: &mut VisualTestContext = cx;
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        cx.run_until_parked();
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++        assert_eq!(
++            seen.lock().unwrap().last().cloned(),
++            Some((true, Some(SharedString::from("rust"))))
++        );
++        root.read_with(cx, |root, cx| {
++            assert_eq!(root.state.read(cx).source().as_str(), "```\nfn main() {}\n```\n");
++        });
++    }
++
+     #[gpui::test]
+     fn inline_plugin_reuses_render_and_preserves_native_child_events(cx: &mut TestAppContext) {
+         use std::sync::Mutex;
+diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
+index 9f7fceda..7ec1fb8d 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -81,6 +81,14 @@
+@@ -151,6 +151,14 @@ impl TextView {
          self.inner = self.inner.max_lines(value);
          self
      }

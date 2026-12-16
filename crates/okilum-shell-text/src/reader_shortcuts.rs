@@ -65,10 +65,15 @@ pub fn display_keys<'a>(
 ) -> Vec<String> {
     let mut keys = Vec::new();
     for binding in bindings {
+        let gpui_os = match os {
+            Os::Mac => gpui::OperatingSystem::Mac,
+            Os::Linux => gpui::OperatingSystem::Linux,
+            Os::Windows => gpui::OperatingSystem::Windows,
+        };
         let text = binding
             .keystrokes()
             .iter()
-            .map(|key| os.shortcut(&key.unparse()))
+            .map(|key| os.shortcut(&key.unparse(gpui_os)))
             .collect::<Vec<_>>()
             .join(" ");
         if !keys.contains(&text) {
@@ -116,7 +121,7 @@ pub fn shortcut_caps(action: &dyn Action, cx: &App) -> Option<Vec<String>> {
             binding
                 .keystrokes()
                 .iter()
-                .map(|key| key.unparse())
+                .map(|key| key.unparse(okilum_shell_editor::editor_ext::host_os()))
                 .collect::<Vec<_>>()
         })
         .find(|keys| {
@@ -188,7 +193,9 @@ pub fn content_shortcuts(action: &dyn Action, editing: bool, cx: &App) -> String
         let key = binding
             .keystrokes()
             .iter()
-            .map(|key| Os::CURRENT.shortcut(&key.unparse()))
+            .map(|key| {
+                Os::CURRENT.shortcut(&key.unparse(okilum_shell_editor::editor_ext::host_os()))
+            })
             .collect::<Vec<_>>()
             .join(" ");
         if !shown.contains(&key) {
@@ -341,12 +348,12 @@ mod tests {
     fn macos_hides_ctrl_aliases_of_cmd_shortcuts() {
         // Parsed on any host: `cmd` is the platform modifier everywhere.
         let keymap = gpui::Keymap::new(vec![
-            KeyBinding::new("ctrl-shift-.", ToggleHiddenFiles, None),
-            KeyBinding::new("cmd->", ToggleHiddenFiles, None),
-            KeyBinding::new("cmd-k", QuickOpen, None),
-            KeyBinding::new("ctrl-k", QuickOpen, None),
-            KeyBinding::new("ctrl-down", ListNext, None),
-            KeyBinding::new("j", ListNext, None),
+            gpui::key_binding("ctrl-shift-.", ToggleHiddenFiles, None),
+            gpui::key_binding("cmd->", ToggleHiddenFiles, None),
+            gpui::key_binding("cmd-k", QuickOpen, None),
+            gpui::key_binding("ctrl-k", QuickOpen, None),
+            gpui::key_binding("ctrl-down", ListNext, None),
+            gpui::key_binding("j", ListNext, None),
         ]);
         let name = |action: &dyn Action| action.name();
         let mac = |action| keys_for(&keymap, name(action), Os::Mac);

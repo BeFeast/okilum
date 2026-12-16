@@ -183,69 +183,73 @@ pub fn note_width_label(cx: &App) -> &'static str {
 pub fn bind_code_format_keys(cx: &mut App) {
     for context in ["ReaderFileEdit", "ReaderFileEdit > Input"] {
         cx.bind_keys([
-            KeyBinding::new(FORMAT_CODE_KEY, FormatCode, Some(context)),
-            KeyBinding::new(VALIDATE_CODE_KEY, ValidateCode, Some(context)),
-            KeyBinding::new(REPAIR_CODE_KEY, RepairCode, Some(context)),
+            gpui::key_binding(FORMAT_CODE_KEY, FormatCode, Some(context)),
+            gpui::key_binding(VALIDATE_CODE_KEY, ValidateCode, Some(context)),
+            gpui::key_binding(REPAIR_CODE_KEY, RepairCode, Some(context)),
         ]);
     }
     for context in ["ReaderCode", "ReaderCode > Input"] {
-        cx.bind_keys([KeyBinding::new(REPAIR_CODE_KEY, RepairCode, Some(context))]);
+        cx.bind_keys([gpui::key_binding(
+            REPAIR_CODE_KEY,
+            RepairCode,
+            Some(context),
+        )]);
     }
 }
 
 pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(NOTE_WIDTH_KEY, ToggleNoteWidth, Some(READER_CONTEXT)),
-        KeyBinding::new(NOTE_WIDTH_KEY, ToggleNoteWidth, Some("Reader > Input")),
-        KeyBinding::new(FOCUS_MODE_KEY, ToggleFocusMode, Some(READER_CONTEXT)),
-        KeyBinding::new(FOCUS_MODE_KEY, ToggleFocusMode, Some("Reader > Input")),
-        KeyBinding::new(
+        gpui::key_binding(NOTE_WIDTH_KEY, ToggleNoteWidth, Some(READER_CONTEXT)),
+        gpui::key_binding(NOTE_WIDTH_KEY, ToggleNoteWidth, Some("Reader > Input")),
+        gpui::key_binding(FOCUS_MODE_KEY, ToggleFocusMode, Some(READER_CONTEXT)),
+        gpui::key_binding(FOCUS_MODE_KEY, ToggleFocusMode, Some("Reader > Input")),
+        gpui::key_binding(
             TYPEWRITER_MODE_KEY,
             ToggleTypewriterMode,
             Some(READER_CONTEXT),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             TYPEWRITER_MODE_KEY,
             ToggleTypewriterMode,
             Some("Reader > Input"),
         ),
     ]);
     cx.bind_keys([
-        KeyBinding::new(TOGGLE_PROJECT_KEY, ToggleProject, Some(READER_CONTEXT)),
-        KeyBinding::new(REVEAL_FILE_KEY, RevealFile, Some(READER_CONTEXT)),
+        gpui::key_binding(TOGGLE_PROJECT_KEY, ToggleProject, Some(READER_CONTEXT)),
+        gpui::key_binding(REVEAL_FILE_KEY, RevealFile, Some(READER_CONTEXT)),
         open_in_editor,
-        KeyBinding::new("alt-cmd-c", CopyVaultPath, Some(READER_CONTEXT)),
+        gpui::key_binding("alt-cmd-c", CopyVaultPath, Some(READER_CONTEXT)),
         // Quick Look is a macOS service; elsewhere Space would only report that.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("space", QuickLookFile, Some("ReaderFile && !Input")),
+        gpui::key_binding("space", QuickLookFile, Some("ReaderFile && !Input")),
     ]);
     // ⌘/Ctrl + and − arrive as `=`/`+` and `-` depending on layout and shift.
     let pdf = Some("ReaderPdf");
     cx.bind_keys([
-        KeyBinding::new("secondary-=", PdfZoomIn, pdf),
-        KeyBinding::new("secondary-+", PdfZoomIn, pdf),
-        KeyBinding::new("secondary-shift-=", PdfZoomIn, pdf),
-        KeyBinding::new("secondary--", PdfZoomOut, pdf),
-        KeyBinding::new("secondary-0", PdfZoomFit, pdf),
+        gpui::key_binding("secondary-=", PdfZoomIn, pdf),
+        gpui::key_binding("secondary-+", PdfZoomIn, pdf),
+        gpui::key_binding("secondary-shift-=", PdfZoomIn, pdf),
+        gpui::key_binding("secondary--", PdfZoomOut, pdf),
+        gpui::key_binding("secondary-0", PdfZoomFit, pdf),
     ]);
 
     cx.bind_keys([
-        KeyBinding::new(
+        gpui::key_binding(
             "down",
             ReaderScrollDown,
             Some("Reader > TextView && !Input && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             "up",
             ReaderScrollUp,
             Some("Reader > TextView && !Input && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             "pagedown",
             ReaderPageDown,
             Some("Reader > TextView && !Input && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             "pageup",
             ReaderPageUp,
             Some("Reader > TextView && !Input && !ReaderTree"),
@@ -253,10 +257,10 @@ pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
     ]);
 
     cx.bind_keys([
-        KeyBinding::new("down", HistoryVersionNext, Some("ReaderHistory")),
-        KeyBinding::new("up", HistoryVersionPrevious, Some("ReaderHistory")),
-        KeyBinding::new("down", HistoryVersionNext, Some("ReaderHistory > Input")),
-        KeyBinding::new("up", HistoryVersionPrevious, Some("ReaderHistory > Input")),
+        gpui::key_binding("down", HistoryVersionNext, Some("ReaderHistory")),
+        gpui::key_binding("up", HistoryVersionPrevious, Some("ReaderHistory")),
+        gpui::key_binding("down", HistoryVersionNext, Some("ReaderHistory > Input")),
+        gpui::key_binding("up", HistoryVersionPrevious, Some("ReaderHistory > Input")),
     ]);
 }
 
@@ -278,72 +282,72 @@ pub fn bind_reader_main_keys(
     // comes later: GPUI ranks later bindings higher, and menus, tooltips and
     // the shortcut sheet (#647) all show the highest-ranked key.
     let mut bindings = vec![
-        KeyBinding::new("ctrl-shift-f", FullTextSearch, ctx),
-        KeyBinding::new("ctrl-shift-f", FullTextSearch, Some("Reader > Input")),
+        gpui::key_binding("ctrl-shift-f", FullTextSearch, ctx),
+        gpui::key_binding("ctrl-shift-f", FullTextSearch, Some("Reader > Input")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-f", FullTextSearch, ctx),
+        gpui::key_binding("cmd-shift-f", FullTextSearch, ctx),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-f", FullTextSearch, Some("Reader > Input")),
-        KeyBinding::new("ctrl-tab", RecentOlder, ctx),
-        KeyBinding::new("ctrl-shift-tab", RecentNewer, ctx),
-        KeyBinding::new("ctrl-tab", RecentOlder, Some("Reader > Input")),
-        KeyBinding::new("ctrl-shift-tab", RecentNewer, Some("Reader > Input")),
-        KeyBinding::new("secondary-/", ToggleShortcutSheet, ctx),
-        KeyBinding::new("secondary-/", ToggleShortcutSheet, Some("Reader > Input")),
-        KeyBinding::new("escape", Dismiss, Some("Reader > ShortcutSheet > Input")),
-        KeyBinding::new("down", PaletteNext, Some("Reader > QuickOpen > Input")),
-        KeyBinding::new("up", PalettePrevious, Some("Reader > QuickOpen > Input")),
-        KeyBinding::new("escape", Dismiss, Some("Reader > QuickOpen > Input")),
-        KeyBinding::new("escape", Dismiss, Some("ViewerFind > Input")),
-        KeyBinding::new("escape", Dismiss, Some("InlineCreate > Input")),
-        KeyBinding::new("escape", Dismiss, Some("LogSaving > Input")),
+        gpui::key_binding("cmd-shift-f", FullTextSearch, Some("Reader > Input")),
+        gpui::key_binding("ctrl-tab", RecentOlder, ctx),
+        gpui::key_binding("ctrl-shift-tab", RecentNewer, ctx),
+        gpui::key_binding("ctrl-tab", RecentOlder, Some("Reader > Input")),
+        gpui::key_binding("ctrl-shift-tab", RecentNewer, Some("Reader > Input")),
+        gpui::key_binding("secondary-/", ToggleShortcutSheet, ctx),
+        gpui::key_binding("secondary-/", ToggleShortcutSheet, Some("Reader > Input")),
+        gpui::key_binding("escape", Dismiss, Some("Reader > ShortcutSheet > Input")),
+        gpui::key_binding("down", PaletteNext, Some("Reader > QuickOpen > Input")),
+        gpui::key_binding("up", PalettePrevious, Some("Reader > QuickOpen > Input")),
+        gpui::key_binding("escape", Dismiss, Some("Reader > QuickOpen > Input")),
+        gpui::key_binding("escape", Dismiss, Some("ViewerFind > Input")),
+        gpui::key_binding("escape", Dismiss, Some("InlineCreate > Input")),
+        gpui::key_binding("escape", Dismiss, Some("LogSaving > Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("escape", Dismiss, Some("InlineRename > Input")),
+        gpui::key_binding("escape", Dismiss, Some("InlineRename > Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("f2", RenameTreeNote, Some("ReaderTree && !Input")),
+        gpui::key_binding("f2", RenameTreeNote, Some("ReaderTree && !Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("f2", RenameNote, Some("Reader && !ReaderTree && !Input")),
+        gpui::key_binding("f2", RenameNote, Some("Reader && !ReaderTree && !Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("f2", RenameNote, Some("ReaderSource > Input")),
+        gpui::key_binding("f2", RenameNote, Some("ReaderSource > Input")),
         // #1642: F2 next to a rendered Live Preview block opens its source;
         // elsewhere it falls through to Rename above. Bound later, tried first.
         open_rendered_block,
-        KeyBinding::new("secondary-n", NewNote, ctx),
+        gpui::key_binding("secondary-n", NewNote, ctx),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("secondary-backspace", DeleteNote, Some("Reader && !Input")),
+        gpui::key_binding("secondary-backspace", DeleteNote, Some("Reader && !Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("secondary-z", UndoTrash, Some("Reader && !Input")),
+        gpui::key_binding("secondary-z", UndoTrash, Some("Reader && !Input")),
         // Redo uses each platform's own Redo key, as the note editor does.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-shift-z", RedoTrash, Some("Reader && !Input")),
+        gpui::key_binding("cmd-shift-z", RedoTrash, Some("Reader && !Input")),
         #[cfg(any(target_os = "linux", windows))]
-        KeyBinding::new("ctrl-y", RedoTrash, Some("Reader && !Input")),
+        gpui::key_binding("ctrl-y", RedoTrash, Some("Reader && !Input")),
         #[cfg(any(target_os = "linux", windows))]
-        KeyBinding::new("ctrl-shift-z", RedoTrash, Some("Reader && !Input")),
-        KeyBinding::new("secondary-w", CloseNote, ctx),
-        KeyBinding::new("secondary-w", CloseNote, Some("Reader > Input")),
-        KeyBinding::new("secondary-[", HistoryBack, ctx),
-        KeyBinding::new("secondary-]", HistoryForward, ctx),
-        KeyBinding::new("secondary-e", ToggleSource, ctx),
-        KeyBinding::new("secondary-s", SaveSource, ctx),
-        KeyBinding::new("secondary-e", ToggleSource, Some("Reader > Input")),
+        gpui::key_binding("ctrl-shift-z", RedoTrash, Some("Reader && !Input")),
+        gpui::key_binding("secondary-w", CloseNote, ctx),
+        gpui::key_binding("secondary-w", CloseNote, Some("Reader > Input")),
+        gpui::key_binding("secondary-[", HistoryBack, ctx),
+        gpui::key_binding("secondary-]", HistoryForward, ctx),
+        gpui::key_binding("secondary-e", ToggleSource, ctx),
+        gpui::key_binding("secondary-s", SaveSource, ctx),
+        gpui::key_binding("secondary-e", ToggleSource, Some("Reader > Input")),
         // #916: straight to Live Preview from Reader, Edit or Source.
-        KeyBinding::new(LIVE_PREVIEW_KEY, OpenLivePreview, ctx),
-        KeyBinding::new(LIVE_PREVIEW_KEY, OpenLivePreview, Some("Reader > Input")),
+        gpui::key_binding(LIVE_PREVIEW_KEY, OpenLivePreview, ctx),
+        gpui::key_binding(LIVE_PREVIEW_KEY, OpenLivePreview, Some("Reader > Input")),
         // Obsidian's «Toggle checkbox status» key (#1051).
-        KeyBinding::new("secondary-l", ToggleTask, Some("Reader > Input")),
+        gpui::key_binding("secondary-l", ToggleTask, Some("Reader > Input")),
     ];
     bindings.extend(editor_source_bindings);
-    bindings.push(KeyBinding::new(
+    bindings.push(gpui::key_binding(
         "secondary-s",
         SaveSource,
         Some("Reader > Input"),
     ));
     #[cfg(not(target_os = "macos"))]
     {
-        bindings.push(KeyBinding::new("ctrl-f", FindInNote, ctx));
+        bindings.push(gpui::key_binding("ctrl-f", FindInNote, ctx));
         // Reader commands outrank toolkit editing aliases only inside Reader inputs.
-        bindings.push(KeyBinding::new(
+        bindings.push(gpui::key_binding(
             "ctrl-f",
             FindInNote,
             Some("Reader > Input"),
@@ -353,89 +357,97 @@ pub fn bind_reader_main_keys(
     #[cfg(target_os = "macos")]
     let _ = code_find_non_macos;
     bindings.extend([
-        KeyBinding::new("ctrl-k", QuickOpen, Some("Reader > Input")),
-        KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels > Input")),
-        KeyBinding::new("escape", DismissManagerModel, Some("ManagerModels")),
-        KeyBinding::new("escape", Dismiss, ctx),
-        KeyBinding::new("ctrl-k", QuickOpen, ctx),
+        gpui::key_binding("ctrl-k", QuickOpen, Some("Reader > Input")),
+        gpui::key_binding("escape", DismissManagerModel, Some("ManagerModels > Input")),
+        gpui::key_binding("escape", DismissManagerModel, Some("ManagerModels")),
+        gpui::key_binding("escape", Dismiss, ctx),
+        gpui::key_binding("ctrl-k", QuickOpen, ctx),
     ]);
     #[cfg(target_os = "macos")]
     {
-        bindings.push(KeyBinding::new("cmd-f", FindInNote, ctx));
-        bindings.push(KeyBinding::new("cmd-f", FindInNote, Some("Reader > Input")));
+        bindings.push(gpui::key_binding("cmd-f", FindInNote, ctx));
+        bindings.push(gpui::key_binding(
+            "cmd-f",
+            FindInNote,
+            Some("Reader > Input"),
+        ));
         bindings.extend(code_find_macos);
-        bindings.push(KeyBinding::new("cmd-k", QuickOpen, ctx));
-        bindings.push(KeyBinding::new("cmd-k", QuickOpen, Some("Reader > Input")));
+        bindings.push(gpui::key_binding("cmd-k", QuickOpen, ctx));
+        bindings.push(gpui::key_binding(
+            "cmd-k",
+            QuickOpen,
+            Some("Reader > Input"),
+        ));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = code_find_macos;
     bindings.extend([
-        KeyBinding::new("alt-left", HistoryBack, ctx),
-        KeyBinding::new("alt-right", HistoryForward, ctx),
-        KeyBinding::new("ctrl-down", ListNext, ctx),
-        KeyBinding::new("ctrl-up", ListPrev, ctx),
-        KeyBinding::new("j", ListNext, Some(&not_input)),
-        KeyBinding::new("k", ListPrev, Some(&not_input)),
-        KeyBinding::new("secondary-shift-l", FocusCurrentFolder, ctx),
-        KeyBinding::new(
+        gpui::key_binding("alt-left", HistoryBack, ctx),
+        gpui::key_binding("alt-right", HistoryForward, ctx),
+        gpui::key_binding("ctrl-down", ListNext, ctx),
+        gpui::key_binding("ctrl-up", ListPrev, ctx),
+        gpui::key_binding("j", ListNext, Some(&not_input)),
+        gpui::key_binding("k", ListPrev, Some(&not_input)),
+        gpui::key_binding("secondary-shift-l", FocusCurrentFolder, ctx),
+        gpui::key_binding(
             "secondary-shift-l",
             FocusCurrentFolder,
             Some("Reader > Input"),
         ),
         // Split view (Oleg, 2026-11-17, #773); the Notes toggle moved to NOTES_KEY.
-        KeyBinding::new("secondary-\\", ToggleSplit, ctx),
-        KeyBinding::new("secondary-\\", ToggleSplit, Some("Reader > Input")),
-        KeyBinding::new("secondary-alt-left", FocusLeftPane, ctx),
-        KeyBinding::new("secondary-alt-right", FocusRightPane, ctx),
-        KeyBinding::new("secondary-alt-left", FocusLeftPane, Some("Reader > Input")),
-        KeyBinding::new(
+        gpui::key_binding("secondary-\\", ToggleSplit, ctx),
+        gpui::key_binding("secondary-\\", ToggleSplit, Some("Reader > Input")),
+        gpui::key_binding("secondary-alt-left", FocusLeftPane, ctx),
+        gpui::key_binding("secondary-alt-right", FocusRightPane, ctx),
+        gpui::key_binding("secondary-alt-left", FocusLeftPane, Some("Reader > Input")),
+        gpui::key_binding(
             "secondary-alt-right",
             FocusRightPane,
             Some("Reader > Input"),
         ),
-        KeyBinding::new(NOTES_KEY, ToggleNotes, ctx),
+        gpui::key_binding(NOTES_KEY, ToggleNotes, ctx),
         // Layouts that report Shift+backslash as the bar itself.
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-|", ToggleNotes, ctx),
-        KeyBinding::new(BACKLINKS_KEY, ToggleBacklinks, ctx),
-        KeyBinding::new(MAXIMIZE_NOTE_KEY, MaximizeNote, ctx),
-        KeyBinding::new(MAXIMIZE_NOTE_KEY, MaximizeNote, Some("Reader > Input")),
+        gpui::key_binding("ctrl-|", ToggleNotes, ctx),
+        gpui::key_binding(BACKLINKS_KEY, ToggleBacklinks, ctx),
+        gpui::key_binding(MAXIMIZE_NOTE_KEY, MaximizeNote, ctx),
+        gpui::key_binding(MAXIMIZE_NOTE_KEY, MaximizeNote, Some("Reader > Input")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-alt-\\", ToggleBacklinks, ctx),
-        KeyBinding::new("up", FeedUp, Some("NowFeed && !Input")),
-        KeyBinding::new("down", FeedDown, Some("NowFeed && !Input")),
-        KeyBinding::new("left", FeedLeft, Some("NowFeed && !Input")),
-        KeyBinding::new("right", FeedRight, Some("NowFeed && !Input")),
-        KeyBinding::new("enter", FeedOpenRow, Some("NowFeed && !Input")),
-        KeyBinding::new("tab", FeedFocusField, Some("NowFeed && !Input")),
-        KeyBinding::new("down", TreeDown, Some("ReaderTree && !Input")),
-        KeyBinding::new("up", TreeUp, Some("ReaderTree && !Input")),
-        KeyBinding::new("right", TreeRight, Some("ReaderTree && !Input")),
-        KeyBinding::new("left", TreeLeft, Some("ReaderTree && !Input")),
+        gpui::key_binding("cmd-alt-\\", ToggleBacklinks, ctx),
+        gpui::key_binding("up", FeedUp, Some("NowFeed && !Input")),
+        gpui::key_binding("down", FeedDown, Some("NowFeed && !Input")),
+        gpui::key_binding("left", FeedLeft, Some("NowFeed && !Input")),
+        gpui::key_binding("right", FeedRight, Some("NowFeed && !Input")),
+        gpui::key_binding("enter", FeedOpenRow, Some("NowFeed && !Input")),
+        gpui::key_binding("tab", FeedFocusField, Some("NowFeed && !Input")),
+        gpui::key_binding("down", TreeDown, Some("ReaderTree && !Input")),
+        gpui::key_binding("up", TreeUp, Some("ReaderTree && !Input")),
+        gpui::key_binding("right", TreeRight, Some("ReaderTree && !Input")),
+        gpui::key_binding("left", TreeLeft, Some("ReaderTree && !Input")),
         #[cfg(not(any(unix, windows)))]
-        KeyBinding::new("enter", TreeOpen, Some("ReaderTree && !Input")),
+        gpui::key_binding("enter", TreeOpen, Some("ReaderTree && !Input")),
         #[cfg(any(unix, windows))]
-        KeyBinding::new("enter", TreeReturn, Some("ReaderTree && !Input")),
-        KeyBinding::new("space", TreePreview, Some("ReaderTree && !Input")),
+        gpui::key_binding("enter", TreeReturn, Some("ReaderTree && !Input")),
+        gpui::key_binding("space", TreePreview, Some("ReaderTree && !Input")),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-down", TreeOpen, Some(TREE_KEYS)),
+        gpui::key_binding("cmd-down", TreeOpen, Some(TREE_KEYS)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-down", TreeOpen, Some(TREE_KEYS)),
-        KeyBinding::new(TREE_EXPAND_SUBTREE_KEY, TreeExpandSubtree, Some(TREE_KEYS)),
-        KeyBinding::new(
+        gpui::key_binding("ctrl-down", TreeOpen, Some(TREE_KEYS)),
+        gpui::key_binding(TREE_EXPAND_SUBTREE_KEY, TreeExpandSubtree, Some(TREE_KEYS)),
+        gpui::key_binding(
             TREE_COLLAPSE_SUBTREE_KEY,
             TreeCollapseSubtree,
             Some(TREE_KEYS),
         ),
-        KeyBinding::new(HIDDEN_FILES_KEYS[0], ToggleHiddenFiles, ctx),
-        KeyBinding::new(HIDDEN_FILES_KEYS[1], ToggleHiddenFiles, ctx),
+        gpui::key_binding(HIDDEN_FILES_KEYS[0], ToggleHiddenFiles, ctx),
+        gpui::key_binding(HIDDEN_FILES_KEYS[1], ToggleHiddenFiles, ctx),
         #[cfg(target_os = "macos")]
-        KeyBinding::new(HIDDEN_FILES_KEY_MAC, ToggleHiddenFiles, ctx),
-        KeyBinding::new("ctrl-home", ScrollTop, ctx),
-        KeyBinding::new("ctrl-end", ScrollBottom, ctx),
+        gpui::key_binding(HIDDEN_FILES_KEY_MAC, ToggleHiddenFiles, ctx),
+        gpui::key_binding("ctrl-home", ScrollTop, ctx),
+        gpui::key_binding("ctrl-end", ScrollBottom, ctx),
         // #998: VS Code's ⌥Z / Alt+Z, only in code views and code editors:
         // elsewhere ⌥Z types a character (Ω, ż).
-        KeyBinding::new("alt-z", ToggleSoftWrap, Some(code_key_context)),
+        gpui::key_binding("alt-z", ToggleSoftWrap, Some(code_key_context)),
     ]);
     cx.bind_keys(bindings);
 }

@@ -416,7 +416,7 @@ mod tests {
         use tree_sitter::StreamingIterator as _;
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
         while let Some(m) = matches.next() {
-            for capture in m.captures {
+            for capture in m.captures() {
                 captures.insert(query.capture_names()[capture.index as usize]);
             }
         }

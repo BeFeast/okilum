@@ -756,7 +756,7 @@ mod tests {
         let heading = cx
             .debug_bounds("inbox-plan-heading")
             .expect("positive control: initial heading is visible");
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: panel.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
             ..Default::default()

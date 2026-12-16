@@ -202,12 +202,11 @@ pub fn snooze_calendar(
     let calendar = cx.new(|cx| {
         let mut state = CalendarState::new(window, cx);
         state.set_date(
-            chrono::NaiveDate::from_ymd_opt(
-                initial.year(),
-                initial.month() as u32,
-                initial.day() as u32,
-            )
-            .expect("valid task date"),
+            jiff::civil::date(
+                initial.year() as i16,
+                initial.month() as i8,
+                initial.day() as i8,
+            ),
             window,
             cx,
         );
@@ -217,9 +216,8 @@ pub fn snooze_calendar(
         let CalendarEvent::Selected(Date::Single(Some(selected))) = event else {
             return;
         };
-        use chrono::Datelike;
         let Ok(date) = time::Date::from_calendar_date(
-            selected.year(),
+            selected.year() as i32,
             (selected.month() as u8).try_into().expect("calendar month"),
             selected.day() as u8,
         ) else {
@@ -258,12 +256,11 @@ pub fn due_calendar(
     use gpui_component::calendar::{Calendar, CalendarEvent, CalendarState, Date};
     let calendar = cx.new(|cx| {
         let mut state = CalendarState::new(window, cx);
-        let date = chrono::NaiveDate::from_ymd_opt(
-            initial.year(),
-            initial.month() as u32,
-            initial.day() as u32,
-        )
-        .expect("valid task date");
+        let date = jiff::civil::date(
+            initial.year() as i16,
+            initial.month() as i8,
+            initial.day() as i8,
+        );
         state.set_date(date, window, cx);
         state
     });
@@ -271,9 +268,8 @@ pub fn due_calendar(
         let CalendarEvent::Selected(Date::Single(Some(date))) = event else {
             return;
         };
-        use chrono::Datelike;
         let Ok(date) = time::Date::from_calendar_date(
-            date.year(),
+            date.year() as i32,
             (date.month() as u8).try_into().expect("calendar month"),
             date.day() as u8,
         ) else {

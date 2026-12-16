@@ -39,12 +39,12 @@ const LAYOUT_SEARCH_PLACEHOLDER: &str = "Search notes and files…";
 
 pub(super) fn bind_palette_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("tab", PaletteNextSection, Some(PALETTE_KEYS)),
-        KeyBinding::new("shift-tab", PalettePreviousSection, Some(PALETTE_KEYS)),
-        KeyBinding::new("secondary-1", PalettePinned, Some(PALETTE_KEYS)),
-        KeyBinding::new("secondary-2", PaletteRecent, Some(PALETTE_KEYS)),
-        KeyBinding::new("secondary-3", PaletteProjects, Some(PALETTE_KEYS)),
-        KeyBinding::new("secondary-4", PaletteFiles, Some(PALETTE_KEYS)),
+        gpui::key_binding("tab", PaletteNextSection, Some(PALETTE_KEYS)),
+        gpui::key_binding("shift-tab", PalettePreviousSection, Some(PALETTE_KEYS)),
+        gpui::key_binding("secondary-1", PalettePinned, Some(PALETTE_KEYS)),
+        gpui::key_binding("secondary-2", PaletteRecent, Some(PALETTE_KEYS)),
+        gpui::key_binding("secondary-3", PaletteProjects, Some(PALETTE_KEYS)),
+        gpui::key_binding("secondary-4", PaletteFiles, Some(PALETTE_KEYS)),
     ]);
 }
 

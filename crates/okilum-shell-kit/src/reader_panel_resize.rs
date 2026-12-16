@@ -30,13 +30,6 @@ pub fn handle(
     }
 }
 
-impl IntoElement for Handle {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Handle {
     type RequestLayoutState = AnyElement;
     type PrepaintState = Hitbox;

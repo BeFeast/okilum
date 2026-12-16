@@ -1,36 +1,14 @@
-# 0095: retain cached text-selection registrations, clear only actual selection changes.
-# Cause: finish_frame prunes GPUI-cached participants -> empty clear emits
-# SelectionChanged(None) -> the text adapter re-notifies its cached feed forever.
-# Use an element-state lease (preserved by cached paint, dropped on unmount),
-# never a permanent participant reference. No gpui-core patch or API dependency.
 diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.rs
+index e45b008f..749f53ba 100644
 --- a/crates/base/src/text_selection.rs
 +++ b/crates/base/src/text_selection.rs
-@@ -209,6 +209,9 @@
-     document_order: u64,
-     text_bounds: Vec<Bounds<Pixels>>,
-     self_scroll: bool,
-+    // Owned by GPUI element state, so cached paint keeps it alive and unmount
-+    // drops it even when the application retains the selection participant.
-+    frame_lease: Option<WeakEntity<()>>,
- }
-
- impl TextSelectionRegistration {
-@@ -222,6 +225,7 @@
-             document_order: 0,
-             text_bounds: Vec::new(),
-             self_scroll: false,
-+            frame_lease: None,
-         }
+@@ -1368,9 +1368,15 @@ impl SelectableTextState {
      }
-
-@@ -645,9 +649,15 @@
-     }
-
+ 
      fn clear_state(&mut self, cx: &mut Context<Self>) -> Option<ClearHandler> {
 +        let changed = self.snapshot.is_some() || self.local_selection;
          self.snapshot = None;
-         self.projected_copy_text = None;
+         *self.projected_copy_text.get_mut() = None;
          self.local_selection = false;
 +        // Empty cleanup is not a selection change. In particular, it must not
 +        // notify a cached renderer through an adapter's clear callback.
@@ -40,49 +18,10 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
          cx.emit(TextSelectionEvent::Cleared);
          cx.emit(TextSelectionEvent::SelectionChanged(None));
          self.clear.clone()
-@@ -725,6 +735,15 @@
-         let Some(state) = WindowSelectionState::existing(window, cx) else {
-             return;
-         };
-+        // A cached GPUI subtree replays paint without calling register again.
-+        // Its element state survives that replay; after an actual unmount the
-+        // lease dies before the post-frame sweep, independently of the handle.
-+        let lease = window.use_keyed_state(
-+            ("text-selection-registration", self.entity_id()),
-+            cx,
-+            |_, _| (),
-+        );
-+        registration.frame_lease = Some(lease.downgrade());
-         state.update(cx, |state, cx| {
-             state.register_participant(self.clone(), registration, cx)
-         });
-@@ -975,6 +994,8 @@
-
-     /// Sweeps participants after a rendered frame has completed.
-     ///
-+    /// Element-state leases preserve registrations replayed by a cached subtree;
-+    /// unlike a participant handle, their lifetime ends when the element unmounts.
-     /// Registrations are stamped with the current generation while any sibling
-     /// is painting. Sweeping only after paint makes registration independent of
-     /// whether a participant or the lifecycle element paints first.
-@@ -985,7 +1006,12 @@
-             .participants
-             .iter()
-             .filter_map(|(id, registration)| {
--                (registration.generation != self.frame_generation)
-+                let cached = registration
-+                    .registration
-+                    .frame_lease
-+                    .as_ref()
-+                    .is_some_and(|lease| lease.upgrade().is_some());
-+                (registration.generation != self.frame_generation && !cached)
-                     .then(|| (*id, registration.participant.clone()))
-             })
-             .collect::<Vec<_>>();
-@@ -2109,6 +2135,133 @@
+@@ -4553,6 +4559,135 @@ mod tests {
          selection: TextSelectionHandle,
      }
-
+ 
 +    struct CachedSelectionChild {
 +        selection: TextSelectionHandle,
 +        renders: Rc<Cell<usize>>,
@@ -93,11 +32,13 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
 +            let selection = self.selection.clone();
 +            div().size_full().on_prepaint(move |bounds, window, cx| {
 +                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-+                selection.register(
-+                    TextSelectionRegistration::new(hitbox, bounds).with_text_bounds(vec![bounds]),
-+                    window,
-+                    cx,
-+                );
++                // Opt in to cached-paint retention (upstream's form of the
++                // element-state lease): the marker lives in this element's
++                // retained state.
++                let registration = TextSelectionRegistration::new(hitbox, bounds)
++                    .with_text_bounds(vec![bounds])
++                    .with_rendered_element(&selection, window, cx);
++                selection.register(registration, window, cx);
 +            })
 +        }
 +    }
@@ -213,7 +154,7 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
      struct SelectionElementOnlyView;
      struct ToggleSelectionElementView {
          enabled: bool,
-@@ -3591,6 +3744,7 @@
+@@ -6897,6 +7032,7 @@ mod tests {
              MouseButton::Left,
              gpui::Modifiers::default(),
          );
@@ -221,7 +162,7 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
          cx.simulate_mouse_down(
              point(px(70.), px(10.)),
              MouseButton::Left,
-@@ -3604,7 +3758,15 @@
+@@ -6910,7 +7046,15 @@ mod tests {
              MouseButton::Left,
              gpui::Modifiers::default(),
          );
@@ -235,10 +176,10 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
 +            0,
 +            "shift extension preserves the anchor without a false clear"
 +        );
-
+ 
          cx.simulate_mouse_down(
              point(px(15.), px(10.)),
-@@ -3621,8 +3783,27 @@
+@@ -6927,8 +7071,27 @@ mod tests {
              MouseButton::Left,
              gpui::Modifiers::default(),
          );
@@ -266,5 +207,5 @@ diff --git a/crates/base/src/text_selection.rs b/crates/base/src/text_selection.
 +        cx.update(|window, cx| TextSelection::clear(window, cx));
 +        assert_eq!(clear_count.get(), 2, "repeated empty clear is silent");
      }
-
+ 
      #[gpui::test]
