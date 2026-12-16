@@ -1185,16 +1185,18 @@ mod tests {
         let measured_document = f
             .input
             .read_with(visual, |input, _| input.source_stamp().document);
-        let mut frame_times = Vec::with_capacity(10);
-        let started = Instant::now();
+        let running = okilum_shell_platform::running_clock::RunningClock::thread();
+        let mut frame_cpu_ms = Vec::with_capacity(10);
+        let mut attributed_shape_ns = 0u64;
+        let loop_started_ms = running.now_ms();
         for _ in 0..10 {
             // The same native layout work caused by popup hover/caret blink.
-            let frame_started = Instant::now();
+            let frame_started_ms = running.now_ms();
             f.input.update(visual, |_, cx| cx.notify());
             visual.update(|window, cx| window.draw(cx).clear(cx));
-            frame_times.push(frame_started.elapsed());
+            frame_cpu_ms.push(running.now_ms() - frame_started_ms);
         }
-        let elapsed = started.elapsed();
+        let loop_cpu_ms = running.now_ms() - loop_started_ms;
         #[cfg(target_os = "linux")]
         {
             use gpui_component::input::attribution;
@@ -1212,7 +1214,8 @@ mod tests {
                 total.0 += 1;
                 total.1 += event["end_ns"].as_u64().unwrap() - event["start_ns"].as_u64().unwrap();
             }
-            diagnostic_error!("CACHED_NATIVE_FRAMES elapsed={elapsed:?} frames={frame_times:?} measured_document_count_ns={totals:?} schedule_before={schedule_before:?} schedule_after={schedule_after:?} cache_hits_before={} overflow={}", before.source_shape_cache_hits, evidence["overflow"]);
+            attributed_shape_ns = totals.values().map(|(_, ns)| *ns).sum();
+            diagnostic_error!("CACHED_NATIVE_FRAMES loop_cpu_ms={loop_cpu_ms:.3} frame_cpu_ms={frame_cpu_ms:?} attributed_span_ns={attributed_shape_ns} measured_document_count_ns={totals:?} schedule_before={schedule_before:?} schedule_after={schedule_after:?} cache_hits_before={} overflow={}", before.source_shape_cache_hits, evidence["overflow"]);
         }
         let after = f
             .input
@@ -1223,8 +1226,13 @@ mod tests {
             "no whole-buffer shaping on hover"
         );
         assert!(
-            elapsed < Duration::from_millis(300),
-            "ten cached native frames: {elapsed:?}"
+            loop_cpu_ms < 300.,
+            "ten cached native frames thread CPU: {loop_cpu_ms:.3} ms (frames={frame_cpu_ms:?})"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            attributed_shape_ns < 300_000_000,
+            "ten cached native frames attributed layout span work: {attributed_shape_ns} ns, thread CPU {loop_cpu_ms:.3} ms"
         );
         f.input.update_in(visual, |input, window, cx| {
             input.replace_source_range(12..12, "x", window, cx);

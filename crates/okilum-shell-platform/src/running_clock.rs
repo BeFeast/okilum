@@ -98,6 +98,11 @@ impl RunningClock {
 }
 
 impl RunningClock {
+    /// Thread CPU clock for gates that must ignore scheduler preemption.
+    pub fn thread() -> Self {
+        Self::calibrate()
+    }
+
     /// Positive control: a 20 ms busy spin must read as Running time, so a
     /// meter that reports zero cannot pass the per-frame Running gate. The
     /// best of five spins counts: a hosted runner may preempt any one of them.
