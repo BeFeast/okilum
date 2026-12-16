@@ -1,0 +1,74 @@
+# #3968 (refs #3961 S6): 2 MiB Markdown note with thousands of list items
+# (23,769) and GFM tables (2,971). Measures open time in Read (with a live
+# Ctrl+F input probe during preparation), switching to Edit, and interactive
+# typing in Edit.
+#
+# Baseline measured on the Linux Wayland rig (`dev` profile):
+#   open-read-with-probe: ms=4297..4491 (ms_lower=4281..4474)
+#   probe (Ctrl+F @ 62..69 ms): ms=2420..2483 (ms_lower=2394..2452)
+#   enter-edit: ms=816 (ms_lower=786)
+#   type-in-edit: ms=288 (ms_lower=254)
+#
+# PRD target: open 10 MB note < 1 s with an unblocked interactive probe.
+# Read open and its main-thread stall are tracked in #3969; tighten
+# open-read-with-probe (< 1000 ms) and probe (< 500 ms) once #3969 lands.
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  # Stress Fixture Entry
+
+  Ready before opening the large lists and tables fixture.
+generate:
+  - path: large-lists-tables.md
+    kind: markdown
+    style: lists_tables
+    mib: 2
+    first_line: Large lists and tables fixture
+    last_line: End of lists and tables fixture
+region: [300, 90, 800, 620]
+ready_text: Ready before opening
+steps:
+  - id: open-palette
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+    region: [360, 55, 645, 100]
+    text: Quick open
+  - id: find-large-note
+    type: large-lists-tables
+    type_delay_ms: 40
+    region: [280, 55, 806, 460]
+    text: Large lists and tables fixture
+  - id: open-read-with-probe
+    keys: [Return]
+    region: [300, 120, 780, 560]
+    text: Section 00001
+    max_ms: 8000
+    probe:
+      after_ms: 50
+      keys: [f]
+      mods: [ctrl]
+      region: [280, 36, 1086, 120]
+      text: Find in note
+      max_ms: 4500
+  - id: close-find-and-check-read
+    keys: [Escape]
+    wait: 0.5
+    region: [300, 90, 800, 620]
+    text:
+      - Large lists and tables fixture
+      - Section 00001
+      - Bullet 00001-01
+      - Metric
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl]
+    region: [300, 90, 800, 620]
+    text: "# Large lists and tables fixture"
+    max_ms: 2000
+  - id: type-in-edit
+    keys: [Home, p, r, o, b, e, k, e, y]
+    region: [300, 90, 800, 260]
+    text: probekey
+    max_ms: 1000

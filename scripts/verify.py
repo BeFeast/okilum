@@ -369,11 +369,59 @@ def fixture_size(spec):
     return int(spec['bytes']) if 'bytes' in spec else int(float(spec['mib']) * MIB)
 
 
+def _generate_markdown_lists_tables(spec, size, head, tail):
+    """Exact-size Markdown stress fixture with thousands of list items and GFM tables."""
+    chunks, used, section = [head], len(head), 1
+    while True:
+        remaining = size - used - len(tail)
+        require(remaining >= 0, f'Fixture {spec["path"]} is smaller than its markers')
+        if remaining == 0:
+            break
+        block = (
+            f'## Section {section:05d}\n\n'
+            f'- Bullet {section:05d}-01: **alpha** status with `token_{section:05d}`\n'
+            f'  - Nested {section:05d}-02: river harbor light note\n'
+            f'    - Deep {section:05d}-03: sub-item detail\n'
+            f'- [x] Task {section:05d}-04: verified list item\n'
+            f'- [ ] Task {section:05d}-05: pending list item\n'
+            f'1. Ordered {section:05d}-06: first step in sequence\n'
+            f'2. Ordered {section:05d}-07: second step in sequence\n'
+            f'3. Ordered {section:05d}-08: third step in sequence\n\n'
+            f'| Metric | Value | Status | Reference |\n'
+            f'| --- | ---: | --- | --- |\n'
+            f'| row-{section:05d}-1 | {section * 10 + 1} | ok | `ref_{section:05d}_a` |\n'
+            f'| row-{section:05d}-2 | {section * 10 + 2} | ok | `ref_{section:05d}_b` |\n'
+            f'| row-{section:05d}-3 | {section * 10 + 3} | warn | `ref_{section:05d}_c` |\n'
+            f'| row-{section:05d}-4 | {section * 10 + 4} | ok | `ref_{section:05d}_d` |\n'
+            f'| row-{section:05d}-5 | {section * 10 + 5} | ok | `ref_{section:05d}_e` |\n'
+            f'| row-{section:05d}-6 | {section * 10 + 6} | ok | `ref_{section:05d}_f` |\n\n'
+        )
+        if remaining >= len(block):
+            chunks.append(block)
+            used += len(block)
+            section += 1
+            continue
+        if remaining >= 4:
+            filler_len = remaining - 3
+            chunks.append('- ' + ('pad ' * (filler_len // 4 + 1))[:filler_len] + '\n')
+        else:
+            chunks.append('\n' * remaining)
+        used += remaining
+        break
+    data = ''.join(chunks) + tail
+    require(len(data) == size, f'Generated {len(data)} bytes, wanted {size}')
+    return data.encode('ascii')
+
+
 def generate_markdown(spec):
     """Exactly N ASCII bytes: `# first_line` opens it, `last_line` is the final line."""
     size = fixture_size(spec)
     head = f"# {spec.get('first_line', 'Generated note')}\n\n"
     tail = f"{spec['last_line']}\n" if 'last_line' in spec else ''
+    style = spec.get('style', 'prose')
+    if style == 'lists_tables':
+        return _generate_markdown_lists_tables(spec, size, head, tail)
+    require(style == 'prose', f'Unknown markdown fixture style: {style}')
     chunks, used, index = [head], len(head), 0
     while True:
         remaining = size - used - len(tail)

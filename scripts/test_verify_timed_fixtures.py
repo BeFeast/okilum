@@ -66,6 +66,22 @@ class TimedFixtureTests(unittest.TestCase):
         self.assertEqual(t3.lost_acks, 1)
         timed.assert_called_once()
 
+    def test_generate_markdown_lists_tables_exact_size(self):
+        raw = verify_mod.generate_markdown({
+            'path': 'stress.md',
+            'kind': 'markdown',
+            'style': 'lists_tables',
+            'bytes': 16384,
+            'first_line': 'Stress title',
+            'last_line': 'Stress end',
+        })
+        text = raw.decode('ascii')
+        self.assertEqual(len(raw), 16384)
+        self.assertTrue(text.startswith('# Stress title\n\n## Section 00001\n'))
+        self.assertTrue(text.endswith('Stress end\n'))
+        self.assertGreaterEqual(text.count('| Metric | Value | Status | Reference |'), 10)
+        self.assertGreaterEqual(text.count('- Bullet '), 10)
+
 
 if __name__ == '__main__':
     unittest.main()
