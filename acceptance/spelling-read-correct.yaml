@@ -1,0 +1,78 @@
+# Issue #3930 (slice 5 of #3919): in Read mode, with Settings → Spelling on,
+# Read → Offer corrections on and Read → Highlight mistakes off:
+# 1. Both paragraphs render identically ("A label speling slip."), while the
+#    first has a link destination in source ("A [label](dest) speling slip.").
+# 2. A plain left-click on the first "speling" shows the suggestion menu;
+#    picking "spelling" switches to Edit with ONLY the first occurrence fixed;
+#    Ctrl+Z undoes it back to "speling".
+# 3. Returning to Read and right-clicking the second "speling" shows the
+#    suggestions at the top of the Read context menu; picking "spelling"
+#    switches to Edit with ONLY the second occurrence fixed; Ctrl+Z undoes it.
+note: |
+  ---
+  tags: [notes]
+  ---
+  # Read correction
+
+  A [label](dest) speling slip.
+
+  A label speling slip.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  spellcheck:
+    enabled: true
+    endpoint: '{languagetool_endpoint}'
+    language: auto
+    read: {show: false, correct: true}
+    edit: {show: false, correct: false}
+languagetool_mock: true
+region: [292, 100, 782, 560]
+ready_text: A label speling slip
+steps:
+  - id: read-checked
+    wait: 2.5
+    text: A label speling slip
+    text_absent: '# Read correction'
+    languagetool_requests:
+      count: 1
+    word_pixels:
+      - {word: speling, expression: 'r-b>0.12 && g-b>0.05 && abs((r-b)/(g-b)-1.53)<0.15 ? 1 : 0', max: 25}
+  - id: left-click-first-mistake
+    click_word: {word: speling}
+    wait: 0.8
+    text: [Possible spelling mistake found, spelling]
+  - id: apply-first-correction
+    click_word: {word: spelling, below: Possible}
+    wait: 1.5
+    text: ['# Read correction', 'A [label](dest) spelling slip.', 'A label speling slip.']
+    text_absent: [Possible spelling mistake found]
+  - id: undo-first-correction
+    keys: [z]
+    mods: [ctrl]
+    wait: 1.0
+    text: ['# Read correction', 'A [label](dest) speling slip.', 'A label speling slip.']
+    text_absent: [spelling]
+  - id: back-to-read
+    keys: [e]
+    mods: [ctrl]
+    wait: 2.5
+    text: A label speling slip
+    text_absent: ['# Read correction', 'tags:']
+  - id: right-click-second-mistake
+    right_click_word: {word: speling, below: speling}
+    wait: 0.8
+    text: [spelling mistake found, spelling, Copy entire document]
+  - id: apply-second-correction
+    click_word: {word: spelling, below: mistake}
+    wait: 1.5
+    text: ['# Read correction', 'A [label](dest) speling slip.', 'A label spelling slip.']
+    text_absent: [Possible spelling mistake found]
+  - id: undo-second-correction
+    keys: [z]
+    mods: [ctrl]
+    wait: 1.0
+    text: ['# Read correction', 'A [label](dest) speling slip.', 'A label speling slip.']
+    text_absent: [spelling]

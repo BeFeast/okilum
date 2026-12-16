@@ -1149,7 +1149,7 @@ def check_languagetool_requests(log, rule):
     return check
 
 
-def click_word(rig, spec, shot, default_region):
+def click_word(rig, spec, shot, default_region, right=False):
     """`click_word` as a mapping {word, below, region, offset} (#3927): click the centre of
     the first OCR word box (plus `offset`) that matches after trimming border noise.
     `below` picks the first match under that word, for repeated labels. The string form
@@ -1169,7 +1169,7 @@ def click_word(rig, spec, shot, default_region):
     require(match is not None, {'click_word_missing': spec['word'], 'words': [w['text'] for w in found]})
     dx, dy = spec.get('offset', (0, 0))
     point = ((match['left'] + match['right']) // 2 + dx, (match['top'] + match['bottom']) // 2 + dy)
-    rig.click(*point)
+    (rig.right_click if right else rig.click)(*point)
     return point
 
 
@@ -2309,6 +2309,11 @@ def run_app(args, scenario, output, result):
                                 rig.scroll(*step['scroll'])
                             if 'right_click' in step:
                                 rig.right_click(*step['right_click'])
+                            if 'right_click_word' in step:
+                                # Same mapping as `click_word`, right button (#3930).
+                                check['right_click_word'] = click_word(
+                                    rig, step['right_click_word'], output / f'{name}-before-right-click.png',
+                                    scenario.get('region'), right=True)
                             if 'hover_word' in step:
                                 probe = output / f'{name}-hover.png'
                                 rig.shot(probe)

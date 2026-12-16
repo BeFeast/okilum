@@ -14,7 +14,12 @@
 //! [`ReadSpelling::sync`] may run on every render: it sends a request or
 //! touches the reader only when the note, its text, the settings or the
 //! result changed, and a result is used only for the request still current.
-use gpui::{Context, Entity, EntityId, Hsla, SharedString, Subscription, Task, WeakEntity};
+use gpui::{
+    div, App, Context, Entity, EntityId, Hsla, InteractiveElement, ParentElement, SharedString,
+    Subscription, Task, WeakEntity, Window,
+};
+use gpui_component::input::{EditorState, RopeExt as _};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::text::TextViewState;
 use okilum_core::spellcheck::{languagetool::Checked, Mode};
 use okilum_shell_kit::spellcheck_service::{NoteChecks, SettingsRevision};
@@ -22,7 +27,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// What the reader shows while Read highlighting is on.
+/// What the reader shows while Read spellchecking is active (Highlight and/or
+/// Offer corrections). `color` is `Some` only while Highlight mistakes is on.
 #[derive(Clone)]
 pub struct Shown {
     pub path: String,
@@ -31,12 +37,154 @@ pub struct Shown {
     /// The Markdown the reader was given (links prepared).
     pub shown: Arc<str>,
     pub content: Entity<TextViewState>,
-    pub color: Hsla,
+    pub color: Option<Hsla>,
+}
+
+/// One replacement chosen in Read (#3930).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadCorrection {
+    pub rel: String,
+    pub source: Arc<str>,
+    pub range: Range<usize>,
+    pub word: String,
+    pub replacement: String,
+}
+
+/// What the Read menu offers for a clicked mistake (#3930).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOffer {
+    pub message: String,
+    pub corrections: Vec<ReadCorrection>,
+}
+
+/// Toast when a Read correction no longer fits the note (#3930).
+pub const STALE_TOAST: &str = "The note changed. Nothing was replaced.";
+
+/// Why a Read correction was not applied (#3930).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Already editing: corrections there come from Edit's own menu.
+    Editing,
+    WrongNote,
+    /// The Reader's source is no longer the one the correction is for.
+    Stale,
+    /// The range does not hold the word in that source.
+    Mismatch,
+    /// The note could not be opened for editing (its own notice says why).
+    NotEditable,
+    /// The editor opened on text other than the Reader's source.
+    EditorDiffers,
+}
+
+fn label_item(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .debug_selector(|| "read-menu-spelling-message".into())
+            .child(label.clone())
+    })
+    .disabled(true)
+}
+
+/// Append a Read spelling offer's message and replacement items to `menu`.
+pub fn add_offer_items<F>(menu: PopupMenu, offer: ReadOffer, on_pick: F) -> PopupMenu
+where
+    F: Fn(ReadCorrection, &mut Window, &mut App) + Clone + 'static,
+{
+    let menu = menu.item(label_item(offer.message));
+    if offer.corrections.is_empty() {
+        return menu.item(label_item("No suggestions"));
+    }
+    offer
+        .corrections
+        .into_iter()
+        .fold(menu, |menu, correction| {
+            let on_pick = on_pick.clone();
+            let label: SharedString = correction.replacement.clone().into();
+            menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    let selector = format!("read-menu-fix-{label}");
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .child(label.clone())
+                })
+                .on_click(move |_, window, cx| on_pick(correction.clone(), window, cx)),
+            )
+        })
+}
+
+/// Build a standalone Read spelling popup menu for `offer`, firing `on_pick`
+/// when a replacement is chosen and `on_dismiss` when closed.
+pub fn build_offer_popup<V: 'static, F, D>(
+    offer: ReadOffer,
+    on_pick: F,
+    on_dismiss: D,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Entity<PopupMenu>
+where
+    F: Fn(ReadCorrection, &mut Window, &mut App) + Clone + 'static,
+    D: Fn(&mut V, &mut Context<V>) + 'static,
+{
+    use gpui::{DismissEvent, Focusable as _};
+    let popup = PopupMenu::build(window, cx, move |menu, _, _| {
+        add_offer_items(menu, offer, on_pick)
+    });
+    cx.subscribe(&popup, move |view, _, _: &DismissEvent, cx| {
+        on_dismiss(view, cx);
+    })
+    .detach();
+    popup.focus_handle(cx).focus(window, cx);
+    popup
+}
+
+/// Verify Read-side preconditions before switching the note to Edit.
+pub fn validate_pre_edit(
+    correction: &ReadCorrection,
+    is_editing: bool,
+    current_rel: &str,
+    canonical: Option<&str>,
+) -> Result<(), Refused> {
+    if is_editing {
+        return Err(Refused::Editing);
+    }
+    if current_rel != correction.rel {
+        return Err(Refused::WrongNote);
+    }
+    if canonical != Some(&*correction.source) {
+        return Err(Refused::Stale);
+    }
+    if correction.source.get(correction.range.clone()) != Some(correction.word.as_str()) {
+        return Err(Refused::Mismatch);
+    }
+    Ok(())
+}
+
+/// Apply `correction` inside an already-opened Markdown editor as one undoable
+/// edit, refusing if the editor's text does not match `correction.source`.
+pub fn apply_in_editor(
+    correction: &ReadCorrection,
+    state: &mut EditorState,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> Result<(), Refused> {
+    if *state.text().to_string() != *correction.source {
+        return Err(Refused::EditorDiffers);
+    }
+    let range = correction.range.clone();
+    state.set_selected_range(range.end..range.end, cx);
+    if !state.replace_source_range(range.clone(), &correction.replacement, window, cx) {
+        return Err(Refused::NotEditable);
+    }
+    let line = state.text().offset_to_position(range.start).line as usize;
+    state.scroll_line_to_top(line.saturating_sub(3), cx);
+    Ok(())
 }
 
 /// One check: the note, its text and the settings it was sent with.
 #[derive(Clone)]
 struct Request {
+    id: u64,
     path: String,
     checked: Arc<str>,
     settings: u64,
@@ -68,7 +216,7 @@ struct Applied {
     content: EntityId,
     shown: Arc<str>,
     result: Option<Arc<Checked>>,
-    color: Hsla,
+    color: Option<Hsla>,
 }
 
 impl PartialEq for Applied {
@@ -91,17 +239,116 @@ pub struct ReadSpelling {
     request: Option<Request>,
     task: Option<Task<()>>,
     result: Option<Arc<Checked>>,
+    /// Projected `(shown_range, match_index)` for the current `applied` result.
+    projected: Vec<(Range<usize>, usize)>,
     error: Option<String>,
     applied: Option<(Applied, WeakEntity<TextViewState>)>,
     settings: Option<Subscription>,
     /// Requests sent, for tests.
     pub sent: usize,
+    next_id: u64,
 }
 
 impl ReadSpelling {
     /// The last check's error, as one status line.
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Whether the current Read check has any projected matches.
+    pub fn has_matches(&self) -> bool {
+        !self.projected.is_empty()
+    }
+
+    /// Inject a completed check result for tests, keeping `request` intact.
+    pub fn set_result_for_test(&mut self, checked: Checked) {
+        self.task = None;
+        self.result = Some(Arc::new(checked));
+    }
+
+    /// Lazily resolve a press in inline `(segment, segment_offset)` against
+    /// `content` and return the Read offer, doing zero AST work when Read
+    /// corrections are off or the note has no projected matches (#3930).
+    pub fn offer_for_press(
+        &self,
+        rel: &str,
+        canonical: Option<&Arc<str>>,
+        content: &Entity<TextViewState>,
+        segment: usize,
+        segment_offset: usize,
+        cx: &App,
+    ) -> Option<ReadOffer> {
+        if !self.has_matches()
+            || !okilum_shell_kit::reader_ui_state::spellcheck(cx)
+                .active(Mode::Read, okilum_core::spellcheck::Action::Correct)
+        {
+            return None;
+        }
+        let canonical = canonical?;
+        let (source, source_offset) = content.read(cx).source_offset_at(segment, segment_offset)?;
+        self.offer_at(rel, canonical, source.as_str(), source_offset)
+    }
+
+    /// The Read correction offer for a click at byte `shown_offset` in the
+    /// parsed Markdown `shown_source` of note `rel` (whose full editable file
+    /// text is `canonical`). Returns `None` when no exact, current match can
+    /// be proven.
+    pub fn offer_at(
+        &self,
+        rel: &str,
+        canonical: &Arc<str>,
+        shown_source: &str,
+        shown_offset: usize,
+    ) -> Option<ReadOffer> {
+        let request = self.request.as_ref()?;
+        if request.path != rel {
+            return None;
+        }
+        let result = self.result.as_ref()?;
+        let (applied, _) = self.applied.as_ref()?;
+        if applied.shown.as_ref() != shown_source {
+            return None;
+        }
+        if !canonical.ends_with(request.checked.as_ref()) {
+            return None;
+        }
+        let body_offset = canonical.len() - request.checked.len();
+        let &(_, match_index) = self
+            .projected
+            .iter()
+            .find(|(range, _)| range.start <= shown_offset && shown_offset < range.end)
+            .or_else(|| {
+                self.projected
+                    .iter()
+                    .find(|(range, _)| shown_offset == range.end)
+            })?;
+        let found = result.matches.get(match_index)?;
+        let canonical_range = body_offset + found.range.start..body_offset + found.range.end;
+        let checked_word = request.checked.get(found.range.clone())?;
+        let word = canonical.get(canonical_range.clone())?;
+        if word != checked_word {
+            return None;
+        }
+        let message = if found.message.is_empty() {
+            found.short_message.clone()
+        } else {
+            found.message.clone()
+        };
+        let corrections = found
+            .replacements
+            .iter()
+            .map(|replacement| ReadCorrection {
+                rel: rel.to_owned(),
+                source: canonical.clone(),
+                range: canonical_range.clone(),
+                word: word.to_owned(),
+                replacement: replacement.clone(),
+            })
+            .collect();
+        Some(ReadOffer {
+            message,
+            corrections,
+        })
     }
 
     /// Follow `shown` (`None` while Read highlighting is off or the note is
@@ -130,6 +377,7 @@ impl ReadSpelling {
             return;
         };
         let request = Request {
+            id: 0,
             path: shown.path.clone(),
             checked: shown.checked.clone(),
             settings,
@@ -140,7 +388,12 @@ impl ReadSpelling {
             .is_some_and(|sent| sent.adopt(&request))
         {
             state.stop();
-            state.request = Some(request.clone());
+            state.next_id += 1;
+            let request_id = state.next_id;
+            state.request = Some(Request {
+                id: request_id,
+                ..request.clone()
+            });
             if let Some(task) = state
                 .checks
                 .request(Mode::Read, request.checked.to_string(), cx)
@@ -150,11 +403,10 @@ impl ReadSpelling {
                     let result = task.await;
                     view.update(cx, |view, cx| {
                         let state = this(view);
-                        let current = state.request.as_ref().is_some_and(|sent| {
-                            sent.path == request.path
-                                && sent.settings == request.settings
-                                && Arc::ptr_eq(&sent.checked, &request.checked)
-                        });
+                        let current = state
+                            .request
+                            .as_ref()
+                            .is_some_and(|sent| sent.id == request_id);
                         if !current {
                             return;
                         }
@@ -185,21 +437,35 @@ impl ReadSpelling {
         {
             return;
         }
-        let ranges = state
+        let projected = state
             .result
             .as_ref()
             .map(|result| {
-                project(
+                project_indexed(
                     &shown.checked,
                     &shown.shown,
-                    result.matches.iter().map(|found| found.range.clone()),
+                    result
+                        .matches
+                        .iter()
+                        .enumerate()
+                        .map(|(index, found)| (found.range.clone(), index)),
                 )
             })
             .unwrap_or_default();
+        let ranges: Vec<Range<usize>> = if shown.color.is_some() {
+            projected.iter().map(|(range, _)| range.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        state.projected = projected;
         state.applied = Some((applied, shown.content.downgrade()));
-        let text = SharedString::from(shown.shown.to_string());
+        let text = if shown.color.is_some() {
+            SharedString::from(shown.shown.to_string())
+        } else {
+            SharedString::default()
+        };
         shown.content.update(cx, |content, cx| {
-            content.set_spell_marks(text, Arc::new(ranges), Some(shown.color), cx)
+            content.set_spell_marks(text, Arc::new(ranges), shown.color, cx)
         });
     }
 
@@ -208,6 +474,7 @@ impl ReadSpelling {
         self.task = None;
         self.request = None;
         self.result = None;
+        self.projected.clear();
         self.error = None;
     }
 }
@@ -224,6 +491,18 @@ pub fn project(
     shown: &str,
     ranges: impl IntoIterator<Item = Range<usize>>,
 ) -> Vec<Range<usize>> {
+    project_indexed(checked, shown, ranges.into_iter().map(|r| (r, ())))
+        .into_iter()
+        .map(|(r, ())| r)
+        .collect()
+}
+
+/// Like [`project`], preserving a payload `T` (such as a match index) per range.
+pub fn project_indexed<T>(
+    checked: &str,
+    shown: &str,
+    ranges: impl IntoIterator<Item = (Range<usize>, T)>,
+) -> Vec<(Range<usize>, T)> {
     let valid = |range: &Range<usize>| {
         range.start < range.end
             && range.end <= checked.len()
@@ -231,17 +510,17 @@ pub fn project(
             && checked.is_char_boundary(range.end)
     };
     if checked == shown {
-        return ranges.into_iter().filter(valid).collect();
+        return ranges.into_iter().filter(|(r, _)| valid(r)).collect();
     }
     let pieces = shared_pieces(checked, shown);
     ranges
         .into_iter()
-        .filter(valid)
-        .filter_map(|range| {
+        .filter(|(r, _)| valid(r))
+        .filter_map(|(range, tag)| {
             let at = pieces.partition_point(|&(old, _, len)| old + len <= range.start);
             let &(old, new, len) = pieces.get(at)?;
             (old <= range.start && range.end <= old + len)
-                .then(|| new + range.start - old..new + range.end - old)
+                .then(|| (new + range.start - old..new + range.end - old, tag))
         })
         .collect()
 }
@@ -457,7 +736,7 @@ mod tests {
             checked: checked.clone(),
             shown: shown_text.clone(),
             content: content.clone(),
-            color: gpui::red(),
+            color: Some(gpui::red()),
         };
         let sync = |cx: &mut gpui::TestAppContext, shown: Option<Shown>| {
             host.update(cx, |host, cx| ReadSpelling::sync(host, spelling, shown, cx));
@@ -517,5 +796,279 @@ mod tests {
         sync(cx, None);
         assert!(host.read_with(cx, |host, _| host.spelling.request.is_none()));
         assert!(marks(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn offer_at_distinguishes_misleading_link_and_repeated_words_with_highlight_on_and_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use okilum_core::spellcheck::languagetool::Match;
+        use okilum_shell_kit::reader_ui_state;
+        let temp = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            reader_ui_state::install(temp.path(), cx);
+            let mut s = settings("auto");
+            s.read.show = false;
+            s.read.correct = true;
+            reader_ui_state::set_spellcheck(s, cx);
+        });
+        let frontmatter = "---\ntags: [spelling]\n---\n";
+        let body = "# Read correction\n\nA [label](dest) speling slip.\n\nA label speling slip.\n";
+        let canonical: Arc<str> = format!("{frontmatter}{body}").into();
+        let checked: Arc<str> = body.into();
+        let shown_text: Arc<str> = body.into();
+        let content = cx.update(|cx| cx.new(|cx| TextViewState::markdown(body, cx)));
+        let host = cx.update(|cx| cx.new(|_| Host::default()));
+        let sync = |cx: &mut gpui::TestAppContext, color: Option<Hsla>| {
+            let s = Shown {
+                path: "note.md".into(),
+                checked: checked.clone(),
+                shown: shown_text.clone(),
+                content: content.clone(),
+                color,
+            };
+            host.update(cx, |host, cx| {
+                ReadSpelling::sync(host, spelling, Some(s), cx)
+            });
+            cx.run_until_parked();
+        };
+
+        // Highlight OFF, Offer corrections ON.
+        sync(cx, None);
+        let first_body = body.find("speling").unwrap();
+        let second_body = body.rfind("speling").unwrap();
+        assert_ne!(first_body, second_body);
+        let make_match = |start: usize| Match {
+            range: start..start + "speling".len(),
+            message: "Possible spelling mistake found.".into(),
+            short_message: "Spelling mistake".into(),
+            replacements: vec!["spelling".into()],
+            rule_id: "MORFOLOGIK_RULE_EN_US".into(),
+            issue_type: "misspelling".into(),
+        };
+        host.update(cx, |host, _| {
+            host.spelling.set_result_for_test(Checked {
+                matches: vec![make_match(first_body), make_match(second_body)],
+                ..Checked::default()
+            });
+        });
+        sync(cx, None);
+        assert!(
+            content
+                .read_with(cx, |c, _| c.spell_mark_ranges())
+                .is_empty(),
+            "no underlines while Highlight is off"
+        );
+
+        let offer_first = host.read_with(cx, |host, _| {
+            host.spelling
+                .offer_at("note.md", &canonical, &shown_text, first_body + 2)
+                .expect("first occurrence offered")
+        });
+        let offer_second = host.read_with(cx, |host, _| {
+            host.spelling
+                .offer_at("note.md", &canonical, &shown_text, second_body + 2)
+                .expect("second occurrence offered")
+        });
+        let first_canonical = frontmatter.len() + first_body;
+        let second_canonical = frontmatter.len() + second_body;
+        assert_eq!(
+            offer_first.corrections[0].range,
+            first_canonical..first_canonical + 7
+        );
+        assert_eq!(
+            offer_second.corrections[0].range,
+            second_canonical..second_canonical + 7
+        );
+        assert_eq!(
+            &canonical[offer_first.corrections[0].range.clone()],
+            "speling"
+        );
+        assert_eq!(
+            &canonical[offer_second.corrections[0].range.clone()],
+            "speling"
+        );
+        // Clean word and stale guards return None.
+        host.read_with(cx, |host, _| {
+            assert!(host
+                .spelling
+                .offer_at("note.md", &canonical, &shown_text, 2)
+                .is_none());
+            assert!(host
+                .spelling
+                .offer_at("other.md", &canonical, &shown_text, first_body + 2)
+                .is_none());
+            let stale_canonical: Arc<str> = canonical.replace("slip", "typo").into();
+            assert!(host
+                .spelling
+                .offer_at("note.md", &stale_canonical, &shown_text, first_body + 2)
+                .is_none());
+            assert!(host
+                .spelling
+                .offer_at("note.md", &canonical, "different shown", first_body + 2)
+                .is_none());
+        });
+
+        // Toggle Highlight ON: underlines appear without re-sending the check,
+        // and both occurrences still resolve accurately.
+        let sent_before = host.read_with(cx, |host, _| host.spelling.sent);
+        sync(cx, Some(gpui::red()));
+        assert_eq!(
+            host.read_with(cx, |host, _| host.spelling.sent),
+            sent_before
+        );
+        assert_eq!(
+            content.read_with(cx, |c, _| c.spell_mark_ranges()).len(),
+            2,
+            "both occurrences underlined"
+        );
+        host.read_with(cx, |host, _| {
+            assert_eq!(
+                host.spelling
+                    .offer_at("note.md", &canonical, &shown_text, first_body + 2)
+                    .unwrap()
+                    .corrections[0]
+                    .range,
+                first_canonical..first_canonical + 7
+            );
+        });
+    }
+
+    #[test]
+    fn validate_pre_edit_refuses_editing_wrong_note_stale_and_mismatch() {
+        let source: Arc<str> = "A [label](dest) speling slip.\n".into();
+        let start = source.find("speling").unwrap();
+        let good = ReadCorrection {
+            rel: "note.md".into(),
+            source: source.clone(),
+            range: start..start + 7,
+            word: "speling".into(),
+            replacement: "spelling".into(),
+        };
+        assert_eq!(
+            validate_pre_edit(&good, false, "note.md", Some(&source)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_pre_edit(&good, true, "note.md", Some(&source)),
+            Err(Refused::Editing)
+        );
+        assert_eq!(
+            validate_pre_edit(&good, false, "other.md", Some(&source)),
+            Err(Refused::WrongNote)
+        );
+        assert_eq!(
+            validate_pre_edit(&good, false, "note.md", Some("changed")),
+            Err(Refused::Stale)
+        );
+        assert_eq!(
+            validate_pre_edit(&good, false, "note.md", None),
+            Err(Refused::Stale)
+        );
+        let shifted = ReadCorrection {
+            range: start + 1..start + 8,
+            ..good
+        };
+        assert_eq!(
+            validate_pre_edit(&shifted, false, "note.md", Some(&source)),
+            Err(Refused::Mismatch)
+        );
+    }
+
+    #[gpui::test]
+    fn apply_in_editor_replaces_exact_occurrence_supports_undo_and_refuses_drift(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Focusable as _, Render};
+        use gpui_component::input::{Editor, Undo};
+        struct EditorHost(Entity<EditorState>);
+        impl Render for EditorHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                Editor::new(&self.0)
+            }
+        }
+        cx.update(crate::test_init);
+        let source: Arc<str> = "---\ntags: [notes]\n---\n# Read\n\nA [label](dest) speling slip.\n\nA label speling slip.\n".into();
+        let first = source.find("speling").unwrap();
+        let second = source.rfind("speling").unwrap();
+        let mut input_entity = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx);
+                state.set_value(source.to_string(), window, cx);
+                state
+            });
+            input.read(cx).focus_handle(cx).focus(window, cx);
+            input_entity = Some(input.clone());
+            let host = cx.new(|_| EditorHost(input));
+            gpui_component::Root::new(host, window, cx)
+        });
+        let input = input_entity.unwrap();
+        visual.run_until_parked();
+
+        // Replace only the first occurrence and undo it.
+        let fix_first = ReadCorrection {
+            rel: "note.md".into(),
+            source: source.clone(),
+            range: first..first + 7,
+            word: "speling".into(),
+            replacement: "spelling".into(),
+        };
+        let res = input.update_in(visual, |state, window, cx| {
+            apply_in_editor(&fix_first, state, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(res, Ok(()));
+        assert_eq!(
+            input.read_with(visual, |s, _| s.text().to_string()),
+            source.replacen("speling", "spelling", 1)
+        );
+        visual.dispatch_action(Undo);
+        visual.run_until_parked();
+        assert_eq!(
+            input.read_with(visual, |s, _| s.text().to_string()),
+            source.as_ref()
+        );
+
+        // Replace only the second occurrence and undo it.
+        let fix_second = ReadCorrection {
+            rel: "note.md".into(),
+            source: source.clone(),
+            range: second..second + 7,
+            word: "speling".into(),
+            replacement: "spelling".into(),
+        };
+        let res = input.update_in(visual, |state, window, cx| {
+            apply_in_editor(&fix_second, state, window, cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(res, Ok(()));
+        let mut expected_second = source.to_string();
+        expected_second.replace_range(second..second + 7, "spelling");
+        assert_eq!(
+            input.read_with(visual, |s, _| s.text().to_string()),
+            expected_second
+        );
+        visual.dispatch_action(Undo);
+        visual.run_until_parked();
+        assert_eq!(
+            input.read_with(visual, |s, _| s.text().to_string()),
+            source.as_ref()
+        );
+
+        // Editor text drifted from correction.source: refused without mutation.
+        let drifted = ReadCorrection {
+            source: Arc::from(source.replace("slip", "typo")),
+            ..fix_first
+        };
+        let res = input.update_in(visual, |state, window, cx| {
+            apply_in_editor(&drifted, state, window, cx)
+        });
+        assert_eq!(res, Err(Refused::EditorDiffers));
+        assert_eq!(
+            input.read_with(visual, |s, _| s.text().to_string()),
+            source.as_ref()
+        );
     }
 }

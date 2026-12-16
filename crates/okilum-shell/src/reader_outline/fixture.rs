@@ -117,8 +117,8 @@ impl OutlineReader {
 
 /// Read access to the Reader state the outline tests assert.
 pub struct ReaderRef<'a> {
-    reader: &'a Reader,
-    cx: &'a App,
+    pub(crate) reader: &'a Reader,
+    pub(crate) cx: &'a App,
 }
 
 impl<'a> ReaderRef<'a> {
@@ -189,9 +189,9 @@ impl<'a> ReaderRef<'a> {
 
 /// Mutable access to a Reader inside its window, for outline test actions.
 pub struct ReaderMut<'a, 'w> {
-    reader: &'a mut Reader,
-    window: &'a mut Window,
-    cx: &'a mut Context<'w, Reader>,
+    pub(crate) reader: &'a mut Reader,
+    pub(crate) window: &'a mut Window,
+    pub(crate) cx: &'a mut Context<'w, Reader>,
 }
 
 impl ReaderMut<'_, '_> {
