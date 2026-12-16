@@ -35,7 +35,8 @@ pub fn install(cx: &mut Context<EditorState>) {
             let _ = editor.update(cx, |editor, cx| {
                 if editor.source_stamp() == stamp {
                     classified.set(Some(stamp));
-                    editor.set_line_adornments(stamp.generation, lines, marker, cx);
+                    let rev = editor.document_revision();
+                    editor.set_line_adornments(rev, lines, marker, cx);
                 } else {
                     // Another edit arrived during parsing. Start again from the
                     // current revision; the old result never reaches the paint.
@@ -46,7 +47,10 @@ pub fn install(cx: &mut Context<EditorState>) {
         .detach();
     })
     .detach();
-    cx.notify();
+    let entity = cx.entity();
+    cx.defer(move |cx| {
+        entity.update(cx, |_, cx| cx.notify());
+    });
 }
 
 fn marker(line: usize, width: Pixels, height: Pixels, cx: &mut App) -> AnyElement {

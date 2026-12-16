@@ -365,7 +365,12 @@ impl Reader {
         } else {
             Vec::new()
         };
+        let live_host = editing.live_host.clone();
+        let host_ranges = ranges.clone();
         if ranges.is_empty() && editing.spelling.decorations.is_none() {
+            live_host.update(cx, |host, cx| {
+                host.set_spelling_underlines(Vec::new(), danger, cx);
+            });
             return;
         }
         let style = HighlightStyle {
@@ -392,6 +397,9 @@ impl Reader {
                 .collect(),
             cx,
         );
+        live_host.update(cx, |host, cx| {
+            host.set_spelling_underlines(host_ranges, danger, cx);
+        });
     }
 
     pub(crate) fn apply_spelling_correction(
@@ -466,10 +474,18 @@ impl Reader {
         };
         let state = editing.input.read(cx);
         let caret = state.cursor();
-        let position = state
-            .range_to_bounds(&(caret..caret))
-            .map(|bounds| bounds.bottom_left())
-            .unwrap_or_else(|| window.mouse_position());
+        let position = if editing.live_preview.enabled {
+            editing
+                .live_host
+                .read(cx)
+                .caret_bounds(cx)
+                .map(|bounds| bounds.bottom_left())
+        } else {
+            state
+                .range_to_bounds(&(caret..caret))
+                .map(|bounds| bounds.bottom_left())
+        }
+        .unwrap_or_else(|| window.mouse_position());
         let menu = menu(
             NativeMenu::new(),
             &editing.spelling.shared,

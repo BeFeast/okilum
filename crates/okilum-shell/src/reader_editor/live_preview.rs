@@ -459,7 +459,7 @@ impl Reader {
         if enabled {
             live_host.focus_handle(cx).focus(window, cx);
         } else {
-            input.focus_handle(cx).focus(window, cx);
+            input.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
     }
