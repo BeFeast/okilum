@@ -1,0 +1,88 @@
+# Issue #3947: the LanguageTool suggestion popup shows the match's category
+# (rule.category.name from /v2/check), its message, the replacements and
+# Ignore, in Read and in Edit mode. Ignore hides that rule on that word for
+# the rest of the session (every occurrence, both modes) and sends nothing to
+# LanguageTool. Paraphrase is ruled out: the public /v2 API has no such
+# endpoint (docs/spellcheck-languagetool-api.md).
+# 1. Read: left-click the first "speling" → category, message, "spelling",
+#    Ignore. Ignore → both "speling" underlines go, "teh" keeps its own, and
+#    no request is sent.
+# 2. Edit: the note is checked again; "speling" stays unmarked, "teh" is
+#    underlined. Right-click "teh" → category and Ignore at the top of the
+#    editor menu; Ignore removes its underline without a request or an edit.
+note: |
+  # Suggestion popup
+
+  A speling slip and teh end.
+
+  Another speling here.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  spellcheck:
+    enabled: true
+    endpoint: '{languagetool_endpoint}'
+    language: auto
+    read: {show: true, correct: true}
+    edit: {show: true, correct: true}
+languagetool_mock: true
+region: [292, 100, 782, 560]
+ready_text: Another speling here
+# OCR reads the first popup line under the pointer as "/NPossible Typo" and
+# the message beside "Anoth…" as "possible spelling …", so the checks use the
+# stable parts of both lines.
+steps:
+  - id: read-checked
+    wait: 2.5
+    text: [A speling slip and teh end, Another speling here]
+    languagetool_requests:
+      count: 1
+    word_pixels:
+      - {word: speling, expression: &amber 'r-b>0.12 && g-b>0.05 && abs((r-b)/(g-b)-1.53)<0.15 ? 1 : 0', min: 50}
+      - {word: teh, expression: *amber, min: 30}
+  - id: read-popup
+    click_word: {word: speling}
+    wait: 0.8
+    text_order: [Typo, spelling mistake found, spelling, Ignore]
+  - id: read-ignore
+    click_word: {word: Ignore}
+    wait: 1.0
+    text: [A speling slip and teh end, Another speling here]
+    text_absent: [Typo, spelling mistake found]
+    languagetool_requests:
+      count: 1
+    word_pixels:
+      - {word: speling, expression: *amber, max: 25}
+      - {word: here, expression: *amber, max: 25}
+      - {word: teh, expression: *amber, min: 30}
+  - id: focus-note
+    click: [700, 500]
+    wait: 0.3
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 3.0
+    text: A speling slip and teh end
+    languagetool_requests:
+      count: 2
+    word_pixels:
+      # The Edit underline under "teh" measured 8 px of this red on
+      # 472e9ad88; no underline measures 0.
+      - {word: speling, expression: &red 'r>0.7 && g<0.45 && b<0.45 ? 1 : 0', max: 2}
+      - {word: teh, expression: *red, min: 5}
+  - id: edit-menu
+    right_click_word: {word: teh}
+    wait: 0.8
+    text_order: [Typo, spelling mistake found, Ignore, Cut]
+  - id: edit-ignore
+    click_word: {word: Ignore}
+    wait: 1.5
+    text: A speling slip and teh end
+    text_absent: [Typo, spelling mistake found]
+    languagetool_requests:
+      count: 2
+    word_pixels:
+      - {word: teh, expression: *red, max: 2}
+      - {word: speling, expression: *red, max: 2}

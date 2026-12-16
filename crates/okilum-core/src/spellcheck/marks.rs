@@ -173,6 +173,14 @@ impl Marks {
         self.matches.len() != before
     }
 
+    /// Forget the marks `ignored` covers in `text`, the text the marks are
+    /// for (#3947). Returns whether any was dropped.
+    pub fn ignore(&mut self, ignored: &super::languagetool::Ignored, text: &str) -> bool {
+        let before = self.matches.len();
+        self.matches.retain(|m| !ignored.covers(m, text));
+        self.matches.len() != before
+    }
+
     /// The mark under the caret: the caret inside it or at either end.
     pub fn at(&self, offset: usize) -> Option<&Match> {
         self.matches
@@ -184,6 +192,7 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spellcheck::languagetool::Ignored;
 
     fn found(range: Range<usize>) -> Match {
         Match {
@@ -193,6 +202,7 @@ mod tests {
             replacements: vec!["fix".into()],
             rule_id: "MORFOLOGIK_RULE_EN_US".into(),
             issue_type: "misspelling".into(),
+            category: "Possible Typo".into(),
         }
     }
 
@@ -309,5 +319,25 @@ mod tests {
         marks.checked(0..100, partial);
         assert!(marks.matches().is_empty());
         assert_eq!(marks.dirty(), Some(60..100));
+    }
+
+    #[test]
+    fn ignoring_a_rule_on_a_word_drops_every_occurrence_only() {
+        let text = "a teh b teh c tehx";
+        let mut marks = Marks::default();
+        marks.checked(0..text.len(), checked(&[2..5, 8..11, 14..18]));
+        let mut ignored = Ignored::default();
+        assert!(!marks.ignore(&ignored, text));
+        assert!(ignored.insert("OTHER_RULE", "teh"));
+        assert!(!marks.ignore(&ignored, text));
+        assert!(ignored.insert("MORFOLOGIK_RULE_EN_US", "teh"));
+        assert!(!ignored.insert("MORFOLOGIK_RULE_EN_US", "teh"));
+        assert!(marks.ignore(&ignored, text));
+        let starts: Vec<_> = marks.matches().iter().map(|m| m.range.start).collect();
+        assert_eq!(starts, [14]);
+        let mut found = checked(&[2..5, 14..18]);
+        assert!(ignored.retain(&mut found, text));
+        assert_eq!(found.matches.len(), 1);
+        assert_eq!(found.matches[0].text(), "Possible spelling mistake found.");
     }
 }

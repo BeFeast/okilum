@@ -3,10 +3,11 @@
 //! While Settings → Spelling has the service on and an Edit-mode switch on,
 //! the paragraphs typed in are sent to LanguageTool once typing pauses
 //! ([`spellcheck::DEBOUNCE`]). *Highlight mistakes* underlines what comes
-//! back; *Offer corrections* lists the server's message and replacements for
-//! the mistake under the caret, on right-click and with Alt+Enter. A
-//! replacement goes through the editor's ordinary undoable edit. The two
-//! switches act independently.
+//! back; *Offer corrections* lists the server's category, message and
+//! replacements for the mistake under the caret, plus Ignore (#3947), on
+//! right-click and with Alt+Enter. A replacement goes through the editor's
+//! ordinary undoable edit; Ignore hides that rule on that word for the
+//! session without a request. The two switches act independently.
 //!
 //! A result is used only for the text it was computed for: any edit while a
 //! check runs cancels it, and its marks are dropped when the note changed.
@@ -33,6 +34,25 @@ pub(crate) struct ApplySpellingCorrection {
     range: Range<usize>,
     word: String,
     replacement: String,
+}
+
+/// Ignore `rule_id` on `word` for the session (#3947); `range` is where it
+/// was chosen, in the text of `stamp`.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = okilum, no_json, no_register)]
+pub(crate) struct IgnoreSpellingMatch {
+    rule_id: String,
+    word: String,
+}
+
+/// What the menu shows for the mistake under the caret.
+#[derive(Clone, PartialEq)]
+pub(super) struct Offer {
+    /// LanguageTool's `rule.category.name`; empty when none was sent.
+    category: String,
+    message: String,
+    corrections: Vec<ApplySpellingCorrection>,
+    ignore: IgnoreSpellingMatch,
 }
 
 /// What the editor's menu builder may read: it cannot read the editor.
@@ -106,35 +126,37 @@ pub(super) fn menu(
     shared: &Rc<std::cell::RefCell<Shared>>,
     caret: Option<(SourceStamp, usize)>,
 ) -> NativeMenu {
-    let Some((message, corrections)) = corrections(&shared.borrow(), caret) else {
+    let Some(offer) = corrections(&shared.borrow(), caret) else {
         return menu;
     };
-    let menu = menu.menu_with_disabled(message, true, Box::new(gpui::NoAction));
-    let menu = if corrections.is_empty() {
+    let menu = if offer.category.is_empty() {
+        menu
+    } else {
+        menu.menu_with_disabled(offer.category, true, Box::new(gpui::NoAction))
+    };
+    let menu = menu.menu_with_disabled(offer.message, true, Box::new(gpui::NoAction));
+    let menu = if offer.corrections.is_empty() {
         menu.menu_with_disabled("No suggestions", true, Box::new(gpui::NoAction))
     } else {
-        corrections.into_iter().fold(menu, |menu, correction| {
-            menu.menu(correction.replacement.clone(), Box::new(correction))
-        })
+        offer
+            .corrections
+            .into_iter()
+            .fold(menu, |menu, correction| {
+                menu.menu(correction.replacement.clone(), Box::new(correction))
+            })
     };
     menu.separator()
+        .menu("Ignore", Box::new(offer.ignore))
+        .separator()
 }
 
-fn corrections(
-    shared: &Shared,
-    caret: Option<(SourceStamp, usize)>,
-) -> Option<(String, Vec<ApplySpellingCorrection>)> {
+fn corrections(shared: &Shared, caret: Option<(SourceStamp, usize)>) -> Option<Offer> {
     let (stamp, offset) = caret?;
     if !shared.correct || shared.stamp != Some(stamp) {
         return None;
     }
     let found = shared.marks.at(offset)?;
     let word = shared.text.as_deref()?.get(found.range.clone())?.to_owned();
-    let message = if found.message.is_empty() {
-        found.short_message.clone()
-    } else {
-        found.message.clone()
-    };
     let corrections = found
         .replacements
         .iter()
@@ -144,7 +166,15 @@ fn corrections(
             replacement: replacement.clone(),
         })
         .collect();
-    Some((message, corrections))
+    Some(Offer {
+        category: found.category.clone(),
+        message: found.text().to_owned(),
+        corrections,
+        ignore: IgnoreSpellingMatch {
+            rule_id: found.rule_id.clone(),
+            word,
+        },
+    })
 }
 
 impl Reader {
@@ -395,6 +425,29 @@ impl Reader {
             }
             state.replace_source_range(action.range.clone(), &action.replacement, window, cx)
         });
+    }
+
+    /// Ignore: drop this rule on this word from the marks now and from
+    /// every later check this session. Sends nothing; the text is unchanged.
+    pub(crate) fn ignore_spelling_match(
+        &mut self,
+        action: &IgnoreSpellingMatch,
+        cx: &mut Context<Self>,
+    ) {
+        okilum_shell_kit::spellcheck_service::ignore(&action.rule_id, &action.word, cx);
+        let ignored = okilum_shell_kit::spellcheck_service::ignored(cx);
+        let Some(editing) = self.spelling() else {
+            return;
+        };
+        let dropped = {
+            let mut shared = editing.spelling.shared.borrow_mut();
+            let Shared { marks, text, .. } = &mut *shared;
+            text.as_deref()
+                .is_some_and(|text| marks.ignore(&ignored, text))
+        };
+        if dropped {
+            self.spelling_paint(cx);
+        }
     }
 
     /// Alt+Enter: the correction menu for the mistake under the caret.

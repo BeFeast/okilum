@@ -4,7 +4,7 @@ use gpui_component::menu::PopupMenu;
 use okilum_core::spellcheck::{wants_check, Action, Mode};
 use okilum_shell_text::reader_spellcheck::{
     add_offer_items, apply_in_editor, build_offer_popup, validate_pre_edit, ReadCorrection,
-    ReadOffer, ReadSpelling, Refused, Shown, STALE_TOAST,
+    ReadIgnore, ReadOffer, ReadSpelling, Refused, Shown, STALE_TOAST,
 };
 
 fn pick_cb(
@@ -12,6 +12,12 @@ fn pick_cb(
 ) -> impl Fn(ReadCorrection, &mut Window, &mut App) + Clone + 'static {
     move |c, w, cx| {
         let _ = r.update(cx, |r, cx| r.apply_read_correction(&c, w, cx));
+    }
+}
+
+fn ignore_cb(r: WeakEntity<Reader>) -> impl Fn(ReadIgnore, &mut Window, &mut App) + 'static {
+    move |i, _, cx| {
+        let _ = r.update(cx, |r, cx| r.ignore_read_spelling(&i, cx));
     }
 }
 
@@ -27,7 +33,7 @@ pub(super) fn context_menu(
         s.read_spelling_offer(seg, off, cx)
     });
     match offer {
-        Some(o) => add_offer_items(menu, o, pick_cb(r.clone())).separator(),
+        Some(o) => add_offer_items(menu, o, pick_cb(r.clone()), ignore_cb(r.clone())).separator(),
         None => menu,
     }
 }
@@ -84,6 +90,7 @@ impl Reader {
         let popup = build_offer_popup(
             offer,
             pick_cb(cx.entity().downgrade()),
+            ignore_cb(cx.entity().downgrade()),
             |r: &mut Self, cx| {
                 r.file_menu = None;
                 cx.notify();
@@ -92,6 +99,15 @@ impl Reader {
             cx,
         );
         self.file_menu = Some((popup, pos));
+        cx.notify();
+    }
+
+    /// Ignore: hide this rule on this word for the session, here and in Edit
+    /// (#3947). Nothing is sent and the note is not changed.
+    pub(crate) fn ignore_read_spelling(&mut self, ignore: &ReadIgnore, cx: &mut Context<Self>) {
+        okilum_shell_kit::spellcheck_service::ignore(&ignore.rule_id, &ignore.word, cx);
+        self.file_menu = None;
+        self.spellcheck.drop_ignored(cx);
         cx.notify();
     }
 

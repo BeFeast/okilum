@@ -13,7 +13,7 @@
 use gpui::{App, AsyncApp, Global, Task};
 use okilum_core::spellcheck::{
     self,
-    languagetool::{self, CheckError, Checked, Credentials},
+    languagetool::{self, CheckError, Checked, Credentials, Ignored},
     Mode, Scheduler, Settings, Ticket,
 };
 use std::ops::Range;
@@ -178,6 +178,7 @@ impl NoteChecks {
             None,
             self.scheduler.begin(),
             spellcheck::DEBOUNCE,
+            true,
             cx,
         ))
     }
@@ -203,6 +204,7 @@ impl NoteChecks {
             Some(range),
             self.scheduler.begin(),
             Duration::ZERO,
+            true,
             cx,
         ))
     }
@@ -226,8 +228,32 @@ pub fn check_sample(cx: &mut App) -> Option<CheckTask> {
         None,
         ticket,
         Duration::ZERO,
+        // The sample shows what the server finds, whatever was ignored.
+        false,
         cx,
     ))
+}
+
+/// What the user ignored this session (#3947). Kept in memory only: it is
+/// never written to disk and never sent to LanguageTool.
+#[derive(Default)]
+struct SessionIgnored(Ignored);
+impl Global for SessionIgnored {}
+
+/// The matches ignored so far this session.
+pub fn ignored(cx: &App) -> Ignored {
+    cx.try_global::<SessionIgnored>()
+        .map(|ignored| ignored.0.clone())
+        .unwrap_or_default()
+}
+
+/// Ignore `rule_id` on `word` until Okilum quits, in every note and mode.
+/// Checks that finish from now on leave it out; the caller drops the marks
+/// already shown.
+pub fn ignore(rule_id: &str, word: &str, cx: &mut App) {
+    cx.default_global::<SessionIgnored>()
+        .0
+        .insert(rule_id, word);
 }
 
 /// Bumped whenever Settings → Spelling changes, so open notes can follow a
@@ -246,6 +272,7 @@ fn run(
     range: Option<Range<usize>>,
     ticket: Ticket,
     debounce: Duration,
+    skip_ignored: bool,
     cx: &mut App,
 ) -> CheckTask {
     cx.spawn(async move |cx| {
@@ -277,8 +304,19 @@ fn run(
                 };
                 let range = range.unwrap_or(0..text.len());
                 languagetool::check_within(&request, &text, range, &|| checking.cancelled())
+                    .map(|found| found.map(|found| (found, text)))
             })
             .await;
+        // Read what was ignored once the answer is in, so an Ignore made
+        // while the request ran still applies.
+        let result = result.map(|found| {
+            found.map(|(mut found, text)| {
+                if skip_ignored {
+                    cx.update(|cx| ignored(cx)).retain(&mut found, &text);
+                }
+                found
+            })
+        });
         if let Err(CheckError::RateLimited(wait)) = &result {
             let until = Instant::now() + wait.unwrap_or(RATE_LIMIT_PAUSE);
             cx.update(|cx| cx.default_global::<Premium>().paused_until = Some(until));
@@ -359,6 +397,30 @@ mod tests {
             assert!(!session_only(cx));
             assert!(matches!(key_state(cx), KeyState::Known(None)));
             drop(removed);
+        });
+    }
+
+    #[gpui::test]
+    fn ignoring_is_kept_for_the_session_and_filters_a_check(cx: &mut gpui::TestAppContext) {
+        use okilum_core::spellcheck::languagetool::Match;
+        cx.update(|cx| {
+            assert!(ignored(cx).is_empty());
+            ignore("MORFOLOGIK_RULE_EN_US", "teh", cx);
+            let text = "teh end";
+            let mut found = Checked {
+                matches: vec![Match {
+                    range: 0..3,
+                    message: "Possible spelling mistake found.".into(),
+                    short_message: String::new(),
+                    replacements: vec!["the".into()],
+                    rule_id: "MORFOLOGIK_RULE_EN_US".into(),
+                    issue_type: "misspelling".into(),
+                    category: "Possible Typo".into(),
+                }],
+                ..Checked::default()
+            };
+            assert!(ignored(cx).retain(&mut found, text));
+            assert!(found.matches.is_empty());
         });
     }
 }

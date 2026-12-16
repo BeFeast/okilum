@@ -1244,6 +1244,11 @@ impl Reader {
                 },
             ))
             .on_action(cx.listener(
+                |this, action: &crate::reader_editor::IgnoreSpellingMatch, _, cx| {
+                    this.ignore_spelling_match(action, cx)
+                },
+            ))
+            .on_action(cx.listener(
                 |this, _: &crate::reader_editor::ShowSpellingCorrections, window, cx| {
                     this.show_spelling_corrections(window, cx)
                 },

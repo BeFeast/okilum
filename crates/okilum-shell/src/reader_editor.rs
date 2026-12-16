@@ -22,7 +22,7 @@ mod paste_jobs;
 mod paste_upload;
 mod recovery;
 mod spelling;
-pub(crate) use spelling::{ApplySpellingCorrection, ShowSpellingCorrections};
+pub(crate) use spelling::{ApplySpellingCorrection, IgnoreSpellingMatch, ShowSpellingCorrections};
 mod status;
 mod tables;
 #[cfg(test)]

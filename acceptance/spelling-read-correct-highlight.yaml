@@ -39,12 +39,12 @@ steps:
   - id: left-click-first-mistake
     click_word: {word: speling}
     wait: 0.8
-    text: [Possible spelling mistake found, spelling]
+    text: [spelling mistake found, spelling]
   - id: apply-first-correction
-    click_word: {word: spelling, below: Possible}
+    click_word: {word: spelling, below: found}
     wait: 1.5
     text: ['# Read correction', 'A [label](dest) spelling slip.', 'A label speling slip.']
-    text_absent: [Possible spelling mistake found]
+    text_absent: [spelling mistake found]
   - id: undo-first-correction
     keys: [z]
     mods: [ctrl]
@@ -65,7 +65,7 @@ steps:
     click_word: {word: spelling, below: mistake}
     wait: 1.5
     text: ['# Read correction', 'A [label](dest) speling slip.', 'A label spelling slip.']
-    text_absent: [Possible spelling mistake found]
+    text_absent: [spelling mistake found]
   - id: undo-second-correction
     keys: [z]
     mods: [ctrl]

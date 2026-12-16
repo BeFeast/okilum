@@ -736,6 +736,53 @@ pub struct Match {
     pub rule_id: String,
     /// `misspelling`, `grammar`, `typographical`, …
     pub issue_type: String,
+    /// The rule's category as LanguageTool names it (`rule.category.name`,
+    /// "Possible Typo", "Grammar", …); empty when the server sent none.
+    pub category: String,
+}
+
+impl Match {
+    /// The text shown for the mistake: `message`, or `shortMessage` when the
+    /// server left the message empty.
+    pub fn text(&self) -> &str {
+        if self.message.is_empty() {
+            &self.short_message
+        } else {
+            &self.message
+        }
+    }
+}
+
+/// Matches the user chose to ignore for this session (#3947): one rule on
+/// one word, wherever it occurs. Nothing here is sent to LanguageTool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ignored(std::collections::HashSet<(String, String)>);
+
+impl Ignored {
+    /// Ignore `rule_id` on `word`. Returns whether it was new.
+    pub fn insert(&mut self, rule_id: &str, word: &str) -> bool {
+        self.0.insert((rule_id.to_owned(), word.to_owned()))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `found`, a match in `text`, is ignored.
+    pub fn covers(&self, found: &Match, text: &str) -> bool {
+        !self.0.is_empty()
+            && text
+                .get(found.range.clone())
+                .is_some_and(|word| self.0.contains(&(found.rule_id.clone(), word.to_owned())))
+    }
+
+    /// Drop the ignored matches of a check of `text`. Returns whether any
+    /// was dropped.
+    pub fn retain(&self, checked: &mut Checked, text: &str) -> bool {
+        let before = checked.matches.len();
+        checked.matches.retain(|found| !self.covers(found, text));
+        checked.matches.len() != before
+    }
 }
 
 /// What one check found.
@@ -856,6 +903,7 @@ pub fn parse(
                         .collect(),
                     rule_id: rule.id,
                     issue_type: rule.issue_type.unwrap_or_default(),
+                    category: rule.category.map(|c| c.name).unwrap_or_default(),
                 }
             })
         })
@@ -937,6 +985,14 @@ struct RawRule {
     id: String,
     #[serde(default, rename = "issueType")]
     issue_type: Option<String>,
+    #[serde(default)]
+    category: Option<RawCategory>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCategory {
+    #[serde(default)]
+    name: String,
 }
 
 /// What [`check`] sends.
@@ -1325,6 +1381,19 @@ mod tests {
         ] {
             assert!(error.status_text().starts_with("LanguageTool"));
         }
+    }
+
+    #[test]
+    fn category_comes_from_the_rule_and_text_falls_back_to_the_short_message() {
+        let body = r#"{"matches":[
+            {"message":"","shortMessage":"Agreement","offset":0,"length":2,
+             "rule":{"id":"R","issueType":"grammar","category":{"id":"GRAMMAR","name":"Grammar"}}},
+            {"message":"m","offset":0,"length":2,"rule":{"id":"S"}}]}"#;
+        let checked = parse(200, None, body, "Hi", &(0..2)).unwrap();
+        assert_eq!(checked.matches[0].category, "Grammar");
+        assert_eq!(checked.matches[0].text(), "Agreement");
+        assert_eq!(checked.matches[1].category, "");
+        assert_eq!(checked.matches[1].text(), "m");
     }
 
     #[test]

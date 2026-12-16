@@ -1125,8 +1125,11 @@ def start_languagetool_mock(output, spec):
                                 'replacements': [{'value': fix}],
                                 'offset': offset + len(piece[:found.start()].encode('utf-16-le')) // 2,
                                 'length': len(found.group(0).encode('utf-16-le')) // 2,
+                                # Category as api.languagetool.org sends it for en-US (#3947).
                                 'rule': {'id': 'MORFOLOGIK_RULE_RU_RU' if russian else 'MORFOLOGIK_RULE_EN_US',
-                                         'issueType': 'misspelling'},
+                                         'description': 'Possible spelling mistake',
+                                         'issueType': 'misspelling',
+                                         'category': {'id': 'TYPOS', 'name': 'Possible Typo'}},
                             })
                 offset += len(piece.encode('utf-16-le')) // 2
             code = 'ru-RU' if russian else 'en-US'

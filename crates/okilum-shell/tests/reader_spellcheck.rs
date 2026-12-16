@@ -67,6 +67,7 @@ fn seed_matches(
             replacements: vec!["spelling".into()],
             rule_id: "MORFOLOGIK_RULE_EN_US".into(),
             issue_type: "misspelling".into(),
+            category: "Possible Typo".into(),
         };
         let (marks, _, shown) = r.seed_read_spelling(Checked {
             matches: vec![mk(first), mk(second)],

@@ -88,6 +88,7 @@ fn mistake(text: &str, word: &str, fix: &str) -> Match {
         replacements: vec![fix.into()],
         rule_id: "MORFOLOGIK_RULE_EN_US".into(),
         issue_type: "misspelling".into(),
+        category: "Possible Typo".into(),
     }
 }
 
@@ -125,11 +126,7 @@ fn underlined(note: &Note, visual: &mut gpui::VisualTestContext) -> Vec<String> 
     })
 }
 
-fn offered(
-    note: &Note,
-    visual: &mut gpui::VisualTestContext,
-    word: &str,
-) -> Option<(String, Vec<ApplySpellingCorrection>)> {
+fn offered(note: &Note, visual: &mut gpui::VisualTestContext, word: &str) -> Option<Offer> {
     note.reader.read_with(visual, |reader, cx| {
         let editing = reader.pane.editing.as_ref().unwrap();
         let state = editing.input.read(cx);
@@ -155,8 +152,10 @@ fn a_mistake_is_underlined_corrected_and_undo_restores_it(cx: &mut TestAppContex
     assert_eq!(requests[0].1, 0..NOTE.len());
     answer(&note, visual, vec![mistake(NOTE, "speling", "spelling")]);
     assert_eq!(underlined(&note, visual), ["speling"]);
-    let (message, corrections) = offered(&note, visual, "speling").expect("corrections");
-    assert_eq!(message, "Possible spelling mistake found.");
+    let offer = offered(&note, visual, "speling").expect("corrections");
+    assert_eq!(offer.category, "Possible Typo");
+    assert_eq!(offer.message, "Possible spelling mistake found.");
+    let corrections = offer.corrections;
     assert_eq!(corrections.len(), 1);
     assert!(offered(&note, visual, "Intro").is_none());
 
@@ -190,7 +189,7 @@ fn a_mistake_is_underlined_corrected_and_undo_restores_it(cx: &mut TestAppContex
 fn a_correction_for_a_word_that_changed_does_nothing(cx: &mut TestAppContext) {
     let (note, visual) = open(cx, settings(true, true));
     answer(&note, visual, vec![mistake(NOTE, "speling", "spelling")]);
-    let (_, corrections) = offered(&note, visual, "speling").unwrap();
+    let corrections = offered(&note, visual, "speling").unwrap().corrections;
     let at = NOTE.find("speling").unwrap();
     note.input.update_in(visual, |input, window, cx| {
         assert!(input.replace_source_range(at..at + 7, "spel", window, cx));
@@ -280,4 +279,44 @@ fn the_switches_act_independently_and_off_sends_nothing(cx: &mut TestAppContext)
     visual.executor().advance_clock(spellcheck::DEBOUNCE * 2);
     visual.run_until_parked();
     assert_eq!(sent(&note, visual).len(), 1);
+}
+
+#[gpui::test]
+fn ignore_unmarks_the_word_sends_nothing_and_holds_for_later_checks(cx: &mut TestAppContext) {
+    let (note, visual) = open(cx, settings(true, true));
+    answer(
+        &note,
+        visual,
+        vec![
+            mistake(NOTE, "speling", "spelling"),
+            mistake(NOTE, "Intro", "Introduction"),
+        ],
+    );
+    assert_eq!(underlined(&note, visual), ["Intro", "speling"]);
+    let offer = offered(&note, visual, "speling").unwrap();
+    assert_eq!(
+        offer.ignore,
+        IgnoreSpellingMatch {
+            rule_id: "MORFOLOGIK_RULE_EN_US".into(),
+            word: "speling".into(),
+        }
+    );
+    note.reader.update(visual, |reader, cx| {
+        reader.ignore_spelling_match(&offer.ignore, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(underlined(&note, visual), ["Intro"]);
+    assert!(offered(&note, visual, "speling").is_none());
+    assert_eq!(text(&note, visual), NOTE, "Ignore does not edit");
+    assert_eq!(sent(&note, visual).len(), 1, "Ignore sends nothing");
+    // A later check of the same text leaves the ignored word out once the
+    // service has filtered it; the marks follow what it returns.
+    let mut again = Checked {
+        matches: vec![mistake(NOTE, "speling", "spelling")],
+        ..Checked::default()
+    };
+    visual
+        .update(|_, cx| okilum_shell_kit::spellcheck_service::ignored(cx))
+        .retain(&mut again, NOTE);
+    assert!(again.matches.is_empty());
 }

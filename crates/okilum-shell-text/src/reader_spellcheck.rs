@@ -50,11 +50,22 @@ pub struct ReadCorrection {
     pub replacement: String,
 }
 
-/// What the Read menu offers for a clicked mistake (#3930).
+/// Ignore one rule on one word for the session (#3947).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadIgnore {
+    pub rule_id: String,
+    pub word: String,
+}
+
+/// What the Read menu offers for a clicked mistake (#3930): LanguageTool's
+/// category and message, the replacements, and Ignore (#3947).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOffer {
+    /// `rule.category.name`; empty when the server sent none.
+    pub category: String,
     pub message: String,
     pub corrections: Vec<ReadCorrection>,
+    pub ignore: ReadIgnore,
 }
 
 /// Toast when a Read correction no longer fits the note (#3930).
@@ -76,59 +87,83 @@ pub enum Refused {
     EditorDiffers,
 }
 
-fn label_item(label: impl Into<SharedString>) -> PopupMenuItem {
+fn label_item(selector: &'static str, label: impl Into<SharedString>) -> PopupMenuItem {
     let label = label.into();
     PopupMenuItem::element(move |_, _| {
         div()
-            .debug_selector(|| "read-menu-spelling-message".into())
+            .debug_selector(move || selector.into())
             .child(label.clone())
     })
     .disabled(true)
 }
 
-/// Append a Read spelling offer's message and replacement items to `menu`.
-pub fn add_offer_items<F>(menu: PopupMenu, offer: ReadOffer, on_pick: F) -> PopupMenu
+/// Append a Read spelling offer to `menu`: the category, the message, one
+/// item per replacement, then Ignore.
+pub fn add_offer_items<F, I>(
+    menu: PopupMenu,
+    offer: ReadOffer,
+    on_pick: F,
+    on_ignore: I,
+) -> PopupMenu
 where
     F: Fn(ReadCorrection, &mut Window, &mut App) + Clone + 'static,
+    I: Fn(ReadIgnore, &mut Window, &mut App) + 'static,
 {
-    let menu = menu.item(label_item(offer.message));
-    if offer.corrections.is_empty() {
-        return menu.item(label_item("No suggestions"));
-    }
-    offer
-        .corrections
-        .into_iter()
-        .fold(menu, |menu, correction| {
-            let on_pick = on_pick.clone();
-            let label: SharedString = correction.replacement.clone().into();
-            menu.item(
-                PopupMenuItem::element(move |_, _| {
-                    let selector = format!("read-menu-fix-{label}");
-                    div()
-                        .debug_selector(move || selector.clone())
-                        .child(label.clone())
-                })
-                .on_click(move |_, window, cx| on_pick(correction.clone(), window, cx)),
-            )
+    let menu = if offer.category.is_empty() {
+        menu
+    } else {
+        menu.item(label_item("read-menu-spelling-category", offer.category))
+    };
+    let menu = menu.item(label_item("read-menu-spelling-message", offer.message));
+    let menu = if offer.corrections.is_empty() {
+        menu.item(label_item("read-menu-spelling-none", "No suggestions"))
+    } else {
+        offer
+            .corrections
+            .into_iter()
+            .fold(menu, |menu, correction| {
+                let on_pick = on_pick.clone();
+                let label: SharedString = correction.replacement.clone().into();
+                menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        let selector = format!("read-menu-fix-{label}");
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .child(label.clone())
+                    })
+                    .on_click(move |_, window, cx| on_pick(correction.clone(), window, cx)),
+                )
+            })
+    };
+    let ignore = offer.ignore;
+    menu.separator().item(
+        PopupMenuItem::element(|_, _| {
+            div()
+                .debug_selector(|| "read-menu-spelling-ignore".into())
+                .child("Ignore")
         })
+        .on_click(move |_, window, cx| on_ignore(ignore.clone(), window, cx)),
+    )
 }
 
 /// Build a standalone Read spelling popup menu for `offer`, firing `on_pick`
 /// when a replacement is chosen and `on_dismiss` when closed.
-pub fn build_offer_popup<V: 'static, F, D>(
+pub fn build_offer_popup<V: 'static, F, I, D>(
     offer: ReadOffer,
     on_pick: F,
+    on_ignore: I,
     on_dismiss: D,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<PopupMenu>
 where
     F: Fn(ReadCorrection, &mut Window, &mut App) + Clone + 'static,
+    I: Fn(ReadIgnore, &mut Window, &mut App) + 'static,
     D: Fn(&mut V, &mut Context<V>) + 'static,
 {
     use gpui::{DismissEvent, Focusable as _};
     let popup = PopupMenu::build(window, cx, move |menu, _, _| {
-        add_offer_items(menu, offer, on_pick)
+        add_offer_items(menu, offer, on_pick, on_ignore)
     });
     cx.subscribe(&popup, move |view, _, _: &DismissEvent, cx| {
         on_dismiss(view, cx);
@@ -260,6 +295,21 @@ impl ReadSpelling {
         !self.projected.is_empty()
     }
 
+    /// Drop what was ignored this session from the current result (#3947);
+    /// the next [`Self::sync`] repaints without it. Sends nothing. Returns
+    /// whether a match was dropped.
+    pub fn drop_ignored(&mut self, cx: &App) -> bool {
+        let (Some(request), Some(result)) = (&self.request, &self.result) else {
+            return false;
+        };
+        let mut kept = Checked::clone(result);
+        if !okilum_shell_kit::spellcheck_service::ignored(cx).retain(&mut kept, &request.checked) {
+            return false;
+        }
+        self.result = Some(Arc::new(kept));
+        true
+    }
+
     /// Inject a completed check result for tests, keeping `request` intact.
     pub fn set_result_for_test(&mut self, checked: Checked) {
         self.task = None;
@@ -329,11 +379,6 @@ impl ReadSpelling {
         if word != checked_word {
             return None;
         }
-        let message = if found.message.is_empty() {
-            found.short_message.clone()
-        } else {
-            found.message.clone()
-        };
         let corrections = found
             .replacements
             .iter()
@@ -346,8 +391,13 @@ impl ReadSpelling {
             })
             .collect();
         Some(ReadOffer {
-            message,
+            category: found.category.clone(),
+            message: found.text().to_owned(),
             corrections,
+            ignore: ReadIgnore {
+                rule_id: found.rule_id.clone(),
+                word: word.to_owned(),
+            },
         })
     }
 
@@ -769,6 +819,7 @@ mod tests {
                     replacements: Vec::new(),
                     rule_id: String::new(),
                     issue_type: "misspelling".into(),
+                    category: "Possible Typo".into(),
                 }],
                 ..Checked::default()
             }))
@@ -846,6 +897,7 @@ mod tests {
             replacements: vec!["spelling".into()],
             rule_id: "MORFOLOGIK_RULE_EN_US".into(),
             issue_type: "misspelling".into(),
+            category: "Possible Typo".into(),
         };
         host.update(cx, |host, _| {
             host.spelling.set_result_for_test(Checked {
@@ -933,6 +985,42 @@ mod tests {
                 first_canonical..first_canonical + 7
             );
         });
+
+        // The offer carries LanguageTool's category and message, and
+        // Ignore names the rule and the word (#3947).
+        assert_eq!(offer_first.category, "Possible Typo");
+        assert_eq!(offer_first.message, "Possible spelling mistake found.");
+        assert_eq!(
+            offer_first.ignore,
+            ReadIgnore {
+                rule_id: "MORFOLOGIK_RULE_EN_US".into(),
+                word: "speling".into(),
+            }
+        );
+        // Ignore drops both occurrences without sending anything.
+        cx.update(|cx| {
+            okilum_shell_kit::spellcheck_service::ignore(
+                &offer_first.ignore.rule_id,
+                &offer_first.ignore.word,
+                cx,
+            )
+        });
+        assert!(host.update(cx, |host, cx| host.spelling.drop_ignored(cx)));
+        sync(cx, Some(gpui::red()));
+        assert_eq!(
+            host.read_with(cx, |host, _| host.spelling.sent),
+            sent_before
+        );
+        assert!(content
+            .read_with(cx, |c, _| c.spell_mark_ranges())
+            .is_empty());
+        host.read_with(cx, |host, _| {
+            assert!(host
+                .spelling
+                .offer_at("note.md", &canonical, &shown_text, second_body + 2)
+                .is_none());
+        });
+        assert!(!host.update(cx, |host, cx| host.spelling.drop_ignored(cx)));
     }
 
     #[test]

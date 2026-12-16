@@ -161,6 +161,8 @@ fn recorded_markup_answer_maps_to_the_note() {
     assert!(found.replacements.len() <= 5);
     assert_eq!(found.rule_id, "MORFOLOGIK_RULE_EN_US");
     assert_eq!(found.issue_type, "misspelling");
+    assert_eq!(found.category, "Possible Typo");
+    assert_eq!(found.text(), "Possible spelling mistake found.");
     assert_eq!(checked.language.as_deref(), Some("en-US"));
     assert!(!checked.incomplete);
 
