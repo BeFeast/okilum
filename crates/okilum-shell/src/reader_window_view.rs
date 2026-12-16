@@ -1154,7 +1154,7 @@ impl Reader {
                                             this.resizing_panel = Some(panel);
                                             cx.notify();
                                         });
-                                        cx.new(|_| drag.as_ref().clone())
+                                        cx.new(|_| drag.clone())
                                     });
                                 handle
                             }),
