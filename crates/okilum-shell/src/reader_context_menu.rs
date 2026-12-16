@@ -14,10 +14,6 @@
 use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::text::{LinkSecondaryPress, TextSecondaryPress};
-#[cfg(test)]
-use okilum_core::deep_link::Position;
-#[cfg(test)]
-use okilum_shell_text::reader_context_menu_core::link_address;
 pub(crate) use okilum_shell_text::reader_context_menu_core::{LinkTarget, PressTarget, ReadPress};
 
 /// Record right presses on links and code blocks in a Read-mode TextView.
@@ -45,12 +41,23 @@ pub(super) fn install(view: TextView, reader: Option<WeakEntity<Reader>>, live: 
             let _ = reader.update(cx, |reader, _| reader.record_press(event.position, target));
         }
     })
-    .on_text_secondary_press(move |press: &TextSecondaryPress, event, _, cx| {
-        let target = PressTarget::Text {
-            text: press.text().clone(),
-            offset: press.offset(),
-        };
-        let _ = reader.update(cx, |reader, _| reader.record_press(event.position, target));
+    .on_text_secondary_press({
+        let reader = reader.clone();
+        move |press: &TextSecondaryPress, event, _, cx| {
+            let target = PressTarget::Text {
+                text: press.text().clone(),
+                offset: press.offset(),
+                segment: press.segment(),
+                segment_offset: press.segment_offset(),
+            };
+            let _ = reader.update(cx, |reader, _| reader.record_press(event.position, target));
+        }
+    })
+    .on_text_click(move |press: &TextSecondaryPress, event, window, cx| {
+        let (seg, off) = (press.segment(), press.segment_offset());
+        let _ = reader.update(cx, |r, cx| {
+            r.open_read_spelling_menu(event.position, seg, off, window, cx)
+        });
     })
 }
 
@@ -78,6 +85,7 @@ pub(super) fn menu(
     }
     let code = state.pressed_code(position);
     let heading = state.heading_at(position, cx);
+    let menu = reader_spellcheck::context_menu(menu, reader, position, cx);
     let mut menu = reader_read_menu::menu(menu, reader, cx);
     if let Some(code) = code {
         menu = menu.separator().item(
@@ -120,6 +128,13 @@ impl Reader {
         self.read_press
             .as_ref()?
             .text_at(position, self.pane.navigation.preparation_generation)
+    }
+
+    /// The inline segment and offset pressed at `position` for lazy source resolution (#3930).
+    pub(crate) fn pressed_text_segment(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        self.read_press
+            .as_ref()?
+            .text_segment_at(position, self.pane.navigation.preparation_generation)
     }
 
     /// The visible text of the link `url` pressed last in this document.
@@ -167,56 +182,6 @@ pub(crate) fn copy_link_target(
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
-
-    #[test]
-    fn link_addresses_are_full_not_as_written() {
-        let note = |rel: &str, position: Position| LinkTarget::Document {
-            rel: rel.into(),
-            position,
-        };
-        assert_eq!(
-            link_address("a/b.md", "https://example.com/x?y=1#z"),
-            Some(LinkTarget::Web("https://example.com/x?y=1#z".into()))
-        );
-        assert_eq!(
-            link_address("a/b.md", "okilum://open/notes/other.md").unwrap(),
-            note("notes/other.md", Position::default())
-        );
-        // `[[#Plan]]` and `[text](#plan)`: this note at the heading.
-        let heading = note(
-            "a/b.md",
-            Position {
-                heading: Some("Plan".into()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(
-            link_address("a/b.md", "okilum://open/#Plan").unwrap(),
-            heading
-        );
-        assert_eq!(
-            link_address("a/b.md", "okilum://open/x.md#%5Eabc").unwrap(),
-            note(
-                "x.md",
-                Position {
-                    block: Some("abc".into()),
-                    ..Default::default()
-                }
-            )
-        );
-        assert_eq!(
-            link_address("a/b.md", "okilum://attachment/files/r%201.pdf").unwrap(),
-            note("files/r 1.pdf", Position::default())
-        );
-        // Positive control above; links that do not name one place copy nothing.
-        for unresolved in [
-            "okilum://unresolved/nowhere",
-            "okilum://ambiguous/twice",
-            "okilum://missing-file/gone.png",
-        ] {
-            assert_eq!(link_address("a/b.md", unresolved), None, "{unresolved}");
-        }
-    }
 
     const NOTE: &str = "# Plan\n\n[Example](https://example.com/page) and [jump](#plan) then **bold** words.\n\n```rust\nfn main() {}\n```\n\nLast *plain* paragraph.\n";
 

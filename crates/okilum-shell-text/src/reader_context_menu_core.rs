@@ -32,8 +32,14 @@ pub enum PressTarget {
         url: SharedString,
         text: SharedString,
     },
-    /// Displayed text outside a link, and the press offset in it (#724).
-    Text { text: SharedString, offset: usize },
+    /// Displayed text outside a link, the press offset in it (#724), and the
+    /// inline segment identity/offset for lazy source resolution (#3930).
+    Text {
+        text: SharedString,
+        offset: usize,
+        segment: usize,
+        segment_offset: usize,
+    },
 }
 
 impl ReadPress {
@@ -64,7 +70,25 @@ impl ReadPress {
             return None;
         }
         match &self.target {
-            PressTarget::Text { text, offset } => Some((text.clone(), *offset)),
+            PressTarget::Text { text, offset, .. } => Some((text.clone(), *offset)),
+            _ => None,
+        }
+    }
+
+    pub fn text_segment_at(
+        &self,
+        position: Point<Pixels>,
+        generation: u64,
+    ) -> Option<(usize, usize)> {
+        if self.position != position || self.generation != generation {
+            return None;
+        }
+        match &self.target {
+            PressTarget::Text {
+                segment,
+                segment_offset,
+                ..
+            } => Some((*segment, *segment_offset)),
             _ => None,
         }
     }
@@ -145,4 +169,59 @@ pub fn link_address(current: &str, action: &str) -> Option<LinkTarget> {
         return None;
     }
     prepared_links::external_tooltip(action).map(|_| LinkTarget::Web(action.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_addresses_are_full_not_as_written() {
+        let note = |rel: &str, position: Position| LinkTarget::Document {
+            rel: rel.into(),
+            position,
+        };
+        assert_eq!(
+            link_address("a/b.md", "https://example.com/x?y=1#z"),
+            Some(LinkTarget::Web("https://example.com/x?y=1#z".into()))
+        );
+        assert_eq!(
+            link_address("a/b.md", "okilum://open/notes/other.md").unwrap(),
+            note("notes/other.md", Position::default())
+        );
+        // `[[#Plan]]` and `[text](#plan)`: this note at the heading.
+        let heading = note(
+            "a/b.md",
+            Position {
+                heading: Some("Plan".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            link_address("a/b.md", "okilum://open/#Plan").unwrap(),
+            heading
+        );
+        assert_eq!(
+            link_address("a/b.md", "okilum://open/x.md#%5Eabc").unwrap(),
+            note(
+                "x.md",
+                Position {
+                    block: Some("abc".into()),
+                    ..Default::default()
+                }
+            )
+        );
+        assert_eq!(
+            link_address("a/b.md", "okilum://attachment/files/r%201.pdf").unwrap(),
+            note("files/r 1.pdf", Position::default())
+        );
+        // Positive control above; links that do not name one place copy nothing.
+        for unresolved in [
+            "okilum://unresolved/nowhere",
+            "okilum://ambiguous/twice",
+            "okilum://missing-file/gone.png",
+        ] {
+            assert_eq!(link_address("a/b.md", unresolved), None, "{unresolved}");
+        }
+    }
 }
