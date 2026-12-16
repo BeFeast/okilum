@@ -239,6 +239,30 @@ impl Reader {
         cx.notify();
     }
 
+    /// Clicking outside the non-modal search popup dismisses it without
+    /// stealing focus from whatever control received the click (#3959).
+    fn close_quick_open_outside_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_open.open {
+            return;
+        }
+        let restore_focus = self
+            .quick_open
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || window.focused(cx).is_none();
+        self.clear_hover(cx);
+        self.quick_open.open = false;
+        self.quick_open.read_copy = None;
+        self.quick_open.accept_when_ready = None;
+        self.quick_open.invalidate();
+        if restore_focus {
+            self.restore_document_focus(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Focus returns to the document as drawn (`focus_document`): the editor
     /// while editing, the file viewer, the note, or the Reader when none is
     /// shown.
@@ -1063,6 +1087,20 @@ impl Reader {
             },
             |panel| {
                 panel
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                        this.close_quick_open_outside_click(window, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            if this.quick_open.open {
+                                let input_focus = this.quick_open.input.read(cx).focus_handle(cx);
+                                if !input_focus.is_focused(window) {
+                                    window.focus(&input_focus, cx);
+                                }
+                            }
+                        }),
+                    )
                     .on_action(cx.listener(|this, _: &PaletteNextSection, _, cx| {
                         this.cycle_palette_section(1, cx)
                     }))
@@ -3015,5 +3053,112 @@ canaryhidden [[Target]]",
         set_filter(visual, FileFilter::AgentFiles);
         assert_eq!(paths(visual), ["@AgentContract.md"]);
         reader.update_in(visual, |v, window, cx| v.close_quick_open(window, cx));
+    }
+
+    #[gpui::test]
+    fn issue3959_search_popup_is_non_modal_and_dismisses_on_outside_click_escape_and_feedback(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+            reader_feedback::install(cx);
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("vault");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("alpha.md"), "# Alpha\n\nBody text.\n").unwrap();
+        std::fs::write(root.join("beta.md"), "# Beta\n\nSecond note.\n").unwrap();
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root.clone()),
+                        note: Some("alpha.md".into()),
+                        index_dir: Some(fixture.path().join("index")),
+                        session_directory: Some(fixture.path().join("state")),
+                        panel_settings_override: Some(fixture.path().join("panels.json")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.simulate_resize(size(px(1366.), px(768.)));
+        visual.run_until_parked();
+
+        // 1. Escape closes an open popup, including after clicking its non-input chrome.
+        reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("quick-open").is_some());
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(!reader.read_with(visual, |v, _| v.quick_open.open));
+
+        reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
+        visual.run_until_parked();
+        let panel_bounds = visual.debug_bounds("quick-open").unwrap();
+        let header_point = point(
+            panel_bounds.origin.x + px(40.),
+            panel_bounds.origin.y + px(12.),
+        );
+        visual.simulate_click(header_point, Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            reader.read_with(visual, |v, _| v.quick_open.open),
+            "clicking inside the popup header keeps it open"
+        );
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(
+            !reader.read_with(visual, |v, _| v.quick_open.open),
+            "Escape still closes the popup after clicking its header"
+        );
+
+        // 2. Clicking outside the popup closes it immediately.
+        reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
+        visual.run_until_parked();
+        assert!(reader.read_with(visual, |v, _| v.quick_open.open));
+        visual.simulate_click(point(px(120.), px(400.)), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            !reader.read_with(visual, |v, _| v.quick_open.open),
+            "clicking outside the popup must close it"
+        );
+
+        // 3. While the popup is open, clicking Feedback in the titlebar closes
+        // the popup and opens the independent Feedback window.
+        let windows_before = visual.read(|cx| cx.windows().len());
+        reader.update_in(visual, |v, window, cx| v.open_quick_open(false, window, cx));
+        visual.run_until_parked();
+        assert!(reader.read_with(visual, |v, _| v.quick_open.open));
+        let feedback_button = visual
+            .debug_bounds("reader-feedback")
+            .expect("Feedback button painted in titlebar");
+        visual.simulate_click(feedback_button.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(
+            !reader.read_with(visual, |v, _| v.quick_open.open),
+            "clicking Feedback must dismiss the search popup"
+        );
+        let feedback_handle = visual
+            .read(|cx| cx.windows())
+            .into_iter()
+            .nth(windows_before)
+            .expect("Feedback window must open when clicked while search is open");
+        let mut feedback = VisualTestContext::from_window(feedback_handle, &visual.cx);
+        feedback.simulate_resize(size(px(600.), px(900.)));
+        feedback.run_until_parked();
+        assert!(
+            feedback.debug_bounds("feedback-form").is_some(),
+            "Feedback form must be visible"
+        );
+        feedback.simulate_keystrokes("escape");
+        feedback.run_until_parked();
     }
 }

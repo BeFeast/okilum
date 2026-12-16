@@ -174,7 +174,6 @@ pub fn panel(
     div()
         .absolute()
         .inset_0()
-        .occlude()
         .flex()
         .justify_center()
         .pt(px(56.))
@@ -182,6 +181,7 @@ pub fn panel(
             actions(
                 v_flex()
                     .id("quick-open")
+                    .debug_selector(|| "quick-open".to_string())
                     .key_context("QuickOpen")
                     .occlude()
                     .w(px(640.))

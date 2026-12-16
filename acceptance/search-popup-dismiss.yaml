@@ -1,0 +1,63 @@
+# Issue #3959: Search popup (Ctrl+K / Cmd+K) is non-modal, closes on Escape and
+# on outside click, and does not block opening Feedback while open.
+note: |
+  # Search Dismiss Fixture
+
+  Body paragraph outside the search popup.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: Body paragraph outside the search popup
+steps:
+  - id: open-search
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+    region: [360, 50, 646, 470]
+    text: [Quick open, Esc Close]
+  - id: escape-closes
+    keys: [Escape]
+    wait: 0.5
+    region: [360, 50, 646, 470]
+    text_absent: [Quick open, Esc Close]
+  - id: reopen-for-chrome-escape
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+    region: [360, 50, 646, 470]
+    text: [Quick open, Esc Close]
+  - id: click-popup-header
+    click: [500, 72]
+    wait: 0.3
+    region: [360, 50, 646, 470]
+    text: [Quick open, Esc Close]
+  - id: escape-after-header-click
+    keys: [Escape]
+    wait: 0.5
+    region: [360, 50, 646, 470]
+    text_absent: [Quick open, Esc Close]
+  - id: reopen-for-outside-click
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+    region: [360, 50, 646, 470]
+    text: [Quick open, Esc Close]
+  - id: outside-click-closes
+    click: [120, 400]
+    wait: 0.5
+    region: [360, 50, 646, 470]
+    text_absent: [Quick open, Esc Close]
+  - id: reopen-for-feedback
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.8
+    region: [360, 50, 646, 470]
+    text: [Quick open, Esc Close]
+  - id: click-feedback-while-search-open
+    click: [1280, 22]
+    wait: 1.5
+    region: [0, 0, 1366, 768]
+    text: [Problem, Idea, Enter to send]
