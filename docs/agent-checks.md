@@ -498,8 +498,12 @@ device` with the largest `target/debug` directories, so the helper classifies
 it as infrastructure rather than a code verdict.
 
 The `forgejo-native-core-pr/**` Windows lane also runs the complete deleted-note
-Reader group and verifies the three exact #2700 recovery controls on the current
-tree, requiring a nonempty pass for each (`windows-main-recovery-check.py`).
+Reader group and verifies the three exact #2700 recovery controls
+(`windows-main-recovery-check.py`): it temporarily reverts each recovery guard in
+the current tree (`release_deleted_editor` in `reader_editor.rs` and the
+pre-admission `self.persist()?` in `file_editor.rs`), requires all three exact
+tests to execute and fail at runtime, restores the exact original bytes, and
+requires a nonempty pass for each.
 Recovery refusal uses a directory at the journal JSON destination while keeping
 the held lock and its parent in place. The quick-file changed-parent test
 requires authority refusal for the replacement and recovers the exact queued

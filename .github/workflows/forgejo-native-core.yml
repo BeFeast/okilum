@@ -93,7 +93,7 @@ jobs:
           cargo test --locked -p $filter[0] $filter[1] $filter[2] -- --nocapture --test-threads=1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
       name: Run link tests with a non-UTF-8 note
-    - name: Verify Windows main recovery controls
+    - name: Verify Windows main recovery negative and restored controls
       shell: pwsh
       run: |
         $env:OKILUM_WINDOWS_ICON = "$env:RUNNER_TEMP\test.ico"
