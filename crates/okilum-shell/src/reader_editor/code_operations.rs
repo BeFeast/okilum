@@ -1187,7 +1187,6 @@ mod tests {
             .read_with(visual, |input, _| input.source_stamp().document);
         let running = okilum_shell_platform::running_clock::RunningClock::thread();
         let mut frame_cpu_ms = Vec::with_capacity(10);
-        let mut attributed_shape_ns = 0u64;
         let loop_started_ms = running.now_ms();
         for _ in 0..10 {
             // The same native layout work caused by popup hover/caret blink.
@@ -1198,7 +1197,7 @@ mod tests {
         }
         let loop_cpu_ms = running.now_ms() - loop_started_ms;
         #[cfg(target_os = "linux")]
-        {
+        let attributed_shape_ns = {
             use gpui_component::input::attribution;
             let schedule_after = std::fs::read_to_string("/proc/thread-self/schedstat").ok();
             attribution::init(false);
@@ -1214,9 +1213,10 @@ mod tests {
                 total.0 += 1;
                 total.1 += event["end_ns"].as_u64().unwrap() - event["start_ns"].as_u64().unwrap();
             }
-            attributed_shape_ns = totals.values().map(|(_, ns)| *ns).sum();
+            let attributed_shape_ns: u64 = totals.values().map(|(_, ns)| *ns).sum();
             diagnostic_error!("CACHED_NATIVE_FRAMES loop_cpu_ms={loop_cpu_ms:.3} frame_cpu_ms={frame_cpu_ms:?} attributed_span_ns={attributed_shape_ns} measured_document_count_ns={totals:?} schedule_before={schedule_before:?} schedule_after={schedule_after:?} cache_hits_before={} overflow={}", before.source_shape_cache_hits, evidence["overflow"]);
-        }
+            attributed_shape_ns
+        };
         let after = f
             .input
             .read_with(visual, |input, _| input.layout_diagnostics().unwrap());
