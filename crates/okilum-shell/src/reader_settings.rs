@@ -261,11 +261,11 @@ fn show_section_from(
     });
 }
 
+use okilum_shell_kit::reader_settings::Section;
 #[cfg(test)]
 use okilum_shell_kit::reader_settings::{
     log_sources_heading, navigation_label_width, vault_color_swatch_choices,
 };
-use okilum_shell_kit::reader_settings::{Section, INBOX_HELP};
 use okilum_shell_kit::reader_settings_body_ui as settings_body_ui;
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
@@ -958,7 +958,7 @@ impl Settings {
                     on_rename: Rc::new(|root, window, cx| {
                         crate::vault_name::open_rename(root, window, cx)
                     }),
-                    on_reveal: Rc::new(|root, window, cx| reader_files::reveal(root, window, cx)),
+                    on_reveal: Rc::new(reader_files::reveal),
                     on_toggle_now: Rc::new(move |enabled, window, cx| {
                         let _ = now_reader
                             .update(cx, |reader, cx| reader.set_now_enabled(enabled, window, cx));
@@ -1024,7 +1024,7 @@ impl Settings {
                     })
                     .into(),
                 fallback_dns: cfg!(target_os = "linux") && updater::fallback_dns_enabled(),
-                on_fallback_dns: Rc::new(|value, cx| updater::set_fallback_dns_enabled(value, cx)),
+                on_fallback_dns: Rc::new(updater::set_fallback_dns_enabled),
                 status_row: update_status_row("settings", cx),
             }
         });

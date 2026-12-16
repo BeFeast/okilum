@@ -48,7 +48,6 @@ pub fn cloud_pending_row(
     cx: &App,
     #[cfg(target_os = "macos")] download: Option<CloudDownloadProps>,
 ) -> AnyElement {
-    use gpui_component::button::{Button, ButtonVariants as _};
     use gpui_component::h_flex;
     let muted = cx.theme().muted_foreground;
     let pending = div()

@@ -4,7 +4,6 @@ use super::*;
 use okilum_shell_kit::reader_tree_breadcrumbs::compact;
 #[allow(unused_imports)]
 pub(crate) use okilum_shell_kit::reader_tree_breadcrumbs::HEIGHT;
-pub(crate) use reader_tree::Ancestors;
 
 impl Reader {
     pub(crate) fn vault_index_path(&self) -> Option<String> {

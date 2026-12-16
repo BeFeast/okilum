@@ -3,13 +3,12 @@ use crate::{reader_segmented, reader_viewer_chrome};
 use gpui::*;
 use gpui_component::Icon;
 use okilum_shell_kit::brand;
-use std::rc::Rc;
 
 pub fn left_mode_segmented(
     showing_now_feed: bool,
     toggle_hint: impl Into<SharedString>,
-    on_now: Rc<dyn Fn(&mut Window, &mut App)>,
-    on_tree: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_now: reader_viewer_chrome::Invoke,
+    on_tree: reader_viewer_chrome::Invoke,
     cx: &App,
 ) -> AnyElement {
     let hint = toggle_hint.into();

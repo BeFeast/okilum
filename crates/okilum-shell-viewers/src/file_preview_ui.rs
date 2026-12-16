@@ -29,7 +29,6 @@ pub struct FilePreviewProps {
     pub video: Option<AnyElement>,
     pub drawing_scroll: Option<AnyElement>,
     pub pdf: Option<(AnyElement, PdfZoomHandlers)>,
-    #[cfg(any(target_os = "macos", all(test, unix)))]
     pub thumbnail_scroll: Option<(AnyElement, SharedString)>,
     pub fallback: Option<FilePreviewFallback>,
 }
@@ -66,7 +65,6 @@ pub fn render_file_preview(props: FilePreviewProps, focus: &FocusHandle, cx: &Ap
         video,
         drawing_scroll,
         pdf,
-        #[cfg(any(target_os = "macos", all(test, unix)))]
         thumbnail_scroll,
         fallback,
     } = props;
@@ -207,7 +205,6 @@ pub fn render_file_preview(props: FilePreviewProps, focus: &FocusHandle, cx: &Ap
             .child(div().flex_1().min_h_0().w_full().child(pdf))
             .into_any_element();
     }
-    #[cfg(any(target_os = "macos", all(test, unix)))]
     if let Some((thumbnail, details)) = thumbnail_scroll {
         return v_flex()
             .id("reader-file-preview")
