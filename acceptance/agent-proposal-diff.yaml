@@ -1,0 +1,115 @@
+# Issue #3963: Settings -> Agents folder picker (default empty) and in-place
+# proposal diff with Accept and Reject in Reader.
+generate:
+  - path: Notes/plan.md
+    kind: text
+    text: |
+      # Agent plan
+
+      Original line here.
+  - path: Notes/reject.md
+    kind: text
+    text: |
+      # Reject test
+
+      Keep this original text.
+  - path: Inbox/welcome.md
+    kind: text
+    text: |
+      # Inbox
+
+      Folder seed.
+state_files:
+  - path: agent-writes/{vault_scope}/proposals/00000000-0000-4000-8000-000000000001.json
+    text: |
+      {
+        "schema": "okilum-agent-proposal/v1",
+        "proposal_id": "00000000-0000-4000-8000-000000000001",
+        "operation_id": "00000000-0000-4000-8000-000000000101",
+        "path": "Notes/plan.md",
+        "expected_revision": "sha256:e70f7431cacd5f0678baa8ef4550320b6f8faf315a60053826e19d1ecaea42de",
+        "proposed_base64": "IyBBZ2VudCBwbGFuCgpVcGRhdGVkIGJ5IGFnZW50IHByb3Bvc2FsLgo=",
+        "proposed_revision": "sha256:d452e21df7fc1b8543c7b566d38cac97f938d6de87a4f5169d5194fd1e67e31c",
+        "rationale": "Clarify next step in plan",
+        "sources": ["Inbox/welcome.md"],
+        "status": "pending",
+        "created_at": "2026-12-16T12:00:00Z",
+        "resolved_at": null,
+        "resulting_revision": null,
+        "conflict_current_revision": null
+      }
+  - path: agent-writes/{vault_scope}/proposals/00000000-0000-4000-8000-000000000002.json
+    text: |
+      {
+        "schema": "okilum-agent-proposal/v1",
+        "proposal_id": "00000000-0000-4000-8000-000000000002",
+        "operation_id": "00000000-0000-4000-8000-000000000102",
+        "path": "Notes/reject.md",
+        "expected_revision": "sha256:6c7344e5853941c984c9861f10d8fd6c10d84965226d154adaa494da760921c9",
+        "proposed_base64": "IyBSZWplY3QgdGVzdAoKUmVqZWN0ZWQgcmVwbGFjZW1lbnQgbGluZS4K",
+        "proposed_revision": "sha256:69157c54849dbc1679b9ac415b4591700f814d4ec652496a01c9fe40ee1dad69",
+        "rationale": "Unwanted change",
+        "sources": [],
+        "status": "pending",
+        "created_at": "2026-12-16T12:01:00Z",
+        "resolved_at": null,
+        "resulting_revision": null,
+        "conflict_current_revision": null
+      }
+open: Notes/plan.md
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: agents
+region: [0, 0, 1366, 768]
+ready_text: Agent plan
+steps:
+  - id: see-proposal-diff
+    wait: 0.8
+    text:
+      - Clarify next step in plan
+      - Updated by agent proposal
+      - Accept
+      - Reject
+  - id: accept-proposal
+    click_word: Accept
+    click_region: [300, 48, 1066, 360]
+    wait: 1.0
+    text: Updated by agent proposal
+    text_absent: Clarify next step in plan
+  - id: expand-notes-folder
+    click: [18, 166]
+    wait: 0.5
+    text: reject
+  - id: open-reject-note
+    click_word: reject
+    click_region: [0, 80, 260, 400]
+    wait: 0.8
+    text:
+      - Proposed edit
+      - Keep this original text
+      - Reject
+  - id: reject-proposal
+    click_word: Reject
+    click_region: [950, 100, 140, 50]
+    wait: 0.8
+    text: Keep this original text
+    text_absent: Proposed edit
+  - id: open-agents-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text:
+      - Agent write folders
+      - No folders allowed
+  - id: add-inbox-folder
+    click_word:
+      word: Inbox
+      below: Folders
+      region: [420, 390, 700, 200]
+    wait: 0.8
+    text:
+      - Inbox
+      - Remove

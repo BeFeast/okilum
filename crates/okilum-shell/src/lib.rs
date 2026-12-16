@@ -45,6 +45,8 @@ mod project_terminal;
 mod quick_open;
 mod reader_actions;
 mod reader_agent_document;
+#[cfg(any(unix, windows))]
+mod reader_agent_proposals;
 #[cfg(not(all(unix, feature = "brain")))]
 mod reader_app_menu;
 mod reader_spellcheck;
@@ -637,6 +639,8 @@ struct Reader {
     trash_undo: reader_trash::UndoHistory,
     #[cfg(any(unix, windows))]
     move_index: Option<Arc<okilum_core::link_rewrite::CandidateIndex>>,
+    #[cfg(any(unix, windows))]
+    agent_proposals: reader_agent_proposals::State,
     loading: Option<reader_loading::Loading>,
     /// See [`Reader::stage_first_before_draw`].
     first_receiver: Option<reader_loading::FirstReceiver>,

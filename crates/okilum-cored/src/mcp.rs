@@ -190,6 +190,109 @@ fn tools() -> Value {
                 "required": ["query", "path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "propose_edit",
+            "description": "Store a reviewable edit proposal for a vault-relative note without modifying \
+                            the note. Checks `expected_revision` (returns `conflict` with `current_revision` \
+                            if stale). Provide either `content_base64` or non-overlapping `edits`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"},
+                    "expected_revision": {
+                        "type": ["string", "null"],
+                        "description": "sha256:<hex> revision from read_source, or null to propose creating a new note"
+                    },
+                    "content_base64": {"type": "string", "description": "complete proposed file bytes (base64)"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "byte_range": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0},
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                },
+                                "replacement": {"type": "string"},
+                                "replacement_base64": {"type": "string"}
+                            },
+                            "required": ["byte_range"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "rationale": {"type": "string"},
+                    "sources": {"type": "array", "items": {"type": "string"}},
+                    "operation_id": {"type": "string", "description": "idempotency key for safe retries"}
+                },
+                "required": ["path", "expected_revision"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_proposals",
+            "description": "List stored agent edit proposals for this vault, optionally filtered by `path` or `status`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "accepted", "rejected", "conflict"]}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "proposal_status",
+            "description": "Inspect the full durable state of a proposal by `proposal_id`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposal_id": {"type": "string"}
+                },
+                "required": ["proposal_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "write_source",
+            "description": "Revision-checked direct source write into a folder explicitly selected by the \
+                            user in Okilum Settings -> Agents (default: none). Outside selected folders \
+                            returns `forbidden` with a hint to use `propose_edit`. Stale revisions always \
+                            return `conflict` with a durable `conflict_id` and never overwrite.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"},
+                    "expected_revision": {
+                        "type": ["string", "null"],
+                        "description": "sha256:<hex> revision from read_source, or null for create-only"
+                    },
+                    "content_base64": {"type": "string"},
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "byte_range": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 0},
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                },
+                                "replacement": {"type": "string"},
+                                "replacement_base64": {"type": "string"}
+                            },
+                            "required": ["byte_range"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "operation_id": {"type": "string", "description": "required idempotency key"}
+                },
+                "required": ["path", "expected_revision", "operation_id"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -213,6 +316,11 @@ fn source_error(err: &okilum_core::agent_source::AgentSourceError) -> Value {
     tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
 }
 
+fn write_error(err: &okilum_core::agent_write::AgentWriteError) -> Value {
+    let payload = err.to_json_value();
+    tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
+}
+
 // Opening a disk index writes derived files. Defer it until a tool needs it,
 // so a session using only view tools can use a read-only vault.
 struct Search<'a> {
@@ -229,7 +337,13 @@ impl Search<'_> {
     }
 }
 
-fn call_tool(vault: &Vault, search: &mut Search<'_>, name: &str, args: &Value) -> Value {
+fn call_tool(
+    vault: &Vault,
+    search: &mut Search<'_>,
+    state_dir: Option<&Path>,
+    name: &str,
+    args: &Value,
+) -> Value {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
         "list_notes" => json_result(&json!(vault.notes)),
@@ -297,6 +411,83 @@ fn call_tool(vault: &Vault, search: &mut Search<'_>, name: &str, args: &Value) -
         "validate_view" => {
             validate_view(&vault.root, args).unwrap_or_else(|e| tool_error(format!("{e:#}")))
         }
+        "propose_edit" => {
+            let store =
+                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
+                    Ok(store) => store,
+                    Err(e) => return write_error(&e),
+                };
+            let req: okilum_core::agent_write::ProposeEditRequest =
+                match serde_json::from_value(args.clone()) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
+                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
+                            format!("invalid propose_edit arguments: {e}"),
+                        ))
+                    }
+                };
+            match store.propose_edit(req) {
+                Ok(res) => json_result(&json!(res)),
+                Err(e) => write_error(&e),
+            }
+        }
+        "list_proposals" => {
+            let store =
+                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
+                    Ok(store) => store,
+                    Err(e) => return write_error(&e),
+                };
+            let path = args.get("path").and_then(Value::as_str);
+            let status = match args.get("status") {
+                None | Some(Value::Null) => None,
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
+                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
+                            format!("invalid status filter: {e}"),
+                        ))
+                    }
+                },
+            };
+            match store.list_proposals(path, status) {
+                Ok(list) => json_result(&json!({"proposals": list})),
+                Err(e) => write_error(&e),
+            }
+        }
+        "proposal_status" => {
+            let store =
+                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
+                    Ok(store) => store,
+                    Err(e) => return write_error(&e),
+                };
+            match store.proposal_status(s("proposal_id")) {
+                Ok(proposal) => json_result(&json!(proposal)),
+                Err(e) => write_error(&e),
+            }
+        }
+        "write_source" => {
+            let store =
+                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
+                    Ok(store) => store,
+                    Err(e) => return write_error(&e),
+                };
+            let req: okilum_core::agent_write::AgentWriteRequest =
+                match serde_json::from_value(args.clone()) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
+                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
+                            format!("invalid write_source arguments: {e}"),
+                        ))
+                    }
+                };
+            match store.write_source(req) {
+                Ok(receipt) => json_result(&json!(receipt)),
+                Err(e) => write_error(&e),
+            }
+        }
         other => tool_error(format!("unknown tool: {other}")),
     }
 }
@@ -324,7 +515,12 @@ fn rpc_ok(id: Value, result: Value) -> Value {
 }
 
 /// Handle one JSON-RPC message. `None` for notifications, which get no reply.
-fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
+fn handle(
+    vault: &Vault,
+    search: &mut Search<'_>,
+    state_dir: Option<&Path>,
+    line: &str,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return Some(rpc_error(Value::Null, -32700, format!("parse error: {e}"))),
@@ -341,8 +537,10 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "okilum", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Read-only access to a plain-Markdown vault: list, search, read, \
-                             render, resolve links, backlinks, run and validate views."
+            "instructions": "Local stdio MCP access to a plain-Markdown vault: lossless reads, \
+                             proposals (propose_edit/list_proposals/proposal_status), and \
+                             revision-checked write_source into folders the user selected in \
+                             Settings -> Agents."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -352,7 +550,7 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            call_tool(vault, search, name, &args)
+            call_tool(vault, search, state_dir, name, &args)
         }
         other => return Some(rpc_error(id, -32601, format!("method not found: {other}"))),
     };
@@ -360,7 +558,7 @@ fn handle(vault: &Vault, search: &mut Search<'_>, line: &str) -> Option<Value> {
 }
 
 /// Serve MCP over stdio until stdin closes.
-pub fn serve(vault: &Vault, index_dir: &Path) -> anyhow::Result<()> {
+pub fn serve(vault: &Vault, index_dir: &Path, state_dir: Option<&Path>) -> anyhow::Result<()> {
     let mut search = Search {
         directory: index_dir,
         searcher: None,
@@ -373,7 +571,7 @@ pub fn serve(vault: &Vault, index_dir: &Path) -> anyhow::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(resp) = handle(vault, &mut search, &line) {
+        if let Some(resp) = handle(vault, &mut search, state_dir, &line) {
             writeln!(out, "{resp}")?;
             out.flush()?;
         }

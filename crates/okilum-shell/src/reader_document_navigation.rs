@@ -98,6 +98,8 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         self.accept_prepared_document_using(request, document, None, window, cx);
+        #[cfg(any(unix, windows))]
+        self.refresh_agent_proposals(cx);
     }
 
     pub(super) fn accept_prepared_document_using(

@@ -273,6 +273,8 @@ struct Settings {
     caption: caption::Caption,
     vaults: Option<Entity<reader_settings_vaults::Vaults>>,
     attachments: Option<Entity<okilum_shell_kit::attachment_settings::AttachmentFolderControl>>,
+    agent_write_folders:
+        Option<Entity<okilum_shell_kit::agent_write_settings::AgentWriteFoldersControl>>,
     _vaults_changes: Option<Subscription>,
     content_scroll: ScrollHandle,
     t3: Option<Entity<reader_t3_settings::T3Settings>>,
@@ -436,6 +438,7 @@ impl Settings {
             }),
             vaults: None,
             attachments: None,
+            agent_write_folders: None,
             _vaults_changes: None,
             content_scroll: ScrollHandle::new(),
 
@@ -1056,6 +1059,12 @@ impl Settings {
                 .clone()
                 .map(|vaults| vec![vaults.into_any_element()])
                 .unwrap_or_default(),
+            agents: match &self.agent_write_folders {
+                Some(control) => vec![control.clone().into_any_element()],
+                None => vec![div()
+                    .child("Open a vault to configure agent write folders.")
+                    .into_any_element()],
+            },
             logs: settings_body_ui::LogsBody {
                 log_editor: self.log_editor_controls(cx),
                 vault_root: log_root,
@@ -1270,6 +1279,22 @@ impl Render for Settings {
             okilum_shell_kit::attachment_settings::AttachmentFolderControl::sync_slot(
                 &mut self.attachments,
                 root,
+                window,
+                cx,
+            );
+        }
+        if self.section == Section::Agents {
+            let root = self.vault(cx).map(|r| r.read(cx).vault_root.clone());
+            let state_dir = self
+                .reader
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|reader| reader.read(cx).session_directory.clone())
+                .or_else(|| reader_ui_state::state_directory(cx).ok());
+            okilum_shell_kit::agent_write_settings::AgentWriteFoldersControl::sync_slot(
+                &mut self.agent_write_folders,
+                root,
+                state_dir,
                 window,
                 cx,
             );
