@@ -8,6 +8,7 @@
 #[macro_use]
 mod diagnostic_io;
 
+pub mod agent_cli;
 pub mod agent_imports;
 pub mod agent_language;
 pub mod agent_rules;

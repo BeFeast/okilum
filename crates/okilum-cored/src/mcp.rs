@@ -15,9 +15,9 @@ use std::{
     path::Path,
 };
 
-use crate::view_cmd::{self, ValidateRequest};
+use crate::agent_ops::{call_agent_op, AgentOpResult, SearchIndex};
 
-use okilum_core::{ir, render_html, Resolution, Searcher, Vault};
+use okilum_core::Vault;
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -321,189 +321,40 @@ fn write_error(err: &okilum_core::agent_write::AgentWriteError) -> Value {
     tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
 }
 
-// Opening a disk index writes derived files. Defer it until a tool needs it,
-// so a session using only view tools can use a read-only vault.
-struct Search<'a> {
-    directory: &'a Path,
-    searcher: Option<Searcher>,
-}
-
-impl Search<'_> {
-    fn get(&mut self, vault: &Vault) -> anyhow::Result<&Searcher> {
-        if self.searcher.is_none() {
-            self.searcher = Some(Searcher::open_or_build(vault, self.directory)?);
-        }
-        Ok(self.searcher.as_ref().expect("opened search index"))
-    }
-}
-
 fn call_tool(
     vault: &Vault,
-    search: &mut Search<'_>,
+    search: &mut SearchIndex<'_>,
     state_dir: Option<&Path>,
     name: &str,
     args: &Value,
 ) -> Value {
-    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-    match name {
-        "list_notes" => json_result(&json!(vault.notes)),
-        "search" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(30)
-                .clamp(1, 100) as usize;
-            match search
-                .get(vault)
-                .and_then(|searcher| searcher.search(s("query"), limit))
-            {
-                Ok(hits) => json_result(&json!(hits)),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "read_note" => match okilum_core::render::note_source(vault, s("path")) {
-            Ok(src) => text_result(src),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "read_source" => match okilum_core::agent_source::read_source(vault, s("path")) {
-            Ok(res) => json_result(&json!(res)),
-            Err(e) => source_error(&e),
-        },
-        "note_outline" => match okilum_core::agent_source::note_outline(vault, s("path")) {
-            Ok(res) => json_result(&json!(res)),
-            Err(e) => source_error(&e),
-        },
-        "read_fragment" => {
-            match okilum_core::agent_source::read_fragment(vault, s("address"), s("from")) {
-                Ok(res) => json_result(&json!(res)),
-                Err(e) => source_error(&e),
-            }
-        }
-        "render_note" => match render_html(vault, s("path"), "InspiredGitHub") {
-            Ok(html) => text_result(html),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "note_blocks" => match ir::build_doc(vault, s("path")) {
-            Ok(d) => json_result(&json!(d)),
-            Err(e) => tool_error(e.to_string()),
-        },
-        "backlinks" => json_result(&json!(vault.backlinks(s("path")))),
-        "resolve_link" => {
-            let r = match vault.resolve_from(s("target"), s("from")) {
-                Resolution::Resolved { path } => json!({"kind": "resolved", "path": path}),
-                Resolution::Ambiguous { candidates } => {
-                    json!({"kind": "ambiguous", "candidates": candidates})
-                }
-                Resolution::Unresolved => json!({"kind": "unresolved"}),
-            };
-            json_result(&r)
-        }
-        "explain_hit" => {
-            match search
-                .get(vault)
-                .and_then(|searcher| searcher.explain(s("query"), s("path")))
-            {
-                Ok(e) => json_result(&json!({"explanation": e})),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "run_view" => run_view(&vault.root, args).unwrap_or_else(|e| tool_error(format!("{e:#}"))),
-        "validate_view" => {
-            validate_view(&vault.root, args).unwrap_or_else(|e| tool_error(format!("{e:#}")))
-        }
-        "propose_edit" => {
-            let store =
-                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
-                    Ok(store) => store,
-                    Err(e) => return write_error(&e),
-                };
-            let req: okilum_core::agent_write::ProposeEditRequest =
-                match serde_json::from_value(args.clone()) {
-                    Ok(req) => req,
-                    Err(e) => {
-                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
-                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
-                            format!("invalid propose_edit arguments: {e}"),
-                        ))
-                    }
-                };
-            match store.propose_edit(req) {
-                Ok(res) => json_result(&json!(res)),
-                Err(e) => write_error(&e),
-            }
-        }
-        "list_proposals" => {
-            let store =
-                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
-                    Ok(store) => store,
-                    Err(e) => return write_error(&e),
-                };
-            let path = args.get("path").and_then(Value::as_str);
-            let status = match args.get("status") {
-                None | Some(Value::Null) => None,
-                Some(v) => match serde_json::from_value(v.clone()) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
-                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
-                            format!("invalid status filter: {e}"),
-                        ))
-                    }
-                },
-            };
-            match store.list_proposals(path, status) {
-                Ok(list) => json_result(&json!({"proposals": list})),
-                Err(e) => write_error(&e),
-            }
-        }
-        "proposal_status" => {
-            let store =
-                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
-                    Ok(store) => store,
-                    Err(e) => return write_error(&e),
-                };
-            match store.proposal_status(s("proposal_id")) {
-                Ok(proposal) => json_result(&json!(proposal)),
-                Err(e) => write_error(&e),
-            }
-        }
-        "write_source" => {
-            let store =
-                match okilum_core::agent_write::AgentWriteStore::open(&vault.root, state_dir) {
-                    Ok(store) => store,
-                    Err(e) => return write_error(&e),
-                };
-            let req: okilum_core::agent_write::AgentWriteRequest =
-                match serde_json::from_value(args.clone()) {
-                    Ok(req) => req,
-                    Err(e) => {
-                        return write_error(&okilum_core::agent_write::AgentWriteError::new(
-                            okilum_core::agent_write::AgentWriteErrorCode::InvalidRequest,
-                            format!("invalid write_source arguments: {e}"),
-                        ))
-                    }
-                };
-            match store.write_source(req) {
-                Ok(receipt) => json_result(&json!(receipt)),
-                Err(e) => write_error(&e),
-            }
-        }
-        other => tool_error(format!("unknown tool: {other}")),
+    match call_agent_op(vault, search, state_dir, name, args) {
+        AgentOpResult::Success(value) => mcp_success(name, value),
+        AgentOpResult::Source(err) => source_error(&err),
+        AgentOpResult::Write(err) => write_error(&err),
+        AgentOpResult::Failed(msg) => tool_error(msg),
     }
 }
 
-fn run_view(root: &Path, args: &Value) -> anyhow::Result<Value> {
-    let request = serde_json::from_value(args.clone())?;
-    Ok(match view_cmd::run(root, request)? {
-        Ok(result) => text_result(okilum_core::view::render_json(&result)?),
-        Err(findings) => tool_error(serde_json::to_string_pretty(&findings)?),
-    })
-}
-
-fn validate_view(root: &Path, args: &Value) -> anyhow::Result<Value> {
-    let request: ValidateRequest = serde_json::from_value(args.clone())?;
-    let validation = view_cmd::validate(root, &request.path, false)?;
-    Ok(text_result(serde_json::to_string_pretty(&validation)?))
+fn mcp_success(name: &str, value: Value) -> Value {
+    match name {
+        "read_note" => text_result(value["text"].as_str().unwrap_or_default().to_owned()),
+        "render_note" => text_result(value["html"].as_str().unwrap_or_default().to_owned()),
+        "run_view" => {
+            if value.get("is_error") == Some(&json!(true)) {
+                tool_error(serde_json::to_string_pretty(&value["findings"]).unwrap_or_default())
+            } else {
+                text_result(value["text"].as_str().unwrap_or_default().to_owned())
+            }
+        }
+        "validate_view" => {
+            text_result(serde_json::to_string_pretty(&value["validation"]).unwrap_or_default())
+        }
+        "note_blocks" => json_result(&value["doc"].clone()),
+        "backlinks" => json_result(&value["backlinks"].clone()),
+        "list_proposals" => json_result(&value),
+        _ => json_result(&value),
+    }
 }
 
 fn rpc_error(id: Value, code: i64, msg: impl Into<String>) -> Value {
@@ -517,7 +368,7 @@ fn rpc_ok(id: Value, result: Value) -> Value {
 /// Handle one JSON-RPC message. `None` for notifications, which get no reply.
 fn handle(
     vault: &Vault,
-    search: &mut Search<'_>,
+    search: &mut SearchIndex<'_>,
     state_dir: Option<&Path>,
     line: &str,
 ) -> Option<Value> {
@@ -559,10 +410,7 @@ fn handle(
 
 /// Serve MCP over stdio until stdin closes.
 pub fn serve(vault: &Vault, index_dir: &Path, state_dir: Option<&Path>) -> anyhow::Result<()> {
-    let mut search = Search {
-        directory: index_dir,
-        searcher: None,
-    };
+    let mut search = SearchIndex::new(index_dir);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

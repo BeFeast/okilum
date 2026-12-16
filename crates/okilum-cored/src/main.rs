@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+mod agent_cmd;
+mod agent_ops;
 mod control_plane_cmd;
 mod mcp;
 mod view_cmd;
@@ -52,6 +54,11 @@ const INDEX_DIR_NAME: &str = ".okilum-index";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(cmd) = args.get(1).map(String::as_str) {
+        if agent_cmd::is_agent_command(cmd) {
+            std::process::exit(agent_cmd::run_cli(cmd, &args[2..]));
+        }
+    }
     if args.get(1).is_some_and(|arg| arg == "brain") {
         #[cfg(unix)]
         return okilum_brain::service::run_cli(&args[2..]);
