@@ -138,7 +138,10 @@ At startup, already queued work is quarantined. Lost acknowledgements, restart,
 restore and missing source records trigger read-only reconciliation, never an
 automatic replacement launch. A late preparation result may fill previously
 unknown run/path fields; established identity cannot change. Large/truncated source
-snapshots remain unconfirmed. Launches do not broaden the question thread allowlist;
+snapshots remain unconfirmed; completeness uses the same rule as questions
+(`hasMoreHistory: false` plus an explicit null `historyCursor`, or a present
+legacy `payloadBudgetExceeded: false`), so a modern T3 snapshot without the
+removed flag can confirm a launch. Launches do not broaden the question thread allowlist;
 question discovery for newly launched threads is a separate follow-up.
 
 ## Maestro adapter (#601)

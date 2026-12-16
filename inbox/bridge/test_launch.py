@@ -117,6 +117,19 @@ class LaunchTests(unittest.TestCase):
         for change in [lambda p:p.update(hasMoreHistory=True),lambda p:p['projection']['messages'][0].update(text='Other text'),lambda p:p['projection']['thread'].update(projectId='another'),lambda p:p['projection']['thread'].update(branch='other')]:
             s=copy.deepcopy(self.source.snap);change(s)
             with self.assertRaises(Unavailable):observed(s,command)
+    def test_modern_snapshot_without_legacy_budget_flag_confirms_launch(self):
+        # Modern T3 omits the removed payloadBudgetExceeded flag and ends history
+        # with an explicit null cursor (#2344); that snapshot is complete.
+        command=command_for(self.op,self.config);self.source.launch(command)
+        modern=copy.deepcopy(self.source.snap);modern.pop('payloadBudgetExceeded');modern['historyCursor']=None
+        self.assertEqual(observed(modern,command)['next'],'preparing')
+        # Neither the absence of the flag nor of the cursor alone proves completeness.
+        for change in [lambda p:p.pop('payloadBudgetExceeded'),
+                       lambda p:p.update(historyCursor=None,payloadBudgetExceeded=True),
+                       lambda p:p.update(historyCursor='next-page'),
+                       lambda p:p.update(historyCursor=None,hasMoreHistory=True)]:
+            s=copy.deepcopy(self.source.snap);change(s)
+            with self.assertRaises(Unavailable):observed(s,command)
 
 
 if __name__=='__main__':unittest.main()

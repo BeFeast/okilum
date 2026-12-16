@@ -1,7 +1,7 @@
 """Explicit native launch and read-only recovery; no automatic launch retries."""
 import json
 import uuid
-from t3_questions import canonical, require, Unavailable
+from t3_questions import canonical, history_complete, require, Unavailable
 
 
 def command_for(op, config):
@@ -28,7 +28,7 @@ def command_for(op, config):
 
 
 def observed(snapshot, command):
-    require(snapshot.get('hasMoreHistory') is False and snapshot.get('payloadBudgetExceeded') is False, 'partial_launch_source')
+    require(history_complete(snapshot), 'partial_launch_source')
     p = snapshot['projection']; thread = p['thread']
     require(thread['id'] == command['threadId'] and thread['projectId'] == command['projectId'], 'launch_identity_changed')
     require(thread['modelSelection'] == command['modelSelection'] and thread['runtimeMode'] == command['runtimeMode'] and thread['interactionMode'] == command['interactionMode'], 'launch_settings_changed')
