@@ -67,6 +67,13 @@ All 15, rebased onto 0.3.0 and awaiting re-approval one by one, are in
 #3938), with the upstream plan against `zed-industries/gpui`. The diffs stay in
 `docs/upstream/gpui-0.3.0-proposed-diffs/` until they are approved.
 
+Live Preview moves to Kit 1.0.0's `editor_host` and inline tokens at the bump
+(Oleg, 2026-10-28). The contract check, a passing probe on pristine Kit 1.0.0 +
+GPUI 0.3.0, the blockers of a throwaway Okilum build and the ordered
+input/editor rebase plan are in
+[gpui-kit-1.0-live-preview-plan.md](gpui-kit-1.0-live-preview-plan.md)
+(#1814 slice #3939).
+
 ## Pending 0008 — rendered-text find
 
 [0008](https://git.oklabs.uk/BeFeast/okilum/src/commit/43abc7c1040b76d3ab9608e2390bd0897c42f808/docs/upstream/0008.md) adds search decorations and shared searchable Custom parts,

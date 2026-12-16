@@ -90,7 +90,7 @@ patches landed since: 0190 and 0191, Read-mode spelling. The file-level result
 
 1. [#3937](https://git.oklabs.uk/BeFeast/okilum/issues/3937): this audit.
 2. [#3938](https://git.oklabs.uk/BeFeast/okilum/issues/3938): core GPUI 0.3.0 patch proposal for approval.
-3. [#3939](https://git.oklabs.uk/BeFeast/okilum/issues/3939): Live Preview contract check and input/editor rebase plan.
+3. [#3939](https://git.oklabs.uk/BeFeast/okilum/issues/3939): Live Preview contract check and input/editor rebase plan: [gpui-kit-1.0-live-preview-plan.md](gpui-kit-1.0-live-preview-plan.md).
 4. [#3940](https://git.oklabs.uk/BeFeast/okilum/issues/3940): rebase the Read-side Kit patches onto v1.0.0.
 5. [#3941](https://git.oklabs.uk/BeFeast/okilum/issues/3941): rebase input/editor and switch dependencies. This is a one-way door, so it goes through a PR.
 6. [#3942](https://git.oklabs.uk/BeFeast/okilum/issues/3942): cross-platform verification and speed budget.
