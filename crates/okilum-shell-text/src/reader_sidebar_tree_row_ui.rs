@@ -7,6 +7,7 @@ use gpui::FontWeight;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use okilum_core::vault::EntryKind;
 use okilum_shell_kit::quick_open::NavEntry;
+use okilum_shell_kit::recent_hover::FileRowMenu;
 use okilum_shell_kit::{brand, reader_sidebar::tree_chrome::tree_row_base, reader_tree};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,8 @@ pub type TreeRowDispatch = Rc<dyn Fn(SidebarTreeRowOp, &mut Window, &mut App)>;
 pub type TreeRowDropWrap = Rc<dyn Fn(Stateful<Div>, PathBuf, String) -> Stateful<Div>>;
 pub type TreeRowContextMenu =
     Rc<dyn Fn(PopupMenu, String, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
-pub type TreeRowListHover = Rc<dyn Fn(Stateful<Div>, &Path, NavEntry, usize) -> AnyElement>;
+pub type TreeFileRow =
+    Rc<dyn Fn(Stateful<Div>, &Path, NavEntry, usize, FileRowMenu, bool) -> AnyElement>;
 pub type TreeRowRulesBadge = Rc<dyn Fn(String) -> AnyElement>;
 pub type TreeRowDisclosureFn = Rc<dyn Fn(&reader_tree::Row, &ClickEvent, &mut Window, &mut App)>;
 
@@ -50,6 +52,7 @@ pub struct SidebarTreeRowHost {
     pub tokens: brand::ReaderPalette,
     pub pinned: Rc<BTreeSet<String>>,
     pub tree_current: String,
+    pub active_file: String,
     pub tree_focused: bool,
     pub cursor: Option<String>,
     pub selection: Rc<BTreeSet<String>>,
@@ -60,7 +63,7 @@ pub struct SidebarTreeRowHost {
     pub folder_drop_target: TreeRowDropWrap,
     pub toggle_disclosure: TreeRowDisclosureFn,
     pub rules_badge: TreeRowRulesBadge,
-    pub list_hover: TreeRowListHover,
+    pub file_row: TreeFileRow,
     pub file_context_menu: TreeRowContextMenu,
     pub folder_context_menu: TreeRowContextMenu,
 }
@@ -412,18 +415,19 @@ pub fn render_sidebar_tree_row(
                             label: row.label.clone(),
                             ..Default::default()
                         };
-                        return div()
-                            .id(("tree-file-hover", ix))
-                            .w_full()
-                            .child((host.list_hover)(d, &host.rules_root, preview, ix))
-                            .context_menu({
-                                let file_menu = host.file_context_menu.clone();
-                                let file_rel = file_rel.clone();
-                                move |menu, window, cx| {
-                                    file_menu(menu, file_rel.clone(), window, cx)
-                                }
-                            })
-                            .into_any_element();
+                        let preview_enabled = file_rel != host.active_file;
+                        let file_menu = host.file_context_menu.clone();
+                        let menu: FileRowMenu = Rc::new(move |menu, window, cx| {
+                            file_menu(menu, file_rel.clone(), window, cx)
+                        });
+                        return (host.file_row)(
+                            d,
+                            &host.rules_root,
+                            preview,
+                            ix,
+                            menu,
+                            preview_enabled,
+                        );
                     }
                     let folder = row.path.clone();
                     d.context_menu({

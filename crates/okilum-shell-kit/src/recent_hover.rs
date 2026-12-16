@@ -1,8 +1,12 @@
 //! Cursor-anchored preview shared by note and file lists. The caller supplies
 //! prepared content; neither placement nor painting reads from disk.
 use crate::{prelude::*, quick_open::NavEntry};
+use gpui::DismissEvent;
 use gpui_base::ElementExt as _;
-use gpui_component::{menu::PopupMenuItem, IconName, ThemeStyled as _};
+use gpui_component::{
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    IconName, ThemeStyled as _,
+};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -425,17 +429,20 @@ pub struct FileRow<T: Send + Sync + 'static> {
     vault_name: fn(&Path, &App) -> String,
     id: SharedString,
     load: Load<T>,
-    preview: Draw<T>,
+    preview: Option<Draw<T>>,
+    context_menu: Option<FileRowMenu>,
     escape: Option<EscapePreview<T>>,
     panel: Option<(PanelHover, Pixels)>,
 }
 
 type Load<T> = fn(&Path, &str) -> Result<T, SharedString>;
 type Draw<T> = fn(&T, u64, &mut App) -> Preview;
+pub type FileRowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 struct FileHover<T> {
     task: Option<Task<()>>,
     result: Option<Result<Arc<T>, SharedString>>,
+    open_menu: Option<WeakEntity<PopupMenu>>,
 }
 
 /// Lets the owning view dismiss its active result preview before handling Escape.
@@ -485,6 +492,7 @@ impl<T: Send + Sync + 'static> Default for FileHover<T> {
         Self {
             task: None,
             result: None,
+            open_menu: None,
         }
     }
 }
@@ -638,7 +646,8 @@ impl<T: Send + Sync + 'static> FileRow<T> {
             vault_name,
             id,
             load,
-            preview,
+            preview: Some(preview),
+            context_menu: None,
             escape: None,
             panel: None,
         }
@@ -656,6 +665,12 @@ impl<T: Send + Sync + 'static> FileRow<T> {
         self.id = format!("{}:{segment}", self.id).into();
         self
     }
+
+    pub fn with_context_menu(mut self, menu: FileRowMenu, preview_enabled: bool) -> Self {
+        self.context_menu = Some(menu);
+        self.preview = self.preview.filter(|_| preview_enabled);
+        self
+    }
 }
 
 impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
@@ -668,6 +683,7 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
             id,
             load,
             preview,
+            context_menu,
             escape,
             panel,
         } = self;
@@ -677,31 +693,44 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
             (root, entry.path.clone())
         };
         if entry.folder {
-            return row;
+            return row.into_any_element();
         }
-        let vault = if entry.unsaved {
-            "Unsaved draft".into()
-        } else {
-            vault_name(&root, cx).into()
-        };
-        entry.path = path.clone();
-        let state = window.use_keyed_state(id, cx, |_, _| FileHover::default());
-        let scroll = state.clone();
-        let click = state.clone();
-        let panel_left = panel.as_ref().map(|(_, left)| *left);
-        let display = state
-            .read(cx)
-            .result
-            .is_some()
-            .then(|| body(state.clone(), preview));
-        row.on_hover(move |over, window, cx| {
-            if *over {
-                if let Some(handle) = &escape {
-                    handle.0.replace(Some(state.downgrade()));
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| FileHover::default());
+        if preview.is_none() && state.read(cx).task.is_some() {
+            state.update(cx, |state, _| state.clear(window));
+        }
+        let row = row.when_some(preview, |row, preview| {
+            let vault = if entry.unsaved {
+                "Unsaved draft".into()
+            } else {
+                vault_name(&root, cx).into()
+            };
+            entry.path = path.clone();
+            let hover = state.clone();
+            let scroll = state.clone();
+            let click = state.clone();
+            let panel_left = panel.as_ref().map(|(_, left)| *left);
+            let display = state
+                .read(cx)
+                .result
+                .is_some()
+                .then(|| body(state.clone(), preview));
+            row.on_hover(move |over, window, cx| {
+                if !*over
+                    || hover
+                        .read(cx)
+                        .open_menu
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .is_some()
+                {
+                    hover.update(cx, |state, _| state.clear(window));
+                    return;
                 }
-            }
-            state.update(cx, |state, cx| {
-                if *over {
+                if let Some(handle) = &escape {
+                    handle.0.replace(Some(hover.downgrade()));
+                }
+                hover.update(cx, |state, cx| {
                     let delay = panel.as_ref().map_or(SHOW_DELAY, |(panel, _)| {
                         let quiet = panel.0.get().map_or(Duration::ZERO, |at| {
                             let elapsed =
@@ -711,20 +740,49 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
                         PANEL_SHOW_DELAY.max(quiet)
                     });
                     state.start(root.clone(), path.clone(), load, delay, window, cx);
-                } else {
-                    state.clear(window);
+                });
+            })
+            .on_scroll_wheel(move |_, window, cx| {
+                scroll.update(cx, |state, _| state.clear(window));
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                click.update(cx, |state, _| state.clear(window));
+            })
+            .when_some(display, |row, body| {
+                attach(row, entry, vault, body, panel_left)
+            })
+        });
+        let Some(build_menu) = context_menu else {
+            return row.into_any_element();
+        };
+        div()
+            .id(id)
+            .w_full()
+            .child(row)
+            .context_menu(move |menu, window, cx| {
+                let menu = build_menu(menu, window, cx);
+                if !menu.is_empty() {
+                    let popup = cx.entity().downgrade();
+                    let menu_id = popup.entity_id();
+                    state.update(cx, |state, _| {
+                        state.open_menu = Some(popup);
+                        state.clear(window);
+                    });
+                    let hover = state.downgrade();
+                    cx.subscribe_self(move |_, _: &DismissEvent, cx| {
+                        let _ = hover.update(cx, |state, _| {
+                            if state.open_menu.as_ref().map(|menu| menu.entity_id())
+                                == Some(menu_id)
+                            {
+                                state.open_menu = None;
+                            }
+                        });
+                    })
+                    .detach();
                 }
-            });
-        })
-        .on_scroll_wheel(move |_, window, cx| {
-            scroll.update(cx, |state, _| state.clear(window));
-        })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            click.update(cx, |state, _| state.clear(window));
-        })
-        .when_some(display, |row, body| {
-            attach(row, entry, vault, body, panel_left)
-        })
+                menu
+            })
+            .into_any_element()
     }
 }
 

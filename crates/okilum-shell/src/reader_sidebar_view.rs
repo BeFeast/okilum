@@ -1329,13 +1329,16 @@ impl Reader {
                     .into_any_element()
             })
         };
-        let list_hover = Rc::new(
+        let file_row = Rc::new(
             move |row: Stateful<Div>,
                   root: &Path,
                   preview: okilum_shell_kit::quick_open::NavEntry,
-                  ix: usize| {
+                  ix: usize,
+                  menu,
+                  preview_enabled| {
                 reader_recent::list_hover(row, root, preview)
                     .segment(ix)
+                    .with_context_menu(menu, preview_enabled)
                     .into_any_element()
             },
         );
@@ -1410,6 +1413,7 @@ impl Reader {
             tokens,
             pinned,
             tree_current,
+            active_file: self.selected_file().to_owned(),
             tree_focused,
             cursor,
             selection,
@@ -1420,7 +1424,7 @@ impl Reader {
             folder_drop_target,
             toggle_disclosure,
             rules_badge,
-            list_hover,
+            file_row,
             file_context_menu,
             folder_context_menu,
         };
