@@ -863,31 +863,17 @@ impl Reader {
     /// only; otherwise they stay out of every section.
     fn render_agent_files_chip(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.quick_open.scope.filter() == FileFilter::AgentFiles;
-        Button::new("quick-open-agent-files")
-            .debug_selector(|| "quick-open-agent-files".into())
-            .xsmall()
-            .ghost()
-            .selected(active)
-            .label("Agent files")
-            .accessibility_label(if active {
-                "Agent files: shown only"
-            } else {
-                "Agent files: hidden"
-            })
-            .tooltip(if active {
-                "Back to all files"
-            } else {
-                "Show only agent files"
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
+        okilum_shell_kit::quick_open_agent_files_ui::agent_files_chip(
+            active,
+            cx.listener(|this, _, window, cx| {
                 let filter = if this.quick_open.scope.filter() == FileFilter::AgentFiles {
                     FileFilter::Default
                 } else {
                     FileFilter::AgentFiles
                 };
                 this.set_palette_filter(filter, window, cx);
-            }))
-            .into_any_element()
+            }),
+        )
     }
 
     pub(super) fn render_quick_open(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -976,17 +962,22 @@ impl Reader {
             move |ix: usize| {
                 let entity = entity.clone();
                 let root = root.clone();
-                palette_section_row_shell(ix, selected, selected_bg, Rc::new(move |window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        if this.quick_open.open
-                            && this.quick_open.generation == generation
-                            && this.vault_root == root
-                        {
-                            this.quick_open.selected = ix;
-                            this.open_palette_item(ix, window, cx);
-                        }
-                    });
-                }))
+                palette_section_row_shell(
+                    ix,
+                    selected,
+                    selected_bg,
+                    Rc::new(move |window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.quick_open.open
+                                && this.quick_open.generation == generation
+                                && this.vault_root == root
+                            {
+                                this.quick_open.selected = ix;
+                                this.open_palette_item(ix, window, cx);
+                            }
+                        });
+                    }),
+                )
             }
         });
         let section_row_note = section_row.clone();

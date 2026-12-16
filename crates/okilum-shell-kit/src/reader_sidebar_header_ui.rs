@@ -7,8 +7,7 @@ use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui_component::{button::ButtonVariants as _, IconName, Selectable as _};
 
 pub type HeaderWindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type HeaderMenuFn =
-    Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub type HeaderMenuFn = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 pub type HeaderDropWrap = Rc<dyn Fn(Stateful<Div>) -> Stateful<Div>>;
 pub type HeaderContextMenuFn = Rc<dyn Fn(PopupMenu) -> PopupMenu>;
 
@@ -145,12 +144,7 @@ pub fn render_sidebar_header(props: SidebarHeaderProps, _window: &Window, cx: &A
         .flex_none()
         .when(!row_empty, |header| header.child(row))
         .when(modes_visible && !modes_inline, |header| {
-            header.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .children(left_modes_stacked),
-            )
+            header.child(div().px_3().py_1().children(left_modes_stacked))
         })
         .children(now_offer)
         .into_any_element()

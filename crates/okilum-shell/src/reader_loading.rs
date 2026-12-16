@@ -3696,7 +3696,25 @@ impl Reader {
                 phase: load.phase.clone(),
                 replaced_root: load.replaced_root.is_some(),
             });
-        let cloud_pending = reader_diagnostics::cloud_status(self.vault.cloud_placeholders.len()).map(|status| loading_ui::cloud_pending_row(status, cx, #[cfg(target_os = "macos")] Some(loading_ui::CloudDownloadProps { active: self.loading.as_ref().and_then(|load| load.cloud_download.as_ref()).is_some_and(|batch| batch.active), tooltip: reader_icloud::KEEP_DOWNLOADED.into(), on_download: Rc::new(cx.listener(|this, _, _, cx| this.download_all_icloud(cx))) })));
+        let cloud_pending = reader_diagnostics::cloud_status(self.vault.cloud_placeholders.len())
+            .map(|status| {
+                loading_ui::cloud_pending_row(
+                    status,
+                    cx,
+                    #[cfg(target_os = "macos")]
+                    Some(loading_ui::CloudDownloadProps {
+                        active: self
+                            .loading
+                            .as_ref()
+                            .and_then(|load| load.cloud_download.as_ref())
+                            .is_some_and(|batch| batch.active),
+                        tooltip: reader_icloud::KEEP_DOWNLOADED.into(),
+                        on_download: Rc::new(
+                            cx.listener(|this, _, _, cx| this.download_all_icloud(cx)),
+                        ),
+                    }),
+                )
+            });
         loading_ui::loading_toolbar_shell(
             cloud_pending,
             loading_ui::LoadingStatus {

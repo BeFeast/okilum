@@ -5,33 +5,7 @@ pub(super) use okilum_shell_text::reader_sidebar_actions::{
     SIDEBAR_ACTION_SLOT, SIDEBAR_AVATAR, SIDEBAR_NAME_CHROME, SIDEBAR_NAME_GAP, SIDEBAR_NAME_MIN,
     VAULT_ACCENT_LINE,
 };
-#[cfg(any(unix, windows))]
-use reader_sidebar::tree_chrome::creation_destination;
 pub(super) use reader_sidebar::tree_chrome::TREE_ROW_HEIGHT;
-
-#[cfg(any(unix, windows))]
-fn append_creation_rows(
-    items: &mut Vec<SideItem>,
-    create: &reader_create::Creation,
-    depth: usize,
-    scope: &str,
-) {
-    items.push(SideItem::Create(
-        create.input.clone(),
-        depth,
-        create.directory,
-    ));
-    items.push(SideItem::CreateOptions(
-        depth,
-        create.directory,
-        create
-            .templates
-            .as_ref()
-            .map_or_else(Vec::new, |c| c.files.clone()),
-        create.selected_template.clone(),
-        creation_destination(scope, &create.folder),
-    ));
-}
 
 pub(super) use okilum_shell_text::reader_sidebar_menu::{
     sidebar_action_box, sidebar_action_tooltip,
@@ -75,7 +49,8 @@ pub(super) fn reader_item_menu(
 ) -> gpui_component::menu::PopupMenu {
     use okilum_shell_text::reader_sidebar_item_menu::{sidebar_item_menu, SidebarItemMenuProps};
     let state = reader.read(cx);
-    let selection: std::collections::BTreeSet<String> = state.tree.selected_paths().into_iter().collect();
+    let selection: std::collections::BTreeSet<String> =
+        state.tree.selected_paths().into_iter().collect();
     let weak = reader.downgrade();
     let root = state.vault_root.clone();
     let scope = state.link_scope();
@@ -88,9 +63,11 @@ pub(super) fn reader_item_menu(
         },
     );
     let batch_reader = weak.clone();
-    let movable = state.vault.entries.iter().any(|e| {
-        e.path == relative && e.kind != okilum_core::vault::EntryKind::Attachment
-    });
+    let movable = state
+        .vault
+        .entries
+        .iter()
+        .any(|e| e.path == relative && e.kind != okilum_core::vault::EntryKind::Attachment);
     let pin_item = reader_pin_row::pin_menu_item(&weak, &relative, cx);
     sidebar_item_menu(
         menu,
@@ -111,7 +88,8 @@ pub(super) fn reader_item_menu(
                         reader_batch::Kind::Trash
                     }
                 };
-                let _ = batch_reader.update(cx, |reader, cx| reader.open_batch_dialog(kind, window, cx));
+                let _ = batch_reader
+                    .update(cx, |reader, cx| reader.open_batch_dialog(kind, window, cx));
             }),
             movable,
             pin_item,
@@ -154,11 +132,8 @@ impl Reader {
         if !opened_item.moved {
             let move_root = root.clone();
             actions.push(
-                Button::new("move-inbox-note")
-                    .ghost()
-                    .small()
-                    .label("Move to…")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                okilum_shell_kit::reader_inbox_action_buttons_ui::move_inbox_button(cx.listener(
+                    move |this, _, window, cx| {
                         if this.vault_root != move_root {
                             return;
                         }
@@ -178,8 +153,8 @@ impl Reader {
                             ),
                             Err(error) => reader_toast::error(error.to_string(), window, cx),
                         }
-                    }))
-                    .into_any_element(),
+                    },
+                )),
             );
         }
         actions.extend([
@@ -188,16 +163,13 @@ impl Reader {
                 move |reader: &Reader| reader.selected_file() == manager_path,
                 cx,
             ),
-            Button::new("ask-inbox-ai")
-                .ghost()
-                .small()
-                .label("Ask AI")
-                .on_click(cx.listener(move |this, _, window, cx| {
+            okilum_shell_kit::reader_inbox_action_buttons_ui::ask_inbox_ai_button(cx.listener(
+                move |this, _, window, cx| {
                     if this.vault_root == ai_root && this.selected_file() == ai_path {
                         this.ask_inbox_ai(window, cx);
                     }
-                }))
-                .into_any_element(),
+                },
+            )),
         ]);
         let click = cx.listener(move |this, _, window, cx| {
             if this.vault_root == root && this.selected_file() == item.path {
@@ -211,7 +183,12 @@ impl Reader {
                 );
             }
         });
-        Some(reader_sidebar::inbox::actions(actions, click).into_any_element())
+        Some(
+            okilum_shell_kit::reader_inbox_actions_ui::inbox_document_actions(
+                actions,
+                Rc::new(click),
+            ),
+        )
     }
 
     fn ask_inbox_ai(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -483,70 +460,39 @@ impl Reader {
     /// the title bar. `vault` is what the vault is called in Inbox locations
     /// (#1327).
     pub(super) fn sidebar_items_named(&self, _vault: &str) -> Vec<SideItem> {
-        // Folder mode uses the same inline creation/rename rows as a vault.
-        // Returning only Tree rows here hides the focused name input (#1823).
-        // A vault without notes shows no hint: the page says how to start (#1350).
-        let hints = !self.vault.notes.is_empty();
-        let mut items = Vec::new();
+        use okilum_shell_text::reader_sidebar_tree_items_ui::{
+            build_sidebar_tree_items, SidebarCreation, SidebarRename, SidebarTreeItemsInput,
+        };
         #[cfg(any(unix, windows))]
-        let creation = self.creation.as_ref();
+        let creation = self.creation.as_ref().map(|create| SidebarCreation {
+            folder: &create.folder,
+            directory: create.directory,
+            input: create.input.clone(),
+            templates: create.templates.as_ref(),
+            selected_template: create.selected_template.as_deref(),
+        });
         #[cfg(any(unix, windows))]
-        let scope = self.tree.scope();
-        // The tree's root (the vault root, or a project's folder) has no
-        // row: its inline create row comes first (#1512).
-        #[cfg(any(unix, windows))]
-        if let Some(create) = creation.filter(|c| c.folder.is_empty() || c.folder == scope) {
-            append_creation_rows(&mut items, create, 0, scope);
-        }
-        if hints && self.tree.rows.is_empty() {
-            items.push(SideItem::Empty("Notes and folders appear here."));
-        }
-        for row in self.tree.rows.iter() {
+        let renaming = self.renaming.as_ref().map(|rename| SidebarRename {
+            in_header: rename.in_header,
+            path: &rename.path,
+            input: rename.input.clone(),
+            error: rename.error.as_deref(),
+        });
+        let authoritative_draft = self
+            .current_draft()
+            .and_then(|folder| reader_untitled::authoritative_document_name(&folder));
+        build_sidebar_tree_items(SidebarTreeItemsInput {
+            tree_rows: &self.tree.rows,
+            hints: !self.vault.notes.is_empty(),
+            draft_title: self.pane.draft_title.as_ref(),
+            authoritative_draft_path: authoritative_draft.as_deref(),
             #[cfg(any(unix, windows))]
-            if let Some(rename) = self
-                .renaming
-                .as_ref()
-                .filter(|r| !r.in_header && r.path == row.path)
-            {
-                items.push(SideItem::Rename(
-                    rename.input.clone(),
-                    row.depth,
-                    row.kind == okilum_core::vault::EntryKind::Directory,
-                ));
-                if let Some(error) = &rename.error {
-                    let mut line = String::new();
-                    for word in error.split_whitespace() {
-                        if !line.is_empty() && line.chars().count() + word.chars().count() + 1 > 28
-                        {
-                            items.push(SideItem::CreateError(std::mem::take(&mut line), row.depth));
-                        }
-                        if !line.is_empty() {
-                            line.push(' ');
-                        }
-                        line.push_str(word);
-                    }
-                    if !line.is_empty() {
-                        items.push(SideItem::CreateError(line, row.depth));
-                    }
-                }
-                continue;
-            }
-            let mut row_item = row.clone();
-            if let Some(title) = self.pane.draft_title.as_ref().filter(|_| {
-                self.current_draft().is_some_and(|folder| {
-                    reader_untitled::authoritative_document_name(&folder).as_deref()
-                        == Some(row.path.as_str())
-                })
-            }) {
-                row_item.label.clone_from(title);
-            }
-            items.push(SideItem::Tree(row_item));
+            scope: self.tree.scope(),
             #[cfg(any(unix, windows))]
-            if let Some(create) = creation.filter(|c| c.folder == row.path) {
-                append_creation_rows(&mut items, create, row.depth + 1, scope);
-            }
-        }
-        items
+            creation,
+            #[cfg(any(unix, windows))]
+            renaming,
+        })
     }
 
     pub(super) fn sync_tree(&mut self) {
@@ -1000,8 +946,11 @@ impl Reader {
         };
         let room = width - 24. - 2. * SIDEBAR_NAME_GAP - if modes_inline { 132. } else { 0. };
         let name = if has_name_menu {
-            okilum_shell_kit::reader_chrome::toolbar_text_width(&title, FontWeight::SEMIBOLD, window)
-                + SIDEBAR_NAME_CHROME
+            okilum_shell_kit::reader_chrome::toolbar_text_width(
+                &title,
+                FontWeight::SEMIBOLD,
+                window,
+            ) + SIDEBAR_NAME_CHROME
         } else {
             0.
         };
@@ -1032,9 +981,7 @@ impl Reader {
             on_switch_project: Rc::new({
                 let reader = reader.clone();
                 move |window, cx| {
-                    let _ = reader.update(cx, |this, cx| {
-                        this.toggle_project_switcher(window, cx)
-                    });
+                    let _ = reader.update(cx, |this, cx| this.toggle_project_switcher(window, cx));
                 }
             }),
             on_leave_project: Rc::new({
@@ -1102,7 +1049,12 @@ impl Reader {
         let wrap_header_drop: HeaderDropWrap = Rc::new(move |row| {
             #[cfg(any(unix, windows))]
             if in_vault {
-                return reader_move_picker::drop_target(row, reader.clone(), drop_root.clone(), String::new());
+                return reader_move_picker::drop_target(
+                    row,
+                    reader.clone(),
+                    drop_root.clone(),
+                    String::new(),
+                );
             }
             #[cfg(not(any(unix, windows)))]
             let _ = in_vault;
@@ -1127,13 +1079,14 @@ impl Reader {
                     });
                 })
             };
-            menu.item(item("New note in vault root", false)).when(
-                actions.contains(&SidebarAction::NewFolder),
-                |menu| menu.item(item("New folder in vault root", true)),
-            )
+            menu.item(item("New note in vault root", false))
+                .when(actions.contains(&SidebarAction::NewFolder), |menu| {
+                    menu.item(item("New folder in vault root", true))
+                })
         });
         let left_modes_inline = modes_inline.then(|| self.render_left_modes(cx));
-        let left_modes_stacked = (!modes_inline && modes_visible).then(|| self.render_left_modes(cx));
+        let left_modes_stacked =
+            (!modes_inline && modes_visible).then(|| self.render_left_modes(cx));
         let name_tooltip = project.as_ref().map_or_else(
             || vault_name::path_tooltip(&self.vault_root),
             |_| title.to_string(),
@@ -1179,28 +1132,13 @@ impl Reader {
         if self.project_navigation.active.is_some() {
             return div().into_any_element();
         }
-        let content = self.render_tree(window, cx);
-        div()
-            .relative()
-            .size_full()
-            .child(
-                v_flex()
-                    .size_full()
-                    .pb(if self.contextual_offer_slot(cx) {
-                        px(32.)
-                    } else {
-                        px(0.)
-                    })
-                    .children(self.render_open_drafts(cx))
-                    .child(div().flex_1().min_h_0().w_full().child(content))
-                    .when_some(self.render_sync_offer(cx), |sidebar, offer| {
-                        sidebar.child(offer)
-                    }),
-            )
-            .when_some(self.render_contextual_offer(cx), |view, offer| {
-                view.child(div().absolute().bottom_0().left_0().right_0().child(offer))
-            })
-            .into_any_element()
+        okilum_shell_kit::reader_sidebar_shell_ui::render_sidebar_shell(
+            self.contextual_offer_slot(cx),
+            self.render_open_drafts(cx),
+            self.render_tree(window, cx),
+            self.render_sync_offer(cx),
+            self.render_contextual_offer(cx),
+        )
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1281,9 +1219,7 @@ impl Reader {
         let published_root = self.vault_root.clone();
         let published_generation = self.watcher_generation;
         let rules_root = self.vault_root.clone();
-        use okilum_shell_text::reader_sidebar_tree_row_ui::{
-            sidebar_tree_row_renderer, SidebarTreeRowHost, SidebarTreeRowOp,
-        };
+        use okilum_shell_text::reader_sidebar_tree_row_ui::{SidebarTreeRowHost, SidebarTreeRowOp};
         let palette = brand::palette(cx);
         let tokens = brand::reader_palette(cx);
         let pinned: Rc<std::collections::BTreeSet<String>> =
@@ -1312,65 +1248,66 @@ impl Reader {
         let dispatch = {
             let act = act.clone();
             let entity = entity.clone();
-            Rc::new(move |op: SidebarTreeRowOp, window: &mut Window, cx: &mut App| {
-                act(&entity, window, cx, &|this, window, cx| match &op {
-                    SidebarTreeRowOp::TogglePin(path) => this.toggle_pin(path, cx),
-                    SidebarTreeRowOp::ChooseCreationTemplate(value) => {
-                        this.choose_creation_template(value.clone(), window, cx)
-                    }
-                    SidebarTreeRowOp::ChooseCreationFolder => {
-                        this.choose_creation_folder(window, cx)
-                    }
-                    SidebarTreeRowOp::TreeRowClick {
-                        row,
-                        directory,
-                        control_or_platform,
-                        shift,
-                        alt_deep,
-                        click_count,
-                    } => {
-                        if *control_or_platform || *shift {
-                            this.tree.select_click(&row.path, *control_or_platform, *shift);
-                            this.tree_focus.focus(window, cx);
-                            cx.notify();
-                            return;
+            Rc::new(
+                move |op: SidebarTreeRowOp, window: &mut Window, cx: &mut App| {
+                    act(&entity, window, cx, &|this, window, cx| match &op {
+                        SidebarTreeRowOp::TogglePin(path) => this.toggle_pin(path, cx),
+                        SidebarTreeRowOp::ChooseCreationTemplate(value) => {
+                            this.choose_creation_template(value.clone(), window, cx)
                         }
-                        this.tree.select_click(&row.path, false, false);
-                        if *alt_deep {
-                            this.set_folder_subtree(&row.path, !row.expanded, window, cx);
-                        } else if *directory {
-                            match click_count {
-                                1 => this.select_tree_folder(row, window, cx),
-                                2 => this.activate_tree_row(row, window, cx),
-                                _ => {}
+                        SidebarTreeRowOp::ChooseCreationFolder => {
+                            this.choose_creation_folder(window, cx)
+                        }
+                        SidebarTreeRowOp::TreeRowClick {
+                            row,
+                            directory,
+                            control_or_platform,
+                            shift,
+                            alt_deep,
+                            click_count,
+                        } => {
+                            if *control_or_platform || *shift {
+                                this.tree
+                                    .select_click(&row.path, *control_or_platform, *shift);
+                                this.tree_focus.focus(window, cx);
+                                cx.notify();
+                                return;
                             }
-                        } else {
-                            this.activate_tree_row(row, window, cx)
+                            this.tree.select_click(&row.path, false, false);
+                            if *alt_deep {
+                                this.set_folder_subtree(&row.path, !row.expanded, window, cx);
+                            } else if *directory {
+                                match click_count {
+                                    1 => this.select_tree_folder(row, window, cx),
+                                    2 => this.activate_tree_row(row, window, cx),
+                                    _ => {}
+                                }
+                            } else {
+                                this.activate_tree_row(row, window, cx)
+                            }
                         }
-                    }
-                    SidebarTreeRowOp::OpenNewProject(folder) => {
-                        this.open_new_project_dialog(Some(folder.clone()), window, cx)
-                    }
-                    SidebarTreeRowOp::SetFolderSubtree { folder, expand } => {
-                        this.set_folder_subtree(folder, *expand, window, cx)
-                    }
-                    SidebarTreeRowOp::CreateInFolder { folder, directory } => {
-                        if *directory {
-                            this.new_folder(Some(folder), window, cx);
-                        } else {
-                            this.new_note(Some(folder), window, cx);
+                        SidebarTreeRowOp::OpenNewProject(folder) => {
+                            this.open_new_project_dialog(Some(folder.clone()), window, cx)
                         }
-                    }
-                })
-            })
+                        SidebarTreeRowOp::SetFolderSubtree { folder, expand } => {
+                            this.set_folder_subtree(folder, *expand, window, cx)
+                        }
+                        SidebarTreeRowOp::CreateInFolder { folder, directory } => {
+                            if *directory {
+                                this.new_folder(Some(folder), window, cx);
+                            } else {
+                                this.new_note(Some(folder), window, cx);
+                            }
+                        }
+                    })
+                },
+            )
         };
         let folder_drop_target = {
             let entity = entity.clone();
-            Rc::new(
-                move |row: Stateful<Div>, root: PathBuf, folder: String| {
-                    reader_move_picker::drop_target(row, entity.clone(), root, folder)
-                },
-            )
+            Rc::new(move |row: Stateful<Div>, root: PathBuf, folder: String| {
+                reader_move_picker::drop_target(row, entity.clone(), root, folder)
+            })
         };
         let toggle_disclosure = {
             let entity = entity.clone();
@@ -1379,9 +1316,7 @@ impl Reader {
                       _event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut App| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.toggle_tree_folder(row, window, cx)
-                    });
+                    let _ = entity.update(cx, |this, cx| this.toggle_tree_folder(row, window, cx));
                 },
             )
         };
@@ -1415,8 +1350,7 @@ impl Reader {
                     let Some(view) = entity.upgrade() else {
                         return menu;
                     };
-                    let menu =
-                        reader_item_menu(menu, &view, file_rel.clone(), window, cx);
+                    let menu = reader_item_menu(menu, &view, file_rel.clone(), window, cx);
                     let reader = view.read(cx);
                     let path = reader.vault_root.join(&file_rel);
                     match reader
@@ -1429,13 +1363,14 @@ impl Reader {
                             if okilum_core::log::is_log_path(&path)
                                 && !log.read(cx).has_file(&path) =>
                         {
-                            menu.separator().item(
-                                PopupMenuItem::new("Add to log view").on_click(move |_, _, cx| {
-                                    log.update(cx, |log, cx| {
-                                        log.add_file_paths(vec![path.clone()], cx)
-                                    });
-                                }),
-                            )
+                            menu.separator()
+                                .item(PopupMenuItem::new("Add to log view").on_click(
+                                    move |_, _, cx| {
+                                        log.update(cx, |log, cx| {
+                                            log.add_file_paths(vec![path.clone()], cx)
+                                        });
+                                    },
+                                ))
                         }
                         _ => menu,
                     }
@@ -1456,8 +1391,7 @@ impl Reader {
                             && view.read(cx).can_make_project(&folder)
                     });
                     let menu = if let Some(view) = entity.upgrade() {
-                        reader_item_menu(menu, &view, folder.clone(), window, cx)
-                            .separator()
+                        reader_item_menu(menu, &view, folder.clone(), window, cx).separator()
                     } else {
                         menu
                     };
@@ -1471,7 +1405,7 @@ impl Reader {
                 },
             )
         };
-        let host = Rc::new(SidebarTreeRowHost {
+        let host = SidebarTreeRowHost {
             palette,
             tokens,
             pinned,
@@ -1489,103 +1423,70 @@ impl Reader {
             list_hover,
             file_context_menu,
             folder_context_menu,
-        });
-        let render_row = sidebar_tree_row_renderer(host);
-        // The tree starts directly under the sidebar header: root folders
-        // and files, no Folders row in between (#1512, #1474).
-        let mut section_views = Vec::new();
+        };
         let rows: Vec<SideItem> = items;
-        if !rows.is_empty() {
-            let count = rows.len();
-            let sticky_source = Rc::new(reader_tree_breadcrumbs::Ancestors::new(
-                rows.iter()
-                    .map(|item| match item {
-                        SideItem::Tree(row) => Some(row.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            ));
-            use okilum_shell_text::reader_sidebar_tree_body_ui::{
-                render_sidebar_tree_body, SidebarTreeBodyProps,
-            };
-            let rows = Rc::new(rows);
-            let observer = cx.entity().downgrade();
-            let observed_root = self.vault_root.clone();
-            let observed_generation = self.watcher_generation;
-            let observed_tree_rows = self.tree.rows.clone();
-            let wheel_observer = cx.entity().downgrade();
-            let clear_observer = cx.entity().downgrade();
-            section_views.push(render_sidebar_tree_body(
-                SidebarTreeBodyProps {
-                    row_count: count,
-                    rows: rows.clone(),
-                    render_row,
-                    tree_focus: self.tree_focus.clone(),
-                    tree_scroll: self.tree_scroll.clone(),
-                    breadcrumbs: self.render_tree_breadcrumbs(window, cx),
-                    sticky_source: sticky_source.clone(),
-                    on_mouse_down: Rc::new(move |position, _, cx| {
-                        let _ = clear_observer.update(cx, |this, cx| {
-                            if this.tree_space_below_rows(position, count) {
-                                this.clear_tree_selection(cx);
+        let count = rows.len();
+        let observer = cx.entity().downgrade();
+        let observed_root = self.vault_root.clone();
+        let observed_generation = self.watcher_generation;
+        let observed_tree_rows = self.tree.rows.clone();
+        let wheel_observer = cx.entity().downgrade();
+        let clear_observer = cx.entity().downgrade();
+        use okilum_shell_text::reader_sidebar_tree_column_ui::{
+            render_sidebar_tree_column, SidebarTreeColumnProps,
+        };
+        render_sidebar_tree_column(
+            SidebarTreeColumnProps {
+                tree_header: self.render_tree_header(cx),
+                batch: self.render_batch_selection(cx),
+                rows,
+                host,
+                tree_focus: self.tree_focus.clone(),
+                tree_scroll: self.tree_scroll.clone(),
+                breadcrumbs: self.render_tree_breadcrumbs(window, cx),
+                on_mouse_down: Rc::new(move |position, _, cx| {
+                    let _ = clear_observer.update(cx, |this, cx| {
+                        if this.tree_space_below_rows(position, count) {
+                            this.clear_tree_selection(cx);
+                        }
+                    });
+                }),
+                on_wheel_capture: Rc::new(move |cx| {
+                    let _ = wheel_observer.update(cx, |this, cx| this.tree_wheel_scrolled(cx));
+                }),
+                on_sticky_scroll: Rc::new(move |first, sticky_source, cx| {
+                    let observer = observer.clone();
+                    let observed_root = observed_root.clone();
+                    let observed_tree_rows = observed_tree_rows.clone();
+                    let (sticky, earlier_roots) = sticky_source.context(first);
+                    cx.defer(move |cx| {
+                        let _ = observer.update(cx, |this, cx| {
+                            if this.vault_root != observed_root
+                                || this.watcher_generation != observed_generation
+                                || !Rc::ptr_eq(&this.tree.rows, &observed_tree_rows)
+                            {
+                                return;
                             }
-                        });
-                    }),
-                    on_wheel_capture: Rc::new(move |cx| {
-                        let _ = wheel_observer.update(cx, |this, cx| this.tree_wheel_scrolled(cx));
-                    }),
-                    on_sticky_scroll: Rc::new(move |first, sticky_source, cx| {
-                        let observer = observer.clone();
-                        let observed_root = observed_root.clone();
-                        let observed_tree_rows = observed_tree_rows.clone();
-                        let (sticky, earlier_roots) = sticky_source.context(first);
-                        cx.defer(move |cx| {
-                            let _ = observer.update(cx, |this, cx| {
-                                if this.vault_root != observed_root
-                                    || this.watcher_generation != observed_generation
-                                    || !Rc::ptr_eq(&this.tree.rows, &observed_tree_rows)
-                                {
-                                    return;
-                                }
-                                if this
-                                    .tree_sticky
+                            if this
+                                .tree_sticky
+                                .iter()
+                                .map(|r| &r.path)
+                                .ne(sticky.iter().map(|r| &r.path))
+                                || this
+                                    .tree_earlier_roots
                                     .iter()
                                     .map(|r| &r.path)
-                                    .ne(sticky.iter().map(|r| &r.path))
-                                    || this
-                                        .tree_earlier_roots
-                                        .iter()
-                                        .map(|r| &r.path)
-                                        .ne(earlier_roots.iter().map(|r| &r.path))
-                                {
-                                    this.tree_sticky = sticky;
-                                    this.tree_earlier_roots = earlier_roots;
-                                    cx.notify();
-                                }
-                            });
+                                    .ne(earlier_roots.iter().map(|r| &r.path))
+                            {
+                                this.tree_sticky = sticky;
+                                this.tree_earlier_roots = earlier_roots;
+                                cx.notify();
+                            }
                         });
-                    }),
-                },
-                cx,
-            ));
-        }
-
-        v_flex()
-            .w_full()
-            .h_full()
-            .flex_none()
-            .child(self.render_tree_header(cx))
-            .children(self.render_batch_selection(cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .overflow_hidden()
-                    .text_size(px(brand::READER_CHROME_FONT_SIZE))
-                    .children(section_views),
-            )
-            .into_any_element()
+                    });
+                }),
+            },
+            cx,
+        )
     }
 }

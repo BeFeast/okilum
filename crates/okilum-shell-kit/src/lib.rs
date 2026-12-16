@@ -42,6 +42,7 @@ pub mod project_avatar;
 pub mod project_icon_dialog;
 pub mod projects_picker;
 pub mod quick_open;
+pub mod quick_open_agent_files_ui;
 pub mod quick_open_palette_rows_ui;
 pub mod quick_open_results_ui;
 pub mod reader_actions;
@@ -52,10 +53,10 @@ pub mod reader_diagnostics;
 pub mod reader_features;
 pub mod reader_help_assets;
 pub mod reader_history;
+pub mod reader_inbox_action_buttons_ui;
+pub mod reader_inbox_actions_ui;
 pub mod reader_layout;
 pub mod reader_offers_ui;
-pub mod reader_sidebar_header_ui;
-pub mod reader_sync_offer_ui;
 pub mod reader_open_drafts_ui;
 pub mod reader_open_windows;
 pub mod reader_panel_resize;
@@ -70,16 +71,21 @@ pub mod reader_recovery_rows;
 pub mod reader_right_panel;
 pub mod reader_service_storage;
 pub mod reader_settings;
+pub mod reader_settings_body_ui;
 pub mod reader_settings_ui;
 pub mod reader_settings_updates_ui;
 pub mod reader_settings_vaults;
 pub mod reader_sidebar;
+pub mod reader_sidebar_header_ui;
+pub mod reader_sidebar_shell_ui;
 pub mod reader_startup_saved_target;
 pub mod reader_stignore_ui;
 pub mod reader_sync_help;
+pub mod reader_sync_offer_ui;
 pub mod reader_timeline_ui;
 pub mod reader_tree;
 pub mod reader_tree_breadcrumbs;
+pub mod reader_tree_header_toolbar_ui;
 pub mod reader_ui_state;
 pub mod reader_welcome;
 pub mod reader_window_chrome;
@@ -123,7 +129,7 @@ pub(crate) mod prelude {
     pub(crate) use gpui::*;
     pub(crate) use gpui_component::{
         button::{Button, ButtonVariants as _},
-        h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
+        h_flex, v_flex, ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
     };
     pub(crate) use std::path::{Path, PathBuf};
     pub(crate) use std::rc::Rc;

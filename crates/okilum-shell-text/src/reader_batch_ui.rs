@@ -327,3 +327,37 @@ impl Render for BatchForm {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn issue2681_preflight_refuses_collisions_traversal_and_occupied_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("A.md"), b"A\r\n").unwrap();
+        std::fs::write(root.join("B.md"), b"B\r\n").unwrap();
+        std::fs::create_dir(root.join("Dest")).unwrap();
+        let move_to = |from: &str, to: &str| Step::Move {
+            from: from.into(),
+            to: to.into(),
+        };
+        assert!(validate_plan(
+            root,
+            &[move_to("A.md", "Dest/A.md"), move_to("B.md", "Dest/B.md")]
+        )
+        .is_ok());
+        for steps in [
+            vec![move_to("A.md", "B.md")],
+            vec![move_to("A.md", "Dest/X.md"), move_to("B.md", "Dest/X.md")],
+            vec![move_to("A.md", "../outside.md")],
+            vec![Step::Trash("".into())],
+        ] {
+            assert!(validate_plan(root, &steps).is_err());
+        }
+        assert_eq!(std::fs::read(root.join("A.md")).unwrap(), b"A\r\n");
+        assert_eq!(std::fs::read(root.join("B.md")).unwrap(), b"B\r\n");
+    }
+}

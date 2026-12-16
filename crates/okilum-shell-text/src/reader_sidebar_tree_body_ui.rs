@@ -84,15 +84,12 @@ pub fn render_sidebar_tree_body(props: SidebarTreeBodyProps, _cx: &App) -> AnyEl
             .size_full()
         })
         .child(breadcrumbs)
-        .child(
-            gpui_base::Scrollbar::vertical(&tree_scroll).mode(gpui_base::ScrollbarMode::Always),
-        )
+        .child(gpui_base::Scrollbar::vertical(&tree_scroll).mode(gpui_base::ScrollbarMode::Always))
         .child(
             canvas(
                 |_, _, _| (),
                 move |_, _, _, cx| {
-                    let offset =
-                        f32::from(observed_scroll.0.borrow().base_handle.offset().y);
+                    let offset = f32::from(observed_scroll.0.borrow().base_handle.offset().y);
                     let first = ((-offset / TREE_ROW_HEIGHT).floor().max(0.)) as usize;
                     if last_first.replace(Some(first)) == Some(first) {
                         return;

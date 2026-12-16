@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 178478,
+      "max_lines": 177872,
       "measured": {
-        "lines": 178278,
-        "commit": "Extract loading status, Quick Open result row and panel, Settings Updates section and update status row, note hover preview, link completion list, move preview sheet, split panes, Recent gallery frame, and pure diagnostic trace tests into split shell crates (Refs #3241)",
-        "date": "2026-12-14",
-        "lowered_from": 179433,
-        "reason": "Moved the toolbar loading strip (reader_loading.rs -> okilum-shell-text/src/reader_loading_ui.rs), the rename/move link-update sheet (reader_move.rs -> okilum-shell-text/src/reader_move_preview_ui.rs), the note hover preview frame (reader_hover.rs -> okilum-shell-text/src/reader_hover_preview_ui.rs), the inline completion list (reader_editor/link_complete.rs -> okilum-shell-text/src/inline_completion_ui.rs), the split pane layout and inactive pane (reader_pane.rs -> okilum-shell-text/src/reader_split_ui.rs), the Settings Updates section and update status row (reader_settings.rs -> okilum-shell-kit/src/reader_settings_updates_ui.rs), the Quick Open result row and panel frame (quick_open.rs -> okilum-shell-kit/src/quick_open_results_ui.rs), the Recent gallery frame (reader_recent.rs -> okilum-shell-kit/src/recent_gallery_ui.rs), and the pure diagnostic_trace tests (reader_diagnostics.rs -> okilum-shell-platform/src/diagnostic_trace.rs). On dc6e33df4, okilum-shell had 179,239 lines. This branch has 178,278 (-961), leaving 200 lines of headroom."
+        "lines": 177672,
+        "commit": "Extract sidebar shell, tree column, inbox actions, settings body, Now left modes, quick-open agent chip, and tree GPUI tests; move batch preflight test to okilum-shell-text (Refs #3241)",
+        "date": "2026-12-16",
+        "lowered_from": 179231,
+        "reason": "UI moved to okilum-shell-kit (reader_sidebar_shell_ui, reader_tree_header_toolbar_ui, reader_inbox_*_ui, reader_settings_body_ui, quick_open_agent_files_ui), okilum-shell-text (reader_sidebar_tree_column_ui, reader_sidebar_tree_items_ui), and okilum-shell-viewers (now_left_modes_ui). Tree breadcrumb GPUI tests and one batch selection test run from tests/*.rs; compact breadcrumb test and batch preflight stay beside call sites. Measured 177,625 lines with 200 headroom to 177,825 (1,606 below original 179,231)."
       },
       "raised": [
         {

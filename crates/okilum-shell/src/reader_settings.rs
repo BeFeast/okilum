@@ -266,6 +266,7 @@ use okilum_shell_kit::reader_settings::{
     log_sources_heading, navigation_label_width, vault_color_swatch_choices,
 };
 use okilum_shell_kit::reader_settings::{Section, INBOX_HELP};
+use okilum_shell_kit::reader_settings_body_ui as settings_body_ui;
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
 struct Settings {
@@ -900,235 +901,213 @@ impl Settings {
         )
     }
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let p = brand::palette(cx);
-        let content = v_flex().gap_4().child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(self.section.label()),
-        );
-        match self.section {
-            Section::Features => {
-                ui::features_section(content, Rc::new(reader_features::set_enabled), cx)
-            }
+        settings_body_ui::settings_body(self.settings_body(window, cx), window, cx)
+    }
 
-            Section::Appearance => {
-                let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
-                let vault = self
-                    .vault(cx)
-                    .map(|reader| reader.read(cx).vault_root.clone());
-                self.theme_picker
-                    .update(cx, |picker, cx| picker.set_vault(vault.clone(), cx));
-                ui::appearance_section(
-                    content,
-                    current,
-                    vault,
-                    self.theme_picker.clone().into_any_element(),
-                    self.font_picker.clone().into_any_element(),
-                    Rc::new(set_appearance),
-                    window,
-                    cx,
-                )
-            }
-            Section::Reader => ui::reader_section(content, cx),
-            Section::Keyboard => content.children(self.keyboard.clone()).into_any_element(),
-            Section::Spelling => content.children(self.spelling.clone()).into_any_element(),
-            Section::Editor => ui::editor_section(content, self.upload_settings(cx), cx),
-            Section::Vaults => {
-                let card = if let Some(reader) = self.vault(cx) {
-                    let state = reader.read(cx);
-                    let hidden = state.sidebar.show_hidden;
-                    let root = state.vault_root.clone();
-                    let now_enabled = state.ui_state.now_page;
-                    let is_default = self
-                        .vaults
-                        .as_ref()
-                        .is_some_and(|vaults| vaults.read(cx).is_default(&root));
-                    let current_actions = self.vaults.as_ref().map(|vaults| {
-                        reader_settings_vaults::Vaults::current_actions(vaults, &root, cx)
-                    });
-                    let stignore_row = reader_stignore::settings_row(&reader, cx);
-                    let weak = reader.downgrade();
-                    let now_reader = weak.clone();
-                    #[cfg(any(unix, windows))]
-                    let daily_notes = reader_daily_notes::controls(&reader, cx);
-                    #[cfg(not(any(unix, windows)))]
-                    let daily_notes = div().into_any_element();
-                    #[cfg(any(unix, windows))]
-                    let reminders = reader_reminder_settings::controls(&reader, cx);
-                    #[cfg(not(any(unix, windows)))]
-                    let reminders = div().into_any_element();
-                    let custom_color = self.custom_vault_color_row(cx);
-                    let templates = self.template_controls(cx);
-                    let attachments = self
+    fn settings_body(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> settings_body_ui::SettingsBody {
+        let current = cx.try_global::<AppearancePreference>().and_then(|p| p.0);
+        let vault = self
+            .vault(cx)
+            .map(|reader| reader.read(cx).vault_root.clone());
+        self.theme_picker
+            .update(cx, |picker, cx| picker.set_vault(vault.clone(), cx));
+        let vaults_card = if let Some(reader) = self.vault(cx) {
+            let state = reader.read(cx);
+            let hidden = state.sidebar.show_hidden;
+            let root = state.vault_root.clone();
+            let now_enabled = state.ui_state.now_page;
+            let is_default = self
+                .vaults
+                .as_ref()
+                .is_some_and(|vaults| vaults.read(cx).is_default(&root));
+            let current_actions = self
+                .vaults
+                .as_ref()
+                .map(|vaults| reader_settings_vaults::Vaults::current_actions(vaults, &root, cx));
+            let stignore_row = reader_stignore::settings_row(&reader, cx);
+            let weak = reader.downgrade();
+            let now_reader = weak.clone();
+            #[cfg(any(unix, windows))]
+            let daily_notes = reader_daily_notes::controls(&reader, cx);
+            #[cfg(not(any(unix, windows)))]
+            let daily_notes = div().into_any_element();
+            #[cfg(any(unix, windows))]
+            let reminders = reader_reminder_settings::controls(&reader, cx);
+            #[cfg(not(any(unix, windows)))]
+            let reminders = div().into_any_element();
+            ui::current_vault_card(
+                ui::CurrentVaultCardProps {
+                    root,
+                    hidden,
+                    now_enabled,
+                    is_default,
+                    current_actions,
+                    stignore_row,
+                    custom_color: self.custom_vault_color_row(cx),
+                    templates: self.template_controls(cx),
+                    attachments: self
                         .attachments
                         .clone()
-                        .map(|entity| entity.into_any_element());
-                    ui::current_vault_card(
-                        ui::CurrentVaultCardProps {
-                            root,
-                            hidden,
-                            now_enabled,
-                            is_default,
-                            current_actions,
-                            stignore_row,
-                            custom_color,
-                            templates,
-                            attachments,
-                            daily_notes,
-                            reminders,
-                            on_rename: Rc::new(|root, window, cx| {
-                                crate::vault_name::open_rename(root, window, cx)
-                            }),
-                            on_reveal: Rc::new(|root, window, cx| {
-                                reader_files::reveal(root, window, cx)
-                            }),
-                            on_toggle_now: Rc::new(move |enabled, window, cx| {
-                                let _ = now_reader.update(cx, |reader, cx| {
-                                    reader.set_now_enabled(enabled, window, cx)
-                                });
-                            }),
-                            on_toggle_hidden: Rc::new(move |cx| {
-                                let _ =
-                                    weak.update(cx, |reader, cx| reader.toggle_hidden_files(cx));
-                            }),
-                        },
-                        cx,
-                    )
-                } else {
-                    div()
-                        .child("Open a vault to change its name, colour and files.")
-                        .into_any_element()
-                };
-                content
-                    .child(card)
-                    .children(self.vaults.clone())
-                    .into_any_element()
+                        .map(|entity| entity.into_any_element()),
+                    daily_notes,
+                    reminders,
+                    on_rename: Rc::new(|root, window, cx| {
+                        crate::vault_name::open_rename(root, window, cx)
+                    }),
+                    on_reveal: Rc::new(|root, window, cx| reader_files::reveal(root, window, cx)),
+                    on_toggle_now: Rc::new(move |enabled, window, cx| {
+                        let _ = now_reader
+                            .update(cx, |reader, cx| reader.set_now_enabled(enabled, window, cx));
+                    }),
+                    on_toggle_hidden: Rc::new(move |cx| {
+                        let _ = weak.update(cx, |reader, cx| reader.toggle_hidden_files(cx));
+                    }),
+                },
+                cx,
+            )
+        } else {
+            div()
+                .child("Open a vault to change its name, colour and files.")
+                .into_any_element()
+        };
+        let log_root = self
+            .vault(cx)
+            .map(|reader| reader.read(cx).vault_root.clone());
+        let source_map = log_root
+            .as_ref()
+            .filter(|_| reader_features::enabled(reader_features::Feature::Logs, cx))
+            .map(|root| self.source_map_controls(root, cx));
+        let owner_delete = cx.entity().downgrade();
+        let owner_https = cx.entity().downgrade();
+        let owner_kibana = cx.entity().downgrade();
+        let version_line = format!(
+            "Version {}{} · Build {} · Channel: {}",
+            env!("OKILUM_RELEASE_VERSION"),
+            crate::version_info::package_part(),
+            env!("OKILUM_BUILD_VERSION"),
+            match self.preview_channel() {
+                Some(true) => "Beta",
+                Some(false) => "Stable",
+                None => updater::channel(),
             }
-            Section::Logs => {
-                let log_editor = self.log_editor_controls(cx);
-                let root = self
-                    .vault(cx)
-                    .map(|reader| reader.read(cx).vault_root.clone());
-                let source_map = root
-                    .as_ref()
-                    .filter(|_| reader_features::enabled(reader_features::Feature::Logs, cx))
-                    .map(|root| self.source_map_controls(root, cx));
-                let owner_delete = cx.entity().downgrade();
-                let owner_https = cx.entity().downgrade();
-                let owner_kibana = cx.entity().downgrade();
-                ui::logs_section(
-                    content,
-                    log_editor,
-                    root,
-                    source_map,
-                    Rc::new(|cx| {
-                        reader_features::set_enabled(reader_features::Feature::Logs, true, cx)
-                    }),
-                    Rc::new(move |name, cx| {
-                        let _ = owner_delete.update(cx, |_, cx| {
-                            reader_ui_state::delete_log_regex(name, cx);
-                            cx.notify();
-                        });
-                    }),
-                    Rc::new(move |cx| {
-                        let _ = owner_https.update(cx, |this, cx| {
-                            if let Some(reader) = this.vault(cx) {
-                                let root = reader.read(cx).vault_root.clone();
-                                reader_log::http::show(root, cx);
-                            }
-                        });
-                    }),
-                    Rc::new(move |cx| {
-                        let _ = owner_kibana.update(cx, |this, cx| {
-                            if let Some(reader) = this.vault(cx) {
-                                let root = reader.read(cx).vault_root.clone();
-                                reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
-                            }
-                        });
-                    }),
-                    cx,
-                )
-            }
-            Section::Updates => {
-                let version_line = format!(
-                    "Version {}{} · Build {} · Channel: {}",
-                    env!("OKILUM_RELEASE_VERSION"),
-                    crate::version_info::package_part(),
-                    env!("OKILUM_BUILD_VERSION"),
-                    match self.preview_channel() {
-                        Some(true) => "Beta",
-                        Some(false) => "Stable",
-                        None => updater::channel(),
+        );
+        let controls = (self.preview_channel().is_some() || updater::available()).then(|| {
+            let beta = self.preview_channel().or_else(|| match updater::channel() {
+                "Beta" => Some(true),
+                "Stable" => Some(false),
+                _ => None,
+            });
+            updates_ui::UpdateControls {
+                beta,
+                in_flight: updater::status::in_flight(),
+                action_label: updater::action_label(),
+                on_channel: Rc::new(cx.listener(|this, value: &bool, _, cx| {
+                    this.select_update_channel(*value, cx);
+                })),
+                on_check: Rc::new(cx.listener(|this, _, _, cx| {
+                    if this.preview_channel().is_none() {
+                        updater::activate(cx);
+                    } else {
+                        this.preview_check(cx);
                     }
-                );
-                let controls =
-                    (self.preview_channel().is_some() || updater::available()).then(|| {
-                        let beta = self.preview_channel().or_else(|| match updater::channel() {
-                            "Beta" => Some(true),
-                            "Stable" => Some(false),
-                            _ => None,
-                        });
-                        updates_ui::UpdateControls {
-                            beta,
-                            in_flight: updater::status::in_flight(),
-                            action_label: updater::action_label(),
-                            on_channel: Rc::new(cx.listener(|this, value: &bool, _, cx| {
-                                this.select_update_channel(*value, cx);
-                            })),
-                            on_check: Rc::new(cx.listener(|this, _, _, cx| {
-                                if this.preview_channel().is_none() {
-                                    updater::activate(cx);
-                                } else {
-                                    this.preview_check(cx);
-                                }
-                            })),
-                            modes: updater::Mode::ALL
-                                .map(|mode| updates_ui::ModeChoice {
-                                    key: format!("{mode:?}"),
-                                    label: mode.label(),
-                                    selected: updater::mode() == mode,
-                                    on_select: Rc::new(move |cx| updater::set_mode(mode, cx)),
-                                })
-                                .into(),
-                            // The Fallback DNS row exists only on Linux; other
-                            // targets never read the preference.
-                            fallback_dns: cfg!(target_os = "linux")
-                                && updater::fallback_dns_enabled(),
-                            on_fallback_dns: Rc::new(|value, cx| {
-                                updater::set_fallback_dns_enabled(value, cx)
-                            }),
-                            status_row: update_status_row("settings", cx),
+                })),
+                modes: updater::Mode::ALL
+                    .map(|mode| updates_ui::ModeChoice {
+                        key: format!("{mode:?}"),
+                        label: mode.label(),
+                        selected: updater::mode() == mode,
+                        on_select: Rc::new(move |cx| updater::set_mode(mode, cx)),
+                    })
+                    .into(),
+                fallback_dns: cfg!(target_os = "linux") && updater::fallback_dns_enabled(),
+                on_fallback_dns: Rc::new(|value, cx| updater::set_fallback_dns_enabled(value, cx)),
+                status_row: update_status_row("settings", cx),
+            }
+        });
+        let repair = controls.is_none().then(updater::repair_needed).flatten();
+        settings_body_ui::SettingsBody {
+            section: self.section,
+            on_set_feature: Rc::new(reader_features::set_enabled),
+            keyboard: self
+                .keyboard
+                .clone()
+                .map(|panel| vec![panel.into_any_element()])
+                .unwrap_or_default(),
+            spelling: self
+                .spelling
+                .clone()
+                .map(|panel| vec![panel.into_any_element()])
+                .unwrap_or_default(),
+            upload: self.upload_settings(cx),
+            appearance: settings_body_ui::AppearanceBody {
+                current,
+                vault,
+                theme_picker: self.theme_picker.clone().into_any_element(),
+                font_picker: self.font_picker.clone().into_any_element(),
+                on_appearance: Rc::new(set_appearance),
+            },
+            vaults_card,
+            vaults_list: self
+                .vaults
+                .clone()
+                .map(|vaults| vec![vaults.into_any_element()])
+                .unwrap_or_default(),
+            logs: settings_body_ui::LogsBody {
+                log_editor: self.log_editor_controls(cx),
+                vault_root: log_root,
+                source_map,
+                on_enable_logs: Rc::new(|cx| {
+                    reader_features::set_enabled(reader_features::Feature::Logs, true, cx)
+                }),
+                on_delete_regex: Rc::new(move |name: &str, cx| {
+                    let _ = owner_delete.update(cx, |_, cx| {
+                        reader_ui_state::delete_log_regex(name, cx);
+                        cx.notify();
+                    });
+                }),
+                on_https_sources: Rc::new(move |cx| {
+                    let _ = owner_https.update(cx, |this, cx| {
+                        if let Some(reader) = this.vault(cx) {
+                            let root = reader.read(cx).vault_root.clone();
+                            reader_log::http::show(root, cx);
                         }
                     });
-                let repair = controls.is_none().then(updater::repair_needed).flatten();
-                updates_ui::updates_section(
-                    content,
-                    updates_ui::UpdatesSection {
-                        version_line,
-                        controls,
-                        repair,
-                        on_retry_repair: Rc::new(|cx| {
-                            updater::retry_repair();
-                            cx.refresh_windows();
-                        }),
-                    },
-                    cx,
-                )
-            }
+                }),
+                on_kibana_sources: Rc::new(move |cx| {
+                    let _ = owner_kibana.update(cx, |this, cx| {
+                        if let Some(reader) = this.vault(cx) {
+                            let root = reader.read(cx).vault_root.clone();
+                            reader_log::remote::show(root, crate::linux_sprint::app_id(), cx);
+                        }
+                    });
+                }),
+            },
+            updates: updates_ui::UpdatesSection {
+                version_line,
+                controls,
+                repair,
+                on_retry_repair: Rc::new(|cx| {
+                    updater::retry_repair();
+                    cx.refresh_windows();
+                }),
+            },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Section::Sync => div()
-                .size_full()
-                .children(self.sync.clone())
-                .into_any_element(),
-            Section::T3 => content.children(self.t3.clone()).into_any_element(),
-            Section::About => content.child(about::content(cx)).into_any_element(),
-            // Nothing to do here yet, and it says so (#1356): connecting an
-            // Inbox server is not offered in the Reader.
-            Section::Inbox => content
-                .child("Not connected")
-                .child(div().text_sm().text_color(p.text_muted).child(INBOX_HELP))
-                .into_any_element(),
+            sync_panel: self
+                .sync
+                .clone()
+                .map(|panel| vec![panel.into_any_element()]),
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            sync_panel: None,
+            t3: self
+                .t3
+                .clone()
+                .map(|panel| vec![panel.into_any_element()])
+                .unwrap_or_default(),
+            about: about::content(cx).into_any_element(),
         }
     }
 }
@@ -1312,10 +1291,21 @@ impl Render for Settings {
             self.keyboard =
                 Some(cx.new(|cx| reader_keymap::panel::new(self.reader.clone(), window, cx)));
         }
-        let p = brand::palette(cx);
         let body = self.body(window, cx);
-        let content = h_flex()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        let owner = cx.entity().downgrade();
+        let content = ui::settings_content_pane(ui::SettingsContentPaneProps {
+            section_key: self.section.key(),
+            navigation: ui::navigation_sidebar(
+                self.section,
+                window,
+                Rc::new(move |section, cx| {
+                    let _ = owner.update(cx, |this, cx| this.select_section(section, cx));
+                }),
+                cx,
+            ),
+            body,
+            scroll: self.content_scroll.clone(),
+            on_key_down: Rc::new(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if reader_keymap::is_recording(window, cx) {
                     return;
                 }
@@ -1326,38 +1316,9 @@ impl Render for Settings {
                     this.close("Escape in Settings", window, cx);
                     cx.stop_propagation();
                 }
-            }))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .items_start()
-            .child({
-                let owner = cx.entity().downgrade();
-                ui::navigation_sidebar(
-                    self.section,
-                    window,
-                    Rc::new(move |section, cx| {
-                        let _ = owner.update(cx, |this, cx| this.select_section(section, cx));
-                    }),
-                    cx,
-                )
-            })
-            .child(
-                div()
-                    .id("settings-content")
-                    .track_scroll(&self.content_scroll)
-                    .debug_selector(|| "settings-content".into())
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .when(self.section.key() == "sync", |this| this.overflow_hidden())
-                    .when(self.section.key() != "sync", |this| {
-                        this.overflow_y_scroll()
-                    })
-                    .p_6()
-                    .child(body),
-            );
+            })),
+        });
+        let p = brand::palette(cx);
         v_flex()
             .size_full()
             .bg(p.surface)
@@ -1371,10 +1332,7 @@ impl Render for Settings {
                 window.activate_window();
                 cx.stop_propagation();
             }))
-            // GPUI negotiates SSD through xdg-decoration and reports CSD when
-            // unavailable (GNOME). TitleBar hides its controls under SSD.
             .when(!cfg!(target_os = "macos"), |view| {
-                // GNOME's drawn close button uses the same procedure (#2805).
                 let close_target = cx.entity().downgrade();
                 view.child(
                     TitleBar::new()
@@ -1397,8 +1355,6 @@ impl Render for Settings {
                 )
             })
             .when(cfg!(target_os = "macos"), |view| {
-                // Dialog reserves this first client strip for window actions,
-                // so Close remains usable over the Sync wizard backdrop.
                 let close = self.close_button(cx);
                 view.child(self.caption.render(close, window, cx))
             })
@@ -1414,8 +1370,6 @@ impl Render for Settings {
                     None::<AnyElement>
                 }
             })
-            // Confirmations (Uninstall Okilum…) open as dialogs on this window;
-            // without the dialog layer they exist but are never drawn (#1085).
             .children(Root::render_sheet_layer(window, cx))
             .when(self.section.key() != "sync", |view| {
                 view.children(Root::render_dialog_layer(window, cx))

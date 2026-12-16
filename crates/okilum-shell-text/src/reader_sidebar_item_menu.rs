@@ -6,8 +6,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-pub type ItemMenuFiles =
-    Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub type ItemMenuFiles = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 pub type ItemMenuBatch = Rc<dyn Fn(BatchMenuKind, &mut Window, &mut App)>;
 pub type ItemMenuPathAction = Rc<dyn Fn(String, &mut Window, &mut App)>;
 

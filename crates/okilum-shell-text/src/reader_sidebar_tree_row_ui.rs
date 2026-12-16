@@ -3,10 +3,10 @@
 use crate::prelude::*;
 use crate::reader_move_picker;
 use crate::reader_sidebar_actions::SideItem;
-use okilum_shell_kit::quick_open::NavEntry;
 use gpui::FontWeight;
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use okilum_core::vault::EntryKind;
+use okilum_shell_kit::quick_open::NavEntry;
 use okilum_shell_kit::{brand, reader_sidebar::tree_chrome::tree_row_base, reader_tree};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,14 +14,11 @@ use std::rc::Rc;
 
 pub type TreeRowDispatch = Rc<dyn Fn(SidebarTreeRowOp, &mut Window, &mut App)>;
 pub type TreeRowDropWrap = Rc<dyn Fn(Stateful<Div>, PathBuf, String) -> Stateful<Div>>;
-pub type TreeRowContextMenu = Rc<
-    dyn Fn(PopupMenu, String, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
->;
-pub type TreeRowListHover =
-    Rc<dyn Fn(Stateful<Div>, &Path, NavEntry, usize) -> AnyElement>;
+pub type TreeRowContextMenu =
+    Rc<dyn Fn(PopupMenu, String, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub type TreeRowListHover = Rc<dyn Fn(Stateful<Div>, &Path, NavEntry, usize) -> AnyElement>;
 pub type TreeRowRulesBadge = Rc<dyn Fn(String) -> AnyElement>;
-pub type TreeRowDisclosureFn =
-    Rc<dyn Fn(&reader_tree::Row, &ClickEvent, &mut Window, &mut App)>;
+pub type TreeRowDisclosureFn = Rc<dyn Fn(&reader_tree::Row, &ClickEvent, &mut Window, &mut App)>;
 
 #[derive(Clone, Debug)]
 pub enum SidebarTreeRowOp {
@@ -37,8 +34,14 @@ pub enum SidebarTreeRowOp {
         click_count: usize,
     },
     OpenNewProject(String),
-    SetFolderSubtree { folder: String, expand: bool },
-    CreateInFolder { folder: String, directory: bool },
+    SetFolderSubtree {
+        folder: String,
+        expand: bool,
+    },
+    CreateInFolder {
+        folder: String,
+        directory: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -81,7 +84,11 @@ pub fn render_sidebar_tree_row(
                 Icon::default()
                     .path(brand::READER_PIN_ICON)
                     .xsmall()
-                    .text_color(if on { host.palette.accent } else { host.tokens.text_faint }),
+                    .text_color(if on {
+                        host.palette.accent
+                    } else {
+                        host.tokens.text_faint
+                    }),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
@@ -111,31 +118,29 @@ pub fn render_sidebar_tree_row(
             .child(div().flex_1().min_w_0().child(Input::new(&input).small()))
             .into_any_element(),
         #[cfg(any(unix, windows))]
-        SideItem::Create(input, depth, directory, ..) => {
-            row_base("inline-create-row".into())
-                .debug_selector(|| "inline-create-row".into())
-                .key_context("InlineCreate")
-                .on_action(|_: &gpui_component::input::Enter, _, cx| {
-                    cx.stop_propagation();
+        SideItem::Create(input, depth, directory, ..) => row_base("inline-create-row".into())
+            .debug_selector(|| "inline-create-row".into())
+            .key_context("InlineCreate")
+            .on_action(|_: &gpui_component::input::Enter, _, cx| {
+                cx.stop_propagation();
+            })
+            .pl(px(18. + depth as f32 * 14.))
+            .child(
+                Icon::new(if directory {
+                    IconName::Folder
+                } else {
+                    IconName::FileText
                 })
-                .pl(px(18. + depth as f32 * 14.))
-                .child(
-                    Icon::new(if directory {
-                        IconName::Folder
-                    } else {
-                        IconName::FileText
-                    })
-                    .small(),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .debug_selector(|| "create-name-input".into())
-                        .child(Input::new(&input).small()),
-                )
-                .into_any_element()
-        }
+                .small(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "create-name-input".into())
+                    .child(Input::new(&input).small()),
+            )
+            .into_any_element(),
         #[cfg(any(unix, windows))]
         SideItem::CreateOptions(depth, directory, templates, selected, destination) => {
             let (destination, destination_tip) = destination;
@@ -171,32 +176,26 @@ pub fn render_sidebar_tree_row(
                                     .unwrap_or("standard note")
                                     .trim_end_matches(".md")
                             ))
-                            .dropdown_menu_with_anchor(
-                                Anchor::TopRight,
-                                move |menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let dispatch = dispatch.clone();
+                                let mut menu = menu.item({
                                     let dispatch = dispatch.clone();
-                                    let mut menu = menu.item({
-                                        let dispatch = dispatch.clone();
-                                        PopupMenuItem::new("Standard note")
-                                            .checked(selected.is_none())
-                                            .on_click(move |_, window, cx| {
-                                                dispatch(
-                                                    SidebarTreeRowOp::ChooseCreationTemplate(
-                                                        None,
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            })
-                                    });
-                                    for name in &templates {
-                                        let dispatch = dispatch.clone();
-                                        let value = Some(name.clone());
-                                        let checked = selected.as_ref() == value.as_ref();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(
-                                                name.trim_end_matches(".md").to_owned(),
-                                            )
+                                    PopupMenuItem::new("Standard note")
+                                        .checked(selected.is_none())
+                                        .on_click(move |_, window, cx| {
+                                            dispatch(
+                                                SidebarTreeRowOp::ChooseCreationTemplate(None),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                });
+                                for name in &templates {
+                                    let dispatch = dispatch.clone();
+                                    let value = Some(name.clone());
+                                    let checked = selected.as_ref() == value.as_ref();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name.trim_end_matches(".md").to_owned())
                                             .checked(checked)
                                             .on_click(move |_, window, cx| {
                                                 dispatch(
@@ -207,11 +206,10 @@ pub fn render_sidebar_tree_row(
                                                     cx,
                                                 );
                                             }),
-                                        );
-                                    }
-                                    menu
-                                },
-                            ),
+                                    );
+                                }
+                                menu
+                            }),
                     )
                 })
                 // Where it will be created, changeable before Enter
@@ -231,17 +229,15 @@ pub fn render_sidebar_tree_row(
                 .into_any_element()
         }
         #[cfg(any(unix, windows))]
-        SideItem::CreateError(error, depth) => {
-            row_base(format!("inline-create-error-{ix}").into())
-                .pl(px(38. + depth as f32 * 14.))
-                .text_color(host.palette.danger)
-                .text_size(px(12.))
-                .child(error.clone())
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(error.clone()).build(window, cx)
-                })
-                .into_any_element()
-        }
+        SideItem::CreateError(error, depth) => row_base(format!("inline-create-error-{ix}").into())
+            .pl(px(38. + depth as f32 * 14.))
+            .text_color(host.palette.danger)
+            .text_size(px(12.))
+            .child(error.clone())
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(error.clone()).build(window, cx)
+            })
+            .into_any_element(),
         SideItem::Empty(text) => row_base(SharedString::from(format!("side-empty-{ix}")))
             .pl(px(30.))
             .text_xs()
@@ -262,9 +258,7 @@ pub fn render_sidebar_tree_row(
             };
             let icon = match row.kind {
                 EntryKind::Directory if vault_name.is_some() => None,
-                EntryKind::Directory if row.depth == 0 && row.nested_boundary.is_none() => {
-                    None
-                }
+                EntryKind::Directory if row.depth == 0 && row.nested_boundary.is_none() => None,
                 EntryKind::Directory if row.expanded => Some(IconName::FolderOpen),
                 EntryKind::Directory => Some(IconName::Folder),
                 // The folder's index note has its own glyph (#1512).
@@ -273,8 +267,7 @@ pub fn render_sidebar_tree_row(
                 EntryKind::Attachment => Some(IconName::File),
             };
             let group = SharedString::from(format!("tree-row-{}", row.path));
-            let pinnable =
-                row.kind != EntryKind::Attachment && !(directory && row.depth == 0);
+            let pinnable = row.kind != EntryKind::Attachment && !(directory && row.depth == 0);
             let on = host.pinned.contains(&row.path);
             let path = row.path.clone();
             row_base(group.clone())
@@ -318,8 +311,7 @@ pub fn render_sidebar_tree_row(
                         row.path.clone()
                     };
                     d.tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(path.clone())
-                            .build(window, cx)
+                        gpui_component::tooltip::Tooltip::new(path.clone()).build(window, cx)
                     })
                 })
                 .cursor_pointer()
@@ -342,7 +334,9 @@ pub fn render_sidebar_tree_row(
                     d.text_color(host.palette.text_muted).opacity(0.75)
                 })
                 // The index note recedes under its folder (#1512).
-                .when(row.index && !is_current, |d| d.text_color(host.palette.text_muted))
+                .when(row.index && !is_current, |d| {
+                    d.text_color(host.palette.text_muted)
+                })
                 .child(if directory {
                     let toggle_disclosure = host.toggle_disclosure.clone();
                     let toggle_row = row.clone();
@@ -421,14 +415,14 @@ pub fn render_sidebar_tree_row(
                         return div()
                             .id(("tree-file-hover", ix))
                             .w_full()
-                            .child(
-                                (host.list_hover)(d, &host.rules_root, preview, ix),
-                            )
+                            .child((host.list_hover)(d, &host.rules_root, preview, ix))
                             .context_menu({
-                            let file_menu = host.file_context_menu.clone();
-                            let file_rel = file_rel.clone();
-                            move |menu, window, cx| file_menu(menu, file_rel.clone(), window, cx)
-                        })
+                                let file_menu = host.file_context_menu.clone();
+                                let file_rel = file_rel.clone();
+                                move |menu, window, cx| {
+                                    file_menu(menu, file_rel.clone(), window, cx)
+                                }
+                            })
                             .into_any_element();
                     }
                     let folder = row.path.clone();

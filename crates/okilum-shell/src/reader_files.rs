@@ -761,24 +761,20 @@ impl Reader {
                 pdf.into_any_element(),
                 PdfZoomHandlers {
                     zoom_in: std::rc::Rc::new(move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.pdf_zoom(reader_pdf::Zoom::In, cx)
-                        });
+                        let _ = weak.update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::In, cx));
                     }),
                     zoom_out: std::rc::Rc::new({
                         let weak = cx.weak_entity();
                         move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.pdf_zoom(reader_pdf::Zoom::Out, cx)
-                            });
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Out, cx));
                         }
                     }),
                     zoom_fit: std::rc::Rc::new({
                         let weak = cx.weak_entity();
                         move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.pdf_zoom(reader_pdf::Zoom::Fit, cx)
-                            });
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Fit, cx));
                         }
                     }),
                 },
@@ -815,7 +811,10 @@ impl Reader {
                 .unwrap_or("FILE")
                 .to_uppercase()
                 .into(),
-            image_content: preview.image.then(|| file_image(preview, window, cx)).flatten(),
+            image_content: preview
+                .image
+                .then(|| file_image(preview, window, cx))
+                .flatten(),
         });
         okilum_shell_viewers::file_preview_ui::render_file_preview(
             FilePreviewProps {

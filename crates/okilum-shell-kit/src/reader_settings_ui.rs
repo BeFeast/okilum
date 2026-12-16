@@ -1012,3 +1012,43 @@ pub fn template_controls(props: TemplateControlsProps, cx: &App) -> AnyElement {
     let _ = (props, cx);
     div().into_any_element()
 }
+
+pub struct SettingsContentPaneProps {
+    pub section_key: &'static str,
+    pub navigation: AnyElement,
+    pub body: AnyElement,
+    pub scroll: ScrollHandle,
+    pub on_key_down: Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>,
+}
+
+pub fn settings_content_pane(props: SettingsContentPaneProps) -> AnyElement {
+    let SettingsContentPaneProps {
+        section_key,
+        navigation,
+        body,
+        scroll,
+        on_key_down,
+    } = props;
+    h_flex()
+        .capture_key_down(move |event, window, cx| on_key_down(event, window, cx))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .items_start()
+        .child(navigation)
+        .child(
+            div()
+                .id("settings-content")
+                .track_scroll(&scroll)
+                .debug_selector(|| "settings-content".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .when(section_key == "sync", |this| this.overflow_hidden())
+                .when(section_key != "sync", |this| this.overflow_y_scroll())
+                .p_6()
+                .child(body),
+        )
+        .into_any_element()
+}

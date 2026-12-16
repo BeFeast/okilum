@@ -37,33 +37,32 @@ pub fn build_sidebar_name_menu(
             SidebarNameItem::RevealVault | SidebarNameItem::RevealProject => {
                 let on_reveal = hooks.on_reveal.clone();
                 let reveal_root = root.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    on_reveal(reveal_root.clone(), window, cx)
-                }))
+                menu.item(
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, window, cx| on_reveal(reveal_root.clone(), window, cx)),
+                )
             }
             SidebarNameItem::VaultSettings => {
                 let on_settings = hooks.on_vault_settings.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    on_settings(cx)
-                }))
+                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| on_settings(cx)))
             }
             SidebarNameItem::SwitchProject => {
                 let on_switch = hooks.on_switch_project.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    on_switch(window, cx)
-                }))
+                menu.item(
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| on_switch(window, cx)),
+                )
             }
             SidebarNameItem::LeaveProject => {
                 let on_leave = hooks.on_leave_project.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    on_leave(window, cx)
-                }))
+                menu.item(
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| on_leave(window, cx)),
+                )
             }
             SidebarNameItem::ChangeProjectIcon => {
                 let on_icon = hooks.on_change_project_icon.clone();
-                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    on_icon(window, cx)
-                }))
+                menu.item(
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| on_icon(window, cx)),
+                )
             }
             SidebarNameItem::SwitchVault => menu,
         }

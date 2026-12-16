@@ -14,6 +14,7 @@ pub mod contents_tree;
 pub mod file_chrome_ui;
 pub mod file_preview_ui;
 pub mod hooks;
+pub mod now_left_modes_ui;
 pub mod outline_parser;
 pub mod reader_archive;
 pub mod reader_audio;

@@ -1,4 +1,5 @@
 //! Quick Open palette list rows: section items, commands, and headers (epic #3241).
+#![allow(clippy::type_complexity)]
 use crate::quick_open::{
     render_all_projects_row, render_command_row, render_hint_line, render_project_row,
     render_section_header, Line, PaletteItem, PaletteSection,
@@ -32,6 +33,7 @@ pub fn palette_section_row_shell(
         .on_click(move |_, window, cx| on_click(window, cx))
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn build_palette_children(
     lines: &[Line],
     items: &[(PaletteSection, PaletteItem)],
@@ -57,8 +59,7 @@ pub fn build_palette_children(
                 PaletteItem::File(row) => file_row(*ix, *row),
                 PaletteItem::Note(entry) => note_row(*ix, entry),
                 PaletteItem::Project(project) => {
-                    let active =
-                        active_project.is_some() && active_project == project.key.t3_id;
+                    let active = active_project.is_some() && active_project == project.key.t3_id;
                     render_project_row(section_row(*ix), project, active, muted, cx)
                 }
                 PaletteItem::CopyAsMarkdown | PaletteItem::CopyWithFormatting => {
@@ -100,13 +101,9 @@ pub fn build_palette_children(
                     false,
                     None,
                 ),
-                PaletteItem::TerminalSettings => render_command_row(
-                    section_row(*ix),
-                    None,
-                    "Terminal settings…",
-                    false,
-                    None,
-                ),
+                PaletteItem::TerminalSettings => {
+                    render_command_row(section_row(*ix), None, "Terminal settings…", false, None)
+                }
                 PaletteItem::ClearRecent => render_command_row(
                     section_row(*ix),
                     Some("palette-clear-recent"),

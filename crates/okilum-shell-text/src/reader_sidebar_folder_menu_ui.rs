@@ -15,11 +15,7 @@ pub fn append_folder_tree_menu(
         let folder = folder.clone();
         menu.item(
             PopupMenuItem::new(project_action_label).on_click(move |_, window, cx| {
-                dispatch(
-                    SidebarTreeRowOp::OpenNewProject(folder.clone()),
-                    window,
-                    cx,
-                );
+                dispatch(SidebarTreeRowOp::OpenNewProject(folder.clone()), window, cx);
             }),
         )
         .separator()

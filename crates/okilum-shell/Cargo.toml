@@ -29,6 +29,16 @@ name = "reader_outline"
 path = "tests/reader_outline.rs"
 required-features = ["reader-test-support"]
 
+[[test]]
+name = "reader_tree_breadcrumbs"
+path = "tests/reader_tree_breadcrumbs.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_batch"
+path = "tests/reader_batch.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

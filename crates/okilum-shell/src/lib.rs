@@ -257,8 +257,8 @@ use reader_sidebar_view::{
 #[cfg(test)]
 use reader_window_view::reader_more_menu;
 use reader_window_view::{
-    note_gutter, preserve_reader_selection, reader_icon_button,
-    reader_titlebar_options, READER_HEADER_HEIGHT, READER_SIDE_PADDING,
+    note_gutter, preserve_reader_selection, reader_icon_button, reader_titlebar_options,
+    READER_HEADER_HEIGHT, READER_SIDE_PADDING,
 };
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1839,3 +1839,11 @@ mod brand_reader_style_tests;
 /// Fixture entry points of `tests/reader_outline.rs` (#3517, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_outline::fixture as reader_outline_fixture;
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+mod reader_tree_breadcrumbs_fixture;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_tree_breadcrumbs_fixture;
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_integration_exports;
