@@ -47,12 +47,64 @@ fn tools() -> Value {
         },
         {
             "name": "read_note",
-            "description": "A note's Markdown source, with [[wikilinks]] rewritten to okilum:// links. \
-                            Frontmatter stripped.",
+            "description": "A note's Markdown source for display (not for editing — use read_source \
+                            for exact bytes and revision). Rewrites [[wikilinks]] to okilum:// links \
+                            and strips frontmatter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "vault-relative path"}},
                 "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "read_source",
+            "description": "Lossless exact bytes and SHA-256 revision of a vault-relative file \
+                            (SourceRead contract: preserves frontmatter, wikilinks, CRLF, BOM; \
+                            includes `text` only when valid UTF-8).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "note_outline",
+            "description": "Headings and `^id` blocks of a note, each with a stable address \
+                            (`Note#Heading`, `Note#^id`), level (for headings), exact source byte \
+                            range `[start, end)`, and the note's SHA-256 revision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "vault-relative path"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "read_fragment",
+            "description": "Read a heading section or `^id` block by wikilink-style address \
+                            (`Note#Heading` or `Note#^id`, optionally with `from` for relative \
+                            targets). Returns exact fragment bytes/text, byte range, path, and \
+                            note revision; returns `kind: ambiguous` with `candidates` when a \
+                            note or heading is ambiguous.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "address": {
+                        "type": "string",
+                        "description": "Fragment address as in [[Note#Heading]] or [[Note#^id]]"
+                    },
+                    "from": {
+                        "type": "string",
+                        "description": "vault-relative path of the linking note; needed for ./, ../, or same-note #Heading targets"
+                    }
+                },
+                "required": ["address"],
                 "additionalProperties": false
             }
         },
@@ -156,6 +208,11 @@ fn tool_error(msg: impl Into<String>) -> Value {
     json!({"content": [{"type": "text", "text": msg.into()}], "isError": true})
 }
 
+fn source_error(err: &okilum_core::agent_source::AgentSourceError) -> Value {
+    let payload = json!({"error": err.code_str(), "message": err.message});
+    tool_error(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string()))
+}
+
 // Opening a disk index writes derived files. Defer it until a tool needs it,
 // so a session using only view tools can use a read-only vault.
 struct Search<'a> {
@@ -194,6 +251,20 @@ fn call_tool(vault: &Vault, search: &mut Search<'_>, name: &str, args: &Value) -
             Ok(src) => text_result(src),
             Err(e) => tool_error(e.to_string()),
         },
+        "read_source" => match okilum_core::agent_source::read_source(vault, s("path")) {
+            Ok(res) => json_result(&json!(res)),
+            Err(e) => source_error(&e),
+        },
+        "note_outline" => match okilum_core::agent_source::note_outline(vault, s("path")) {
+            Ok(res) => json_result(&json!(res)),
+            Err(e) => source_error(&e),
+        },
+        "read_fragment" => {
+            match okilum_core::agent_source::read_fragment(vault, s("address"), s("from")) {
+                Ok(res) => json_result(&json!(res)),
+                Err(e) => source_error(&e),
+            }
+        }
         "render_note" => match render_html(vault, s("path"), "InspiredGitHub") {
             Ok(html) => text_result(html),
             Err(e) => tool_error(e.to_string()),

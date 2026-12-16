@@ -673,7 +673,7 @@ pub fn block_marker(id: &str) -> String {
     format!("<!--^{id}-->")
 }
 
-fn is_block_id(id: &str) -> bool {
+pub(crate) fn is_block_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -717,7 +717,7 @@ pub(crate) fn rewrite_block_ids_cow(text: &str) -> Cow<'_, str> {
     })
 }
 
-fn list_item_indent(line: &str) -> Option<usize> {
+pub(crate) fn list_item_indent(line: &str) -> Option<usize> {
     let indent = line.len() - line.trim_start().len();
     let t = line.trim_start();
     let bullet = ["- ", "* ", "+ "].iter().any(|b| t.starts_with(b));

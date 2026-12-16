@@ -13,6 +13,7 @@ pub mod agent_language;
 pub mod agent_rules;
 pub mod agent_search;
 pub mod agent_skills;
+pub mod agent_source;
 pub mod ai_digest;
 pub mod ai_news;
 pub mod analyzer;

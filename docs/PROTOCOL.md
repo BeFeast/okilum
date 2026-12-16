@@ -111,7 +111,10 @@ use the same reader functions. The view tools use the same functions as the
 |---|---|
 | `list_notes` | `list` |
 | `search` | `search` |
-| `read_note` | (frontmatter removed and links rewritten — rendering input, not lossless source) |
+| `read_note` | (for display, not for editing — frontmatter removed and links rewritten; use `read_source` for exact bytes) |
+| `read_source` | Lossless source read (`SourceRead` contract: exact bytes as base64, SHA-256 `revision`, `media_type`, `text` when valid UTF-8; MCP-only, does not widen reader v0.3) |
+| `note_outline` | Headings and `^id` blocks with stable addresses (`Note#Heading`, `Note#^id`), levels, exact source byte ranges and note `revision` (MCP-only) |
+| `read_fragment` | Exact fragment bytes/text, byte range, path and `revision` by wikilink address (`Note#Heading`, `Note#^id`), or `kind: ambiguous` (MCP-only) |
 | `render_note` | `render` |
 | `note_blocks` | `doc` |
 | `backlinks` | `backlinks` |
