@@ -11,7 +11,7 @@ from pathlib import Path
 PATCHES = Path(__file__).resolve().parents[1] / 'patches'
 # Duplicates from before this check, frozen: renumbering them would rename every later
 # patch and every executor's patch in flight. Their file-name order is what main applies.
-FROZEN = {'0023', '0024', '0042', '0043'}
+FROZEN = {'0023', '0024'}
 
 
 class PatchNumberTests(unittest.TestCase):
