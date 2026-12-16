@@ -55,7 +55,7 @@ impl Reader {
                     && e.autosaving.is_none()
                     && !e.conflict_detected
                     && !e.input.read(cx).ime_composing()
-                    && (!window.is_window_active() || !e.input.focus_handle(cx).is_focused(window))
+                    && (!window.is_window_active() || !e.is_editor_focused(window, cx))
             })
     }
 
