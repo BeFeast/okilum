@@ -36,6 +36,60 @@ pub struct LoadingStatus {
     pub on_retry: Click,
 }
 
+#[cfg(target_os = "macos")]
+pub struct CloudDownloadProps {
+    pub active: bool,
+    pub tooltip: SharedString,
+    pub on_download: Click,
+}
+
+pub fn cloud_pending_row(
+    status: impl Into<SharedString>,
+    cx: &App,
+    #[cfg(target_os = "macos")] download: Option<CloudDownloadProps>,
+) -> AnyElement {
+    use gpui_component::button::{Button, ButtonVariants as _};
+    use gpui_component::h_flex;
+    let muted = cx.theme().muted_foreground;
+    let pending = div()
+        .id("reader-cloud-pending")
+        .text_color(muted)
+        .child(status.into());
+    #[cfg(target_os = "macos")]
+    {
+        let Some(download) = download else {
+            return h_flex().child(pending).into_any_element();
+        };
+        let CloudDownloadProps {
+            active,
+            tooltip,
+            on_download,
+        } = download;
+        return h_flex()
+            .gap_2()
+            .child(pending)
+            .child(
+                Button::new("reader-cloud-download-all")
+                    .ghost()
+                    .small()
+                    .label(if active {
+                        "Requesting downloads…"
+                    } else {
+                        "Download all"
+                    })
+                    .disabled(active)
+                    .tooltip(tooltip)
+                    .on_click(click(&on_download)),
+            )
+            .into_any_element();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx;
+        h_flex().child(pending).into_any_element()
+    }
+}
+
 fn click(on: &Click) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
     let on = on.clone();
     move |event, window, cx| on(event, window, cx)

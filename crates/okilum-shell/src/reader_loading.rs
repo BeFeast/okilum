@@ -3696,42 +3696,7 @@ impl Reader {
                 phase: load.phase.clone(),
                 replaced_root: load.replaced_root.is_some(),
             });
-        let cloud_pending = reader_diagnostics::cloud_status(self.vault.cloud_placeholders.len()).map(|status| {
-            let muted = cx.theme().muted_foreground;
-            let pending = div()
-                .id("reader-cloud-pending")
-                .text_color(muted)
-                .child(status);
-            #[cfg(target_os = "macos")]
-            {
-                let active = self
-                    .loading
-                    .as_ref()
-                    .and_then(|load| load.cloud_download.as_ref())
-                    .is_some_and(|batch| batch.active);
-                h_flex()
-                    .gap_2()
-                    .child(pending)
-                    .child(
-                        Button::new("reader-cloud-download-all")
-                            .ghost()
-                            .small()
-                            .label(if active {
-                                "Requesting downloads…"
-                            } else {
-                                "Download all"
-                            })
-                            .disabled(active)
-                            .tooltip(reader_icloud::KEEP_DOWNLOADED)
-                            .on_click(cx.listener(|this, _, _, cx| this.download_all_icloud(cx))),
-                    )
-                    .into_any_element()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                h_flex().child(pending).into_any_element()
-            }
-        });
+        let cloud_pending = reader_diagnostics::cloud_status(self.vault.cloud_placeholders.len()).map(|status| loading_ui::cloud_pending_row(status, cx, #[cfg(target_os = "macos")] Some(loading_ui::CloudDownloadProps { active: self.loading.as_ref().and_then(|load| load.cloud_download.as_ref()).is_some_and(|batch| batch.active), tooltip: reader_icloud::KEEP_DOWNLOADED.into(), on_download: Rc::new(cx.listener(|this, _, _, cx| this.download_all_icloud(cx))) })));
         loading_ui::loading_toolbar_shell(
             cloud_pending,
             loading_ui::LoadingStatus {
