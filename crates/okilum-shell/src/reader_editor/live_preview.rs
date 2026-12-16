@@ -762,12 +762,14 @@ impl Reader {
             return;
         }
         let input = editing.input.clone();
+        let live_host = editing.live_host.clone();
         // GPUI's interceptor runs at application key dispatch, before key
         // bindings, focused-editor actions and default text insertion. Observe
         // only: never stop propagation, notify or request an extra frame.
         let key_received = Rc::new(Cell::new(None));
         let key_seen = key_received.clone();
         let key_input = input.clone();
+        let key_host = live_host;
         let handle = window.window_handle();
         let key = cx.intercept_keystrokes(move |_, event_window, app| {
             let received_ns = latency_now_ns();
@@ -775,7 +777,9 @@ impl Reader {
                 return;
             }
             let editor = key_input.read(app);
-            if editor.focus_handle(app).is_focused(event_window) {
+            if editor.focus_handle(app).is_focused(event_window)
+                || key_host.focus_handle(app).is_focused(event_window)
+            {
                 key_seen.set(Some((editor.source_stamp(), received_ns)));
             } else {
                 key_seen.set(None);
@@ -905,6 +909,15 @@ impl Reader {
                     .is_none_or(|p| p.limited());
                 let outcome = if matching.is_none() || current != stamp {
                     "superseded"
+                } else if matching.is_some_and(|e| e.live_preview.enabled && e.markdown) {
+                    if matching
+                        .and_then(|e| e.live_host.read(cx).caret_bounds(cx))
+                        .is_some()
+                    {
+                        "painted"
+                    } else {
+                        "unpainted"
+                    }
                 } else if editor
                     .range_to_bounds(&(editor.cursor()..editor.cursor()))
                     .is_some()
