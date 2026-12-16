@@ -6292,6 +6292,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui_platform",
  "image",
+ "jiff 1.1.1",
  "libc",
  "log",
  "lsp-types",
