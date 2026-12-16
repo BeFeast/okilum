@@ -55,6 +55,44 @@ pub(super) fn reader_item_menu(
     let root = state.vault_root.clone();
     let scope = state.link_scope();
     let rel = relative.clone();
+    let is_directory = state
+        .vault
+        .entries
+        .iter()
+        .any(|e| e.path == relative && e.kind == okilum_core::vault::EntryKind::Directory);
+    let is_markdown = state
+        .vault
+        .entries
+        .iter()
+        .any(|e| e.path == relative && e.kind == okilum_core::vault::EntryKind::Markdown);
+    let menu = if is_markdown {
+        let weak_agent = weak.clone();
+        let note_rel = relative.clone();
+        menu.item(
+            gpui_component::menu::PopupMenuItem::new("Copy for agent").on_click(
+                move |_, window, cx| {
+                    let _ = weak_agent.update(cx, |reader, cx| {
+                        reader.copy_for_agent_note(&note_rel, window, cx);
+                    });
+                },
+            ),
+        )
+    } else if is_directory {
+        let weak_agent = weak.clone();
+        let folder = relative.clone();
+        menu.item(
+            gpui_component::menu::PopupMenuItem::new("Copy for agent").on_click(
+                move |_, window, cx| {
+                    let _ = weak_agent.update(cx, |reader, cx| {
+                        reader.copy_for_agent_folder(&folder, window, cx);
+                    });
+                },
+            ),
+        )
+    } else {
+        menu
+    };
+    let rel = relative.clone();
     let files_menu = std::rc::Rc::new(
         move |menu: gpui_component::menu::PopupMenu,
               window: &mut Window,

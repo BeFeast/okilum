@@ -789,6 +789,10 @@ impl Reader {
                     self.copy_as_jira(window, cx);
                 }
             }
+            PaletteItem::CopyForAgent => {
+                self.close_quick_open(window, cx);
+                self.copy_for_agent(window, cx);
+            }
             PaletteItem::PasteFromJira => {
                 self.close_quick_open(window, cx);
                 self.paste_from_jira(window, cx);
@@ -1037,6 +1041,7 @@ impl Reader {
                     reader_shortcuts::all_shortcuts(&reader_read_menu::CopyAsJira, cx)
                         .into_any_element(),
                 ),
+                PaletteItem::CopyForAgent => None,
                 PaletteItem::PasteFromJira => Some(
                     reader_shortcuts::all_shortcuts(&note_paste::PasteFromJira, cx)
                         .into_any_element(),
@@ -2213,6 +2218,7 @@ canaryhidden [[Target]]",
                     PaletteItem::CopyAsMarkdown => "Copy as Markdown".into(),
                     PaletteItem::CopyWithFormatting => "Copy as Rich Text".into(),
                     PaletteItem::CopyAsJira => "Copy as Jira".into(),
+                    PaletteItem::CopyForAgent => "Copy for agent".into(),
                     PaletteItem::PasteFromJira => "Paste as Markdown from Jira".into(),
                     PaletteItem::SwitchWindowMode => v.window_mode_label().into(),
                     PaletteItem::OpenTerminal => "Open terminal".into(),

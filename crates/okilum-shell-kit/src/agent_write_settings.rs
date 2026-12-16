@@ -11,10 +11,13 @@ pub struct AgentWriteFoldersControl {
     vault_root: PathBuf,
     state_dir: Option<PathBuf>,
     allowed_folders: Vec<String>,
+    context_token_budget: u32,
     vault_folders: Vec<String>,
     input: Entity<InputState>,
+    budget_input: Entity<InputState>,
     error: Option<String>,
     _subscription: Subscription,
+    _budget_subscription: Subscription,
 }
 
 impl AgentWriteFoldersControl {
@@ -26,22 +29,39 @@ impl AgentWriteFoldersControl {
     ) -> Self {
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Vault-relative folder, e.g. Inbox"));
+        let budget_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("4000 tokens for clipboard packets"));
         let _subscription =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.add_from_input(window, cx),
                 InputEvent::Change if this.error.take().is_some() => cx.notify(),
                 _ => {}
             });
+        let _budget_subscription = cx.subscribe_in(
+            &budget_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_token_budget(window, cx),
+                _ => {}
+            },
+        );
         let mut control = Self {
             vault_root,
             state_dir,
             allowed_folders: Vec::new(),
+            context_token_budget: okilum_core::agent_context::DEFAULT_TOKEN_BUDGET,
             vault_folders: Vec::new(),
             input,
+            budget_input,
             error: None,
             _subscription,
+            _budget_subscription,
         };
         control.reload();
+        let budget = control.context_token_budget;
+        control.budget_input.update(cx, |input, cx| {
+            input.set_value(budget.to_string(), window, cx);
+        });
         control
     }
 
@@ -88,6 +108,7 @@ impl AgentWriteFoldersControl {
                 match store.load_settings() {
                     Ok(settings) => {
                         self.allowed_folders = settings.allowed_folders;
+                        self.context_token_budget = settings.context_token_budget;
                         self.error = None;
                     }
                     Err(err) => {
@@ -137,6 +158,39 @@ impl AgentWriteFoldersControl {
         cx.notify();
     }
 
+    fn save_token_budget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.budget_input.read(cx).value().trim().to_string();
+        let parsed = raw
+            .parse::<u32>()
+            .unwrap_or(okilum_core::agent_context::DEFAULT_TOKEN_BUDGET)
+            .clamp(256, 1_000_000);
+        match self.store() {
+            Ok(store) => {
+                let mut settings = match store.load_settings() {
+                    Ok(settings) => settings,
+                    Err(err) => {
+                        self.error = Some(err.message);
+                        cx.notify();
+                        return;
+                    }
+                };
+                settings.context_token_budget = parsed;
+                match store.save_settings(&settings) {
+                    Ok(()) => {
+                        self.context_token_budget = parsed;
+                        self.error = None;
+                        self.budget_input.update(cx, |input, cx| {
+                            input.set_value(parsed.to_string(), window, cx);
+                        });
+                    }
+                    Err(err) => self.error = Some(err.message),
+                }
+            }
+            Err(err) => self.error = Some(err),
+        }
+        cx.notify();
+    }
+
     fn remove_folder(&mut self, folder: &str, cx: &mut Context<Self>) {
         match self.store().and_then(|store| {
             store
@@ -169,6 +223,36 @@ impl Render for AgentWriteFoldersControl {
             .w_full()
             .gap_3()
             .debug_selector(|| "settings-agents-folders".into())
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Copy for agent token budget"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.text_muted)
+                            .child("Maximum estimated tokens in a copied okilum-context/v1 packet. Press Enter to save."),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(120.))
+                                    .child(self.budget_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(p.text_muted)
+                                    .child(format!("Current: {}", self.context_token_budget)),
+                            ),
+                    ),
+            )
             .child(
                 v_flex()
                     .gap_1()

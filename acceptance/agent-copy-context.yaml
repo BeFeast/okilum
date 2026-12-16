@@ -1,0 +1,58 @@
+# Issue #3967: «Copy for agent» places okilum-context/v1 JSON on the clipboard.
+generate:
+  - path: Notes/target.md
+    kind: text
+    text: |
+      # Target
+
+      Agent packet excerpt line.
+
+      ## Section ^sec-1
+
+      Detail paragraph.
+  - path: Notes/linker.md
+    kind: text
+    text: |
+      # Linker
+
+      Points at [[target]] from here.
+open: Notes/target.md
+appearance: light
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: Agent packet excerpt line
+steps:
+  - id: palette-copy-agent
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+  - id: type-copy-agent
+    type: Copy for agent
+    wait: 0.6
+    region: [300, 80, 760, 500]
+    text: Copy for agent
+  - id: run-copy-agent
+    keys: [Return]
+    wait: 0.5
+  - id: enter-editor
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.0
+  - id: select-all
+    keys: [a]
+    mods: [ctrl]
+    wait: 0.3
+  - id: clear
+    keys: [BackSpace]
+    wait: 0.3
+  - id: paste-plain-packet
+    keys: [v]
+    mods: [ctrl, shift]
+    wait: 0.8
+    text: okilum-context/v1
+  - id: paste-excerpt
+    text:
+      - Agent packet excerpt line
+      - linker.md
+      - Points at target from here

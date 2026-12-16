@@ -101,6 +101,7 @@ pub enum PaletteItem {
     CopyAsMarkdown,
     CopyWithFormatting,
     CopyAsJira,
+    CopyForAgent,
     PasteFromJira,
     OpenTerminal,
     /// «Open in terminal» for the open file's folder (#2837).
@@ -173,6 +174,7 @@ pub fn palette_key(
         PaletteItem::CopyAsMarkdown => "copy-as-markdown".into(),
         PaletteItem::CopyWithFormatting => "copy-with-formatting".into(),
         PaletteItem::CopyAsJira => "copy-as-jira".into(),
+        PaletteItem::CopyForAgent => "copy-for-agent".into(),
         PaletteItem::PasteFromJira => "paste-from-jira".into(),
         PaletteItem::SwitchWindowMode => "switch-window-mode".into(),
         PaletteItem::OpenTerminal => "open-terminal".into(),
@@ -227,6 +229,11 @@ pub fn assemble_items(
             && "copy as jira".contains(&query)
         {
             items.push((PaletteSection::Files, PaletteItem::CopyAsJira));
+        }
+        if (commands.read_copy_available || commands.markdown_editing)
+            && "copy for agent".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::CopyForAgent));
         }
         if commands.markdown_editing && "paste as markdown from jira".contains(&query) {
             items.push((PaletteSection::Files, PaletteItem::PasteFromJira));

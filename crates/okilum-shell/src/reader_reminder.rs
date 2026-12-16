@@ -280,6 +280,11 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                         false,
                         Box::new(crate::reader_read_menu::CopyAsJira),
                     )
+                    .menu_with_disabled(
+                        "Copy for agent",
+                        disabled,
+                        Box::new(crate::reader_agent_context::CopyForAgent),
+                    )
                 } else {
                     menu
                 }

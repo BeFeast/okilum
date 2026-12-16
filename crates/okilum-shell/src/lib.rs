@@ -44,6 +44,8 @@ mod project;
 mod project_terminal;
 mod quick_open;
 mod reader_actions;
+#[cfg(any(unix, windows))]
+mod reader_agent_context;
 mod reader_agent_document;
 #[cfg(any(unix, windows))]
 mod reader_agent_proposals;

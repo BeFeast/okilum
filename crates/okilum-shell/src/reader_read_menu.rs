@@ -7,6 +7,8 @@ gpui::actions!(
     [CopyAsMarkdown, CopyWithFormatting, CopyAsJira]
 );
 
+pub(crate) use super::reader_agent_context::CopyForAgent;
+
 pub(super) const COPY_MARKDOWN_KEY: &str = "secondary-shift-c";
 
 impl Reader {
@@ -188,6 +190,14 @@ fn build(
         return menu;
     }
     let mut menu = menu;
+    let reader_for_agent = reader.clone();
+    menu = menu.item(
+        PopupMenuItem::new("Copy for agent").on_click(move |_, window, cx| {
+            let _ = reader_for_agent.update(cx, |reader, cx| {
+                reader.copy_for_agent(window, cx);
+            });
+        }),
+    );
     for &command in commands(has_selection) {
         let snapshot = snapshot.clone();
         let reader = reader.clone();

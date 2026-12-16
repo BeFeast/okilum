@@ -267,6 +267,7 @@ reader_open::NewWindow
 reader_open::OpenFile
 reader_open::OpenFolder
 reader_read_menu::CopyAsJira
+reader_agent_context::CopyForAgent
 reader_read_menu::CopyAsMarkdown
 reader_read_menu::CopyWithFormatting
 reader_reminder::CopyLinkToLine

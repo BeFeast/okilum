@@ -174,12 +174,18 @@ pub struct ByteRangeEdit {
     pub replacement_base64: Option<String>,
 }
 
+fn default_context_token_budget() -> u32 {
+    crate::agent_context::DEFAULT_TOKEN_BUDGET
+}
+
 /// Vault-level Settings → Agents configuration (default: empty).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentWriteSettings {
     pub schema: String,
     #[serde(default)]
     pub allowed_folders: Vec<String>,
+    #[serde(default = "default_context_token_budget")]
+    pub context_token_budget: u32,
 }
 
 impl Default for AgentWriteSettings {
@@ -187,6 +193,7 @@ impl Default for AgentWriteSettings {
         Self {
             schema: SETTINGS_SCHEMA.to_owned(),
             allowed_folders: Vec::new(),
+            context_token_budget: default_context_token_budget(),
         }
     }
 }
@@ -765,6 +772,7 @@ impl AgentWriteStore {
         let normalized = AgentWriteSettings {
             schema: SETTINGS_SCHEMA.to_owned(),
             allowed_folders: clean.into_iter().collect(),
+            context_token_budget: settings.context_token_budget,
         };
         self.persist_json(&self.settings_path(), &normalized)
     }

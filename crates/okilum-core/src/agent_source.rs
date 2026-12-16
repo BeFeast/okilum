@@ -32,7 +32,7 @@ pub struct AgentSourceError {
 }
 
 impl AgentSourceError {
-    fn new(code: AgentSourceErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: AgentSourceErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),

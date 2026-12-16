@@ -1219,6 +1219,11 @@ impl Reader {
                     this.copy_as_jira(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &reader_agent_context::CopyForAgent, window, cx| {
+                    this.copy_for_agent(window, cx)
+                }),
+            )
             .map(|view| reader_text_zoom::reader(view, cx))
             .on_action(cx.listener(
                 |reader, action: &reader_image_actions::ImageCommand, window, cx| {
