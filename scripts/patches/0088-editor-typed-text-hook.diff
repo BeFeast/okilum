@@ -1,9 +1,9 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 73965bae..52517d03 100644
+index 814c8742..b6c64f86 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -337,6 +337,30 @@ pub(crate) fn init(cx: &mut App) {
-     ]);
+@@ -449,6 +449,30 @@ impl PrepaintCaretGeometry {
+     }
  }
  
 +/// One character the user typed at the selection, offered to the typed-text
@@ -33,7 +33,7 @@ index 73965bae..52517d03 100644
  /// The shared text-editing engine behind [`crate::input::InputState`],
  /// [`crate::input::TextareaState`] and [`crate::input::EditorState`].
  ///
-@@ -434,6 +458,13 @@ pub struct InputBaseState<M: InputModeKind> {
+@@ -529,6 +553,14 @@ pub struct InputBaseState<M: InputModeKind> {
      /// How long after a commit Enter and Tab still count as part of the
      /// composition: they carry no indentation and accept no completion.
      pub(super) ime_settle: Duration,
@@ -41,23 +41,24 @@ index 73965bae..52517d03 100644
 +    typed_text_hook: Option<TypedTextHook>,
 +    /// Set while the hook's own typing is inserted: it does not run again.
 +    typed_hook_busy: bool,
-+    /// The source and selection right after the last typed autoformat:
-+    /// Backspace while both are unchanged takes back only the autoformat.
-+    typed_autoformat: Option<(SourceStamp, Range<usize>)>,
++    /// The document revision and selection right after the last typed
++    /// autoformat: Backspace while both are unchanged takes back only the
++    /// autoformat.
++    typed_autoformat: Option<(u64, Range<usize>)>,
+     /// Text before an unannounced IME composition, until the next change.
+     ime_original_text: Option<Rope>,
      pub(super) last_layout: Option<LastLayout>,
-     // Previous painted geometry for anchoring only; never used for hit testing.
-     pub(super) projection_anchor_layout: Option<LastLayout>,
-@@ -824,6 +855,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1141,6 +1173,9 @@ impl<M: InputModeKind> InputBaseState<M> {
              ime_marked_range: None,
              ime_committed_at: None,
              ime_settle: Duration::ZERO,
 +            typed_text_hook: None,
 +            typed_hook_busy: false,
 +            typed_autoformat: None,
+             ime_original_text: None,
              input_bounds: Bounds::default(),
              selecting: false,
-             drag_anchors: Vec::new(),
-@@ -1743,6 +1777,103 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1921,6 +1956,106 @@ impl<M: InputModeKind> InputBaseState<M> {
          self.ime_committed_at = Some(cx.background_executor().now());
      }
  
@@ -74,11 +75,11 @@ index 73965bae..52517d03 100644
 +    /// back as it was). False, changing nothing, once the text or the
 +    /// selection moved on.
 +    fn revert_typed_autoformat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-+        let Some((stamp, selection)) = self.typed_autoformat.take() else {
++        let Some((revision, selection)) = self.typed_autoformat.take() else {
 +            return false;
 +        };
-+        let current: Range<usize> = self.selected_range.into();
-+        if stamp != self.source_stamp() || selection != current || !self.is_editable() {
++        let current = self.selected_range();
++        if revision != self.document_revision || selection != current || !self.is_editable() {
 +            return false;
 +        }
 +        self.undo(&Undo, window, cx);
@@ -99,11 +100,12 @@ index 73965bae..52517d03 100644
 +        let Some(hook) = self.typed_text_hook.clone() else {
 +            return false;
 +        };
-+        let selection: Range<usize> = self.selected_range.into();
++        let selection = self.selected_range();
 +        if self.typed_hook_busy
 +            || self.silent_replace_text
 +            || !self.emit_events
 +            || self.ime_settling(cx)
++            || !self.selections.is_single()
 +            || intent.is_some_and(|intent| intent != EditIntent::Typing)
 +            || self.is_single_line()
 +            || *range != selection
@@ -125,7 +127,9 @@ index 73965bae..52517d03 100644
 +            // The character as typed is its own Undo step, the autoformat
 +            // the next: Undo or Backspace takes back only the autoformat.
 +            self.typed_hook_busy = true;
-+            self.undo_manager.pending_intent = intent;
++            if let Some(intent) = intent {
++                self.undo_manager.set_pending_intent(intent);
++            }
 +            self.replace_text_in_range(None, typed, window, cx);
 +            self.typed_hook_busy = false;
 +            self.undo_manager.commit_transaction();
@@ -137,21 +141,21 @@ index 73965bae..52517d03 100644
 +            if edit.selection.start > end || !boundary(edit.selection.start) || !boundary(end) {
 +                return edit.insert_typed;
 +            }
-+            self.selected_range = (edit.selection.start..end).into();
-+            self.selection_reversed = false;
++            self.set_selected_range(edit.selection.start..end, cx);
 +            self.update_preferred_column();
-+            self.sync_projection_active();
 +            cx.notify();
 +            return true;
 +        }
 +        if self.replace_source_edits(&edit.edits, edit.selection, window, cx) {
-+            self.typed_autoformat = Some((self.source_stamp(), self.selected_range.into()));
++            self.typed_autoformat = Some((self.document_revision, self.selected_range()));
 +            return true;
 +        }
 +        if !edit.insert_typed {
 +            // The plan did not fit the text: plain typing after all.
 +            self.typed_hook_busy = true;
-+            self.undo_manager.pending_intent = intent;
++            if let Some(intent) = intent {
++                self.undo_manager.set_pending_intent(intent);
++            }
 +            self.replace_text_in_range(None, typed, window, cx);
 +            self.typed_hook_busy = false;
 +        }
@@ -161,17 +165,25 @@ index 73965bae..52517d03 100644
      /// Set whether to show whitespace characters.
      #[doc(hidden)]
      pub fn show_whitespaces(mut self, show: bool) -> Self {
-@@ -2222,6 +2353,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -2534,6 +2669,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// change its own syntax context. Ordinary characters never query syntax.
+     fn auto_close_target(&self, range: &Range<usize>, text: &str) -> Option<(usize, SharedString)> {
+         if self.silent_replace_text
++            || self.typed_hook_busy
+             || self.ime_marked_range.is_some()
+             || !self.selections.is_single()
+             || !self.active_selection().is_empty()
+@@ -2643,6 +2779,9 @@ impl<M: InputModeKind> InputBaseState<M> {
      }
  
      pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
 +        if self.revert_typed_autoformat(window, cx) {
 +            return;
 +        }
-         let intent = if self.selected_range.is_empty() {
-             self.select_to(self.previous_boundary(self.cursor()), cx);
-             EditIntent::Backspace
-@@ -4115,6 +4249,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+         // Nothing to delete at the start of the text. Propagate so an ancestor
+         // (e.g. a command palette navigating back a level) can act on it.
+         // This is harmless when nothing upstream is bound to backspace. With multiple
+@@ -6017,6 +6156,16 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
          if !self.is_editable() {
              return;
          }
@@ -179,12 +191,75 @@ index 73965bae..52517d03 100644
 +            let range = range_utf16
 +                .as_ref()
 +                .map(|range_utf16| self.range_from_utf16(range_utf16))
-+                .unwrap_or(self.selected_range.into());
++                .unwrap_or(self.selected_range());
 +            let typed = self.normalize_input(new_text);
 +            if self.run_typed_text_hook(&range, &typed, requested_intent, window, cx) {
 +                return;
 +            }
 +        }
-         let selection_before = self.selected_range;
+         let selection_before = *self.active_selection();
+         // Committing a composition ends the transaction it opened, whether or
+         // not the platform follows up with `unmark_text`.
+@@ -6059,6 +6208,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+             && range.start == self.cursor()
+             && self.ime_marked_range.is_none()
+             && !self.silent_replace_text
++            && !self.typed_hook_busy
+             && self.is_code_editor()
+             && self.selections.is_single()
+             && self.active_selection().is_empty()
+@@ -16790,6 +16940,41 @@ mod tests {
+             });
+         });
+     }
++
++    #[gpui::test]
++    fn typed_text_hook_autoformats_and_backspace_reverts_only_autoformat(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = InputView::build_editor(cx, |state| state);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        v.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.set_value("hello", window, cx);
++                state.set_selected_range(5..5, cx);
++                state.set_typed_text_hook(Some(Rc::new(|ctx, _| {
++                    if ctx.typed == "(" && ctx.selection.is_empty() {
++                        let pos = ctx.selection.start + 1;
++                        Some(TypedEdit {
++                            insert_typed: true,
++                            edits: vec![(pos..pos, ")".to_string())],
++                            selection: pos..pos,
++                        })
++                    } else {
++                        None
++                    }
++                })));
++                state.replace_text_in_range(None, "(", window, cx);
++                assert_eq!(state.value().as_ref(), "hello()");
++                assert_eq!(state.selected_range(), 6..6);
++                // Backspace right after autoformat reverts only the closing ")".
++                state.backspace(&Backspace, window, cx);
++                assert_eq!(state.value().as_ref(), "hello(");
++                assert_eq!(state.selected_range(), 6..6);
++                // IME composition never triggers the hook.
++                state.replace_and_mark_text_in_range(None, "(", None, window, cx);
++                assert_eq!(state.value().as_ref(), "hello((");
++            });
++        });
++    }
+ }
  
-         if self.blink_cursor.read(cx).visible() {
+ /// Methods that only a single-line input offers.
+diff --git a/crates/component/src/input/mod.rs b/crates/component/src/input/mod.rs
+index dcc2af94..65423274 100644
+--- a/crates/component/src/input/mod.rs
++++ b/crates/component/src/input/mod.rs
+@@ -44,7 +44,7 @@ pub use gpui_base::input::{
+     SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
+     SelectToStartOfLine, Selection, ShowCharacterPalette, ShowCompletions, ShowDocumentHandler,
+     ShowHover, Spacer, SpacerProvider, TabSize, TextDecoration, TextDecorationCollection,
+-    TextareaState, ToggleCodeActions, Undo, WrappingIndent, highlight_characters,
++    TextareaState, ToggleCodeActions, TypedEdit, TypedText, TypedTextHook, Undo, WrappingIndent, highlight_characters,
+     highlight_contains, highlight_prefix,
+ };
+ pub use gpui_base::input::{CorrectSpelling, LearnSpelling, Misspelling, SpellChecker};

@@ -687,7 +687,8 @@ impl SyncSettings {
             .notice
             .filter(|shown| current != Some(*shown))
         {
-            cx.dismiss_system_notification(&presentation::approval_tag(shown));
+            cx.dismiss_system_notification(&presentation::approval_tag(shown))
+                .detach();
             self.presentation.notice = None;
         }
     }

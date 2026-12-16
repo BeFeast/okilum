@@ -639,6 +639,7 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            default_queue: Default::default(),
         }),
     )
     .map_err(|error| error.to_string())?;
@@ -814,20 +815,8 @@ struct Spec {
     subpixel: bool,
 }
 
-fn pipeline_specs(path_sample_count: u32, dual_source_blending: bool) -> Vec<Spec> {
+fn pipeline_specs(_path_sample_count: u32, dual_source_blending: bool) -> Vec<Spec> {
     let add = wgpu::BlendOperation::Add;
-    let paths_blend = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: add,
-        },
-    };
     let subpixel_blend = wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Src1,
@@ -855,22 +844,12 @@ fn pipeline_specs(path_sample_count: u32, dual_source_blending: bool) -> Vec<Spe
     };
     let mut specs = vec![
         spec("quads", "vs_quad", "fs_quad", false),
+        Spec {
+            blend: wgpu::BlendState::REPLACE,
+            ..spec("opaque_quads", "vs_opaque_quad", "fs_opaque_quad", false)
+        },
         spec("shadows", "vs_shadow", "fs_shadow", false),
-        Spec {
-            triangle_list: true,
-            blend: wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            sample_count: path_sample_count,
-            ..spec(
-                "path_rasterization",
-                "vs_path_rasterization",
-                "fs_path_rasterization",
-                false,
-            )
-        },
-        Spec {
-            blend: paths_blend,
-            ..spec("paths", "vs_path", "fs_path", true)
-        },
+        spec("path_tiles", "vs_path_tile", "fs_path_tile", false),
         spec("underlines", "vs_underline", "fs_underline", false),
         spec("mono_sprites", "vs_mono_sprite", "fs_mono_sprite", true),
         spec("poly_sprites", "vs_poly_sprite", "fs_poly_sprite", true),
@@ -886,7 +865,7 @@ fn pipeline_specs(path_sample_count: u32, dual_source_blending: bool) -> Vec<Spe
             subpixel: true,
             ..spec(
                 "subpixel_sprites",
-                "vs_subpixel_sprite",
+                "vs_mono_sprite",
                 "fs_subpixel_sprite",
                 true,
             )
@@ -988,19 +967,19 @@ mod tests {
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
         let entries: Vec<_> = lock
             .split("[[package]]")
-            .filter(|entry| entry.contains("\nname = \"gpui-pre-wgpu\"\n"))
+            .filter(|entry| entry.contains("\nname = \"gpui_renderer_wgpu\"\n"))
             .collect();
-        assert_eq!(entries.len(), 1, "one gpui-pre-wgpu in Cargo.lock");
+        assert_eq!(entries.len(), 1, "one gpui_renderer_wgpu in Cargo.lock");
         assert!(
             entries[0]
                 .contains("\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
-            "gpui-pre-wgpu no longer comes from crates.io; locate its source here"
+            "gpui_renderer_wgpu no longer comes from crates.io; locate its source here"
         );
         let version = entries[0]
             .lines()
             .find_map(|line| line.strip_prefix("version = \""))
             .and_then(|rest| rest.strip_suffix('"'))
-            .expect("gpui-pre-wgpu version in Cargo.lock");
+            .expect("gpui_renderer_wgpu version in Cargo.lock");
         let home = std::env::var_os("CARGO_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| {
@@ -1018,13 +997,15 @@ mod tests {
                 if !(name.starts_with("index.crates.io-") || name.starts_with("github.com-")) {
                     return None;
                 }
-                let src = index.join(format!("gpui-pre-wgpu-{version}")).join("src");
+                let src = index
+                    .join(format!("gpui_renderer_wgpu-{version}"))
+                    .join("src");
                 src.join("shaders.wgsl").is_file().then_some(src)
             })
             .collect();
         assert!(
             !found.is_empty(),
-            "gpui-pre-wgpu {version} source not under {}",
+            "gpui_renderer_wgpu {version} source not under {}",
             registry.display()
         );
         found

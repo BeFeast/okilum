@@ -38,9 +38,9 @@ pub(crate) fn bind_keys(cx: &mut App) {
     // Shift-plus belongs to whole-UI zoom. GPUI key_char matching can strip
     // Shift from "+", so do not retain a secondary-+ alias for note zoom.
     cx.bind_keys([
-        KeyBinding::new("secondary-=", ZoomIn, context),
-        KeyBinding::new("secondary--", ZoomOut, context),
-        KeyBinding::new("secondary-0", Reset, context),
+        gpui::key_binding("secondary-=", ZoomIn, context),
+        gpui::key_binding("secondary--", ZoomOut, context),
+        gpui::key_binding("secondary-0", Reset, context),
     ]);
 }
 
@@ -280,7 +280,7 @@ pub(crate) fn document<E: ParentElement + InteractiveElement>(
                 |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
                 move |_, hitbox, window, _| {
                     let weak = weak.clone();
-                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                         if phase != DispatchPhase::Capture
                             || !hitbox.is_hovered(window)
                             || !modifier(event.modifiers, cfg!(target_os = "macos"))
@@ -462,11 +462,12 @@ mod tests {
                 ..Default::default()
             }
         };
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Lines(point(0., 1.)),
             modifiers,
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
         visual.run_until_parked();
         visual.update(|_, cx| {
@@ -821,11 +822,12 @@ mod tests {
             let actual = reader.read_with(visual, widths);
             let styles = CODE_STYLES.with(|styles| styles.borrow_mut().take().unwrap());
             let (font_size, stamp, epoch, painted_cursor) = reader.read_with(visual, |r, cx| {
-                let input = r.pane.editing.as_ref().unwrap().input().read(cx);
+                let editing = r.pane.editing.as_ref().unwrap();
+                let input = editing.input().read(cx);
                 (
                     reader_ui_state::font_size(cx),
                     input.source_stamp(),
-                    input.presentation_epoch(),
+                    editing.live_host.read(cx).presentation_epoch(),
                     input.painted_cursor(),
                 )
             });
@@ -1133,11 +1135,12 @@ mod tests {
                 ..Default::default()
             }
         };
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position,
             delta: ScrollDelta::Lines(point(0., 1.)),
             modifiers,
             touch_phase: TouchPhase::Moved,
+            source: Default::default(),
         });
         zoom_is(visual, 1.2);
         assert!(visible(visual), "overlay after a wheel step");
@@ -1327,7 +1330,7 @@ mod tests {
                 keymap
                     .bindings()
                     .rfind(|binding| binding.action().partial_eq(action))
-                    .map(|binding| binding.keystrokes()[0].unparse())
+                    .map(|binding| binding.keystrokes()[0].unparse(okilum_shell_editor::host_os()))
             };
             let secondary = if cfg!(target_os = "macos") {
                 "cmd"

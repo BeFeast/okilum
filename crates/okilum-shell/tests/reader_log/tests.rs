@@ -904,7 +904,7 @@ fn follow_mode_appends_filters_pauses_and_announces_resets(cx: &mut TestAppConte
     tick(visual);
     assert_eq!(len(visual), 64);
     let list = visual.debug_bounds("reader-log").unwrap();
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: list.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
         ..Default::default()

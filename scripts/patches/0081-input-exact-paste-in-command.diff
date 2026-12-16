@@ -1,8 +1,8 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
-index 608d4f39..b6e661f1 100644
+index b0936ecb..d56df9a7 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -714,8 +714,10 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -1070,8 +1070,10 @@ impl<M: InputModeKind> InputBaseState<M> {
              cx.observe(&blink_cursor, |_, _, cx| cx.notify()),
              // Blink the cursor when the window is active, pause when it's not.
              cx.observe_window_activation(window, |input, window, cx| {
@@ -14,7 +14,7 @@ index 608d4f39..b6e661f1 100644
                      input.cancel_mouse_gesture(cx);
                  }
                  if window.is_window_active() {
-@@ -2786,10 +2788,11 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -3854,10 +3856,11 @@ impl<M: InputModeKind> InputBaseState<M> {
      }
  
      fn paste_exact(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -30,7 +30,7 @@ index 608d4f39..b6e661f1 100644
              cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
              return;
          }
-@@ -2805,6 +2808,16 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -3872,6 +3875,16 @@ impl<M: InputModeKind> InputBaseState<M> {
                  return;
              }
          };
@@ -44,12 +44,12 @@ index 608d4f39..b6e661f1 100644
 +            }
 +            return;
 +        }
-         let source = self.source_stamp();
-         let active = self.projection.active.clone();
+         let snapshot = self.exact_clipboard_snapshot();
          let task = provider.read_text(request, cx);
-@@ -2815,33 +2828,40 @@ impl<M: InputModeKind> InputBaseState<M> {
-                     && source == state.source_stamp()
-                     && active == state.projection.active
+         cx.spawn_in(window, async move |this, cx| {
+@@ -3880,33 +3893,40 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 let valid = state.exact_clipboard.complete(nonce, revision)
+                     && snapshot == state.exact_clipboard_snapshot()
                      && state.is_editable()
 -                    && state.focus_handle.is_focused(window)
 -                    && window.is_window_active();
@@ -61,7 +61,7 @@ index 608d4f39..b6e661f1 100644
 -                match result {
 -                    Ok(Some(text)) => {
 -                        let text = state.clipboard_newlines(&text);
--                        state.undo_manager.pending_intent = Some(EditIntent::Atomic);
+-                        state.undo_manager.set_pending_intent(EditIntent::Atomic);
 -                        state.replace_text_in_range_silent(None, &text, window, cx);
 -                        state.scroll_to(state.cursor(), None, cx);
 -                        cx.emit(ClipboardPasteEvent::Applied {
@@ -90,7 +90,7 @@ index 608d4f39..b6e661f1 100644
 +        match result {
 +            Ok(Some(text)) => {
 +                let text = self.clipboard_newlines(&text);
-+                self.undo_manager.pending_intent = Some(EditIntent::Atomic);
++                self.undo_manager.set_pending_intent(EditIntent::Atomic);
 +                self.replace_text_in_range_silent(None, &text, window, cx);
 +                self.scroll_to(self.cursor(), None, cx);
 +                cx.emit(ClipboardPasteEvent::Applied {
@@ -103,10 +103,10 @@ index 608d4f39..b6e661f1 100644
 +        }
 +    }
 +
-     fn push_history(
-         &mut self,
-         text: &Rope,
-@@ -3442,7 +3462,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Where a paste would go right now: the document as edited so far and
+     /// the selections it would replace. Two equal targets mean an edit made
+     /// for one still applies to the other.
+@@ -5042,7 +5062,9 @@ impl<M: InputModeKind> InputBaseState<M> {
      }
  
      fn on_focus(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -117,10 +117,11 @@ index 608d4f39..b6e661f1 100644
          self.blink_cursor.update(cx, |cursor, cx| {
              cursor.start(cx);
          });
-@@ -4637,6 +4659,139 @@ mod tests {
-         }
+@@ -16292,6 +16314,158 @@ mod tests {
+             })
+         });
      }
- 
++
 +    /// Answers inside the paste command, like the macOS pasteboard reader.
 +    struct InCommandClipboardProvider(Result<Option<String>, ClipboardReadError>);
 +    impl ExactClipboardProvider for InCommandClipboardProvider {
@@ -151,7 +152,7 @@ index 608d4f39..b6e661f1 100644
 +            let view = InputView::new(cx);
 +            let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
 +            let outcomes = Rc::new(std::cell::RefCell::new(Vec::new()));
-+            let provider = Arc::new(InCommandClipboardProvider(response.clone()));
++            let provider = std::sync::Arc::new(InCommandClipboardProvider(response.clone()));
 +            let _subscription = v.update(|window, cx| {
 +                let captured = outcomes.clone();
 +                let subscription =
@@ -220,7 +221,7 @@ index 608d4f39..b6e661f1 100644
 +            let view = InputView::new(cx);
 +            let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
 +            let (sender, receiver) = futures::channel::oneshot::channel();
-+            let provider = Arc::new(DelayedClipboardProvider {
++            let provider = std::sync::Arc::new(DelayedClipboardProvider {
 +                receiver: std::sync::Mutex::new(Some(receiver)),
 +                calls: std::sync::atomic::AtomicUsize::new(0),
 +            });
@@ -254,11 +255,29 @@ index 608d4f39..b6e661f1 100644
 +        }
 +    }
 +
-     struct PrefixRevealProvider;
-     struct PrefixRevealProjection {
-         source: super::super::projection::SourceSnapshot,
++    #[gpui::test]
++    fn exact_paste_normalizes_newlines_when_document_newlines_enabled(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = InputView::build_editor(cx, |state| state.document_newlines(true));
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let provider = std::sync::Arc::new(InCommandClipboardProvider(Ok(Some("x\ny".into()))));
++        v.update(|window, cx| {
++            view.input.update(cx, |state, cx| {
++                state.set_value("a\r\nb\r\n", window, cx);
++                state.set_selected_range(1..1, cx);
++                state.set_exact_clipboard_provider(Some(provider.clone()), cx);
++                window.activate_window();
++                state.focus(window, cx);
++                state.paste(&Paste, window, cx);
++                assert_eq!(state.value().as_ref(), "ax\r\ny\r\nb\r\n");
++            });
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.
 diff --git a/crates/base/src/input/clipboard.rs b/crates/base/src/input/clipboard.rs
-index 114e2797..fdb6d22e 100644
+index c1f01287..947d410d 100644
 --- a/crates/base/src/input/clipboard.rs
 +++ b/crates/base/src/input/clipboard.rs
 @@ -45,6 +45,15 @@ pub trait ExactClipboardProvider: Send + Sync {

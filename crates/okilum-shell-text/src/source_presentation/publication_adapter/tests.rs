@@ -1,6 +1,6 @@
 use super::*;
-use gpui_component::input::projection::{LayoutStamp, PinnedProjection, SourceStamp};
 use okilum_core::source_classifier::presentation::Session;
+use okilum_shell_editor::projection::{LayoutStamp, PinnedProjection, SourceStamp};
 
 fn source(generation: u64, text: &str) -> SourceSnapshot {
     SourceSnapshot {
@@ -8,7 +8,7 @@ fn source(generation: u64, text: &str) -> SourceSnapshot {
             document: 77,
             generation,
         },
-        text: gpui_component::input::projection::SourceText::from(text),
+        text: okilum_shell_editor::projection::SourceText::from(text),
     }
 }
 fn publication(source: &SourceSnapshot, active: &ActiveSource) -> Publication {
@@ -123,7 +123,7 @@ fn trait_lease_refuses_changed_bytes_stamps_full_active_and_foreign_publication(
     for other in [
         SourceSnapshot {
             stamp: source.stamp,
-            text: gpui_component::input::projection::SourceText::from("# changed\n\nend\n"),
+            text: okilum_shell_editor::projection::SourceText::from("# changed\n\nend\n"),
         },
         SourceSnapshot {
             stamp: SourceStamp {

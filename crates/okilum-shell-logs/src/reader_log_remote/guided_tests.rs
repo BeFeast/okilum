@@ -406,8 +406,8 @@ fn custom_absolute_range_and_source_switch_are_explicit(cx: &mut TestAppContext)
         panel.choose(source.clone(), window, cx);
         panel.open_custom(window, cx);
         for (at, date) in [
-            (0, chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
-            (1, chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap()),
+            (0, jiff::civil::date(2026, 11, 1)),
+            (1, jiff::civil::date(2026, 11, 5)),
         ] {
             panel.guided.dates[at].update(cx, |state, cx| state.set_date(date, window, cx));
             panel.guided.hours[at] = 0;

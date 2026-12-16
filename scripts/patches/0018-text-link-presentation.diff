@@ -1,8 +1,8 @@
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index 8c7602e7..fb7dd07b 100644
+index c3eab2b0..6175efb5 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -290,6 +290,7 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
+@@ -1326,6 +1326,7 @@ fn parse_paragraph(
                  url: "".into(),
                  title: link.label.clone().map(Into::into),
                  identifier: Some(link.identifier.clone().into()),
@@ -10,26 +10,34 @@ index 8c7602e7..fb7dd07b 100644
              };
  
              text = merge_children_with_mark(
-@@ -507,6 +508,7 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
-                     url: def.url.clone().into(),
-                     identifier: Some(def.identifier.clone().into()),
-                     title: def.title.clone().map(Into::into),
-+                    ..Default::default()
-                 },
-             );
- 
+@@ -1584,6 +1585,7 @@ fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>
+                 url: def.url.clone().into(),
+                 identifier: Some(def.identifier.clone().into()),
+                 title: def.title.clone().map(Into::into),
++                ..Default::default()
+             });
+     }
+     if let Some(children) = node.children() {
 diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
-index 0012921d..cd71247b 100644
+index 593b269d..26a2ed9d 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -1,5 +1,19 @@
- use super::inline_geometry::InlineGeometry;
--use gpui::Corners;
-+use gpui::{AppContext, Corners, ParentElement, Styled};
+@@ -396,6 +396,29 @@ pub(super) fn text_size_ranges(
+         .collect()
+ }
+ 
++/// The text a link shows beside the pointer when the view has no tooltip
++/// builder: its presentation's tooltip, else its title.
++fn link_tooltip_text(link: &LinkMark) -> Option<SharedString> {
++    link.presentation.tooltip.clone().or_else(|| link.title.clone())
++}
 +
++/// The tooltip of [`link_tooltip_text`].
 +struct LinkTooltip(SharedString);
++
 +impl gpui::Render for LinkTooltip {
-+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
++    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
++        use gpui::{ParentElement as _, Styled as _};
 +        crate::Tooltip::new("text-link-tooltip")
 +            .px_2()
 +            .py_1()
@@ -40,79 +48,86 @@ index 0012921d..cd71247b 100644
 +            .child(self.0.clone())
 +    }
 +}
- use std::cell::OnceCell;
- use std::{
-     ops::Range,
-@@ -535,6 +549,27 @@ impl Element for Inline {
-             }
-         }
- 
-+        if window
-+            .content_mask()
-+            .bounds
-+            .contains(&window.mouse_position())
-+            && let Some(link) =
-+                Self::link_for_position(&text_layout, &self.links, window.mouse_position())
-+        {
-+            if let Some(text) = link.presentation.tooltip.clone().or(link.title) {
-+                let links = self.links.clone();
-+                let layout = text_layout.clone();
-+                let url = link.url;
-+                window.set_tooltip(gpui::AnyTooltip {
-+                    view: cx.new(|_| LinkTooltip(text)).into(),
-+                    mouse_position: window.mouse_position(),
-+                    check_visible_and_update: Rc::new(move |_, window, _| {
-+                        Self::link_for_position(&layout, &links, window.mouse_position())
-+                            .is_some_and(|link| link.url == url)
-+                    }),
-+                });
-+            }
-+        }
-         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-         hitbox
-     }
-@@ -572,8 +607,15 @@ impl Element for Inline {
- 
-         // link cursor pointer
-         let mouse_position = window.mouse_position();
--        if let Some(_) = Self::link_for_position(&text_layout, &self.links, mouse_position) {
--            window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-+        if let Some(link) = Self::link_for_position(&text_layout, &self.links, mouse_position) {
-+            window.set_cursor_style(
-+                if link.presentation.inert {
-+                    CursorStyle::Arrow
-+                } else {
-+                    CursorStyle::PointingHand
-+                },
-+                &hitbox,
-+            );
-         }
- 
-         if let Some(selection) = &state.selection {
-@@ -584,6 +626,22 @@ impl Element for Inline {
-             Self::paint_selection(selection, &text_layout, &bounds, window, color);
-         }
- 
-+        // Register before Root capture dispatch, independent of paint order.
-+        // Reuse exact link geometry; nearby text and multi-clicks stay selectable.
-+        if self.links.iter().any(|(_, link)| link.presentation.inert) {
-+            let links = self.links.clone();
-+            let layout = text_layout.clone();
-+            let visible = bounds.intersect(&window.content_mask().bounds);
-+            TextSelection::preserve_on_pointer_down_when(
-+                move |event| event.click_count == 1
-+                    && visible.contains(&event.position)
-+                    && Self::link_for_position(&layout, &links, event.position)
-+                        .is_some_and(|link| link.presentation.inert),
-+                window,
-+                cx,
-+            );
-+        }
 +
-         if is_selectable {
-             if let Some(text_view_state) = GlobalState::global(cx).text_view_state().cloned() {
-                 let text_bounds = self.text_line_bounds(
-@@ -693,6 +751,10 @@ impl Element for Inline {
+ /// A inline element used to render a inline text and support selectable.
+ ///
+ /// All text in TextView (including the CodeBlock) used this for text rendering.
+@@ -1049,10 +1072,14 @@ impl Inline {
+         let Some(view) = GlobalState::global(cx).text_view_state() else {
+             return;
+         };
+-        let Some(builder) = view.read(cx).link_tooltip.clone() else {
+-            return;
++        // Without a builder, a link explains itself with its presentation's
++        // tooltip, else its title.
++        let builder = view.read(cx).link_tooltip.clone();
++        self.link_tooltip = if builder.is_some() {
++            !self.links.is_empty()
++        } else {
++            self.links.iter().any(|(_, link)| link_tooltip_text(link).is_some())
+         };
+-        self.link_tooltip = !self.links.is_empty();
+         // Hit testing is unavailable during prepaint, as with native GPUI tooltips.
+         let position = window.mouse_position();
+         if !self.link_tooltip
+@@ -1070,18 +1097,35 @@ impl Inline {
+         if view.read(cx).link_tooltip_target.as_ref() != Some(&target) {
+             return;
+         }
++        // A text tooltip is cached under its text too: a presentation can
++        // change it while the pointer stays on the same link.
++        let text = match &builder {
++            Some(_) => None,
++            None => match link_tooltip_text(&link) {
++                Some(text) => Some(text),
++                None => return,
++            },
++        };
++        let key: SharedString = match &text {
++            Some(text) => format!("{}\0{}", link.url, text).into(),
++            None => link.url.clone(),
++        };
+         let cached = view
+             .read(cx)
+             .hovered_link_tooltip
+             .as_ref()
+-            .filter(|(url, _)| *url == link.url)
++            .filter(|(cached, _)| *cached == key)
+             .map(|(_, tooltip)| tooltip.clone());
+         let tooltip = match cached {
+             Some(tooltip) => tooltip,
+             None => {
+-                let tooltip = builder(&link.url, window, cx);
++                let tooltip = match (&builder, text) {
++                    (Some(builder), _) => builder(&link.url, window, cx),
++                    (None, Some(text)) => gpui::AppContext::new(cx, |_| LinkTooltip(text)).into(),
++                    (None, None) => return,
++                };
+                 view.update(cx, |state, _| {
+-                    state.hovered_link_tooltip = Some((link.url.clone(), tooltip.clone()));
++                    state.hovered_link_tooltip = Some((key, tooltip.clone()));
+                 });
+                 tooltip
+             }
+@@ -1504,8 +1548,15 @@ impl Element for Inline {
+                 Self::link_range_for_position(&text_layout, &self.links, window.mouse_position())
+             })
+             .flatten();
+-        if hovered_link.is_some() {
+-            window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
++        if let Some(range) = &hovered_link {
++            // An inert link keeps the text cursor: clicking it does nothing.
++            let inert = self
++                .links
++                .iter()
++                .any(|(candidate, link)| candidate == range && link.presentation.inert);
++            if !inert {
++                window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
++            }
+         }
+ 
+         // The hovered link's color is laid out, so a change shows next frame.
+@@ -1774,6 +1825,10 @@ impl Element for Inline {
                      if let Some(link) =
                          Self::link_for_position(&text_layout, &links, event.position)
                      {
@@ -122,136 +137,194 @@ index 0012921d..cd71247b 100644
 +                        }
                          TextSelection::end(window, cx);
                          cx.stop_propagation();
-                         let click = ClickEvent::Mouse(MouseClickEvent {
+                         // A footnote link goes to its target in the view.
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 791e400f..baf3d591 100644
+index 18f6a049..b8b2e75b 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -377,6 +377,7 @@ impl BlockNode {
+@@ -858,6 +858,9 @@ impl BlockNode {
  #[allow(unused)]
  #[derive(Debug, Default, Clone, PartialEq)]
  pub struct LinkMark {
++    /// The application's presentation of the link, from
++    /// [`TextView::link_presentation`](super::TextView::link_presentation).
 +    pub presentation: super::text_view::LinkPresentation,
      pub url: SharedString,
      /// Optional identifier for footnotes.
      pub identifier: Option<SharedString>,
-@@ -1460,6 +1461,7 @@ pub(crate) struct NodeContext {
-     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
-     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
-     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
+@@ -1970,9 +1973,10 @@ impl Paragraph {
+                 let mut highlight = mark_highlight(style, node_cx, cx);
+                 if let Some(link_mark) = style.link.clone() {
+                     let link = node_cx.link(&link_mark, cx);
+-                    if link.is_some() {
++                    if let Some(link) = &link {
+                         highlight.style.color = Some(node_cx.style.link());
+                         highlight.style.underline = Some(link_underline(&node_cx.style));
++                        highlight.style = highlight.style.highlight(link.presentation.style);
+                     }
+                     links.push((inner_range.clone(), link_mark));
+                     replaced.push(link);
+@@ -3118,6 +3122,8 @@ pub(crate) struct NodeContext {
+     /// Replaces each link before it is drawn; links are kept as written when
+     /// `None`.
+     pub(crate) link_hook: Option<Arc<LinkFn>>,
++    /// Styles and explains each drawn link, after `link_hook`.
 +    pub(crate) link_presentation: Option<Arc<super::text_view::LinkPresentationFn>>,
-     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+     pub(crate) task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
      pub(crate) markdown_extensions: Arc<MarkdownExtensions>,
- }
-@@ -1680,6 +1682,11 @@ impl Paragraph {
-                             }
-                         }
+     /// This frame's streamed fade-in, when any text is still fading.
+@@ -3175,21 +3181,28 @@ impl NodeContext {
+             .as_ref()
+             .and_then(|identifier| self.link_refs.get(identifier))
+             .unwrap_or(link);
+-        let Some(hook) = &self.link_hook else {
+-            return Some(resolved.clone());
++        let mut drawn = match &self.link_hook {
++            None => resolved.clone(),
++            Some(hook) => {
++                let replaced = hook(
++                    &Link {
++                        url: resolved.url.clone(),
++                        title: resolved.title.clone(),
++                    },
++                    cx,
++                )?;
++                LinkMark {
++                    url: replaced.url,
++                    identifier: None,
++                    title: replaced.title,
++                    ..Default::default()
++                }
++            }
+         };
+-        let replaced = hook(
+-            &Link {
+-                url: resolved.url.clone(),
+-                title: resolved.title.clone(),
+-            },
+-            cx,
+-        )?;
+-        Some(LinkMark {
+-            url: replaced.url,
+-            identifier: None,
+-            title: replaced.title,
+-        })
++        if let Some(presentation) = &self.link_presentation {
++            drawn.presentation = presentation(&drawn.url);
++        }
++        Some(drawn)
+     }
  
-+                        if let Some(presentation) = &node_cx.link_presentation {
-+                            link_mark.presentation = presentation(&link_mark.url);
-+                            highlight.style =
-+                                highlight.style.highlight(link_mark.presentation.style);
-+                        }
-                         links.push((inner_range.clone(), link_mark));
+     fn foregrounds(&self, key: Option<u64>) -> &[(Range<usize>, Hsla)] {
+@@ -3507,6 +3520,7 @@ impl Paragraph {
+                     {
+                         highlight.style.color = Some(node_cx.style.link());
+                         highlight.style.underline = Some(link_underline(&node_cx.style));
++                        highlight.style = highlight.style.highlight(link.presentation.style);
+                         links.push((inner_range.clone(), link));
                      }
  
-@@ -1777,6 +1784,11 @@ impl Paragraph {
-                             link_mark = mark.clone();
-                         }
- 
-+                        if let Some(presentation) = &node_cx.link_presentation {
-+                            link_mark.presentation = presentation(&link_mark.url);
-+                            highlight.style =
-+                                highlight.style.highlight(link_mark.presentation.style);
-+                        }
-                         links.push((inner_range.clone(), link_mark));
+@@ -3788,6 +3802,7 @@ impl Paragraph {
+                     if let Some(link) = &link {
+                         highlight.style.color = Some(node_cx.style.link());
+                         highlight.style.underline = Some(link_underline(&node_cx.style));
++                        highlight.style = highlight.style.highlight(link.presentation.style);
+                         links.push((inner_range.clone(), link.clone()));
                      }
- 
+                     written.push((link_mark.clone(), link));
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 18240cdb..6c1f11a5 100644
+index db8d1216..24d20059 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -110,6 +110,7 @@ pub struct TextViewState {
-     pub(super) code_block_actions: Option<std::sync::Arc<CodeBlockActionsFn>>,
-     pub(super) code_block_highlighter: Option<std::sync::Arc<CodeBlockHighlighterFn>>,
-     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
+@@ -153,6 +153,7 @@ pub struct TextViewState {
+     /// Whether the last report was a selection, so clearing it is reported.
+     reported_selection: bool,
+     pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
 +    pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
-     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
-     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
- 
-@@ -226,6 +227,7 @@ impl TextViewState {
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
+     pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
+     pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
+     /// The link under the pointer and the rendering it is in. Two renderings
+@@ -286,6 +287,7 @@ impl TextViewState {
+             selection_report_pending: false,
+             reported_selection: false,
+             link_hook: None,
 +            link_presentation: None,
-             markdown_extensions: Arc::default(),
-             is_selecting: false,
-             auto_scroll: AutoScroll::default(),
-@@ -850,6 +852,7 @@ impl Render for TextViewState {
-         node_cx.code_block_highlighter = self.code_block_highlighter.clone();
-         node_cx.table_actions = self.table_actions.clone();
-         node_cx.link_click_handler = self.link_click_handler.clone();
-+        node_cx.link_presentation = self.link_presentation.clone();
-         node_cx.markdown_extensions = self.markdown_extensions.clone();
-         node_cx.style = self.text_view_style.clone();
-         node_cx.search = self.search_matches.clone();
+             link_tooltip: None,
+             hovered_link_tooltip: None,
+             link_tooltip_target: None,
+@@ -1634,6 +1636,7 @@ impl Render for TextViewState {
+             table_actions: self.table_actions.clone(),
+             link_click_handler: self.link_click_handler.clone(),
+             link_hook: self.link_hook.clone(),
++            link_presentation: self.link_presentation.clone(),
+             task_toggle_handler: self.task_toggle_handler.clone(),
+             image_source: self.image_source.clone(),
+             markdown_extensions: self.markdown_extensions.clone(),
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index c77d8d9a..f95855af 100644
+index 9dab44a9..3e46846d 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -15,6 +15,15 @@ use crate::text::node::{CodeBlock, TableData};
- use crate::text::state::{LineSpan, SelectionFormat, TextViewState};
- use crate::{GlobalState, TextSelection, text::TextViewStyle};
+@@ -111,6 +111,21 @@ pub(crate) type ImageSourceFn = dyn Fn(&gpui::SharedUri) -> gpui::ImageSource +
  
-+/// Per-link application presentation, inherited by nested Markdown parts.
+ pub(crate) type LinkFn = dyn Fn(&Link, &App) -> Option<Link> + Send + Sync;
+ 
++/// How the application presents one link, from
++/// [`TextView::link_presentation`]. Nested Markdown parts of the link share it.
 +#[derive(Clone, Debug, Default, PartialEq)]
 +pub struct LinkPresentation {
++    /// Laid over the link color and underline.
 +    pub style: gpui::HighlightStyle,
++    /// Shown beside the pointer over the link, when the view has no
++    /// [`TextView::link_tooltip`] builder. Falls back to the link title.
 +    pub tooltip: Option<SharedString>,
++    /// Drawn as a link, but a click neither opens it nor reaches
++    /// [`TextView::on_link_click`], and the pointer keeps its arrow.
 +    pub inert: bool,
 +}
 +pub(crate) type LinkPresentationFn = dyn Fn(&str) -> LinkPresentation + Send + Sync;
 +
- /// Type for code block actions generator function.
- pub(crate) type CodeBlockActionsFn =
-     dyn Fn(&CodeBlock, &mut Window, &mut App) -> AnyElement + Send + Sync;
-@@ -128,6 +137,7 @@ pub struct TextView {
-     code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
+ /// A link a [`TextView`] draws, as handed to [`TextView::link`].
+ ///
+ /// Reference links (`[text][id]`) arrive resolved to their definition. New
+@@ -293,6 +308,7 @@ pub struct TextView {
      table_actions: Option<Arc<TableActionsFn>>,
      link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+     link_hook: Option<Arc<LinkFn>>,
 +    link_presentation: Option<Arc<LinkPresentationFn>>,
-     markdown_extensions: Arc<MarkdownExtensions>,
- }
- 
-@@ -172,6 +182,7 @@ impl TextView {
-             code_block_highlighter: None,
+     link_tooltip: Option<Arc<LinkTooltipFn>>,
+     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
+     image_source: Option<Arc<ImageSourceFn>>,
+@@ -347,6 +363,7 @@ impl TextView {
              table_actions: None,
              link_click_handler: None,
+             link_hook: None,
 +            link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-     }
-@@ -193,6 +204,7 @@ impl TextView {
-             code_block_highlighter: None,
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -378,6 +395,7 @@ impl TextView {
              table_actions: None,
              link_click_handler: None,
+             link_hook: None,
 +            link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-     }
-@@ -214,6 +226,7 @@ impl TextView {
-             code_block_highlighter: None,
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -409,6 +427,7 @@ impl TextView {
              table_actions: None,
              link_click_handler: None,
+             link_hook: None,
 +            link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-     }
-@@ -321,6 +334,15 @@ impl TextView {
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -634,6 +653,17 @@ impl TextView {
          self
      }
  
-+    /// Style and explain links without replacing their text or selection runs.
++    /// Style and explain links without replacing their text or selection
++    /// runs. `presentation` receives each drawn link's URL, after
++    /// [`Self::link`], every time the text is drawn; keep it cheap.
 +    pub fn link_presentation<F>(mut self, presentation: F) -> Self
 +    where
 +        F: Fn(&str) -> LinkPresentation + Send + Sync + 'static,
@@ -260,25 +333,27 @@ index c77d8d9a..f95855af 100644
 +        self
 +    }
 +
-     /// Handle pointer events on rendered links.
+     /// Show a tooltip that follows the pointer while it is over a link.
      ///
-     /// The handler receives the resolved URL and the original GPUI click event.
-@@ -554,6 +576,7 @@ impl Element for TextView {
-             state.code_block_highlighter = code_block_highlighter.clone();
+     /// The builder receives the link's URL. The view caches the tooltip
+@@ -988,6 +1018,7 @@ impl Element for TextView {
              state.table_actions = self.table_actions.clone();
              state.link_click_handler = self.link_click_handler.clone();
+             state.link_hook = self.link_hook.clone();
 +            state.link_presentation = self.link_presentation.clone();
-             state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
-             state.selectable = self.selectable;
-             state.selection_format = self.selection_format;
+             state.link_tooltip = self.link_tooltip.clone();
+             state.task_toggle_handler = self.task_toggle_handler.clone();
+             state.image_source = self.image_source.clone();
 diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
-index 165c1595..aeead21b 100644
+index d65d7ccf..21ca3fbd 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -100,6 +100,14 @@ impl TextView {
+@@ -189,6 +189,15 @@ impl TextView {
+         self.inner = self.inner.link(f);
          self
      }
-     /// Handles link clicks instead of opening the URL.
++    /// Styles and explains links without replacing their text; see
++    /// [`gpui_base::text::TextView::link_presentation`].
 +    pub fn link_presentation<F>(mut self, f: F) -> Self
 +    where
 +        F: Fn(&str) -> gpui_base::text::LinkPresentation + Send + Sync + 'static,
@@ -286,23 +361,19 @@ index 165c1595..aeead21b 100644
 +        self.inner = self.inner.link_presentation(f);
 +        self
 +    }
-+
-     pub fn on_link_click<F>(mut self, f: F) -> Self
-     where
-         F: Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
+     /// Shows an application-supplied tooltip beside the pointer over a link.
+     /// The tooltip is cached until a different destination is shown.
+     pub fn link_tooltip<F>(mut self, builder: F) -> Self
 diff --git a/crates/component/src/text/mod.rs b/crates/component/src/text/mod.rs
-index d3935ab1..4e5d266b 100644
+index 56e6eba5..4181d82f 100644
 --- a/crates/component/src/text/mod.rs
 +++ b/crates/component/src/text/mod.rs
-@@ -7,8 +7,9 @@ pub use compat::{
-     Text, TextView, TextViewLayoutState, TextViewPlugin, TextViewPrepaintState, html, markdown,
+@@ -9,7 +9,7 @@ pub use compat::{
  };
+ pub use frontmatter::FrontmatterPlugin;
  pub use gpui_base::text::{
--    MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode,
--    MarkdownParseContext, MarkdownPlugin, SelectionFormat, TableData, TextViewState, markdown_ast,
-+    LinkPresentation, MarkdownBlockParserFn, MarkdownBlockRenderFn, MarkdownExtensions,
-+    MarkdownNode, MarkdownParseContext, MarkdownPlugin, SelectionFormat, TableData, TextViewState,
-+    markdown_ast,
- };
- pub use style::TextViewStyle;
- 
+-    CaretAffinity, InlineElement, InlineRenderContext, MarkdownBlockParserFn,
++    CaretAffinity, InlineElement, InlineRenderContext, LinkPresentation, MarkdownBlockParserFn,
+     MarkdownBlockRenderFn, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+     RangeHighlight, RangeHighlightError, RenderedText, SelectionFormat, SourceHit, TableData,
+     TaskToggleEvent, TextViewMotion, TextViewState, markdown_ast,

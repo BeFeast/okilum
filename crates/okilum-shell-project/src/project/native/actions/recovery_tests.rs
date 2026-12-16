@@ -254,7 +254,17 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
     visual.simulate_click(bounds.center(), Modifiers::default());
 }
 fn key(visual: &mut VisualTestContext, name: &str) {
-    let keystroke = gpui::Keystroke::parse(name).unwrap();
+    let keystroke = gpui::Keystroke::parse_with_os(
+        name,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     visual.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,
@@ -536,7 +546,7 @@ async fn history_failure_stays_connected_and_exact_dismissals_survive_navigation
     // Reach the real trigger by physical Tab from the composer; never infer
     // keyboard focus from a mouse click, which Button deliberately avoids.
     let panel = visual.debug_bounds("project-native-actions").unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: panel.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-3000.))),
         ..Default::default()

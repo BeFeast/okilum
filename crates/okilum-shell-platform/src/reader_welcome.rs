@@ -16,7 +16,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
-    v_flex, Icon, IconName, Root, Sizable, TitleBar, WindowExt as _,
+    v_flex, Icon, IconName, Sizable, TitleBar, WindowExt as _,
 };
 use okilum_shell_kit::brand;
 use okilum_shell_kit::draft_types::DISCARD_LABEL;
@@ -183,33 +183,42 @@ pub fn install(cx: &mut App) {
     for context in [CONTEXT, FILTER_CONTEXT] {
         let context = Some(context);
         bindings.extend([
-            KeyBinding::new("down", EntryNext, context),
-            KeyBinding::new("up", EntryPrevious, context),
-            KeyBinding::new("pagedown", EntryPageDown, context),
-            KeyBinding::new("pageup", EntryPageUp, context),
-            KeyBinding::new("enter", EntryOpen, context),
-            KeyBinding::new("secondary-down", EntryOpen, context),
-            KeyBinding::new("escape", EntryEscape, context),
-            KeyBinding::new("tab", EntryFocusNext, context),
-            KeyBinding::new("shift-tab", EntryFocusPrevious, context),
-            KeyBinding::new("secondary-n", EntryNewFile, context),
+            gpui::key_binding("down", EntryNext, context),
+            gpui::key_binding("up", EntryPrevious, context),
+            gpui::key_binding("pagedown", EntryPageDown, context),
+            gpui::key_binding("pageup", EntryPageUp, context),
+            gpui::key_binding("enter", EntryOpen, context),
+            gpui::key_binding("secondary-down", EntryOpen, context),
+            gpui::key_binding("escape", EntryEscape, context),
+            gpui::key_binding("tab", EntryFocusNext, context),
+            gpui::key_binding("shift-tab", EntryFocusPrevious, context),
+            gpui::key_binding("secondary-n", EntryNewFile, context),
         ]);
-        for number in 1..=9 {
-            bindings.push(KeyBinding::new(
-                &format!("secondary-{number}"),
-                OpenRecent(number),
-                context,
-            ));
+        for (ix, key) in [
+            "secondary-1",
+            "secondary-2",
+            "secondary-3",
+            "secondary-4",
+            "secondary-5",
+            "secondary-6",
+            "secondary-7",
+            "secondary-8",
+            "secondary-9",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bindings.push(gpui::key_binding(key, OpenRecent(ix + 1), context));
         }
     }
     // Not in the filter field, where these keys edit the text.
     bindings.extend([
-        KeyBinding::new("home", EntryFirst, Some(CONTEXT)),
-        KeyBinding::new("end", EntryLast, Some(CONTEXT)),
+        gpui::key_binding("home", EntryFirst, Some(CONTEXT)),
+        gpui::key_binding("end", EntryLast, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-backspace", EntryRemove, Some(CONTEXT)),
+        gpui::key_binding("cmd-backspace", EntryRemove, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("delete", EntryRemove, Some(CONTEXT)),
+        gpui::key_binding("delete", EntryRemove, Some(CONTEXT)),
     ]);
     cx.bind_keys(bindings);
 }
@@ -671,7 +680,7 @@ fn modifiers_changed<E: WelcomeEntry>(
 ) {
     let modifiers = event.modifiers;
     entry.view_mut().modifier_generation += 1;
-    let held = modifiers.secondary() && !modifiers.shift && !modifiers.alt;
+    let held = modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt;
     if !held {
         if entry.view().numbers {
             entry.view_mut().numbers = false;
@@ -889,8 +898,6 @@ pub fn render_entry<E: WelcomeEntry>(
                     .when(window.is_fullscreen(), |bar| bar.pl(px(10.))),
             ),
         )
-        .children(Root::render_dialog_layer(window, cx))
-        .children(Root::render_notification_layer(window, cx))
 }
 
 fn left_pane<E: WelcomeEntry>(

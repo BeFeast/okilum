@@ -1,7 +1,8 @@
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index b7ef54fd..677573e7 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -467,11 +467,13 @@
+@@ -172,11 +172,13 @@ fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
      if source.contains("]:") || source.contains("<!") || source.contains("<?") {
          return starts;
      }
@@ -19,28 +20,31 @@ diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/form
 +    }) {
          return starts;
      }
-
-@@ -1557,6 +1559,23 @@
+ 
+@@ -3378,6 +3380,26 @@ mod tests {
+         assert_eq!(chunk_starts(&text, &math), vec![0]);
      }
-
-     #[test]
+ 
++    #[test]
 +    fn html_guard_matches_the_original_ascii_lowercase_scan() {
 +        let body = long_document("\n");
-+        let options = markdown::ParseOptions::gfm();
-+        let starts = chunk_starts(&body, &options);
-+        assert!(starts.len() > 3);
-+        for suffix in ["<SCRIPT", "<pRe", "<StyLE", "<TeXtArEa", "<prelude>", "<sCr", "<ſcript"] {
-+            let text = format!("{body}{suffix}");
-+            let lower = text.to_ascii_lowercase();
-+            let blocked = ["<script", "<pre", "<style", "<textarea"]
-+                .iter()
-+                .any(|tag| lower.contains(tag));
-+            let expected = if blocked { &[0][..] } else { &starts };
-+            assert_eq!(chunk_starts(&text, &options), expected, "{suffix:?}");
++        for options in chunk_options() {
++            let starts = chunk_starts(&body, &options);
++            assert!(starts.len() > 3);
++            for suffix in [
++                "<SCRIPT", "<pRe", "<StyLE", "<TeXtArEa", "<prelude>", "<sCr", "<ſcript",
++            ] {
++                let text = format!("{body}{suffix}");
++                let lower = text.to_ascii_lowercase();
++                let blocked = ["<script", "<pre", "<style", "<textarea"]
++                    .iter()
++                    .any(|tag| lower.contains(tag));
++                let expected = if blocked { &[0][..] } else { &starts };
++                assert_eq!(chunk_starts(&text, &options), expected, "{suffix:?}");
++            }
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn chunked_parse_declines_documents_it_cannot_cut_safely() {
-         let options = markdown::ParseOptions::gfm();
-         let text = long_document("\n");
+         for options in chunk_options() {

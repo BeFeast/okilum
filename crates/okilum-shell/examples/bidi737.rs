@@ -1,7 +1,6 @@
 //! Read-only native shaping probe for #737; includes an ASCII positive control.
 use gpui::*;
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod geometry;
+use okilum_shell_kit::bidi_geometry as geometry;
 
 fn main() {
     gpui_platform::application().run(|cx| {
@@ -109,7 +108,7 @@ fn main() {
             }
             cx.new(|_| Empty)
         })
-        .unwrap();
+        .detach();
         cx.defer(|cx| cx.quit());
     });
 }

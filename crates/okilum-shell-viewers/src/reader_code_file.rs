@@ -44,7 +44,7 @@ pub fn find_binding(context: &str) -> KeyBinding {
     } else {
         "ctrl-f"
     };
-    KeyBinding::new(key, FindInNote, Some(context))
+    gpui::key_binding(key, FindInNote, Some(context))
 }
 
 /// Bounded preview loading. JSON editing shares the 64 MiB source-tool budget

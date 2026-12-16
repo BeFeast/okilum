@@ -1,8 +1,8 @@
 //! Revision-bound editor Find. Source edits schedule one debounced worker;
 //! the keystroke path never flattens a Rope, builds a matcher or scans text.
 use gpui::*;
-use gpui_component::input::projection::SourceMutation;
 use gpui_component::input::{EditorState, InputEvent, InputState, RopeExt as _};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use std::time::Duration;
 
 pub struct EditorTarget {
@@ -69,8 +69,11 @@ impl EditorTarget {
             }
             _ => {}
         });
-        let mutated = cx.subscribe(&source, |this, _, _: &SourceMutation, cx| {
-            if this.active && !this.query.read(cx).value().is_empty() {
+        let mutated = cx.subscribe(&source, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && this.active
+                && !this.query.read(cx).value().is_empty()
+            {
                 this.apply_query(false, cx);
             }
         });

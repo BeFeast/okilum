@@ -315,11 +315,12 @@ fn reveal_form_control(visual: &mut VisualTestContext, selector: &'static str) -
         if bounds.top() >= form.top() && bounds.bottom() <= form.bottom() {
             break;
         }
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(form.center().x, form.top() + px(4.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
             touch_phase: TouchPhase::Moved,
             modifiers: Modifiers::default(),
+            source: Default::default(),
         });
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));

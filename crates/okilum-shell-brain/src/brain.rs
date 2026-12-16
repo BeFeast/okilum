@@ -385,22 +385,22 @@ actions!(
 );
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "cmd-f",
         FindSource,
         Some("OkilumWorkspace"),
     )]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "ctrl-f",
         FindSource,
         Some("OkilumWorkspace"),
     )]);
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", SearchBrain, Some("OkilumWorkspace")),
-        KeyBinding::new("ctrl-s", SaveDraft, Some("OkilumWorkspace")),
-        KeyBinding::new("n", CaptureThought, Some("OkilumWorkspace && !Input")),
-        KeyBinding::new("escape", KeepEditing, Some("OkilumWorkspace")),
+        gpui::key_binding("ctrl-k", SearchBrain, Some("OkilumWorkspace")),
+        gpui::key_binding("ctrl-s", SaveDraft, Some("OkilumWorkspace")),
+        gpui::key_binding("n", CaptureThought, Some("OkilumWorkspace && !Input")),
+        gpui::key_binding("escape", KeepEditing, Some("OkilumWorkspace")),
     ]);
 }
 
@@ -696,8 +696,15 @@ impl BrainView {
             source_input::SourceInput::Managed(source) => cx.subscribe_in(
                 source,
                 window,
-                |this, _, event: &gpui_component::input::projection::SourceMutation, window, cx| {
-                    this.managed_source_changed(*event, window, cx);
+                |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+                        let mutation = okilum_shell_editor::projection::SourceMutation {
+                            stamp: input.read(cx).source_stamp(),
+                            reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+                        };
+                        this.managed_source_changed(mutation, window, cx);
+                    }
                 },
             ),
         };
@@ -5560,16 +5567,12 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let mut input = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                crate::test_init(cx);
-                input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
-                cx.new(|_| SourceInput(input.clone().unwrap()))
-            })
-            .unwrap()
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::test_init(cx);
+            input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
+            SourceInput(input.clone().unwrap())
         });
         let input = input.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
         for original in [
             "---\ntype: Note\n---\n[[note|alias]]\n",
             "\u{feff}---\r\ntype: Note\r\n---\r\n# Heading\r\n",
@@ -5602,16 +5605,12 @@ mod tests {
     #[gpui::test]
     fn native_source_keyboard_navigation_preserves_line_endings(cx: &mut TestAppContext) {
         let mut input = None;
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                crate::test_init(cx);
-                input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
-                cx.new(|_| SourceInput(input.clone().unwrap()))
-            })
-            .unwrap()
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            crate::test_init(cx);
+            input = Some(cx.new(|cx| TextareaState::new(window, cx).rows(8).soft_wrap(false)));
+            SourceInput(input.clone().unwrap())
         });
         let input = input.unwrap();
-        let mut cx = VisualTestContext::from_window(window.into(), cx);
         #[cfg(target_os = "macos")]
         let (document_end, document_start) = ("cmd-down", "cmd-down cmd-up");
         #[cfg(not(target_os = "macos"))]

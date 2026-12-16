@@ -62,7 +62,7 @@ pub fn render_hover_preview(props: HoverPreviewProps, cx: &App) -> AnyElement {
                 .shadow_lg()
                 .on_hover(move |active, window, cx| on_hover(active, window, cx))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .id("note-hover-header")

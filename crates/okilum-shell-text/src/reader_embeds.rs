@@ -72,7 +72,7 @@ pub fn render_block(
             .debug_selector(move || format!("reader-block-embed-{offset}"))
             .child(div().child(node.render_part(
                 "body",
-                |style| style.with_heading_base_font_size(px(font_size)),
+                |style| crate::markdown_style::with_heading_base_font_size(style, px(font_size)),
                 window,
                 cx,
             )))

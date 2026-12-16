@@ -7,12 +7,12 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "vendor/gpui-pre-windows-0.3.3/src/directx_atlas.rs"
+SOURCE = ROOT / "vendor/gpui_renderer_d3d11-0.3.0/src/directx_atlas.rs"
 OUT = ROOT / "target/windows-atlas-upload-controls"
 
 
 def build(label):
-    args = ["cargo", "test", "--locked", "-p", "gpui-pre-windows", "--lib", "--no-run", "--message-format=json-render-diagnostics"]
+    args = ["cargo", "test", "--locked", "-p", "gpui_renderer_d3d11", "--lib", "--no-run", "--message-format=json-render-diagnostics"]
     result = subprocess.run(args, cwd=ROOT, text=True, stdout=subprocess.PIPE)
     (OUT / (label + ".jsonl")).write_text(result.stdout, encoding="utf-8")
     assert result.returncode == 0, "a compile failure is never a fired negative control"
@@ -99,7 +99,7 @@ def main():
             run(negative, control, test, control=control, failure=message)
     finally:
         SOURCE.write_bytes(original)
-    subprocess.run(["python", "scripts/gpui-pre-windows-setup.py", "--verify"], cwd=ROOT, check=True)
+    subprocess.run(["python", "scripts/gpui-0.3.0-setup.py", "--verify", "--crate", "gpui_renderer_d3d11"], cwd=ROOT, check=True)
     # Leave the normal test artifact in Cargo's cache, not the runtime mutants.
     run(build("restored-positive"), "restored-positive")
     print("WINDOWS_ATLAS_REAL_WARP_AND_FIVE_COMPILED_CONTROLS_PASS", flush=True)

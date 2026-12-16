@@ -452,7 +452,7 @@ impl Render for SyncSettings {
         if self.presentation.advanced {
             content = content.child(self.render_advanced(cx));
         }
-        let mut panel = v_flex()
+        let panel = v_flex()
             .id("sync-panel")
             .debug_selector(|| "sync-panel".into())
             .relative()
@@ -475,7 +475,6 @@ impl Render for SyncSettings {
                     .track_scroll(&self.scroll)
                     .child(content),
             );
-        panel = panel.children(gpui_component::Root::render_dialog_layer(window, cx));
         panel.into_any_element()
     }
 }

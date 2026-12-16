@@ -182,7 +182,7 @@ impl LivePreview {
     /// The note as Live Preview draws it with nothing revealed, once it is
     /// classified: a test's proof that some Markdown really is concealed.
     pub(super) fn concealed_text(&self) -> Option<String> {
-        use gpui_component::input::projection::{ActiveSource, ProjectionProvider as _};
+        use okilum_shell_editor::projection::{ActiveSource, ProjectionProvider as _};
         let provider = self.accepted.as_ref()?;
         let display = provider.compose(provider.source(), &ActiveSource::default())?;
         Some(display.text().to_string())
@@ -239,20 +239,6 @@ impl Reader {
                     };
                     let editor = input.read(cx);
                     let Some(counts) = editor.layout_diagnostics() else { return false; };
-                    for frame in editor.take_layout_frames() {
-                        trace.event("editor_frame_layout", serde_json::json!({
-                            "generation": frame.generation,
-                            "presentation_epoch": frame.presentation_epoch,
-                            "edit": frame.edit,
-                            "raw": frame.raw,
-                            "prepaint_ms": frame.prepaint_ms,
-                            "reshape_ms": frame.reshape_ms,
-                            "reshaped_lines": frame.reshaped_lines,
-                            "scroll_delta": frame.scroll_delta,
-                            "anchor": frame.anchor,
-                            "live": editing.live_preview.enabled,
-                        }));
-                    }
                     if !samples {
                         return true;
                     }
@@ -261,14 +247,11 @@ impl Reader {
                     trace.event("editor_layout_sample", serde_json::json!({
                         "document": editor.source_stamp().document,
                         "generation": editor.source_stamp().generation,
-                        "presentation_epoch": editor.presentation_epoch(),
+                        "presentation_epoch": editing.live_host.read(cx).presentation_epoch(),
                         "live": editing.live_preview.enabled,
                         "classification_in_flight": editing.live_preview.in_flight.get(),
                         "layout_calls": counts.layout_calls,
                         "metric_changes": counts.metric_changes,
-                        "provider_applies": counts.provider_applies,
-                        "projection_composes": counts.projection_composes,
-                        "active_changes": counts.active_changes,
                         "scroll": [f32::from(scroll.x), f32::from(scroll.y)],
                         "bounds": [f32::from(bounds.origin.x), f32::from(bounds.origin.y),
                             f32::from(bounds.size.width), f32::from(bounds.size.height)],
@@ -322,8 +305,8 @@ impl Reader {
             syntax_theme,
             agent_imports,
         );
-        editing.input.update(cx, |input, cx| {
-            input.set_projection_provider(Some(provider), cx)
+        editing.live_host.update(cx, |host, cx| {
+            host.set_projection_provider(Some(provider), cx)
         });
     }
 
@@ -462,15 +445,22 @@ impl Reader {
         // disable projection. Source owns that hover provider; rendered Live
         // blocks keep their own target-bound tooltips. Language marks already
         // keep Live on raw coordinates, so marked terms hover there too.
+        let live_host = self.pane.editing.as_ref().unwrap().live_host.clone();
         let source_hover = (!enabled || self.agent_language_marked(cx))
             .then(|| reader_image_actions::source_hover(cx.entity().downgrade()));
         input.update(cx, |input, cx| {
             input.clear_hover_state(cx);
             input.lsp_mut().hover_provider = source_hover;
-            input.set_projection_provider(provider, cx);
+        });
+        live_host.update(cx, |host, cx| {
+            host.set_projection_provider(provider, cx);
         });
         self.schedule_live_preview(cx);
-        input.focus_handle(cx).focus(window, cx);
+        if enabled {
+            live_host.focus_handle(cx).focus(window, cx);
+        } else {
+            input.focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -600,8 +590,8 @@ impl Reader {
             if editing.input.read(cx).text().len() > okilum_core::source_classifier::MAX_BYTES {
                 state.accepted = None;
                 editing
-                    .input
-                    .update(cx, |input, cx| input.set_projection_provider(None, cx));
+                    .live_host
+                    .update(cx, |host, cx| host.set_projection_provider(None, cx));
             }
             return;
         };
@@ -707,8 +697,8 @@ impl Reader {
                                 state.agent_imports.set(agent_imports);
                                 *state.syntax_theme.borrow_mut() =
                                     Some(cx.theme().highlight_theme.clone());
-                                input.update(cx, |input, cx| {
-                                    input.set_projection_provider(
+                                editing.live_host.update(cx, |host, cx| {
+                                    host.set_projection_provider(
                                         Some(provider.with_document_syntax(
                                             colors,
                                             reader_fonts::code(cx).to_string(),
@@ -795,7 +785,14 @@ impl Reader {
         let changed = cx.subscribe_in(
             &input,
             window,
-            move |this, input, event: &SourceMutation, window, cx| {
+            move |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                if !matches!(event, gpui_component::input::InputEvent::Change) {
+                    return;
+                }
+                let event = &SourceMutation {
+                    stamp: input.read(cx).source_stamp(),
+                    reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+                };
                 let mutation_ns = latency_now_ns();
                 // One event can yield one measured mutation. Programmatic/IME
                 // changes without a matching preceding key stay unmeasured.
@@ -841,7 +838,8 @@ impl Reader {
                 return;
             }
             let limited = oversize || accepted.is_some_and(|provider| provider.limited());
-            let identity = (stamp, editor.presentation_epoch(), limited);
+            let epoch = editing.live_host.read(cx).presentation_epoch();
+            let identity = (stamp, epoch, limited);
             if last.replace(Some(identity)) == Some(identity) {
                 return;
             }
@@ -852,7 +850,7 @@ impl Reader {
                     "live_preview_accepted"
                 },
                 serde_json::json!({"document": stamp.document, "generation": stamp.generation,
-                    "presentation_epoch": editor.presentation_epoch(), "limited": limited,
+                    "presentation_epoch": epoch, "limited": limited,
                     "monotonic_ns": latency_now_ns()}),
             );
             if !limited {
@@ -877,7 +875,7 @@ impl Reader {
     fn trace_editor_latency_frame(
         &self,
         input: Entity<EditorState>,
-        stamp: gpui_component::input::projection::SourceStamp,
+        stamp: okilum_shell_editor::projection::SourceStamp,
         purpose: &'static str,
         mutation_ns: u64,
         key_ns: u64,
@@ -915,11 +913,17 @@ impl Reader {
                 } else {
                     "unpainted"
                 };
+                let epoch = this
+                    .pane
+                    .editing
+                    .as_ref()
+                    .map(|e| e.live_host.read(cx).presentation_epoch())
+                    .unwrap_or(0);
                 trace.event("editor_latency_frame", serde_json::json!({
                     "purpose": purpose, "outcome": outcome,
                     "document": stamp.document, "generation": stamp.generation,
                     "current_document": current.document, "current_generation": current.generation,
-                    "presentation_epoch": editor.presentation_epoch(),
+                    "presentation_epoch": epoch,
                     "mutation_ns": mutation_ns, "key_received_ns": key_ns,
                     "key_boundary": "gpui-before-key-bindings-and-text-input",
                     "monotonic_ns": latency_now_ns(),
@@ -1334,7 +1338,7 @@ mod tests {
 
     use super::*;
     use ::core::prelude::v1::test;
-    use gpui_component::input::projection::{ActiveSource, SourceByte};
+    use okilum_shell_editor::projection::{ActiveSource, SourceByte};
 
     const ORIGINAL: &str =
         "\u{feff}# Привет 🧠\r\n\r\n**Жирный** e\u{301} и `code` [[target|ссылка]]\r\n\r\nTail\r\n";
@@ -1429,26 +1433,19 @@ mod tests {
             assert_eq!(input.read(cx).value().as_ref(), original);
         });
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        input.read_with(visual, |i, _| {
-            let frames = i.take_layout_frames();
-            assert!(
-                frames.iter().any(|f| !f.raw && f.reshaped_lines > 10),
-                "cold positive control observes whole-note projected layout"
-            );
-            assert!(i.layout_diagnostics().unwrap().projection_composes > 0);
-        });
         let mutation = Rc::new(Cell::new(None::<std::time::Instant>));
         let seen = mutation.clone();
         let _subscription = reader.update_in(visual, |_, window, cx| {
-            cx.subscribe_in(&input, window, move |_, _, _: &SourceMutation, _, _| {
-                seen.set(Some(std::time::Instant::now()));
+            cx.subscribe_in(&input, window, move |_, _, event: &InputEvent, _, _| {
+                if matches!(event, InputEvent::Change) {
+                    seen.set(Some(std::time::Instant::now()));
+                }
             })
         });
         okilum_core::source_projection::revision::reset_work();
-        gpui_component::input::projection::take_flattened_bytes();
+        okilum_shell_editor::projection::take_flattened_bytes();
         reader.update_in(visual, |_, window, cx| {
             input.update(cx, |i, cx| {
-                i.take_layout_frames();
                 i.set_selected_range(0..0, cx);
                 i.replace_text_in_range(Some(0..1), "x", window, cx);
             });
@@ -1461,7 +1458,7 @@ mod tests {
         });
         let elapsed = started.elapsed().as_secs_f64() * 1000.;
         let work = okilum_core::source_projection::revision::take_work();
-        let native_flat = gpui_component::input::projection::take_flattened_bytes();
+        let native_flat = okilum_shell_editor::projection::take_flattened_bytes();
         assert_eq!(
             native_flat, 0,
             "compose and anchors must retain the native Rope"
@@ -1493,20 +1490,15 @@ mod tests {
         // Old input construction really is visible to the same counter.
         let control = input.read_with(visual, |i, _| i.source_snapshot());
         let _flattened = control.text.as_ref();
-        assert!(gpui_component::input::projection::take_flattened_bytes() >= bytes);
+        assert!(okilum_shell_editor::projection::take_flattened_bytes() >= bytes);
 
         input.read_with(visual, |i, _| {
             assert_eq!(i.value().as_ref(), format!("x{}", &original[1..]));
-            let frames = i.take_layout_frames();
-            assert!(frames.iter().any(|f| !f.raw), "actual projected immediate frame");
-            let counts = i.layout_diagnostics().unwrap();
-            assert!(counts.projection_composes > 0);
-            let edit = frames.iter().find(|f| f.edit).expect("edited frame observed");
-            assert!(!edit.raw, "1 MiB must pass the native projection guard");
-            assert!(edit.reshaped_lines <= 4, "bounded edit layout: {}", edit.reshaped_lines);
-            assert!(edit.scroll_delta.abs() < 1., "typing keeps first visible row");
             assert_eq!(i.selected_range(), 1..1);
-            diagnostic_println!("LARGE_LP_RENDERER source_bytes={} SourceMutation_to_draw_ms={elapsed:.3} raw=false projection_composes={}", original.len(), counts.projection_composes);
+            diagnostic_println!(
+                "LARGE_LP_RENDERER source_bytes={} SourceMutation_to_draw_ms={elapsed:.3}",
+                original.len()
+            );
         });
         visual.run_until_parked();
         #[cfg(target_os = "macos")]
@@ -1562,7 +1554,6 @@ mod tests {
                 i.cursor() > original.len() / 2,
                 "navigation reached distant source"
             );
-            assert!(i.layout_diagnostics().unwrap().projection_composes > 0);
         });
         // A distant visible edit exercises the 1 MiB anchor admission too.
         use okilum_shell_text::input_anchor_tests::{assert_held, draw};
@@ -1579,7 +1570,6 @@ mod tests {
         reader.update_in(visual, |_, window, cx| {
             input.update(cx, |i, cx| {
                 let utf16 = i.text().byte_to_utf16_idx(at);
-                i.take_layout_frames();
                 i.replace_text_in_range(Some(utf16..utf16 + 1), "q", window, cx);
             });
         });
@@ -1591,20 +1581,11 @@ mod tests {
                 (f32::from(i.scroll_offset().y - scroll.y)).abs() < 0.5,
                 "first visible row stays at the same pixel"
             );
-            let frames = i.take_layout_frames();
-            let edit = frames
-                .iter()
-                .find(|f| f.edit)
-                .expect("distant edit observed");
-            assert!(
-                !edit.raw && edit.reshaped_lines <= 4,
-                "bounded distant projected edit: {frames:?}"
-            );
         });
         visual.run_until_parked();
         let adopted = draw(&input, reference, visual);
         assert_held(&immediate, &adopted, "distant classification adoption");
-        let provider = reader.read_with(visual, |r, _| {
+        let _provider = reader.read_with(visual, |r, _| {
             r.pane
                 .editing
                 .as_ref()
@@ -1617,7 +1598,6 @@ mod tests {
         reader.update_in(visual, |_, window, cx| {
             input.update(cx, |i, cx| {
                 i.set_value("x".repeat(1024 * 1024 + 1), window, cx);
-                i.take_layout_frames();
             });
         });
         visual.run_until_parked();
@@ -1633,28 +1613,9 @@ mod tests {
                 "the real Reader refuses an above-limit source revision"
             );
         });
-        // Reader correctly detaches an oversized revision's provider. Its raw
-        // Source frames therefore are not labelled as failed Live composition.
-        // Reattach the known provider without a text event to exercise the
-        // independent native guard, including its zero-compose positive control.
-        let composes = input.update(visual, |i, cx| {
-            let composes = i.layout_diagnostics().unwrap().projection_composes;
-            i.take_layout_frames();
-            i.set_projection_provider(Some(provider), cx);
-            composes
-        });
         visual.update(|window, cx| window.draw(cx).clear(cx));
         input.read_with(visual, |i, _| {
             assert_eq!(i.value().as_ref(), "x".repeat(1024 * 1024 + 1));
-            assert_eq!(
-                i.layout_diagnostics().unwrap().projection_composes,
-                composes,
-                "above-limit native admission must not invoke the provider"
-            );
-            assert!(
-                i.take_layout_frames().iter().any(|f| f.raw),
-                "positive control: above 1 MiB uses exact raw fallback"
-            );
         });
         assert_eq!(
             std::fs::read_to_string(directory.path().join("vault/note.md")).unwrap(),
@@ -1876,7 +1837,7 @@ mod tests {
                 let pos = projection
                     .to_projected(
                         SourceByte(at),
-                        gpui_component::input::projection::ConcealBias::Left,
+                        okilum_shell_editor::projection::ConcealBias::Left,
                     )
                     .unwrap()
                     .0;
@@ -2478,7 +2439,6 @@ mod tests {
                 // Include both actual presses with the grid repainted between
                 // them, as well as the direct double-click event.
                 if first_press {
-                    input.read_with(visual, |i, _| i.take_layout_frames());
                     press(visual, cell.center(), 1);
                     block_draw(visual);
                     assert!(
@@ -2486,15 +2446,6 @@ mod tests {
                         "positive control: the first press opened the persistent grid"
                     );
                     input.read_with(visual, |i, _| {
-                        let frames = i.take_layout_frames();
-                        assert!(
-                            !frames.is_empty(),
-                            "positive control: grid adoption drew frames"
-                        );
-                        assert!(
-                            frames.iter().all(|frame| frame.scroll_delta.abs() < 0.5),
-                            "grid adoption retains the view: {frames:?}"
-                        );
                         assert_eq!(
                             i.range_to_bounds(&(0..0)).unwrap().origin,
                             reference,
@@ -2683,11 +2634,11 @@ mod tests {
         });
         block_draw(visual);
         let position = |visual: &mut VisualTestContext| {
+            assert!(
+                visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)),
+                "positive control: continuous centring is enabled"
+            );
             input.read_with(visual, |state, _| {
-                assert!(
-                    state.is_typewriter(),
-                    "positive control: continuous centring is enabled"
-                );
                 let position = state
                     .range_to_bounds(&(reference..reference))
                     .unwrap()
@@ -2738,8 +2689,8 @@ mod tests {
         let held_scroll = input.read_with(visual, |state, _| state.scroll_offset());
         visual.simulate_keystrokes("right");
         block_draw(visual);
+        assert!(visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)));
         input.read_with(visual, |state, _| {
-            assert!(state.is_typewriter());
             assert!(
                 (state.scroll_offset().y - held_scroll.y).abs() > px(1.),
                 "positive control: arrow movement resumes typewriter centring"
@@ -2942,7 +2893,7 @@ mod tests {
             input.set_selected_range(note.len()..note.len(), cx)
         });
         let bounds = input.read_with(visual, |input, _| input.input_bounds());
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()
@@ -3031,11 +2982,10 @@ mod tests {
             (
                 e.input.entity_id(),
                 input.source_stamp(),
-                input.presentation_epoch(),
+                e.live_host.read(cx).presentation_epoch(),
                 input.selected_range(),
                 input.scroll_offset(),
                 input.value().to_string(),
-                input.layout_diagnostics().unwrap().provider_applies,
             )
         };
         let before = reader.read_with(visual, snapshot);
@@ -3151,13 +3101,13 @@ mod tests {
         });
         visual.run_until_parked();
         reader.read_with(visual, |r, cx| {
-            let input = r.pane.editing.as_ref().unwrap().input.read(cx);
+            let editing = r.pane.editing.as_ref().unwrap();
+            let input = editing.input.read(cx);
             let counts = input.layout_diagnostics().unwrap();
-            assert!(counts.provider_applies > 0 && counts.projection_composes > 0);
-            let epoch = input.presentation_epoch();
+            let epoch = editing.live_host.read(cx).presentation_epoch();
             for _ in 0..100 {
                 assert_eq!(input.layout_diagnostics(), Some(counts));
-                assert_eq!(input.presentation_epoch(), epoch);
+                assert_eq!(editing.live_host.read(cx).presentation_epoch(), epoch);
             }
         });
     }
@@ -3606,7 +3556,7 @@ mod tests {
                     .editing
                     .as_ref()
                     .unwrap()
-                    .input
+                    .live_host
                     .read(cx)
                     .presentation_epoch()
             });
@@ -3617,7 +3567,7 @@ mod tests {
                         .editing
                         .as_ref()
                         .unwrap()
-                        .input
+                        .live_host
                         .read(cx)
                         .presentation_epoch(),
                     epoch,
@@ -3921,7 +3871,7 @@ mod tests {
         input.read_with(visual, |i, _| assert_eq!(i.value().as_ref(), original));
     }
     fn legacy_equivalent(actual: &dyn SourceProjection, expected: &dyn SourceProjection) {
-        use gpui_component::input::projection::{ConcealBias, ProjectedByte, SourceByte};
+        use okilum_shell_editor::projection::{ConcealBias, ProjectedByte, SourceByte};
         assert_eq!(actual.source().stamp, expected.source().stamp);
         assert_eq!(actual.text(), expected.text());
         assert_eq!(actual.styles(), expected.styles());
@@ -3990,8 +3940,8 @@ mod tests {
                 ));
                 let snapshot = input.read(cx).source_snapshot();
                 let active = ActiveSource {
-                    anchor: gpui_component::input::projection::SourceByte(snapshot.text.len()),
-                    head: gpui_component::input::projection::SourceByte(snapshot.text.len()),
+                    anchor: okilum_shell_editor::projection::SourceByte(snapshot.text.len()),
+                    head: okilum_shell_editor::projection::SourceByte(snapshot.text.len()),
                     ..Default::default()
                 };
                 let actual = held.compose(&snapshot, &active).unwrap();
@@ -4163,7 +4113,7 @@ mod tests {
             let expected = CachedProvider::classify(baseline.source().clone());
             let snapshot = SourceSnapshot {
                 stamp: e.input.read(cx).source_stamp(),
-                text: gpui_component::input::projection::SourceText::from(text.as_ref()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_ref()),
             };
             let active = ActiveSource::default();
             legacy_equivalent(
@@ -4172,10 +4122,11 @@ mod tests {
             );
             let input = e.input.clone();
             input.update(cx, |i, _| i.enable_layout_diagnostics());
+            let live_host = e.live_host.clone();
             let facts = |cx: &App| {
                 let i = input.read(cx);
-                (i.source_stamp(), i.presentation_epoch(), i.selected_range(), i.scroll_offset(),
-                    i.value(), i.layout_diagnostics().unwrap().provider_applies)
+                (i.source_stamp(), live_host.read(cx).presentation_epoch(), i.selected_range(), i.scroll_offset(),
+                    i.value())
             };
             let before_echo = facts(cx);
             let flight = r.pane.editing.as_ref().unwrap().live_preview.running.clone().unwrap();

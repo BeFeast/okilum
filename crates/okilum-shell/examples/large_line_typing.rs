@@ -36,8 +36,7 @@ mod text_platform {
 #[path = "../../okilum-shell-platform/src/platform/shaped_line_cache.rs"]
 mod shaped_line_cache;
 #[cfg(test)]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod vendor_bidi_geometry;
+use okilum_shell_kit::bidi_geometry as vendor_bidi_geometry;
 
 use std::{borrow::Cow, io::Write as _, sync::Arc, time::Instant};
 

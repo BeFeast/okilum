@@ -87,16 +87,16 @@ pub fn install(ui_hooks: FeedbackUiHooks, cx: &mut App) {
     cx.set_global(Drafts::default());
     cx.bind_keys([
         #[cfg(debug_assertions)]
-        KeyBinding::new(
+        gpui::key_binding(
             "secondary-shift-e",
             ExportFeedbackReport,
             Some("OkilumFeedback"),
         ),
-        KeyBinding::new("secondary-v", Paste, Some("OkilumFeedback")),
+        gpui::key_binding("secondary-v", Paste, Some("OkilumFeedback")),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("shift-insert", Paste, Some("OkilumFeedback")),
-        KeyBinding::new("secondary-w", CloseFeedback, Some("OkilumFeedbackWindow")),
-        KeyBinding::new("escape", CloseFeedback, Some("OkilumFeedbackWindow")),
+        gpui::key_binding("shift-insert", Paste, Some("OkilumFeedback")),
+        gpui::key_binding("secondary-w", CloseFeedback, Some("OkilumFeedbackWindow")),
+        gpui::key_binding("escape", CloseFeedback, Some("OkilumFeedbackWindow")),
     ]);
     cx.on_action(|_: &SendSprintReport, cx| {
         if !sprint_enabled() {
@@ -279,8 +279,9 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         size(px(400.), px(360.)),
         cx,
     );
-    let mut opened = None;
-    let result = cx.open_window(options, |window, cx| {
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let opened_in = opened.clone();
+    let result = cx.open_window(options, move |window, cx| {
         window.set_window_title("Send feedback — Okilum");
         reader_owned_windows::attach(owner_window, window, cx);
         let view = if let Some(view) = previous {
@@ -310,7 +311,7 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
                 .unwrap_or(true)
         });
         Focusable::focus_handle(view.read(cx).text.read(cx), cx).focus(window, cx);
-        opened = Some(view.clone());
+        *opened_in.borrow_mut() = Some(view.clone());
         let content = cx.new(|cx| {
             cx.on_release(|this: &mut FeedbackWindow, cx| {
                 this.view.update(cx, |view, _| view.visible = false);
@@ -334,36 +335,39 @@ fn show_for(owner: WindowId, meta: Metadata, send_immediately: bool, cx: &mut Ap
         });
         cx.new(|cx| Root::new(content, window, cx))
     });
-    match result {
+    cx.spawn(async move |cx| match result.await {
         Ok(window) => {
-            let view = opened.unwrap();
-            let close_view = view.downgrade();
-            reader_owned_windows::register(
-                owner_window,
-                window.into(),
-                std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-                    if close_view
-                        .update(cx, |view, cx| view.prepare_close(cx))
-                        .unwrap_or(true)
-                    {
-                        window.remove_window();
-                    }
-                }),
-                cx,
-            );
-            cx.global_mut::<Drafts>().0.insert(
-                owner,
-                Draft {
-                    view: view.clone(),
-                    window,
-                },
-            );
-            if send_immediately {
-                view.update(cx, |view, cx| view.send(cx));
-            }
+            cx.update(|cx| {
+                let view = opened.borrow_mut().take().unwrap();
+                let close_view = view.downgrade();
+                reader_owned_windows::register(
+                    owner_window,
+                    window.into(),
+                    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                        if close_view
+                            .update(cx, |view, cx| view.prepare_close(cx))
+                            .unwrap_or(true)
+                        {
+                            window.remove_window();
+                        }
+                    }),
+                    cx,
+                );
+                cx.global_mut::<Drafts>().0.insert(
+                    owner,
+                    Draft {
+                        view: view.clone(),
+                        window,
+                    },
+                );
+                if send_immediately {
+                    view.update(cx, |view, cx| view.send(cx));
+                }
+            });
         }
         Err(error) => diagnostic_error!("Could not open Feedback: {error}"),
-    }
+    })
+    .detach();
 }
 
 struct FeedbackWindow {

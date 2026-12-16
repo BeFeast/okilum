@@ -56,13 +56,6 @@ fn fitted_size(intrinsic: Size<Pixels>, available: Pixels) -> Size<Pixels> {
     size(width, width * (intrinsic.height / intrinsic.width))
 }
 
-impl IntoElement for ReaderImage {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for ReaderImage {
     type RequestLayoutState = ();
     type PrepaintState = AnyElement;

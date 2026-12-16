@@ -1,49 +1,52 @@
 diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
+index eaed9990..498ca509 100644
 --- a/crates/base/src/text/document.rs
 +++ b/crates/base/src/text/document.rs
-@@ -1,13 +1,23 @@
+@@ -1,16 +1,23 @@
  use gpui::{
--    App, InteractiveElement as _, IntoElement, ListState, ParentElement as _, SharedString,
--    Styled as _, Window, div,
+-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
 +    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, ListState,
-+    ParentElement as _, Pixels, SharedString, Style, Styled as _, Window, div, px, size,
++    InspectorElementId, IntoElement, LayoutId, ListState, ParentElement as _, Pixels, SharedString,
++    Style, Styled as _, Window, div, px, size,
  };
  
--use std::{ops::RangeInclusive, sync::Arc};
-+use std::{
-+    collections::HashMap,
-+    ops::RangeInclusive,
+ use std::{
+     collections::HashMap,
+     ops::{Range, RangeInclusive},
+-    sync::Arc,
 +    rc::Rc,
 +    sync::{
 +        Arc, Weak,
 +        atomic::{AtomicBool, Ordering},
 +    },
 +    time::{Duration, Instant},
-+};
+ };
  
  use crate::text::{
      SelectionFormat,
--    node::{BlockNode, NodeContext},
-+    node::{BlockNode, NodeContext, Paragraph},
+-    node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection, Span},
++    node::{BlockNode, NodeContext, Paragraph, SelectionStyles, SourceRangeSelection, Span},
  };
  
  /// The parsed document AST.
-@@ -211,28 +221,287 @@
+@@ -296,32 +303,287 @@ impl ParsedDocument {
              list_state.reset(blocks.len());
          }
  
--        div().id("document").size_full().child(
+-        div().size_full().child(
 -            gpui::list(list_state, {
 -                let node_cx = node_cx.clone();
 -                let blocks = blocks.clone();
 -                move |ix, window, cx| {
 -                    let is_last = ix + 1 == blocks.len();
+-                    let (is_first, prev) = flow_position(&blocks, ix);
 -                    blocks[ix]
 -                        .render_block(
 -                            NodeRenderOptions {
 -                                ix,
 -                                is_last,
+-                                is_first,
+-                                prev,
 -                                ..options
 -                            },
 -                            &node_cx,
@@ -56,11 +59,14 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +            let blocks = blocks.clone();
 +            move |ix, window, cx| {
 +                let is_last = ix + 1 == blocks.len();
++                let (is_first, prev) = flow_position(&blocks, ix);
 +                blocks[ix]
 +                    .render_block(
 +                        NodeRenderOptions {
 +                            ix,
 +                            is_last,
++                            is_first,
++                            prev,
 +                            ..options
 +                        },
 +                        &node_cx,
@@ -72,7 +78,6 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +        });
 +
 +        div()
-+            .id("document")
 +            .size_full()
 +            .child(
 +                gpui::list(list_state.clone(), {
@@ -131,7 +136,10 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +/// allocation reserved, so a later parse cannot be handed the same address the
 +/// way it could be after comparing raw pointers of a dropped `Arc`.
 +#[cfg(test)]
-+pub(super) fn same_parse_for_test(seen: &Weak<Vec<BlockNode>>, blocks: &Arc<Vec<BlockNode>>) -> bool {
++pub(super) fn same_parse_for_test(
++    seen: &Weak<Vec<BlockNode>>,
++    blocks: &Arc<Vec<BlockNode>>,
++) -> bool {
 +    same_parse(seen, blocks)
 +}
 +
@@ -142,19 +150,21 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +/// Whether laying a block out ahead of time could start work beyond shaping:
 +/// loading an image, or whatever a Markdown extension renders.
 +fn may_start_loading(block: &BlockNode) -> bool {
-+    let has_image = |paragraph: &Paragraph| paragraph.children.iter().any(|node| node.image.is_some());
++    let has_image =
++        |paragraph: &Paragraph| paragraph.children.iter().any(|node| node.image.is_some());
 +    match block {
 +        BlockNode::Paragraph(paragraph) => has_image(paragraph),
 +        BlockNode::Heading { children, .. } => has_image(children),
 +        BlockNode::Root { children, .. }
 +        | BlockNode::Blockquote { children, .. }
++        | BlockNode::Surface { children, .. }
 +        | BlockNode::List { children, .. }
 +        | BlockNode::ListItem { children, .. } => children.iter().any(may_start_loading),
 +        BlockNode::Table(table) => table
 +            .children
 +            .iter()
 +            .any(|row| row.children.iter().any(|cell| has_image(&cell.children))),
-+        BlockNode::Custom(_) => true,
++        BlockNode::Custom { .. } => true,
 +        BlockNode::CodeBlock(_)
 +        | BlockNode::Break { .. }
 +        | BlockNode::HorizontalRule { .. }
@@ -174,14 +184,6 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +    /// A wake-up timer is waiting to redraw the view once it has settled.
 +    wake_pending: Arc<AtomicBool>,
 +    finished_at: Option<(usize, Pixels)>,
-+}
-+
-+impl IntoElement for ShapeAhead {
-+    type Element = Self;
-+
-+    fn into_element(self) -> Self::Element {
-+        self
-+    }
 +}
 +
 +impl Element for ShapeAhead {
@@ -338,11 +340,13 @@ diff --git a/crates/base/src/text/document.rs b/crates/base/src/text/document.rs
 +            .detach();
      }
  }
+ 
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index d4a2d0f8..2c82a342 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -1043,6 +1043,162 @@
-         assert!(resized > floor, "extent after a width change: {resized} <= {floor}");
+@@ -2225,6 +2225,102 @@ mod tests {
+         );
      }
  
 +    /// #1312: a new parse is never taken for the old one, whatever address it gets.
@@ -364,91 +368,11 @@ diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.
 +    /// while the view is idle, in a few frames, and then the work stops.
 +    #[test]
 +    fn an_idle_large_document_is_shaped_ahead_and_then_does_nothing() {
-+        use super::super::inline::test_fonts::WideMonoTextSystem;
-+        use gpui::{
-+            Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
-+            PlatformTextSystem, RenderGlyphParams, Size, TestApp, TextRenderingMode,
-+        };
-+        use std::{borrow::Cow, sync::Mutex, time::Duration};
++        use crate::text::inline::test_fonts::{WideMonoTextSystem, record_shaped_lines};
++        use std::time::Duration;
 +
-+        /// Records the text of every line the platform is asked to shape.
-+        #[derive(Default)]
-+        struct CountingTextSystem {
-+            shaped: Mutex<Vec<String>>,
-+        }
-+
-+        impl PlatformTextSystem for CountingTextSystem {
-+            fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
-+                WideMonoTextSystem.add_fonts(fonts)
-+            }
-+            fn all_font_names(&self) -> Vec<String> {
-+                WideMonoTextSystem.all_font_names()
-+            }
-+            fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
-+                WideMonoTextSystem.font_id(descriptor)
-+            }
-+            fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-+                WideMonoTextSystem.font_metrics(font_id)
-+            }
-+            fn typographic_bounds(
-+                &self,
-+                font_id: FontId,
-+                glyph_id: GlyphId,
-+            ) -> anyhow::Result<Bounds<f32>> {
-+                WideMonoTextSystem.typographic_bounds(font_id, glyph_id)
-+            }
-+            fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
-+                WideMonoTextSystem.advance(font_id, glyph_id)
-+            }
-+            fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-+                WideMonoTextSystem.glyph_for_char(font_id, ch)
-+            }
-+            fn glyph_raster_bounds(
-+                &self,
-+                params: &RenderGlyphParams,
-+            ) -> anyhow::Result<Bounds<DevicePixels>> {
-+                WideMonoTextSystem.glyph_raster_bounds(params)
-+            }
-+            fn rasterize_glyph(
-+                &self,
-+                params: &RenderGlyphParams,
-+                raster_bounds: Bounds<DevicePixels>,
-+            ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
-+                WideMonoTextSystem.rasterize_glyph(params, raster_bounds)
-+            }
-+            fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-+                self.shaped.lock().unwrap().push(text.to_string());
-+                WideMonoTextSystem.layout_line(text, font_size, runs)
-+            }
-+            fn recommended_rendering_mode(
-+                &self,
-+                font_id: FontId,
-+                font_size: Pixels,
-+            ) -> TextRenderingMode {
-+                WideMonoTextSystem.recommended_rendering_mode(font_id, font_size)
-+            }
-+        }
-+
-+        let text_system = Arc::new(CountingTextSystem::default());
-+        let mut app = TestApp::with_text_system(text_system.clone());
-+        app.update(crate::init);
-+        let mut window = app.open_window(|_, cx| FullWidthTestRoot {
-+            text_view: cx.new(|cx| TextViewState::markdown(&document_of(600, 1), cx)),
-+        });
-+        let frame = |app: &mut TestApp, window: &mut gpui::TestAppWindow<FullWidthTestRoot>| {
-+            app.run_until_parked();
-+            window.draw();
-+        };
-+        for _ in 0..3 {
-+            frame(&mut app, &mut window);
-+        }
-+        window.read(|root, cx| assert!(root.text_view.read(cx).list_visible_only));
-+
-+        let furthest = |text_system: &CountingTextSystem| {
-+            text_system
-+                .shaped
-+                .lock()
-+                .unwrap()
++        let furthest = |lines: &[String]| {
++            lines
 +                .iter()
 +                .filter_map(|line| {
 +                    line.strip_prefix("Block ")
@@ -458,49 +382,69 @@ diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.
 +                .max()
 +                .unwrap_or(0)
 +        };
-+        let opened = furthest(&text_system);
++
++        let mut app = gpui::TestApp::with_text_system(Arc::new(WideMonoTextSystem));
++        app.update(crate::init);
++        let (mut window, opened_lines) = record_shaped_lines(|| {
++            let mut window = app.open_window(|_, cx| FullWidthTestRoot {
++                text_view: cx.new(|cx| TextViewState::markdown(&document_of(600, 1), cx)),
++            });
++            for _ in 0..3 {
++                app.run_until_parked();
++                window.draw();
++            }
++            window
++        });
++        window.read(|root, cx| assert!(root.text_view.read(cx).list_visible_only));
++        let opened = furthest(&opened_lines);
 +        assert!(opened > 0, "positive control: the band is shaped on open");
 +
 +        // Nothing moves for a while: the blocks ahead are shaped in some frames.
-+        for _ in 0..80 {
-+            app.advance_clock(Duration::from_millis(250));
-+            frame(&mut app, &mut window);
-+        }
-+        let ahead = furthest(&text_system);
++        let ((), idle_lines) = record_shaped_lines(|| {
++            for _ in 0..80 {
++                app.advance_clock(Duration::from_millis(250));
++                app.run_until_parked();
++                window.draw();
++            }
++        });
++        let ahead = furthest(&idle_lines).max(opened);
 +        assert!(
 +            ahead > opened + 100,
 +            "blocks beyond the band are shaped while idle: first {opened}, then {ahead}"
 +        );
 +
 +        // And then it stops: no line is shaped in frames that follow.
-+        let lines = text_system.shaped.lock().unwrap().len();
-+        for _ in 0..20 {
-+            app.advance_clock(Duration::from_secs(1));
-+            frame(&mut app, &mut window);
-+        }
++        let ((), settled_lines) = record_shaped_lines(|| {
++            for _ in 0..20 {
++                app.advance_clock(Duration::from_secs(1));
++                app.run_until_parked();
++                window.draw();
++            }
++        });
 +        assert_eq!(
-+            text_system.shaped.lock().unwrap().len(),
-+            lines,
++            settled_lines.len(),
++            0,
 +            "an idle view does no shaping once the blocks ahead are done"
 +        );
 +
-+        // Scrolling brings only blocks that were shaped ahead (lines are shaped
-+        // again by this test platform, which has no cache, but no block new).
-+        let seen = ahead;
-+        for _ in 0..60 {
-+            window.update(|root, _, cx| {
-+                root.text_view.read(cx).list_state().scroll_by(px(40.));
-+                cx.notify();
-+            });
-+            frame(&mut app, &mut window);
-+        }
++        // Scrolling brings only blocks that were shaped ahead.
++        let ((), flick_lines) = record_shaped_lines(|| {
++            for _ in 0..60 {
++                window.update(|root, _, cx| {
++                    root.text_view.read(cx).list_state().scroll_by(px(40.));
++                    cx.notify();
++                });
++                app.run_until_parked();
++                window.draw();
++            }
++        });
++        let flick_max = furthest(&flick_lines);
 +        assert!(
-+            furthest(&text_system) <= seen + 30,
-+            "a flick inside the shaped range brings few new blocks: {} after {seen}",
-+            furthest(&text_system)
++            flick_max <= ahead + 30,
++            "a flick inside the shaped range brings few new blocks: {flick_max} after {ahead}"
 +        );
 +    }
 +
-     struct StatelessMarkdownRoot {
-         renders: Arc<AtomicUsize>,
-     }
+     fn document_of(count: usize, words: usize) -> String {
+         (1..=count)
+             .map(|i| format!("Block {i}: {}", "lorem ipsum dolor ".repeat(words)))

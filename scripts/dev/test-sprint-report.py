@@ -246,7 +246,7 @@ exec cat
             patches.mkdir(parents=True)
             setup = scripts / 'vendor-setup.sh'
             original = (ROOT / 'scripts/vendor-setup.sh').read_text()
-            setup.write_text(original.replace('928c3eb776a3d733d9b771f7dea27a6a79242ced', pinned))
+            setup.write_text(original.replace('9c586e3a6ee147841a75aed97a33dcc8f47a870f', pinned))
             # Isolate the GPUI reset contract from the independent canonical
             # parser setup. Record that dependency invocation without networking
             # or substituting fake parser sources into a production build.
@@ -257,19 +257,9 @@ exec cat
             # Velopack is another independent pinned dependency, unrelated to
             # the generated GPUI clone reset exercised by this fixture.
             (scripts / 'velopack-setup.py').write_text('pass\n')
-            # The independently pinned Windows backend participates in setup
+            # The independently pinned GPUI 0.3.0 crates participate in setup
             # and verification without changing this GPUI-clone reset fixture.
-            (scripts / 'gpui-pre-windows-setup.py').write_text(
-                'from pathlib import Path\nimport json, sys\n'
-                'with Path(__file__).with_name("atlas-calls.jsonl").open("a") as log:\n'
-                '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n')
-            # Linux data drops have independent checksum-pinned extraction too.
-            (scripts / 'gpui-pre-linux-setup.py').write_text('pass\n')
-            # The pinned macOS first-window crates (#2825) are likewise independent.
-            (scripts / 'gpui-pre-apple-setup.py').write_text('pass\n')
-            # Core glyph-value copying has its own pinned extraction too. This
-            # fixture exercises clone reset, so only record setup/verify calls.
-            (scripts / 'gpui-pre-setup.py').write_text(
+            (scripts / 'gpui-0.3.0-setup.py').write_text(
                 'from pathlib import Path\nimport json, sys\n'
                 'with Path(__file__).with_name("core-calls.jsonl").open("a") as log:\n'
                 '    log.write(json.dumps(sys.argv[1:]) + "\\n")\n')
@@ -292,9 +282,6 @@ exec cat
             subprocess.run(['bash', str(setup)], check=True, capture_output=True)
             self.assertEqual(
                 [json.loads(line) for line in (scripts / 'parser-calls.jsonl').read_text().splitlines()],
-                [[], ['--verify'], [], ['--verify'], []])
-            self.assertEqual(
-                [json.loads(line) for line in (scripts / 'atlas-calls.jsonl').read_text().splitlines()],
                 [[], ['--verify'], [], ['--verify'], []])
             self.assertEqual(
                 [json.loads(line) for line in (scripts / 'core-calls.jsonl').read_text().splitlines()],

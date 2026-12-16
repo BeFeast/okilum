@@ -537,7 +537,7 @@ fn cursor_date_uses_hit_span_and_preserves_explicit_years() {
 
 #[test]
 fn caret_date_reads_a_bounded_rope_window() {
-    use gpui_component::input::projection::SourceText;
+    use okilum_shell_editor::projection::SourceText;
     let now = time::macros::date!(2026 - 11 - 02);
     let far = "x".repeat(10 * MAX_DATE_BYTES);
     let source = format!("{far}\nПеревести часы 1 ноября 2027 года.\n{far}");

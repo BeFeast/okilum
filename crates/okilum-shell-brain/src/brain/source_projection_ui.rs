@@ -2,7 +2,8 @@
 use super::source_projection::CachedProvider;
 use super::*;
 use crate::source_presentation::navigation_inventory as nav;
-use gpui_component::input::projection::{
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::{
     ProjectionProvider, SourceMutation, SourceMutationReason, SourceSnapshot, SourceStamp,
 };
 use std::{
@@ -189,9 +190,6 @@ impl BrainView {
         self.source_projection.queued = None;
         let Some(((binding, input), request)) = captured.zip(request) else {
             self.source_projection.accepted = None;
-            if let Some(editor) = self.source.managed().cloned() {
-                editor.update(cx, |state, cx| state.set_projection_provider(None, cx));
-            }
             return;
         };
         // Ordinary valid edits KEEP the selected legacy provider while it remaps.
@@ -226,7 +224,7 @@ impl BrainView {
             self.schedule_source_projection(window, cx);
             return;
         }
-        let Some(editor) = self.source.managed().cloned() else {
+        let Some(_editor) = self.source.managed().cloned() else {
             return;
         };
         let flight = Rc::new(Flight {
@@ -314,14 +312,7 @@ impl BrainView {
                                         );
                                     if admitted.is_some() {
                                         let provider = Arc::new(provider);
-                                        this.source_projection.accepted =
-                                            Some((current, provider.clone()));
-                                        if this.source_projection.live && !this.source_find.active()
-                                        {
-                                            editor.update(cx, |state, cx| {
-                                                state.set_projection_provider(Some(provider), cx)
-                                            });
-                                        }
+                                        this.source_projection.accepted = Some((current, provider));
                                     }
                                 }
                                 _ => this.invalidate_source_navigation_inventory(),
@@ -369,7 +360,7 @@ impl BrainView {
         cx.notify();
     }
     pub(super) fn apply_source_projection(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.source.managed().cloned() else {
+        let Some(_editor) = self.source.managed().cloned() else {
             return;
         };
         let provider = if self.source_projection.live && !self.source_find.active() {
@@ -386,7 +377,7 @@ impl BrainView {
         } else {
             None
         };
-        editor.update(cx, |state, cx| state.set_projection_provider(provider, cx));
+        let _ = (_editor, provider);
     }
 }
 
@@ -518,7 +509,7 @@ mod tests {
             );
             let expected = CachedProvider::classify(SourceSnapshot {
                 stamp: v.source.stamp(cx).unwrap(),
-                text: gpui_component::input::projection::SourceText::from(latest),
+                text: okilum_shell_editor::projection::SourceText::from(latest),
             });
             assert_eq!(v.current_source_links(cx).unwrap(), expected.note_links());
             let reports = &v.source_projection.worker_reports;
@@ -665,10 +656,10 @@ mod tests {
     }
 
     fn same_projection(
-        actual: &dyn gpui_component::input::projection::SourceProjection,
-        expected: &dyn gpui_component::input::projection::SourceProjection,
+        actual: &dyn okilum_shell_editor::projection::SourceProjection,
+        expected: &dyn okilum_shell_editor::projection::SourceProjection,
     ) {
-        use gpui_component::input::projection::{ConcealBias, ProjectedByte, SourceByte};
+        use okilum_shell_editor::projection::{ConcealBias, ProjectedByte, SourceByte};
         assert_eq!(actual.text(), expected.text());
         assert_eq!(actual.styles(), expected.styles());
         assert_eq!(actual.line_scales(), expected.line_scales());
@@ -705,9 +696,7 @@ mod tests {
     fn actual_unpainted_inputs_keep_legacy_projection_metadata_and_current_bytes(
         cx: &mut TestAppContext,
     ) {
-        use gpui_component::input::projection::{
-            ActiveSource, ProjectionProvider as _, SourceByte,
-        };
+        use okilum_shell_editor::projection::{ActiveSource, ProjectionProvider as _, SourceByte};
         let (workspace, _dir, view, visual) = fixture(cx);
         let original = "# Heading\n\n| a | b |\n| - | - |\n| c | d |\n\n> Quote\n\n**tail** [link](target.md)\n";
         view.update_in(visual, |v, window, cx| {
@@ -735,7 +724,7 @@ mod tests {
                 );
                 let source = SourceSnapshot {
                     stamp: v.source.stamp(cx).unwrap(),
-                    text: gpui_component::input::projection::SourceText::from(value.clone()),
+                    text: okilum_shell_editor::projection::SourceText::from(value.clone()),
                 };
                 let active = ActiveSource {
                     anchor: SourceByte(value.len()),

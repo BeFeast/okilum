@@ -6,8 +6,8 @@
 //! click lands where the node went through the edits made since.
 use super::*;
 use crate::reader_code_file::document::JsonError;
-use gpui_component::input::projection::SourceSnapshot;
-use gpui_component::input::projection::{SourceMutation, SourceStamp};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::{SourceSnapshot, SourceStamp};
 use std::time::Instant;
 
 /// The edit buffer's tree is built once typing pauses this long.
@@ -86,7 +86,7 @@ impl View {
             }),
             // Every text revision, Reload's `set_value` included (it emits
             // no Change).
-            None => cx.subscribe(&input, |this, _, _: &SourceMutation, cx| {
+            None => cx.observe(&input, |this, _, cx| {
                 this.schedule_edit_parse(true, cx);
             }),
         };

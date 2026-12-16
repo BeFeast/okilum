@@ -337,7 +337,7 @@ impl Reader {
     fn undo_external_write(
         &mut self,
         id: u64,
-        stamp: gpui_component::input::projection::SourceStamp,
+        stamp: okilum_shell_editor::projection::SourceStamp,
         range: Range<usize>,
         previous: &str,
         window: &mut Window,

@@ -83,8 +83,7 @@ fn open_snooze(reader: &TasksReader, visual: &mut VisualTestContext) -> Entity<C
 fn choose(calendar: &Entity<CalendarState>, date: time::Date, visual: &mut VisualTestContext) {
     // The same activation API invoked by the calendar's wired day item emits
     // the real Selected event to its retained production menu subscription.
-    let date = chrono::NaiveDate::from_ymd_opt(date.year(), date.month() as u32, date.day() as u32)
-        .unwrap();
+    let date = jiff::civil::date(date.year() as i16, date.month() as i8, date.day() as i8);
     calendar.update(visual, |calendar, cx| {
         assert!(calendar.activate_date(date, cx))
     });

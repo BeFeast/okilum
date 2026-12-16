@@ -5,7 +5,9 @@ use crate::actions::{
 use gpui::{KeybindingKeystroke, Keystroke, Modifiers};
 
 fn binding(keys: &str) -> KeybindingKeystroke {
-    KeybindingKeystroke::from_keystroke(Keystroke::parse(keys).unwrap())
+    KeybindingKeystroke::from_keystroke(
+        Keystroke::parse_with_os(keys, okilum_shell_editor::editor_ext::host_os()).unwrap(),
+    )
 }
 
 /// #916: macOS keeps shift for letters, so ⌘⇧E arrives as cmd-shift-e

@@ -102,7 +102,7 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
         chrome.read_with(visual, |chrome, _| chrome.render_calls.set(0));
         reader.set_header_render_calls(visual, 0);
         feed.read_with(visual, |feed, _| feed.row_calls.set(0));
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: history.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
             ..Default::default()

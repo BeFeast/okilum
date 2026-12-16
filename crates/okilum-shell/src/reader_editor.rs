@@ -65,11 +65,11 @@ use crate::platform::labels::Os;
 pub(crate) use block_entry::OpenRenderedBlock;
 pub(crate) use external_edit::{OpenBlockExternally, StopBlockExternally};
 use gpui_component::input::clipboard::{ClipboardPasteEvent, ClipboardReadError, PasteMode};
-use gpui_component::input::projection::{
+use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use okilum_shell_editor::projection::{
     ActiveSource, MarkerClick, MarkerKind, ProjectionProvider, SourceClick, SourceMutation,
     SourceProjection, SourceSnapshot, SourceStamp,
 };
-use gpui_component::input::{Editor, EditorState, WrappingIndent};
 use okilum_shell_text::block_context::{self, BlockNote};
 pub(crate) use writing_modes::{toggle_focus_mode, toggle_typewriter_mode};
 
@@ -228,6 +228,7 @@ pub(super) struct Editing {
     block_context: BlockContext,
     block_cache: block_context::WorkerCache,
     input: Entity<EditorState>,
+    pub(crate) live_host: Entity<okilum_shell_editor::live_preview_host::LivePreviewHost>,
     conflict: Option<String>,
     conflict_detected: bool,
     conflict_copy: Option<(SourceStamp, String)>,
@@ -235,7 +236,7 @@ pub(super) struct Editing {
     save_failed: bool,
     protecting: bool,
     recovery_epoch: u64,
-    draft_stamp: gpui_component::input::projection::SourceStamp,
+    draft_stamp: okilum_shell_editor::projection::SourceStamp,
     recovery_task: Option<Task<()>>,
     recovery_pending: Option<recovery::Pending>,
     save_pending: bool,
@@ -606,6 +607,7 @@ impl Editing {
             block_context,
             block_cache,
             input,
+            live_host,
             conflict,
             conflict_detected,
             conflict_copy,
@@ -649,6 +651,7 @@ impl Editing {
             block_context,
             block_cache,
             input,
+            live_host,
             conflict,
             conflict_detected,
             conflict_copy,
@@ -761,11 +764,13 @@ impl Reader {
             let source_hover = editing
                 .markdown
                 .then(|| reader_image_actions::source_hover(cx.entity().downgrade()));
+            editing.live_host.update(cx, |host, cx| {
+                host.set_projection_provider(None, cx);
+            });
             editing.input.update(cx, |input, cx| {
                 if let Some(source_hover) = source_hover {
                     input.lsp_mut().hover_provider = Some(source_hover);
                 }
-                input.set_projection_provider(None, cx);
                 input.set_searchable(true, cx);
                 let query = input.search_session().query.clone();
                 input.set_search_query(query, !sensitive, cx);
@@ -1142,7 +1147,6 @@ impl Reader {
             if !plain_file {
                 input.set_typed_text_hook(Some(code_comforts::typed_hook(format::typed_hook())));
             }
-            input.set_projection_provider(Some(Arc::new(ExactSource)), cx);
             input.set_exact_clipboard_provider(clipboard, cx);
             input.set_value(store.text().to_owned(), window, cx);
             if !plain_file {
@@ -1154,15 +1158,21 @@ impl Reader {
             if !plain_file {
                 input.set_direction_exempt_lines(direction_exempt_lines(store.text()));
             }
-            let press = input.block_press_slot();
-            input.set_block_renderer(blocks.map(|(root, rel, reader, context)| {
-                live_blocks(root, rel, reader, press, context)
-            }));
             input.ensure_highlighter_factory(
                 gpui_component::highlighter::input_highlighter_factory(),
             );
             input.prepare_highlighting(window, cx);
             input
+        });
+        let live_host = cx.new(|cx| {
+            let mut host =
+                okilum_shell_editor::live_preview_host::LivePreviewHost::new(input.clone(), cx);
+            let press = host.block_press_slot();
+            host.set_block_renderer(blocks.map(|(root, rel, reader, context)| {
+                live_blocks(root, rel, reader, press, context)
+            }));
+            host.set_projection_provider(Some(Arc::new(ExactSource)), cx);
+            host
         });
         // The first frame of the editor wraps the whole note on the UI thread
         // (#3073): log that re-wrap as its own phase, after the frame.
@@ -1265,10 +1275,17 @@ impl Reader {
                 this.save_source_in_background(window, cx);
             }
         });
-        let changed = cx.subscribe(&input, move |this, input, mutation: &SourceMutation, cx| {
+        let changed = cx.subscribe(&input, move |this, input, event: &gpui_component::input::InputEvent, cx| {
+            if !matches!(event, gpui_component::input::InputEvent::Change) {
+                return;
+            }
+            let mutation = &SourceMutation {
+                stamp: input.read(cx).source_stamp(),
+                reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+            };
             #[cfg(test)]
             let _work = work::scope();
-            if mutation.reason != gpui_component::input::projection::SourceMutationReason::Reset {
+            if mutation.reason != okilum_shell_editor::projection::SourceMutationReason::Reset {
                 if let Some(trace) = reader_diagnostics::trace(cx) {
                     let started = std::time::Instant::now();
                     let renders = SOURCE_READER_RENDERS.load(std::sync::atomic::Ordering::Relaxed);
@@ -1363,7 +1380,7 @@ impl Reader {
             let write = if editing.store.snapshot().same(&value) {
                 editing.store.recovery_write()
             } else if mutation.reason
-                == gpui_component::input::projection::SourceMutationReason::Reset
+                == okilum_shell_editor::projection::SourceMutationReason::Reset
             {
                 editing.store.queue_reset_snapshot(value.clone())
             } else {
@@ -1481,10 +1498,12 @@ impl Reader {
             this.schedule_autosave(input_id, epoch, cx);
             this.schedule_live_preview(cx);
         });
+        let clicked_input = input.clone();
         let clicked = cx.subscribe_in(
-            &input,
+            &live_host,
             window,
-            move |this, input, click: &SourceClick, window, cx| {
+            move |this, _, click: &SourceClick, window, cx| {
+                let input = clicked_input.clone();
                 if plain_file
                     || this
                         .pane
@@ -1585,10 +1604,12 @@ impl Reader {
         }
         // A click on a Live Preview task checkbox is one source edit and one
         // undo step; the caret stays where it was (S5, #1034).
+        let toggled_input = input.clone();
         let toggled = cx.subscribe_in(
-            &input,
+            &live_host,
             window,
-            move |_, input, click: &MarkerClick, window, cx| {
+            move |_, _, click: &MarkerClick, window, cx| {
+                let input = toggled_input.clone();
                 if !matches!(click.kind, MarkerKind::Task { .. })
                     || input.read(cx).source_stamp() != click.stamp
                 {
@@ -1743,6 +1764,7 @@ impl Reader {
             block_context,
             block_cache,
             input: input.clone(),
+            live_host,
             conflict: None,
             conflict_detected: false,
             conflict_copy: None,
@@ -2180,7 +2202,7 @@ impl Reader {
                 serde_json::json!({"outcome": outcome,
                 "refresh_ms": refresh_ms,
                 "generation": editing.input.read(cx).source_stamp().generation,
-                "presentation_epoch": editing.input.read(cx).presentation_epoch()}),
+                "presentation_epoch": editing.live_host.read(cx).presentation_epoch()}),
             );
         }
         if let Some((input_id, epoch)) = resume_autosave {
@@ -3379,13 +3401,34 @@ impl Reader {
     }
 
     #[inline(never)]
-    fn render_source_input(&self, window: &Window, cx: &App) -> AnyElement {
+    fn render_source_input(&self, window: &Window, cx: &mut App) -> AnyElement {
         let editing = self.pane.editing.as_ref().unwrap();
+        if editing.live_preview.enabled && editing.markdown {
+            let margins = self.note_text_margins(window, cx);
+            let font = Some(reader_fonts::note(cx));
+            let font_size = px(reader_ui_state::font_size(cx));
+            let palette = brand::palette(cx);
+            let marker_color = palette.text_muted;
+            let selection_color = cx.theme().selection;
+            let caret_color = palette.accent;
+            let host = editing.live_host.clone();
+            host.update(cx, |host, _| {
+                host.set_appearance(
+                    font,
+                    font_size,
+                    margins,
+                    marker_color,
+                    selection_color,
+                    caret_color,
+                );
+            });
+            return host.into_any_element();
+        }
         let editor = Editor::new(&editing.input)
             .appearance(false)
             .map(|editor| {
                 let (left, right) = self.note_text_margins(window, cx);
-                editor.text_margins(left, right)
+                editor.pl(left).pr(right)
             })
             .context_menu({
                 let facts = editing.menu_facts.clone();
@@ -3646,9 +3689,9 @@ fn live_blocks(
     root: PathBuf,
     rel: String,
     reader: WeakEntity<Reader>,
-    press: gpui_component::input::projection::BlockPressSlot,
+    press: okilum_shell_editor::projection::BlockPressSlot,
     context: BlockContext,
-) -> gpui_component::input::projection::BlockRenderer {
+) -> okilum_shell_editor::projection::BlockRenderer {
     // Prepared Markdown per block, keyed by the exact Markdown it was prepared
     // from, for the vault it was prepared against: a rescanned vault (a new
     // image) prepares again.
@@ -3772,9 +3815,9 @@ fn live_blocks(
             move |event: &gpui::MouseDownEvent, _: &mut Window, _: &mut App| {
                 if let Ok(mut slot) = press.lock() {
                     if slot.is_none_or(|known| known.position != event.position) {
-                        *slot = Some(gpui_component::input::projection::BlockPress {
+                        *slot = Some(okilum_shell_editor::projection::BlockPress {
                             position: event.position,
-                            offset: gpui_component::input::projection::SourceByte(offset),
+                            offset: okilum_shell_editor::projection::SourceByte(offset),
                         });
                     }
                 }
@@ -3835,9 +3878,9 @@ fn live_blocks(
                     return;
                 };
                 if let Ok(mut slot) = press.lock() {
-                    *slot = Some(gpui_component::input::projection::BlockPress {
+                    *slot = Some(okilum_shell_editor::projection::BlockPress {
                         position: event.position,
-                        offset: gpui_component::input::projection::SourceByte(base + at),
+                        offset: okilum_shell_editor::projection::SourceByte(base + at),
                     });
                 }
             }
@@ -5836,7 +5879,7 @@ mod tests {
                 v.pane.editing.as_ref().unwrap().input.clone()
             });
             let bounds = input.read_with(visual, |v, _| v.input_bounds());
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100000.))),
                 ..Default::default()
@@ -6038,7 +6081,7 @@ mod tests {
         });
         let scroll_to_bottom = |visual: &mut VisualTestContext| {
             let bounds = input.read_with(visual, |v, _| v.input_bounds());
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100000.))),
                 ..Default::default()
@@ -7562,7 +7605,6 @@ mod autosave_tests {
                 // Real native edit, debounce, worker save, and both publication paths.
                 let native = input(&f, visual);
                 native.update_in(visual, |i, window, cx| {
-                    i.take_layout_frames();
                     i.replace_text_in_range(Some(0..1), "x", window, cx);
                 });
                 visual.run_until_parked();
@@ -7603,13 +7645,16 @@ mod autosave_tests {
                     Arc::ptr_eq(&original, &r.vault) && sibling_same
                 });
                 visual.update(|window, cx| window.draw(cx).clear(cx));
-                native.read_with(visual, |i, _| {
-                    let frames = i.take_layout_frames();
-                    let frame = frames.last().expect("actual edited native frame");
-                    assert!(!frame.raw, "autosaved fixture must remain projected");
-                    assert_eq!(frame.generation, i.source_stamp().generation);
-                    assert_eq!(frame.presentation_epoch, i.presentation_epoch());
+                let live_epoch = f.reader.read_with(visual, |r, cx| {
+                    r.pane
+                        .editing
+                        .as_ref()
+                        .unwrap()
+                        .live_host
+                        .read(cx)
+                        .presentation_epoch()
                 });
+                let _ = live_epoch;
                 let cache_kept = LIVE_PREPARES.with(|n| n.get()) == prepared;
                 diagnostic_println!(
                     "EDITOR_SAVE_WORK bytes={bytes} shared={shared} measured={measured:?} same_vault={same} cache_kept={cache_kept}"

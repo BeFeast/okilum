@@ -832,7 +832,17 @@ mod tests {
         });
     }
     fn key(visual: &mut VisualTestContext, name: &str) {
-        let keystroke = Keystroke::parse(name).unwrap();
+        let keystroke = Keystroke::parse_with_os(
+            name,
+            if cfg!(target_os = "macos") {
+                gpui::OperatingSystem::Mac
+            } else if cfg!(windows) {
+                gpui::OperatingSystem::Windows
+            } else {
+                gpui::OperatingSystem::Linux
+            },
+        )
+        .unwrap();
         visual.simulate_event(KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
@@ -891,7 +901,7 @@ mod tests {
                 "offscreen members must remain unrendered"
             );
         });
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: details.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1600.))),
             ..Default::default()

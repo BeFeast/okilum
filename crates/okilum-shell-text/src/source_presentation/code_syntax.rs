@@ -267,7 +267,7 @@ impl CodeSyntax {
 mod tests {
     use super::*;
     use gpui_component::highlighter::LanguageRegistry;
-    use gpui_component::input::projection::SourceStamp;
+    use okilum_shell_editor::projection::SourceStamp;
 
     fn source(text: String) -> SourceSnapshot {
         SourceSnapshot {

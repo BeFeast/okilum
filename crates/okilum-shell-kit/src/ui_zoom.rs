@@ -1,6 +1,6 @@
 //! Whole-UI zoom on top of OS DPI, independent of document text zoom (#2848).
 use crate::{reader_ui_state, ui_zoom_diagnostics};
-use gpui::{canvas, DispatchPhase, ScrollDelta, ScrollWheelEvent, *};
+use gpui::{canvas, DispatchPhase, ScrollDelta, ScrollEvent, *};
 use gpui_component::Root;
 use std::rc::Rc;
 
@@ -63,21 +63,22 @@ pub fn init(sink: ui_zoom_diagnostics::ScaleEvent, cx: &mut App) {
     cx.bind_keys([
         // Linux (xkb) reports Ctrl+Shift+= as `ctrl-+`: Shift is dropped for
         // symbol keys, so the shifted forms below never match there (#3229).
-        KeyBinding::new("secondary-+", ZoomIn, None),
-        KeyBinding::new("secondary-_", ZoomOut, None),
-        KeyBinding::new("secondary-)", Reset, None),
+        gpui::key_binding("secondary-+", ZoomIn, None),
+        gpui::key_binding("secondary-_", ZoomOut, None),
+        gpui::key_binding("secondary-)", Reset, None),
         // The last binding per action is what menus show.
-        KeyBinding::new("secondary-shift-+", ZoomIn, None),
-        KeyBinding::new("secondary-shift-=", ZoomIn, None),
-        KeyBinding::new("secondary-shift-_", ZoomOut, None),
-        KeyBinding::new("secondary-shift--", ZoomOut, None),
-        KeyBinding::new("secondary-shift-)", Reset, None),
-        KeyBinding::new("secondary-shift-0", Reset, None),
+        gpui::key_binding("secondary-shift-+", ZoomIn, None),
+        gpui::key_binding("secondary-shift-=", ZoomIn, None),
+        gpui::key_binding("secondary-shift-_", ZoomOut, None),
+        gpui::key_binding("secondary-shift--", ZoomOut, None),
+        gpui::key_binding("secondary-shift-)", Reset, None),
+        gpui::key_binding("secondary-shift-0", Reset, None),
     ]);
     cx.on_action(|_: &ZoomIn, cx| change(1., cx));
     cx.on_action(|_: &ZoomOut, cx| change(-1., cx));
     cx.on_action(|_: &Reset, cx| reader_ui_state::set_ui_zoom(1., cx));
-    cx.observe_new::<Root>(|root, window, cx| {
+    gpui_base::Root::register_plugin(cx, |_, _| ZoomLayer::default());
+    cx.observe_new::<Root>(|_, window, cx| {
         if let Some(window) = window {
             window.set_ui_scale(reader_ui_state::ui_zoom(cx));
             // #3244: record the restored scale, the first drawn frame (after
@@ -87,7 +88,6 @@ pub fn init(sink: ui_zoom_diagnostics::ScaleEvent, cx: &mut App) {
             window.on_next_frame(|window, cx| scale_changed("first_frame", window, cx));
             cx.observe_window_bounds(window, |_, window, cx| scale_changed("bounds", window, cx))
                 .detach();
-            root.add_overlay(cx.new(|_| ZoomLayer::default()));
             cx.notify();
         }
     })
@@ -109,13 +109,14 @@ fn change(direction: f32, cx: &mut App) {
 struct ZoomLayer {
     wheel: Rc<std::cell::Cell<f32>>,
 }
+impl gpui_base::RootPlugin for ZoomLayer {}
 impl Render for ZoomLayer {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let pending = self.wheel.clone();
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
@@ -281,7 +282,9 @@ mod tests {
                 keymap
                     .bindings()
                     .rfind(|binding| binding.action().partial_eq(action))
-                    .map(|binding| binding.keystrokes()[0].unparse())
+                    .map(|binding| {
+                        binding.keystrokes()[0].unparse(okilum_shell_editor::editor_ext::host_os())
+                    })
             };
             let secondary = if cfg!(target_os = "macos") {
                 "cmd"
@@ -320,7 +323,7 @@ mod tests {
             reader_ui_state::set_ui_zoom(1.5, cx);
         });
         visual.run_until_parked();
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(px(100.), px(100.)),
             delta: ScrollDelta::Lines(point(0., 1.)),
             modifiers: Modifiers {
@@ -337,7 +340,7 @@ mod tests {
             assert_eq!(reader_ui_state::text_zoom(cx), 1.4);
             reader_ui_state::set_ui_zoom_step(10, cx);
         });
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(px(100.), px(100.)),
             delta: ScrollDelta::Lines(point(0., -1.)),
             modifiers: Modifiers {

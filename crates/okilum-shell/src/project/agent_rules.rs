@@ -99,7 +99,7 @@ mod tests {
             "positive control: last layer needs scrolling"
         );
         let header_top = visual.debug_bounds("project-chat-header").unwrap().top();
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: viewport.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
             ..Default::default()

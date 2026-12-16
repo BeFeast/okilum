@@ -21,8 +21,8 @@ pub(super) fn bind_keys(cx: &mut App) {
     {
         let context = Some(reader_actions::READER_CONTEXT);
         cx.bind_keys([
-            KeyBinding::new("cmd-alt-,", ShowVaultSettings, context),
-            KeyBinding::new("cmd-alt-u", ShowAllVaults, context),
+            gpui::key_binding("cmd-alt-,", ShowVaultSettings, context),
+            gpui::key_binding("cmd-alt-u", ShowAllVaults, context),
         ]);
     }
     vault_switcher::bind_keys(cx);
@@ -52,9 +52,11 @@ pub(super) fn open_local_working_copy(
     let existing = reader_open::reader_of(&root, cx)
         .and_then(|reader| reader.upgrade())
         .map(|reader| reader.read(cx).reader_window);
-    let handle = if let Some(handle) = existing {
+    if let Some(handle) = existing {
         handle.update(cx, |_, window, _| window.activate_window())?;
-        handle
+        if setup_sync {
+            handle.update(cx, |_, window, cx| reader_settings::show_sync(window, cx))?;
+        }
     } else {
         let opts = Opts {
             vault: Some(root),
@@ -62,10 +64,18 @@ pub(super) fn open_local_working_copy(
             session_directory,
             ..Default::default()
         };
-        reader_open::open_reader_window(opts, None, None, None, cx)?
-    };
-    if setup_sync {
-        handle.update(cx, |_, window, cx| reader_settings::show_sync(window, cx))?;
+        let task = reader_open::open_reader_window(opts, None, None, None, cx);
+        cx.spawn(async move |cx| {
+            if let Ok(handle) = task.await {
+                if setup_sync {
+                    cx.update(|cx| {
+                        let _ = handle
+                            .update(cx, |_, window, cx| reader_settings::show_sync(window, cx));
+                    });
+                }
+            }
+        })
+        .detach();
     }
     Ok(())
 }

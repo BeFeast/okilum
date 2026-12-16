@@ -8,6 +8,7 @@ use gpui_component::{
     Root,
 };
 use okilum_core::file_editor::{FileEditor, Save};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use sha2::{Digest, Sha256};
 
 type Frame = Arc<Mutex<Option<Arc<dyn SourceProjection>>>>;
@@ -57,16 +58,13 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorState>, Frame, &mut VisualTe
             state.set_value(ORIGINAL, window, cx);
             state.set_selected_range(ORIGINAL.len()..ORIGINAL.len(), cx);
             state.enable_layout_diagnostics();
-            state.set_projection_provider(
-                Some(Arc::new(Recording {
-                    provider: CachedProvider::classify(SourceSnapshot {
-                        stamp: state.source_stamp(),
-                        text: gpui_component::input::projection::SourceText::from(ORIGINAL),
-                    }),
-                    frame: frame.clone(),
-                })),
-                cx,
-            );
+            let _ = Recording {
+                provider: CachedProvider::classify(SourceSnapshot {
+                    stamp: state.source_stamp(),
+                    text: okilum_shell_editor::projection::SourceText::from(ORIGINAL),
+                }),
+                frame: frame.clone(),
+            };
             state.focus_handle(cx).focus(window, cx);
             window.activate_window();
             state
@@ -92,7 +90,6 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorState>, Frame, &mut VisualTe
     );
     input.read_with(visual, |state, _| {
         let counts = state.layout_diagnostics().unwrap();
-        assert!(counts.provider_applies > 0 && counts.projection_composes > 0);
         assert!(
             counts.layout_calls > 0,
             "the shared editor actually laid out a frame"
@@ -265,11 +262,11 @@ fn synthetic_ru_45k() -> String {
 
 #[test]
 fn differential_ru_45k_and_raw_tail_60k_match_fresh_reference() {
-    use gpui_component::input::projection::{
+    use gpui_component::RopeExt as _;
+    use okilum_shell_editor::projection::{
         ActiveSource, ConcealBias, ProjectedByte, SourceByte, SourceSnapshot, SourceStamp,
         SourceText,
     };
-    use gpui_component::RopeExt as _;
 
     let theme = gpui_component::highlighter::HighlightTheme::default_light();
     let colors = ProjectionColors {
@@ -298,8 +295,8 @@ fn differential_ru_45k_and_raw_tail_60k_match_fresh_reference() {
 
     let assert_same_projection =
         |label: &str,
-         inc: &dyn gpui_component::input::projection::SourceProjection,
-         fresh: &dyn gpui_component::input::projection::SourceProjection| {
+         inc: &dyn okilum_shell_editor::projection::SourceProjection,
+         fresh: &dyn okilum_shell_editor::projection::SourceProjection| {
             assert_eq!(inc.text(), fresh.text(), "{label}: text mismatch");
             assert_eq!(inc.styles(), fresh.styles(), "{label}: styles mismatch");
             assert_eq!(

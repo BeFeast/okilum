@@ -1,10 +1,9 @@
 //! Literal Find over the current managed buffer; no source writes or search index.
 use super::*;
 use gpui_base::input::SearchMatcher;
-use gpui_component::input::{
-    projection::{SourceMutation, SourceMutationReason, SourceStamp},
-    Rope, TextDecoration, TextDecorationCollection,
-};
+use gpui_component::input::{Rope, TextDecoration, TextDecorationCollection};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::{SourceMutation, SourceMutationReason, SourceStamp};
 use std::ops::Range;
 
 const MAX_QUERY_BYTES: usize = 2048;

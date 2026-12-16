@@ -1,16 +1,19 @@
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index b8b2e75b..6daba507 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -8,7 +8,7 @@
-     AnyElement, App, DefiniteLength, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
-     Image, ImageFormat, InteractiveElement as _, IntoElement, Length, ObjectFit, Overflow,
-     ParentElement, Pixels, ScrollHandle, SharedString, SharedUri, StatefulInteractiveElement,
--    StyleRefinement, Styled, StyledImage as _, WhiteSpace, Window, div, img,
-+    StyleRefinement, Styled, StyledImage as _, WhiteSpace, Window, canvas, div, img,
-     prelude::FluentBuilder as _, px, relative, rems,
+@@ -11,8 +11,8 @@ use gpui::{
+     InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit, Overflow,
+     ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
+     StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextAlign,
+-    TextStyleRefinement, WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative,
+-    rems,
++    TextStyleRefinement, WhiteSpace, Window, canvas, div, img, prelude::FluentBuilder as _, px,
++    relative, rems,
  };
  use markdown::mdast;
-@@ -995,6 +995,9 @@
+ 
+@@ -2430,6 +2430,9 @@ pub struct TableData {
      /// own identified element, so plain ids like `"copy"` are already scoped
      /// per table.
      pub span: Option<Range<usize>>,
@@ -20,123 +23,218 @@ diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
  }
  
  impl Table {
-@@ -1060,6 +1063,7 @@
+@@ -2527,6 +2530,7 @@ impl Table {
              rows: self.children.iter().skip(1).map(row_text).collect(),
              markdown: self.to_markdown(),
              span: self.span.map(|span| span.start..span.end),
 +            overflows: false,
          }
      }
- }
-@@ -2402,6 +2406,46 @@
-                 // gesture is locked to its starting axis and a horizontal swipe
-                 // is consumed before an ancestor scroller (`gpui::list` under
-                 // `TextView::scrollable`) can take its vertical component.
-+                {
-+                    // An overflowing table is never clipped silently: the
-+                    // side that has more content fades, and the actions row
-+                    // is revealed on hover. Overflow is known after layout;
-+                    // a changed state re-renders once.
-+                    let max_x = scroll_handle.max_offset().x;
-+                    let scrolled = -scroll_handle.offset().x;
-+                    let overflows = max_x > px(0.5);
-+                    let more_left = overflows && scrolled > px(0.5);
-+                    let more_right = overflows && scrolled < max_x - px(0.5);
-+                    let probe = scroll_handle.clone();
-+                    // Rows of a list are cached; notify the owning view so
-+                    // this table renders again with the measured overflow.
-+                    let owner = window.current_view();
-+                    let surface = cx.theme().tokens.colors.surface;
-+                    // Stepped rather than a gradient: it renders the same on
-+                    // every backend and needs no colour-space interpolation.
-+                    let fade = |left: bool| {
-+                        const STEPS: usize = 7;
+ 
+@@ -4706,18 +4710,98 @@ impl BlockNode {
+             // gesture is locked to its starting axis and a horizontal swipe
+             // is consumed before an ancestor scroller (`gpui::list` under
+             // `TextView::scrollable`) can take its vertical component.
+-            horizontal_scroll_area(
+-                block_element_id("table", table.span, options.ix),
+-                &scroll_handle,
+-                &frame,
+-                // Row track sized to `max(viewport, column floors)`:
+-                // `min_w_full` fills the frame while the columns can still
+-                // shrink-to-fit (their text wrapping), the definite
+-                // `w(min_total_w)` keeps the floors once they are reached,
+-                // letting the track exceed the viewport and scroll.
+-                div().min_w_full().w(px(min_total_w)).children(rows),
+-            )
+-            .into_any_element()
++            // An overflowing table is never clipped silently: the side that has
++            // more content fades, and the actions row is revealed on hover.
++            // Overflow is known after layout; a changed state re-renders once.
++            let max_x = scroll_handle.max_offset().x;
++            let scrolled = -scroll_handle.offset().x;
++            let overflows = max_x > px(0.5);
++            let more_left = overflows && scrolled > px(0.5);
++            let more_right = overflows && scrolled < max_x - px(0.5);
++            let probe = scroll_handle.clone();
++            // Rows of a list are cached; notify the owning view so this table
++            // renders again with the measured overflow.
++            let owner = window.current_view();
++            let surface = style
++                .table_background()
++                .unwrap_or(cx.theme().tokens.colors.surface);
++            // Stepped rather than a gradient: it renders the same on every
++            // backend and needs no colour-space interpolation.
++            let fade = |left: bool| {
++                const STEPS: usize = 7;
++                div()
++                    .absolute()
++                    .top(px(1.))
++                    .bottom(px(1.))
++                    .w(px(28.))
++                    .flex()
++                    .when(left, |d| d.left(px(1.)).flex_row_reverse())
++                    .when(!left, |d| d.right(px(1.)))
++                    .children((0..STEPS).map(|step| {
 +                        div()
-+                            .absolute()
-+                            .top(px(1.))
-+                            .bottom(px(1.))
-+                            .w(px(28.))
-+                            .flex()
-+                            .when(left, |d| d.left(px(1.)).flex_row_reverse())
-+                            .when(!left, |d| d.right(px(1.)))
-+                            .children((0..STEPS).map(|step| {
-+                                div()
-+                                    .flex_1()
-+                                    .h_full()
-+                                    .bg(surface.opacity((step + 1) as f32 / (STEPS + 1) as f32))
-+                            }))
-+                    };
-+                    let group = SharedString::from(format!("table-frame-{}", options.ix));
-+                    let mut data = table.table_data();
-+                    data.overflows = overflows;
-+                    let frame = div()
-+                        .relative()
-+                        .child(
-                 horizontal_scroll_area(
-                     ("table", options.ix),
-                     &scroll_handle,
-@@ -2417,20 +2461,51 @@
-                     // letting the track exceed the viewport and scroll.
-                     div().min_w_full().w(px(min_total_w)).children(rows),
-                 ),
-+                        )
-+                        .when(more_left, |d| d.child(fade(true)))
-+                        .when(more_right, |d| d.child(fade(false)))
-+                        .child(
-+                            canvas(
-+                                |_, _, _| (),
-+                                move |_, _, window, _| {
-+                                    let max_x = probe.max_offset().x;
-+                                    let scrolled = -probe.offset().x;
-+                                    let over = max_x > px(0.5);
-+                                    let now = (
-+                                        over,
-+                                        over && scrolled > px(0.5),
-+                                        over && scrolled < max_x - px(0.5),
-+                                    );
-+                                    // Paint cannot invalidate itself; ask
-+                                    // for the frame after this one.
-+                                    if now != (overflows, more_left, more_right) {
-+                                        window.on_next_frame(move |window, cx| {
-+                                            cx.notify(owner);
-+                                            window.refresh();
-+                                        });
-+                                    }
-+                                },
-+                            )
-+                            .absolute()
-+                            .size_0(),
-+                        );
-+                    // The fades cover only the table frame, never the
-+                    // actions row below it.
++                            .flex_1()
++                            .h_full()
++                            .bg(surface.opacity((step + 1) as f32 / (STEPS + 1) as f32))
++                    }))
++            };
++            let group = SharedString::from(format!("table-frame-{}", options.ix));
++            let mut data = (*table.cached_table_data()).clone();
++            data.overflows = overflows;
++            let frame_div = div()
++                .relative()
++                .child(horizontal_scroll_area(
++                    block_element_id("table", table.span, options.ix),
++                    &scroll_handle,
++                    &frame,
++                    // Row track sized to `max(viewport, column floors)`:
++                    // `min_w_full` fills the frame while the columns can still
++                    // shrink-to-fit (their text wrapping), the definite
++                    // `w(min_total_w)` keeps the floors once they are reached,
++                    // letting the track exceed the viewport and scroll.
++                    div().min_w_full().w(px(min_total_w)).children(rows),
++                ))
++                .when(more_left, |d| d.child(fade(true)))
++                .when(more_right, |d| d.child(fade(false)))
++                .child(
++                    canvas(
++                        |_, _, _| (),
++                        move |_, _, window, _| {
++                            let max_x = probe.max_offset().x;
++                            let scrolled = -probe.offset().x;
++                            let over = max_x > px(0.5);
++                            let now = (
++                                over,
++                                over && scrolled > px(0.5),
++                                over && scrolled < max_x - px(0.5),
++                            );
++                            // Paint cannot invalidate itself; ask for the frame
++                            // after this one.
++                            if now != (overflows, more_left, more_right) {
++                                window.on_next_frame(move |window, cx| {
++                                    cx.notify(owner);
++                                    window.refresh();
++                                });
++                            }
++                        },
++                    )
++                    .absolute()
++                    .size_0(),
++                );
++            // The fades cover only the table frame, never the actions row below it.
++            div()
++                .group(group.clone())
++                .child(frame_div)
++                .children(node_cx.table_actions.clone().map(|f| {
++                    // Same place as before (below the table), shown while the
++                    // table or the row itself is hovered.
 +                    div()
-+                        .group(group.clone())
-+                        .child(frame)
-+                        .children(node_cx.table_actions.clone().map(|f| {
-+                            // Same place as before (below the table), shown
-+                            // while the table or the row itself is hovered.
-+                            div()
-+                                .id(("table-actions", options.ix))
-+                                .mt_1()
-+                                .opacity(0.)
-+                                .group_hover(group.clone(), |s| s.opacity(1.))
-+                                .child(f(&data, window, cx))
-+                        }))
-+                }
-             )
--            // Custom actions row (e.g. copy / download) rendered below the
--            // table. The hook's element spans full width; alignment is up to
--            // the caller (e.g. `h_flex().justify_end()`). The gap keeps hover
--            // backgrounds of the action buttons off the table border, and the
--            // id scopes the caller's element ids per table, so plain ids like
--            // `"copy"` don't collide across tables (same as code blocks).
++                        .id(block_element_id("table-actions", table.span, options.ix))
++                        .mt_1()
++                        .opacity(0.)
++                        .group_hover(group.clone(), |s| s.opacity(1.))
++                        .child(f(&data, window, cx))
++                }))
++                .into_any_element()
+         } else {
+             div()
+                 // Scopes the row ids to this table, as the scroll area's id
+@@ -4740,12 +4824,14 @@ impl BlockNode {
+             // backgrounds of the action buttons off the table border, and the
+             // id scopes the caller's element ids per table, so plain ids like
+             // `"copy"` don't collide across tables (same as code blocks).
 -            .children(node_cx.table_actions.clone().map(|f| {
--                div().id(("table-actions", options.ix)).mt_1().child(f(
--                    &table.table_data(),
--                    window,
--                    cx,
--                ))
+-                div()
+-                    .id(block_element_id("table-actions", table.span, options.ix))
+-                    .mt_1()
+-                    .child(f(&table.cached_table_data(), window, cx))
 -            }))
++            .when(!scroll, |this| {
++                this.children(node_cx.table_actions.clone().map(|f| {
++                    div()
++                        .id(block_element_id("table-actions", table.span, options.ix))
++                        .mt_1()
++                        .child(f(&table.cached_table_data(), window, cx))
++                }))
++            })
              .into_any_element()
      }
  
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index 3bfd60c6..6648d0f4 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -3139,9 +3139,70 @@ mod tests {
+                 "| Name | Age |\n| :-- | --: |\n| Alice | 30 |\n| Bob | 41 |"
+             );
+             assert_eq!(data.span, Some(0..52));
++            assert!(!data.overflows);
+         }
+     }
+ 
++    #[gpui::test]
++    fn table_overflow_reports_overflows_in_table_data(cx: &mut TestAppContext) {
++        use std::sync::{Arc, Mutex};
++
++        struct WideTableRoot {
++            captured: Arc<Mutex<Vec<TableData>>>,
++        }
++
++        impl Render for WideTableRoot {
++            fn render(
++                &mut self,
++                _window: &mut Window,
++                _cx: &mut Context<Self>,
++            ) -> impl IntoElement {
++                let captured = self.captured.clone();
++                let mut table_style = StyleRefinement::default();
++                table_style.overflow.x = Some(Overflow::Scroll);
++
++                div().w(px(220.)).child(
++                    TextView::markdown(
++                        "wide-table-overflow",
++                        "| Column One | Column Two | Column Three | Column Four |\n| --- | --- | --- | --- |\n| AlphaValue | BetaValue | GammaValue | DeltaValue |",
++                    )
++                    .style(TextViewStyle::default().with_table(table_style))
++                    .table_actions(move |table, _, _| {
++                        if let Ok(mut captured) = captured.lock() {
++                            captured.push(table.clone());
++                        }
++                        div().debug_selector(|| "table-action".into()).child("Copy")
++                    }),
++                )
++            }
++        }
++
++        cx.update(crate::init);
++        let captured = Arc::new(Mutex::new(Vec::new()));
++        let (_, cx) = cx.add_window_view({
++            let captured = captured.clone();
++            move |_, _| WideTableRoot { captured }
++        });
++        let cx: &mut VisualTestContext = cx;
++
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            let _ = window.draw(cx);
++        });
++        cx.run_until_parked();
++        cx.update(|window, cx| {
++            let _ = window.draw(cx);
++        });
++
++        let data = captured
++            .lock()
++            .expect("captured table data")
++            .last()
++            .cloned()
++            .expect("table actions hook should receive the table");
++        assert!(data.overflows, "wide scroll table should report overflow");
++    }
++
+     /// A task under each list marker, one of them nested.
+     const TASK_LIST: &str =
+         "- [ ] Open\n  - [x] Nested\n* [X] Star\n+ [ ] Plus\n1. [x] One\n2) [ ] Two\n";

@@ -109,7 +109,7 @@ pub(super) struct MenuFacts(
 );
 
 struct MenuSource {
-    source: gpui_component::input::projection::SourceSnapshot,
+    source: okilum_shell_editor::projection::SourceSnapshot,
     cursor: usize,
     reader: WeakEntity<Reader>,
     markdown: bool,
@@ -123,7 +123,7 @@ impl MenuFacts {
     }
 
     /// The caret and the text revision it is in, as last mirrored.
-    pub(super) fn caret(&self) -> Option<(gpui_component::input::projection::SourceStamp, usize)> {
+    pub(super) fn caret(&self) -> Option<(okilum_shell_editor::projection::SourceStamp, usize)> {
         self.2
             .borrow()
             .as_ref()

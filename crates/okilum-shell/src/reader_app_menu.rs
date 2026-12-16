@@ -14,7 +14,7 @@ pub(crate) fn install_without_menus(cx: &mut App) {
         // Defer until the dispatching Reader releases its entity borrow.
         cx.defer(request_quit);
     });
-    cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+    cx.bind_keys([gpui::key_binding("secondary-q", Quit, None)]);
 }
 
 fn request_quit(cx: &mut App) {

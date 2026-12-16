@@ -70,12 +70,6 @@ impl Trace {
         Self(child, kind)
     }
 }
-impl IntoElement for Trace {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 impl gpui::Element for Trace {
     type RequestLayoutState = ();
     type PrepaintState = ();
