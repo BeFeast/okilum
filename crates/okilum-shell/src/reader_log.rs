@@ -10,11 +10,6 @@ pub(crate) use okilum_shell_logs::reader_log::{
     ToggleLogQuery, ToggleMark,
 };
 
-// Five Logs Reader tests stay in the app's unit-test harness; the rest run
-// from tests/reader_log.rs.
-#[cfg(test)]
-mod tests;
-
 /// Entry points for the Reader log integration harness (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;

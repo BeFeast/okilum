@@ -7,6 +7,7 @@ use okilum_core::log::chips::{FilterChip, FilterMode, FilterValue};
 use okilum_core::log::correlation;
 use okilum_core::log::export::ExportFormat;
 use okilum_core::log::query::FieldRef;
+use okilum_core::log::saved_query::SavedQuery;
 use okilum_core::log::source_link::{self, Open};
 use okilum_core::log::tail::ResetReason;
 use okilum_core::log::{
@@ -3062,4 +3063,246 @@ fn a_late_result_never_replaces_the_latest_filter(cx: &mut TestAppContext) {
     visual.run_until_parked();
     assert_eq!(shown(&view, visual).len(), 40_000);
     assert_eq!(counter(&view, visual), None);
+}
+
+/// #1169 acceptance: a filter saved on one log (name, query, levels) is
+/// listed for every log and applies to another file; a name is required,
+/// Enter saves and Escape cancels, and a saved query this version cannot
+/// read is reported without changing the rows.
+#[gpui::test]
+fn a_saved_filter_applies_to_another_log(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let first = concat!(
+        r#"{"level":"info","msg":"boot","status":200}"#,
+        "\n",
+        r#"{"level":"warn","msg":"slow","status":200}"#,
+        "\n",
+        r#"{"level":"error","msg":"upstream","status":503}"#,
+        "\n",
+        r#"{"level":"error","msg":"bad gateway","status":502}"#,
+        "\n",
+    );
+    let second = concat!(
+        r#"{"level":"info","msg":"ok","status":500}"#,
+        "\n",
+        r#"{"level":"warn","msg":"slow","status":504}"#,
+        "\n",
+        r#"{"level":"error","msg":"missing","status":404}"#,
+        "\n",
+        r#"{"level":"error","msg":"down","status":500}"#,
+        "\n",
+        r#"{"level":"fatal","msg":"no status"}"#,
+        "\n",
+    );
+    let state = tempfile::tempdir().unwrap();
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
+    let query = "level>=warn and status>=500";
+    {
+        let (_directory, reader, visual) = open_log(first, cx);
+        let view = log_view(&reader, visual);
+        // Saved views is a header icon at the default desktop width;
+        // narrow headers expose the same live menu through overflow.
+        visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            measured_bounds(visual, "log-saved").is_some(),
+            "the Saved button"
+        );
+        view.update_in(visual, |view, window, cx| {
+            view.query_input
+                .update(cx, |input, cx| input.set_value(query, window, cx));
+            view.set_query(query.into(), cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(shown(&view, visual), [2, 3], "positive control");
+        // The level menu's choice is part of what is saved, too.
+        view.update(visual, |view, cx| {
+            view.update_filter(|filter| filter.level.min = Some(Level::Warn), cx)
+        });
+        visual.run_until_parked();
+        assert_eq!(shown(&view, visual), [2, 3]);
+
+        // A name is required; the row stays open and says why.
+        view.update_in(visual, |view, window, cx| view.begin_saving(window, cx));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("log-saving-name").is_some());
+        view.update_in(visual, |view, window, cx| view.commit_saving(window, cx));
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual.debug_bounds("log-saving-error").is_some());
+        assert!(visual.update(|_, cx| reader_ui_state::saved_log_filters(cx).is_empty()));
+
+        // Escape cancels.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| {
+            assert!(view.saving.is_none(), "cancelled")
+        });
+
+        // Enter saves under the typed name.
+        view.update_in(visual, |view, window, cx| {
+            view.begin_saving(window, cx);
+            let input = view.saving.as_ref().unwrap().input.clone();
+            input.update(cx, |input, cx| input.set_value("Server errors", window, cx));
+        });
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        view.read_with(visual, |view, _| assert!(view.saving.is_none(), "saved"));
+        let saved = visual.update(|_, cx| reader_ui_state::saved_log_filters(cx));
+        let saved = saved
+            .get("server errors")
+            .expect("saved under the typed name");
+        assert_eq!(saved.min_level, "warn");
+        assert_eq!(saved.name, "Server errors");
+        assert!(saved.file.is_some(), "new saved views retain their source");
+        // Older portable filters remain applicable to any currently open file.
+        let mut legacy = saved.clone();
+        legacy.file = None;
+        visual.update(|_, cx| {
+            assert!(reader_ui_state::save_log_filter(legacy, cx));
+        });
+    }
+    // Another log: the filter is listed there and applies to its rows.
+    let (_directory, reader, visual) = open_named("other.jsonl", second.as_bytes(), cx);
+    let view = log_view(&reader, visual);
+    assert_eq!(shown(&view, visual), [0, 1, 2, 3, 4], "positive control");
+    view.update_in(visual, |view, window, cx| {
+        view.apply_saved("Server errors", window, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(shown(&view, visual), [1, 3]);
+    assert_eq!(counter(&view, visual).as_deref(), Some("2 of 5"));
+    // The query shows in its canonical spelling, in its field too.
+    let canonical = Query::parse(query).unwrap().to_string();
+    view.read_with(visual, |view, cx| {
+        assert_eq!(view.query_text, canonical);
+        assert_eq!(view.query_input.read(cx).value().as_ref(), canonical);
+        assert_eq!(view.filter.level.min, Some(Level::Warn));
+    });
+
+    // A saved query this version cannot read: reported, rows unchanged.
+    visual.update(|_, cx| {
+        let broken = SavedQuery {
+            name: "Broken".into(),
+            query: "status >=".into(),
+            ..Default::default()
+        };
+        assert!(reader_ui_state::save_log_filter(broken, cx));
+    });
+    view.update_in(visual, |view, window, cx| {
+        view.apply_saved("Broken", window, cx)
+    });
+    visual.run_until_parked();
+    assert_eq!(shown(&view, visual), [1, 3], "unchanged");
+
+    // Deleted filters are gone for every log.
+    visual.update(|_, cx| reader_ui_state::delete_log_filter("server  ERRORS", cx));
+    let left: Vec<String> = visual.update(|_, cx| {
+        reader_ui_state::saved_log_filters(cx)
+            .sorted()
+            .iter()
+            .map(|query| query.name.clone())
+            .collect()
+    });
+    assert_eq!(left, ["Broken"]);
+}
+
+/// #1167 acceptance: the Apache access sample with columns status,
+/// duration_us, path and client is readable at 1440 px, without the
+/// detail pane, and the columns are kept for the file.
+#[gpui::test]
+fn apache_access_reads_in_columns_at_1440(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../okilum-core/tests/fixtures/log/samples/apache/apache-access.logfmt");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
+    let (_directory, reader, visual) = open_log(&text, cx);
+    visual.simulate_resize(gpui::size(px(1440.), px(900.)));
+    visual.run_until_parked();
+    let view = log_view(&reader, visual);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    // Built-in headers remain available for point-and-click filtering even
+    // before the user chooses any additional field columns (#2389).
+    assert!(
+        visual.debug_bounds("log-columns").is_some(),
+        "built-in filter headers"
+    );
+    assert!(
+        visual.debug_bounds("log-column-0").is_none(),
+        "positive control: no field columns yet"
+    );
+    view.read_with(visual, |view, cx| assert!(view.columns(cx).is_empty()));
+    // One column from the detail pane with a real click, the rest by key.
+    view.update_in(visual, |view, window, cx| view.select(0, true, window, cx));
+    visual.run_until_parked();
+    let status_field = view.read_with(visual, |view, _| {
+        let record = view.data().unwrap().record(0).unwrap();
+        record
+            .fields
+            .iter()
+            .position(|f| f.key == "status")
+            .unwrap()
+    });
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let toggle = visual
+        .debug_bounds(Box::leak(
+            format!("log-toggle-column-{status_field}").into_boxed_str(),
+        ))
+        .expect("the field offers a column");
+    visual.simulate_click(toggle.center(), Modifiers::default());
+    visual.run_until_parked();
+    view.update(visual, |view, cx| {
+        for key in ["duration_us", "path", "client"] {
+            view.toggle_column(key, cx);
+        }
+    });
+    // Without the detail pane.
+    view.update(visual, |view, cx| {
+        view.detail_split.toggle_collapsed();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let titles: Vec<_> = (0..4)
+        .map(|at| {
+            visual
+                .debug_bounds(Box::leak(format!("log-column-{at}").into_boxed_str()))
+                .unwrap()
+        })
+        .collect();
+    let log = visual.debug_bounds("reader-log").unwrap();
+    // In order, inside the view, with room left for the message.
+    assert!(titles
+        .windows(2)
+        .all(|pair| pair[0].right() <= pair[1].left()));
+    assert!(
+        titles[3].right() + px(200.) < log.right(),
+        "the message keeps room: {:?} in {log:?}",
+        titles[3]
+    );
+    view.read_with(visual, |view, cx| {
+        assert_eq!(
+            view.columns(cx),
+            ["status", "duration_us", "path", "client"]
+        );
+    });
+    // Kept for the file, for the next launch.
+    visual.executor().advance_clock(Duration::from_secs(1));
+    visual.run_until_parked();
+    let key = view.read_with(visual, |view, _| view.history_key().unwrap());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.path().join("reader-ui.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["log_columns"][&key][2], "path");
+    // Hiding from the header.
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let remove = visual.debug_bounds("log-column-0").unwrap();
+    view.update(visual, |view, cx| view.toggle_column("status", cx));
+    visual.run_until_parked();
+    let _ = remove;
+    view.read_with(visual, |view, cx| {
+        assert_eq!(view.columns(cx), ["duration_us", "path", "client"]);
+    });
 }

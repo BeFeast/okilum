@@ -22,8 +22,13 @@ pub(super) fn saved_attachments(root: &Path, paths: &[PathBuf], window: &mut Win
     );
 }
 
+/// A viewer's status line sits on the Reader's dock strip (#3636), so the
+/// toast stack clears both.
 pub(super) fn init(cx: &mut App) {
-    okilum_shell_platform::reader_toast::init(reader_status_line::HEIGHT, cx);
+    okilum_shell_platform::reader_toast::init(
+        reader_status_line::HEIGHT + px(okilum_shell_kit::reader_chrome::DOCK_STRIP_HEIGHT),
+        cx,
+    );
 }
 
 pub(super) fn bottom_space(window: &Window, cx: &App) -> Pixels {

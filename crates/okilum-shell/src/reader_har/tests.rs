@@ -696,6 +696,15 @@ fn fix2888_detail_values_select_and_copy_in_full(cx: &mut TestAppContext) {
         Box::leak(format!("har-detail-row-{url}").into_boxed_str()),
     )
     .expect("the URL row is rendered");
+    // The wrapped URL row is taller than the details pane; click (and below,
+    // right-click) the part of it the pane shows, as a user does. Its centre
+    // can lie under the viewer's status line.
+    let detail = measured_bounds(visual, "har-detail").expect("the details pane");
+    let bounds = bounds.intersect(&detail);
+    assert!(
+        !bounds.is_empty(),
+        "the URL row is visible in the details pane"
+    );
     visual.simulate_click(bounds.center(), Modifiers::default());
     draw(visual);
     assert_eq!(har.read_with(visual, |har, _| har.detail_row), Some(url));

@@ -65,10 +65,12 @@ const TOAST_GAP: Pixels = px(16.);
 
 /// Bottom toasts stand above the bottom line, never on it: a four-second
 /// «Copied 1 cell.» toast covered the line's right-hand actions, so Load more
-/// rows took no clicks until it closed (#2840). Theme changes keep this
-/// setting; set it once after `gpui_component::init`.
-pub fn init(status_line_height: Pixels, cx: &mut App) {
-    Theme::global_mut(cx).notification.margins.bottom = TOAST_GAP + status_line_height;
+/// rows took no clicks until it closed (#2840). `bottom_chrome_height` is
+/// everything between that line's top and the window's bottom edge (the
+/// line and any strip below it). Theme changes keep this setting; set it once
+/// after `gpui_component::init`.
+pub fn init(bottom_chrome_height: Pixels, cx: &mut App) {
+    Theme::global_mut(cx).notification.margins.bottom = TOAST_GAP + bottom_chrome_height;
 }
 
 /// Scroll-only space: keep the last line reachable above the notification stack.

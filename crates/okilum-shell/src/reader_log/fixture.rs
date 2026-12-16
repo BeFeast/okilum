@@ -102,7 +102,15 @@ pub fn open_with(
 ) -> (LogReader, &mut VisualTestContext) {
     let mut entity = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| Reader::new(launch.opts(), window, cx));
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new(launch.opts(), window, cx);
+            // The app's unit tests start with both side panels closed (#321,
+            // `cfg!(not(test))` in `Reader::new`). This library is built
+            // without cfg(test), so apply the same default here; a saved
+            // layout restored later still wins, as it does there.
+            reader.panels = reader_layout::Panels::default();
+            reader
+        });
         reader.update(cx, |reader, _| created(&mut CreatedReader { reader }));
         entity = Some(reader.clone());
         Root::new(reader, window, cx)

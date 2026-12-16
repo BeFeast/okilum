@@ -818,3 +818,147 @@ fn toolbar2808_save_view_uses_the_bottom_bar_and_menu_dismissal_keeps_name_focus
     visual.run_until_parked();
     view.read_with(visual, |view, _| assert!(view.saving.is_none()));
 }
+
+fn toolbar2808_enter_submenu(visual: &mut VisualTestContext) {
+    let parent = visual.update(|window, cx| window.focused(cx).expect("parent menu focused"));
+    visual.simulate_keystrokes("right");
+    visual.run_until_parked();
+    if visual.update(|window, _| parent.is_focused(window)) {
+        // Menus at the window's right edge open leftward.
+        visual.simulate_keystrokes("left");
+        visual.run_until_parked();
+    }
+    visual.update(|window, _| {
+        assert!(
+            !parent.is_focused(window),
+            "keyboard entered the actual submenu"
+        )
+    });
+}
+
+fn toolbar2808_open_copy_menu(visual: &mut VisualTestContext) {
+    filter_click(visual, "document-more");
+    // At 1,600 px every log action is inline: Reveal, then the Copy submenu.
+    visual.simulate_keystrokes("down down");
+    toolbar2808_enter_submenu(visual);
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert!(
+            !gpui_base::GlobalState::native_overlays(window, cx).is_empty(),
+            "Copy popup mounted"
+        )
+    });
+}
+
+#[gpui::test]
+fn toolbar2808_columns_menu_contains_the_live_message_field_chooser(cx: &mut TestAppContext) {
+    let _shutdown = TestShutdown(cx.clone());
+    let settings = tempfile::tempdir().unwrap();
+    cx.update(|cx| harness::install_ui_state(settings.path(), cx));
+    let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
+    let view = log_view(&reader, visual);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    let (columns, choice) = view.read_with(visual, |view, _| {
+        (
+            view.field_names().len(),
+            view.string_fields()
+                .iter()
+                .position(|key| key == "request_id")
+                .unwrap(),
+        )
+    });
+    filter_click(visual, "log-columns-menu");
+    visual.simulate_keystrokes(&("down ".repeat(columns + 1)));
+    visual.run_until_parked();
+    toolbar2808_enter_submenu(visual);
+    visual.simulate_keystrokes(&("down ".repeat(choice + 1) + "enter"));
+    visual.run_until_parked();
+    view.read_with(visual, |view, cx| {
+        assert_eq!(
+            view.field_choices(cx).message.as_deref(),
+            Some("request_id"),
+            "message chooser remains reachable inside Columns"
+        )
+    });
+    assert!(measured_bounds(visual, "log-query-row").is_none());
+}
+
+#[gpui::test]
+fn toolbar2808_document_copy_submenu_uses_live_selection_and_confirms_every_payload(
+    cx: &mut TestAppContext,
+) {
+    use gpui_component::menu::PopupMenuItem;
+    use gpui_component::WindowExt as _;
+    let _shutdown = TestShutdown(cx.clone());
+    let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
+    let view = log_view(&reader, visual);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    let raw = reader.read(visual, |reader| {
+        reader.viewer_chrome().copy_actions.remove(0)
+    });
+    let PopupMenuItem::Item {
+        disabled, label, ..
+    } = raw.menu_item()
+    else {
+        panic!("raw Copy item");
+    };
+    assert!(
+        disabled && label.contains("Select a record first"),
+        "disabled raw copy explains why"
+    );
+    visual.update(|window, cx| {
+        window.clear_notifications(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+    });
+    toolbar2808_open_copy_menu(visual);
+    visual.simulate_keystrokes("down enter"); // disabled raw is skipped
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().as_deref(),
+            Some(CHROME_LOG),
+            "Copy file content is reachable while raw Copy is disabled"
+        );
+        assert!(!window.notifications(cx).is_empty());
+    });
+    view.update_in(visual, |view, window, cx| view.select(1, true, window, cx));
+    let (root, rel) = reader.read(visual, |reader| {
+        (
+            reader.vault_root().to_path_buf(),
+            reader.selected_file().to_owned(),
+        )
+    });
+    let raw = CHROME_LOG.lines().nth(1).unwrap().to_owned();
+    let stem = Path::new(&rel).file_stem().unwrap().to_str().unwrap();
+    let wiki = format!("[[{rel}|{stem}]]");
+    for (index, expected) in [
+        raw.as_str(),
+        CHROME_LOG,
+        root.join(&rel).to_str().unwrap(),
+        rel.as_str(),
+        wiki.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        visual.update(|window, cx| {
+            window.clear_notifications(cx);
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        });
+        toolbar2808_open_copy_menu(visual);
+        visual.simulate_keystrokes(&("down ".repeat(index) + "enter"));
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(expected),
+                "actual Copy submenu command {index}"
+            );
+            assert!(
+                !window.notifications(cx).is_empty(),
+                "Copy command {index} confirms with a toast"
+            );
+        });
+    }
+    assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), CHROME_LOG);
+}

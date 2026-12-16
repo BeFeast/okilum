@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 174305,
+      "max_lines": 173757,
       "measured": {
-        "lines": 173305,
-        "commit": "Move the Logs viewer GPUI Reader tests into the reader_log integration harness (Refs #3241)",
+        "lines": 172757,
+        "commit": "Run the last five Logs viewer Reader tests from the reader_log harness (Refs #3241)",
         "date": "2026-12-16",
-        "lowered_from": 177872,
-        "reason": "65 of the 70 Logs viewer Reader-hosted GPUI tests (reader_log.rs tests and virtual_sources tests, reader_log/{chrome,filter,investigation}_tests.rs) run from tests/reader_log.rs against the reader-test-support library through reader_log::fixture, with unchanged test paths; five that see a narrower log pane in the harness stay in src/reader_log/tests.rs. On 57d1a5ba3 (unchanged through 2a31a2254), okilum-shell had 177,861 lines (11 below the 177,872 budget). This branch has 173,305 (-4,556), leaving 1,000 lines of headroom for the next feature PRs."
+        "lowered_from": 174305,
+        "reason": "All 70 Logs viewer Reader-hosted GPUI tests run from tests/reader_log.rs: reader_log::fixture now opens Readers with both side panels closed, as the app's unit tests do (#321), and src/reader_log/tests.rs is gone. On 8932c4352 okilum-shell had 173,305 lines; this commit has 172,757 (-548), leaving 1,000 lines of headroom."
       },
       "raised": [
         {
