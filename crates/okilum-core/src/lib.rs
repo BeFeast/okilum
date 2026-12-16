@@ -10,6 +10,8 @@ mod diagnostic_io;
 
 pub mod agent_cli;
 pub mod agent_context;
+#[cfg(any(unix, windows))]
+pub mod agent_edit_queue;
 pub mod agent_imports;
 pub mod agent_language;
 pub mod agent_rules;

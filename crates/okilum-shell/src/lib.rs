@@ -48,6 +48,8 @@ mod reader_actions;
 mod reader_agent_context;
 mod reader_agent_document;
 #[cfg(any(unix, windows))]
+mod reader_agent_edit_queue;
+#[cfg(any(unix, windows))]
 mod reader_agent_proposals;
 #[cfg(not(all(unix, feature = "brain")))]
 mod reader_app_menu;
@@ -643,6 +645,8 @@ struct Reader {
     move_index: Option<Arc<okilum_core::link_rewrite::CandidateIndex>>,
     #[cfg(any(unix, windows))]
     agent_proposals: reader_agent_proposals::State,
+    #[cfg(any(unix, windows))]
+    agent_queue_prompt: reader_agent_edit_queue::Prompt,
     loading: Option<reader_loading::Loading>,
     /// See [`Reader::stage_first_before_draw`].
     first_receiver: Option<reader_loading::FirstReceiver>,

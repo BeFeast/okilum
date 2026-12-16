@@ -1,0 +1,77 @@
+# Issue #3970: queue edits in Read/Edit, remap anchors, mock batch -> S2 proposals.
+generate:
+  - path: Notes/queue-demo.md
+    kind: text
+    text: |
+      # Agent queue
+
+      ALPHA and BETA and GAMMA
+open: Notes/queue-demo.md
+appearance: light
+rig:
+  persistent_pointer: true
+env:
+  OKILUM_AGENT_EDIT_QUEUE_MOCK: '1'
+  OKILUM_AGENT_EDIT_QUEUE_DEMO: '1'
+state_files:
+  - path: agent-edit-queue/mock-response.json
+    text: |
+      {
+        "items": [
+          {"replacement": "apricot", "rationale": "first agent proposal"},
+          {"replacement": "berry", "rationale": "second agent proposal"},
+          {"replacement": "grape", "rationale": "third agent proposal"}
+        ]
+      }
+preferences:
+  note_open_mode: edit
+region: [0, 0, 1366, 768]
+ready_text: ALPHA and BETA
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    wait: 1.0
+    text: ALPHA and BETA
+  - id: queue-item-1
+    keys: [a]
+    mods: [ctrl, shift]
+    wait: 0.6
+  - id: queue-item-2
+    keys: [a]
+    mods: [ctrl, shift]
+    wait: 0.6
+  - id: queue-item-3
+    keys: [a]
+    mods: [ctrl, shift]
+    wait: 0.8
+  - id: see-queue-panel
+    wait: 0.6
+    text:
+      - Make apricot jam
+      - Ripen for bread
+      - Pit for pie
+      - Send batch
+  - id: edit-between-anchors
+    click: [480, 198]
+    wait: 0.3
+    type: 'split '
+    wait: 0.5
+  - id: send-batch
+    click: [962, 114]
+    wait: 0.8
+  - id: see-proposals
+    wait: 1.2
+    state_files:
+      agent-writes/*/proposals/*.json: 3
+  - id: accept-first-proposal
+    click: [983, 127]
+    wait: 1.5
+    text:
+      - apricot
+      - second agent proposal
+  - id: reject-second-proposal
+    click: [1046, 127]
+    wait: 1.2
+    text: BETA
+    text_absent: second agent proposal

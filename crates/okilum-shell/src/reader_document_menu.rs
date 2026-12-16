@@ -71,7 +71,7 @@ impl Reader {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Option<AnyElement>; 7] {
+    ) -> [Option<AnyElement>; 9] {
         let header = div()
             .debug_selector(|| "document-header-viewport".into())
             .flex_none()
@@ -107,6 +107,12 @@ impl Reader {
         let agent_proposal = self.render_agent_proposal_banner(cx);
         #[cfg(not(any(unix, windows)))]
         let agent_proposal = None;
+        #[cfg(any(unix, windows))]
+        let agent_queue = self.render_agent_edit_queue_panel(cx);
+        #[cfg(any(unix, windows))]
+        let agent_queue_prompt = self.render_agent_queue_prompt(window, cx);
+        #[cfg(not(any(unix, windows)))]
+        let (agent_queue, agent_queue_prompt) = (None, None);
         [
             Some(header),
             self.render_inbox_action(cx),
@@ -114,6 +120,8 @@ impl Reader {
             notice,
             archive_notice,
             missed_reminders,
+            agent_queue_prompt,
+            agent_queue,
             agent_proposal,
         ]
     }

@@ -1,0 +1,511 @@
+//! Agent edit queue UI: queue selections, panel, batch send, mock proposals (#3970).
+
+use super::*;
+use gpui_component::input::projection::{SourceMutation, SourceMutationReason};
+use gpui_component::input::{EditorState, InputEvent, InputState};
+use gpui_component::text::SelectionFormat;
+use gpui_component::{
+    Disableable as _, Sizable,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+use okilum_core::agent_edit_queue::{
+    self, QueueAddError, apply_mock_batch, load_mock_response, locate_quote_range,
+    mock_response_path, write_batch_outbox,
+};
+use okilum_core::agent_source::bytes_revision;
+use okilum_core::agent_write::AgentWriteStore;
+
+gpui::actions!(
+    reader_agent_edit_queue,
+    [QueueAgentEdit, ToggleAgentQueuePanel, SendAgentEditBatch]
+);
+
+pub const QUEUE_AGENT_EDIT_KEY: &str = "secondary-shift-a";
+
+#[derive(Default)]
+pub(super) struct Prompt {
+    pub open: bool,
+    input: Option<Entity<InputState>>,
+    pending_range: Option<std::ops::Range<usize>>,
+    pending_quote: String,
+    error: Option<String>,
+    _submit: Option<Subscription>,
+}
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(
+            QUEUE_AGENT_EDIT_KEY,
+            QueueAgentEdit,
+            Some("Reader && !ReaderTree"),
+        ),
+        KeyBinding::new(
+            QUEUE_AGENT_EDIT_KEY,
+            QueueAgentEdit,
+            Some("ReaderSource > Input"),
+        ),
+    ]);
+}
+
+pub(super) fn watch_editor(
+    input: &Entity<EditorState>,
+    cx: &mut Context<Reader>,
+) -> Vec<Subscription> {
+    vec![
+        cx.subscribe(input, |this, input, mutation: &SourceMutation, cx| {
+            if mutation.reason != SourceMutationReason::Edit
+                && mutation.reason != SourceMutationReason::Silent
+            {
+                return;
+            }
+            let Some(editing) = this.pane.editing.as_ref() else {
+                return;
+            };
+            if editing.input().entity_id() != input.entity_id() {
+                return;
+            }
+            let new_text = editing.input().read(cx).value().to_string();
+            let old_text = this.pane.agent_edit_queue.last_text().to_owned();
+            if old_text.is_empty() {
+                this.pane.agent_edit_queue.snapshot_text(&new_text);
+            } else if old_text != new_text {
+                this.pane
+                    .agent_edit_queue
+                    .remap_for_text_change(&old_text, &new_text);
+            }
+            cx.notify();
+        }),
+    ]
+}
+
+impl Reader {
+    pub(super) fn agent_queue_available(&self) -> bool {
+        !self.single_file
+            && !self.read_only
+            && !self.pane.outside_link
+            && !self.selected_file().is_empty()
+    }
+
+    fn selection_for_queue(&self, cx: &App) -> Option<(std::ops::Range<usize>, String)> {
+        if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
+            let input = editing.input().read(cx);
+            let selected = input.selected_text().to_string();
+            if selected.is_empty() {
+                return None;
+            }
+            let range = input.selected_range();
+            return Some((range, selected));
+        }
+        if self.pane.editing.is_some() {
+            return None;
+        }
+        let content = self.pane.content.read(cx);
+        let selected = content.selected_text_as(SelectionFormat::Source);
+        if selected.is_empty() {
+            return None;
+        }
+        let source = &self.pane.note_source;
+        if source.is_empty() {
+            return None;
+        }
+        locate_quote_range(source, &selected).map(|range| (range, selected))
+    }
+
+    fn verify_demo_queue_next(&self) -> Option<(std::ops::Range<usize>, String, String)> {
+        if std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_DEMO").is_none() {
+            return None;
+        }
+        if !self.selected_file().ends_with("Notes/queue-demo.md") {
+            return None;
+        }
+        const WORDS: &[(&str, &str)] = &[
+            ("ALPHA", "Make apricot jam"),
+            ("BETA", "Ripen for bread"),
+            ("GAMMA", "Pit for pie"),
+        ];
+        let index = self.pane.agent_edit_queue.items.len();
+        let (word, instruction) = WORDS.get(index)?;
+        let range = locate_quote_range(&self.pane.note_source, word)?;
+        Some((range, word.to_string(), (*instruction).to_string()))
+    }
+
+    pub(super) fn begin_queue_agent_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.agent_queue_available() {
+            return;
+        }
+        if let Some((range, quote, instruction)) = self.verify_demo_queue_next() {
+            match self
+                .pane
+                .agent_edit_queue
+                .push_anchor(range, quote, instruction)
+            {
+                Ok(_) => {
+                    self.pane.agent_edit_queue_open = true;
+                    self.pane
+                        .agent_edit_queue
+                        .snapshot_text(&self.pane.note_source);
+                    reader_toast::transient("Queued for agent", window, cx);
+                    cx.notify();
+                }
+                Err(QueueAddError::CapReached) => {
+                    reader_toast::error("Agent queue is full", window, cx);
+                }
+                Err(QueueAddError::EmptySelection) | Err(QueueAddError::InvalidRange) => {}
+            }
+            return;
+        }
+        let Some((range, quote)) = self.selection_for_queue(cx) else {
+            reader_toast::transient("Select text to queue an agent edit", window, cx);
+            return;
+        };
+        if self.agent_queue_prompt.input.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Short instruction for the agent…")
+            });
+            let reader = cx.entity();
+            let submit = cx.subscribe_in(
+                &input,
+                window,
+                move |_, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let _ = reader.update(cx, |reader, cx| {
+                            reader.submit_queue_prompt(window, cx);
+                        });
+                    }
+                },
+            );
+            self.agent_queue_prompt.input = Some(input);
+            self.agent_queue_prompt._submit = Some(submit);
+        }
+        self.agent_queue_prompt.pending_range = Some(range);
+        self.agent_queue_prompt.pending_quote = quote;
+        self.agent_queue_prompt.error = None;
+        self.agent_queue_prompt.open = true;
+        let input_focus = self.agent_queue_prompt.input.clone();
+        if let Some(input) = &input_focus {
+            input.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+        }
+        cx.on_next_frame(window, move |_, window, cx| {
+            if let Some(input) = input_focus {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn cancel_queue_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.agent_queue_prompt.open {
+            self.agent_queue_prompt.open = false;
+            self.agent_queue_prompt.pending_range = None;
+            self.agent_queue_prompt.pending_quote.clear();
+            self.agent_queue_prompt.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_queue_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let instruction = self
+            .agent_queue_prompt
+            .input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let instruction = instruction.trim().to_owned();
+        if instruction.is_empty() {
+            self.agent_queue_prompt.error = Some("Enter a short instruction".into());
+            cx.notify();
+            return;
+        }
+        let Some(range) = self.agent_queue_prompt.pending_range.clone() else {
+            self.cancel_queue_prompt(cx);
+            return;
+        };
+        let quote = self.agent_queue_prompt.pending_quote.clone();
+        match self
+            .pane
+            .agent_edit_queue
+            .push_anchor(range, quote, instruction)
+        {
+            Ok(_) => {
+                self.pane.agent_edit_queue_open = true;
+                if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
+                    let text = editing.input().read(cx).value().to_string();
+                    self.pane.agent_edit_queue.snapshot_text(&text);
+                } else {
+                    let source = self.pane.note_source.clone();
+                    self.pane.agent_edit_queue.snapshot_text(&source);
+                }
+                self.cancel_queue_prompt(cx);
+                reader_toast::transient("Queued for agent", window, cx);
+            }
+            Err(QueueAddError::CapReached) => {
+                self.agent_queue_prompt.error = Some(format!(
+                    "Agent queue is full (max {} items)",
+                    agent_edit_queue::MAX_ITEMS
+                ));
+                cx.notify();
+            }
+            Err(QueueAddError::EmptySelection) => {
+                self.cancel_queue_prompt(cx);
+            }
+            Err(QueueAddError::InvalidRange) => {
+                self.agent_queue_prompt.error = Some("Invalid selection range".into());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn toggle_agent_queue_panel(&mut self, cx: &mut Context<Self>) {
+        if self.pane.agent_edit_queue.items.is_empty() {
+            return;
+        }
+        self.pane.agent_edit_queue_open = !self.pane.agent_edit_queue_open;
+        cx.notify();
+    }
+
+    pub(super) fn remove_agent_queue_item(&mut self, id: String, cx: &mut Context<Self>) {
+        self.pane.agent_edit_queue.remove(&id);
+        if self.pane.agent_edit_queue.items.is_empty() {
+            self.pane.agent_edit_queue_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_agent_queue(&mut self, cx: &mut Context<Self>) {
+        self.pane.agent_edit_queue.clear();
+        self.pane.agent_edit_queue_open = false;
+        cx.notify();
+    }
+
+    pub(super) fn send_agent_edit_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.agent_edit_queue.items.is_empty() {
+            return;
+        }
+        let path = self.selected_file().to_owned();
+        let state_dir = self
+            .session_directory
+            .clone()
+            .or_else(|| reader_ui_state::state_directory(cx).ok());
+        let Some(store) = AgentWriteStore::open(&self.vault_root, state_dir.as_deref())
+            .ok()
+            .filter(|_| !self.single_file && !self.read_only && !self.pane.outside_link)
+        else {
+            reader_toast::error("Agent proposals are unavailable here", window, cx);
+            return;
+        };
+        if self
+            .pane
+            .editing
+            .as_ref()
+            .filter(|e| e.is_markdown())
+            .is_some_and(|e| e.is_dirty(cx))
+            && !self.save_source(cx)
+        {
+            reader_toast::error("Save the note before sending the agent batch", window, cx);
+            return;
+        }
+        let disk = store
+            .read_exact_bytes_optional(&path)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let revision = bytes_revision(&disk);
+        let packet = self.pane.agent_edit_queue.build_batch(&path, &revision);
+
+        let mock = std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_MOCK").is_some();
+
+        if mock {
+            let state_dir = state_dir.as_deref().unwrap_or_else(|| Path::new("."));
+            let response_path = std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_MOCK_RESPONSE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| mock_response_path(state_dir));
+            match load_mock_response(&response_path).and_then(|response| {
+                apply_mock_batch(&store, &packet, &response).map_err(|e| e.to_string())
+            }) {
+                Ok(_) => {
+                    self.pane.agent_edit_queue.clear();
+                    self.pane.agent_edit_queue_open = false;
+                    self.refresh_agent_proposals(cx);
+                    reader_toast::transient("Agent batch delivered (mock)", window, cx);
+                }
+                Err(err) => reader_toast::error(format!("Mock batch failed: {err}"), window, cx),
+            }
+            return;
+        }
+
+        if let Some(state_dir) = state_dir {
+            if let Err(err) = write_batch_outbox(&state_dir, &packet) {
+                reader_toast::error(format!("Could not queue batch: {err}"), window, cx);
+                return;
+            }
+        }
+        self.pane.agent_edit_queue.clear();
+        self.pane.agent_edit_queue_open = false;
+        reader_toast::transient("Agent edit batch sent to T3", window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_agent_queue_prompt(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.agent_queue_prompt.open {
+            return None;
+        }
+        let p = brand::palette(cx);
+        let input = self.agent_queue_prompt.input.clone()?;
+        let error = self.agent_queue_prompt.error.clone();
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border)
+                .debug_selector(|| "agent-edit-queue-prompt".into())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Agent: Queue edit"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_muted)
+                        .child(self.agent_queue_prompt.pending_quote.clone()),
+                )
+                .child(h_flex().w_full().child(div().flex_1().child(input.clone())))
+                .when_some(error, |col, err| {
+                    col.child(div().text_sm().text_color(cx.theme().danger).child(err))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("agent-queue-submit")
+                                .small()
+                                .primary()
+                                .label("Queue")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_queue_prompt(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("agent-queue-cancel")
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_queue_prompt(cx);
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_agent_edit_queue_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.pane.agent_edit_queue_open || self.pane.agent_edit_queue.items.is_empty() {
+            return None;
+        }
+        let p = brand::palette(cx);
+        let items = self.pane.agent_edit_queue.items.clone();
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border)
+                .debug_selector(|| "agent-edit-queue-panel".into())
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Agent queue"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("agent-queue-send")
+                                        .small()
+                                        .outline()
+                                        .label("Send batch")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send_agent_edit_batch(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("agent-queue-clear")
+                                        .small()
+                                        .ghost()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_agent_queue(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .children(items.iter().map(|item| {
+                    let id = item.id.clone();
+                    let badge = item.target_deleted.then(|| "Target deleted");
+                    v_flex()
+                        .gap_0p5()
+                        .p_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(item.instruction.clone()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "agent-queue-remove-{id}"
+                                    )))
+                                    .small()
+                                    .ghost()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_agent_queue_item(id.clone(), cx);
+                                    })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(p.text_muted)
+                                .child(item.quote.clone()),
+                        )
+                        .when_some(badge, |col, text| {
+                            col.child(div().text_xs().text_color(cx.theme().warning).child(text))
+                        })
+                }))
+                .into_any_element(),
+        )
+    }
+}

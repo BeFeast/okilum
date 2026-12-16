@@ -219,6 +219,7 @@ impl Reader {
             move_index: None,
             #[cfg(any(unix, windows))]
             agent_proposals: reader_agent_proposals::State::default(),
+            agent_queue_prompt: reader_agent_edit_queue::Prompt::default(),
             link_notice: None,
             displayed_deleted_notice: None,
             deleted_notice_generation: 0,

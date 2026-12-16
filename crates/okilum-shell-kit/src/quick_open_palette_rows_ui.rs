@@ -94,6 +94,13 @@ pub fn build_palette_children(
                     true,
                     command_trailing(&items[*ix].1),
                 ),
+                PaletteItem::AgentQueueEdit => render_command_row(
+                    section_row(*ix),
+                    Some("palette-agent-queue-edit"),
+                    "Agent: Queue edit…",
+                    true,
+                    command_trailing(&items[*ix].1),
+                ),
                 PaletteItem::PasteFromJira => render_command_row(
                     section_row(*ix),
                     Some("palette-paste-jira"),

@@ -109,6 +109,10 @@ pub(super) struct Surface {
     // Editor and recovery for this document. The handle is pane-owned; which
     // pane may edit a note is decided window-wide (stage 3, #773).
     pub editing: Option<reader_editor::Editing>,
+    #[cfg(any(unix, windows))]
+    pub agent_edit_queue: okilum_core::agent_edit_queue::DocumentQueue,
+    #[cfg(any(unix, windows))]
+    pub agent_edit_queue_open: bool,
     pub recovery_offer: bool,
     pub recovery_checked: bool,
     pub recovery_error: bool,
@@ -194,6 +198,10 @@ impl Surface {
             hover_preview: Default::default(),
             link_card: Default::default(),
             editing: None,
+            #[cfg(any(unix, windows))]
+            agent_edit_queue: Default::default(),
+            #[cfg(any(unix, windows))]
+            agent_edit_queue_open: false,
             recovery_offer: false,
             recovery_checked: false,
             recovery_error: false,

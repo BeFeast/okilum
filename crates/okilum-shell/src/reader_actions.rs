@@ -118,6 +118,8 @@ pub(super) fn bind_keys(cx: &mut App) {
     reader_har::bind_keys(cx);
     reader_media::bind_keys(cx);
     reader_code_file::bind_keys(cx);
+    #[cfg(any(unix, windows))]
+    reader_agent_edit_queue::bind_keys(cx);
     okilum_shell_kit::reader_actions::bind_code_format_keys(cx);
     // App-level, so the key, the View menu and the toolbar all reach it.
     cx.on_action(|_: &ToggleNoteWidth, cx| toggle_note_width(cx));

@@ -1702,6 +1702,14 @@ impl Reader {
         } else {
             spelling::watch(&input, cx)
         };
+        #[cfg(any(unix, windows))]
+        let agent_queue_watch = if plain_file {
+            Vec::new()
+        } else {
+            reader_agent_edit_queue::watch_editor(&input, cx)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let agent_queue_watch: Vec<Subscription> = Vec::new();
         let live_preview =
             live_preview::LivePreview::new(self, cx.entity_id(), &store, &input, !plain_file);
         let reader = cx.entity();
@@ -1762,6 +1770,7 @@ impl Reader {
             ]
             .into_iter()
             .chain(spelling_watch)
+            .chain(agent_queue_watch)
             .collect(),
         });
         if plain_file {

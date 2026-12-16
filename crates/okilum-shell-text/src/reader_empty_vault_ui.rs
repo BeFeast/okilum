@@ -274,7 +274,10 @@ pub fn pinned_surface(pins: AnyElement, surface: AnyElement) -> AnyElement {
 }
 
 #[inline(never)]
-pub fn note_surface(header: [Option<AnyElement>; 7], main: AnyElement) -> AnyElement {
+pub fn note_surface(
+    header: impl IntoIterator<Item = Option<AnyElement>>,
+    main: AnyElement,
+) -> AnyElement {
     v_flex()
         .size_full()
         .min_h_0()

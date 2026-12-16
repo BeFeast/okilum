@@ -1224,6 +1224,16 @@ impl Reader {
                     this.copy_for_agent(window, cx)
                 }),
             )
+            .on_action(cx.listener(
+                |this, _: &reader_agent_edit_queue::QueueAgentEdit, window, cx| {
+                    this.begin_queue_agent_edit(window, cx)
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &reader_agent_edit_queue::SendAgentEditBatch, window, cx| {
+                    this.send_agent_edit_batch(window, cx)
+                },
+            ))
             .map(|view| reader_text_zoom::reader(view, cx))
             .on_action(cx.listener(
                 |reader, action: &reader_image_actions::ImageCommand, window, cx| {
