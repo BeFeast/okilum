@@ -1,0 +1,25 @@
+# #23 compact toolbar (<960 px): Projects switcher still present, same row layout.
+vault: tests/fixtures/project-record-views
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [270, 46, 1000, 650]
+ready_text: Workspace entry
+wait_for_vault: 20
+rig:
+  floating: [860, 560]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version": 1, "name": "OrchardVault"}'
+steps:
+  - id: compact-projects-switcher
+    wait: 2
+    region: [0, 0, 500, 44]
+    text_order: [Projects, Pinned]

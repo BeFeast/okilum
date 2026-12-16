@@ -183,13 +183,7 @@ pub fn render_title_nav<H: TitleNavHost>(host: &H, available: f32, cx: &mut Cont
     }
     row = row.child(render_title_vault(host, compact, cx));
     if host.agents_enabled(cx) {
-        row = row
-            .child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(brand::palette(cx).text_muted),
-            )
-            .child(render_title_switcher(host, compact, cx));
+        row = row.child(render_title_switcher(host, compact, cx));
     }
     row.child(render_title_menu_button(
         host,
