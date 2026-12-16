@@ -285,6 +285,7 @@ impl Reader {
             agent_language: None,
             _agent_language_events: None,
             agent_language_marks: None,
+            spellcheck: Default::default(),
             hover_revision: None,
             inbox: Vec::new(),
             projects: Arc::default(),

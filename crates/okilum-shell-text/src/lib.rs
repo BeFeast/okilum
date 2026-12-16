@@ -69,6 +69,7 @@ pub mod reader_sidebar_tree_body_ui;
 pub mod reader_sidebar_tree_column_ui;
 pub mod reader_sidebar_tree_items_ui;
 pub mod reader_sidebar_tree_row_ui;
+pub mod reader_spellcheck;
 pub mod reader_split_ui;
 pub mod reader_tasks;
 pub mod reader_tasks_ui;

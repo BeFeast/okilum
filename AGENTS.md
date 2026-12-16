@@ -192,6 +192,10 @@ Word geometry:
   font metrics. Add `ratio` to multiply the control gap before adding `by`, and `step` to use
   the control from an earlier layout frame. `result.json` records every gap
   (`acceptance/markdown-breaks.yaml`, `acceptance/reading-density.yaml`).
+- `word_pixels:` on a step is a list of `{word, expression, min, max, below}`: the
+  ImageMagick `-fx` count over a word's OCR box extended `below` pixels (default 8), so
+  an underline is checked under the right word, with neighbouring words as controls
+  (`acceptance/spelling-read-highlight.yaml`). `result.json` records each region and count.
 
 10. Run affected scenarios before pushing; during the direct-session experiment this own smoke replaces the daytime PR/CI gate.
 

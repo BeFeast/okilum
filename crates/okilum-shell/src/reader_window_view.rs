@@ -835,6 +835,7 @@ impl Render for Reader {
         self.ensure_now_feed(cx);
         self.ensure_now_waiting(window, cx);
         self.sync_agent_document(cx);
+        self.sync_reader_spellcheck(cx);
         let restore_tree_focus = self.restore_ui_tree();
         self.restore_ui_source(window, cx);
         self.restore_workspace_mode(window, cx);

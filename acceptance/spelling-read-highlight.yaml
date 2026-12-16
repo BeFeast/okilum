@@ -1,0 +1,103 @@
+# Issue #3928 (slice 3 of #3919): Read mode underlines LanguageTool matches
+# when the service and Read → Highlight mistakes are on; off sends nothing.
+# The checked body has frontmatter, a heading and bold markup the reader does
+# not show, so a mark drawn at the raw source offset would land elsewhere:
+# the underline must sit under "speling" and under no neighbouring word.
+note: |
+  ---
+  tags: [spelling]
+  ---
+  # Spelling read
+
+  This note has a **speling** mistake.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: spelling
+  spellcheck:
+    enabled: true
+    endpoint: https://api.languagetool.org/v2/check
+    language: auto
+    read:
+      show: false
+      correct: false
+    edit:
+      show: true
+      correct: true
+languagetool_mock:
+  username: verify-user@example.org
+  api_key: verify-key-3928
+region: [292, 100, 782, 560]
+ready_text: Spelling read
+steps:
+  - id: note-visible
+    wait: 1.5
+    text: [speling mistake]
+    languagetool_requests:
+      count: 0
+  - id: open-spelling-settings
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    text: [Check spelling with LanguageTool]
+    text_order:
+      - Read mode
+      - Highlight mistakes while reading
+  - id: focus-endpoint
+    click: [790, 397]
+    wait: 0.3
+  - id: type-mock-endpoint
+    keys: [a]
+    mods: [ctrl]
+    type: '{languagetool_endpoint}'
+    wait: 0.3
+  - id: save-endpoint
+    click: [1030, 397]
+    wait: 0.5
+    text_absent: Use https, or http only
+  - id: read-highlight-on
+    click: [1033, 533]
+    wait: 0.5
+    state_json_timeout: 10
+    state_json:
+      reader-ui.json:
+        spellcheck.read.show: true
+  - id: close-settings
+    keys: [escape]
+    wait: 1.0
+  - id: underline-visible
+    wait: 2.5
+    text: [speling mistake]
+    languagetool_requests:
+      count: 1
+      last: {language: auto}
+    # The warning underline colour (#855700 blended into the page). Text
+    # anti-aliasing alone counts 1-13 per word here; the underline adds ~90
+    # under its word. Measured on bb61a0973 (underline at the raw source
+    # offset, under "g mista"): speling 16, mistake 80.
+    word_pixels:
+      - {word: speling, expression: &amber 'r-b>0.12 && g-b>0.05 && abs((r-b)/(g-b)-1.53)<0.15 ? 1 : 0', min: 50}
+      - {word: mistake, expression: *amber, max: 25}
+      - {word: has, expression: *amber, max: 25}
+  - id: read-highlight-off
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+  - id: toggle-read-highlight-off
+    click: [1033, 533]
+    wait: 0.5
+    state_json:
+      reader-ui.json:
+        spellcheck.read.show: false
+  - id: close-settings-again
+    keys: [escape]
+    wait: 1.0
+  - id: underline-gone
+    wait: 1.5
+    languagetool_requests:
+      count: 1
+    word_pixels:
+      - {word: speling, expression: *amber, max: 25}
+      - {word: mistake, expression: *amber, max: 25}

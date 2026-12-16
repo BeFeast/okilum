@@ -17,7 +17,9 @@ preferences:
     enabled: true
     endpoint: '{languagetool_endpoint}'
     language: auto
-    read: {show: true, correct: false}
+    # Read highlighting (#3928) checks the note on open; off here so the
+    # request counts below are Edit mode's alone.
+    read: {show: false, correct: false}
     edit: {show: true, correct: true}
 languagetool_mock: true
 region: [292, 100, 782, 560]
