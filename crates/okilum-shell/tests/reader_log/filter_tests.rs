@@ -35,7 +35,7 @@ const CHIP_ROWS: &str = concat!(
 fn point_filters_cell_include_exclude_and_copy_use_real_events(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
     let state = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(state.path(), cx));
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
     let (_dir, reader, visual) = open_log(CHIP_ROWS, cx);
     let view = log_view(&reader, visual);
     view.update(visual, |view, cx| view.toggle_column("sample", cx));
@@ -99,7 +99,7 @@ fn point_filters_cell_include_exclude_and_copy_use_real_events(cx: &mut TestAppC
 fn point_filters_header_counts_multiselect_edit_disable_remove_and_clear(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
     let state = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(state.path(), cx));
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
     let (_dir, reader, visual) = open_log(CHIP_ROWS, cx);
     let view = log_view(&reader, visual);
     view.update(visual, |view, cx| view.toggle_column("sample", cx));
@@ -152,7 +152,7 @@ fn point_filters_survive_follow_reload_columns_and_saved_views(cx: &mut TestAppC
     use std::io::Write as _;
     let _shutdown = TestShutdown(cx.clone());
     let state = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(state.path(), cx));
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
     let (dir, reader, visual) = open_log(CHIP_ROWS, cx);
     let view = log_view(&reader, visual);
     view.update_in(visual, |view, window, cx| {
@@ -179,9 +179,7 @@ fn point_filters_survive_follow_reload_columns_and_saved_views(cx: &mut TestAppC
     visual.executor().advance_clock(Duration::from_millis(500));
     filter_frame(visual);
     assert_eq!(shown(&view, visual), [0, 6]);
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("app.jsonl", window, cx)
-    });
+    reader.update(visual, |reader| reader.preview_file("app.jsonl"));
     filter_frame(visual);
     let view = log_view(&reader, visual);
     assert_eq!(shown(&view, visual), [0, 6]);
@@ -292,7 +290,7 @@ fn point_filters_count_provider_is_lazy_cached_and_values_are_virtualized(cx: &m
 fn point_filters_duplicate_field_cell_uses_the_displayed_occurrence(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
     let state = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(state.path(), cx));
+    cx.update(|cx| harness::install_ui_state(state.path(), cx));
     let (_dir, reader, visual) = open_log(
         concat!(
             "{\"msg\":\"a\",\"sample\":200,\"sample\":\"200\"}\n",
@@ -328,51 +326,4 @@ fn point_filters_duplicate_field_cell_uses_the_displayed_occurrence(cx: &mut Tes
         )
     });
     assert!(menu.upgrade().is_none(), "include releases the popup");
-}
-
-#[gpui::test]
-fn point_filters_blank_cells_keep_hitboxes_and_distinguish_empty_from_missing(
-    cx: &mut TestAppContext,
-) {
-    let _shutdown = TestShutdown(cx.clone());
-    let state = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(state.path(), cx));
-    let (_dir, reader, visual) = open_log(CHIP_ROWS, cx);
-    visual.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let view = log_view(&reader, visual);
-    view.update(visual, |view, cx| view.toggle_column("sample", cx));
-    filter_frame(visual);
-    for (row, selector) in [(4, "log-field-cell-4-0"), (5, "log-field-cell-5-0")] {
-        let bounds = visual
-            .debug_bounds(selector)
-            .expect("blank field has a hitbox");
-        assert_eq!(bounds.size.height, px(ROW_HEIGHT));
-        visual.simulate_mouse_down(bounds.center(), MouseButton::Right, Modifiers::default());
-        filter_frame(visual);
-        visual.simulate_mouse_up(bounds.center(), MouseButton::Right, Modifiers::default());
-        filter_frame(visual);
-        let menu = view.read_with(visual, |view, _| {
-            view.cell_menu_handle().expect("right-click opened a menu")
-        });
-        visual.simulate_keystrokes("down enter");
-        filter_frame(visual);
-        assert_eq!(shown(&view, visual), [row]);
-        assert!(view.read_with(visual, |view, _| view.cell_menu_handle().is_none()));
-        assert!(
-            menu.upgrade().is_none(),
-            "filtering away the trigger releases its menu"
-        );
-        filter_click(visual, "log-chip-remove-0");
-    }
-    filter_click(visual, "log-field-cell-0-0-actions");
-    let menu = view.read_with(visual, |view, _| {
-        view.cell_menu_handle().expect("hover menu opened")
-    });
-    visual.simulate_keystrokes("escape");
-    filter_frame(visual);
-    assert!(
-        menu.upgrade().is_none(),
-        "Escape releases the popup without applying a filter"
-    );
-    assert_eq!(shown(&view, visual).len(), 6);
 }

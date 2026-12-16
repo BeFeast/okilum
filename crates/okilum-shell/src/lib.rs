@@ -1838,6 +1838,9 @@ mod action_inventory_tests;
 #[cfg(test)]
 mod brand_reader_style_tests;
 
+/// Fixture entry points of `tests/reader_log.rs` (epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_log::fixture as reader_log_fixture;
 /// Fixture entry points of `tests/reader_outline.rs` (#3517, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_outline::fixture as reader_outline_fixture;

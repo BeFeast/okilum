@@ -8,25 +8,36 @@ pub(crate) mod tests;
 #[cfg(test)]
 thread_local! {
     static OPEN_WITH_ITEMS: std::cell::RefCell<Option<(WeakEntity<PopupMenu>, Vec<SharedString>)>> = const { std::cell::RefCell::new(None) };
+}
+
+// Header slot instrumentation for the app's tests and the reader-test-support
+// harnesses (tests/reader_log.rs).
+#[cfg(any(test, feature = "reader-test-support"))]
+thread_local! {
     static HEADER_RENDERS: std::cell::RefCell<std::collections::HashMap<EntityId, usize>> = Default::default();
+}
+
+// Only the log harness reads the rendered slot values (tests/reader_log.rs).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+thread_local! {
     static RENDERED_ACTIONS: std::cell::RefCell<std::collections::HashMap<EntityId, Vec<RenderedAction>>> = Default::default();
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn header_renders(reader: EntityId) -> usize {
     HEADER_RENDERS.with(|counts| counts.borrow().get(&reader).copied().unwrap_or(0))
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 #[derive(Clone)]
-pub(crate) struct RenderedAction {
+pub struct RenderedAction {
     pub id: &'static str,
     pub label: SharedString,
     pub filled: bool,
     pub tooltip: SharedString,
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn rendered_actions(reader: EntityId) -> Vec<RenderedAction> {
     RENDERED_ACTIONS.with(|states| states.borrow().get(&reader).cloned().unwrap_or_default())
 }
@@ -485,7 +496,7 @@ impl Reader {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         HEADER_RENDERS.with(|counts| {
             *counts.borrow_mut().entry(cx.entity_id()).or_default() += 1;
         });
@@ -515,7 +526,7 @@ impl Reader {
         }
         // A test observes the values actually handed to the slot builders,
         // not a fresh description that could hide an incorrectly cached Header.
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         RENDERED_ACTIONS.with(|states| {
             states.borrow_mut().insert(
                 cx.entity_id(),

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 177872,
+      "max_lines": 174305,
       "measured": {
-        "lines": 177672,
-        "commit": "Extract sidebar shell, tree column, inbox actions, settings body, Now left modes, quick-open agent chip, and tree GPUI tests; move batch preflight test to okilum-shell-text (Refs #3241)",
+        "lines": 173305,
+        "commit": "Move the Logs viewer GPUI Reader tests into the reader_log integration harness (Refs #3241)",
         "date": "2026-12-16",
-        "lowered_from": 179231,
-        "reason": "UI moved to okilum-shell-kit (reader_sidebar_shell_ui, reader_tree_header_toolbar_ui, reader_inbox_*_ui, reader_settings_body_ui, quick_open_agent_files_ui), okilum-shell-text (reader_sidebar_tree_column_ui, reader_sidebar_tree_items_ui), and okilum-shell-viewers (now_left_modes_ui). Tree breadcrumb GPUI tests and one batch selection test run from tests/*.rs; compact breadcrumb test and batch preflight stay beside call sites. Measured 177,625 lines with 200 headroom to 177,825 (1,606 below original 179,231)."
+        "lowered_from": 177872,
+        "reason": "65 of the 70 Logs viewer Reader-hosted GPUI tests (reader_log.rs tests and virtual_sources tests, reader_log/{chrome,filter,investigation}_tests.rs) run from tests/reader_log.rs against the reader-test-support library through reader_log::fixture, with unchanged test paths; five that see a narrower log pane in the harness stay in src/reader_log/tests.rs. On 57d1a5ba3 (unchanged through 2a31a2254), okilum-shell had 177,861 lines (11 below the 177,872 budget). This branch has 173,305 (-4,556), leaving 1,000 lines of headroom for the next feature PRs."
       },
       "raised": [
         {

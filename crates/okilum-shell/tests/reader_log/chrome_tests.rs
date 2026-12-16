@@ -14,50 +14,27 @@ fn chrome_draw(visual: &mut VisualTestContext) {
     visual.run_until_parked();
 }
 
-struct ChromeObserver {
-    _subscriptions: Vec<Subscription>,
-}
 struct ChromeGuard {
     renders: usize,
     notifications: Rc<std::cell::Cell<[usize; 2]>>,
-    _observer: Entity<ChromeObserver>,
+    _observer: Entity<harness::PanelObserver>,
 }
 impl ChromeGuard {
-    fn capture(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Self {
+    fn capture(reader: &LogReader, visual: &mut VisualTestContext) -> Self {
         chrome_draw(visual);
         let notifications = Rc::new(std::cell::Cell::new([0; 2]));
-        let panels = reader.read_with(visual, |reader, _| reader.side_panels.clone());
         assert_eq!(
-            panels.iter().flatten().count(),
+            reader.side_panel_count(visual),
             2,
             "both cached SidePanels are mounted"
         );
-        let observer = visual.update(|_, cx| {
-            cx.new(|cx: &mut Context<ChromeObserver>| ChromeObserver {
-                _subscriptions: panels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, panel)| {
-                        let notifications = notifications.clone();
-                        cx.observe(panel.as_ref().unwrap(), move |_, _, _| {
-                            let mut counts = notifications.get();
-                            counts[i] += 1;
-                            notifications.set(counts);
-                        })
-                    })
-                    .collect(),
-            })
-        });
+        let observer = reader.observe_side_panels(visual, notifications.clone());
         // Prove that a real notification from each panel reaches this observer.
-        visual.update(|_, cx| {
-            for panel in panels.into_iter().flatten() {
-                panel.update(cx, |_, cx| cx.notify());
-            }
-        });
+        reader.notify_side_panels(visual);
         chrome_draw(visual);
         assert!(notifications.get().into_iter().all(|count| count > 0));
         notifications.set([0, 0]);
-        let renders = reader_viewer_chrome::header_renders(reader.entity_id());
+        let renders = harness::header_renders(reader.entity_id());
         assert!(renders > 0, "positive control: header slots rendered");
         Self {
             renders,
@@ -65,7 +42,7 @@ impl ChromeGuard {
             _observer: observer,
         }
     }
-    fn unchanged(&self, reader: &Entity<Reader>, visual: &mut VisualTestContext) {
+    fn unchanged(&self, reader: &LogReader, visual: &mut VisualTestContext) {
         chrome_draw(visual);
         assert_eq!(
             self.notifications.get(),
@@ -73,7 +50,7 @@ impl ChromeGuard {
             "log updates notify zero SidePanels"
         );
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             self.renders,
             "log updates render zero header slots"
         );
@@ -88,12 +65,10 @@ fn toolbar2808_log_states_invalidate_the_cached_header_without_refresh(cx: &mut 
     let view = log_view(&reader, visual);
     chrome_draw(visual);
     let header_id = |visual: &mut VisualTestContext| {
-        reader.read_with(visual, |reader, _| {
-            reader.viewer_header.borrow().as_ref().unwrap().entity_id()
-        })
+        reader.read(visual, |reader| reader.viewer_header().unwrap())
     };
     let rendered = |id| {
-        reader_viewer_chrome::rendered_actions(reader.entity_id())
+        harness::rendered_actions(reader.entity_id())
             .into_iter()
             .find(|action| action.id == id)
             .expect("actual header slot rendered")
@@ -158,7 +133,7 @@ fn toolbar2808_log_states_invalidate_the_cached_header_without_refresh(cx: &mut 
 fn toolbar2808_live_append_keeps_header_and_side_panels_cached(cx: &mut TestAppContext) {
     use std::io::Write as _;
     let _shutdown = TestShutdown(cx.clone());
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let (dir, reader, visual) = open_log(CHROME_LOG, cx);
     // Let startup/session timers and the initial folder poll settle before
     // measuring a running Follow session. The watcher remains active.
@@ -183,16 +158,16 @@ fn toolbar2808_live_append_keeps_header_and_side_panels_cached(cx: &mut TestAppC
         // Deliver an actual OS watcher receipt through Reader's production
         // callback as well as advancing Follow. Its debounce uses wall time,
         // unlike GPUI's test clock: never let an undrained watcher pass a guard.
-        let mut watcher = reader.update(visual, |reader, _| {
-            reader.watcher.take().expect("the live Reader watcher")
+        let mut watcher = reader.update(visual, |reader| {
+            reader.take_watcher().expect("the live Reader watcher")
         });
         let changes = watcher
             .wait(Duration::from_secs(3))
             .expect("the real append reaches the bounded folder watcher");
         assert!(changes.directories.contains(""));
-        reader.update_in(visual, |reader, window, cx| {
-            reader.watcher = Some(watcher);
-            reader.apply_vault_changes(changes, window, cx);
+        reader.update(visual, |reader| {
+            reader.set_watcher(watcher);
+            reader.apply_vault_changes(changes);
         });
         visual.executor().advance_clock(Duration::from_millis(600));
         guard.unchanged(&reader, visual);
@@ -205,7 +180,7 @@ fn toolbar2808_live_append_keeps_header_and_side_panels_cached(cx: &mut TestAppC
 #[gpui::test]
 fn toolbar2808_query_typing_keeps_header_and_side_panels_cached(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
     view.update_in(visual, |view, window, cx| view.toggle_query(window, cx));
@@ -225,7 +200,7 @@ fn toolbar2808_query_typing_keeps_header_and_side_panels_cached(cx: &mut TestApp
 #[gpui::test]
 fn toolbar2808_regex_typing_keeps_header_and_side_panels_cached(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
     view.update_in(visual, |view, window, cx| {
@@ -258,7 +233,7 @@ fn toolbar2808_regex_help_remains_reachable_in_the_query_row(cx: &mut TestAppCon
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
     view.update_in(visual, |view, window, cx| view.begin_regex(window, cx));
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     assert!(bounds(visual, "log-regex-help-apply").is_none());
     filter_click(visual, "log-regex-help");
     for id in ["log-regex-help-named", "log-regex-help-apply"] {
@@ -293,7 +268,7 @@ fn toolbar2808_idle_log_has_one_header_and_no_secondary_rows(cx: &mut TestAppCon
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
     visual.simulate_resize(gpui::size(px(1440.), px(900.)));
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     let hosted = view.read_with(visual, |view, _| view.hosted_header);
     view.update(visual, |view, cx| {
         view.hosted_header = false;
@@ -368,43 +343,25 @@ fn toolbar2808_idle_log_has_one_header_and_no_secondary_rows(cx: &mut TestAppCon
 #[gpui::test]
 fn toolbar2808_header_find_typing_keeps_slots_and_side_panels_cached(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
-    reader.update_in(visual, |reader, window, cx| reader.open_find(window, cx));
+    reader.update(visual, |reader| reader.open_find());
     visual.run_until_parked();
     visual.simulate_keystrokes("home");
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    let initial = reader_viewer_chrome::header_renders(reader.entity_id());
+    let initial = harness::header_renders(reader.entity_id());
     assert!(initial > 0, "positive control: header rendered");
-    struct Observer {
-        _subscriptions: Vec<Subscription>,
-    }
     let notifications = Rc::new(std::cell::Cell::new([0; 2]));
-    let panels = reader.read_with(visual, |reader, _| reader.side_panels.clone());
-    let _observer = visual.update(|_, cx| {
-        cx.new(|cx: &mut Context<Observer>| Observer {
-            _subscriptions: panels
-                .into_iter()
-                .enumerate()
-                .map(|(i, panel)| {
-                    let notifications = notifications.clone();
-                    cx.observe(&panel.unwrap(), move |_, _, _| {
-                        let mut n = notifications.get();
-                        n[i] += 1;
-                        notifications.set(n);
-                    })
-                })
-                .collect(),
-        })
-    });
+    assert_eq!(reader.side_panel_count(visual), 2);
+    let _observer = reader.observe_side_panels(visual, notifications.clone());
     for ch in "cache".chars() {
         visual.simulate_input(&ch.to_string());
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             initial,
             "Find typing renders zero header slots"
         );
@@ -421,11 +378,10 @@ fn toolbar2808_header_find_typing_keeps_slots_and_side_panels_cached(cx: &mut Te
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     visual.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
-    let counter = reader_viewer_chrome::tests::measured_bounds(visual, "log-match-counter")
-        .expect("counter moved to status");
-    let status = reader_viewer_chrome::tests::measured_bounds(visual, "log-status-line").unwrap();
+    let counter = measured_bounds(visual, "log-match-counter").expect("counter moved to status");
+    let status = measured_bounds(visual, "log-status-line").unwrap();
     assert!(status.contains(&counter.center()));
-    reader.update_in(visual, |reader, window, cx| reader.open_find(window, cx));
+    reader.update(visual, |reader| reader.open_find());
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     view.read_with(visual, |view, cx| {
@@ -441,7 +397,7 @@ fn toolbar2808_query_and_regex_share_one_demand_row_and_one_clear(cx: &mut TestA
     let _shutdown = TestShutdown(cx.clone());
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     assert!(bounds(visual, "log-query-row").is_none());
     filter_click(visual, "log-query-toggle");
     let row = bounds(visual, "log-query-row").unwrap();
@@ -535,10 +491,8 @@ fn toolbar2808_same_file_reload_restores_header_text_filter(cx: &mut TestAppCont
     });
     visual.run_until_parked();
     assert_eq!(shown(&view, visual), [1]);
-    let rel = reader.read_with(visual, |reader, _| reader.selected_file().to_owned());
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file(&rel, window, cx)
-    });
+    let rel = reader.read(visual, |reader| reader.selected_file().to_owned());
+    reader.update(visual, |reader| reader.preview_file(&rel));
     visual.run_until_parked();
     let restored = log_view(&reader, visual);
     assert_ne!(
@@ -552,147 +506,6 @@ fn toolbar2808_same_file_reload_restores_header_text_filter(cx: &mut TestAppCont
         assert!(view.hosted_header);
     });
     assert_eq!(shown(&restored, visual), [1]);
-}
-
-fn toolbar2808_enter_submenu(visual: &mut VisualTestContext) {
-    let parent = visual.update(|window, cx| window.focused(cx).expect("parent menu focused"));
-    visual.simulate_keystrokes("right");
-    visual.run_until_parked();
-    if visual.update(|window, _| parent.is_focused(window)) {
-        // Menus at the window's right edge open leftward.
-        visual.simulate_keystrokes("left");
-        visual.run_until_parked();
-    }
-    visual.update(|window, _| {
-        assert!(
-            !parent.is_focused(window),
-            "keyboard entered the actual submenu"
-        )
-    });
-}
-
-fn toolbar2808_open_copy_menu(visual: &mut VisualTestContext) {
-    filter_click(visual, "document-more");
-    // At 1,600 px every log action is inline: Reveal, then the Copy submenu.
-    visual.simulate_keystrokes("down down");
-    toolbar2808_enter_submenu(visual);
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        assert!(
-            !gpui_base::GlobalState::native_overlays(window, cx).is_empty(),
-            "Copy popup mounted"
-        )
-    });
-}
-
-#[gpui::test]
-fn toolbar2808_document_copy_submenu_uses_live_selection_and_confirms_every_payload(
-    cx: &mut TestAppContext,
-) {
-    use gpui_component::menu::PopupMenuItem;
-    use gpui_component::WindowExt as _;
-    let _shutdown = TestShutdown(cx.clone());
-    let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
-    let view = log_view(&reader, visual);
-    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
-    let raw = reader.read_with(visual, |reader, cx| {
-        reader.viewer_chrome(cx).copy_actions.remove(0)
-    });
-    let PopupMenuItem::Item {
-        disabled, label, ..
-    } = raw.menu_item()
-    else {
-        panic!("raw Copy item");
-    };
-    assert!(
-        disabled && label.contains("Select a record first"),
-        "disabled raw copy explains why"
-    );
-    visual.update(|window, cx| {
-        window.clear_notifications(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
-    });
-    toolbar2808_open_copy_menu(visual);
-    visual.simulate_keystrokes("down enter"); // disabled raw is skipped
-    visual.run_until_parked();
-    visual.update(|window, cx| {
-        assert_eq!(
-            cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some(CHROME_LOG),
-            "Copy file content is reachable while raw Copy is disabled"
-        );
-        assert!(!window.notifications(cx).is_empty());
-    });
-    view.update_in(visual, |view, window, cx| view.select(1, true, window, cx));
-    let (root, rel) = reader.read_with(visual, |reader, _| {
-        (reader.vault_root.clone(), reader.selected_file().to_owned())
-    });
-    let raw = CHROME_LOG.lines().nth(1).unwrap().to_owned();
-    let stem = Path::new(&rel).file_stem().unwrap().to_str().unwrap();
-    let wiki = format!("[[{rel}|{stem}]]");
-    for (index, expected) in [
-        raw.as_str(),
-        CHROME_LOG,
-        root.join(&rel).to_str().unwrap(),
-        rel.as_str(),
-        wiki.as_str(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        visual.update(|window, cx| {
-            window.clear_notifications(cx);
-            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
-        });
-        toolbar2808_open_copy_menu(visual);
-        visual.simulate_keystrokes(&("down ".repeat(index) + "enter"));
-        visual.run_until_parked();
-        visual.update(|window, cx| {
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().as_deref(),
-                Some(expected),
-                "actual Copy submenu command {index}"
-            );
-            assert!(
-                !window.notifications(cx).is_empty(),
-                "Copy command {index} confirms with a toast"
-            );
-        });
-    }
-    assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), CHROME_LOG);
-}
-
-#[gpui::test]
-fn toolbar2808_columns_menu_contains_the_live_message_field_chooser(cx: &mut TestAppContext) {
-    let _shutdown = TestShutdown(cx.clone());
-    let settings = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(settings.path(), cx));
-    let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
-    let view = log_view(&reader, visual);
-    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
-    let (columns, choice) = view.read_with(visual, |view, _| {
-        (
-            view.field_names().len(),
-            view.string_fields()
-                .iter()
-                .position(|key| key == "request_id")
-                .unwrap(),
-        )
-    });
-    filter_click(visual, "log-columns-menu");
-    visual.simulate_keystrokes(&("down ".repeat(columns + 1)));
-    visual.run_until_parked();
-    toolbar2808_enter_submenu(visual);
-    visual.simulate_keystrokes(&("down ".repeat(choice + 1) + "enter"));
-    visual.run_until_parked();
-    view.read_with(visual, |view, cx| {
-        assert_eq!(
-            view.field_choices(cx).message.as_deref(),
-            Some("request_id"),
-            "message chooser remains reachable inside Columns"
-        )
-    });
-    assert!(reader_viewer_chrome::tests::measured_bounds(visual, "log-query-row").is_none());
 }
 
 #[gpui::test]
@@ -721,7 +534,7 @@ fn toolbar2808_investigation_breadcrumb_back_and_count_share_the_demand_row(
             [0, 2],
             "request temporarily replaces the parent filter"
         );
-        let bounds = reader_viewer_chrome::tests::measured_bounds;
+        let bounds = measured_bounds;
         let row = bounds(visual, "log-query-row").unwrap();
         assert_eq!(
             row.size.height,
@@ -753,8 +566,8 @@ fn toolbar2808_investigation_breadcrumb_back_and_count_share_the_demand_row(
 fn toolbar2808_standalone_host_uses_the_shared_slots_and_find_alias(cx: &mut TestAppContext) {
     let _shutdown = TestShutdown(cx.clone());
     cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
+        harness::init(cx);
+        harness::bind_keys(cx);
     });
     let (_dir, file) = log(CHROME_LOG);
     let file_path = file.path().to_owned();
@@ -776,7 +589,7 @@ fn toolbar2808_standalone_host_uses_the_shared_slots_and_find_alias(cx: &mut Tes
     });
     let view = entity.unwrap();
     visual.simulate_resize(gpui::size(px(1100.), px(900.)));
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     let header = bounds(visual, "viewer-compact-header").unwrap();
     for id in [
         "viewer-find-field",
@@ -829,8 +642,8 @@ fn toolbar2808_active_state_controls_are_filled_and_order_is_viewer_owned(cx: &m
         )
     });
     visual.run_until_parked();
-    reader.read_with(visual, |reader, cx| {
-        let chrome = reader.viewer_chrome(cx);
+    reader.read(visual, |reader| {
+        let chrome = reader.viewer_chrome();
         for id in ["log-level", "log-time"] {
             let action = chrome
                 .actions
@@ -896,7 +709,7 @@ fn toolbar2808_disabled_chips_keep_the_row_and_narrow_popover_has_only_one_clear
     });
     assert_eq!(shown(&view, visual), [0, 1, 2]);
     visual.simulate_resize(gpui::size(px(700.), px(900.)));
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     let row = bounds(visual, "log-query-row").expect("a disabled chip retains its editing row");
     assert!(
         bounds(visual, "log-chip-count").is_some(),
@@ -930,7 +743,7 @@ fn toolbar2808_retained_alias_and_menu_commands_reach_the_header_from_reader_foc
     let _shutdown = TestShutdown(cx.clone());
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
-    let root_focus = reader.read_with(visual, |reader, _| reader.focus_handle.clone());
+    let root_focus = reader.read(visual, |reader| reader.focus_handle());
     visual.update(|window, cx| {
         root_focus.focus(window, cx);
         window.dispatch_action(Box::new(FocusLogFilter), cx);
@@ -965,10 +778,10 @@ fn toolbar2808_save_view_uses_the_bottom_bar_and_menu_dismissal_keeps_name_focus
 ) {
     let _shutdown = TestShutdown(cx.clone());
     let settings = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(settings.path(), cx));
+    cx.update(|cx| harness::install_ui_state(settings.path(), cx));
     let (_dir, reader, visual) = open_log(CHROME_LOG, cx);
     let view = log_view(&reader, visual);
-    let root_focus = reader.read_with(visual, |reader, _| reader.focus_handle.clone());
+    let root_focus = reader.read(visual, |reader| reader.focus_handle());
     visual.update(|window, cx| {
         root_focus.focus(window, cx);
         window.dispatch_action(Box::new(OpenLogSavedViews), cx);
@@ -989,7 +802,7 @@ fn toolbar2808_save_view_uses_the_bottom_bar_and_menu_dismissal_keeps_name_focus
             "dismissing the command menu preserves the new name field's focus"
         )
     });
-    let bounds = reader_viewer_chrome::tests::measured_bounds;
+    let bounds = measured_bounds;
     let form = bounds(visual, "log-saving").unwrap();
     let viewer = bounds(visual, "reader-log").unwrap();
     assert!(

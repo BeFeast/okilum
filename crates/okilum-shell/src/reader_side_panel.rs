@@ -141,6 +141,13 @@ pub(super) fn cache_panels() -> bool {
     CACHE_IN_TESTS.with(std::cell::Cell::get)
 }
 
+/// Draws the panels through the cache in tests (`tests::CachedPanels`, and
+/// the reader-test-support harnesses).
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) fn set_cache_in_tests(cached: bool) {
+    CACHE_IN_TESTS.with(|cache| cache.set(cached));
+}
+
 #[cfg(not(any(test, feature = "reader-test-support")))]
 pub(super) fn cache_panels() -> bool {
     true
@@ -230,13 +237,13 @@ pub(super) mod tests {
     pub(crate) struct CachedPanels;
     impl CachedPanels {
         pub(crate) fn on() -> Self {
-            CACHE_IN_TESTS.with(|cache| cache.set(true));
+            set_cache_in_tests(true);
             Self
         }
     }
     impl Drop for CachedPanels {
         fn drop(&mut self) {
-            CACHE_IN_TESTS.with(|cache| cache.set(false));
+            set_cache_in_tests(false);
         }
     }
 

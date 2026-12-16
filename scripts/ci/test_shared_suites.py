@@ -72,7 +72,8 @@ class SharedSuitesTests(unittest.TestCase):
         result, _, events = self.invoke([], pool_conflict=True)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(events[4][1], [
-            'test', '--workspace', '--locked', '--no-fail-fast', 'reader_log', '--',
+            'test', '--workspace', '--locked', '--features', 'okilum-shell/reader-test-support',
+            '--no-fail-fast', 'reader_log', '--',
             '--test-threads=1', '--skip', 'platform::'])
         result, receipt, _ = self.invoke(['logs'])
         self.assertEqual(result.returncode, 1)

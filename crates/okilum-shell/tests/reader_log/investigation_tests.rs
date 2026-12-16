@@ -20,7 +20,7 @@ fn investigation_cell_and_details_follow_back_restores_full_view_and_shortcut(
 ) {
     let _shutdown = TestShutdown(cx.clone());
     let settings = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(settings.path(), cx));
+    cx.update(|cx| harness::install_ui_state(settings.path(), cx));
     let (_dir, reader, visual) = open_log(&investigation_rows(), cx);
     visual.simulate_resize(gpui::size(px(1600.), px(1000.)));
     let view = log_view(&reader, visual);
@@ -133,7 +133,7 @@ fn investigation_message_choice_persists_and_saved_view_restores_source_fields_c
 ) {
     let _shutdown = TestShutdown(cx.clone());
     let settings = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(settings.path(), cx));
+    cx.update(|cx| harness::install_ui_state(settings.path(), cx));
     let (dir, reader, visual) = open_log(&investigation_rows(), cx);
     visual.simulate_resize(gpui::size(px(1600.), px(1000.)));
     let view = log_view(&reader, visual);
@@ -251,7 +251,7 @@ fn investigation_file_live_keeps_request_chips_message_and_columns(cx: &mut Test
     use std::io::Write as _;
     let _shutdown = TestShutdown(cx.clone());
     let settings = tempfile::tempdir().unwrap();
-    cx.update(|cx| reader_ui_state::install(settings.path(), cx));
+    cx.update(|cx| harness::install_ui_state(settings.path(), cx));
     let (dir, reader, visual) = open_log(&investigation_rows(), cx);
     let view = log_view(&reader, visual);
     view.update_in(visual, |view, window, cx| {
