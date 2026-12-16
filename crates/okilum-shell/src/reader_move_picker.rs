@@ -4,7 +4,7 @@ use gpui_component::WindowExt;
 use okilum_core::vault::EntryKind;
 use okilum_shell_text::reader_move::{move_error, valid_destination};
 pub(super) use okilum_shell_text::reader_move_picker::{
-    bind_keys, draggable, CloseFolderPicker, FolderAccept, FolderNext, FolderPicker,
+    bind_keys, CloseFolderPicker, FolderAccept, FolderNext, FolderPicker,
     FolderPickerHost, FolderPrevious, MoveToFolder, Purpose,
 };
 use std::rc::Rc;

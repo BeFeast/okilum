@@ -268,7 +268,6 @@ use okilum_shell_kit::reader_settings::{
 use okilum_shell_kit::reader_settings::{Section, INBOX_HELP};
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
-pub(super) use okilum_shell_kit::settings_row::setting_row;
 struct Settings {
     caption: caption::Caption,
     vaults: Option<Entity<reader_settings_vaults::Vaults>>,
@@ -880,63 +879,25 @@ impl Settings {
     }
 
     fn template_controls(&self, cx: &mut Context<Self>) -> AnyElement {
-        #[cfg(any(unix, windows))]
-        {
-            let has_storage = self
-                .vault(cx)
-                .is_some_and(|reader| reader.read(cx).session_directory.is_some());
-            let folder = if self.template_pending {
-                "Loading…".to_owned()
-            } else {
-                self.template_folder.clone()
-            };
-            v_flex()
-                .gap_2()
-                .child(setting_row(
-                    "Templates folder",
-                    if self.template_missing && !self.template_pending {
-                        "Templates for new notes. This folder is not in the vault yet."
-                    } else {
-                        "Templates for new notes."
-                    },
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .max_w(px(160.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_sm()
-                                .text_color(brand::palette(cx).text_muted)
-                                .child(folder.clone()),
-                        )
-                        .child(
-                            Button::new("settings-template-folder")
-                                .ghost()
-                                .icon(IconName::FolderOpen)
-                                .accessibility_label("Change templates folder")
-                                .tooltip(format!("Change templates folder ({folder})"))
-                                .disabled(self.template_pending || !has_storage)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.choose_template_folder(cx)),
-                                ),
-                        ),
-                    cx,
-                ))
-                .children(self.template_error.as_ref().map(|error| {
-                    div()
-                        .text_sm()
-                        .text_color(brand::palette(cx).danger)
-                        .child(error.clone())
-                }))
-                .into_any_element()
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = cx;
-            div().into_any_element()
-        }
+        let has_storage = self
+            .vault(cx)
+            .is_some_and(|reader| reader.read(cx).session_directory.is_some());
+        ui::template_controls(
+            ui::TemplateControlsProps {
+                template_folder: self.template_folder.clone(),
+                template_pending: self.template_pending,
+                template_missing: self.template_missing,
+                template_error: self.template_error.clone(),
+                has_storage,
+                on_choose_folder: Rc::new({
+                    let owner = cx.entity().downgrade();
+                    move |cx| {
+                        let _ = owner.update(cx, |this, cx| this.choose_template_folder(cx));
+                    }
+                }),
+            },
+            cx,
+        )
     }
     fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = brand::palette(cx);

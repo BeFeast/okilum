@@ -53,6 +53,8 @@ pub mod reader_help_assets;
 pub mod reader_history;
 pub mod reader_layout;
 pub mod reader_offers_ui;
+pub mod reader_sidebar_header_ui;
+pub mod reader_sync_offer_ui;
 pub mod reader_open_drafts_ui;
 pub mod reader_open_windows;
 pub mod reader_panel_resize;

@@ -257,7 +257,7 @@ use reader_sidebar_view::{
 #[cfg(test)]
 use reader_window_view::reader_more_menu;
 use reader_window_view::{
-    header_controls, note_gutter, preserve_reader_selection, reader_icon_button,
+    note_gutter, preserve_reader_selection, reader_icon_button,
     reader_titlebar_options, READER_HEADER_HEIGHT, READER_SIDE_PADDING,
 };
 use std::path::{Path, PathBuf};
@@ -272,7 +272,7 @@ use gpui_component::menu::ContextMenuExt as _;
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     text::{markdown_ast, MarkdownNode, SelectionFormat, TextView, TextViewState, TextViewStyle},
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Root, Selectable as _,
     Sizable as _, Theme, TitleBar,

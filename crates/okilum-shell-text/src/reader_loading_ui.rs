@@ -43,6 +43,22 @@ fn click(on: &Click) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
 
 /// docs/design/reader.md §Status text: idle states say nothing; only
 /// active loading and failures are visible.
+pub fn loading_toolbar_shell(
+    cloud_pending: Option<AnyElement>,
+    status: LoadingStatus,
+    cx: &App,
+) -> Stateful<Div> {
+    let view = h_flex()
+        .id("reader-loading")
+        .flex_shrink(1.)
+        .min_w_0()
+        .max_w(px(420.))
+        .gap_2()
+        .text_xs()
+        .children(cloud_pending);
+    render_loading_status(view, status, cx)
+}
+
 pub fn render_loading_status(
     view: Stateful<Div>,
     status: LoadingStatus,
