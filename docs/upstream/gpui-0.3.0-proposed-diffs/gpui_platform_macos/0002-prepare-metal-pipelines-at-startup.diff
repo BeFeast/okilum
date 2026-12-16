@@ -1,0 +1,25 @@
+gpui_macos: start building Metal pipelines when the platform starts
+
+Calls `gpui_platform_apple::metal_renderer::prepare_pipelines` from
+`MacPlatform::new` (not for headless platforms), so the render pipelines are
+built while the app finishes launching instead of inside the first window's
+creation. Depends on the gpui_platform_apple change that shares them.
+Applies to GPUI 0.3.0 unchanged.
+
+diff --git a/src/platform.rs b/src/platform.rs
+index e8d35bb..e80142f 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -233,6 +233,12 @@ impl MacPlatform {
+             Arc::new(gpui::NoopTextSystem::new())
+         };
+ 
++        // Compile the shader library and render pipelines while the app
++        // starts, instead of inside the first window's creation.
++        if !headless {
++            renderer::prepare_pipelines();
++        }
++
+         let keyboard_layout = MacKeyboardLayout::new();
+         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
+ 

@@ -62,8 +62,10 @@ The `scripts/patches/gpui-pre*/` patches target the `gpui-pre*` 0.3.3 crates and
 are approved one by one (see `AGENTS.md`). On official GPUI 0.3.0 only 4 of the 15
 apply unchanged, and 0.3.0 lacks `Window::set_ui_scale` and the external-data drop
 events; the table is in [gpui-kit-1.0-migration.md](gpui-kit-1.0-migration.md).
-Their re-approval for 0.3.0, with an upstream plan against `zed-industries/gpui`,
-is #1814 slice #3938.
+All 15, rebased onto 0.3.0 and awaiting re-approval one by one, are in
+[gpui-0.3.0-patch-proposal.md](gpui-0.3.0-patch-proposal.md) (#1814 slice
+#3938), with the upstream plan against `zed-industries/gpui`. The diffs stay in
+`docs/upstream/gpui-0.3.0-proposed-diffs/` until they are approved.
 
 ## Pending 0008 — rendered-text find
 

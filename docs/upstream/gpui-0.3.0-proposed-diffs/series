@@ -1,0 +1,18 @@
+# Apply order: one line per proposed diff, `<crate> <path> <sha256> <replaces>`.
+# Diffs of one crate apply in this order on the pristine GPUI 0.3.0 crate.
+# Checked by scripts/gpui-0.3.0-proposal-check.sh.
+gpui gpui/0001-copy-shaped-glyphs.diff 6ff68ae384739c36b93be1ed47214d47d8e423cf1ba82de56bfc39884a0b6ab8 scripts/patches/gpui-pre/0001-copy-shaped-glyphs.diff
+gpui gpui/0002-external-data-drops.diff 9780a5ff078742077899127542c1b0a89c0acb1b4d09c481ea761bcb3577595c scripts/patches/gpui-pre/0002-external-data-drops.diff
+gpui gpui/0003-window-ui-scale.diff 1dd9ac9cb7153fd4858d441dc05793413467fc98fec9d9884e60d3eb12752beb scripts/patches/gpui-pre/0003-window-ui-scale.diff
+gpui_platform_linux gpui_platform_linux/0001-external-data-drops.diff 8cea2e3643ef57da3795819ab29991a25af2f08f53e5a0cdddaf64500567d30d scripts/patches/gpui-pre-linux/0001-external-data-drops.diff
+gpui_platform_linux gpui_platform_linux/0002-wayland-client-inset-window-geometry.diff ea4d5ab4bc739a80a8e5047924734e36216140b5a63a7c0b24a635174bebe17d scripts/patches/gpui-pre-linux/0002-wayland-client-inset-window-geometry.diff
+gpui_platform_linux gpui_platform_linux/0003-x11-frame-after-input.diff 73fae7a86ae8bb2249169dbf08bffe8dec9b9d7c7f1a689389ee52ca5c53e196 scripts/patches/gpui-pre-linux/0003-x11-frame-after-input.diff
+gpui_platform_linux gpui_platform_linux/0004-wayland-ignore-keyboard-events-before-keymap.diff bb5b5787156d3d7ce7a470c8962807c4b6c86b72289e477382234283377b3126 scripts/patches/gpui-pre-linux/0004-wayland-ignore-keyboard-events-before-keymap.diff
+gpui_platform_macos gpui_platform_macos/0001-skip-tab-group-without-tabbing.diff 3843cca1a32efa515ef08b97f5ee1083c3acada0d7349f9ffb7a5e2be14befa9 scripts/patches/gpui-pre-macos/0001-skip-tab-group-without-tabbing.diff
+gpui_platform_macos gpui_platform_macos/0002-prepare-metal-pipelines-at-startup.diff e1d343d5b260748ebd0eea75e421d5d9e7b968e65131741aa43bc1accb03daaf scripts/patches/gpui-pre-macos/0002-prepare-metal-pipelines-at-startup.diff
+gpui_platform_macos gpui_platform_macos/0003-external-data-drops.diff 935696808f1488b4de1347aa53a5ae413cb8fda62f42123d4870a3f8aa7fd81f scripts/patches/gpui-pre-macos/0003-external-data-drops.diff
+gpui_platform_macos gpui_platform_macos/0004-defer-startup-platform-init.diff 7ce50f71b5e29ab0f6699b1e887f3d6fdcd98afd05d8da68d56f5ddc92600a8e scripts/patches/gpui-pre-macos/0004-defer-startup-platform-init.diff
+gpui_platform_apple gpui_platform_apple/0001-shared-background-metal-pipelines.diff 13c6472f55fc2d9237dd16a11a9d62b0ef0982c09ffa45892cf1cbe7a6f7ad34 scripts/patches/gpui-pre-apple/0001-shared-background-metal-pipelines.diff
+gpui_platform_apple gpui_platform_apple/0002-background-metal-device-creation.diff 25a6de7fc23663a4672a4a4fdaa36c4c1bdaf7c1317f61ca2c7480b23c1b5d4b scripts/patches/gpui-pre-apple/0002-background-metal-device-creation.diff
+gpui_platform_windows gpui_platform_windows/0002-external-data-drops.diff 5aacdb4af167c3018fa3bde82844026c53f2f87e1d8aadf15b5d4b6bd12db23a scripts/patches/gpui-pre-windows/0002-external-data-drops.diff
+gpui_renderer_d3d11 gpui_renderer_d3d11/0001-directx-atlas-upload.diff 4105fd28b9c183073be48c8b46f873bae72b26342f4eeae9db972bbe4f0afa54 scripts/patches/gpui-pre-windows/0001-directx-atlas-upload.diff
