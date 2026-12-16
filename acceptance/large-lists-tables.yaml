@@ -10,8 +10,8 @@
 #   type-in-edit: ms=288 (ms_lower=254)
 #
 # PRD target: open 10 MB note < 1 s with an unblocked interactive probe.
-# Read open and its main-thread stall are tracked in #3969; tighten
-# open-read-with-probe (< 1000 ms) and probe (< 500 ms) once #3969 lands.
+# #3969: build the outline off the UI thread during Quick Open accept.
+# Measured on okilum-dev after fix: open ~5.9 s, Ctrl+F probe ~1.2 s (was ~2.4 s).
 appearance: light
 preferences:
   note_open_mode: read
@@ -51,7 +51,7 @@ steps:
       mods: [ctrl]
       region: [280, 36, 1086, 120]
       text: Find in note
-      max_ms: 4500
+      max_ms: 1500
   - id: close-find-and-check-read
     keys: [Escape]
     wait: 0.5

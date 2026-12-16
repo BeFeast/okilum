@@ -315,16 +315,48 @@ impl Reader {
             });
         }
         self.trace_note_body(source.len(), window, cx);
-        self.pane.outline = if self.pane.use_html {
-            Vec::new()
+        if self.pane.use_html {
+            self.pane.outline = Vec::new();
+            self.outline_list
+                .reset_with_uniform_height(0, px(OUTLINE_ROW_HEIGHT));
         } else if let Some(outline) = prepared_outline {
-            outline
+            self.pane.outline = outline;
+            self.outline_list
+                .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
         } else {
-            let _phase = reader_diagnostics::phase(cx, "note_open_heading_inventory");
-            note_outline(&source)
-        };
-        self.outline_list
-            .reset_with_uniform_height(self.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+            self.pane.outline = Vec::new();
+            self.outline_list
+                .reset_with_uniform_height(0, px(OUTLINE_ROW_HEIGHT));
+            let source_for_outline: Arc<str> = Arc::from(source.as_str());
+            let generation = self.pane.navigation.generation;
+            cx.spawn(async move |this, cx| {
+                let outline_source = source_for_outline.clone();
+                let outline = cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::panic::catch_unwind(|| note_outline(&outline_source))
+                            .unwrap_or_else(|_| {
+                                diagnostic_error!("Note outline preparation panicked");
+                                Vec::new()
+                            })
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.pane.navigation.generation != generation
+                        || this.pane.editing.is_some()
+                        || this.pane.note_source.as_str() != source_for_outline.as_ref()
+                    {
+                        return;
+                    }
+                    let _phase = reader_diagnostics::phase(cx, "note_open_heading_inventory");
+                    this.pane.outline = outline;
+                    this.outline_list
+                        .reset_with_uniform_height(this.pane.outline.len(), px(OUTLINE_ROW_HEIGHT));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         self.pane.properties = frontmatter
             .as_deref()
             .map(okilum_core::properties::parse)
