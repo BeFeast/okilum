@@ -7,9 +7,9 @@
 //! - Reject marks the proposal rejected without touching the note.
 
 use super::*;
-use okilum_core::agent_source::bytes_revision;
 use okilum_core::agent_write::{
-    compute_line_diff, AgentProposal, AgentWriteErrorCode, AgentWriteStore, DiffLine,
+    compute_line_diff, editor_buffer_matches_revision, AgentProposal, AgentWriteErrorCode,
+    AgentWriteStore, DiffLine,
 };
 
 #[derive(Default)]
@@ -90,21 +90,30 @@ impl Reader {
             return;
         };
 
-        // If the note is currently open in Edit mode, verify the live editor buffer matches
-        // expected_revision so unsaved user edits are never overwritten.
+        // If the note is open in Edit mode with unsaved changes, compare the live editor buffer
+        // in the same exact byte representation as disk (preserving CRLF / UTF-8 BOM) so we never
+        // overwrite unsaved user edits and never falsely conflict on encoding normalization.
+        // Do not permanently mark the proposal `Conflict` for an unsaved editor-side mismatch.
         if let Some(editing) = &self.pane.editing {
-            let live_text = editing.input().read(cx).value().to_string();
-            let live_rev = bytes_revision(live_text.as_bytes());
-            if proposal.expected_revision.as_deref() != Some(live_rev.as_str()) {
-                let _ = store.mark_proposal_conflict(&proposal_id, Some(live_rev));
-                self.agent_proposals.notice = Some(
-                    "Conflict: the note has unsaved edits since this proposal was created. Your version was kept."
-                        .into(),
-                );
-                self.link_notice = self.agent_proposals.notice.clone().map(Into::into);
-                self.agent_proposals.fingerprint.clear();
-                self.refresh_agent_proposals(cx);
-                return;
+            if editing.is_dirty(cx) {
+                let live_text = editing.input().read(cx).value().to_string();
+                let disk_bytes = store
+                    .read_exact_bytes_optional(&proposal.path)
+                    .ok()
+                    .flatten();
+                if !editor_buffer_matches_revision(
+                    disk_bytes.as_deref(),
+                    &live_text,
+                    proposal.expected_revision.as_deref(),
+                ) {
+                    self.agent_proposals.notice = Some(
+                        "Conflict: the note has unsaved edits since this proposal was created. Your version was kept."
+                            .into(),
+                    );
+                    self.link_notice = self.agent_proposals.notice.clone().map(Into::into);
+                    cx.notify();
+                    return;
+                }
             }
         }
 

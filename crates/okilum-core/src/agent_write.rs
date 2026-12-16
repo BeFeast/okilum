@@ -278,6 +278,8 @@ pub struct AgentProposal {
     pub resulting_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_current_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
 }
 
 impl AgentProposal {
@@ -481,6 +483,7 @@ pub fn resolve_proposed_bytes(
         }),
         (None, Some(edits)) => {
             let base = current.unwrap_or(&[]);
+            let base_utf8 = std::str::from_utf8(base).ok();
             let mut normalized: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(edits.len());
             for edit in edits {
                 let [start, end] = edit.byte_range;
@@ -492,6 +495,16 @@ pub fn resolve_proposed_bytes(
                             base.len()
                         ),
                     ));
+                }
+                if let Some(base_str) = base_utf8 {
+                    if !base_str.is_char_boundary(start) || !base_str.is_char_boundary(end) {
+                        return Err(AgentWriteError::new(
+                            AgentWriteErrorCode::InvalidRequest,
+                            format!(
+                                "edit byte_range [{start}, {end}) splits a UTF-8 character boundary"
+                            ),
+                        ));
+                    }
                 }
                 let replacement_bytes = match (&edit.replacement, &edit.replacement_base64) {
                     (Some(text), None) => text.as_bytes().to_vec(),
@@ -530,6 +543,12 @@ pub fn resolve_proposed_bytes(
                 cursor = end;
             }
             out.extend_from_slice(&base[cursor..]);
+            if base_utf8.is_some() && std::str::from_utf8(&out).is_err() {
+                return Err(AgentWriteError::new(
+                    AgentWriteErrorCode::InvalidRequest,
+                    "edits would produce invalid UTF-8 from a valid UTF-8 note",
+                ));
+            }
             Ok(out)
         }
         (Some(_), Some(_)) => Err(AgentWriteError::new(
@@ -871,10 +890,15 @@ impl AgentWriteStore {
         self.persist_json(&path, record)
     }
 
-    fn check_no_other_pending_operation(
+    /// Reconcile any other pending (unacknowledged) operation on `rel_path` against the actual
+    /// bytes on disk so an interrupted write never permanently deadlocks the path.
+    /// Preimage and proposed bytes remain durably preserved on the finalized record.
+    fn reconcile_other_pending_operations(
         &self,
         rel_path: &str,
         current_op_id: &str,
+        current: Option<&[u8]>,
+        current_revision: Option<&str>,
     ) -> Result<(), AgentWriteError> {
         let dir = self.operations_dir();
         let entries = match fs::read_dir(&dir) {
@@ -894,15 +918,48 @@ impl AgentWriteStore {
             if stem == current_op_id {
                 continue;
             }
-            if let Some(rec) = self.load_operation(stem)? {
-                if rec.receipt.is_none() && rec.conflict.is_none() && rec.request.path == rel_path {
-                    return Err(AgentWriteError::new(
-                        AgentWriteErrorCode::Indeterminate,
-                        format!(
-                            "path {rel_path:?} is blocked by pending operation {stem}; reconcile it first"
-                        ),
-                    ));
+            let Some(mut rec) = self.load_operation(stem)? else {
+                continue;
+            };
+            if rec.receipt.is_some() || rec.conflict.is_some() || rec.request.path != rel_path {
+                continue;
+            }
+            if current_revision.is_some() && current_revision == rec.wanted_revision.as_deref() {
+                sync_parent_dir(&self.vault_root, rel_path)?;
+                let wanted = rec
+                    .wanted_revision
+                    .clone()
+                    .unwrap_or_else(|| current_revision.unwrap_or_default().to_owned());
+                rec.receipt = Some(AgentWriteReceipt {
+                    operation_id: rec.request.operation_id.clone(),
+                    path: rec.request.path.clone(),
+                    previous_revision: rec.previous_revision.clone(),
+                    revision: wanted,
+                    outcome: if rec.previous_revision.as_deref() == current_revision {
+                        WriteOutcome::Unchanged
+                    } else {
+                        WriteOutcome::Written
+                    },
+                });
+                self.save_operation(&rec)?;
+            } else {
+                if current_revision != rec.previous_revision.as_deref() {
+                    rec.divergent_observations_base64
+                        .push(current.map(|b| STANDARD.encode(b)));
                 }
+                let reason = if current_revision != rec.previous_revision.as_deref() {
+                    "interrupted operation superseded by external edit; preimage preserved"
+                } else {
+                    "interrupted pre-replace intent superseded by newer operation; preimage preserved"
+                };
+                rec.conflict = Some(AgentWriteConflict {
+                    conflict_id: Some(rec.request.operation_id.clone()),
+                    path: rec.request.path.clone(),
+                    expected_revision: rec.request.expected_revision.clone(),
+                    current_revision: current_revision.map(str::to_owned),
+                    reason: reason.to_owned(),
+                });
+                self.save_operation(&rec)?;
             }
         }
         Ok(())
@@ -978,14 +1035,32 @@ impl AgentWriteStore {
             }
         }
 
-        if enforce_allowlist && prior.is_none() && !self.is_path_allowed(&request.path)? {
+        if enforce_allowlist && !self.is_path_allowed(&request.path)? {
+            if let Some(mut pending) = prior {
+                let current = read_vault_file_safe(&self.vault_root, &request.path)?;
+                let current_revision = current.as_deref().map(bytes_revision);
+                pending.conflict = Some(AgentWriteConflict {
+                    conflict_id: Some(pending.request.operation_id.clone()),
+                    path: pending.request.path.clone(),
+                    expected_revision: pending.request.expected_revision.clone(),
+                    current_revision,
+                    reason:
+                        "folder removed from Settings -> Agents before interrupted write completed"
+                            .to_owned(),
+                });
+                self.save_operation(&pending)?;
+            }
             return Err(AgentWriteError::forbidden(&request.path));
         }
 
-        self.check_no_other_pending_operation(&request.path, &request.operation_id)?;
-
         let current = read_vault_file_safe(&self.vault_root, &request.path)?;
         let current_revision = current.as_deref().map(bytes_revision);
+        self.reconcile_other_pending_operations(
+            &request.path,
+            &request.operation_id,
+            current.as_deref(),
+            current_revision.as_deref(),
+        )?;
 
         let (mut record, proposed_bytes, wanted_revision) = if let Some(mut prior) = prior {
             let proposed_b64 = prior.proposed_base64.clone().ok_or_else(|| {
@@ -1029,13 +1104,18 @@ impl AgentWriteStore {
                 prior
                     .divergent_observations_base64
                     .push(current.as_deref().map(|b| STANDARD.encode(b)));
+                let conflict = AgentWriteConflict {
+                    conflict_id: Some(prior.request.operation_id.clone()),
+                    path: prior.request.path.clone(),
+                    expected_revision: prior.request.expected_revision.clone(),
+                    current_revision: current_revision.clone(),
+                    reason: "interrupted operation diverged on disk; closed as conflict with preimage preserved".to_owned(),
+                };
+                prior.conflict = Some(conflict.clone());
                 self.save_operation(&prior).map_err(|e| {
                     AgentWriteError::new(AgentWriteErrorCode::Indeterminate, e.message)
                 })?;
-                return Err(AgentWriteError::new(
-                    AgentWriteErrorCode::Indeterminate,
-                    "pending operation diverged on disk; recover manually without overwriting",
-                ));
+                return Err(AgentWriteError::conflict(conflict));
             }
             (prior, proposed, wanted)
         } else {
@@ -1207,27 +1287,35 @@ impl AgentWriteStore {
             None => Uuid::new_v4().to_string(),
         };
 
+        let req_digest = propose_request_digest(&request);
+
         let _lock = self.lock()?;
 
-        // Check idempotency if operation_id already exists among stored proposals.
+        // Check idempotency against the stored request digest (independent of current disk bytes).
         let existing_proposals = self.load_all_proposals_unlocked()?;
         if let Some(existing) = existing_proposals
             .iter()
             .find(|p| p.operation_id == operation_id)
         {
-            let current = read_vault_file_safe(&self.vault_root, &request.path)?;
-            let proposed = resolve_proposed_bytes(
-                current.as_deref(),
-                request.content_base64.as_deref(),
-                request.edits.as_deref(),
-            )
-            .ok();
-            let same_payload = existing.path == request.path
-                && existing.expected_revision == request.expected_revision
-                && existing.rationale == request.rationale
-                && existing.sources == request.sources
-                && proposed.as_deref().map(bytes_revision).as_deref()
-                    == Some(existing.proposed_revision.as_str());
+            let same_payload = if let Some(stored_digest) = &existing.request_digest {
+                stored_digest == &req_digest
+            } else {
+                let base_match = existing.path == request.path
+                    && existing.expected_revision == request.expected_revision
+                    && existing.rationale == request.rationale
+                    && existing.sources == request.sources;
+                if let Some(b64) = &request.content_base64 {
+                    base_match
+                        && STANDARD
+                            .decode(b64)
+                            .ok()
+                            .map(|b| bytes_revision(&b))
+                            .as_deref()
+                            == Some(existing.proposed_revision.as_str())
+                } else {
+                    base_match
+                }
+            };
             if same_payload {
                 return Ok(ProposeEditResult {
                     proposal_id: existing.proposal_id.clone(),
@@ -1281,6 +1369,7 @@ impl AgentWriteStore {
             resolved_at: None,
             resulting_revision: None,
             conflict_current_revision: None,
+            request_digest: Some(req_digest),
         };
         self.save_proposal_unlocked(&proposal)?;
 
@@ -1523,6 +1612,66 @@ pub fn path_matches_allowed_folders(rel_path: &str, allowed_folders: &[String]) 
                 .strip_prefix(folder)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+fn propose_request_digest(request: &ProposeEditRequest) -> String {
+    #[derive(Serialize)]
+    struct CanonicalPropose<'a> {
+        path: &'a str,
+        expected_revision: &'a Option<String>,
+        content_base64: &'a Option<String>,
+        edits: &'a Option<Vec<ByteRangeEdit>>,
+        rationale: &'a str,
+        sources: &'a [String],
+    }
+    let canonical = CanonicalPropose {
+        path: &request.path,
+        expected_revision: &request.expected_revision,
+        content_base64: &request.content_base64,
+        edits: &request.edits,
+        rationale: &request.rationale,
+        sources: &request.sources,
+    };
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    bytes_revision(&bytes)
+}
+
+/// Compare an editor buffer (which may normalize CRLF -> LF and/or strip a UTF-8 BOM for display)
+/// against `expected_revision` in the exact byte representation of `disk_bytes`.
+pub fn editor_buffer_matches_revision(
+    disk_bytes: Option<&[u8]>,
+    editor_text: &str,
+    expected_revision: Option<&str>,
+) -> bool {
+    let Some(expected) = expected_revision else {
+        return disk_bytes.is_none() && editor_text.is_empty();
+    };
+    if bytes_revision(editor_text.as_bytes()) == expected {
+        return true;
+    }
+    let Some(disk) = disk_bytes else {
+        return false;
+    };
+    let has_bom = disk.starts_with(b"\xEF\xBB\xBF");
+    let has_crlf = disk.windows(2).any(|w| w == b"\r\n");
+    if !has_bom && !has_crlf {
+        return false;
+    }
+    let mut reencoded = Vec::with_capacity(editor_text.len() + 16);
+    if has_bom && !editor_text.starts_with('\u{feff}') {
+        reencoded.extend_from_slice(b"\xEF\xBB\xBF");
+    }
+    if has_crlf && !editor_text.contains("\r\n") {
+        for (idx, part) in editor_text.split('\n').enumerate() {
+            if idx > 0 {
+                reencoded.extend_from_slice(b"\r\n");
+            }
+            reencoded.extend_from_slice(part.as_bytes());
+        }
+    } else {
+        reencoded.extend_from_slice(editor_text.as_bytes());
+    }
+    bytes_revision(&reencoded) == expected
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2177,5 +2326,215 @@ mod tests {
         assert!(diff.contains(&DiffLine::Removed("Old line".into())));
         assert!(diff.contains(&DiffLine::Added("New line".into())));
         assert!(diff.contains(&DiffLine::Context("Keep".into())));
+    }
+
+    #[test]
+    fn probe_review_crash_then_user_edit_blocks_path_forever() {
+        let (_tmp, vault, _state, store) = test_env();
+        store.add_allowed_folder("Inbox").unwrap();
+
+        let orig = fs::read(vault.join("Inbox/draft.md")).unwrap();
+        let orig_rev = bytes_revision(&orig);
+        let crashed_next = b"# Draft\n\nCrashed write.\n";
+        let crash_req = AgentWriteRequest {
+            path: "Inbox/draft.md".into(),
+            expected_revision: Some(orig_rev),
+            content_base64: Some(STANDARD.encode(crashed_next)),
+            edits: None,
+            operation_id: "op-crash-stuck-1".into(),
+        };
+
+        // Crash between replace and ack.
+        let err = store
+            .write_source_with_hook(crash_req, |point| match point {
+                CommitPoint::AfterReplaceBeforeAck => Err(AgentWriteError::new(
+                    AgentWriteErrorCode::Indeterminate,
+                    "simulated crash",
+                )),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, AgentWriteErrorCode::Indeterminate);
+
+        // User edits the note afterwards.
+        let user_edit = b"# Draft\n\nUser edited after crash.\n";
+        fs::write(vault.join("Inbox/draft.md"), user_edit).unwrap();
+        let user_rev = bytes_revision(user_edit);
+
+        // A fresh write_source with the user's current revision and a new operation_id must succeed
+        // (reconciling the stuck intent as conflicted/superseded while preserving its preimage).
+        let fresh_next = b"# Draft\n\nFresh agent write after user edit.\n";
+        let receipt = store
+            .write_source(AgentWriteRequest {
+                path: "Inbox/draft.md".into(),
+                expected_revision: Some(user_rev.clone()),
+                content_base64: Some(STANDARD.encode(fresh_next)),
+                edits: None,
+                operation_id: "op-fresh-after-crash".into(),
+            })
+            .expect("fresh write_source should reconcile stuck intent and succeed");
+        assert_eq!(receipt.outcome, WriteOutcome::Written);
+        assert_eq!(fs::read(vault.join("Inbox/draft.md")).unwrap(), fresh_next);
+
+        // Old crashed operation is finalized as conflict with recoverable preimage.
+        let old_rec = store.operation_record("op-crash-stuck-1").unwrap();
+        assert!(old_rec.conflict.is_some());
+        assert_eq!(
+            old_rec.preimage_base64.as_deref(),
+            Some(STANDARD.encode(&orig).as_str())
+        );
+
+        // Proposal Accept on the path also works.
+        let prop = store
+            .propose_edit(ProposeEditRequest {
+                path: "Inbox/draft.md".into(),
+                expected_revision: Some(receipt.revision),
+                content_base64: Some(STANDARD.encode(b"# Draft\n\nAccepted proposal.\n")),
+                edits: None,
+                rationale: "After reconcile".into(),
+                sources: vec![],
+                operation_id: Some("prop-after-reconcile".into()),
+            })
+            .unwrap();
+        let accepted = store.accept_proposal(&prop.proposal_id).unwrap();
+        assert_eq!(accepted.proposal.status, ProposalStatus::Accepted);
+    }
+
+    #[test]
+    fn probe_review_edit_splitting_utf8_is_rejected() {
+        let (_tmp, vault, _state, store) = test_env();
+        store.add_allowed_folder("Inbox").unwrap();
+
+        let utf8_note = "é\n".as_bytes(); // [0xC3, 0xA9, 0x0A]
+        fs::write(vault.join("Inbox/utf8.md"), utf8_note).unwrap();
+        let rev = bytes_revision(utf8_note);
+
+        let err = store
+            .write_source(AgentWriteRequest {
+                path: "Inbox/utf8.md".into(),
+                expected_revision: Some(rev.clone()),
+                content_base64: None,
+                edits: Some(vec![ByteRangeEdit {
+                    byte_range: [1, 1],
+                    replacement: Some("x".into()),
+                    replacement_base64: None,
+                }]),
+                operation_id: "op-utf8-split".into(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, AgentWriteErrorCode::InvalidRequest);
+        assert_eq!(fs::read(vault.join("Inbox/utf8.md")).unwrap(), utf8_note);
+
+        // Same rejection for propose_edit.
+        let prop_err = store
+            .propose_edit(ProposeEditRequest {
+                path: "Inbox/utf8.md".into(),
+                expected_revision: Some(rev),
+                content_base64: None,
+                edits: Some(vec![ByteRangeEdit {
+                    byte_range: [1, 1],
+                    replacement: Some("x".into()),
+                    replacement_base64: None,
+                }]),
+                rationale: "bad split".into(),
+                sources: vec![],
+                operation_id: Some("prop-utf8-split".into()),
+            })
+            .unwrap_err();
+        assert_eq!(prop_err.code, AgentWriteErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn probe_review_propose_retry_after_note_change_is_idempotent() {
+        let (_tmp, vault, _state, store) = test_env();
+        let orig = fs::read(vault.join("Notes/plan.md")).unwrap();
+        let orig_rev = bytes_revision(&orig);
+        let pos = std::str::from_utf8(&orig)
+            .unwrap()
+            .find("Original line.")
+            .unwrap();
+
+        let req = ProposeEditRequest {
+            path: "Notes/plan.md".into(),
+            expected_revision: Some(orig_rev),
+            content_base64: None,
+            edits: Some(vec![ByteRangeEdit {
+                byte_range: [pos, pos + "Original line.".len()],
+                replacement: Some("Proposed line.".into()),
+                replacement_base64: None,
+            }]),
+            rationale: "Idempotent retry test".into(),
+            sources: vec![],
+            operation_id: Some("prop-retry-after-edit".into()),
+        };
+
+        let first = store.propose_edit(req.clone()).unwrap();
+
+        // User modifies the note on disk (even making it shorter than `pos`!).
+        fs::write(vault.join("Notes/plan.md"), b"# Short\n").unwrap();
+
+        // Identical retry with same operation_id must return the recorded proposal, not invalid_request.
+        let retry = store
+            .propose_edit(req)
+            .expect("identical propose_edit retry must be idempotent even after note changed");
+        assert_eq!(retry.proposal_id, first.proposal_id);
+        assert_eq!(retry.proposed_revision, first.proposed_revision);
+    }
+
+    #[test]
+    fn probe_review_resume_after_folder_removed_is_forbidden() {
+        let (_tmp, vault, _state, store) = test_env();
+        store.add_allowed_folder("Inbox").unwrap();
+
+        let orig = fs::read(vault.join("Inbox/draft.md")).unwrap();
+        let orig_rev = bytes_revision(&orig);
+        let next = b"# Draft\n\nShould not complete after folder removed.\n";
+        let req = AgentWriteRequest {
+            path: "Inbox/draft.md".into(),
+            expected_revision: Some(orig_rev.clone()),
+            content_base64: Some(STANDARD.encode(next)),
+            edits: None,
+            operation_id: "op-removed-folder-1".into(),
+        };
+
+        // Stage a durable pending operation (as if crashed after persisting intent before replace).
+        let pending_record = OperationRecord {
+            schema: OPERATION_SCHEMA.to_owned(),
+            request: req.clone(),
+            preimage_base64: Some(STANDARD.encode(&orig)),
+            previous_revision: Some(orig_rev),
+            proposed_base64: Some(STANDARD.encode(next)),
+            wanted_revision: Some(bytes_revision(next)),
+            receipt: None,
+            conflict: None,
+            divergent_observations_base64: Vec::new(),
+        };
+        store.save_operation(&pending_record).unwrap();
+
+        // User removes Inbox from Settings -> Agents before the retry.
+        store.remove_allowed_folder("Inbox").unwrap();
+
+        let err = store.write_source(req).unwrap_err();
+        assert_eq!(err.code, AgentWriteErrorCode::Forbidden);
+        assert_eq!(fs::read(vault.join("Inbox/draft.md")).unwrap(), orig);
+    }
+
+    #[test]
+    fn editor_buffer_matches_crlf_and_bom_without_false_conflict() {
+        let disk_crlf_bom = b"\xEF\xBB\xBF# Title\r\n\r\nBody line.\r\n";
+        let expected_rev = bytes_revision(disk_crlf_bom);
+        // Editor normalizes BOM away and CRLF -> LF.
+        let editor_normalized = "# Title\n\nBody line.\n";
+        assert!(editor_buffer_matches_revision(
+            Some(disk_crlf_bom),
+            editor_normalized,
+            Some(&expected_rev)
+        ));
+        // Actual user edit still fails the check (real conflict).
+        let editor_modified = "# Title\n\nUser changed this.\n";
+        assert!(!editor_buffer_matches_revision(
+            Some(disk_crlf_bom),
+            editor_modified,
+            Some(&expected_rev)
+        ));
     }
 }
