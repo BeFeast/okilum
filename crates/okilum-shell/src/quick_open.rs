@@ -13,8 +13,7 @@ use okilum_shell_kit::layout_search::{self, LayoutSearch};
 use okilum_shell_kit::quick_open::{
     assemble_items, eligible_paths, exact_note_fragment, filtered_entries, matching,
     next_section_item, palette_footer, palette_key, palette_lines, render_all_projects_row,
-    render_command_row, render_hint_line, render_note_row, render_project_row,
-    render_section_header, result_folder, result_snippet, result_title, Line, LineState,
+    render_note_row, result_folder, result_snippet, result_title, Line, LineState,
     PaletteCommandContext, PINNED_SHOWN, PROJECTS_SHOWN, QUERY_LIMIT,
 };
 pub(super) use okilum_shell_kit::quick_open::{
@@ -968,23 +967,16 @@ impl Reader {
                 .escape_dismissible(&self.preview_escape)
                 .into_any_element()
         };
-        // A Pinned, Recent or Projects row: opens through `open_palette_item`.
-        let section_row = |ix: usize| {
+        use okilum_shell_kit::quick_open_palette_rows_ui::{
+            build_palette_children, palette_section_row_shell,
+        };
+        let section_row: Rc<dyn Fn(usize) -> Stateful<Div>> = Rc::new({
             let entity = entity.clone();
             let root = root.clone();
-            h_flex()
-                .id(("quick-open-item", ix))
-                .debug_selector(move || format!("quick-open-item-{ix}"))
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .px_3()
-                .py_1()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|row| row.bg(selected_bg))
-                .when(ix == selected, |row| row.bg(selected_bg))
-                .on_click(move |_, window, cx| {
+            move |ix: usize| {
+                let entity = entity.clone();
+                let root = root.clone();
+                palette_section_row_shell(ix, selected, selected_bg, Rc::new(move |window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         if this.quick_open.open
                             && this.quick_open.generation == generation
@@ -994,117 +986,58 @@ impl Reader {
                             this.open_palette_item(ix, window, cx);
                         }
                     });
-                })
-        };
-        let children: Vec<AnyElement> = lines
-            .iter()
-            .map(|line| match line {
-                Line::Header(section) => {
-                    render_section_header(*section, section_jump_hint(*section, cx), muted)
-                }
-                Line::Hint(text) => render_hint_line(text.clone(), muted),
-                Line::Item(ix) => match &items[*ix].1 {
-                    PaletteItem::File(row) => file_row(*ix, *row),
-                    PaletteItem::Note(entry) => reader_recent::list_hover(
-                        render_note_row(section_row(*ix), entry, muted),
-                        &self.vault_root,
-                        entry.clone(),
-                    )
-                    .into_any_element(),
-                    PaletteItem::Project(project) => {
-                        let active =
-                            active_project.is_some() && active_project == project.key.t3_id;
-                        render_project_row(section_row(*ix), project, active, muted, cx)
-                    }
-                    PaletteItem::CopyAsMarkdown | PaletteItem::CopyWithFormatting => {
-                        let markdown = matches!(items[*ix].1, PaletteItem::CopyAsMarkdown);
-                        render_command_row(
-                            section_row(*ix),
-                            Some(if markdown {
-                                "palette-copy-markdown"
-                            } else {
-                                "palette-copy-formatted"
-                            }),
-                            if markdown {
-                                "Copy as Markdown"
-                            } else {
-                                "Copy as Rich Text"
-                            },
-                            true,
-                            markdown.then(|| {
-                                reader_shortcuts::all_shortcuts(
-                                    &reader_read_menu::CopyAsMarkdown,
-                                    cx,
-                                )
-                                .into_any_element()
-                            }),
-                        )
-                    }
-                    PaletteItem::CopyAsJira => render_command_row(
-                        section_row(*ix),
-                        Some("palette-copy-jira"),
-                        "Copy as Jira",
-                        true,
-                        Some(
-                            reader_shortcuts::all_shortcuts(&reader_read_menu::CopyAsJira, cx)
-                                .into_any_element(),
-                        ),
-                    ),
-                    PaletteItem::PasteFromJira => render_command_row(
-                        section_row(*ix),
-                        Some("palette-paste-jira"),
-                        "Paste as Markdown from Jira",
-                        true,
-                        Some(
-                            reader_shortcuts::all_shortcuts(&note_paste::PasteFromJira, cx)
-                                .into_any_element(),
-                        ),
-                    ),
-                    PaletteItem::SwitchWindowMode => render_command_row(
-                        section_row(*ix),
-                        None,
-                        self.window_mode_label(),
-                        false,
-                        None,
-                    ),
-                    PaletteItem::TerminalSettings => render_command_row(
-                        section_row(*ix),
-                        None,
-                        "Terminal settings…",
-                        false,
-                        None,
-                    ),
-                    PaletteItem::ClearRecent => render_command_row(
-                        section_row(*ix),
-                        Some("palette-clear-recent"),
-                        "Clear recent notes",
-                        false,
-                        None,
-                    ),
-                    PaletteItem::OpenTerminal => render_command_row(
-                        section_row(*ix),
-                        None,
-                        "Open terminal",
-                        false,
-                        Some(
-                            reader_shortcuts::all_shortcuts(&project_terminal::OpenTerminal, cx)
-                                .into_any_element(),
-                        ),
-                    ),
-                    PaletteItem::OpenInTerminal => render_command_row(
-                        section_row(*ix),
-                        None,
-                        reader_files::TERMINAL_LABEL,
-                        false,
-                        Some(
-                            reader_shortcuts::all_shortcuts(&project_terminal::OpenInTerminal, cx)
-                                .into_any_element(),
-                        ),
-                    ),
-                    PaletteItem::AllProjects => render_all_projects_row(section_row(*ix), muted),
-                },
-            })
-            .collect();
+                }))
+            }
+        });
+        let section_row_note = section_row.clone();
+        let vault_root = self.vault_root.clone();
+        let children = build_palette_children(
+            &lines,
+            &items,
+            muted,
+            active_project,
+            SharedString::from(self.window_mode_label()),
+            reader_files::TERMINAL_LABEL,
+            |section, cx| section_jump_hint(section, cx),
+            move |ix| section_row(ix),
+            file_row,
+            move |ix, entry| {
+                reader_recent::list_hover(
+                    render_note_row(section_row_note(ix), entry, muted),
+                    &vault_root,
+                    entry.clone(),
+                )
+                .into_any_element()
+            },
+            |item| match item {
+                PaletteItem::CopyAsMarkdown => Some(
+                    reader_shortcuts::all_shortcuts(&reader_read_menu::CopyAsMarkdown, cx)
+                        .into_any_element(),
+                ),
+                PaletteItem::CopyWithFormatting => Some(
+                    reader_shortcuts::all_shortcuts(&reader_read_menu::CopyWithFormatting, cx)
+                        .into_any_element(),
+                ),
+                PaletteItem::CopyAsJira => Some(
+                    reader_shortcuts::all_shortcuts(&reader_read_menu::CopyAsJira, cx)
+                        .into_any_element(),
+                ),
+                PaletteItem::PasteFromJira => Some(
+                    reader_shortcuts::all_shortcuts(&note_paste::PasteFromJira, cx)
+                        .into_any_element(),
+                ),
+                PaletteItem::OpenTerminal => Some(
+                    reader_shortcuts::all_shortcuts(&project_terminal::OpenTerminal, cx)
+                        .into_any_element(),
+                ),
+                PaletteItem::OpenInTerminal => Some(
+                    reader_shortcuts::all_shortcuts(&project_terminal::OpenInTerminal, cx)
+                        .into_any_element(),
+                ),
+                _ => None,
+            },
+            cx,
+        );
         let t3_error = self.project_navigation.t3.error.as_ref().filter(|_| {
             !full_text
                 && !self.single_file
