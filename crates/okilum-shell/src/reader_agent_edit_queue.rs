@@ -5,13 +5,12 @@ use gpui_component::input::projection::{SourceMutation, SourceMutationReason};
 use gpui_component::input::{EditorState, InputEvent, InputState};
 use gpui_component::text::SelectionFormat;
 use gpui_component::{
-    Disableable as _, Sizable,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex, v_flex, Sizable,
 };
 use okilum_core::agent_edit_queue::{
-    self, QueueAddError, apply_mock_batch, load_mock_response, locate_quote_range,
-    mock_response_path, write_batch_outbox,
+    self, apply_mock_batch, load_mock_response, locate_quote_range, mock_response_path,
+    write_batch_outbox, QueueAddError,
 };
 use okilum_core::agent_source::bytes_revision;
 use okilum_core::agent_write::AgentWriteStore;
@@ -113,9 +112,7 @@ impl Reader {
     }
 
     fn verify_demo_queue_next(&self) -> Option<(std::ops::Range<usize>, String, String)> {
-        if std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_DEMO").is_none() {
-            return None;
-        }
+        std::env::var_os("OKILUM_AGENT_EDIT_QUEUE_DEMO")?;
         if !self.selected_file().ends_with("Notes/queue-demo.md") {
             return None;
         }
@@ -169,7 +166,7 @@ impl Reader {
                 window,
                 move |_, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. }) {
-                        let _ = reader.update(cx, |reader, cx| {
+                        reader.update(cx, |reader, cx| {
                             reader.submit_queue_prompt(window, cx);
                         });
                     }
@@ -256,14 +253,6 @@ impl Reader {
                 cx.notify();
             }
         }
-    }
-
-    pub(super) fn toggle_agent_queue_panel(&mut self, cx: &mut Context<Self>) {
-        if self.pane.agent_edit_queue.items.is_empty() {
-            return;
-        }
-        self.pane.agent_edit_queue_open = !self.pane.agent_edit_queue_open;
-        cx.notify();
     }
 
     pub(super) fn remove_agent_queue_item(&mut self, id: String, cx: &mut Context<Self>) {
@@ -467,7 +456,7 @@ impl Reader {
                 )
                 .children(items.iter().map(|item| {
                     let id = item.id.clone();
-                    let badge = item.target_deleted.then(|| "Target deleted");
+                    let badge = item.target_deleted.then_some("Target deleted");
                     v_flex()
                         .gap_0p5()
                         .p_2()

@@ -37,14 +37,12 @@ impl AgentWriteFoldersControl {
                 InputEvent::Change if this.error.take().is_some() => cx.notify(),
                 _ => {}
             });
-        let _budget_subscription = cx.subscribe_in(
-            &budget_input,
-            window,
-            |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.save_token_budget(window, cx),
-                _ => {}
-            },
-        );
+        let _budget_subscription =
+            cx.subscribe_in(&budget_input, window, |this, _, event, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.save_token_budget(window, cx);
+                }
+            });
         let mut control = Self {
             vault_root,
             state_dir,

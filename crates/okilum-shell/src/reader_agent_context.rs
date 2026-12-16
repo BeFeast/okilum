@@ -10,7 +10,7 @@ gpui::actions!(reader_agent_context, [CopyForAgent]);
 impl Reader {
     fn agent_context_options(&self, cx: &App) -> BuildOptions {
         let mut budget = agent_context::DEFAULT_TOKEN_BUDGET;
-        if let Some(state_dir) = reader_ui_state::state_directory(cx).ok() {
+        if let Ok(state_dir) = reader_ui_state::state_directory(cx) {
             if let Ok(store) = AgentWriteStore::open(&self.vault_root, Some(&state_dir)) {
                 if let Ok(settings) = store.load_settings() {
                     budget = settings.context_token_budget.max(256);

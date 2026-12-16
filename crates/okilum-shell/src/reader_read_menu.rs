@@ -7,8 +7,6 @@ gpui::actions!(
     [CopyAsMarkdown, CopyWithFormatting, CopyAsJira]
 );
 
-pub(crate) use super::reader_agent_context::CopyForAgent;
-
 pub(super) const COPY_MARKDOWN_KEY: &str = "secondary-shift-c";
 
 impl Reader {
@@ -249,7 +247,7 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
 
     #[gpui::test]
     fn background_and_selection_menu_write_captured_clipboard_bytes(cx: &mut TestAppContext) {

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent_source::{note_outline, read_fragment, read_source, AgentSourceError};
+use crate::agent_source::{note_outline, read_source, AgentSourceError};
 use crate::vault::{Backlink, EntryKind, Vault};
 
 pub const PACKET_SCHEMA: &str = "okilum-context/v1";
@@ -13,7 +13,7 @@ pub const DEFAULT_TOKEN_BUDGET: u32 = 4000;
 /// Deterministic token estimate for budget checks (4 UTF-8 bytes per token, rounded up).
 pub fn estimate_tokens(text: &str) -> u32 {
     let bytes = text.len() as u64;
-    ((bytes + 3) / 4) as u32
+    bytes.div_ceil(4) as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,18 +314,9 @@ fn truncate_packet(packet: &mut ContextPacket, budget: u32) {
 }
 
 fn truncate_field(text: &mut String, max_chars: usize, flag: &mut Option<bool>) {
-    if text.chars().count() <= max_chars {
+    let Some((end, _)) = text.char_indices().nth(max_chars) else {
         return;
-    }
-    let mut end = 0usize;
-    let mut count = 0usize;
-    for (i, ch) in text.char_indices() {
-        if count >= max_chars {
-            break;
-        }
-        end = i + ch.len_utf8();
-        count += 1;
-    }
+    };
     text.truncate(end);
     text.push('…');
     *flag = Some(true);
@@ -363,7 +354,7 @@ fn shrink_packet(packet: &mut ContextPacket) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_source::FragmentResult;
+    use crate::agent_source::{read_fragment, FragmentResult};
     use std::fs;
 
     fn fixture_vault() -> (tempfile::TempDir, Vault) {

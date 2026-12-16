@@ -54,7 +54,6 @@ pub(super) fn reader_item_menu(
     let weak = reader.downgrade();
     let root = state.vault_root.clone();
     let scope = state.link_scope();
-    let rel = relative.clone();
     let is_directory = state
         .vault
         .entries
