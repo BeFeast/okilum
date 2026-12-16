@@ -229,34 +229,23 @@ impl Reader {
     }
 
     pub(super) fn render_left_modes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let views: Vec<_> = [LeftMode::Tree, LeftMode::Now]
-            .into_iter()
-            .map(|mode| {
-                let id = match mode {
-                    LeftMode::Now => "left-mode-now",
-                    LeftMode::Tree => "left-mode-tree",
-                };
-                let reader = cx.entity().downgrade();
-                let icon = match mode {
-                    LeftMode::Now => Icon::default().path(brand::READER_CLOCK_ICON),
-                    LeftMode::Tree => Icon::default().path("icons/list.svg"),
-                };
-                let mut action = reader_viewer_chrome::ViewerAction::new(
-                    id,
-                    icon,
-                    mode.label(),
-                    std::rc::Rc::new(move |window, cx| {
-                        let _ = reader.update(cx, |this, cx| this.set_left_mode(mode, window, cx));
-                    }),
-                );
-                action.tooltip = reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx);
-                reader_viewer_chrome::ViewerView {
-                    action,
-                    active: (mode == LeftMode::Now) == self.showing_now_feed(),
-                }
-            })
-            .collect();
-        reader_segmented::render(&views, reader_segmented::Form::Full, cx)
+        let reader = cx.entity().downgrade();
+        let now_reader = reader.clone();
+        let tree_reader = reader;
+        okilum_shell_viewers::now_left_modes_ui::left_mode_segmented(
+            self.showing_now_feed(),
+            reader_shortcuts::hint("Now / Tree", &ToggleLeftMode, cx),
+            std::rc::Rc::new(move |window, cx| {
+                let _ =
+                    now_reader.update(cx, |this, cx| this.set_left_mode(LeftMode::Now, window, cx));
+            }),
+            std::rc::Rc::new(move |window, cx| {
+                let _ = tree_reader.update(cx, |this, cx| {
+                    this.set_left_mode(LeftMode::Tree, window, cx)
+                });
+            }),
+            cx,
+        )
     }
 
     pub(super) fn render_now_offer(&self, cx: &mut Context<Self>) -> AnyElement {

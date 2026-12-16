@@ -941,3 +941,114 @@ pub fn navigation_sidebar(
         )
         .into_any_element()
 }
+
+pub struct TemplateControlsProps {
+    pub template_folder: String,
+    pub template_pending: bool,
+    pub template_missing: bool,
+    pub template_error: Option<String>,
+    pub has_storage: bool,
+    pub on_choose_folder: Rc<dyn Fn(&mut App)>,
+}
+
+#[cfg(any(unix, windows))]
+pub fn template_controls(props: TemplateControlsProps, cx: &App) -> AnyElement {
+    let TemplateControlsProps {
+        template_folder,
+        template_pending,
+        template_missing,
+        template_error,
+        has_storage,
+        on_choose_folder,
+    } = props;
+    let folder = if template_pending {
+        "Loading…".to_owned()
+    } else {
+        template_folder
+    };
+    v_flex()
+        .gap_2()
+        .child(setting_row(
+            "Templates folder",
+            if template_missing && !template_pending {
+                "Templates for new notes. This folder is not in the vault yet."
+            } else {
+                "Templates for new notes."
+            },
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .max_w(px(160.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_sm()
+                        .text_color(brand::palette(cx).text_muted)
+                        .child(folder.clone()),
+                )
+                .child(
+                    Button::new("settings-template-folder")
+                        .ghost()
+                        .icon(IconName::FolderOpen)
+                        .accessibility_label("Change templates folder")
+                        .tooltip(format!("Change templates folder ({folder})"))
+                        .disabled(template_pending || !has_storage)
+                        .on_click(move |_, _, cx| on_choose_folder(cx)),
+                ),
+            cx,
+        ))
+        .children(template_error.map(|error| {
+            div()
+                .text_sm()
+                .text_color(brand::palette(cx).danger)
+                .child(error)
+        }))
+        .into_any_element()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn template_controls(props: TemplateControlsProps, cx: &App) -> AnyElement {
+    let _ = (props, cx);
+    div().into_any_element()
+}
+
+pub struct SettingsContentPaneProps {
+    pub section_key: &'static str,
+    pub navigation: AnyElement,
+    pub body: AnyElement,
+    pub scroll: ScrollHandle,
+    pub on_key_down: Rc<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>,
+}
+
+pub fn settings_content_pane(props: SettingsContentPaneProps) -> AnyElement {
+    let SettingsContentPaneProps {
+        section_key,
+        navigation,
+        body,
+        scroll,
+        on_key_down,
+    } = props;
+    h_flex()
+        .capture_key_down(move |event, window, cx| on_key_down(event, window, cx))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .items_start()
+        .child(navigation)
+        .child(
+            div()
+                .id("settings-content")
+                .track_scroll(&scroll)
+                .debug_selector(|| "settings-content".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .min_h_0()
+                .when(section_key == "sync", |this| this.overflow_hidden())
+                .when(section_key != "sync", |this| this.overflow_y_scroll())
+                .p_6()
+                .child(body),
+        )
+        .into_any_element()
+}

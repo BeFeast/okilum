@@ -699,7 +699,11 @@ impl Reader {
         if self.pane.editing.is_some() {
             let header = self.render_file_header_viewport(window, cx);
             let source = self.render_source(window, cx);
-            return file_edit_column(preview.code.is_some(), header, source);
+            return okilum_shell_viewers::file_preview_ui::file_edit_column(
+                preview.code.is_some(),
+                header,
+                source,
+            );
         }
         self.render_file_viewer(preview, window, cx)
     }
@@ -711,96 +715,15 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if let Some(virtual_log) = &preview.virtual_log {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().child(virtual_log.clone()))
-                .into_any_element();
-        }
-        if let Some(audio) = &preview.audio {
-            return v_flex()
-                .id("reader-audio-preview")
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().p_6().child(audio.clone()))
-                .into_any_element();
-        }
-        if let Some(message) = &preview.unavailable {
-            return v_flex()
-                .id("reader-file-unavailable")
-                .debug_selector(|| "reader-file-unavailable".into())
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .px_6()
-                        .py_4()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(message.clone()),
-                )
-                .into_any_element();
-        }
-        // In Source mode `code` holds the JSON viewer and renders below.
-        if let Some(har) = preview.har.as_ref().filter(|_| preview.code.is_none()) {
-            return v_flex()
-                .id("reader-har-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(har.clone())
-                .into_any_element();
-        }
-        if let Some(archive) = &preview.archive {
-            return v_flex()
-                .id("reader-archive-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(archive.clone())
-                .into_any_element();
-        }
-        if let Some(url) = &preview.url {
-            return v_flex()
-                .id("reader-url-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(url.clone())
-                .into_any_element();
-        }
-        if let Some(canvas) = &preview.canvas {
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().child(canvas.clone()))
-                .into_any_element();
-        }
+        use okilum_shell_viewers::file_preview_ui::{
+            FilePreviewFallback, FilePreviewProps, PdfZoomHandlers,
+        };
         if let Some(log) = &preview.log {
             return self.render_log_preview(log, window, cx);
         }
-        if let Some(text) = &preview.text {
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(text.clone())
-                .into_any_element();
-        }
-        if let Some(code) = &preview.code {
-            let content = if let Some(html) = &preview.html {
+        let header = self.render_file_header_viewport(window, cx);
+        let code = preview.code.as_ref().map(|code| {
+            if let Some(html) = &preview.html {
                 reader_html::with_source_toggle(
                     html,
                     preview.visible_code(),
@@ -816,182 +739,131 @@ impl Reader {
                 .into_any_element()
             } else {
                 code.clone().into_any_element()
-            };
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(content)
-                .into_any_element();
-        }
-        if reader_media::is_video(&preview.path) {
-            return v_flex()
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .px_6()
-                        .pt_4()
-                        .child(reader_media::video_file_card(
-                            &self.vault_root,
-                            &preview.path,
-                            window,
-                            cx,
-                        )),
-                )
-                .into_any_element();
-        }
-        if okilum_core::excalidraw::is_drawing(&preview.rel) {
-            return v_flex()
-                .id("reader-drawing-preview")
-                .size_full()
-                .min_h_0()
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .id("reader-drawing-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(reader_drawing::render_file(
-                            &self.vault_root,
-                            &preview.path,
-                            preview.drawing.as_ref().unwrap(),
-                            window,
-                            cx,
-                        )),
-                )
-                .into_any_element();
-        }
-        if let Some(pdf) = &preview.pdf {
-            return v_flex()
-                .id("reader-pdf-preview")
-                .key_context("ReaderFile ReaderPdf")
-                .track_focus(&self.focus_handle)
-                .on_action(
-                    cx.listener(|this, _: &PdfZoomIn, _, cx| {
-                        this.pdf_zoom(reader_pdf::Zoom::In, cx)
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &PdfZoomOut, _, cx| {
-                    this.pdf_zoom(reader_pdf::Zoom::Out, cx)
-                }))
-                .on_action(cx.listener(|this, _: &PdfZoomFit, _, cx| {
-                    this.pdf_zoom(reader_pdf::Zoom::Fit, cx)
-                }))
-                .size_full()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(div().flex_1().min_h_0().w_full().child(pdf.clone()))
-                .into_any_element();
-        }
-        #[cfg(any(target_os = "macos", all(test, unix)))]
-        if let Some(thumbnail) = &preview.thumbnail {
-            return v_flex()
-                .id("reader-file-preview")
-                .key_context("ReaderFile")
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .min_h_0()
-                .child(self.render_file_header_viewport(window, cx))
-                .child(
-                    div()
-                        .id("reader-thumbnail-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .pt_3()
-                        .overflow_y_scroll()
-                        .child(
-                            v_flex()
-                                .flex_none()
-                                .px_6()
-                                .pb_6()
-                                .gap_3()
-                                .child(thumbnail.clone())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(preview.details.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Quick Look preview · Space to open"),
-                                ),
-                        ),
-                )
-                .into_any_element();
-        }
-        let mut view = v_flex()
-            .debug_selector(|| "reader-file-content".into())
-            .flex_none()
-            .px_6()
-            .pb_6()
-            .gap_3()
-            .when(!preview.image, |view| {
-                view.child(
-                    v_flex()
-                        .gap_1()
-                        .child(Icon::new(IconName::File).size(px(48.)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    preview
-                                        .path
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("FILE")
-                                        .to_uppercase(),
-                                ),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(preview.details.clone()),
-            );
-        if preview.image {
-            view = view.children(file_image(preview, window, cx));
-        }
-        v_flex()
-            .id("reader-file-preview")
-            .key_context("ReaderFile")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .min_h_0()
-            .child(self.render_file_header_viewport(window, cx))
-            .child(
-                div()
-                    .id("reader-file-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .pt_3()
-                    .overflow_y_scroll()
-                    .child(view),
+            }
+        });
+        let video = reader_media::is_video(&preview.path).then(|| {
+            reader_media::video_file_card(&self.vault_root, &preview.path, window, cx)
+                .into_any_element()
+        });
+        let drawing_scroll = okilum_core::excalidraw::is_drawing(&preview.rel).then(|| {
+            reader_drawing::render_file(
+                &self.vault_root,
+                &preview.path,
+                preview.drawing.as_ref().unwrap(),
+                window,
+                cx,
             )
             .into_any_element()
+        });
+        let pdf = preview.pdf.clone().map(|pdf| {
+            let weak = cx.weak_entity();
+            (
+                pdf.into_any_element(),
+                PdfZoomHandlers {
+                    zoom_in: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::In, cx));
+                    }),
+                    zoom_out: std::rc::Rc::new({
+                        let weak = cx.weak_entity();
+                        move |_, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Out, cx));
+                        }
+                    }),
+                    zoom_fit: std::rc::Rc::new({
+                        let weak = cx.weak_entity();
+                        move |_, cx| {
+                            let _ = weak
+                                .update(cx, |this, cx| this.pdf_zoom(reader_pdf::Zoom::Fit, cx));
+                        }
+                    }),
+                },
+            )
+        });
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        let thumbnail_scroll = preview.thumbnail.clone().map(|thumbnail| {
+            (
+                thumbnail.into_any_element(),
+                SharedString::from(preview.details.clone()),
+            )
+        });
+        let typed = preview.virtual_log.is_some()
+            || preview.audio.is_some()
+            || preview.unavailable.is_some()
+            || preview.har.as_ref().is_some_and(|_| preview.code.is_none())
+            || preview.archive.is_some()
+            || preview.url.is_some()
+            || preview.canvas.is_some()
+            || preview.text.is_some()
+            || code.is_some()
+            || video.is_some()
+            || drawing_scroll.is_some()
+            || pdf.is_some();
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        let typed = typed || thumbnail_scroll.is_some();
+        let fallback = (!typed).then(|| FilePreviewFallback {
+            image: preview.image,
+            details: SharedString::from(preview.details.clone()),
+            extension_label: preview
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("FILE")
+                .to_uppercase()
+                .into(),
+            image_content: preview
+                .image
+                .then(|| file_image(preview, window, cx))
+                .flatten(),
+        });
+        okilum_shell_viewers::file_preview_ui::render_file_preview(
+            FilePreviewProps {
+                header,
+                virtual_log: preview
+                    .virtual_log
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                audio: preview
+                    .audio
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                unavailable: preview
+                    .unavailable
+                    .as_ref()
+                    .map(|message| SharedString::from(message.clone())),
+                har: preview
+                    .har
+                    .as_ref()
+                    .filter(|_| preview.code.is_none())
+                    .map(|view| view.clone().into_any_element()),
+                archive: preview
+                    .archive
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                url: preview
+                    .url
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                canvas: preview
+                    .canvas
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                text: preview
+                    .text
+                    .as_ref()
+                    .map(|view| view.clone().into_any_element()),
+                code,
+                video,
+                drawing_scroll,
+                pdf,
+                #[cfg(any(target_os = "macos", all(test, unix)))]
+                thumbnail_scroll,
+                fallback,
+            },
+            &self.focus_handle,
+            cx,
+        )
     }
-}
-
-#[inline(never)]
-fn file_edit_column(code: bool, header: AnyElement, source: AnyElement) -> AnyElement {
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .when(code, |view| view.key_context(reader_code_file::KEY_CONTEXT))
-        .child(header)
-        .child(source)
-        .into_any_element()
 }
 
 fn file_image(preview: &FilePreview, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
