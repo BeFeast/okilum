@@ -13,6 +13,10 @@ rig:
 preferences:
   note_open_mode: read
   settings_section: spelling
+  spellcheck:
+    # Read checks the open note when spellcheck is on (#3928); off here so
+    # request counts are Settings sample checks only.
+    read: {show: false, correct: false}
 languagetool_mock:
   username: verify-user@example.org
   api_key: verify-key-3927
