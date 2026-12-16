@@ -1058,6 +1058,9 @@ def start_feedback_intake(output):
 
 
 LANGUAGETOOL_MISSPELLINGS = {'sentense': 'sentence', 'speling': 'spelling', 'teh': 'the', 'biuld': 'build'}
+# Russian ones (#3945). Like LanguageTool, the mock checks a request in one
+# language: the one set, or with `auto` the one most of its checked letters are in.
+LANGUAGETOOL_MISSPELLINGS_RU = {'праверка': 'проверка', 'ашибка': 'ошибка'}
 LANGUAGETOOL_AUTH_REFUSED = ("Error: org.languagetool.server.AuthException: No user found for given "
                              "username and given api key")
 
@@ -1101,23 +1104,33 @@ def start_languagetool_mock(output, spec):
             if 'username' in form or 'apiKey' in form:
                 if (form.get('username'), form.get('apiKey')) != (spec.get('username'), spec.get('api_key')):
                     return self.reply(403, LANGUAGETOOL_AUTH_REFUSED, 'text/plain')
+            checked = record['checked_text']
+            language = form.get('language', 'auto').lower()
+            if language == 'auto':
+                cyrillic = len(re.findall(r'[А-Яа-яЁё]', checked))
+                language = 'ru-ru' if cyrillic > len(re.findall(r'[A-Za-z]', checked)) else 'en-us'
+            russian = language.startswith('ru')
+            words = r'[А-Яа-яЁё]+' if russian else r'[A-Za-z]+'
+            known = LANGUAGETOOL_MISSPELLINGS_RU if russian else LANGUAGETOOL_MISSPELLINGS
             matches, offset = [], 0
             for part in parts:
                 piece = part.get('text', part.get('markup', ''))
                 if 'text' in part:
-                    for found in re.finditer(r'[A-Za-z]+', piece):
-                        fix = LANGUAGETOOL_MISSPELLINGS.get(found.group(0).lower())
+                    for found in re.finditer(words, piece):
+                        fix = known.get(found.group(0).lower())
                         if fix:
                             matches.append({
                                 'message': 'Possible spelling mistake found.',
                                 'shortMessage': 'Spelling mistake',
                                 'replacements': [{'value': fix}],
                                 'offset': offset + len(piece[:found.start()].encode('utf-16-le')) // 2,
-                                'length': len(found.group(0)),
-                                'rule': {'id': 'MORFOLOGIK_RULE_EN_US', 'issueType': 'misspelling'},
+                                'length': len(found.group(0).encode('utf-16-le')) // 2,
+                                'rule': {'id': 'MORFOLOGIK_RULE_RU_RU' if russian else 'MORFOLOGIK_RULE_EN_US',
+                                         'issueType': 'misspelling'},
                             })
                 offset += len(piece.encode('utf-16-le')) // 2
-            self.reply(200, json.dumps({'language': {'code': 'en-US'}, 'matches': matches}))
+            code = 'ru-RU' if russian else 'en-US'
+            self.reply(200, json.dumps({'language': {'code': code}, 'matches': matches}))
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

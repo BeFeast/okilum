@@ -439,7 +439,8 @@ fn bracketed(rest: &str) -> Option<(usize, usize)> {
 /// One request's worth of the note.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
-    /// Byte range of the note this chunk covers.
+    /// Byte range of the note this chunk covers. With [`Languages::Detect`],
+    /// several chunks can share a range, one per writing system in it.
     pub range: Range<usize>,
     /// The `data` form field.
     pub data: String,
@@ -460,10 +461,44 @@ pub fn plan(source: &str, max_bytes: usize, max_chunks: usize) -> Plan {
     plan_within(source, 0..source.len(), max_bytes, max_chunks)
 }
 
+/// How the language of the text is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Languages {
+    /// One language set in Settings: each stretch is one request.
+    Fixed,
+    /// `auto`: LanguageTool detects one language per request, so lines in
+    /// different writing systems go in separate requests (#3945). Each
+    /// request covers the same stretch, with the other lines sent as markup,
+    /// so offsets stay those of the note.
+    Detect,
+}
+
+impl Languages {
+    pub fn of(language: &str) -> Self {
+        if language.eq_ignore_ascii_case(super::AUTO_LANGUAGE) {
+            Self::Detect
+        } else {
+            Self::Fixed
+        }
+    }
+}
+
 /// [`plan`] for the part of the note in `range` only (Edit mode checks the
 /// paragraphs that changed, #3929). The whole note is still annotated, so a
 /// paragraph inside a code fence or front matter stays markup.
 pub fn plan_within(source: &str, range: Range<usize>, max_bytes: usize, max_chunks: usize) -> Plan {
+    plan_languages(source, range, Languages::Fixed, max_bytes, max_chunks)
+}
+
+/// [`plan_within`], split by writing system when `languages` is
+/// [`Languages::Detect`]. `max_chunks` counts requests.
+pub fn plan_languages(
+    source: &str,
+    range: Range<usize>,
+    languages: Languages,
+    max_bytes: usize,
+    max_chunks: usize,
+) -> Plan {
     let segments = annotate(source);
     let mut plan = Plan::default();
     let mut limit = range.end.min(source.len());
@@ -481,14 +516,18 @@ pub fn plan_within(source: &str, range: Range<usize>, max_bytes: usize, max_chun
             .iter()
             .any(|s| s.kind == Kind::Text && !source[s.range.clone()].trim().is_empty());
         if checkable {
-            if plan.chunks.len() == max_chunks {
+            let requests = match languages {
+                Languages::Fixed => vec![parts],
+                Languages::Detect => by_script(source, &parts),
+            };
+            if plan.chunks.len() + requests.len() > max_chunks {
                 plan.unchecked_from = Some(start);
                 break;
             }
-            plan.chunks.push(Chunk {
+            plan.chunks.extend(requests.iter().map(|parts| Chunk {
                 range: start..end,
-                data: data_json(source, &parts),
-            });
+                data: data_json(source, parts),
+            }));
         }
         start = end;
     }
@@ -524,6 +563,128 @@ fn slice(segments: &[Segment], range: Range<usize>) -> Vec<Segment> {
         .map(|s| Segment {
             range: s.range.start.max(range.start)..s.range.end.min(range.end),
             kind: s.kind,
+        })
+        .collect()
+}
+
+/// A rough writing system of a letter. Letters of different systems are
+/// never one language, which is all the split needs; LanguageTool still tells
+/// apart the languages that share one (English, German, …).
+fn script(c: char) -> Option<u32> {
+    if !c.is_alphabetic() {
+        return None;
+    }
+    let code = u32::from(c);
+    Some(match code {
+        0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A => 0,
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => 1,
+        0x0400..=0x052F | 0x1C80..=0x1C8F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => 2,
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => 3,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => 4,
+        // Han with kana: Japanese mixes them, LanguageTool tells it from Chinese.
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => {
+            5
+        }
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => 6,
+        // Any other system: its 128-character block.
+        _ => 0x100 + (code >> 7),
+    })
+}
+
+/// The parts of one stretch, once per writing system its lines are in. Each
+/// line goes with the system most of its letters are in; a line without
+/// letters goes with the line before (the first such lines with the next).
+/// In each request, the checked text of the other systems' lines is sent as
+/// paragraph-break markup. One system: the parts unchanged.
+fn by_script(source: &str, parts: &[Segment]) -> Vec<Vec<Segment>> {
+    // The parts split at line ends, each with its line number.
+    let mut pieces: Vec<(usize, Segment)> = Vec::new();
+    let mut line = 0;
+    for part in parts {
+        let mut at = part.range.start;
+        for (index, _) in source[part.range.clone()].match_indices('\n') {
+            let end = part.range.start + index + 1;
+            pieces.push((
+                line,
+                Segment {
+                    range: at..end,
+                    kind: part.kind,
+                },
+            ));
+            at = end;
+            line += 1;
+        }
+        if at < part.range.end {
+            pieces.push((
+                line,
+                Segment {
+                    range: at..part.range.end,
+                    kind: part.kind,
+                },
+            ));
+        }
+    }
+    let lines = pieces.last().map_or(0, |(line, _)| line + 1);
+    let mut counts: Vec<Vec<(u32, usize)>> = vec![Vec::new(); lines];
+    for (line, piece) in &pieces {
+        if piece.kind != Kind::Text {
+            continue;
+        }
+        for script in source[piece.range.clone()].chars().filter_map(script) {
+            let counts = &mut counts[*line];
+            match counts.iter_mut().find(|(s, _)| *s == script) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((script, 1)),
+            }
+        }
+    }
+    let mut systems: Vec<Option<u32>> = counts
+        .iter()
+        .map(|counts| {
+            // The first of equal counts wins.
+            counts
+                .iter()
+                .fold(None, |best: Option<(u32, usize)>, &(s, n)| match best {
+                    Some((_, m)) if m >= n => best,
+                    _ => Some((s, n)),
+                })
+                .map(|(s, _)| s)
+        })
+        .collect();
+    let first = systems.iter().flatten().next().copied();
+    let mut previous = first;
+    for system in &mut systems {
+        match system {
+            Some(found) => previous = Some(*found),
+            None => *system = previous,
+        }
+    }
+    let mut order: Vec<u32> = Vec::new();
+    for system in systems.iter().flatten() {
+        if !order.contains(system) {
+            order.push(*system);
+        }
+    }
+    if order.len() <= 1 {
+        return vec![parts.to_vec()];
+    }
+    order
+        .iter()
+        .map(|wanted| {
+            pieces
+                .iter()
+                .map(|(line, piece)| {
+                    let other = piece.kind == Kind::Text && systems[*line] != Some(*wanted);
+                    Segment {
+                        range: piece.range.clone(),
+                        kind: if other {
+                            Kind::Markup(BLOCK)
+                        } else {
+                            piece.kind
+                        },
+                    }
+                })
+                .collect()
         })
         .collect()
 }
@@ -805,7 +966,8 @@ pub fn check_within(
     range: Range<usize>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Checked>, CheckError> {
-    let plan = plan_within(source, range, MAX_CHUNK_BYTES, MAX_CHUNKS);
+    let languages = Languages::of(request.language);
+    let plan = plan_languages(source, range, languages, MAX_CHUNK_BYTES, MAX_CHUNKS);
     let mut checked = Checked {
         unchecked_from: plan.unchecked_from,
         ..Checked::default()
@@ -842,6 +1004,10 @@ pub fn check_within(
     if cancelled() {
         return Ok(None);
     }
+    // Requests per writing system return their matches out of note order.
+    checked
+        .matches
+        .sort_by_key(|m| (m.range.start, m.range.end));
     Ok(Some(checked))
 }
 
@@ -999,6 +1165,91 @@ mod tests {
         let text = "Ünïcode wörds\n";
         let plan = plan_within(text, 0..1, MAX_CHUNK_BYTES, MAX_CHUNKS);
         assert_eq!(plan.chunks[0].range, 0..'Ü'.len_utf8());
+    }
+
+    /// The checked text of one planned request.
+    fn chunk_text(chunk: &Chunk) -> String {
+        let data: serde_json::Value = serde_json::from_str(&chunk.data).unwrap();
+        data["annotation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn auto_detection_gets_one_request_per_writing_system() {
+        // #3945: with `auto`, LanguageTool detects one language per request,
+        // so a Russian paragraph and an English one in one request were
+        // checked in one language only.
+        let source = "# Заметка\n\nЭто праверка орфографии.\n- English item with speling\n\n\
+                      Ещё строка, 2026.\n\n```\ncode\n```\nLast teh line.\n";
+        let fixed = plan_languages(
+            source,
+            0..source.len(),
+            Languages::Fixed,
+            MAX_CHUNK_BYTES,
+            4,
+        );
+        assert_eq!(fixed.chunks.len(), 1);
+        let plan = plan_languages(
+            source,
+            0..source.len(),
+            Languages::Detect,
+            MAX_CHUNK_BYTES,
+            4,
+        );
+        assert_eq!(plan.chunks.len(), 2, "{plan:?}");
+        assert!(plan.chunks.iter().all(|c| c.range == (0..source.len())));
+        let russian = chunk_text(&plan.chunks[0]);
+        let english = chunk_text(&plan.chunks[1]);
+        for line in ["Заметка", "Это праверка орфографии.", "Ещё строка, 2026."]
+        {
+            assert!(russian.contains(line) && !english.contains(line), "{line}");
+        }
+        for line in ["English item with speling", "Last teh line."] {
+            assert!(english.contains(line) && !russian.contains(line), "{line}");
+        }
+        assert!(!russian.contains("code") && !english.contains("code"));
+        // Every request still spells out the whole stretch, so LanguageTool
+        // offsets map to the same note bytes.
+        for chunk in &plan.chunks {
+            let data: serde_json::Value = serde_json::from_str(&chunk.data).unwrap();
+            let all: String = data["annotation"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["text"].as_str().or(p["markup"].as_str()).unwrap())
+                .collect();
+            assert_eq!(all, source);
+        }
+        // One writing system: one request, as before.
+        let english = "First speling.\n\nSecond teh paragraph.\n";
+        let plan = plan_languages(
+            english,
+            0..english.len(),
+            Languages::Detect,
+            MAX_CHUNK_BYTES,
+            4,
+        );
+        assert_eq!(plan.chunks.len(), 1);
+        assert_eq!(
+            plan.chunks[0],
+            super::plan(english, MAX_CHUNK_BYTES, 4).chunks[0]
+        );
+        // The request cap counts each writing system's request.
+        let plan = plan_languages(
+            source,
+            0..source.len(),
+            Languages::Detect,
+            MAX_CHUNK_BYTES,
+            1,
+        );
+        assert!(plan.chunks.is_empty());
+        assert_eq!(plan.unchecked_from, Some(0));
+        assert_eq!(Languages::of("AUTO"), Languages::Detect);
+        assert_eq!(Languages::of("en-US"), Languages::Fixed);
     }
 
     #[test]
