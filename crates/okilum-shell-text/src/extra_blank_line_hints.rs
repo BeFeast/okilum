@@ -6,6 +6,7 @@ use gpui::{
 };
 use gpui_component::{input::EditorState, tooltip::Tooltip};
 use okilum_core::render::extra_blank_lines;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_kit::brand;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -34,7 +35,7 @@ pub fn install(cx: &mut Context<EditorState>) {
             let _ = editor.update(cx, |editor, cx| {
                 if editor.source_stamp() == stamp {
                     classified.set(Some(stamp));
-                    editor.set_line_adornments(stamp, lines, marker, cx);
+                    editor.set_line_adornments(stamp.generation, lines, marker, cx);
                 } else {
                     // Another edit arrived during parsing. Start again from the
                     // current revision; the old result never reaches the paint.

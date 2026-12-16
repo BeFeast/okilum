@@ -83,13 +83,21 @@ pub fn repair(text: &str, mut layout: LineLayout) -> LineLayout {
     // Anything bidi did not cover keeps its shaping order at the end.
     order.extend((0..clusters.len()).filter(|&c| !placed[c]));
 
+    let mut run_glyphs: Vec<Vec<_>> = layout
+        .runs
+        .iter_mut()
+        .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+        .collect();
     let mut pen = 0.;
     for c in order {
         let cluster = &clusters[c];
         for &(r, g, offset) in &cluster.glyphs {
-            layout.runs[r].glyphs[g].position.x = px(pen + offset);
+            run_glyphs[r][g].position.x = px(pen + offset);
         }
         pen += cluster.width;
+    }
+    for (run, glyphs) in layout.runs.iter_mut().zip(run_glyphs) {
+        run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
     }
     layout
 }

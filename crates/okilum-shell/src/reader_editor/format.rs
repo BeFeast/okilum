@@ -347,7 +347,7 @@ mod key_tests {
     #[gpui::test]
     fn russian_and_hebrew_layouts_reach_the_formatting_keys(cx: &mut TestAppContext) {
         let (note, visual) = open(cx);
-        let secondary = Modifiers::secondary_key();
+        let secondary = visual.update(|_, cx| Modifiers::secondary_key(cx));
         set(&note, visual, "мир [слово] мир");
         layout_key(visual, secondary, "b", "и");
         assert_eq!(shown(&note, visual), "мир **[слово]** мир", "Russian Б");

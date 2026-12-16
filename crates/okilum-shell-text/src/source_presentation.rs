@@ -5,15 +5,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use gpui_component::input::projection::{
-    ActiveSource, ConcealBias, LineIndent, LineScale, MarkerKind, ProjectedByte, ProjectionBlock,
-    ProjectionDecorations, ProjectionMarker, ProjectionProvider, ProjectionStyle, SourceByte,
-    SourceProjection, SourceSnapshot,
-};
 use okilum_core::{
     source_classifier::{self, Classification, RetainedPresentation, Style},
     source_projection::{Active, Bias, Projection, Snapshot},
     tex,
+};
+use okilum_shell_editor::projection::{
+    ActiveSource, ConcealBias, LineIndent, LineScale, MarkerKind, ProjectedByte, ProjectionBlock,
+    ProjectionDecorations, ProjectionMarker, ProjectionProvider, ProjectionStyle, SourceByte,
+    SourceProjection, SourceSnapshot,
 };
 
 #[path = "source_presentation/code_syntax.rs"]
@@ -298,7 +298,7 @@ impl CachedProvider {
     #[allow(dead_code)] // Standalone projection examples have no preview card.
     pub fn formula_at(
         &self,
-        stamp: gpui_component::input::projection::SourceStamp,
+        stamp: okilum_shell_editor::projection::SourceStamp,
         cursor: usize,
     ) -> Option<FormulaAt> {
         let retained = self.retained.lock().ok()?;
@@ -1530,13 +1530,13 @@ impl SourceProjection for MappedProjection {
                 .id(),
         )
     }
-    fn display_edit(&self, previous: u64) -> Option<gpui_component::input::projection::EditDelta> {
+    fn display_edit(&self, previous: u64) -> Option<okilum_shell_editor::projection::EditDelta> {
         let edit = self
             .math
             .as_ref()
             .map_or(self.reveal.projection().persistent_display(), |m| &m.text)
             .edit_since(previous)?;
-        Some(gpui_component::input::projection::EditDelta {
+        Some(okilum_shell_editor::projection::EditDelta {
             previous: edit.previous,
             old: edit.old,
             inserted: edit.inserted,
@@ -1679,14 +1679,14 @@ fn projected_styles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_component::input::projection::SourceStamp;
+    use okilum_shell_editor::projection::SourceStamp;
     fn source(text: &str) -> SourceSnapshot {
         SourceSnapshot {
             stamp: SourceStamp {
                 document: 5,
                 generation: 9,
             },
-            text: gpui_component::input::projection::SourceText::from(text),
+            text: okilum_shell_editor::projection::SourceText::from(text),
         }
     }
     fn inactive(source: &SourceSnapshot) -> ActiveSource {
@@ -2101,7 +2101,7 @@ mod tests {
         // the previous revision's exact semantic ranges, never its boundary lease.
         for prefix in ["x", "xx"] {
             current.stamp.generation += 1;
-            current.text = gpui_component::input::projection::SourceText::from(format!(
+            current.text = okilum_shell_editor::projection::SourceText::from(format!(
                 "{prefix}{}",
                 original.text
             ));
@@ -2156,23 +2156,21 @@ mod tests {
                 }
                 for foreign in [
                     SourceSnapshot {
-                        stamp: gpui_component::input::projection::SourceStamp {
+                        stamp: okilum_shell_editor::projection::SourceStamp {
                             document: current.stamp.document + 1,
                             ..current.stamp
                         },
                         ..current.clone()
                     },
                     SourceSnapshot {
-                        stamp: gpui_component::input::projection::SourceStamp {
+                        stamp: okilum_shell_editor::projection::SourceStamp {
                             generation: current.stamp.generation + 1,
                             ..current.stamp
                         },
                         ..current.clone()
                     },
                     SourceSnapshot {
-                        text: gpui_component::input::projection::SourceText::from(
-                            "different bytes",
-                        ),
+                        text: okilum_shell_editor::projection::SourceText::from("different bytes"),
                         ..current.clone()
                     },
                 ] {
@@ -2215,7 +2213,7 @@ mod tests {
             // Each step is one edit on top of the previous revision.
             let mut current = source.clone();
             current.stamp.generation += 1 + step as u64;
-            current.text = gpui_component::input::projection::SourceText::from(text);
+            current.text = okilum_shell_editor::projection::SourceText::from(text);
             // An unclassified revision draws the markers a fresh parse would.
             let updated = provider.compose(&current, &inactive(&current)).unwrap();
             let fresh = CachedProvider::classify(current.clone());
@@ -2298,7 +2296,7 @@ mod tests {
                     generation: original.stamp.generation + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let frame = provider.compose(&current, &inactive(&current)).unwrap();
             let fresh = CachedProvider::classify(current.clone());
@@ -2368,7 +2366,7 @@ mod tests {
                         generation: original.stamp.generation + step as u64,
                         ..original.stamp
                     },
-                    text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                    text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                 };
                 let frame = provider
                     .compose(&current, &inactive(&current))
@@ -2407,7 +2405,7 @@ mod tests {
                         generation: original.stamp.generation + step as u64,
                         ..original.stamp
                     },
-                    text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                    text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                 };
                 let frame = provider
                     .compose(&current, &inactive(&current))
@@ -2457,7 +2455,7 @@ mod tests {
                             generation: original.stamp.generation + step as u64,
                             ..original.stamp
                         },
-                        text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                        text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
                     };
                     let frame = provider
                         .compose(&current, &inactive(&current))
@@ -2514,7 +2512,7 @@ mod tests {
                     generation: original.stamp.generation + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let frame = provider
                 .compose(&current, &inactive(&current))
@@ -2538,7 +2536,7 @@ mod tests {
 
     #[test]
     fn quote_markers_reveal_as_their_own_element_not_the_whole_quote() {
-        use gpui_component::input::projection::{LayoutStamp, MarkerKind, PinnedProjection};
+        use okilum_shell_editor::projection::{LayoutStamp, MarkerKind, PinnedProjection};
         let source = source("> first **line**\n> second line\n");
         let provider = CachedProvider::classify(source.clone());
         let stamp = LayoutStamp {
@@ -2573,7 +2571,7 @@ mod tests {
 
     #[test]
     fn pinned_marker_policy_uses_its_projection_and_only_allows_raw_safety_override() {
-        use gpui_component::input::projection::{LayoutStamp, PinnedProjection};
+        use okilum_shell_editor::projection::{LayoutStamp, PinnedProjection};
         let source = source("[label](destination) tail e\u{301}");
         let provider = CachedProvider::classify(source.clone());
         let idle = inactive(&source);
@@ -2626,7 +2624,7 @@ mod tests {
         ));
         let mut stale = source.clone();
         stale.text =
-            gpui_component::input::projection::SourceText::from("same stamp but wrong source");
+            okilum_shell_editor::projection::SourceText::from("same stamp but wrong source");
         assert!(pin.marker_scope_is_raw(stamp, &stale, &scope, &idle));
         stale = source.clone();
         stale.stamp.generation += 1;
@@ -3084,7 +3082,7 @@ This paragraph remains ordinary Markdown.
                 ..source.clone()
             },
             SourceSnapshot {
-                text: gpui_component::input::projection::SourceText::from("**other**\n\nend"),
+                text: okilum_shell_editor::projection::SourceText::from("**other**\n\nend"),
                 ..source.clone()
             },
         ] {
@@ -3101,7 +3099,7 @@ This paragraph remains ordinary Markdown.
                     generation: original.stamp.generation + step,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(
+                text: okilum_shell_editor::projection::SourceText::from(
                     original
                         .text
                         .replace("TOP text", &format!("TOP текст{step}")),
@@ -3149,7 +3147,7 @@ This paragraph remains ordinary Markdown.
                     generation: original.stamp.generation + 1 + step as u64,
                     ..original.stamp
                 },
-                text: gpui_component::input::projection::SourceText::from(text.as_str()),
+                text: okilum_shell_editor::projection::SourceText::from(text.as_str()),
             };
             let caret = ActiveSource {
                 anchor: SourceByte(at + 1),
@@ -3693,7 +3691,7 @@ This paragraph remains ordinary Markdown.
                     })
                     .map(|style| format!("{style:?}"))
                     .collect();
-                let indent = gpui_component::input::projection::line_indent(p.line_indents(), line);
+                let indent = okilum_shell_editor::projection::line_indent(p.line_indents(), line);
                 (display[..prefix].to_owned(), styles, indent)
             };
             let expected = shown(&idle);
@@ -3726,11 +3724,9 @@ This paragraph remains ordinary Markdown.
 #[cfg(test)]
 mod rope_revision_tests {
     use super::*;
-    use gpui_component::{
-        input::projection::{SourceStamp, SourceText},
-        Rope,
-    };
+    use gpui_component::Rope;
     use okilum_core::source_projection::revision::{reset_work, take_work};
+    use okilum_shell_editor::projection::{SourceStamp, SourceText};
     use std::io::Write as _;
 
     #[test]
@@ -3798,7 +3794,7 @@ mod rope_revision_tests {
                     text: source.text.edited(rope, at..at + 1, 1),
                 };
                 reset_work();
-                gpui_component::input::projection::take_flattened_bytes();
+                okilum_shell_editor::projection::take_flattened_bytes();
                 let frame = provider
                     .compose(&edited, &active)
                     .expect("retained receipt");
@@ -3813,7 +3809,7 @@ mod rope_revision_tests {
                         && work.display_bytes < line_bytes * 2 + 4096,
                     "{bytes}: {work:?}"
                 );
-                assert_eq!(gpui_component::input::projection::take_flattened_bytes(), 0);
+                assert_eq!(okilum_shell_editor::projection::take_flattened_bytes(), 0);
                 assert!(
                     frame
                         .display_edit(before.display_revision().unwrap())

@@ -1,10 +1,10 @@
 //! Revision-bound projection and native undo grouping for an active table grid.
-use gpui_component::input::projection::{
+use gpui_component::input::RopeExt as _;
+use okilum_shell_editor::projection::{
     ActiveSource, ConcealBias, LineIndent, LineScale, ProjectedByte, ProjectionBlock,
     ProjectionDecorations, ProjectionMarker, ProjectionProvider, ProjectionStyle, SourceByte,
     SourceProjection, SourceSnapshot, SourceStamp,
 };
-use gpui_component::input::RopeExt as _;
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy)]
@@ -213,7 +213,7 @@ impl SourceProjection for GridProjection {
     fn display_revision(&self) -> Option<u64> {
         self.base.display_revision()
     }
-    fn display_edit(&self, previous: u64) -> Option<gpui_component::input::projection::EditDelta> {
+    fn display_edit(&self, previous: u64) -> Option<okilum_shell_editor::projection::EditDelta> {
         self.base.display_edit(previous)
     }
     fn styles(&self) -> &[ProjectionStyle] {
@@ -343,11 +343,9 @@ mod projection_tests {
 
     #[test]
     fn grid_wrapper_keeps_native_display_receipts_without_flattening_notes() {
-        use gpui_component::{
-            input::projection::{take_flattened_bytes, SourceText},
-            Rope,
-        };
+        use gpui_component::Rope;
         use okilum_core::source_projection::revision::{reset_work, take_work};
+        use okilum_shell_editor::projection::{take_flattened_bytes, SourceText};
         let text = "Before **bold**\n\n| A |\n|---|\n| row |\n\nAfter\n";
         let source = SourceSnapshot {
             stamp: SourceStamp {
@@ -448,7 +446,7 @@ mod projection_tests {
                 document: 4,
                 generation: 2,
             },
-            text: gpui_component::input::projection::SourceText::from(
+            text: okilum_shell_editor::projection::SourceText::from(
                 "Before\n\n| A | B |\n|---|---|\n| one | two |\n\nAfter",
             ),
         };
@@ -507,7 +505,7 @@ mod projection_tests {
             .is_empty());
         stale = source.clone();
         stale.text =
-            gpui_component::input::projection::SourceText::from(source.text.replace("one", "new"));
+            okilum_shell_editor::projection::SourceText::from(source.text.replace("one", "new"));
         assert!(provider
             .compose(&stale, &active)
             .unwrap()

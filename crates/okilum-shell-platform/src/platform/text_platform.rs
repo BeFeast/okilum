@@ -209,7 +209,19 @@ impl Platform for TextPlatform {
     fn show_system_notification(&self, notification: SystemNotification) {
         self.inner.show_system_notification(notification)
     }
-    fn dismiss_system_notification(&self, tag: &str) {
+    fn platform_info(&self) -> gpui::PlatformInfo {
+        self.inner.platform_info()
+    }
+    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_displays_changed(callback)
+    }
+    fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
+        self.inner.on_system_sleep(callback)
+    }
+    fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<gpui::ActivityGuard>> {
+        self.inner.prevent_idle_sleep(reason)
+    }
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         self.inner.dismiss_system_notification(tag)
     }
     fn on_system_notification_response(

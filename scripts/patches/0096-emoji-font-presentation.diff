@@ -1,413 +1,33 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 91261060..019b2f3c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3831,6 +3831,7 @@ dependencies = [
+  "tracing",
+  "unicode-bidi",
+  "unicode-linebreak",
++ "unicode-properties",
+  "unicode-segmentation",
+  "web-time",
+  "windows 0.62.2",
 diff --git a/crates/base/Cargo.toml b/crates/base/Cargo.toml
+index 78f063cd..93d704d2 100644
 --- a/crates/base/Cargo.toml
 +++ b/crates/base/Cargo.toml
-@@ -45,6 +45,7 @@
- tracing.workspace = true
- unicode-linebreak = "0.1.5"
- unicode-segmentation = "1.12.0"
-+unicode-properties = "0.1.4"
+@@ -64,6 +64,7 @@ tracing.workspace = true
+ sys-locale = "0.3"
  unicode-bidi = "0.3.18"
- web-time = "1"
- syntect.workspace = true
-diff --git a/crates/base/src/lib.rs b/crates/base/src/lib.rs
---- a/crates/base/src/lib.rs
-+++ b/crates/base/src/lib.rs
-@@ -25,6 +25,7 @@
- mod element_ext;
- mod event;
- mod focus_trap;
-+pub(crate) mod font_presentation;
- mod geometry;
- mod global_state;
- mod history;
-diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
---- a/crates/base/src/text/inline.rs
-+++ b/crates/base/src/text/inline.rs
-@@ -201,7 +201,11 @@
-     if ix < text.len() {
-         runs.push(default_style.to_run(text.len() - ix));
-     }
--    runs
-+    if crate::font_presentation::has_emoji(text) {
-+        crate::font_presentation::font_runs(text, &runs).into_owned()
-+    } else {
-+        runs
-+    }
- }
-
- /// A inline element used to render a inline text and support selectable.
-@@ -1645,3 +1649,247 @@
-         ));
-     }
- }
-+
-+#[cfg(test)]
-+mod font_presentation_regressions {
-+    use super::{InlineHighlight, text_runs};
-+    use gpui::{
-+        FontWeight, HighlightStyle, LineFragment, TextStyle, TextSystem, WindowTextSystem, px,
-+    };
-+    use std::sync::Arc;
-+    use unicode_segmentation::UnicodeSegmentation;
-+
-+    fn system() -> WindowTextSystem {
-+        // Both faces cover every code point, but Mono is twice as wide. A
-+        // missing-glyph-only policy cannot accidentally pass these controls.
-+        WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(
-+            super::test_fonts::WideMonoTextSystem,
-+        ))))
-+    }
-+
-+    #[test]
-+    fn code_block_emoji_gets_color_font_despite_primary_coverage() {
-+        let text = "// ✅ ❌ ✔ ✅︎";
-+        let style = TextStyle {
-+            font_family: "Mono".into(),
-+            ..Default::default()
-+        };
-+        let color: gpui::Hsla = gpui::rgb(0x287a30).into();
-+        let highlights = [(
-+            0..text.len(),
-+            InlineHighlight::from(HighlightStyle {
-+                color: Some(color),
-+                font_weight: Some(FontWeight::BOLD),
-+                ..Default::default()
-+            }),
-+        )];
-+        let runs = text_runs(text, &style, &highlights);
-+        let mut offset = 0;
-+        let mut colored = Vec::new();
-+        for run in &runs {
-+            let span = &text[offset..offset + run.len];
-+            if run.font.family.as_ref() != "Mono" {
-+                colored.push(span);
-+                assert_eq!(run.font.weight, FontWeight::NORMAL);
-+                let expected = if cfg!(target_os = "macos") {
-+                    "Apple Color Emoji"
-+                } else if cfg!(target_os = "windows") {
-+                    "Segoe UI Emoji"
-+                } else {
-+                    "Noto Color Emoji"
-+                };
-+                assert_eq!(run.font.family.as_ref(), expected);
-+            }
-+            assert_eq!(run.color, color);
-+            offset += run.len;
-+        }
-+        assert_eq!(
-+            colored,
-+            ["✅", "❌"],
-+            "code emoji presentation must override primary glyph coverage"
-+        );
-+        assert_eq!(offset, text.len());
-+        let system = system();
-+        let actual = system.layout_line(text, px(20.), &runs, None).width;
-+        let old = system
-+            .layout_line(text, px(20.), &[style.to_run(text.len())], None)
-+            .width;
-+        assert!(
-+            actual < old,
-+            "positive control: chosen font changes real shaping metrics"
-+        );
-+    }
-+
-+    #[test]
-+    fn emoji_wrap_width_matches_shaped_width_without_splitting_clusters() {
-+        let text = "x👩🏽‍💻✅❌z";
-+        let style = TextStyle {
-+            font_family: "Mono".into(),
-+            ..Default::default()
-+        };
-+        let system = system();
-+        let size = px(20.);
-+        let runs = text_runs(text, &style, &[]);
-+        let drawn = system.layout_line(text, size, &runs, None).width;
-+        let fragments =
-+            crate::font_presentation::line_fragments(text, &style.font(), size, &system);
-+        let measured = fragments
-+            .iter()
-+            .map(|f| match f {
-+                LineFragment::Text { text } => {
-+                    system
-+                        .layout_line(text, size, &[style.to_run(text.len())], None)
-+                        .width
-+                }
-+                LineFragment::Element { width, .. } => *width,
-+            })
-+            .sum::<gpui::Pixels>();
-+        assert_eq!(
-+            measured, drawn,
-+            "wrapping and painting must resolve the same fonts"
-+        );
-+        assert_eq!(
-+            fragments
-+                .iter()
-+                .filter(|f| matches!(f, LineFragment::Element { .. }))
-+                .count(),
-+            3
-+        );
-+        let mut wrapper = system.line_wrapper(style.font(), size);
-+        let boundaries = wrapper
-+            .wrap_line(&fragments, px(60.))
-+            .map(|b| b.ix)
-+            .collect::<Vec<_>>();
-+        let valid = text
-+            .grapheme_indices(true)
-+            .map(|(i, _)| i)
-+            .chain(std::iter::once(text.len()))
-+            .collect::<Vec<_>>();
-+        assert!(
-+            !boundaries.is_empty(),
-+            "positive control: narrow width must wrap"
-+        );
-+        assert!(
-+            boundaries.iter().all(|b| valid.contains(b)),
-+            "wrap must keep a complete emoji sequence"
-+        );
-+    }
-+
-+    struct MissingEmojiFont(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-+
-+    impl gpui::PlatformTextSystem for MissingEmojiFont {
-+        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
-+            super::test_fonts::WideMonoTextSystem.add_fonts(fonts)
-+        }
-+        fn all_font_names(&self) -> Vec<String> {
-+            vec!["Body".into(), "Mono".into()]
-+        }
-+        fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
-+            if descriptor.family.as_ref().contains("Emoji") {
-+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-+                anyhow::bail!("synthetic platform has no emoji font");
-+            }
-+            super::test_fonts::WideMonoTextSystem.font_id(descriptor)
-+        }
-+        fn font_metrics(&self, id: gpui::FontId) -> gpui::FontMetrics {
-+            super::test_fonts::WideMonoTextSystem.font_metrics(id)
-+        }
-+        fn typographic_bounds(
-+            &self,
-+            id: gpui::FontId,
-+            glyph: gpui::GlyphId,
-+        ) -> anyhow::Result<gpui::Bounds<f32>> {
-+            super::test_fonts::WideMonoTextSystem.typographic_bounds(id, glyph)
-+        }
-+        fn advance(
-+            &self,
-+            id: gpui::FontId,
-+            glyph: gpui::GlyphId,
-+        ) -> anyhow::Result<gpui::Size<f32>> {
-+            super::test_fonts::WideMonoTextSystem.advance(id, glyph)
-+        }
-+        fn glyph_for_char(&self, id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
-+            super::test_fonts::WideMonoTextSystem.glyph_for_char(id, ch)
-+        }
-+        fn glyph_raster_bounds(
-+            &self,
-+            params: &gpui::RenderGlyphParams,
-+        ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
-+            super::test_fonts::WideMonoTextSystem.glyph_raster_bounds(params)
-+        }
-+        fn rasterize_glyph(
-+            &self,
-+            params: &gpui::RenderGlyphParams,
-+            bounds: gpui::Bounds<gpui::DevicePixels>,
-+        ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
-+            super::test_fonts::WideMonoTextSystem.rasterize_glyph(params, bounds)
-+        }
-+        fn recommended_rendering_mode(
-+            &self,
-+            id: gpui::FontId,
-+            size: gpui::Pixels,
-+        ) -> gpui::TextRenderingMode {
-+            super::test_fonts::WideMonoTextSystem.recommended_rendering_mode(id, size)
-+        }
-+        fn layout_line(
-+            &self,
-+            text: &str,
-+            size: gpui::Pixels,
-+            runs: &[gpui::FontRun],
-+        ) -> gpui::LineLayout {
-+            super::test_fonts::WideMonoTextSystem.layout_line(text, size, runs)
-+        }
-+    }
-+
-+    #[test]
-+    fn unavailable_emoji_font_uses_gpui_fallback_for_shaping_and_wrapping() {
-+        use gpui::{GlyphId, LineFragment, TextSystem};
-+        use std::sync::{
-+            Arc,
-+            atomic::{AtomicUsize, Ordering},
-+        };
-+        let rejected = Arc::new(AtomicUsize::new(0));
-+        let system = WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(MissingEmojiFont(
-+            rejected.clone(),
-+        )))));
-+        let style = TextStyle {
-+            font_family: "Mono".into(),
-+            ..Default::default()
-+        };
-+        let text = "x✅❌y";
-+        let runs = [style.to_run(text.len())];
-+        let runs = crate::font_presentation::font_runs(text, &runs);
-+        let size = gpui::px(20.);
-+        let shaped = system.layout_line(text, size, &runs, None);
-+        assert!(
-+            rejected.load(Ordering::Relaxed) > 0,
-+            "positive control: requested emoji face was unavailable"
-+        );
-+        let glyphs = shaped
-+            .runs
-+            .iter()
-+            .flat_map(|r| &r.glyphs)
-+            .map(|g| g.id)
-+            .collect::<Vec<_>>();
-+        assert_eq!(
-+            glyphs,
-+            text.chars().map(|c| GlyphId(c as u32)).collect::<Vec<_>>(),
-+            "fallback retains every glyph instead of a missing-glyph box"
-+        );
-+        let measured = crate::font_presentation::line_fragments(text, &style.font(), size, &system)
-+            .iter()
-+            .map(|f| match f {
-+                LineFragment::Text { text } => {
-+                    system
-+                        .layout_line(text, size, &[style.to_run(text.len())], None)
-+                        .width
-+                }
-+                LineFragment::Element { width, .. } => *width,
-+            })
-+            .sum::<gpui::Pixels>();
-+        assert_eq!(
-+            measured, shaped.width,
-+            "both paths use the same upstream fallback"
-+        );
-+    }
-+}
-diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
---- a/crates/base/src/text/inline_flow.rs
-+++ b/crates/base/src/text/inline_flow.rs
-@@ -895,7 +895,9 @@
-             continue;
-         }
-         if cursor < start {
--            fragments.push(WrapLineFragment::text(&text[cursor..start]));
-+            fragments.extend(crate::font_presentation::line_fragments(
-+                &text[cursor..start], &text_style.font(), font_size, window.text_system(),
-+            ));
-         }
-         let span = &text[start..end];
-         let runs = text_runs(span, text_style, &[(0..span.len(), highlight.clone())]);
-@@ -907,7 +909,9 @@
-         cursor = end;
-     }
-     if cursor < range.end {
--        fragments.push(WrapLineFragment::text(&text[cursor..range.end]));
-+        fragments.extend(crate::font_presentation::line_fragments(
-+            &text[cursor..range.end], &text_style.font(), font_size, window.text_system(),
-+        ));
-     }
- }
-
-diff --git a/crates/base/src/input/base/movement.rs b/crates/base/src/input/base/movement.rs
---- a/crates/base/src/input/base/movement.rs
-+++ b/crates/base/src/input/base/movement.rs
-@@ -385,8 +385,10 @@
-                 &last.font,
-                 gpui::black(),
-             );
-+            let subtext = text[range.clone()].to_string();
-+            let runs = crate::font_presentation::font_runs(&subtext, &runs);
-             shaped.push(window.text_system().shape_line(
--                text[range.clone()].to_string().into(),
-+                subtext.into(),
-                 last.font_size * map.line_scale(row),
-                 &runs,
-                 None,
-diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
---- a/crates/base/src/input/base/element.rs
-+++ b/crates/base/src/input/base/element.rs
-@@ -1561,15 +1561,16 @@
-             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
-             debug_assert!(aligned_runs.is_none(), "source runs must use UTF-8 byte boundaries of the shaped string");
-             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
-+            let line_runs = crate::font_presentation::font_runs(&text, line_runs);
-             let shape_start = attribution::now();
-                 let shaped_line = window
-                 .text_system()
--                .shape_line(text, font_size, line_runs, None);
-+                .shape_line(text, font_size, &line_runs, None);
-             trace.shape_finished(shape_start);
-
-             let line_layout = LineLayout::new()
-                 .lines(smallvec::smallvec![shaped_line])
--                .with_background(has_background(line_runs))
-+                .with_background(has_background(&line_runs))
-                 .with_whitespaces(whitespace_indicators);
-             return vec![line_layout];
-         }
-@@ -1637,6 +1638,7 @@
-                 let aligned_runs = align_runs_to_char_boundaries(&sub_line, &line_runs);
-                 debug_assert!(aligned_runs.is_none(), "source runs must use UTF-8 byte boundaries of the shaped string");
-                 let line_runs = aligned_runs.unwrap_or(line_runs);
-+                let line_runs = crate::font_presentation::font_runs(&sub_line, &line_runs);
-                 let shape_start = attribution::now();
-                 let shaped_line = window
-                     .text_system()
-diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
---- a/crates/base/src/input/editor/display_map/text_wrapper.rs
-+++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
-@@ -308,14 +308,22 @@
-         let mut line_wrapper = cx
-             .text_system()
-             .line_wrapper(self.font.clone(), self.font_size);
-+        let font = self.font.clone();
-+        let font_size = self.font_size;
-+        let text_system = cx.text_system().clone();
-+        let mut emoji_system = None;
-         self._update(
-             changed_text,
-             range,
-             new_text,
-             &mut |line_str, wrap_width| {
--                line_wrapper
--                    .wrap_line(&[LineFragment::text(line_str)], wrap_width)
--                    .collect()
-+                let fragments = if crate::font_presentation::has_emoji(line_str) {
-+                    let system = emoji_system.get_or_insert_with(|| gpui::WindowTextSystem::new(text_system.clone()));
-+                    crate::font_presentation::line_fragments(line_str, &font, font_size, system)
-+                } else {
-+                    vec![LineFragment::text(line_str)]
-+                };
-+                line_wrapper.wrap_line(&fragments, wrap_width).collect()
-             },
-         );
-     }
-@@ -437,6 +445,9 @@
-             let font_size = self.font_size * crate::input::projection::line_scale(scales, row);
-             styles.advance(start..start + line.len());
-             let full_runs = styles.runs(start..start + line.len(), &self.font, gpui::black());
-+            let full_runs = if crate::font_presentation::has_emoji(&line) {
-+                crate::font_presentation::font_runs(&line, &full_runs).into_owned()
-+            } else { full_runs };
-             let key = super::projected_cache::LineKey::new(
-                 &line, &full_runs, font_size, self.wrap_width, window.scale_factor(),
-                 crate::input::projection::line_hang(scales, row), hang_room);
-@@ -460,7 +471,8 @@
-                 0
-             };
-             let runs = if hang == 0 { full_runs } else {
--                styles.runs(start + hang..start + line.len(), &self.font, gpui::black())
-+                let runs = styles.runs(start + hang..start + line.len(), &self.font, gpui::black());
-+                crate::font_presentation::font_runs(&line[hang..], &runs).into_owned()
-             };
-             let shape_start = attribution::now();
-             let shaped = window
+ unicode-linebreak = "0.1.5"
++unicode-properties = "0.1.3"
+ unicode-segmentation = "1.12.0"
+ web-time.workspace = true
+ 
 diff --git a/crates/base/src/font_presentation.rs b/crates/base/src/font_presentation.rs
 new file mode 100644
+index 00000000..0621806b
 --- /dev/null
 +++ b/crates/base/src/font_presentation.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,186 @@
 +//! Unicode emoji presentation is a font choice, not a missing-glyph fallback.
 +use gpui::{
 +    Font, FontFeatures, FontStyle, FontWeight, LineFragment, Pixels, TextRun, TextStyle,
@@ -563,8 +183,7 @@ new file mode 100644
 +
 +    #[test]
 +    fn unicode_presentation_overrides_coverage_but_respects_text_selectors() {
-+        for text in ["✅", "❌", "⚠️", "✔️", "👍🏽", "👩🏽‍💻", "🇮🇱", "1️⃣", "1⃣"]
-+        {
++        for text in ["✅", "❌", "⚠️", "✔️", "👍🏽", "👩🏽‍💻", "🇮🇱", "1️⃣", "1⃣"] {
 +            assert!(has_emoji(text), "{text}");
 +        }
 +        for text in ["✔", "⚠", "©", "1", "#", "✅︎", "A", "ב‍ב", "क्‍ष"] {
@@ -595,3 +214,515 @@ new file mode 100644
 +        assert_eq!(actual.iter().map(|r| r.len).sum::<usize>(), text.len());
 +    }
 +}
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 06d3373d..5667a4fd 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -44,6 +44,11 @@ mod diagnostic_tests;
+ 
+ const UNNECESSARY_DIAGNOSTIC_FADE_OUT: f32 = 0.5;
+ 
++/// Apply Unicode emoji font presentation before shaping an editor row.
++fn shape_input_runs<'a>(text: &str, runs: &'a [TextRun]) -> std::borrow::Cow<'a, [TextRun]> {
++    crate::font_presentation::font_runs(text, runs)
++}
++
+ fn diagnostic_highlight_style(
+     severity: DiagnosticSeverity,
+     tags: &[DiagnosticTag],
+@@ -3346,16 +3351,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             let text: SharedString = display_text.to_string().into();
+             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
+             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
++            let line_runs = shape_input_runs(&text, line_runs);
+             let shape_start = attribution::now();
+             let mut shaped_line = window
+                 .text_system()
+-                .shape_line(text, font_size, line_runs, None);
++                .shape_line(text, font_size, &line_runs, None);
+             trace.shape_finished(shape_start);
+             expand_tabs(&mut shaped_line, tab_stop);
+ 
+             let line_layout = LineLayout::new()
+                 .lines(smallvec::smallvec![shaped_line])
+-                .with_background(has_background(line_runs))
++                .with_background(has_background(&line_runs))
+                 .with_whitespaces(whitespace_indicators);
+             return vec![line_layout];
+         }
+@@ -3472,6 +3478,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                 let line_runs =
+                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
++                let line_runs = shape_input_runs(&sub_line, &line_runs);
+                 let shape_start = attribution::now();
+                 let mut shaped_line = window
+                     .text_system()
+@@ -3634,6 +3641,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+         };
+         let sub_line: SharedString = cells.text()[range.clone()].to_string().into();
+         let line_runs = align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
++        let line_runs = shape_input_runs(&sub_line, &line_runs);
+         let shaped = window
+             .text_system()
+             .shape_line(sub_line, font_size, &line_runs, None);
+@@ -11851,4 +11859,56 @@ mod tests {
+             "zoom anchor must keep line 62 at the same viewport y: before={before_screen_y}, after={after_screen_y}"
+         );
+     }
++
++    #[gpui::test]
++    fn editor_emoji_presentation_uses_emoji_font_runs_for_shaping_and_wrapping(
++        cx: &mut TestAppContext,
++    ) {
++        cx.update(crate::init);
++        let text = "// ✅ ❌ ✔ ✅︎";
++        let mut editor = None;
++        let window = cx.open_window(size(px(400.), px(160.)), |window, cx| {
++            let state = cx.new(|cx| {
++                let mut state = EditorState::new(window, cx);
++                state.set_value(text, window, cx);
++                state
++            });
++            editor = Some(state.clone());
++            struct Harness(Entity<EditorState>);
++            impl Render for Harness {
++                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                    div().size_full().child(Editor::new(&self.0))
++                }
++            }
++            Harness(state)
++        });
++        let editor = editor.unwrap();
++        let visual = VisualTestContext::from_window(window.into(), cx);
++        visual.run_until_parked();
++
++        // Verify the editor shaping hook splits emoji clusters onto the OS color emoji family
++        // while keeping text-presentation glyphs on the primary font.
++        let base_style = gpui::TextStyle {
++            font_family: "Mono".into(),
++            ..Default::default()
++        };
++        let base_runs = [base_style.to_run(text.len())];
++        let runs = shape_input_runs(text, &base_runs);
++        let mut offset = 0;
++        let mut emoji_spans = Vec::new();
++        for run in runs.iter() {
++            if run.font.family.as_ref() != "Mono" {
++                emoji_spans.push(&text[offset..offset + run.len]);
++            }
++            offset += run.len;
++        }
++        assert_eq!(offset, text.len());
++        assert_eq!(emoji_spans, ["✅", "❌"]);
++
++        editor.read_with(&visual, |state, _| {
++            let layout = state.last_layout.as_ref().expect("painted editor");
++            assert_eq!(layout.lines.len(), 1);
++            assert_eq!(layout.lines[0].wrapped_lines[0].text.as_ref(), text);
++        });
++    }
+ }
+diff --git a/crates/base/src/input/editor/display_map/inline_line.rs b/crates/base/src/input/editor/display_map/inline_line.rs
+index 68465cf7..cebf79da 100644
+--- a/crates/base/src/input/editor/display_map/inline_line.rs
++++ b/crates/base/src/input/editor/display_map/inline_line.rs
+@@ -123,6 +123,7 @@ impl InputLine {
+         matches!(&self.content, Content::Inline(fragments) if fragments.iter().any(|f| f.cells.is_some()))
+     }
+ 
++
+     /// Byte ranges of this row that are painted with shaped glyphs.
+     pub(crate) fn shaped_ranges(&self) -> Vec<Range<usize>> {
+         match &self.content {
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index a968e7a6..ba395b7f 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -917,19 +917,16 @@ impl TextWrapper {
+         let wrapping_indent = self.wrapping_indent;
+         let tab_stop = tab_stop_width(&text_system, &font, font_size, self.tab_size);
+         let layout = |text: &str| {
+-            text_system.layout_line(
+-                text,
+-                font_size,
+-                &[gpui::TextRun {
+-                    len: text.len(),
+-                    font: font.clone(),
+-                    color: gpui::black(),
+-                    background_color: None,
+-                    underline: None,
+-                    strikethrough: None,
+-                }],
+-                None,
+-            )
++            let base = [gpui::TextRun {
++                len: text.len(),
++                font: font.clone(),
++                color: gpui::black(),
++                background_color: None,
++                underline: None,
++                strikethrough: None,
++            }];
++            let runs = crate::font_presentation::font_runs(text, &base);
++            text_system.layout_line(text, font_size, &runs, None)
+         };
+         let shaped = |text: &str| expanded_width(&layout(text), text, tab_stop);
+         // `text` starts at buffer offset `start` and is drawn in `spans` where they cover it.
+@@ -959,6 +956,7 @@ impl TextWrapper {
+                 offset = to;
+             }
+             run(text.len() - offset, font.clone());
++            let runs = crate::font_presentation::font_runs(text, &runs);
+             let layout = text_system.layout_line(text, font_size, &runs, None);
+             expanded_width(&layout, text, tab_stop)
+         };
+@@ -1014,7 +1012,17 @@ impl TextWrapper {
+                     has_elements = true;
+                 }
+                 if offset < range.start {
+-                    fragments.push(LineFragment::text(&line_str[offset..range.start]));
++                    let piece = &line_str[offset..range.start];
++                    if crate::font_presentation::has_emoji(piece) {
++                        fragments.extend(crate::font_presentation::line_fragments(
++                            piece,
++                            &font,
++                            font_size,
++                            &text_system,
++                        ));
++                    } else {
++                        fragments.push(LineFragment::text(piece));
++                    }
+                 }
+                 fragments.push(LineFragment::element(*width, range.len()));
+                 offset = range.end;
+@@ -1098,7 +1106,17 @@ impl TextWrapper {
+                 return measured_wrap(line_str, wrap_width, wrapping_indent, &mut scratch, cached);
+             }
+             if offset < line_str.len() {
+-                fragments.push(LineFragment::text(&line_str[offset..]));
++                let piece = &line_str[offset..];
++                if crate::font_presentation::has_emoji(piece) {
++                    fragments.extend(crate::font_presentation::line_fragments(
++                        piece,
++                        &font,
++                        font_size,
++                        &text_system,
++                    ));
++                } else {
++                    fragments.push(LineFragment::text(piece));
++                }
+             }
+             // Inline element widths retain the original wrapper; no safe interval is inferred.
+             MeasuredWrap::uncached(
+diff --git a/crates/base/src/lib.rs b/crates/base/src/lib.rs
+index a7aee683..48deda5b 100644
+--- a/crates/base/src/lib.rs
++++ b/crates/base/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod dock;
+ mod element_ext;
+ mod event;
+ mod focus_trap;
++pub(crate) mod font_presentation;
+ mod geometry;
+ mod global_state;
+ pub mod grid_layout;
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 3be2fd1c..e7e82eb7 100644
+--- a/crates/base/src/text/inline.rs
++++ b/crates/base/src/text/inline.rs
+@@ -340,7 +340,11 @@ pub(super) fn text_runs(
+     if ix < text.len() {
+         runs.push(default_style.to_run(text.len() - ix));
+     }
+-    runs
++    if crate::font_presentation::has_emoji(text) {
++        crate::font_presentation::font_runs(text, &runs).into_owned()
++    } else {
++        runs
++    }
+ }
+ 
+ /// `highlights` with the link at `range` recolored to `color`, keeping each
+@@ -4346,3 +4350,249 @@ mod uniform_list_tests {
+         check(true, cx);
+     }
+ }
++
++#[cfg(test)]
++mod font_presentation_regressions {
++    use super::{InlineHighlight, text_runs};
++    use gpui::{
++        FontWeight, HighlightStyle, LineFragment, TextStyle, TextSystem, WindowTextSystem, px,
++    };
++    use std::sync::Arc;
++    use unicode_segmentation::UnicodeSegmentation;
++
++    fn system() -> WindowTextSystem {
++        // Both faces cover every code point, but Mono is twice as wide. A
++        // missing-glyph-only policy cannot accidentally pass these controls.
++        WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(
++            super::test_fonts::WideMonoTextSystem,
++        ))))
++    }
++
++    #[test]
++    fn code_block_emoji_gets_color_font_despite_primary_coverage() {
++        let text = "// ✅ ❌ ✔ ✅︎";
++        let style = TextStyle {
++            font_family: "Mono".into(),
++            ..Default::default()
++        };
++        let color: gpui::Hsla = gpui::rgb(0x287a30).into();
++        let highlights = [(
++            0..text.len(),
++            InlineHighlight::from(HighlightStyle {
++                color: Some(color),
++                font_weight: Some(FontWeight::BOLD),
++                ..Default::default()
++            }),
++        )];
++        let runs = text_runs(text, &style, &highlights);
++        let mut offset = 0;
++        let mut colored = Vec::new();
++        for run in &runs {
++            let span = &text[offset..offset + run.len];
++            if run.font.family.as_ref() != "Mono" {
++                colored.push(span);
++                assert_eq!(run.font.weight, FontWeight::NORMAL);
++                let expected = if cfg!(target_os = "macos") {
++                    "Apple Color Emoji"
++                } else if cfg!(target_os = "windows") {
++                    "Segoe UI Emoji"
++                } else {
++                    "Noto Color Emoji"
++                };
++                assert_eq!(run.font.family.as_ref(), expected);
++            }
++            assert_eq!(run.color, color);
++            offset += run.len;
++        }
++        assert_eq!(
++            colored,
++            ["✅", "❌"],
++            "code emoji presentation must override primary glyph coverage"
++        );
++        assert_eq!(offset, text.len());
++        let system = system();
++        let actual = system.layout_line(text, px(20.), &runs, None).width;
++        let mut bold_mono = style.clone();
++        bold_mono.font_weight = FontWeight::BOLD;
++        let old = system
++            .layout_line(text, px(20.), &[bold_mono.to_run(text.len())], None)
++            .width;
++        assert!(
++            actual < old,
++            "positive control: chosen font changes real shaping metrics"
++        );
++    }
++
++    #[test]
++    fn emoji_wrap_width_matches_shaped_width_without_splitting_clusters() {
++        let text = "x👩🏽‍💻✅❌z";
++        let style = TextStyle {
++            font_family: "Mono".into(),
++            ..Default::default()
++        };
++        let system = system();
++        let size = px(20.);
++        let runs = text_runs(text, &style, &[]);
++        let drawn = system.layout_line(text, size, &runs, None).width;
++        let fragments =
++            crate::font_presentation::line_fragments(text, &style.font(), size, &system);
++        let measured = fragments
++            .iter()
++            .map(|f| match f {
++                LineFragment::Text { text } => {
++                    system
++                        .layout_line(*text, size, &[style.to_run(text.len())], None)
++                        .width
++                }
++                LineFragment::Element { width, .. } => *width,
++            })
++            .sum::<gpui::Pixels>();
++        assert_eq!(
++            measured, drawn,
++            "wrapping and painting must resolve the same fonts"
++        );
++        assert_eq!(
++            fragments
++                .iter()
++                .filter(|f| matches!(f, LineFragment::Element { .. }))
++                .count(),
++            3
++        );
++        let mut wrapper = system.line_wrapper(style.font(), size);
++        let boundaries = wrapper
++            .wrap_line(&fragments, px(60.), gpui::IndentAdjustment::SameIndent)
++            .map(|b| b.ix)
++            .collect::<Vec<_>>();
++        let valid = text
++            .grapheme_indices(true)
++            .map(|(i, _)| i)
++            .chain(std::iter::once(text.len()))
++            .collect::<Vec<_>>();
++        assert!(
++            !boundaries.is_empty(),
++            "positive control: narrow width must wrap"
++        );
++        assert!(
++            boundaries.iter().all(|b| valid.contains(b)),
++            "wrap must keep a complete emoji sequence"
++        );
++    }
++
++    struct MissingEmojiFont(std::sync::Arc<std::sync::atomic::AtomicUsize>);
++
++    impl gpui::PlatformTextSystem for MissingEmojiFont {
++        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
++            super::test_fonts::WideMonoTextSystem.add_fonts(fonts)
++        }
++        fn all_font_names(&self) -> Vec<String> {
++            vec!["Body".into(), "Mono".into()]
++        }
++        fn font_id(&self, descriptor: &gpui::Font) -> anyhow::Result<gpui::FontId> {
++            if descriptor.family.as_ref().contains("Emoji") {
++                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                anyhow::bail!("synthetic platform has no emoji font");
++            }
++            super::test_fonts::WideMonoTextSystem.font_id(descriptor)
++        }
++        fn font_metrics(&self, id: gpui::FontId) -> gpui::FontMetrics {
++            super::test_fonts::WideMonoTextSystem.font_metrics(id)
++        }
++        fn typographic_bounds(
++            &self,
++            id: gpui::FontId,
++            glyph: gpui::GlyphId,
++        ) -> anyhow::Result<gpui::Bounds<f32>> {
++            super::test_fonts::WideMonoTextSystem.typographic_bounds(id, glyph)
++        }
++        fn advance(
++            &self,
++            id: gpui::FontId,
++            glyph: gpui::GlyphId,
++        ) -> anyhow::Result<gpui::Size<f32>> {
++            super::test_fonts::WideMonoTextSystem.advance(id, glyph)
++        }
++        fn glyph_for_char(&self, id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
++            super::test_fonts::WideMonoTextSystem.glyph_for_char(id, ch)
++        }
++        fn glyph_raster_bounds(
++            &self,
++            params: &gpui::RenderGlyphParams,
++        ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
++            super::test_fonts::WideMonoTextSystem.glyph_raster_bounds(params)
++        }
++        fn rasterize_glyph(
++            &self,
++            params: &gpui::RenderGlyphParams,
++            bounds: gpui::Bounds<gpui::DevicePixels>,
++        ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
++            super::test_fonts::WideMonoTextSystem.rasterize_glyph(params, bounds)
++        }
++        fn recommended_rendering_mode(
++            &self,
++            id: gpui::FontId,
++            size: gpui::Pixels,
++        ) -> gpui::TextRenderingMode {
++            super::test_fonts::WideMonoTextSystem.recommended_rendering_mode(id, size)
++        }
++        fn layout_line(
++            &self,
++            text: &str,
++            size: gpui::Pixels,
++            runs: &[gpui::FontRun],
++        ) -> gpui::LineLayout {
++            super::test_fonts::WideMonoTextSystem.layout_line(text, size, runs)
++        }
++    }
++
++    #[test]
++    fn unavailable_emoji_font_uses_gpui_fallback_for_shaping_and_wrapping() {
++        use gpui::{GlyphId, LineFragment, TextSystem};
++        use std::sync::{
++            Arc,
++            atomic::{AtomicUsize, Ordering},
++        };
++        let rejected = Arc::new(AtomicUsize::new(0));
++        let system = WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(MissingEmojiFont(
++            rejected.clone(),
++        )))));
++        let style = TextStyle {
++            font_family: "Mono".into(),
++            ..Default::default()
++        };
++        let text = "x✅❌y";
++        let runs = [style.to_run(text.len())];
++        let runs = crate::font_presentation::font_runs(text, &runs);
++        let size = gpui::px(20.);
++        let shaped = system.layout_line(text, size, &runs, None);
++        assert!(
++            rejected.load(Ordering::Relaxed) > 0,
++            "positive control: requested emoji face was unavailable"
++        );
++        let glyphs = shaped
++            .runs
++            .iter()
++            .flat_map(|r| &r.glyphs)
++            .map(|g| g.id)
++            .collect::<Vec<_>>();
++        assert_eq!(
++            glyphs,
++            text.chars().map(|c| GlyphId(c as u32)).collect::<Vec<_>>(),
++            "fallback retains every glyph instead of a missing-glyph box"
++        );
++        let measured = crate::font_presentation::line_fragments(text, &style.font(), size, &system)
++            .iter()
++            .map(|f| match f {
++                LineFragment::Text { text } => {
++                    system
++                        .layout_line(*text, size, &[style.to_run(text.len())], None)
++                        .width
++                }
++                LineFragment::Element { width, .. } => *width,
++            })
++            .sum::<gpui::Pixels>();
++        assert_eq!(
++            measured, shaped.width,
++            "both paths use the same upstream fallback"
++        );
++    }
++}
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 229e0aa0..c474db52 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -2546,7 +2546,12 @@ fn push_text_wrap_fragments<'a>(
+             continue;
+         }
+         if cursor < start {
+-            fragments.push(WrapLineFragment::text(&text[cursor..start]));
++            fragments.extend(crate::font_presentation::line_fragments(
++                &text[cursor..start],
++                &text_style.font(),
++                font_size,
++                window.text_system(),
++            ));
+         }
+         let span = &text[start..end];
+         let rem_size = window.rem_size();
+@@ -2586,7 +2591,12 @@ fn push_text_wrap_fragments<'a>(
+         cursor = end;
+     }
+     if cursor < range.end {
+-        fragments.push(WrapLineFragment::text(&text[cursor..range.end]));
++        fragments.extend(crate::font_presentation::line_fragments(
++            &text[cursor..range.end],
++            &text_style.font(),
++            font_size,
++            window.text_system(),
++        ));
+     }
+ }
+ 

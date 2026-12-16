@@ -1,16 +1,8 @@
+diff --git a/crates/component/src/window_border.rs b/crates/component/src/window_border.rs
+index 2799a236..93712b87 100644
 --- a/crates/component/src/window_border.rs
 +++ b/crates/component/src/window_border.rs
-@@ -6,6 +6,9 @@
-     Window, div, point, prelude::FluentBuilder as _, px,
- };
-
-+#[cfg(target_os = "linux")]
-+use gpui::Bounds;
-+
- use crate::ActiveTheme;
-
- #[cfg(not(target_os = "linux"))]
-@@ -13,7 +16,13 @@
+@@ -13,7 +13,13 @@ pub(crate) const SHADOW_SIZE: Pixels = px(0.0);
  #[cfg(target_os = "linux")]
  pub(crate) const SHADOW_SIZE: Pixels = px(20.0);
  const BORDER_SIZE: Pixels = px(1.0);
@@ -23,39 +15,39 @@
 +const RESIZE_CORNER_LENGTH: Pixels = px(20.0);
 +#[cfg(not(target_os = "linux"))]
  const RESIZE_HIT_SIZE: Pixels = px(4.0);
- ///
- /// GPUI currently clips overflowing children to a rectangular content mask. A non-zero
-@@ -57,7 +66,7 @@
+ 
+ /// The window's current corner radii: the theme's `window.radius`
+@@ -78,7 +84,7 @@ impl WindowBorder {
          self
      }
-
+ 
 -    /// Set the resize hit band half-width around the visible inner frame edge.
 +    /// Set the resize hit band reach from the visible frame edge.
      ///
      /// Default: [`RESIZE_HIT_SIZE`]
      pub fn resize_hit_size(mut self, size: impl Into<Pixels>) -> Self {
-@@ -147,6 +156,10 @@
-         if matches!(decorations, Decorations::Client { .. }) {
-             window.set_client_inset(platform_inset);
-         }
+@@ -196,6 +202,10 @@ impl RenderOnce for WindowBorder {
+         let radii = window_corner_radii(window, cx);
+         // Lets the compositor treat the rounded corners as transparent.
+         window.set_client_corner_radii(radii);
 +        // Match the logical coordinates used for layout and pointer events.
 +        #[cfg(target_os = "linux")]
 +        let window_size = window.viewport_size();
 +        #[cfg(not(target_os = "linux"))]
          let window_size = window.window_bounds().get_bounds().size;
          let is_window_active = window.is_window_active();
-         let border_color = if cx.theme().is_dark() {
-@@ -192,6 +205,9 @@
-                         if tiling.top && tiling.bottom && tiling.left && tiling.right {
-                             return;
-                         }
-+                        #[cfg(target_os = "linux")]
-+                        let size = window.viewport_size();
-+                        #[cfg(not(target_os = "linux"))]
-                         let size = window.window_bounds().get_bounds().size;
-                         let pos = window.mouse_position();
-                         let insets = client_frame_insets(platform_inset, &tiling);
-@@ -298,6 +314,7 @@
+         let border_color = cx.theme().window_border;
+@@ -224,6 +234,9 @@ impl RenderOnce for WindowBorder {
+                 if tiling.top && tiling.bottom && tiling.left && tiling.right {
+                     return;
+                 }
++                #[cfg(target_os = "linux")]
++                let size = window.viewport_size();
++                #[cfg(not(target_os = "linux"))]
+                 let size = window.window_bounds().get_bounds().size;
+                 let pos = window.mouse_position();
+                 let insets = client_frame_insets(platform_inset, &tiling);
+@@ -503,6 +516,7 @@ mod tests {
  /// Cursor-only overlay for each resize edge/corner. Resize starts from the backdrop
  /// `on_mouse_down` via [`resize_edge`]. `.cursor()` updates immediately on hitbox changes
  /// without `window.refresh()` (PR #617).
@@ -63,15 +55,15 @@
  fn resize_hit_zones(
      window_size: Size<Pixels>,
      shadow_size: Pixels,
-@@ -398,6 +415,7 @@
+@@ -603,6 +617,7 @@ fn resize_hit_zones(
  }
-
+ 
  /// Hit-test resize edges on a narrow band around the visible inner frame, not the full shadow padding.
 +#[cfg(not(target_os = "linux"))]
  fn resize_edge(
      pos: Point<Pixels>,
      size: Size<Pixels>,
-@@ -454,3 +472,108 @@
+@@ -659,3 +674,108 @@ fn resize_edge(
      }
      None
  }

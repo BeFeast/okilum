@@ -222,7 +222,7 @@ fn cached_panel_tracks_preview_and_source_without_changing_selection(cx: &mut Te
         assert_eq!(view.current_for_test(), Some(2))
     });
     let viewport = visual.debug_bounds("reader-document").unwrap();
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(600.))),
         ..Default::default()

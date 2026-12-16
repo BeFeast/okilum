@@ -7,4 +7,12 @@
 //! Module names match their former paths in the app crate, so test names stay
 //! the same (`reader_editor::lists::tests::…`,
 //! `reader_editor::format::fences::tests::…`).
+#[allow(dead_code)]
+pub mod document_newlines;
+pub mod editor_ext;
+pub use editor_ext::host_os;
+pub mod live_preview_host;
+pub mod projection;
 pub mod reader_editor;
+#[allow(dead_code)]
+pub mod text_boundary;

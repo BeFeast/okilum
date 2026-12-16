@@ -1,6 +1,8 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 9337a898..4ea2ce88 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1467,41 +1467,37 @@
+@@ -3120,41 +3120,36 @@ pub(super) struct SearchMatch {
      pub(super) block: usize,
  }
  
@@ -48,23 +50,20 @@
 -                });
 -            }
 -            start = end;
--        }
--    }
--    fn paragraph(p: &Paragraph, query: &str, block: usize, out: &mut Vec<SearchMatch>) {
 +        for hit in query.find_iter(text) {
 +            out.push(SearchMatch {
 +                segment: Arc::as_ptr(state) as usize,
 +                range: hit.range(),
 +                block,
 +            });
-+        }
-+    }
-+
+         }
+     }
+-    fn paragraph(p: &Paragraph, query: &str, block: usize, out: &mut Vec<SearchMatch>) {
 +    fn paragraph(p: &Paragraph, query: &regex::Regex, block: usize, out: &mut Vec<SearchMatch>) {
          let mut text = String::new();
          for child in &p.children {
-             text.push_str(&child.text);
-@@ -1512,7 +1508,7 @@
+             if child.custom.is_some() {
+@@ -3172,7 +3167,7 @@ pub(super) fn search_matches(blocks: &[BlockNode], query: &str) -> Vec<SearchMat
          }
          segment(&text, &p.state, query, block, out);
      }
@@ -73,7 +72,7 @@
          match node {
              BlockNode::Paragraph(p) | BlockNode::Heading { children: p, .. } => {
                  paragraph(p, query, block, out)
-@@ -1545,7 +1541,7 @@
+@@ -3206,7 +3201,7 @@ pub(super) fn search_matches(blocks: &[BlockNode], query: &str) -> Vec<SearchMat
      }
      let mut out = Vec::new();
      for (block, node) in blocks.iter().enumerate() {
@@ -82,9 +81,11 @@
      }
      out
  }
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index 03cffaac..6357f695 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -124,6 +124,7 @@
+@@ -179,6 +179,7 @@ pub struct TextViewState {
      pub(super) selection_adapter: TextViewSelectionAdapter,
  
      search_query: String,
@@ -92,7 +93,7 @@
      search_matches: Arc<Vec<node::SearchMatch>>,
      search_segments: Arc<std::collections::HashMap<usize, Vec<usize>>>,
      search_current: usize,
-@@ -240,6 +241,7 @@
+@@ -306,6 +307,7 @@ impl TextViewState {
              auto_scroll: AutoScroll::default(),
              selection_adapter,
              search_query: String::new(),
@@ -100,7 +101,7 @@
              search_matches: Arc::default(),
              search_segments: Arc::default(),
              search_current: 0,
-@@ -266,7 +268,7 @@
+@@ -341,7 +343,7 @@ impl TextViewState {
      }
  
      /// Search visible text in Markdown and HTML without rewriting source.
@@ -109,7 +110,7 @@
      /// or an inline image. An empty query clears only search decoration.
      pub fn set_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
          let query = query.into();
-@@ -282,6 +284,17 @@
+@@ -357,6 +359,17 @@ impl TextViewState {
          cx.notify();
      }
  
@@ -127,7 +128,7 @@
      /// Zero-based current match and total; current is zero when none match.
      pub fn search_status(&self) -> (usize, usize) {
          (self.search_current, self.search_matches.len())
-@@ -307,6 +320,7 @@
+@@ -382,6 +395,7 @@ impl TextViewState {
          self.search_matches = Arc::new(node::search_matches(
              &self.parsed_content.document.blocks,
              &self.search_query,
@@ -135,6 +136,31 @@
          ));
          let mut segments = std::collections::HashMap::<usize, Vec<usize>>::new();
          for (index, hit) in self.search_matches.iter().enumerate() {
+@@ -2438,6 +2452,22 @@ mod tests {
+         }
+     }
+ 
++    #[gpui::test]
++    fn search_case_sensitivity_and_unicode_case_folding(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let state = cx.update(|cx| {
++            cx.new(|cx| TextViewState::markdown("Заметка заметка ЗАМЕТКА a+b", cx))
++        });
++        state.update(cx, |state, cx| {
++            state.set_search_query("заметка", cx);
++            assert_eq!(state.search_status(), (0, 3));
++            state.set_search_case_sensitive(true, cx);
++            assert_eq!(state.search_status(), (0, 1));
++            state.set_search_query("a+b", cx);
++            assert_eq!(state.search_status(), (0, 1));
++        });
++    }
++
+     #[gpui::test]
+     fn prepare_code_languages_populates_cache_off_ui_thread(cx: &mut TestAppContext) {
+         use std::sync::atomic::{AtomicUsize, Ordering};
+diff --git a/crates/base/src/input/editor/search.rs b/crates/base/src/input/editor/search.rs
+index 3ee18d5e..5625cf91 100644
 --- a/crates/base/src/input/editor/search.rs
 +++ b/crates/base/src/input/editor/search.rs
 @@ -1,6 +1,6 @@
@@ -145,7 +171,7 @@
  use ropey::Rope;
  use std::{ops::Range, rc::Rc};
  
-@@ -10,7 +10,7 @@
+@@ -12,7 +12,7 @@ use super::{
  #[derive(Debug, Clone)]
  pub struct SearchMatcher {
      text: Rope,
@@ -154,7 +180,7 @@
      matched_ranges: Rc<Vec<Range<usize>>>,
      current_match_ix: usize,
      replacing: bool,
-@@ -263,12 +263,14 @@
+@@ -386,12 +386,14 @@ impl SearchMatcher {
      }
  
      pub fn update_query(&mut self, query: &str, case_insensitive: bool) {
@@ -175,16 +201,60 @@
          self.update_matches();
      }
  
-@@ -337,11 +339,7 @@
-         let mut ranges = Vec::new();
-         if let Some(query) = &self.query {
-             let text = self.text.to_string();
--            ranges.extend(
--                query
--                    .stream_find_iter(text.as_bytes())
--                    .map(|result| result.expect("input search match").range()),
--            );
-+            ranges.extend(query.find_iter(&text).map(|hit| hit.range()));
+@@ -490,21 +492,25 @@ impl SearchMatcher {
+                 // Filter overlapping matches before enforcing non-overlap, so an
+                 // earlier match that fails the boundary check cannot consume a
+                 // later match that passes it.
+-                let mut previous_end = 0;
+-                for found in query.find_overlapping_iter(text.as_bytes()) {
++                let mut search_from = 0;
++                while let Some(found) = query.find_at(&text, search_from) {
+                     let range = found.range();
+-                    if range.start < previous_end || !has_whole_word_boundaries(&text, &range) {
+-                        continue;
++                    if range.is_empty() {
++                        break;
++                    }
++                    if has_whole_word_boundaries(&text, &range) {
++                        ranges.push(range.clone());
++                        search_from = range.end;
++                    } else {
++                        let step = text[range.start..]
++                            .chars()
++                            .next()
++                            .map_or(1, char::len_utf8);
++                        search_from = range.start + step;
+                     }
+-                    previous_end = range.end;
+-                    ranges.push(range);
+                 }
+             } else {
+-                ranges.extend(
+-                    query
+-                        .stream_find_iter(text.as_bytes())
+-                        .map(|result| result.expect("input search match").range()),
+-                );
++                ranges.extend(query.find_iter(&text).map(|hit| hit.range()));
+             }
          }
          self.matched_ranges = Rc::new(ranges);
-         if !self.replacing || self.is_empty() {
+@@ -711,4 +717,19 @@ mod tests {
+             &[0..3, 4..7, 8..11, 12..15]
+         );
+     }
++
++    #[test]
++    fn unicode_case_insensitive_search_matches_non_ascii_and_whole_word() {
++        let text = "Привет приветливый ПРИВЕТ";
++        let mut matcher = SearchMatcher::new();
++        matcher.update(&Rope::from(text));
++        matcher.update_query("привет", true);
++        assert_eq!(matcher.len(), 3);
++
++        matcher.set_whole_word(true);
++        assert_eq!(matcher.len(), 2);
++
++        matcher.update_query("ПРИВЕТ", false);
++        assert_eq!(matcher.len(), 1);
++    }
+ }

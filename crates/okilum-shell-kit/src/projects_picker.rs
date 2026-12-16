@@ -2,8 +2,7 @@
 //! It never activates a project or starts/contacts a manager on its own.
 use gpui::{
     anchored, div, prelude::*, px, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, Global, IntoElement, KeyBinding, Pixels, Point, Render, ScrollHandle, Subscription,
-    Window,
+    Focusable, Global, IntoElement, Pixels, Point, Render, ScrollHandle, Subscription, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -48,15 +47,15 @@ fn init(cx: &mut App) {
     for context in ["ProjectsPicker > Input", "ProjectsPicker > ProjectList"] {
         let context = Some(context);
         cx.bind_keys([
-            KeyBinding::new("down", NextProject, context),
-            KeyBinding::new("up", PreviousProject, context),
-            KeyBinding::new("pagedown", NextProjectPage, context),
-            KeyBinding::new("pageup", PreviousProjectPage, context),
-            KeyBinding::new("enter", AcceptProject, context),
-            KeyBinding::new("escape", DismissProjects, context),
+            gpui::key_binding("down", NextProject, context),
+            gpui::key_binding("up", PreviousProject, context),
+            gpui::key_binding("pagedown", NextProjectPage, context),
+            gpui::key_binding("pageup", PreviousProjectPage, context),
+            gpui::key_binding("enter", AcceptProject, context),
+            gpui::key_binding("escape", DismissProjects, context),
         ]);
     }
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "escape",
         DismissProjects,
         Some("ProjectsPicker"),

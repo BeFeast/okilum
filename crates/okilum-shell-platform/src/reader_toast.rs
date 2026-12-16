@@ -3,7 +3,7 @@
 use crate::platform;
 use gpui::*;
 use gpui_component::{
-    button::Button, notification::Notification, IconName, Root, Sizable as _, Theme, WindowExt,
+    button::Button, notification::Notification, IconName, Sizable as _, Theme, WindowExt,
 };
 use okilum_shell_kit::reader_chrome::reader_icon_button;
 use std::path::{Path, PathBuf};
@@ -75,14 +75,9 @@ pub fn init(bottom_chrome_height: Pixels, cx: &mut App) {
 
 /// Scroll-only space: keep the last line reachable above the notification stack.
 /// This never takes a layout row or changes the document viewport.
-pub fn bottom_space(base_space: Pixels, window: &Window, cx: &App) -> Pixels {
+pub fn bottom_space(base_space: Pixels, window: &mut Window, cx: &mut App) -> Pixels {
     let height = window.viewport_size().height;
-    if Root::read(window, cx)
-        .notification
-        .read(cx)
-        .notifications()
-        .is_empty()
-    {
+    if window.notifications(cx).is_empty() {
         base_space
     } else {
         base_space.max(height * 0.65)

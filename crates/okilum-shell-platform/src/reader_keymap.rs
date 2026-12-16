@@ -113,23 +113,25 @@ fn context_of(binding: &KeyBinding) -> String {
 }
 
 fn keys(binding: &KeyBinding) -> String {
+    let os = okilum_shell_editor::editor_ext::host_os();
     binding
         .keystrokes()
         .iter()
-        .map(|k| k.unparse())
+        .map(|k| k.unparse(os))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 pub fn normalize_key(value: &str) -> anyhow::Result<String> {
+    let os = okilum_shell_editor::editor_ext::host_os();
     let parts = value
         .split_whitespace()
-        .map(gpui::Keystroke::parse)
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|part| gpui::Keystroke::parse_with_os(part, os).map_err(|e| anyhow::anyhow!("{e}")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!parts.is_empty(), "A shortcut cannot be empty");
     Ok(parts
         .iter()
-        .map(gpui::Keystroke::unparse)
+        .map(|k| k.unparse(os))
         .collect::<Vec<_>>()
         .join(" "))
 }
@@ -168,14 +170,7 @@ fn binding(entry: &Override, cx: &App) -> anyhow::Result<KeyBinding> {
         }
     };
     let key = normalize_key(&entry.key)?;
-    Ok(KeyBinding::load(
-        &key,
-        action,
-        predicate,
-        false,
-        None,
-        &gpui::DummyKeyboardMapper,
-    )?)
+    Ok(KeyBinding::load(&key, action, predicate, false, None, cx)?)
 }
 
 /// Remove only exact context/key defaults. More specific overrides and nulls

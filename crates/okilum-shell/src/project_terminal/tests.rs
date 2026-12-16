@@ -10,7 +10,7 @@ fn shortcuts_preserve_input_conflicts_and_are_shown_in_keyboard_settings(cx: &mu
         gpui::Keymap::new(cx.key_bindings().borrow().bindings().cloned().collect())
     });
     let matches = |key: &str, contexts: &[&str]| {
-        let keys = KeyBinding::new(key, OpenTerminal, None);
+        let keys = gpui::key_binding(key, OpenTerminal, None);
         let contexts: Vec<gpui::KeyContext> = contexts
             .iter()
             .map(|c| gpui::KeyContext::parse(c).unwrap())

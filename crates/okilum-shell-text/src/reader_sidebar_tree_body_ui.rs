@@ -71,7 +71,7 @@ pub fn render_sidebar_tree_body(props: SidebarTreeBodyProps, _cx: &App) -> AnyEl
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let on_wheel = on_wheel.clone();
-                    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
                             on_wheel(cx);
                         }

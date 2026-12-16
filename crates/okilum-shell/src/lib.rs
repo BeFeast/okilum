@@ -8,6 +8,8 @@
 #[macro_use]
 #[path = "../../okilum-core/src/diagnostic_io.rs"]
 mod diagnostic_io;
+#[allow(unused_imports)]
+pub(crate) use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 
 // The test allocation meter wraps the same backend as the binary's allocator.
 #[cfg(all(test, target_os = "linux"))]
@@ -224,15 +226,11 @@ mod theme_picker;
 mod ui_zoom;
 mod updater;
 #[cfg(test)]
-#[allow(dead_code)]
-#[rustfmt::skip]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/document_newlines.rs"]
-mod vendor_document_newlines;
+#[allow(unused_imports)]
+use okilum_shell_editor::document_newlines as vendor_document_newlines;
 #[cfg(test)]
-#[allow(dead_code)]
-#[rustfmt::skip]
-#[path = "../../../vendor/gpui-component/crates/base/src/text_boundary.rs"]
-mod vendor_text_boundary;
+#[allow(unused_imports)]
+use okilum_shell_editor::text_boundary as vendor_text_boundary;
 mod window_state;
 #[cfg(test)]
 mod windows_note_clipboard_reader_tests;
@@ -729,6 +727,7 @@ struct Reader {
     displayed_history_notice: Option<(uuid::Uuid, uuid::Uuid, String)>,
     history_notice_generation: u64,
     notice_generation: u64,
+    #[allow(dead_code)]
     toast_subscription: Option<Subscription>,
     /// The active document's pane-owned state (#773).
     pane: reader_pane::Surface,
@@ -793,7 +792,7 @@ struct Reader {
     /// was last valid for; a change clears its cached popup (#2953).
     hover_revision: Option<(
         EntityId,
-        gpui_component::input::projection::SourceStamp,
+        okilum_shell_editor::projection::SourceStamp,
         Option<u64>,
     )>,
     inbox: Vec<reader_sidebar::InboxItem>,
@@ -1760,7 +1759,7 @@ pub fn run() {
                 ..TitleBar::window_options()
             };
             let (options, frame_key) = window_state::prepare(options, "managed", cx);
-            cx.open_window(options, |window, cx| {
+            let open_task = cx.open_window(options, move |window, cx| {
                 window.set_window_title("Okilum");
                 // Follow the desktop's light/dark preference; `init` forces Light.
                 sync_appearance(window, cx);
@@ -1793,8 +1792,11 @@ pub fn run() {
                 };
                 window_state::track(&root, frame_key, window, cx);
                 root
+            });
+            cx.spawn(async move |_| {
+                open_task.await.expect("failed to open window");
             })
-            .expect("failed to open window");
+            .detach();
         }
     });
 }

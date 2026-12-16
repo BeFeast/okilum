@@ -125,10 +125,10 @@ fn render_due(
         let calendar = cx.new(|cx| {
             let mut state = CalendarState::new(window, cx);
             let seed = initial_date.unwrap_or(today);
-            if let Some(date) = chrono::NaiveDate::from_ymd_opt(
-                seed.year(),
-                u8::from(seed.month()) as u32,
-                seed.day() as u32,
+            if let Ok(date) = jiff::civil::Date::new(
+                seed.year() as i16,
+                u8::from(seed.month()) as i8,
+                seed.day() as i8,
             ) {
                 state.set_date(date, window, cx);
             }
@@ -139,9 +139,8 @@ fn render_due(
             let CalendarEvent::Selected(CalendarDate::Single(Some(date))) = event else {
                 return;
             };
-            use chrono::Datelike;
             let Ok(date) = time::Date::from_calendar_date(
-                date.year(),
+                date.year() as i32,
                 (date.month() as u8).try_into().expect("calendar month"),
                 date.day() as u8,
             ) else {

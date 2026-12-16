@@ -1,0 +1,34 @@
+gpui_linux: send the xdg window geometry when the client inset changes
+
+A floating client-decorated Wayland window kept the old inset's outline
+after `set_client_inset` until the next configure. Send the new window
+geometry with the inset. Applies to GPUI 0.3.0 unchanged.
+
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+index d3df641..c0221d1 100644
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -2259,6 +2259,23 @@ impl PlatformWindow for WaylandWindow {
+         let mut state = self.borrow_mut();
+         if Some(inset) != state.client_inset {
+             state.client_inset = Some(inset);
++            // The xdg window geometry excludes the inset. Before the first configure the
++            // configure handler sends it; afterwards nothing else would until the next resize,
++            // and the compositor would keep the outline and content offset of the old inset.
++            if state.decorations == WindowDecorations::Client
++                && self.0.frame_loop.get() != FrameLoop::Unconfigured
++            {
++                let window_geometry =
++                    inset_by_tiling(state.bounds.map_origin(|_| px(0.0)), inset, state.tiling)
++                        .map(|v| f32::from(v) as i32)
++                        .map_size(|v| if v <= 0 { 1 } else { v });
++                state.surface_state.set_geometry(
++                    window_geometry.origin.x,
++                    window_geometry.origin.y,
++                    window_geometry.size.width,
++                    window_geometry.size.height,
++                );
++            }
+             update_window(state);
+             self.0.request_redraw();
+         }

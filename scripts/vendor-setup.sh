@@ -17,7 +17,7 @@ set -euo pipefail
 REPO_URL="https://github.com/longbridge/gpui-kit"
 # Pinned. Do not float this: every measurement in docs/ was taken against it.
 # The directory keeps its pre-rename name; upstream is longbridge/gpui-kit.
-REPO_REV="928c3eb776a3d733d9b771f7dea27a6a79242ced"
+REPO_REV="9c586e3a6ee147841a75aed97a33dcc8f47a870f"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENDOR="$ROOT/vendor/gpui-component"
@@ -29,11 +29,8 @@ verify_only=0
 # Canonical Markdown parser API patch; independently pinned and verified.
 python3 "$ROOT/scripts/comrak-setup.py" "$@"
 python3 "$ROOT/scripts/velopack-setup.py" "$@"
-python3 "$ROOT/scripts/gpui-pre-windows-setup.py" "$@"
-# Checksum-pinned macOS patches for window startup and external drops.
-python3 "$ROOT/scripts/gpui-pre-apple-setup.py" "$@"
-python3 "$ROOT/scripts/gpui-pre-setup.py" "$@"
-python3 "$ROOT/scripts/gpui-pre-linux-setup.py" "$@"
+# Checksum-pinned GPUI 0.3.0 crates with the 15 approved core/platform patches (#3938, #3957).
+python3 "$ROOT/scripts/gpui-0.3.0-setup.py" "$@"
 
 if [ ! -e "$VENDOR/.git" ]; then
     if [ "$verify_only" = 1 ]; then
@@ -52,6 +49,8 @@ if [ "$have_rev" != "$REPO_REV" ]; then
         exit 1
     fi
     echo "checking out $REPO_REV (was $have_rev)"
+    git -C "$VENDOR" checkout -- .
+    git -C "$VENDOR" clean -fd
     git -C "$VENDOR" fetch --quiet origin "$REPO_REV" 2>/dev/null || git -C "$VENDOR" fetch --quiet origin
     git -C "$VENDOR" checkout --quiet "$REPO_REV"
 fi

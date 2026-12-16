@@ -264,7 +264,17 @@ fn rendered_approval_control_rejects_replacement_conversation_or_lease() {
 }
 
 fn key(visual: &mut VisualTestContext, name: &str) {
-    let keystroke = gpui::Keystroke::parse(name).unwrap();
+    let keystroke = gpui::Keystroke::parse_with_os(
+        name,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     visual.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),
         is_held: false,

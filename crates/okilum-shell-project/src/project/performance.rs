@@ -106,12 +106,6 @@ impl Trace {
     }
 }
 #[cfg(feature = "project-ui-harness")]
-impl IntoElement for Trace {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
 #[cfg(feature = "project-ui-harness")]
 impl gpui::Element for Trace {
     type RequestLayoutState = std::time::Instant;

@@ -648,7 +648,7 @@ pub(crate) fn capture_scroll(reader: WeakEntity<Reader>) -> impl IntoElement {
         |_, _, _| (),
         move |_, _, window, _| {
             let reader = reader.clone();
-            window.on_mouse_event(move |_: &ScrollWheelEvent, phase, window, _| {
+            window.on_mouse_event(move |_: &ScrollEvent, phase, window, _| {
                 if phase.capture() {
                     capture_next_frame(reader.clone(), window);
                 }
@@ -1059,7 +1059,7 @@ mod tests {
                 });
                 visual.update(|window, cx| window.draw(cx).clear(cx));
                 let body = visual.debug_bounds("reader-document").unwrap();
-                visual.simulate_event(ScrollWheelEvent {
+                visual.simulate_event(ScrollEvent {
                     position: point(body.center().x, body.top() + px(130.)),
                     delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
                     ..Default::default()

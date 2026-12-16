@@ -48,7 +48,7 @@ fn overlay_button(id: &'static str, cx: &App) -> Button {
 }
 
 pub(super) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "escape",
         ExitVideoFullscreen,
         Some(FULLSCREEN_CONTEXT),

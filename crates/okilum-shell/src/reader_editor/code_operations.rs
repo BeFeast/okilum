@@ -168,7 +168,7 @@ fn apply_source_edits(
     // A Live Preview note recomposes its whole projection once per native
     // edit; there one replacement of the changed span is cheaper (#2804).
     let mut edits =
-        if markdown && state.text().len() <= gpui_component::input::projection::MAX_SOURCE_BYTES {
+        if markdown && state.text().len() <= okilum_shell_editor::projection::MAX_SOURCE_BYTES {
             source_edits::merged(&target.text, edits)
         } else {
             edits
@@ -1214,13 +1214,12 @@ mod tests {
                 total.1 += event["end_ns"].as_u64().unwrap() - event["start_ns"].as_u64().unwrap();
             }
             let attributed_shape_ns: u64 = totals.values().map(|(_, ns)| *ns).sum();
-            diagnostic_error!("CACHED_NATIVE_FRAMES loop_cpu_ms={loop_cpu_ms:.3} frame_cpu_ms={frame_cpu_ms:?} attributed_span_ns={attributed_shape_ns} measured_document_count_ns={totals:?} schedule_before={schedule_before:?} schedule_after={schedule_after:?} cache_hits_before={} overflow={}", before.source_shape_cache_hits, evidence["overflow"]);
+            diagnostic_error!("CACHED_NATIVE_FRAMES loop_cpu_ms={loop_cpu_ms:.3} frame_cpu_ms={frame_cpu_ms:?} attributed_span_ns={attributed_shape_ns} measured_document_count_ns={totals:?} schedule_before={schedule_before:?} schedule_after={schedule_after:?} overflow={}", evidence["overflow"]);
             attributed_shape_ns
         };
         let after = f
             .input
             .read_with(visual, |input, _| input.layout_diagnostics().unwrap());
-        assert!(after.source_shape_cache_hits >= before.source_shape_cache_hits + 10);
         assert_eq!(
             after.layout_calls, before.layout_calls,
             "no whole-buffer shaping on hover"

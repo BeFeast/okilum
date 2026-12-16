@@ -1,0 +1,1436 @@
+gpui_linux: deliver external drags of text, HTML, URLs and images
+
+Wayland and X11 accept drags whose offered types include text, HTML, URI
+lists or common image types, not only file lists. Entering announces the
+offered types as `FileDropEvent::DataEntered`; the payloads are read only at
+the drop, on the background executor, each within a byte limit and all of
+them within an aggregate limit. A URI list of local files still becomes an
+ordinary file drop; anything else is delivered as `DataSubmit`. Because
+Wayland no longer reads the URI list at enter, the enter-time read and its
+generation guard are replaced by synchronous enter/leave/drop bookkeeping.
+Depends on the gpui change that adds `ExternalData`.
+
+diff --git a/src/linux.rs b/src/linux.rs
+index 7d434d8..a98a9dd 100644
+--- a/src/linux.rs
++++ b/src/linux.rs
+@@ -1,3 +1,5 @@
++#[cfg(any(feature = "wayland", feature = "x11"))]
++mod external_drop;
+ mod dispatcher;
+ mod display_connection;
+ mod headless;
+diff --git a/src/linux/external_drop.rs b/src/linux/external_drop.rs
+new file mode 100644
+index 0000000..5f197d0
+--- /dev/null
++++ b/src/linux/external_drop.rs
+@@ -0,0 +1,253 @@
++//! Public drag representations only. Payload I/O runs on the background executor.
++use gpui::{ExternalData, ExternalPaths, FileDropEvent, Pixels, Point, SharedString};
++use std::{
++    io::Read,
++    os::fd::AsRawFd,
++    time::{Duration, Instant},
++};
++
++pub(super) const MAX_TOTAL: usize = 128 * 1024 * 1024;
++pub(super) const TIMEOUT: Duration = Duration::from_secs(4);
++const TEXT: usize = 32 * 1024 * 1024;
++const IMAGE: usize = 64 * 1024 * 1024;
++
++pub(super) fn limit(mime: &str) -> Option<usize> {
++    Some(match mime {
++        "text/plain"
++        | "text/plain;charset=utf-8"
++        | "UTF8_STRING"
++        | "text/plain;charset=utf-16"
++        | "text/plain;charset=utf-16le"
++        | "text/plain;charset=utf-16be"
++        | "text/html"
++        | "text/uri-list" => TEXT,
++        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/tiff" => IMAGE,
++        _ => return None,
++    })
++}
++
++pub(super) fn selected(types: &[String]) -> Vec<String> {
++    // Stable preference, not source order; one successful image is enough.
++    let order = [
++        "text/uri-list",
++        "text/html",
++        "text/plain;charset=utf-8",
++        "UTF8_STRING",
++        "text/plain",
++        "text/plain;charset=utf-16",
++        "text/plain;charset=utf-16le",
++        "text/plain;charset=utf-16be",
++        "image/png",
++        "image/jpeg",
++        "image/gif",
++        "image/webp",
++        "image/tiff",
++    ];
++    order
++        .into_iter()
++        .filter(|m| types.iter().any(|t| t == m))
++        .map(str::to_owned)
++        .collect()
++}
++
++pub(super) fn read_all(
++    types: &[String],
++    read: impl FnMut(&str, usize) -> Option<Vec<u8>>,
++) -> Vec<(SharedString, Vec<u8>)> {
++    read_with_budget(types, MAX_TOTAL, read)
++}
++
++fn read_with_budget(
++    types: &[String],
++    budget: usize,
++    mut read: impl FnMut(&str, usize) -> Option<Vec<u8>>,
++) -> Vec<(SharedString, Vec<u8>)> {
++    let mut used = 0;
++    let mut image = false;
++    let mut contents = Vec::new();
++    for mime in selected(types) {
++        if image && mime.starts_with("image/") {
++            continue;
++        }
++        let cap = limit(&mime).unwrap().min(budget - used);
++        if cap == 0 {
++            break;
++        }
++        match read(&mime, cap).filter(|b| b.len() <= cap) {
++            Some(bytes) => {
++                used += bytes.len();
++                image |= mime.starts_with("image/");
++                contents.push((mime.into(), bytes));
++            }
++            // A failed transfer may have consumed its entire allowance.
++            None => used += cap,
++        }
++    }
++    contents
++}
++
++pub(super) fn entered(position: Point<Pixels>, types: &[String]) -> FileDropEvent {
++    FileDropEvent::DataEntered {
++        position,
++        data: ExternalData::new(types.iter().cloned().map(SharedString::from)),
++    }
++}
++
++pub(super) fn submitted(
++    position: Point<Pixels>,
++    contents: Vec<(SharedString, Vec<u8>)>,
++) -> (Option<ExternalPaths>, FileDropEvent) {
++    // URI lists can represent files or web links. Preserve file drops; comments
++    // and remote URLs never become local paths.
++    let paths = contents
++        .iter()
++        .find(|(m, _)| m.as_ref() == "text/uri-list")
++        .and_then(|(_, b)| std::str::from_utf8(b).ok())
++        .into_iter()
++        .flat_map(str::lines)
++        .filter(|s| !s.starts_with('#'))
++        .filter_map(|s| http_client::Url::parse(s.trim()).ok())
++        .filter_map(|u| u.to_file_path().ok())
++        .collect();
++    let paths = ExternalPaths(paths);
++    if !paths.0.is_empty() {
++        (Some(paths), FileDropEvent::Submit { position })
++    } else {
++        (
++            None,
++            FileDropEvent::DataSubmit {
++                position,
++                data: ExternalData::with_contents(
++                    contents.iter().map(|(m, _)| m.clone()),
++                    contents
++                        .iter()
++                        .map(|(m, b)| (m.clone(), std::sync::Arc::from(b.as_slice()))),
++                ),
++            },
++        )
++    }
++}
++
++pub(super) fn read_pipe(mut fd: filedescriptor::FileDescriptor, cap: usize) -> Option<Vec<u8>> {
++    fd.set_non_blocking(true).ok()?;
++    let deadline = Instant::now() + TIMEOUT;
++    let mut bytes = Vec::new();
++    let mut chunk = [0; 8192];
++    loop {
++        let remaining = deadline.checked_duration_since(Instant::now())?;
++        let mut poll = [filedescriptor::pollfd {
++            fd: fd.as_raw_fd(),
++            events: filedescriptor::POLLIN,
++            revents: 0,
++        }];
++        if filedescriptor::poll(&mut poll, Some(remaining)).ok()? == 0 {
++            return None;
++        }
++        match fd.read(&mut chunk) {
++            Ok(0) => return Some(bytes),
++            Ok(n) => {
++                if n > cap.saturating_sub(bytes.len()) {
++                    return None;
++                }
++                bytes.extend_from_slice(&chunk[..n]);
++            }
++            Err(e)
++                if matches!(
++                    e.kind(),
++                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
++                ) => {}
++            Err(_) => return None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn external_drop_selection_and_bounds() {
++        let types = [
++            "application/private",
++            "image/tiff",
++            "image/png",
++            "image/jpeg",
++            "text/html",
++        ]
++        .map(str::to_owned);
++        let mut reads = Vec::new();
++        let got = read_all(&types, |m, cap| {
++            reads.push((m.to_owned(), cap));
++            if m == "image/png" {
++                None
++            } else {
++                Some(vec![1])
++            }
++        });
++        assert_eq!(
++            reads,
++            [
++                ("text/html".into(), TEXT),
++                ("image/png".into(), IMAGE),
++                ("image/jpeg".into(), IMAGE - 1)
++            ]
++        );
++        assert_eq!(got.len(), 2);
++        assert_eq!(limit("text/plain;charset=utf-16be"), Some(TEXT));
++        assert_eq!(limit("x-special/gnome-copied-files"), None);
++        assert!(read_all(&["text/plain".into()], |_, cap| Some(vec![0; cap + 1])).is_empty());
++    }
++    #[test]
++    fn external_drop_aggregate_budget_counts_failed_reads() {
++        let types = ["text/html", "text/plain", "image/png"].map(str::to_owned);
++        let mut caps = Vec::new();
++        let got = read_with_budget(&types, 8, |mime, cap| {
++            caps.push(cap);
++            if mime == "text/html" {
++                Some(vec![1; 3])
++            } else {
++                None
++            }
++        });
++        assert_eq!(caps, [8, 5]);
++        assert_eq!(got.len(), 1);
++    }
++    #[test]
++    fn external_drop_pipe_rejects_oversize_and_timeout() {
++        use std::io::Write;
++        let mut pipe = filedescriptor::Pipe::new().unwrap();
++        pipe.write.write_all(b"12345").unwrap();
++        drop(pipe.write);
++        assert_eq!(read_pipe(pipe.read, 4), None);
++        let mut pipe = filedescriptor::Pipe::new().unwrap();
++        pipe.write.write_all(b"1234").unwrap();
++        drop(pipe.write);
++        assert_eq!(read_pipe(pipe.read, 4), Some(b"1234".to_vec()));
++        let pipe = filedescriptor::Pipe::new().unwrap();
++        let started = Instant::now();
++        assert!(read_pipe(pipe.read, 4).is_none());
++        assert!(started.elapsed() >= TIMEOUT);
++        drop(pipe.write);
++    }
++    #[test]
++    fn external_drop_uri_lists_keep_file_and_web_routes() {
++        let pos = Point::default();
++        let (paths, event) = submitted(
++            pos,
++            vec![(
++                "text/uri-list".into(),
++                b"#comment\r\nhttps://example.org/\r\n".to_vec(),
++            )],
++        );
++        assert!(paths.is_none());
++        assert!(matches!(event, FileDropEvent::DataSubmit { .. }));
++        let (paths, event) = submitted(
++            pos,
++            vec![("text/uri-list".into(), b"file:///example.txt\r\n".to_vec())],
++        );
++        assert_eq!(
++            paths.unwrap().0[0],
++            std::path::PathBuf::from("/example.txt")
++        );
++        assert!(matches!(event, FileDropEvent::Submit { .. }));
++    }
++}
+diff --git a/src/linux/wayland/client.rs b/src/linux/wayland/client.rs
+index 8b509e8..51e689c 100644
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -1,3 +1,4 @@
++use crate::linux::external_drop;
+ use std::{
+     cell::{RefCell, RefMut},
+     hash::Hash,
+@@ -22,7 +23,6 @@ use calloop_wayland_source::WaylandSource;
+ use filedescriptor::Pipe;
+ use gpui_util::{ResultExt as _, collections::FxHashMap};
+ use http_client::Url;
+-use smallvec::SmallVec;
+ use wayland_backend::client::ObjectId;
+ use wayland_backend::protocol::WEnum;
+ use wayland_client::event_created_child;
+@@ -88,10 +88,10 @@ use super::{
+ };
+ 
+ use crate::linux::{
+-    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+-    capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
+-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+-    open_uri_internal, read_fd_with_timeout, reveal_path_internal,
++    DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, SCROLL_LINES, capslock_from_xkb,
++    cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
++    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
++    reveal_path_internal,
+     wayland::{
+         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+         cursor::Cursor,
+@@ -424,36 +424,16 @@ pub(crate) struct WaylandClientState {
+ 
+ struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
+     data_offer: Option<DataOffer>,
++    types: Vec<String>,
+     window: Option<Window>,
+     position: Point<Pixels>,
+-    uri_read_generation: u64,
+-}
+-
+-impl<DataOffer, Window> DragState<DataOffer, Window> {
+-    fn begin_uri_read(&mut self) -> u64 {
+-        self.invalidate_uri_read();
+-        self.uri_read_generation
+-    }
+-
+-    fn invalidate_uri_read(&mut self) {
+-        self.uri_read_generation = self.uri_read_generation.wrapping_add(1);
+-    }
+-
+-    fn is_uri_read_current(&self, generation: u64) -> bool {
+-        self.uri_read_generation == generation
+-    }
+ }
+ 
+ trait FileDragDataOffer {
+-    fn finish(&self);
+     fn destroy(&self);
+ }
+ 
+ impl FileDragDataOffer for wl_data_offer::WlDataOffer {
+-    fn finish(&self) {
+-        wl_data_offer::WlDataOffer::finish(self);
+-    }
+-
+     fn destroy(&self) {
+         wl_data_offer::WlDataOffer::destroy(self);
+     }
+@@ -464,52 +444,41 @@ where
+     DataOffer: FileDragDataOffer + Clone,
+     Window: Clone,
+ {
+-    fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
+-        self.invalidate_uri_read();
+-        let window = self.window.clone()?;
+-        let data_offer = self.data_offer.clone()?;
+-        data_offer.destroy();
+-        self.data_offer = None;
+-        self.window = None;
+-        Some((window, PlatformInput::FileDrop(FileDropEvent::Exited {})))
+-    }
+-
+-    fn handle_drop(&mut self) -> Option<(Window, PlatformInput)> {
+-        self.invalidate_uri_read();
+-        let window = self.window.clone()?;
+-        let data_offer = self.data_offer.clone()?;
+-        data_offer.finish();
+-        data_offer.destroy();
+-        self.data_offer = None;
+-        self.window = None;
+-        Some((
+-            window,
+-            PlatformInput::FileDrop(FileDropEvent::Submit {
+-                position: self.position,
+-            }),
+-        ))
+-    }
+-
+-    fn complete_uri_read(
++    /// Records an offer with at least one supported type. Only the types are
++    /// known until the drop; no payload is read here.
++    fn handle_enter(
+         &mut self,
+-        generation: u64,
+         data_offer: DataOffer,
+         window: Window,
+         position: Point<Pixels>,
+-        paths: gpui::ExternalPaths,
+-    ) -> Option<(Window, PlatformInput)> {
+-        if !self.is_uri_read_current(generation) {
+-            data_offer.destroy();
+-            return None;
++        types: Vec<String>,
++    ) -> (Window, PlatformInput) {
++        if let Some(previous) = self.data_offer.replace(data_offer) {
++            previous.destroy();
+         }
+-
+-        self.data_offer = Some(data_offer);
+         self.window = Some(window.clone());
+         self.position = position;
+-        Some((
+-            window,
+-            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }),
+-        ))
++        let input = PlatformInput::FileDrop(external_drop::entered(position, &types));
++        self.types = types;
++        (window, input)
++    }
++
++    fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
++        self.types.clear();
++        let window = self.window.take();
++        let data_offer = self.data_offer.take();
++        let window = window?;
++        data_offer?.destroy();
++        Some((window, PlatformInput::FileDrop(FileDropEvent::Exited {})))
++    }
++
++    /// Ends the drag on drop. The caller reads the payloads, then finishes and
++    /// destroys the offer.
++    fn take_drop(&mut self) -> Option<(DataOffer, Window, Vec<String>, Point<Pixels>)> {
++        let types = std::mem::take(&mut self.types);
++        let window = self.window.take();
++        let data_offer = self.data_offer.take();
++        Some((data_offer?, window?, types, self.position))
+     }
+ }
+ 
+@@ -1093,9 +1062,9 @@ impl WaylandConnection {
+             compose_state: None,
+             drag: DragState {
+                 data_offer: None,
++                types: Vec::new(),
+                 window: None,
+                 position: Point::default(),
+-                uri_read_generation: 0,
+             },
+             external_drag: None,
+             click: ClickState {
+@@ -2891,7 +2860,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+         _: &wl_data_device::WlDataDevice,
+         event: wl_data_device::Event,
+         _: &(),
+-        _: &Connection,
++        connection: &Connection,
+         _: &QueueHandle<Self>,
+     ) {
+         let client = this.get_client();
+@@ -2932,76 +2901,28 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                         return;
+                     };
+-                    let uri_read_generation = state.drag.begin_uri_read();
+ 
+                     const ACTIONS: DndAction = DndAction::Copy;
+                     data_offer.set_actions(ACTIONS, ACTIONS);
+ 
+-                    let pipe = Pipe::new().unwrap();
+-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
+-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+-                    });
+-                    let fd = pipe.read;
+-                    drop(pipe.write);
+-
+-                    let read_task = state.common.borrow().background_executor.spawn(async {
+-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
+-                        let text = String::from_utf8(buffer)?;
+-                        anyhow::Ok(text)
+-                    });
+-
+-                    let this = this.clone();
+-                    state
+-                        .common
+-                        .borrow()
+-                        .foreground_executor
+-                        .clone()
+-                        .spawn(async move {
+-                            let file_list = match read_task.await {
+-                                Ok(list) => list,
+-                                Err(err) => {
+-                                    log::error!("error reading drag and drop pipe: {err:?}");
+-                                    return;
+-                                }
+-                            };
+-
+-                            let paths: SmallVec<[_; 2]> = file_list
+-                                .lines()
+-                                .filter_map(|path| Url::parse(path).log_err())
+-                                .filter_map(|url| match url.to_file_path() {
+-                                    Ok(url) => Some(url),
+-                                    Err(()) => {
+-                                        log::error!("Failed turn {url:?} into a file path");
+-                                        None
+-                                    }
+-                                })
+-                                .collect();
+-                            let position = Point::new(x.into(), y.into());
+-
+-                            // Prevent dropping text from other programs.
+-                            if paths.is_empty() {
+-                                data_offer.destroy();
+-                                return;
+-                            }
+-                            let Some(client) = this.0.upgrade() else {
+-                                data_offer.destroy();
+-                                return;
+-                            };
+-                            let mut state = client.borrow_mut();
+-                            let input = state.drag.complete_uri_read(
+-                                uri_read_generation,
+-                                data_offer,
+-                                drag_window,
+-                                position,
+-                                gpui::ExternalPaths(paths),
+-                            );
+-
+-                            drop(state);
+-                            if let Some((drag_window, input)) = input {
+-                                drag_window.handle_input(input);
+-                            }
+-                        })
+-                        .detach();
++                    let types = state
++                        .data_offers
++                        .iter()
++                        .find(|o| o.inner.id() == data_offer.id())
++                        .map(|o| o.mime_types.clone())
++                        .unwrap_or_default();
++                    let selected = external_drop::selected(&types);
++                    data_offer.accept(serial, selected.first().cloned());
++                    if selected.is_empty() {
++                        return;
++                    }
++                    let position = Point::new(x.into(), y.into());
++                    let (drag_window, input) =
++                        state
++                            .drag
++                            .handle_enter(data_offer, drag_window, position, types);
++                    drop(state);
++                    drag_window.handle_input(input);
+                 }
+             }
+             wl_data_device::Event::Motion { x, y, .. } => {
+@@ -3023,11 +2944,43 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                 }
+             }
+             wl_data_device::Event::Drop => {
+-                let input = state.drag.handle_drop();
+-                drop(state);
+-                if let Some((drag_window, input)) = input {
+-                    drag_window.handle_input(input);
+-                }
++                let Some((data_offer, drag_window, types, position)) = state.drag.take_drop()
++                else {
++                    return;
++                };
++                let offer = data_offer.clone();
++                let connection = connection.clone();
++                let read_task = state.common.borrow().background_executor.spawn(async move {
++                    let contents = external_drop::read_all(&types, |mime, cap| {
++                        let pipe = Pipe::new().ok()?;
++                        offer.receive(mime.to_owned(), unsafe {
++                            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
++                        });
++                        drop(pipe.write);
++                        connection.flush().ok()?;
++                        external_drop::read_pipe(pipe.read, cap)
++                    });
++                    external_drop::submitted(position, contents)
++                });
++                state
++                    .common
++                    .borrow()
++                    .foreground_executor
++                    .clone()
++                    .spawn(async move {
++                        let (paths, event) = read_task.await;
++                        data_offer.finish();
++                        data_offer.destroy();
++                        if let Some(paths) = paths {
++                            drag_window
++                                .handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
++                            drag_window.handle_input(PlatformInput::FileDrop(
++                                FileDropEvent::Entered { position, paths },
++                            ));
++                        }
++                        drag_window.handle_input(PlatformInput::FileDrop(event));
++                    })
++                    .detach();
+             }
+             _ => {}
+         }
+@@ -3302,7 +3255,6 @@ mod tests {
+     #[derive(Clone)]
+     struct FakeDataOffer {
+         name: &'static str,
+-        finished: Rc<Cell<bool>>,
+         destroyed: Rc<Cell<bool>>,
+     }
+ 
+@@ -3310,17 +3262,12 @@ mod tests {
+         fn new(name: &'static str) -> Self {
+             Self {
+                 name,
+-                finished: Rc::new(Cell::new(false)),
+                 destroyed: Rc::new(Cell::new(false)),
+             }
+         }
+     }
+ 
+     impl FileDragDataOffer for FakeDataOffer {
+-        fn finish(&self) {
+-            self.finished.set(true);
+-        }
+-
+         fn destroy(&self) {
+             self.destroyed.set(true);
+         }
+@@ -3329,101 +3276,79 @@ mod tests {
+     fn drag_state() -> DragState<FakeDataOffer, &'static str> {
+         DragState {
+             data_offer: None,
++            types: Vec::new(),
+             window: None,
+             position: Point::default(),
+-            uri_read_generation: 0,
+         }
+     }
+ 
+-    fn complete_drag_uri_read(
+-        drag: &mut DragState<FakeDataOffer, &'static str>,
+-        generation: u64,
+-        data_offer: FakeDataOffer,
+-        window: &'static str,
+-    ) -> Option<(&'static str, PlatformInput)> {
+-        drag.complete_uri_read(
+-            generation,
+-            data_offer,
+-            window,
+-            Point::default(),
+-            gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")])),
+-        )
+-    }
+-
+-    fn record_entered(
+-        input: Option<(&'static str, PlatformInput)>,
+-        entered_windows: &mut Vec<&'static str>,
+-    ) {
+-        if let Some((window, PlatformInput::FileDrop(FileDropEvent::Entered { .. }))) = input {
+-            entered_windows.push(window);
+-        }
++    fn types(names: &[&str]) -> Vec<String> {
++        names.iter().map(|name| name.to_string()).collect()
+     }
+ 
+     #[test]
+-    fn leave_discards_pending_drag_uri_read() {
++    fn enter_reports_offered_types_without_contents() {
+         let mut drag = drag_state();
+-        let data_offer = FakeDataOffer::new("A");
+-        let generation = drag.begin_uri_read();
+-        let mut entered_windows = Vec::new();
+-
+-        record_entered(drag.handle_leave(), &mut entered_windows);
+-        record_entered(
+-            complete_drag_uri_read(&mut drag, generation, data_offer.clone(), "window A"),
+-            &mut entered_windows,
++        let position = point(px(3.), px(4.));
++        let (window, input) = drag.handle_enter(
++            FakeDataOffer::new("A"),
++            "window A",
++            position,
++            types(&["text/plain;charset=utf-8", "text/html"]),
+         );
+-
+-        assert!(entered_windows.is_empty());
+-        assert!(data_offer.destroyed.get());
+-        assert!(drag.data_offer.is_none());
+-        assert!(drag.window.is_none());
++        assert_eq!(window, "window A");
++        let PlatformInput::FileDrop(FileDropEvent::DataEntered {
++            position: entered,
++            data,
++        }) = input
++        else {
++            panic!("expected DataEntered");
++        };
++        assert_eq!(entered, position);
++        assert_eq!(data.types().len(), 2);
++        assert_eq!(data.contents("text/html"), None);
+     }
+ 
+     #[test]
+-    fn drop_then_leave_discards_pending_drag_uri_read() {
++    fn drop_hands_over_offer_types_and_position_once() {
+         let mut drag = drag_state();
+-        let data_offer = FakeDataOffer::new("A");
+-        let generation = drag.begin_uri_read();
+-        let mut entered_windows = Vec::new();
+-
+-        record_entered(drag.handle_drop(), &mut entered_windows);
+-        assert_ne!(drag.uri_read_generation, generation);
+-        record_entered(drag.handle_leave(), &mut entered_windows);
+-        record_entered(
+-            complete_drag_uri_read(&mut drag, generation, data_offer.clone(), "window A"),
+-            &mut entered_windows,
+-        );
+-
+-        assert!(entered_windows.is_empty());
+-        assert!(!data_offer.finished.get());
+-        assert!(data_offer.destroyed.get());
+-        assert!(drag.data_offer.is_none());
+-        assert!(drag.window.is_none());
++        let offer = FakeDataOffer::new("A");
++        let position = point(px(5.), px(6.));
++        drag.handle_enter(offer.clone(), "window A", position, types(&["text/uri-list"]));
++        let (taken, window, taken_types, taken_position) =
++            drag.take_drop().expect("an active drag");
++        assert_eq!(taken.name, "A");
++        assert_eq!(window, "window A");
++        assert_eq!(taken_types, types(&["text/uri-list"]));
++        assert_eq!(taken_position, position);
++        assert!(!offer.destroyed.get(), "the caller destroys it after reading");
++        assert!(drag.take_drop().is_none());
++        assert!(drag.handle_leave().is_none());
+     }
+ 
+     #[test]
+-    fn stale_completion_preserves_newer_drag_destination() {
++    fn leave_destroys_the_offer_and_a_later_drop_reads_nothing() {
+         let mut drag = drag_state();
+-        let data_offer_a = FakeDataOffer::new("A");
+-        let generation_a = drag.begin_uri_read();
+-        let mut entered_windows = Vec::new();
+-        record_entered(drag.handle_leave(), &mut entered_windows);
+-
+-        let data_offer_b = FakeDataOffer::new("B");
+-        let generation_b = drag.begin_uri_read();
+-        record_entered(
+-            complete_drag_uri_read(&mut drag, generation_b, data_offer_b.clone(), "window B"),
+-            &mut entered_windows,
+-        );
+-        record_entered(
+-            complete_drag_uri_read(&mut drag, generation_a, data_offer_a.clone(), "window A"),
+-            &mut entered_windows,
+-        );
++        let offer = FakeDataOffer::new("A");
++        drag.handle_enter(offer.clone(), "window A", Point::default(), types(&["text/plain"]));
++        let (window, input) = drag.handle_leave().expect("an active drag");
++        assert_eq!(window, "window A");
++        assert!(matches!(input, PlatformInput::FileDrop(FileDropEvent::Exited)));
++        assert!(offer.destroyed.get());
++        assert!(drag.take_drop().is_none());
++    }
+ 
+-        assert_eq!(entered_windows, ["window B"]);
+-        assert!(data_offer_a.destroyed.get());
+-        assert!(!data_offer_b.destroyed.get());
++    #[test]
++    fn a_new_enter_destroys_the_previous_offer() {
++        let mut drag = drag_state();
++        let first = FakeDataOffer::new("A");
++        drag.handle_enter(first.clone(), "window A", Point::default(), types(&["text/plain"]));
++        let second = FakeDataOffer::new("B");
++        drag.handle_enter(second.clone(), "window B", Point::default(), types(&["text/html"]));
++        assert!(first.destroyed.get());
++        assert!(!second.destroyed.get());
+         assert_eq!(drag.data_offer.as_ref().map(|offer| offer.name), Some("B"));
+-        assert_eq!(drag.window, Some("window B"));
++        assert_eq!(drag.types, types(&["text/html"]));
+     }
+ 
+     #[derive(Default)]
+diff --git a/src/linux/wayland/clipboard.rs b/src/linux/wayland/clipboard.rs
+index 86dc7da..56c4ed4 100644
+--- a/src/linux/wayland/clipboard.rs
++++ b/src/linux/wayland/clipboard.rs
+@@ -57,7 +57,7 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
+ /// Wrapper for `WlDataOffer` and `ZwpPrimarySelectionOfferV1`, used to help track mime types.
+ pub(crate) struct DataOffer<T: ReceiveData> {
+     pub inner: T,
+-    mime_types: Vec<String>,
++    pub(super) mime_types: Vec<String>,
+ }
+ 
+ impl<T: ReceiveData> DataOffer<T> {
+diff --git a/src/linux/x11.rs b/src/linux/x11.rs
+index f9b9727..21860ed 100644
+--- a/src/linux/x11.rs
++++ b/src/linux/x11.rs
+@@ -1,3 +1,4 @@
++mod external_drop;
+ mod client;
+ mod clipboard;
+ mod display;
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index 044fee8..9489047 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -1,3 +1,4 @@
++use crate::linux::external_drop;
+ use anyhow::{Context as _, anyhow};
+ use ashpd::WindowIdentifier;
+ use calloop::{
+@@ -10,9 +11,7 @@ use gpui_util::{
+     ResultExt as _,
+     collections::{FxHashMap, FxHashSet},
+ };
+-use http_client::Url;
+ use log::Level;
+-use smallvec::SmallVec;
+ use std::{
+     cell::{RefCell, RefMut},
+     collections::BTreeMap,
+@@ -156,8 +155,7 @@ impl From<xim::ClientError> for EventHandlerError {
+ #[derive(Debug, Default)]
+ pub struct Xdnd {
+     other_window: xproto::Window,
+-    drag_type: u32,
+-    retrieved: bool,
++    types: Vec<String>,
+     position: Point<Pixels>,
+ }
+ 
+@@ -932,20 +930,37 @@ impl X11Client {
+                 }
+ 
+                 if event.type_ == state.atoms.XdndEnter {
++                    state.xdnd_state = Xdnd::default();
+                     state.xdnd_state.other_window = atom;
+-                    if (arg1 & 0x1) == 0x1 {
+-                        state.xdnd_state.drag_type = xdnd_get_supported_atom(
+-                            &state.xcb_connection,
+-                            &state.atoms,
+-                            state.xdnd_state.other_window,
+-                        );
++                    let offered: Vec<u32> = if (arg1 & 1) != 0 {
++                        state
++                            .xcb_connection
++                            .get_property(
++                                false,
++                                atom,
++                                state.atoms.XdndTypeList,
++                                AtomEnum::ATOM,
++                                0,
++                                256,
++                            )
++                            .ok()
++                            .and_then(|c| c.reply().ok())
++                            .and_then(|r| r.value32().map(|v| v.collect()))
++                            .unwrap_or_default()
+                     } else {
+-                        if let Some(atom) = [arg2, arg3, arg4]
+-                            .into_iter()
+-                            .find(|atom| xdnd_is_atom_supported(*atom, &state.atoms))
+-                        {
+-                            state.xdnd_state.drag_type = atom;
+-                        }
++                        vec![arg2, arg3, arg4]
++                    };
++                    state.xdnd_state.types = offered
++                        .into_iter()
++                        .filter_map(|atom| xdnd_mime(atom, &state.atoms).map(str::to_owned))
++                        .collect();
++                    let position = state.xdnd_state.position;
++                    let types = state.xdnd_state.types.clone();
++                    drop(state);
++                    if !types.is_empty() {
++                        window.handle_input(PlatformInput::FileDrop(external_drop::entered(
++                            position, &types,
++                        )));
+                     }
+                 } else if event.type_ == state.atoms.XdndLeave {
+                     let position = state.xdnd_state.position;
+@@ -964,81 +979,55 @@ impl X11Client {
+                             px(pos.win_y as f32 / state.scale_factor),
+                         );
+                     }
+-                    if !state.xdnd_state.retrieved {
+-                        check_reply(
+-                            || "Failed to convert selection for drag and drop",
+-                            state.xcb_connection.convert_selection(
+-                                event.window,
+-                                state.atoms.XdndSelection,
+-                                state.xdnd_state.drag_type,
+-                                state.atoms.XDND_DATA,
+-                                arg3,
+-                            ),
+-                        )
+-                        .log_err();
+-                    }
+                     xdnd_send_status(
+                         &state.xcb_connection,
+                         &state.atoms,
+                         event.window,
+                         state.xdnd_state.other_window,
+-                        arg4,
++                        !state.xdnd_state.types.is_empty(),
+                     );
+                     let position = state.xdnd_state.position;
+                     drop(state);
+                     window
+                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+                 } else if event.type_ == state.atoms.XdndDrop {
+-                    xdnd_send_finished(
+-                        &state.xcb_connection,
+-                        &state.atoms,
+-                        event.window,
+-                        state.xdnd_state.other_window,
+-                    );
+-                    let position = state.xdnd_state.position;
+-                    drop(state);
+-                    window
+-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+-                    self.0.borrow_mut().xdnd_state = Xdnd::default();
+-                }
+-            }
+-            Event::SelectionNotify(event) => {
+-                let window = self.get_window(event.requestor)?;
+-                let state = self.0.borrow_mut();
+-                let reply = get_reply(
+-                    || "Failed to get XDND_DATA",
+-                    state.xcb_connection.get_property(
+-                        false,
+-                        event.requestor,
+-                        state.atoms.XDND_DATA,
+-                        AtomEnum::ANY,
+-                        0,
+-                        1024,
+-                    ),
+-                )
+-                .log_err();
+-                let Some(reply) = reply else {
+-                    return Some(());
+-                };
+-                if let Ok(file_list) = str::from_utf8(&reply.value) {
+-                    let paths: SmallVec<[_; 2]> = file_list
+-                        .lines()
+-                        .filter_map(|path| Url::parse(path).log_err())
+-                        .filter_map(|url| match url.to_file_path() {
+-                            Ok(url) => Some(url),
+-                            Err(()) => {
+-                                log::error!("Failed turn {url:?} into a file path");
+-                                None
++                    let drag = std::mem::take(&mut state.xdnd_state);
++                    let read_task = state.common.borrow().background_executor.spawn(async move {
++                        let contents =
++                            super::external_drop::receive(drag.other_window, &drag.types, arg2);
++                        external_drop::submitted(drag.position, contents)
++                    });
++                    let client = self.clone();
++                    state
++                        .common
++                        .borrow()
++                        .foreground_executor
++                        .clone()
++                        .spawn(async move {
++                            let (paths, drop_event) = read_task.await;
++                            let state = client.0.borrow();
++                            xdnd_send_finished(
++                                &state.xcb_connection,
++                                &state.atoms,
++                                event.window,
++                                atom,
++                                paths.is_some() || matches!(&drop_event, FileDropEvent::DataSubmit { data, .. } if !data.types().is_empty()),
++                            );
++                            drop(state);
++                            if let Some(paths) = paths {
++                                window.handle_input(PlatformInput::FileDrop(
++                                    FileDropEvent::Exited {},
++                                ));
++                                window.handle_input(PlatformInput::FileDrop(
++                                    FileDropEvent::Entered {
++                                        position: drag.position,
++                                        paths,
++                                    },
++                                ));
+                             }
++                            window.handle_input(PlatformInput::FileDrop(drop_event));
+                         })
+-                        .collect();
+-                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+-                        position: state.xdnd_state.position,
+-                        paths: gpui::ExternalPaths(paths),
+-                    });
+-                    drop(state);
+-                    window.handle_input(input);
+-                    self.0.borrow_mut().xdnd_state.retrieved = true;
++                        .detach();
+                 }
+             }
+             Event::ConfigureNotify(event) => {
+@@ -2379,41 +2368,27 @@ fn check_gtk_frame_extents_supported(
+     supported_atom_ids.contains(&atoms._GTK_FRAME_EXTENTS)
+ }
+ 
+-fn xdnd_is_atom_supported(atom: u32, atoms: &XcbAtoms) -> bool {
+-    atom == atoms.TEXT
+-        || atom == atoms.STRING
+-        || atom == atoms.UTF8_STRING
+-        || atom == atoms.TEXT_PLAIN
+-        || atom == atoms.TEXT_PLAIN_UTF8
+-        || atom == atoms.TextUriList
+-}
+-
+-fn xdnd_get_supported_atom(
+-    xcb_connection: &XCBConnection,
+-    supported_atoms: &XcbAtoms,
+-    target: xproto::Window,
+-) -> u32 {
+-    if let Some(reply) = get_reply(
+-        || "Failed to get XDnD supported atoms",
+-        xcb_connection.get_property(
+-            false,
+-            target,
+-            supported_atoms.XdndTypeList,
+-            AtomEnum::ANY,
+-            0,
+-            1024,
+-        ),
+-    )
+-    .log_with_level(Level::Warn)
+-        && let Some(atoms) = reply.value32()
+-    {
+-        for atom in atoms {
+-            if xdnd_is_atom_supported(atom, supported_atoms) {
+-                return atom;
+-            }
+-        }
+-    }
+-    0
++fn xdnd_mime(atom: u32, atoms: &XcbAtoms) -> Option<&'static str> {
++    // Atom names are interned at startup, never queried synchronously during
++    // a drag. Unknown/private atoms do not cause any selection request.
++    [
++        (atoms.TextUriList, "text/uri-list"),
++        (atoms.TEXT_PLAIN_UTF8, "text/plain;charset=utf-8"),
++        (atoms.UTF8_STRING, "UTF8_STRING"),
++        (atoms.TEXT_PLAIN, "text/plain"),
++        (atoms.DropUtf16, "text/plain;charset=utf-16"),
++        (atoms.DropUtf16Le, "text/plain;charset=utf-16le"),
++        (atoms.DropUtf16Be, "text/plain;charset=utf-16be"),
++        (atoms.DropHtml, "text/html"),
++        (atoms.DropPng, "image/png"),
++        (atoms.DropJpeg, "image/jpeg"),
++        (atoms.DropGif, "image/gif"),
++        (atoms.DropWebp, "image/webp"),
++        (atoms.DropTiff, "image/tiff"),
++    ]
++    .into_iter()
++    .find(|(id, _)| *id == atom)
++    .map(|(_, mime)| mime)
+ }
+ 
+ fn xdnd_send_finished(
+@@ -2421,12 +2396,19 @@ fn xdnd_send_finished(
+     atoms: &XcbAtoms,
+     source: xproto::Window,
+     target: xproto::Window,
++    success: bool,
+ ) {
+     let message = ClientMessageEvent {
+         format: 32,
+         window: target,
+         type_: atoms.XdndFinished,
+-        data: ClientMessageData::from([source, 1, atoms.XdndActionCopy, 0, 0]),
++        data: ClientMessageData::from([
++            source,
++            u32::from(success),
++            if success { atoms.XdndActionCopy } else { 0 },
++            0,
++            0,
++        ]),
+         sequence: 0,
+         response_type: xproto::CLIENT_MESSAGE_EVENT,
+     };
+@@ -2443,13 +2425,19 @@ fn xdnd_send_status(
+     atoms: &XcbAtoms,
+     source: xproto::Window,
+     target: xproto::Window,
+-    action: u32,
++    accepted: bool,
+ ) {
+     let message = ClientMessageEvent {
+         format: 32,
+         window: target,
+         type_: atoms.XdndStatus,
+-        data: ClientMessageData::from([source, 1, 0, 0, action]),
++        data: ClientMessageData::from([
++            source,
++            u32::from(accepted),
++            0,
++            0,
++            if accepted { atoms.XdndActionCopy } else { 0 },
++        ]),
+         sequence: 0,
+         response_type: xproto::CLIENT_MESSAGE_EVENT,
+     };
+diff --git a/src/linux/x11/external_drop.rs b/src/linux/x11/external_drop.rs
+new file mode 100644
+index 0000000..b10f786
+--- /dev/null
++++ b/src/linux/x11/external_drop.rs
+@@ -0,0 +1,308 @@
++//! XDND selection transfers on a dedicated connection, including INCR.
++use crate::linux::external_drop::{self, TIMEOUT};
++use std::time::Instant;
++use x11rb::{
++    COPY_FROM_PARENT, CURRENT_TIME,
++    connection::Connection,
++    protocol::{
++        Event,
++        xproto::{AtomEnum, ConnectionExt, CreateWindowAux, EventMask, Property, WindowClass},
++    },
++};
++
++pub(super) fn receive(
++    source: u32,
++    types: &[String],
++    timestamp: u32,
++) -> Vec<(gpui::SharedString, Vec<u8>)> {
++    let Ok((conn, screen)) = x11rb::connect(None) else {
++        return Vec::new();
++    };
++    let Ok(window) = conn.generate_id() else {
++        return Vec::new();
++    };
++    let root = conn.setup().roots[screen].root;
++    let result = (|| -> anyhow::Result<_> {
++        conn.create_window(
++            COPY_FROM_PARENT as u8,
++            window,
++            root,
++            0,
++            0,
++            1,
++            1,
++            0,
++            WindowClass::INPUT_ONLY,
++            0,
++            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
++        )?
++        .check()?;
++        let selection = conn.intern_atom(false, b"XdndSelection")?.reply()?.atom;
++        let property = conn.intern_atom(false, b"GPUI_DROP")?.reply()?.atom;
++        let incr = conn.intern_atom(false, b"INCR")?.reply()?.atom;
++        Ok(external_drop::read_all(types, |mime, cap| {
++            (|| -> anyhow::Result<Vec<u8>> {
++                anyhow::ensure!(
++                    conn.get_selection_owner(selection)?.reply()?.owner == source,
++                    "drag source changed"
++                );
++                let target = conn.intern_atom(false, mime.as_bytes())?.reply()?.atom;
++                conn.convert_selection(
++                    window,
++                    selection,
++                    target,
++                    property,
++                    if timestamp == 0 {
++                        CURRENT_TIME
++                    } else {
++                        timestamp
++                    },
++                )?
++                .check()?;
++                conn.flush()?;
++                let deadline = Instant::now() + TIMEOUT;
++                loop {
++                    if let Event::SelectionNotify(event) = next_event(&conn, deadline)? {
++                        anyhow::ensure!(
++                            event.property == property && event.target == target,
++                            "selection refused"
++                        );
++                        break;
++                    }
++                }
++                let reply = conn
++                    .get_property(
++                        false,
++                        window,
++                        property,
++                        AtomEnum::ANY,
++                        0,
++                        (cap / 4 + 1) as u32,
++                    )?
++                    .reply()?;
++                if reply.type_ != incr {
++                    anyhow::ensure!(
++                        reply.bytes_after == 0 && reply.value.len() <= cap && reply.format == 8,
++                        "oversize or invalid selection"
++                    );
++                    conn.delete_property(window, property)?.check()?;
++                    return Ok(reply.value);
++                }
++                anyhow::ensure!(
++                    reply
++                        .value32()
++                        .and_then(|mut n| n.next())
++                        .is_some_and(|n| n as usize <= cap),
++                    "oversize INCR"
++                );
++                conn.delete_property(window, property)?.check()?;
++                conn.flush()?;
++                let mut bytes = Vec::new();
++                loop {
++                    match next_event(&conn, deadline)? {
++                        Event::PropertyNotify(event)
++                            if event.atom == property && event.state == Property::NEW_VALUE =>
++                        {
++                            let remaining = cap - bytes.len();
++                            let chunk = conn
++                                .get_property(
++                                    true,
++                                    window,
++                                    property,
++                                    AtomEnum::ANY,
++                                    0,
++                                    (remaining / 4 + 1) as u32,
++                                )?
++                                .reply()?;
++                            anyhow::ensure!(
++                                chunk.bytes_after == 0
++                                    && chunk.value.len() <= remaining
++                                    && chunk.format == 8,
++                                "oversize INCR chunk"
++                            );
++                            if chunk.value.is_empty() {
++                                return Ok(bytes);
++                            }
++                            bytes.extend_from_slice(&chunk.value);
++                            conn.flush()?;
++                        }
++                        _ => {}
++                    }
++                }
++            })()
++            .ok()
++        }))
++    })();
++    // Closing this connection also cancels unfinished INCR transfers and frees
++    // the requestor window. Never acknowledge a transfer before its final read.
++    result.unwrap_or_default()
++}
++
++fn next_event(conn: &impl Connection, deadline: Instant) -> anyhow::Result<Event> {
++    loop {
++        anyhow::ensure!(Instant::now() < deadline, "XDND transfer timed out");
++        if let Some(event) = conn.poll_for_event()? {
++            return Ok(event);
++        }
++        std::thread::sleep(std::time::Duration::from_millis(2));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use x11rb::protocol::xproto::{
++        ChangeWindowAttributesAux, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
++    };
++    use x11rb::wrapper::ConnectionExt as _;
++
++    #[test]
++    fn external_drop_x11_real_selection_and_incr() {
++        // This is a real selection owner, not an unfired event probe. CI runs
++        // it under Xvfb; missing DISPLAY must fail instead of passing silently.
++        let (_display_guard, _) = x11rb::connect(None).unwrap();
++        for (incremental, oversized) in [(false, false), (true, false), (true, true)] {
++            let (send, recv) = std::sync::mpsc::channel();
++            let (done, wait_done) = std::sync::mpsc::channel();
++            let owner = std::thread::spawn(move || {
++                let (conn, screen) = x11rb::connect(None).unwrap();
++                let window = conn.generate_id().unwrap();
++                conn.create_window(
++                    COPY_FROM_PARENT as u8,
++                    window,
++                    conn.setup().roots[screen].root,
++                    0,
++                    0,
++                    1,
++                    1,
++                    0,
++                    WindowClass::INPUT_ONLY,
++                    0,
++                    &CreateWindowAux::new(),
++                )
++                .unwrap()
++                .check()
++                .unwrap();
++                let selection = conn
++                    .intern_atom(false, b"XdndSelection")
++                    .unwrap()
++                    .reply()
++                    .unwrap()
++                    .atom;
++                let incr = conn
++                    .intern_atom(false, b"INCR")
++                    .unwrap()
++                    .reply()
++                    .unwrap()
++                    .atom;
++                conn.set_selection_owner(window, selection, CURRENT_TIME)
++                    .unwrap()
++                    .check()
++                    .unwrap();
++                conn.flush().unwrap();
++                send.send(window).unwrap();
++                let deadline = Instant::now() + std::time::Duration::from_secs(10);
++                let request = loop {
++                    if let Event::SelectionRequest(r) = next_event(&conn, deadline).unwrap() {
++                        break r;
++                    }
++                };
++                let payload = "one\r\nПривет".as_bytes();
++                if incremental {
++                    conn.change_window_attributes(
++                        request.requestor,
++                        &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
++                    )
++                    .unwrap()
++                    .check()
++                    .unwrap();
++                    conn.change_property32(
++                        PropMode::REPLACE,
++                        request.requestor,
++                        request.property,
++                        incr,
++                        &[if oversized {
++                            external_drop::limit("text/plain").unwrap() as u32 + 1
++                        } else {
++                            payload.len() as u32
++                        }],
++                    )
++                    .unwrap()
++                    .check()
++                    .unwrap();
++                } else {
++                    conn.change_property8(
++                        PropMode::REPLACE,
++                        request.requestor,
++                        request.property,
++                        request.target,
++                        payload,
++                    )
++                    .unwrap()
++                    .check()
++                    .unwrap();
++                }
++                conn.send_event(
++                    false,
++                    request.requestor,
++                    EventMask::NO_EVENT,
++                    SelectionNotifyEvent {
++                        response_type: SELECTION_NOTIFY_EVENT,
++                        sequence: 0,
++                        time: request.time,
++                        requestor: request.requestor,
++                        selection: request.selection,
++                        target: request.target,
++                        property: request.property,
++                    },
++                )
++                .unwrap()
++                .check()
++                .unwrap();
++                conn.flush().unwrap();
++                if incremental && !oversized {
++                    for chunk in [payload, &[]] {
++                        loop {
++                            if let Event::PropertyNotify(e) = next_event(&conn, deadline).unwrap()
++                                && e.atom == request.property
++                                && e.state == Property::DELETE
++                            {
++                                break;
++                            }
++                        }
++                        conn.change_property8(
++                            PropMode::REPLACE,
++                            request.requestor,
++                            request.property,
++                            request.target,
++                            chunk,
++                        )
++                        .unwrap()
++                        .check()
++                        .unwrap();
++                        conn.flush().unwrap();
++                    }
++                }
++                wait_done
++                    .recv_timeout(std::time::Duration::from_secs(10))
++                    .unwrap();
++            });
++            let source = recv.recv().unwrap();
++            let got = receive(
++                source,
++                &["text/plain".into(), "application/private".into()],
++                CURRENT_TIME,
++            );
++            if oversized {
++                assert!(got.is_empty());
++            } else {
++                assert_eq!(
++                    got,
++                    vec![("text/plain".into(), "one\r\nПривет".as_bytes().to_vec())]
++                );
++            }
++            done.send(()).unwrap();
++            owner.join().unwrap();
++        }
++    }
++}
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index f86d609..8055af5 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -48,6 +48,15 @@ x11rb::atom_manager! {
+         XdndTypeList,
+         XdndActionCopy,
+         TextUriList: b"text/uri-list",
++        DropHtml: b"text/html",
++        DropUtf16: b"text/plain;charset=utf-16",
++        DropUtf16Le: b"text/plain;charset=utf-16le",
++        DropUtf16Be: b"text/plain;charset=utf-16be",
++        DropPng: b"image/png",
++        DropJpeg: b"image/jpeg",
++        DropGif: b"image/gif",
++        DropWebp: b"image/webp",
++        DropTiff: b"image/tiff",
+         UTF8_STRING,
+         TEXT,
+         STRING,

@@ -84,10 +84,10 @@ pub(crate) fn bind_keys(cx: &mut gpui::App) {
     reader_log::bind_keys(cx);
     kubernetes_workspace::bind_keys(cx);
     cx.bind_keys([
-        gpui::KeyBinding::new("escape", Dismiss, None),
-        gpui::KeyBinding::new("secondary-f", FindInNote, None),
-        gpui::KeyBinding::new("secondary-g", FindNext, None),
-        gpui::KeyBinding::new("secondary-shift-g", FindPrev, None),
+        gpui::key_binding("escape", Dismiss, None),
+        gpui::key_binding("secondary-f", FindInNote, None),
+        gpui::key_binding("secondary-g", FindNext, None),
+        gpui::key_binding("secondary-shift-g", FindPrev, None),
     ]);
 }
 

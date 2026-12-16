@@ -40,9 +40,9 @@ pub(super) fn ensure_keys(cx: &mut App) {
     cx.set_global(Bound);
     for context in ["ReaderSource > Input", "TableGrid > Input"] {
         cx.bind_keys([
-            KeyBinding::new("secondary-enter", TableInsertRow, Some(context)),
-            KeyBinding::new("alt-up", TableMoveRowUp, Some(context)),
-            KeyBinding::new("alt-down", TableMoveRowDown, Some(context)),
+            gpui::key_binding("secondary-enter", TableInsertRow, Some(context)),
+            gpui::key_binding("alt-up", TableMoveRowUp, Some(context)),
+            gpui::key_binding("alt-down", TableMoveRowDown, Some(context)),
         ]);
     }
 }

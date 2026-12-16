@@ -650,7 +650,7 @@ mod tests {
         let live_offset = reader.read_with(visual, |r, cx| {
             r.pane.content.read(cx).list_state().logical_scroll_top()
         });
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(preview.center().x, preview.top() + px(160.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
             ..Default::default()

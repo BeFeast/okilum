@@ -1026,7 +1026,7 @@ fn connected_controls_collapse_until_details_is_requested(cx: &mut TestAppContex
     let reveal_control = |selector: &'static str, visual: &mut VisualTestContext| {
         let viewport = visual.debug_bounds("project-connection-panel").unwrap();
         let control = visual.debug_bounds(selector).unwrap();
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: viewport.center(),
             delta: gpui::ScrollDelta::Pixels(point(
                 px(0.),
@@ -1257,7 +1257,17 @@ fn one_row_header_keeps_tabs_menu_open_and_draft_by_keyboard_at_every_width(
     // simulate_keystrokes sends only KeyDown; a Button activates on the
     // matching KeyUp, so exercise the complete physical key press.
     fn press(visual: &mut VisualTestContext, key: &str) {
-        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        let keystroke = gpui::Keystroke::parse_with_os(
+            key,
+            if cfg!(target_os = "macos") {
+                gpui::OperatingSystem::Mac
+            } else if cfg!(windows) {
+                gpui::OperatingSystem::Windows
+            } else {
+                gpui::OperatingSystem::Linux
+            },
+        )
+        .unwrap();
         visual.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,

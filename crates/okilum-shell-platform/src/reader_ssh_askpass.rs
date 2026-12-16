@@ -62,10 +62,13 @@ fn show(request: Request, cx: &mut App) {
         window.activate_window();
         cx.new(|cx| Root::new(prompt, window, cx))
     });
-    // On failure the request was dropped with the closure: Cancel.
-    if let Err(error) = opened {
-        diagnostic_error!("SSH askpass window: {error}");
-    }
+    cx.spawn(async move |_| {
+        // On failure the request was dropped with the closure: Cancel.
+        if let Err(error) = opened.await {
+            diagnostic_error!("SSH askpass window: {error}");
+        }
+    })
+    .detach();
 }
 
 #[cfg(unix)]

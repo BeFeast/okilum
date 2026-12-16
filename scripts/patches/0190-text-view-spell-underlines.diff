@@ -1,32 +1,43 @@
 diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
-index 74feedeb..5f073ea5 100644
+index 677573e7..44e74113 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -7,7 +7,7 @@ use crate::text::{
-     document::ParsedDocument,
+@@ -16,7 +16,7 @@ use crate::text::{
      markdown_ext::MarkdownParseContext,
      node::{
--        self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Span,
-+        self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, SourceRun, Span,
-         Table, TableRow, TextMark,
+         self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph,
+-        SourceSegment, Span, Table, TableRow, TextMark,
++        SourceRun, SourceSegment, Span, Table, TableRow, TextMark,
      },
  };
-@@ -684,6 +684,11 @@ fn merge_children_with_mark(
-     // (`**a <u>b</u> c**`) see their partners.
-     let mut child_paragraph = Paragraph::default();
-     text.push_str(&parse_inline_children(&mut child_paragraph, children, cx));
-+    // The children's text is appended below in order, so their source runs
-+    // keep their place, shifted by what the paragraph already holds.
-+    let base = paragraph.text_len();
-+    let child_len = child_paragraph.text_len();
-+    let child_runs = std::mem::take(&mut child_paragraph.source_runs);
-     {
-         for node in child_paragraph.children {
-             let merged_offset = merged_text.len();
-@@ -716,6 +721,14 @@ fn merge_children_with_mark(
-     }
  
-     push_merged(paragraph, merged_text, merged_marks, mark);
+@@ -1274,6 +1274,9 @@ fn merge_children_with_mark(
+     let mut merged_marks = Vec::new();
+     let mut merged_source_segments = Vec::new();
+     let mut merged_soft_breaks = Vec::new();
++    let base = paragraph.text_len();
++    let mut child_runs = Vec::new();
++    let mut child_len = 0usize;
+ 
+     for group in inline_groups(children) {
+         let mut child_paragraph = Paragraph::default();
+@@ -1287,6 +1290,12 @@ fn merge_children_with_mark(
+             }
+         };
+         text.push_str(&child_text);
++        let group_offset = child_len;
++        child_len += child_paragraph.text_len();
++        child_runs.extend(child_paragraph.source_runs.into_iter().map(|run| SourceRun {
++            text: run.text.start + group_offset..run.text.end + group_offset,
++            source: run.source,
++        }));
+ 
+         for mut node in child_paragraph.children {
+             if node.custom.is_some() {
+@@ -1373,6 +1382,14 @@ fn merge_children_with_mark(
+         merged_soft_breaks,
+         mark,
+     );
 +    if paragraph.text_len() == base + child_len {
 +        paragraph
 +            .source_runs
@@ -38,36 +49,39 @@ index 74feedeb..5f073ea5 100644
      text
  }
  
-@@ -930,6 +943,15 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &mdast::Node, cx: &mut NodeC
-                 .filter(|r| r.start > 0 || at_boundary)
-                 .map(|r| (r, TextMark::default().tag()))
-                 .collect();
+@@ -1776,6 +1793,15 @@ fn parse_paragraph(
+             if !tag_marks.is_empty() {
+                 inline.marks = tag_marks;
+             }
 +            if let Some(span) = span
-+                && !text.is_empty()
++                && !inline.text.is_empty()
 +            {
 +                let at = paragraph.text_len();
 +                paragraph.source_runs.push(SourceRun {
-+                    text: at..at + text.len(),
++                    text: at..at + inline.text.len(),
 +                    source: span.start..span.end,
 +                });
 +            }
-             if tag_marks.is_empty() {
-                 paragraph.push_str(&text);
-             } else {
+             paragraph.push(inline);
+         }
+         Node::Emphasis(val) => {
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 403a1956..182dbe71 100644
+index cc2d6269..6fc4055c 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -930,16 +930,30 @@ pub(crate) struct Paragraph {
-     /// A browser gives it no paragraph margin of its own, so it sits directly
-     /// against the next such text; see [`BlockNode::joins_bare_text`].
-     pub(crate) bare: bool,
+@@ -1817,6 +1817,10 @@ pub struct Paragraph {
+     ///
+     /// The key is the identifier, the value is the url.
+     pub(super) link_refs: HashMap<SharedString, SharedString>,
 +    /// Where Markdown text nodes came from: each run's text (offsets in the
 +    /// concatenated text of `children`) was parsed from the source bytes at
 +    /// `source`. Used to place source-range decorations (#3928).
 +    pub(crate) source_runs: Vec<SourceRun>,
  
      pub(crate) state: Arc<Mutex<InlineState>>,
+     /// What the render paths derive from `children`, kept between frames;
+@@ -1962,11 +1966,21 @@ impl RenderStyle {
+     }
  }
  
 +/// One Markdown text node of a [`Paragraph`]: rendered text range and the
@@ -84,28 +98,29 @@ index 403a1956..182dbe71 100644
          self.span == other.span
              && self.children == other.children
              && self.link_refs == other.link_refs
-             && self.bare == other.bare
 +            && self.source_runs == other.source_runs
      }
  }
  
-@@ -950,6 +964,7 @@ impl Paragraph {
+@@ -1977,6 +1991,7 @@ impl Paragraph {
              children: vec![InlineNode::new(&text)],
              link_refs: HashMap::new(),
-             bare: false,
-+            source_runs: Vec::new(),
              state: Arc::new(Mutex::new(InlineState::default())),
++            source_runs: Vec::new(),
+             render_cache: ParagraphRenderCache::default(),
          }
      }
-@@ -1293,6 +1308,7 @@ impl Paragraph {
+@@ -2696,7 +2711,8 @@ impl Paragraph {
                  children: vec![],
                  link_refs: Default::default(),
-                 bare: false,
-+                source_runs: Vec::new(),
                  state: Arc::new(Mutex::new(InlineState::default())),
+-                render_cache: ParagraphRenderCache::default(),
++                source_runs: Vec::new(),
++            render_cache: ParagraphRenderCache::default(),
              },
          )
-@@ -1337,6 +1353,12 @@ impl Paragraph {
+     }
+@@ -2763,6 +2779,12 @@ impl Paragraph {
      }
  
      pub(crate) fn merge(&mut self, other: Self) {
@@ -116,15 +131,13 @@ index 403a1956..182dbe71 100644
 +                source: run.source,
 +            }));
          self.children.extend(other.children);
+         self.invalidate_render_cache();
      }
- }
-@@ -1574,16 +1596,19 @@ impl CodeBlock {
-             "code",
+@@ -3068,16 +3090,19 @@ impl CodeBlock {
+         let code = Inline::new(
              self.state.clone(),
              vec![],
--            node_cx.search_styles(
-+            node_cx.spell_styles(
-                 &self.state,
+-            fade_highlights(
 -                node_cx
 -                    .code_block_highlighter
 -                    .as_ref()
@@ -133,8 +146,10 @@ index 403a1956..182dbe71 100644
 -                    .into_iter()
 -                    .map(|(range, style)| (range, InlineHighlight::from(style)))
 -                    .collect(),
-+                node_cx.search_styles(
-+                    &self.state,
+-                node_cx.stream_fades(leaf_key),
++            node_cx.spell_styles(
++                &self.state,
++                fade_highlights(
 +                    node_cx
 +                        .code_block_highlighter
 +                        .as_ref()
@@ -143,11 +158,12 @@ index 403a1956..182dbe71 100644
 +                        .into_iter()
 +                        .map(|(range, style)| (range, InlineHighlight::from(style)))
 +                        .collect(),
++                    node_cx.stream_fades(leaf_key),
 +                ),
              ),
              node_cx.link_click_handler.clone(),
          )
-@@ -1745,6 +1770,210 @@ pub(super) fn search_matches(
+@@ -3335,6 +3360,211 @@ pub(super) fn search_matches(
      out
  }
  
@@ -278,7 +294,8 @@ index 403a1956..182dbe71 100644
 +            if hits.is_empty() {
 +                continue;
 +            }
-+            let (Some(shown), Some(from)) = (text.get(run.text.clone()), source.get(run.source.clone()))
++            let (Some(shown), Some(from)) =
++                (text.get(run.text.clone()), source.get(run.source.clone()))
 +            else {
 +                continue;
 +            };
@@ -292,10 +309,9 @@ index 403a1956..182dbe71 100644
 +                    }
 +                    let at = run.text.start + r + (lo - piece_source.start);
 +                    let range = at..at + (hi - lo);
-+                    let Some((segment, state)) = segments
-+                        .iter()
-+                        .find(|(segment, _)| segment.start <= range.start && range.end <= segment.end)
-+                    else {
++                    let Some((segment, state)) = segments.iter().find(|(segment, _)| {
++                        segment.start <= range.start && range.end <= segment.end
++                    }) else {
 +                        continue;
 +                    };
 +                    out.push(SearchMatch {
@@ -325,13 +341,14 @@ index 403a1956..182dbe71 100644
 +            }
 +            BlockNode::Root { children, .. }
 +            | BlockNode::Blockquote { children, .. }
++            | BlockNode::Surface { children, .. }
 +            | BlockNode::List { children, .. }
 +            | BlockNode::ListItem { children, .. } => {
 +                for child in children {
 +                    visit(child, block, source, ranges, out);
 +                }
 +            }
-+            BlockNode::Custom(node) => {
++            BlockNode::Custom { node, .. } => {
 +                for part in &node.parts {
 +                    for child in part.document.blocks.iter() {
 +                        visit(child, block, source, ranges, out);
@@ -355,128 +372,139 @@ index 403a1956..182dbe71 100644
 +    out
 +}
 +
- /// The secondary-press listener for a whole table, when a
- /// [`crate::text::TextView::on_table_secondary_press`] hook is installed.
- /// The snapshot is the table's cached frame data, so it costs nothing per frame.
-@@ -1786,6 +2015,9 @@ pub(crate) struct NodeContext {
+ /// The press listener for table cell (`row`, `column`), when a
+ /// [`crate::text::TextView::on_table_cell_press`] hook is installed.
+ fn cell_press(
+@@ -3365,6 +3595,9 @@ pub(crate) struct NodeContext {
      pub(super) search_segments: Arc<HashMap<usize, Vec<usize>>>,
      pub(super) search_current: usize,
      pub(super) search_scroll: Option<gpui::Entity<ScrollHandle>>,
 +    pub(super) spell: Arc<Vec<SearchMatch>>,
 +    pub(super) spell_segments: Arc<HashMap<usize, Vec<usize>>>,
 +    pub(super) spell_color: Option<gpui::Hsla>,
+     pub(super) table_wrap: bool,
      pub(crate) link_refs: HashMap<SharedString, LinkMark>,
-     pub(crate) style: TextViewStyle,
-     pub(crate) code_block_language: Option<Arc<CodeBlockLanguageFn>>,
-@@ -1840,6 +2072,39 @@ impl NodeContext {
-         )
-     }
+     /// The footnotes of the Markdown document being parsed; empty otherwise.
+@@ -3405,6 +3638,42 @@ pub(crate) struct NodeContext {
+ }
  
-+    fn spell_styles(
-+        &self,
-+        state: &Arc<Mutex<InlineState>>,
-+        styles: Vec<(Range<usize>, InlineHighlight)>,
-+    ) -> Vec<(Range<usize>, InlineHighlight)> {
+ impl NodeContext {
++    /// Layer wavy spellcheck underlines onto existing inline highlights.
++    fn spell_styles<H>(&self, state: &Arc<Mutex<InlineState>>, styles: H) -> H
++    where
++        H: AsRef<[(Range<usize>, InlineHighlight)]> + From<Vec<(Range<usize>, InlineHighlight)>>,
++    {
 +        let Some(color) = self.spell_color else {
 +            return styles;
 +        };
 +        let key = Arc::as_ptr(state) as usize;
-+        combine_highlights(
-+            styles,
-+            self.spell_segments
-+                .get(&key)
-+                .into_iter()
-+                .flatten()
-+                .filter_map(|&index| {
-+                    let hit = self.spell.get(index)?;
-+                    Some((
-+                        hit.range.clone(),
-+                        HighlightStyle {
-+                            underline: Some(gpui::UnderlineStyle {
-+                                thickness: gpui::px(1.),
-+                                color: Some(color),
-+                                wavy: true,
-+                            }),
-+                            ..Default::default()
-+                        }
-+                        .into(),
-+                    ))
-+                }),
++        let Some(indices) = self.spell_segments.get(&key) else {
++            return styles;
++        };
++        if indices.is_empty() {
++            return styles;
++        }
++        super::inline::combine_highlights(
++            styles.as_ref().iter().cloned(),
++            indices.iter().filter_map(|&index| {
++                let hit = self.spell.get(index)?;
++                Some((
++                    hit.range.clone(),
++                    HighlightStyle {
++                        underline: Some(gpui::UnderlineStyle {
++                            thickness: gpui::px(1.),
++                            color: Some(color),
++                            wavy: true,
++                        }),
++                        ..Default::default()
++                    }
++                    .into(),
++                ))
++            }),
 +        )
++        .into()
 +    }
 +
-     pub(super) fn add_ref(&mut self, identifier: SharedString, link: LinkMark) {
-         self.link_refs.insert(identifier, link);
-     }
-@@ -2038,7 +2303,10 @@ impl Paragraph {
-                             ix,
+     /// Layer only backgrounds behind the existing glyph runs. Font family,
+     /// weight, syntax styles, links and copied source remain untouched.
+     fn with_search_backgrounds(
+@@ -3778,7 +4047,10 @@ impl Paragraph {
+             if text.is_empty() && self.leaf_key().is_none() {
+                 return div().into_any_element();
+             }
+-            let highlights = fade_highlights(highlights, &slice_fades(fades, 0, text.len()));
++            let highlights = node_cx.spell_styles(
++                &self.state,
++                fade_highlights(highlights, &slice_fades(fades, 0, text.len())),
++            );
+             let backgrounds = slice_backgrounds(backgrounds, 0, text.len());
+             let reveal = node_cx.reveal_at(fade_key, 0, text.len());
+             if let Ok(mut state) = self.state.lock() {
+@@ -3822,9 +4094,12 @@ impl Paragraph {
+                         Inline::new(
                              inline_node.state.clone(),
                              links.clone(),
--                            node_cx.search_styles(&inline_node.state, highlights.clone()),
+-                            fade_highlights(
+-                                highlights.clone(),
+-                                &slice_fades(fades, consumed, consumed + text.len()),
 +                            node_cx.spell_styles(
 +                                &inline_node.state,
-+                                node_cx.search_styles(&inline_node.state, highlights.clone()),
-+                            ),
++                                fade_highlights(
++                                    highlights.clone(),
++                                    &slice_fades(fades, consumed, consumed + text.len()),
++                                ),
+                             ),
                              node_cx.link_click_handler.clone(),
                          )
-                         .search_scroll(node_cx.search_scroll.clone())
-@@ -2144,7 +2412,10 @@ impl Paragraph {
-                     ix,
-                     self.state.clone(),
-                     links,
--                    node_cx.search_styles(&self.state, highlights),
-+                    node_cx.spell_styles(
-+                        &self.state,
-+                        node_cx.search_styles(&self.state, highlights),
-+                    ),
-                     node_cx.link_click_handler.clone(),
-                 )
-                 .search_scroll(node_cx.search_scroll.clone())
-@@ -2189,7 +2460,10 @@ impl Paragraph {
-                         text: text.clone().into(),
-                         links: links.clone(),
-                         tags: tags.clone(),
--                        highlights: node_cx.search_styles(&inline_node.state, highlights.clone()),
-+                        highlights: node_cx.spell_styles(
-+                            &inline_node.state,
-+                            node_cx.search_styles(&inline_node.state, highlights.clone()),
+@@ -3899,7 +4174,10 @@ impl Paragraph {
+         // Add the last text node
+         if text.len() > 0 {
+             let text_end = consumed + text.len();
+-            let highlights = fade_highlights(highlights, &slice_fades(fades, consumed, text_end));
++            let highlights = node_cx.spell_styles(
++                &self.state,
++                fade_highlights(highlights, &slice_fades(fades, consumed, text_end)),
++            );
+             if let Ok(mut state) = self.state.lock() {
+                 state.set_text(text.into());
+             }
+@@ -4023,9 +4301,12 @@ impl Paragraph {
+                     text: flow_text.text.clone(),
+                     links: flow_text.links.clone(),
+                     tags: flow_text.tags.clone(),
+-                    highlights: fade_highlights(
+-                        flow_text.highlights.clone(),
+-                        &slice_fades(fades, consumed, text_end),
++                    highlights: node_cx.spell_styles(
++                        state,
++                        fade_highlights(
++                            flow_text.highlights.clone(),
++                            &slice_fades(fades, consumed, text_end),
 +                        ),
-                     });
-                 }
- 
-@@ -2253,7 +2527,10 @@ impl Paragraph {
-                 text: text.into(),
-                 links,
-                 tags,
--                highlights: node_cx.search_styles(&self.state, highlights),
-+                highlights: node_cx.spell_styles(
-+                    &self.state,
-+                    node_cx.search_styles(&self.state, highlights),
-+                ),
-             });
-         }
- 
-@@ -3684,6 +3961,7 @@ mod tests {
+                     ),
+                     backgrounds: node_cx.with_search_backgrounds(
+                         state,
+@@ -7625,6 +7906,7 @@ mod tests {
              children,
              link_refs: HashMap::new(),
-             bare: false,
-+            source_runs: Vec::new(),
              state: Arc::new(Mutex::new(InlineState::default())),
++            source_runs: Vec::new(),
+             render_cache: ParagraphRenderCache::default(),
          };
          if let Ok(mut state) = paragraph.state.lock() {
-@@ -4169,6 +4447,7 @@ mod tests {
+@@ -8447,6 +8729,7 @@ mod tests {
              children: vec![InlineNode::image(image)],
              link_refs: HashMap::new(),
-             bare: false,
-+            source_runs: Vec::new(),
              state: Arc::new(Mutex::new(InlineState::default())),
++            source_runs: Vec::new(),
+             render_cache: ParagraphRenderCache::default(),
          }
      }
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 77b431bb..5a7ae7de 100644
+index 54277756..f6a1cfe9 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -154,6 +154,11 @@ pub struct TextViewState {
+@@ -213,6 +213,11 @@ pub struct TextViewState {
      search_reveal_pending: bool,
      search_geometry_pending: bool,
      search_geometry: Option<SearchGeometry>,
@@ -486,9 +514,9 @@ index 77b431bb..5a7ae7de 100644
 +    spell_source: Option<SharedString>,
 +    spell_ranges: Arc<Vec<std::ops::Range<usize>>>,
      pub(super) parsed_content: ParsedContent,
-     /// Content format (markdown / html), used for bounded synchronous parsing
-     /// of small full-replace updates.
-@@ -306,6 +311,11 @@ impl TextViewState {
+     pub(super) stream_fade: StreamFadeTracker,
+     fade_tick: Option<Task<()>>,
+@@ -356,6 +361,11 @@ impl TextViewState {
              search_reveal_pending: false,
              search_geometry_pending: false,
              search_geometry: None,
@@ -498,10 +526,10 @@ index 77b431bb..5a7ae7de 100644
 +            spell_source: None,
 +            spell_ranges: Arc::default(),
              parsed_content: Default::default(),
-             format,
-             parsed_error: None,
-@@ -326,6 +336,69 @@ impl TextViewState {
-         this
+             stream_fade: StreamFadeTracker::default(),
+             fade_tick: None,
+@@ -433,6 +443,69 @@ impl TextViewState {
+         cx.notify();
      }
  
 +    /// Wavy underlines (LanguageTool matches, #3928) over byte `ranges` of
@@ -567,18 +595,10 @@ index 77b431bb..5a7ae7de 100644
 +        self.spell_segments = Arc::new(segments);
 +    }
 +
-     /// Search visible text in Markdown and HTML without rewriting source.
-     /// Matches are Unicode-case-insensitive by default and never span separate text blocks
-     /// or an inline image. An empty query clears only search decoration.
-@@ -496,6 +569,7 @@ impl TextViewState {
-                 self.prepare_list_for_document();
-                 self.displayed_source_copy = self.pending_source_copy.clone();
-                 self.refresh_search();
-+                self.refresh_spell();
-                 self.parsed_error = None;
-                 self.compatible_layout_update = parsed_update.selection_compatible;
-                 if parsed_update.full_parse {
-@@ -945,6 +1019,7 @@ impl TextViewState {
+     fn refresh_search(&mut self) {
+         self.search_reveal_pending = !self.search_query.is_empty();
+         self.search_geometry_pending = self.search_reveal_pending;
+@@ -1088,6 +1161,7 @@ impl TextViewState {
                      self.prepare_list_for_document();
                      self.displayed_source_copy = self.pending_source_copy.clone();
                      self.refresh_search();
@@ -586,151 +606,161 @@ index 77b431bb..5a7ae7de 100644
                      self.parsed_error = None;
                      self.invalidate_measured_heights();
                      if !self.is_selecting {
-@@ -1191,6 +1266,9 @@ impl Render for TextViewState {
-         node_cx.search = self.search_matches.clone();
-         node_cx.search_segments = self.search_segments.clone();
-         node_cx.search_current = self.search_current;
-+        node_cx.spell = self.spell_marks.clone();
-+        node_cx.spell_segments = self.spell_segments.clone();
-+        node_cx.spell_color = self.spell_color;
-         // Align the containing block before its layout; glyph geometry from
-         // this frame must describe the scroll position used in that frame.
-         if self.search_reveal_pending {
-@@ -1703,6 +1781,137 @@ mod tests {
-         });
-     }
- 
-+    /// Each placed spell mark as (block, the rendered text it underlines).
-+    fn spell_marked(state: &TextViewState) -> Vec<(usize, String)> {
-+        fn texts(node: &node::BlockNode, out: &mut Vec<(usize, String)>) {
-+            match node {
-+                node::BlockNode::Paragraph(p) | node::BlockNode::Heading { children: p, .. } => {
-+                    let text: String = p.children.iter().map(|c| c.text.to_string()).collect();
-+                    out.push((Arc::as_ptr(&p.state) as usize, text));
-+                }
-+                node::BlockNode::Root { children, .. }
-+                | node::BlockNode::Blockquote { children, .. }
-+                | node::BlockNode::List { children, .. }
-+                | node::BlockNode::ListItem { children, .. } => {
-+                    children.iter().for_each(|child| texts(child, out))
-+                }
-+                node::BlockNode::Table(table) => {
-+                    for row in &table.children {
-+                        for cell in &row.children {
-+                            let p = &cell.children;
-+                            let text: String =
-+                                p.children.iter().map(|c| c.text.to_string()).collect();
-+                            out.push((Arc::as_ptr(&p.state) as usize, text));
+@@ -1162,6 +1236,7 @@ impl TextViewState {
+                 self.prepare_list_for_document();
+                 self.displayed_source_copy = self.pending_source_copy.clone();
+                 self.refresh_search();
++                self.refresh_spell();
+                 self.parsed_error = None;
+                 self.compatible_layout_update = parsed_update.selection_compatible;
+                 if parsed_update.full_parse {
+@@ -1963,6 +2038,9 @@ impl Render for TextViewState {
+             search_segments: self.search_segments.clone(),
+             search_current: self.search_current,
+             search_scroll: None,
++            spell: self.spell_marks.clone(),
++            spell_segments: self.spell_segments.clone(),
++            spell_color: self.spell_color,
+             table_wrap: false,
+             link_refs: self.parsed_content.node_cx.link_refs.clone(),
+             footnotes: Default::default(),
+@@ -5366,5 +5444,139 @@ mod tests {
+                 assert!(state.selected_text_as(SelectionFormat::Source).is_empty());
+             });
+         }
++
++        /// Each placed spell mark as (block, the rendered text it underlines).
++        fn spell_marked(state: &TextViewState) -> Vec<(usize, String)> {
++            fn texts(node: &node::BlockNode, out: &mut Vec<(usize, String)>) {
++                match node {
++                    node::BlockNode::Paragraph(p)
++                    | node::BlockNode::Heading { children: p, .. } => {
++                        let text: String = p.children.iter().map(|c| c.text.to_string()).collect();
++                        out.push((Arc::as_ptr(&p.state) as usize, text));
++                    }
++                    node::BlockNode::Root { children, .. }
++                    | node::BlockNode::Blockquote { children, .. }
++                    | node::BlockNode::Surface { children, .. }
++                    | node::BlockNode::List { children, .. }
++                    | node::BlockNode::ListItem { children, .. } => {
++                        children.iter().for_each(|child| texts(child, out))
++                    }
++                    node::BlockNode::Table(table) => {
++                        for row in &table.children {
++                            for cell in &row.children {
++                                let p = &cell.children;
++                                let text: String =
++                                    p.children.iter().map(|c| c.text.to_string()).collect();
++                                out.push((Arc::as_ptr(&p.state) as usize, text));
++                            }
 +                        }
 +                    }
++                    _ => {}
 +                }
-+                _ => {}
 +            }
++            let mut segments = Vec::new();
++            state
++                .parsed_content
++                .document
++                .blocks
++                .iter()
++                .for_each(|block| texts(block, &mut segments));
++            state
++                .spell_marks
++                .iter()
++                .map(|hit| {
++                    let text = segments
++                        .iter()
++                        .find(|(ptr, _)| *ptr == hit.segment)
++                        .map(|(_, text)| text[hit.range.clone()].to_string())
++                        .unwrap_or_default();
++                    (hit.block, text)
++                })
++                .collect()
 +        }
-+        let mut segments = Vec::new();
-+        state
-+            .parsed_content
-+            .document
-+            .blocks
-+            .iter()
-+            .for_each(|block| texts(block, &mut segments));
-+        state
-+            .spell_marks
-+            .iter()
-+            .map(|hit| {
-+                let text = segments
-+                    .iter()
-+                    .find(|(ptr, _)| *ptr == hit.segment)
-+                    .map(|(_, text)| text[hit.range.clone()].to_string())
-+                    .unwrap_or_default();
-+                (hit.block, text)
-+            })
-+            .collect()
-+    }
 +
-+    fn every(source: &str, word: &str) -> Arc<Vec<std::ops::Range<usize>>> {
-+        Arc::new(source.match_indices(word).map(|(at, w)| at..at + w.len()).collect())
-+    }
++        fn every(source: &str, word: &str) -> Arc<Vec<std::ops::Range<usize>>> {
++            Arc::new(
++                source
++                    .match_indices(word)
++                    .map(|(at, w)| at..at + w.len())
++                    .collect(),
++            )
++        }
 +
-+    /// Source ranges land on the rendered word they cover, not on the bytes
-+    /// at the same offset of the stripped text (review R1 of #3934).
-+    #[gpui::test]
-+    fn spell_marks_follow_source_offsets_through_markup(cx: &mut TestAppContext) {
-+        cx.update(crate::init);
-+        let source = "# Spelling read\n\nThis note has a speling mistake.\n";
-+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
-+        state.update(cx, |state, cx| {
-+            let ranges = every(source, "speling");
-+            state.set_spell_marks(source.into(), ranges, Some(gpui::red()), cx);
-+            assert_eq!(spell_marked(state), vec![(1, "speling".to_string())]);
-+            assert_eq!(state.spell_mark_ranges(), vec![(1, 16..23)]);
-+        });
-+    }
++        #[gpui::test]
++        fn spell_marks_follow_source_offsets_through_markup(cx: &mut TestAppContext) {
++            cx.update(crate::init);
++            let source = "# Spelling read\n\nThis note has a speling mistake.\n";
++            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++            state.update(cx, |state, cx| {
++                let ranges = every(source, "speling");
++                state.set_spell_marks(source.into(), ranges, Some(gpui::red()), cx);
++                assert_eq!(spell_marked(state), vec![(1, "speling".to_string())]);
++                assert_eq!(state.spell_mark_ranges(), vec![(1, 16..23)]);
++            });
++        }
 +
-+    #[gpui::test]
-+    fn spell_marks_place_repeats_markup_escapes_and_unicode(cx: &mut TestAppContext) {
-+        cx.update(crate::init);
-+        let source = concat!(
-+            "Naïve 猫 speling, *speling* and **spe**ling.\n",
-+            "Soft\n   speling after \\*star\\* &amp; speling [speling](https://speling.test) `speling`.\n\n",
-+            "- item speling\n\n",
-+            "| a |\n| --- |\n| ünï speling |\n\n",
-+            "```\nspeling\n```\n",
-+        );
-+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
-+        state.update(cx, |state, cx| {
-+            let mut ranges = (*every(source, "speling")).clone();
-+            // LanguageTool reads `spe**ling` as one word: one range over markup.
-+            let split = source.find("spe**ling").unwrap();
-+            ranges.push(split..split + "spe**ling".len());
-+            state.set_spell_marks(source.into(), Arc::new(ranges), Some(gpui::red()), cx);
-+            let marked = spell_marked(state);
-+            let words: Vec<&str> = marked.iter().map(|(_, word)| word.as_str()).collect();
-+            // Prose, emphasis, a word split by strong markup (two pieces),
-+            // the soft-wrapped line, after an escape and a reference, link
-+            // text, a list item and a table cell. Not the link URL, inline
-+            // code or the fenced block.
-+            assert_eq!(
-+                words,
-+                vec![
-+                    "speling", "speling", "spe", "ling", "speling", "speling", "speling",
-+                    "speling", "speling"
-+                ],
-+                "{marked:?}"
++        #[gpui::test]
++        fn spell_marks_place_repeats_markup_escapes_and_unicode(cx: &mut TestAppContext) {
++            cx.update(crate::init);
++            let source = concat!(
++                "Naïve 猫 speling, *speling* and **spe**ling.\n",
++                "Soft\n   speling after \\*star\\* &amp; speling [speling](https://speling.test) `speling`.\n\n",
++                "- item speling\n\n",
++                "| a |\n| --- |\n| ünï speling |\n\n",
++                "```\nspeling\n```\n",
 +            );
-+            assert_eq!(marked.iter().filter(|(block, _)| *block == 0).count(), 7);
-+        });
-+    }
++            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
++            state.update(cx, |state, cx| {
++                let mut ranges = (*every(source, "speling")).clone();
++                let split = source.find("spe**ling").unwrap();
++                ranges.push(split..split + "spe**ling".len());
++                state.set_spell_marks(source.into(), Arc::new(ranges), Some(gpui::red()), cx);
++                let marked = spell_marked(state);
++                let words: Vec<&str> = marked.iter().map(|(_, word)| word.as_str()).collect();
++                assert_eq!(
++                    words,
++                    vec![
++                        "speling", "speling", "spe", "ling", "speling", "speling", "speling",
++                        "speling", "speling"
++                    ],
++                    "{marked:?}"
++                );
++                assert_eq!(marked.iter().filter(|(block, _)| *block == 0).count(), 7);
++            });
++        }
 +
-+    #[gpui::test]
-+    fn spell_marks_wait_for_the_parse_of_their_source(cx: &mut TestAppContext) {
-+        cx.update(crate::init);
-+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("old speling", cx)));
-+        let source = format!("{}\n\nnew speling", "filler\n\n".repeat(600));
-+        state.update(cx, |state, cx| {
-+            state.set_text(&source, cx);
-+            state.set_spell_marks(
-+                source.clone().into(),
-+                every(&source, "speling"),
-+                Some(gpui::red()),
-+                cx,
-+            );
-+            assert!(state.spell_marks.is_empty(), "old document keeps no marks");
-+        });
-+        cx.run_until_parked();
-+        state.update(cx, |state, cx| {
-+            assert_eq!(spell_marked(state), vec![(600, "speling".to_string())]);
-+            state.set_text("replacement speling", cx);
-+            cx.notify();
-+        });
-+        cx.run_until_parked();
-+        state.update(cx, |state, cx| {
-+            assert!(state.spell_marks.is_empty(), "marks never move to other text");
-+            state.set_spell_marks("".into(), Arc::default(), None, cx);
-+            assert!(state.spell_color.is_none());
-+        });
-+    }
-+
-     #[gpui::test]
-     fn search_preserves_source_selection_and_wraps(cx: &mut TestAppContext) {
-         cx.update(crate::init);
++        #[gpui::test]
++        fn spell_marks_wait_for_the_parse_of_their_source(cx: &mut TestAppContext) {
++            cx.update(crate::init);
++            let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("old speling", cx)));
++            let source = format!("{}\n\nnew speling", "filler\n\n".repeat(600));
++            state.update(cx, |state, cx| {
++                state.set_text(&source, cx);
++                state.set_spell_marks(
++                    source.clone().into(),
++                    every(&source, "speling"),
++                    Some(gpui::red()),
++                    cx,
++                );
++                assert!(state.spell_marks.is_empty(), "old document keeps no marks");
++            });
++            cx.run_until_parked();
++            state.update(cx, |state, cx| {
++                assert_eq!(spell_marked(state), vec![(600, "speling".to_string())]);
++                state.set_text("replacement speling", cx);
++                cx.notify();
++            });
++            cx.run_until_parked();
++            state.update(cx, |state, cx| {
++                assert!(
++                    state.spell_marks.is_empty(),
++                    "marks never move to other text"
++                );
++                state.set_spell_marks("".into(), Arc::default(), None, cx);
++                assert!(state.spell_color.is_none());
++            });
++        }
+     }
+ }

@@ -24,6 +24,23 @@
 
 pub use gpui::*;
 
+/// Construct a [`KeyBinding`] resolving `secondary-` for the host OS.
+/// GPUI 0.3.0's `KeyBinding::new` panics on `secondary-` without an OS.
+pub fn key_binding<A: gpui::Action>(
+    keystrokes: &str,
+    action: A,
+    context: Option<&str>,
+) -> gpui::KeyBinding {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd-"
+    } else {
+        "ctrl-"
+    };
+    let resolved: &'static str =
+        Box::leak(keystrokes.replace("secondary-", modifier).into_boxed_str());
+    gpui::KeyBinding::new(resolved, action, context)
+}
+
 /// `#[gpui::test]` that also ends each `TestAppContext` it hands the test.
 #[cfg(feature = "test-support")]
 pub use okilum_gpui_test_macro::test;

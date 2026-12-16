@@ -22,7 +22,7 @@ pub(crate) use okilum_shell_editor::reader_editor::lists::{line_start, map_offse
 /// The revert of the last continuation, valid while the source and caret are
 /// exactly as that continuation left them.
 pub(super) struct PendingRevert {
-    stamp: gpui_component::input::projection::SourceStamp,
+    stamp: okilum_shell_editor::projection::SourceStamp,
     revert: Revert,
 }
 

@@ -18,6 +18,7 @@ use crate::note_upload::{self, TrackedLink, UploadError};
 use crate::reader_toast;
 use gpui::*;
 use gpui_component::input::EditorState;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_kit::reader_ui_state;
 use std::cell::RefCell;
 use std::ops::Range;

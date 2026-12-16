@@ -356,7 +356,7 @@ impl Render for CanvasView {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = match event.delta {
                     ScrollDelta::Pixels(p) => p,
                     ScrollDelta::Lines(p) => point(px(p.x * 32.), px(p.y * 32.)),

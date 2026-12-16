@@ -8,19 +8,16 @@ exclude = ["vendor", "inbox", "third_party/brain-search"]
 # Exact upstream 0.47.0 + optional read-only canonical reference/fuel evidence.
 # scripts/comrak-setup.py verifies the archive, patch and generated source tree.
 [patch.crates-io]
-# Linux external data drops (#1615), checksum-pinned by vendor setup.
-gpui-pre-linux = { path = "vendor/gpui-pre-linux-0.3.3" }
 comrak = { path = "vendor/comrak-0.47.0" }
 # Pinned upstream plus CREATE_NO_WINDOW for the delta-patch helper (#2607).
 velopack = { path = "vendor/velopack-1.2.161" }
-# Oleg 2026-11-12: DirectX atlas-upload exception.
-gpui-pre-windows = { path = "vendor/gpui-pre-windows-0.3.3" }
-# Oleg 2026-11-13 (#2825): no tab-group query without tabbing; Metal library and
-# pipelines built off the first window. scripts/gpui-pre-apple-setup.py verifies both.
-gpui-pre-macos = { path = "vendor/gpui-pre-macos-0.3.3" }
-gpui-pre-apple = { path = "vendor/gpui-pre-apple-0.3.3" }
-# All glyph fields are value types: Copy enables bulk Vec cloning (#2803).
-gpui-pre = { path = "vendor/gpui-pre-0.3.3" }
+# Checksum-pinned GPUI 0.3.0 crates with the 15 Oleg-approved patches (#3938, #3957).
+gpui = { path = "vendor/gpui-0.3.0" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux-0.3.0" }
+gpui_platform_macos = { path = "vendor/gpui_platform_macos-0.3.0" }
+gpui_platform_apple = { path = "vendor/gpui_platform_apple-0.3.0" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows-0.3.0" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11-0.3.0" }
 
 [workspace.dependencies]
 okilum-core = { path = "crates/okilum-core", default-features = false }
@@ -29,13 +26,9 @@ serde = { version = "1", features = ["derive"] }
 # Canonical YAML embeds JSON objects; retain their key order in standalone backends too.
 serde_json = { version = "1", features = ["preserve_order"] }
 
-# gpui-kit consumes GPUI from crates.io as the `gpui-pre-*` family (it no
-# longer names a zed git rev), so the pin is the version requirement gpui-kit's
-# own Cargo.toml states plus the exact version held in our committed
-# Cargo.lock. Keep the requirement identical to the vendor's or the two
-# resolve to different gpui builds.
-gpui = { package = "gpui-pre", version = "0.3.1" }
-gpui_platform = { package = "gpui-pre-platform", version = "0.3.1", features = [
+# Official GPUI 0.3.0 crates matching gpui-kit 1.0.0's own Cargo.toml.
+gpui = { version = "=0.3.0" }
+gpui_platform = { version = "=0.3.0", default-features = false, features = [
     "font-kit",
     "x11",
     "wayland",
@@ -58,11 +51,13 @@ debug = "line-tables-only"
 
 # gpui is unusably slow in a debug profile; keep it optimised even there.
 [profile.dev.package]
-gpui-pre = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_apple = { opt-level = 3 }
+gpui_renderer_wgpu = { opt-level = 3 }
 gpui-pre-macros = { opt-level = 3 }
 tree-sitter = { opt-level = 3 }
-gpui-pre-sum-tree = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 # PDF pages rasterize on the CPU; unoptimised they take seconds each (#477).
 

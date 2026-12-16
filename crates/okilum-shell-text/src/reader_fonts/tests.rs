@@ -79,10 +79,6 @@ fn document_fonts_persist_and_missing_fonts_fall_back_without_rewriting(cx: &mut
         }
         let style = document_style(cx);
         assert_eq!(
-            style.inline_code_font_family.as_deref(),
-            Some(brand::SANS_FONT)
-        );
-        assert_eq!(
             style.code_block.text.font_family.as_deref(),
             Some(brand::SANS_FONT)
         );

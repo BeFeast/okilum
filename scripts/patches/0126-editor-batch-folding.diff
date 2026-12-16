@@ -1,44 +1,48 @@
---- a/crates/base/src/input/editor/display_map/fold_map.rs
-+++ b/crates/base/src/input/editor/display_map/fold_map.rs
-@@ -158,6 +158,12 @@
-             self.folded.retain(|f| f.start_line != start_line);
-             self.needs_rebuild = true;
-         }
-+    }
-+
-+    /// Change all candidates in one batch, including nested folds.
-+    pub(super) fn set_all_folded(&mut self, folded: bool) {
-+        self.folded = if folded { self.candidates.clone() } else { Vec::new() };
-+        self.needs_rebuild = true;
-     }
- 
-     /// Toggle fold at the given start_line
---- a/crates/base/src/input/editor/display_map/display_map.rs
-+++ b/crates/base/src/input/editor/display_map/display_map.rs
-@@ -240,6 +240,12 @@
-         self.rebuild_fold_projection();
-     }
- 
-+    /// Fold or unfold all candidates with a single projection rebuild.
-+    pub fn set_all_folded(&mut self, folded: bool) {
-+        self.fold_map.set_all_folded(folded);
-+        self.rebuild_fold_projection();
-+    }
-+
-     /// Toggle fold at the given start_line
-     pub fn toggle_fold(&mut self, start_line: usize) {
-         self.fold_map.toggle_fold(start_line);
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 1505269a..de9d516e 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -9584,6 +9584,19 @@
-         cx.notify();
+@@ -12691,6 +12691,30 @@ mod tests {
+         assert_eq!(folded(&mut cx), vec![5]);
+     }
+ 
++    #[gpui::test]
++    fn set_all_folded_and_folded_ranges_batch_fold_and_unfold_nested_candidates(
++        cx: &mut TestAppContext,
++    ) {
++        use crate::input::FoldRange;
++
++        let view = InputView::<EditorMode>::new(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let input = view.input;
++
++        let candidates = vec![FoldRange::new(0, 5), FoldRange::new(1, 3)];
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                state.set_value("a\nb\nc\nd\ne\nf", window, cx);
++                state.apply_highlighter_fold_candidates(candidates.clone(), cx);
++                assert!(state.folded_ranges().is_empty());
++                state.set_all_folded(true, cx);
++                assert_eq!(state.folded_ranges(), candidates.as_slice());
++                state.set_all_folded(false, cx);
++                assert!(state.folded_ranges().is_empty());
++            });
++        });
++    }
++
+     /// Unfolding at a position opens exactly the folds hiding it.
+     ///
+     /// A fold keeps its own first and last line visible, so a position on
+@@ -17740,6 +17764,20 @@ impl InputBaseState<crate::input::EditorMode> {
+         self.display_map.fold_candidates()
      }
  
 +    /// Fold or unfold every candidate without editing the source.
 +    pub fn set_all_folded(&mut self, folded: bool, cx: &mut Context<Self>) {
-+        if self.mode.is_folding() {
-+            self.display_map.set_all_folded(folded);
-+            cx.notify();
++        if folded {
++            self.fold_all(cx);
++        } else {
++            self.unfold_all(cx);
 +        }
 +    }
 +

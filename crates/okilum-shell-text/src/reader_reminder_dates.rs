@@ -106,7 +106,7 @@ pub fn date_at(
 /// The caret's date in the editor source, read from a bounded window of the
 /// Rope around the caret: the document is never flattened for this.
 pub fn date_at_caret(
-    text: &gpui_component::input::projection::SourceText,
+    text: &okilum_shell_editor::projection::SourceText,
     caret: usize,
     now: time::Date,
 ) -> Option<(String, time::Date)> {

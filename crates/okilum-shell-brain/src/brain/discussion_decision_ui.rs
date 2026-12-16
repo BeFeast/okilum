@@ -784,7 +784,7 @@ mod tests {
             assert!(p.presentation().is_readonly());
             (p.input_bounds(), p.scroll_offset())
         });
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()

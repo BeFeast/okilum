@@ -124,7 +124,7 @@ pub fn cached_row(
             window.refresh();
         });
     })
-    .on_scroll_wheel(move |_, window, cx| {
+    .on_scroll(move |_, window, cx| {
         scroll.update(cx, |hovered, _| hovered.clear());
         window.refresh();
     })
@@ -742,7 +742,7 @@ impl<T: Send + Sync + 'static> RenderOnce for FileRow<T> {
                     state.start(root.clone(), path.clone(), load, delay, window, cx);
                 });
             })
-            .on_scroll_wheel(move |_, window, cx| {
+            .on_scroll(move |_, window, cx| {
                 scroll.update(cx, |state, _| state.clear(window));
             })
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {

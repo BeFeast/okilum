@@ -250,7 +250,7 @@ fn manager_2694_expanded_details_clip_before_history_at_narrow_short_sizes(
         let collapsed = visual
             .debug_bounds("project-history")
             .expect("mounted history");
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: collapsed.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1600.))),
             ..Default::default()

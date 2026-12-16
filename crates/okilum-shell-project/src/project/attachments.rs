@@ -1597,11 +1597,8 @@ mod tests {
 
     struct PreviewHost(Entity<ProjectView>);
     impl Render for PreviewHost {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .child(self.0.clone())
-                .children(Root::render_dialog_layer(window, cx))
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
         }
     }
 
@@ -1748,7 +1745,7 @@ mod tests {
                     .expect("both pending/failed images have actual clickable thumbnails");
                 let tray = visual.debug_bounds("project-attachment-tray").unwrap();
                 if thumb.center().y < tray.top() || thumb.center().y > tray.bottom() {
-                    visual.simulate_event(gpui::ScrollWheelEvent {
+                    visual.simulate_event(gpui::ScrollEvent {
                         position: tray.center(),
                         delta: gpui::ScrollDelta::Pixels(point(
                             px(0.),

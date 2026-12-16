@@ -1,21 +1,21 @@
 diff --git a/crates/base/src/text/mod.rs b/crates/base/src/text/mod.rs
-index d67ce059..1fcabb22 100644
+index 31bc0461..63ae9964 100644
 --- a/crates/base/src/text/mod.rs
 +++ b/crates/base/src/text/mod.rs
-@@ -7,6 +7,7 @@ mod inline_geometry;
- mod link_pointer;
+@@ -17,6 +17,7 @@ mod link_pointer;
  mod markdown_ext;
  mod node;
+ mod range_highlight;
 +mod render_model;
  pub(crate) mod selection;
  mod selection_adapter;
  mod state;
 diff --git a/crates/base/src/text/render_model.rs b/crates/base/src/text/render_model.rs
 new file mode 100644
-index 00000000..d8527520
+index 00000000..cc7a2368
 --- /dev/null
 +++ b/crates/base/src/text/render_model.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,240 @@
 +//! The node tree a `TextView` draws, written out as plain HTML.
 +//!
 +//! For conformance tests: it shows what the view renders after Markdown
@@ -68,7 +68,7 @@ index 00000000..d8527520
 +            write_inline(out, children, cx);
 +            out.push_str(&format!("</h{level}>\n"));
 +        }
-+        BlockNode::Blockquote { children, .. } => {
++        BlockNode::Blockquote { children, .. } | BlockNode::Surface { children, .. } => {
 +            out.push_str("<blockquote>\n");
 +            for child in children {
 +                write_block(out, child, cx, false);
@@ -113,19 +113,9 @@ index 00000000..d8527520
 +            out.push_str(&escape(&code.code()));
 +            out.push_str("</code></pre>\n");
 +        }
-+        BlockNode::Custom(node) => {
++        BlockNode::Custom { node, .. } => {
 +            out.push_str(&format!("<x-{}>", node.name()));
-+            if node.parts.is_empty() {
-+                out.push_str(&escape(node.as_text()));
-+            } else {
-+                let mut node = node.clone();
-+                node.prepare_parts(cx);
-+                for part in &node.parts {
-+                    for block in part.document.blocks.iter() {
-+                        write_block(out, block, cx, false);
-+                    }
-+                }
-+            }
++            out.push_str(&escape(node.as_text()));
 +            out.push_str(&format!("</x-{}>\n", node.name()));
 +        }
 +        BlockNode::Table(table) => {
@@ -240,11 +230,37 @@ index 00000000..d8527520
 +        }
 +    }
 +}
++
++#[cfg(test)]
++mod tests {
++    use crate::text::{format::markdown, node::NodeContext};
++
++    fn html(source: &str) -> String {
++        let mut cx = NodeContext::default();
++        let document = markdown::parse(source, &mut cx).unwrap();
++        super::document_html(&document, &cx)
++    }
++
++    #[test]
++    fn render_model_writes_blocks_and_marks() {
++        assert_eq!(
++            html("# Title\n\nSome **bold** [link](u \"t\") `code`\n\n- a\n- b\n\n> q\n"),
++            "<h1>Title</h1>\n<p>Some <strong>bold</strong> <a href=\"u\" title=\"t\">link</a> \
++             <code>code</code></p>\n<ul>\n<li>a\n</li>\n<li>b\n</li>\n</ul>\n<blockquote>\n\
++             <p>q</p>\n</blockquote>\n"
++        );
++        assert_eq!(
++            html("```rust\nfn x() {}\n```\n\n| a |\n| - |\n| b |\n"),
++            "<pre><code class=\"language-rust\">fn x() {}</code></pre>\n<table>\n<thead>\n<tr>\n\
++             <th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n</tbody>\n</table>\n"
++        );
++    }
++}
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index bc98dbac..07a4fa4d 100644
+index 9a16a45a..d724b061 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -576,6 +576,24 @@ impl TextView {
+@@ -938,6 +938,24 @@ impl TextView {
          state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
      }
  
@@ -266,24 +282,23 @@ index bc98dbac..07a4fa4d 100644
 +        Some(crate::text::render_model::document_html(&document, &cx))
 +    }
 +
-     /// Replace the Markdown extension registry.
-     pub fn markdown_extensions(mut self, extensions: MarkdownExtensions) -> Self {
-         self.markdown_extensions = Arc::new(extensions);
+     /// Replace an inline Markdown node with styled text in the paragraph;
+     /// see [`MarkdownExtensions::inline_parser`].
+     pub fn markdown_inline_parser<F>(mut self, parser: F) -> Self
 diff --git a/crates/component/src/text/compat.rs b/crates/component/src/text/compat.rs
-index 516a312d..ba66b31e 100644
+index 2ef696ab..2adfee45 100644
 --- a/crates/component/src/text/compat.rs
 +++ b/crates/component/src/text/compat.rs
-@@ -159,6 +159,13 @@ impl TextView {
-         self.inner = self.inner.on_code_block_secondary_press(f);
+@@ -299,6 +299,12 @@ impl TextView {
+         self.inner = self.inner.markdown_mdx();
          self
      }
 +    /// The rendered node tree as HTML, for conformance tests
-+    /// (`gpui_base::TextView::render_model_html`).
++    /// (`gpui_base::text::TextView::render_model_html`).
 +    #[doc(hidden)]
 +    pub fn render_model_html(&self) -> Option<String> {
 +        self.inner.render_model_html()
 +    }
-+
-     /// Handles link clicks instead of opening the URL.
-     pub fn link_presentation<F>(mut self, f: F) -> Self
+     /// Replaces inline Markdown nodes with ordinary styled paragraph text.
+     pub fn markdown_inline_parser<F>(mut self, parser: F) -> Self
      where

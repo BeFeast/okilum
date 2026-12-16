@@ -19,7 +19,14 @@ from pathlib import Path
 
 
 def family(name):
-    return name.startswith("gpui-pre")
+    return name.startswith("gpui-pre") or name in {
+        "gpui",
+        "gpui_platform_linux",
+        "gpui_platform_macos",
+        "gpui_platform_apple",
+        "gpui_platform_windows",
+        "gpui_renderer_d3d11",
+    }
 
 
 def key(package):

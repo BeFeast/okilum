@@ -1,6 +1,7 @@
 //! #2988: real key dispatch, not direct calls to activation/rename callbacks.
 use super::*;
 use ::core::prelude::v1::test;
+use gpui_component::WindowExt as _;
 use std::cell::Cell;
 
 fn mount<'a>(
@@ -111,11 +112,7 @@ fn issue2988_return_opens_focused_attachments_and_retains_note_folder_rename(
         assert!(r.pane.file_preview.as_ref().unwrap().image);
         assert!(r.renaming.is_none());
         assert!(r.tree_focus.is_focused(window));
-        assert!(Root::read(window, cx)
-            .notification
-            .read(cx)
-            .notifications()
-            .is_empty());
+        assert!(window.notifications(cx).is_empty());
     });
     focus(&reader, visual, "Unknown.bin");
     visual.simulate_keystrokes("enter");
@@ -209,11 +206,7 @@ fn issue2988_system_quick_look_refusal_falls_back_and_arrows_preview_without_nav
         assert_eq!(r.pane.current_rel, "Start.md");
         assert!(r.pane.file_preview.is_none());
         assert_eq!(r.pane.navigation.history, history);
-        assert!(Root::read(window, cx)
-            .notification
-            .read(cx)
-            .notifications()
-            .is_empty());
+        assert!(window.notifications(cx).is_empty());
     });
     visual.simulate_keystrokes("down");
     visual.run_until_parked();

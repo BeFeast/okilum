@@ -142,6 +142,6 @@ pub(crate) mod prelude {
 // Search labels reuse the editor's glyph-cluster selection geometry. #780 owns
 // editor layout and geometry refinements.
 #[allow(dead_code)]
-#[rustfmt::skip]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod vendor_bidi_geometry;
+pub mod bidi_geometry;
+#[allow(unused_imports)]
+use bidi_geometry as vendor_bidi_geometry;

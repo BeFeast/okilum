@@ -1129,7 +1129,7 @@ mod tests {
         let wheel = |visual: &mut VisualTestContext, delta| {
             visual.update(|window, cx| window.draw(cx).clear(cx));
             let body = visual.debug_bounds("reader-document").unwrap();
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position: point(body.center().x, body.top() + px(130.)),
                 delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                 ..Default::default()

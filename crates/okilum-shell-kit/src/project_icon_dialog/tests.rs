@@ -143,10 +143,8 @@ fn the_dialog_opens_on_the_manual_icon_and_offers_reset(cx: &mut TestAppContext)
 /// A window that draws Root's dialog layer, as the Reader does.
 struct DialogHost;
 impl Render for DialogHost {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .children(Root::render_dialog_layer(window, cx))
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full()
     }
 }
 

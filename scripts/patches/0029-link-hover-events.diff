@@ -1,217 +1,259 @@
---- a/crates/base/src/text/text_view.rs
-+++ b/crates/base/src/text/text_view.rs
-@@ -86,6 +86,9 @@
- /// Type for the table actions generator function.
- pub(crate) type TableActionsFn =
-     dyn Fn(&TableData, &mut Window, &mut App) -> AnyElement + Send + Sync;
-+
-+pub(crate) type LinkHoverHandlerFn =
-+    dyn Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App) + Send + Sync;
- 
- pub(crate) type LinkClickHandlerFn =
-     dyn Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync;
-@@ -143,6 +146,7 @@
-     code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
-     table_actions: Option<Arc<TableActionsFn>>,
-     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-+    link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
-     link_presentation: Option<Arc<LinkPresentationFn>>,
-     markdown_extensions: Arc<MarkdownExtensions>,
- }
-@@ -189,6 +193,7 @@
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-+            link_hover_handler: None,
-             link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-@@ -212,6 +217,7 @@
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-+            link_hover_handler: None,
-             link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-@@ -235,6 +241,7 @@
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-+            link_hover_handler: None,
-             link_presentation: None,
-             markdown_extensions: Arc::default(),
-         }
-@@ -371,6 +378,17 @@
-         self
-     }
- 
-+    /// Report pointer entry/exit on exact link geometry, including nested parts.
-+    /// Hover does not consume clicks or change selection.
-+    pub fn on_link_hover<F>(mut self, handler: F) -> Self
-+    where
-+        F: Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App)
-+            + Send + Sync + 'static,
-+    {
-+        self.link_hover_handler = Some(Arc::new(handler));
-+        self
-+    }
-+
-     /// Install this view's parser configuration before staging text off-screen.
-     pub fn prepare_state(&self, state: &mut TextViewState, cx: &mut gpui::Context<TextViewState>) {
-         state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
-@@ -598,6 +616,7 @@
-             state.code_block_highlighter = code_block_highlighter.clone();
-             state.table_actions = self.table_actions.clone();
-             state.link_click_handler = self.link_click_handler.clone();
-+            state.link_hover_handler = self.link_hover_handler.clone();
-             state.link_presentation = self.link_presentation.clone();
-             state.set_markdown_extensions(self.markdown_extensions.clone(), cx);
-             state.selectable = self.selectable;
---- a/crates/base/src/text/state.rs
-+++ b/crates/base/src/text/state.rs
-@@ -112,6 +112,7 @@
-     pub(super) code_block_highlighter: Option<std::sync::Arc<CodeBlockHighlighterFn>>,
-     pub(super) table_actions: Option<std::sync::Arc<TableActionsFn>>,
-     pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
-+    pub(super) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
-     pub(super) link_click_handler: Option<std::sync::Arc<LinkClickHandlerFn>>,
-     pub(super) markdown_extensions: Arc<MarkdownExtensions>,
- 
-@@ -232,6 +233,7 @@
-             code_block_highlighter: None,
-             table_actions: None,
-             link_click_handler: None,
-+            link_hover_handler: None,
-             link_presentation: None,
-             markdown_extensions: Arc::default(),
-             is_selecting: false,
-@@ -917,6 +919,7 @@
-         node_cx.code_block_highlighter = self.code_block_highlighter.clone();
-         node_cx.table_actions = self.table_actions.clone();
-         node_cx.link_click_handler = self.link_click_handler.clone();
-+        node_cx.link_hover_handler = self.link_hover_handler.clone();
-         node_cx.link_presentation = self.link_presentation.clone();
-         node_cx.markdown_extensions = self.markdown_extensions.clone();
-         node_cx.style = self.text_view_style.clone();
+diff --git a/crates/base/src/text/inline.rs b/crates/base/src/text/inline.rs
+index 43238a96..307b02e8 100644
 --- a/crates/base/src/text/inline.rs
 +++ b/crates/base/src/text/inline.rs
-@@ -178,6 +178,7 @@
- #[derive(Debug, Default, PartialEq)]
- pub(crate) struct InlineState {
-     hovered_index: Option<usize>,
-+    hovered_link: Option<SharedString>,
-     /// The text that actually rendering, matched with selection.
-     pub(super) text: SharedString,
-     pub(super) selection: Option<Selection>,
-@@ -713,6 +714,31 @@
+@@ -492,6 +492,8 @@ pub(crate) struct InlineState {
+     /// text view gives hovered links a color of their own. Written where the
+     /// pointer is read (paint and mouse moves) and read by the next layout.
+     pub(super) hovered_link: Option<(Range<usize>, Hsla)>,
++    /// The URL of the link last reported to the view's link hover handler.
++    pub(super) hovered_link_url: Option<SharedString>,
+ }
  
-         if is_selection || is_selectable {
-             window.set_cursor_style(CursorStyle::IBeam, &hitbox);
-+        }
-+
-+        if let Some(handler) = GlobalState::global(cx).text_view_state()
-+            .and_then(|view| view.read(cx).link_hover_handler.clone())
+ impl PartialEq for InlineState {
+@@ -1851,6 +1853,45 @@ impl Element for Inline {
+             });
+         }
+ 
++        // Report link entry and exit to the view's hover handler, on the exact
++        // link geometry, while no button is held.
++        if !self.links.is_empty()
++            && let Some(handler) = GlobalState::global(cx)
++                .text_view_state()
++                .and_then(|view| view.read(cx).link_hover_handler.clone())
 +        {
 +            let links = self.links.clone();
 +            let layout = text_layout.clone();
 +            let hitbox = hitbox.clone();
 +            let state = self.state.clone();
 +            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-+                if !phase.bubble() { return; }
++                if !phase.bubble() {
++                    return;
++                }
 +                let current = if hitbox.is_hovered(window) && event.pressed_button.is_none() {
 +                    Self::link_for_position(&layout, &links, event.position)
 +                        .filter(|link| !link.presentation.inert)
 +                        .map(|link| link.url)
-+                } else { None };
-+                let previous = {
-+                    let Ok(mut state) = state.lock() else { return; };
-+                    std::mem::replace(&mut state.hovered_link, current.clone())
++                } else {
++                    None
 +                };
-+                if previous != current {
-+                    if let Some(url) = previous { handler(&url, false, event.position, window, cx); }
++                let previous = {
++                    let Ok(mut state) = state.lock() else {
++                        return;
++                    };
++                    std::mem::replace(&mut state.hovered_link_url, current.clone())
++                };
++                if previous != current
++                    && let Some(url) = previous
++                {
++                    handler(&url, false, event.position, window, cx);
 +                }
-+                if let Some(url) = current { handler(&url, true, event.position, window, cx); }
++                if let Some(url) = current {
++                    handler(&url, true, event.position, window, cx);
++                }
 +            });
-         }
- 
-         // link cursor pointer
++        }
++
+         // Mouse move: repaint only when the pointer enters, leaves or moves
+         // between links, so the link cursor follows it. Hovering plain text
+         // changes nothing painted.
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index 81fc6980..229e0aa0 100644
 --- a/crates/base/src/text/inline_flow.rs
 +++ b/crates/base/src/text/inline_flow.rs
-@@ -143,7 +143,10 @@
-         _title: &str,
+@@ -18,7 +18,9 @@ use gpui::{
+ 
+ use super::node::VerticalAlign;
+ use super::state::ParagraphRows;
+-use crate::text::text_view::{LinkClickHandlerFn, handle_link_click, linked_image};
++use crate::text::text_view::{
++    LinkClickHandlerFn, LinkHoverHandlerFn, handle_link_click, linked_image,
++};
+ 
+ use super::{
+     inline::{
+@@ -394,6 +396,7 @@ impl InlineFlow {
+         rem_size: Pixels,
          size: Size<Pixels>,
          link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-+        cx: &App,
++        link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
      ) -> AnyElement {
-+        let hover = crate::GlobalState::global(cx).text_view_state()
-+            .and_then(|view| view.read(cx).link_hover_handler.clone());
-         img(image_source(url))
-             .id(ix)
-             .object_fit(ObjectFit::Contain)
-@@ -151,9 +154,15 @@
-             .w(size.width)
+         let alt = alt.clone();
+         let text_style = text_style.clone();
+@@ -405,7 +408,7 @@ impl InlineFlow {
              .h(size.height)
+             .with_fallback(move || broken_image(alt.clone(), &text_style, rem_size))
              .when_some(link.clone(), |this, link| {
-+                let hover_url = link.url.clone();
-                 let aux_link = link.clone();
-                 let aux_link_click_handler = link_click_handler.clone();
-                 this.cursor_pointer()
-+                    .on_hover(move |active, window, cx| {
-+                        if let Some(handler) = &hover {
-+                            handler(&hover_url, *active, window.mouse_position(), window, cx);
-+                        }
-+                    })
-                     .on_click(move |event, window, cx| {
-                         crate::TextSelection::end(window, cx);
-                         cx.stop_propagation();
-@@ -426,6 +435,7 @@
-                             title.as_str(),
-                             fragment_size,
-                             self.link_click_handler.clone(),
-+                            cx,
-                         ),
-                         InlineFlowItem::Marker { link } => {
-                             let link = link.clone();
+-                linked_image(this, link.url, link_click_handler)
++                linked_image(this, link.url, link_click_handler, link_hover_handler)
+             })
+             .into_any_element()
+     }
+@@ -982,6 +985,9 @@ impl Element for InlineFlow {
+                         window.rem_size(),
+                         fragment_size,
+                         self.link_click_handler.clone(),
++                        crate::GlobalState::global(cx)
++                            .text_view_state()
++                            .and_then(|view| view.read(cx).link_hover_handler.clone()),
+                     );
+                     element.prepaint_as_root(
+                         flow_origin + origin,
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 2a7ff7dc..063fd2f0 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1554,6 +1554,7 @@
-     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
-     pub(crate) link_presentation: Option<Arc<super::text_view::LinkPresentationFn>>,
-     pub(crate) link_click_handler: Option<Arc<LinkClickHandlerFn>>,
-+    pub(crate) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
-     pub(crate) markdown_extensions: Arc<MarkdownExtensions>,
+@@ -1190,6 +1190,7 @@ fn set_leaf_key(state: &mut Arc<Mutex<InlineState>>, key: u64) {
+         selection_rows: None,
+         cleanup_senders: Vec::new(),
+         hovered_link: None,
++        hovered_link_url: None,
+         ..Default::default()
+     }));
  }
+@@ -3216,6 +3217,7 @@ pub(crate) struct NodeContext {
+     pub(crate) link_hook: Option<Arc<LinkFn>>,
+     /// Styles and explains each drawn link, after `link_hook`.
+     pub(crate) link_presentation: Option<Arc<super::text_view::LinkPresentationFn>>,
++    pub(crate) link_hover_handler: Option<Arc<super::text_view::LinkHoverHandlerFn>>,
+     pub(crate) task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
+     pub(crate) markdown_extensions: Arc<MarkdownExtensions>,
+     /// This frame's streamed fade-in, when any text is still fading.
+@@ -3603,7 +3605,12 @@ impl Paragraph {
+                     .when_some(image.height, |this, height| this.h(height))
+                     .with_fallback(move || BrokenImage::new(alt.clone()).into_any_element())
+                     .when_some(image_link, |this, link| {
+-                        linked_image(this, link.url, link_click_handler.clone())
++                        linked_image(
++                            this,
++                            link.url,
++                            link_click_handler.clone(),
++                            node_cx.link_hover_handler.clone(),
++                        )
+                     })
+                     .into_any_element();
+                 child_nodes.push(match image.span {
+diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
+index a908b90f..4cb78a46 100644
+--- a/crates/base/src/text/state.rs
++++ b/crates/base/src/text/state.rs
+@@ -156,6 +156,7 @@ pub struct TextViewState {
+     reported_selection: bool,
+     pub(super) link_hook: Option<std::sync::Arc<LinkFn>>,
+     pub(super) link_presentation: Option<std::sync::Arc<super::text_view::LinkPresentationFn>>,
++    pub(super) link_hover_handler: Option<std::sync::Arc<super::text_view::LinkHoverHandlerFn>>,
+     pub(super) link_tooltip: Option<std::sync::Arc<super::text_view::LinkTooltipFn>>,
+     pub(super) hovered_link_tooltip: Option<(SharedString, gpui::AnyView)>,
+     /// The link under the pointer and the rendering it is in. Two renderings
+@@ -293,6 +294,7 @@ impl TextViewState {
+             reported_selection: false,
+             link_hook: None,
+             link_presentation: None,
++            link_hover_handler: None,
+             link_tooltip: None,
+             hovered_link_tooltip: None,
+             link_tooltip_target: None,
+@@ -1670,6 +1672,7 @@ impl Render for TextViewState {
+             link_click_handler: self.link_click_handler.clone(),
+             link_hook: self.link_hook.clone(),
+             link_presentation: self.link_presentation.clone(),
++            link_hover_handler: self.link_hover_handler.clone(),
+             task_toggle_handler: self.task_toggle_handler.clone(),
+             image_source: self.image_source.clone(),
+             markdown_extensions: self.markdown_extensions.clone(),
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+index f0c78b20..0213b6cd 100644
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -131,6 +131,11 @@ pub struct LinkPresentation {
+ }
+ pub(crate) type LinkPresentationFn = dyn Fn(&str) -> LinkPresentation + Send + Sync;
  
-@@ -1737,9 +1738,14 @@
-                         .when_some(image.width, |this, width| this.w(width))
-                         .when_some(image.link.clone(), |this, link| {
-                             let link_click_handler = link_click_handler.clone();
-+                            let hover_handler = node_cx.link_hover_handler.clone();
-+                            let hover_url = link.url.clone();
-                             let aux_link = link.clone();
-                             let aux_link_click_handler = link_click_handler.clone();
-                             this.cursor_pointer()
-+                                .on_hover(move |active, window, cx| {
-+                                    if let Some(handler) = &hover_handler { handler(&hover_url, *active, window.mouse_position(), window, cx); }
-+                                })
-                                 .on_click(move |event, window, cx| {
-                                     crate::TextSelection::end(window, cx);
-                                     cx.stop_propagation();
---- a/crates/component/src/text/compat.rs
-+++ b/crates/component/src/text/compat.rs
-@@ -113,6 +113,14 @@
-         F: Fn(&str) -> gpui_base::text::LinkPresentation + Send + Sync + 'static,
-     {
-         self.inner = self.inner.link_presentation(f);
-+        self
-+    }
++/// Receives a link's URL, whether the pointer is now over it, and the
++/// pointer position.
++pub(crate) type LinkHoverHandlerFn =
++    dyn Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App) + Send + Sync;
 +
-+    pub fn on_link_hover<F>(mut self, handler: F) -> Self
-+    where
-+        F: Fn(&gpui::SharedString, bool, gpui::Point<gpui::Pixels>, &mut gpui::Window, &mut gpui::App) + Send + Sync + 'static,
-+    {
-+        self.inner = self.inner.on_link_hover(handler);
+ /// A link a [`TextView`] draws, as handed to [`TextView::link`].
+ ///
+ /// Reference links (`[text][id]`) arrive resolved to their definition. New
+@@ -240,11 +245,18 @@ pub(super) fn linked_image(
+     image: Stateful<Img>,
+     url: SharedString,
+     click_handler: Option<Arc<LinkClickHandlerFn>>,
++    hover_handler: Option<Arc<LinkHoverHandlerFn>>,
+ ) -> Stateful<Img> {
+     let aux_url = url.clone();
+     let aux_handler = click_handler.clone();
++    let hover_url = url.clone();
+     image
+         .cursor_pointer()
++        .when_some(hover_handler, |image, handler| {
++            image.on_hover(move |active, window, cx| {
++                handler(&hover_url, *active, window.mouse_position(), window, cx);
++            })
++        })
+         .on_click(move |event, window, cx| {
+             TextSelection::end(window, cx);
+             cx.stop_propagation();
+@@ -315,6 +327,7 @@ pub struct TextView {
+     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
+     link_hook: Option<Arc<LinkFn>>,
+     link_presentation: Option<Arc<LinkPresentationFn>>,
++    link_hover_handler: Option<Arc<LinkHoverHandlerFn>>,
+     link_tooltip: Option<Arc<LinkTooltipFn>>,
+     task_toggle_handler: Option<Arc<TaskToggleHandlerFn>>,
+     image_source: Option<Arc<ImageSourceFn>>,
+@@ -371,6 +384,7 @@ impl TextView {
+             link_click_handler: None,
+             link_hook: None,
+             link_presentation: None,
++            link_hover_handler: None,
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -404,6 +418,7 @@ impl TextView {
+             link_click_handler: None,
+             link_hook: None,
+             link_presentation: None,
++            link_hover_handler: None,
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -437,6 +452,7 @@ impl TextView {
+             link_click_handler: None,
+             link_hook: None,
+             link_presentation: None,
++            link_hover_handler: None,
+             link_tooltip: None,
+             task_toggle_handler: None,
+             image_source: None,
+@@ -680,6 +696,20 @@ impl TextView {
          self
      }
  
++    /// Report pointer entry and exit on exact link geometry, including the
++    /// nested parts of a link and linked images. Hover does not consume
++    /// clicks or change the selection.
++    pub fn on_link_hover<F>(mut self, handler: F) -> Self
++    where
++        F: Fn(&SharedString, bool, gpui::Point<Pixels>, &mut Window, &mut App)
++            + Send
++            + Sync
++            + 'static,
++    {
++        self.link_hover_handler = Some(Arc::new(handler));
++        self
++    }
++
+     /// Show a tooltip that follows the pointer while it is over a link.
+     ///
+     /// The builder receives the link's URL. The view caches the tooltip
+@@ -1051,6 +1081,7 @@ impl Element for TextView {
+             state.link_click_handler = self.link_click_handler.clone();
+             state.link_hook = self.link_hook.clone();
+             state.link_presentation = self.link_presentation.clone();
++            state.link_hover_handler = self.link_hover_handler.clone();
+             state.link_tooltip = self.link_tooltip.clone();
+             state.task_toggle_handler = self.task_toggle_handler.clone();
+             state.image_source = self.image_source.clone();

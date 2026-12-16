@@ -71,7 +71,8 @@ fn main() {
                 println!("GLYPH ID / original position / immutable layout / invalid-range controls PASS {text:?}");
             }
             cx.new(|_| Empty)
-        }).unwrap();
+        })
+        .detach();
         cx.defer(|cx| cx.quit());
     });
 }

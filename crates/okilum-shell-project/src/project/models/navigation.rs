@@ -173,7 +173,17 @@ mod tests {
     }
     fn key(value: &str, held: bool) -> KeyDownEvent {
         KeyDownEvent {
-            keystroke: Keystroke::parse(value).unwrap(),
+            keystroke: Keystroke::parse_with_os(
+                value,
+                if cfg!(target_os = "macos") {
+                    gpui::OperatingSystem::Mac
+                } else if cfg!(windows) {
+                    gpui::OperatingSystem::Windows
+                } else {
+                    gpui::OperatingSystem::Linux
+                },
+            )
+            .unwrap(),
             is_held: held,
             prefer_character_input: false,
         }

@@ -1,6 +1,8 @@
+diff --git a/crates/base/src/input/bidi_geometry.rs b/crates/base/src/input/bidi_geometry.rs
+index e7730a63..494e75d6 100644
 --- a/crates/base/src/input/bidi_geometry.rs
 +++ b/crates/base/src/input/bidi_geometry.rs
-@@ -100,11 +100,21 @@
+@@ -96,11 +96,21 @@ impl Geometry {
          for (n, &(start, left)) in visual.iter().enumerate() {
              let right = visual.get(n + 1).map_or(line.width, |(_, x)| *x);
              let end = starts[starts.binary_search(&start).unwrap() + 1];
@@ -27,7 +29,7 @@
              let rtl = bidi.levels[start].is_rtl();
              let count = graphemes.len() - 1;
              // A ligature cluster can span several graphemes. Equal subdivision is
-@@ -493,3 +503,227 @@
+@@ -481,3 +491,215 @@ mod boundary_extension_tests {
          }
      }
  }
@@ -59,10 +61,8 @@
 +mod boundary_search_tests {
 +    use super::*;
 +    use ::core::prelude::v1::test;
-+    use gpui::{point, px, FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun};
++    use gpui::{FontId, GlyphId, LineLayout, ShapedGlyph, ShapedRun, point, px};
 +
-+    // Frozen old full-filter implementation: independent oracle for cells and
-+    // all public geometry operations, not an alternate production path.
 +    fn reference_from_layout(text: &str, line: &gpui::LineLayout) -> Geometry {
 +        let bidi = BidiInfo::new(text, None);
 +        let boundaries: Vec<_> = text
@@ -70,8 +70,6 @@
 +            .map(|(i, _)| i)
 +            .chain([text.len()])
 +            .collect();
-+        // Neither source nor X ordering of platform glyph collections is guaranteed.
-+        // Coalesce fallback glyphs/combining marks to their grapheme before sorting.
 +        let mut clusters = BTreeMap::<usize, Pixels>::new();
 +        for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
 +            let slot = boundaries
@@ -97,8 +95,6 @@
 +                .collect();
 +            let rtl = bidi.levels[start].is_rtl();
 +            let count = graphemes.len() - 1;
-+            // A ligature cluster can span several graphemes. Equal subdivision is
-+            // provisional: native ligature caret evidence is required before shipping.
 +            for (i, pair) in graphemes.windows(2).enumerate() {
 +                let visual_i = if rtl { count - i - 1 } else { i };
 +                let width = (right - left) / count as f32;
@@ -114,8 +110,6 @@
 +        Geometry { cells }
 +    }
 +
-+    // Supply platform-shaped cluster records directly: visual order, duplicate
-+    // fallback/combining glyphs and multi-grapheme ligatures are all permitted.
 +    fn layout(text: &str, ligatures: bool) -> LineLayout {
 +        let starts: Vec<_> = text.grapheme_indices(true).map(|(i, _)| i).collect();
 +        let mut glyphs = Vec::new();
@@ -134,9 +128,7 @@
 +                index,
 +                is_emoji: false,
 +            };
-+            glyphs.push(glyph);
-+            // Distinct glyph at an interior codepoint in one grapheme, in a
-+            // separate fallback run; from_layout must coalesce it as before.
++            glyphs.push(glyph.clone());
 +            if let Some((offset, _)) = text[index..starts.get(n + 1).copied().unwrap_or(text.len())]
 +                .char_indices()
 +                .nth(1)
@@ -155,11 +147,11 @@
 +            runs: vec![
 +                ShapedRun {
 +                    font_id: FontId(0),
-+                    glyphs,
++                    glyphs: glyphs.into_iter().collect(),
 +                },
 +                ShapedRun {
 +                    font_id: FontId(1),
-+                    glyphs: second,
++                    glyphs: second.into_iter().collect(),
 +                },
 +            ],
 +            ..Default::default()
@@ -245,8 +237,6 @@
 +            comparisons >= clusters * 2,
 +            "both actual searches must fire"
 +        );
-+        // slice::partition_point uses at most ceil(log2(N)) + 1 predicate
-+        // calls. This is a source-work bound, not a wall-clock threshold.
 +        let ceil_log2 = usize::BITS - (boundary_count - 1).leading_zeros();
 +        let bound = clusters * 2 * (ceil_log2 as usize + 1);
 +        assert!(

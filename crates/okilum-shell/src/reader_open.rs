@@ -674,17 +674,17 @@ pub(crate) fn install(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     let (file_key, folder_key) = ("ctrl-o", "ctrl-shift-o");
     cx.bind_keys([
-        KeyBinding::new(file_key, OpenFile, None),
-        KeyBinding::new(folder_key, OpenFolder, None),
+        gpui::key_binding(file_key, OpenFile, None),
+        gpui::key_binding(folder_key, OpenFolder, None),
         // Secondary fallback from #3436; bound first so NEW_SCRATCH_KEY
         // has highest precedence in menus, tooltips and hints (#3458).
-        KeyBinding::new("secondary-f7", super::NewUntitled, None),
-        KeyBinding::new(NEW_SCRATCH_KEY, super::NewUntitled, None),
+        gpui::key_binding("secondary-f7", super::NewUntitled, None),
+        gpui::key_binding(NEW_SCRATCH_KEY, super::NewUntitled, None),
     ]);
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-shift-n", NewWindow, None)]);
+    cx.bind_keys([gpui::key_binding("cmd-shift-n", NewWindow, None)]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new("ctrl-shift-n", NewWindow, None)]);
+    cx.bind_keys([gpui::key_binding("ctrl-shift-n", NewWindow, None)]);
     cx.on_action(|_: &NewWindow, cx| new_window(cx));
     cx.on_action(|_: &OpenFile, cx| pick(false, cx));
     cx.on_action(|_: &OpenFolder, cx| pick(true, cx));
@@ -1529,9 +1529,12 @@ fn ask_vault_destination(source: WeakEntity<super::Reader>, opts: super::Opts, c
             cx.new(|cx| Root::new(view, window, cx))
         },
     );
-    if let Err(error) = result {
-        show_error(error, cx);
-    }
+    cx.spawn(async move |cx| {
+        if let Err(error) = result.await {
+            cx.update(|cx| show_error(error, cx));
+        }
+    })
+    .detach();
 }
 
 impl VaultDestination {
@@ -1686,19 +1689,26 @@ pub(crate) fn create_window(
     duplicate_options: Option<WindowOptions>,
     cx: &mut App,
 ) -> Result<()> {
-    open_reader_window(opts, shared, duplicate_options, None, cx).map(drop)
+    let task = open_reader_window(opts, shared, duplicate_options, None, cx);
+    cx.spawn(async move |cx| {
+        if let Err(error) = task.await {
+            cx.update(|cx| show_error(error, cx));
+        }
+    })
+    .detach();
+    Ok(())
 }
 
-/// `create_window`, returning the new window. With `behind`, the window is a
-/// restored one opened after the front window: it is shown behind that
-/// window and does not take the keyboard from it.
+/// `create_window`, returning a task that yields the new window handle. With `behind`,
+/// the window is a restored one opened after the front window: it is shown behind
+/// that window and does not take the keyboard from it.
 pub(crate) fn open_reader_window(
     opts: super::Opts,
     shared: Option<super::reader_session::Shared>,
     duplicate_options: Option<WindowOptions>,
     behind: Option<AnyWindowHandle>,
     cx: &mut App,
-) -> Result<AnyWindowHandle> {
+) -> Task<Result<AnyWindowHandle>> {
     let _phase = super::reader_diagnostics::phase(cx, "native_window_open");
     let _key_phase = super::reader_diagnostics::phase(cx, "window_key_and_geometry");
     let key = super::window_state::reader_key(&opts);
@@ -1746,8 +1756,7 @@ pub(crate) fn open_reader_window(
     // closure, then draws once. Each step reports its own phase, so the first
     // launch's cost (#1008) is attributed to one of them.
     let platform = super::reader_diagnostics::phase(cx, "window_platform_create");
-    let mut first_draw = None;
-    let opened = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
         let _build = super::reader_diagnostics::phase(cx, "window_view_build");
         super::sync_appearance(window, cx);
@@ -1798,20 +1807,24 @@ pub(crate) fn open_reader_window(
         });
         let root = cx.new(|cx| Root::new(reader, window, cx));
         super::window_state::track_with_restore(&root, frame_key, !duplicate, window, cx);
-        first_draw = super::reader_diagnostics::phase(cx, "window_first_draw");
+        let _first_draw = super::reader_diagnostics::phase(cx, "window_first_draw");
         root
     });
-    drop(first_draw);
-    let handle: AnyWindowHandle = opened?.into();
-    super::reader_startup::supersede(cx);
-    match behind {
-        Some(front) => super::window_state::reveal_behind(handle, front, cx),
-        None => {
-            super::window_state::reveal(handle, cx);
-            cx.activate(true);
-        }
-    }
-    Ok(handle)
+    cx.spawn(async move |cx| {
+        let window = opened.await?;
+        let handle: AnyWindowHandle = window.into();
+        cx.update(|cx| {
+            super::reader_startup::supersede(cx);
+            match behind {
+                Some(front) => super::window_state::reveal_behind(handle, front, cx),
+                None => {
+                    super::window_state::reveal(handle, cx);
+                    cx.activate(true);
+                }
+            }
+        });
+        Ok(handle)
+    })
 }
 
 fn new_window(cx: &mut App) {
@@ -1956,13 +1969,14 @@ fn duplicate_window_with_selection(
                         super::window_state::duplicate_options(window_options(cx), window, cx)
                     });
                     let Ok(options) = options else { return false };
-                    match open_reader_window(opts, Some(session), Some(options), behind, cx) {
-                        Ok(_) => true,
-                        Err(error) => {
-                            show_error(error, cx);
-                            false
+                    let task = open_reader_window(opts, Some(session), Some(options), behind, cx);
+                    cx.spawn(async move |cx| {
+                        if let Err(error) = task.await {
+                            cx.update(|cx| show_error(error, cx));
                         }
-                    }
+                    })
+                    .detach();
+                    true
                 });
             }
             Err(_) | Ok(None) => break false,
@@ -2036,7 +2050,7 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         ..window_options(cx)
     };
     let view_root = root.clone();
-    let result = cx.open_window(options, |window, cx| {
+    let result = cx.open_window(options, move |window, cx| {
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|cx| LinkConfirm {
             root: view_root,
@@ -2049,14 +2063,19 @@ fn confirm_link_vault(root: PathBuf, opts: super::Opts, cx: &mut App) {
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
     });
-    match result {
+    cx.spawn(async move |cx| match result.await {
         Ok(handle) => {
-            cx.global_mut::<LinkPrompts>()
-                .0
-                .insert(root, (handle.into(), opts));
+            cx.update(|cx| {
+                cx.global_mut::<LinkPrompts>()
+                    .0
+                    .insert(root, (handle.into(), opts));
+            });
         }
-        Err(error) => show_error(error, cx),
-    }
+        Err(error) => {
+            cx.update(|cx| show_error(error, cx));
+        }
+    })
+    .detach();
 }
 
 /// The user's answer: Open trusts the vault and opens the latest link.
@@ -2139,7 +2158,7 @@ fn choose_link_vault(
         window_min_size: Some(size(px(420.), px(200.))),
         ..window_options(cx)
     };
-    let result = cx.open_window(options, |window, cx| {
+    let result = cx.open_window(options, move |window, cx| {
         window.set_window_title("Okilum — Open link");
         let view = cx.new(|_| LinkVaultChoice {
             vault,
@@ -2149,10 +2168,17 @@ fn choose_link_vault(
         });
         cx.new(|cx| Root::new(view, window, cx))
     });
-    match result {
-        Ok(handle) => cx.global_mut::<LinkChooser>().0 = Some(handle.into()),
-        Err(error) => show_error(error, cx),
-    }
+    cx.spawn(async move |cx| match result.await {
+        Ok(handle) => {
+            cx.update(|cx| {
+                cx.global_mut::<LinkChooser>().0 = Some(handle.into());
+            });
+        }
+        Err(error) => {
+            cx.update(|cx| show_error(error, cx));
+        }
+    })
+    .detach();
 }
 
 type LinkVaultChoice = okilum_shell_kit::open_prompts::LinkVaultChoice<super::Opts>;
@@ -2206,7 +2232,7 @@ fn offer_logs_link_window(
         window_min_size: Some(size(px(400.), px(180.))),
         ..window_options(cx)
     };
-    let result = cx.open_window(options, |window, cx| {
+    let result = cx.open_window(options, move |window, cx| {
         window.set_window_title("Okilum \u{2014} Logs is off");
         let view = cx.new(|cx| LogsLinkOfferView {
             focus: cx.focus_handle(),
@@ -2215,12 +2241,17 @@ fn offer_logs_link_window(
         view.read(cx).focus.clone().focus(window, cx);
         cx.new(|cx| Root::new(view, window, cx))
     });
-    match result {
+    cx.spawn(async move |cx| match result.await {
         Ok(handle) => {
-            cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle.into(), root, link));
+            cx.update(|cx| {
+                cx.global_mut::<LogsLinkOfferPrompt>().0 = Some((handle.into(), root, link));
+            });
         }
-        Err(error) => show_error(error, cx),
-    }
+        Err(error) => {
+            cx.update(|cx| show_error(error, cx));
+        }
+    })
+    .detach();
 }
 
 fn answer_logs_link_offer(enable: bool, window: &mut Window, cx: &mut App) {
@@ -2281,17 +2312,20 @@ pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
     diagnostic_error!("Cannot open document: {error:#}");
     let message = open_error_text(&error);
     let (options, frame_key) = super::window_state::prepare(window_options(cx), "open-error", cx);
-    let result = cx.open_window(options, |window, cx| {
+    let result = cx.open_window(options, move |window, cx| {
         window.set_window_title("Okilum — Cannot open document");
         let view = cx.new(|_| OpenError(message, pick));
         let root = cx.new(|cx| Root::new(view, window, cx));
         super::window_state::track(&root, frame_key, window, cx);
         root
     });
-    match result {
-        Ok(handle) => super::window_state::reveal(handle.into(), cx),
+    cx.spawn(async move |cx| match result.await {
+        Ok(handle) => {
+            cx.update(|cx| super::window_state::reveal(handle.into(), cx));
+        }
         Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
-    }
+    })
+    .detach();
 }
 
 /// Cold events stay queued until application initialization; warm events use the

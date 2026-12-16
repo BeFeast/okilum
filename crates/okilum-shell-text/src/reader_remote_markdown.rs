@@ -271,7 +271,7 @@ mod view {
             window_min_size: Some(size(px(600.), px(400.))),
             ..TitleBar::window_options()
         };
-        cx.open_window(options, move |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             window.set_window_title("Remote Markdown");
             let panel = cx.new(|cx| {
                 let mut panel = Panel::new();
@@ -287,9 +287,12 @@ mod view {
                 weak.update(cx, |panel, cx| panel.stop(cx)).unwrap_or(true)
             });
             cx.new(|cx| Root::new(panel, window, cx))
+        });
+        cx.spawn(async move |_| {
+            let _ = open_task.await;
         })
-        .map(|_| ())
-        .map_err(|error| io::Error::other(error.to_string()))
+        .detach();
+        Ok(())
     }
 
     #[cfg(test)]
