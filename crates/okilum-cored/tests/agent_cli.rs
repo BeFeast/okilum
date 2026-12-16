@@ -1,14 +1,13 @@
 //! Agent-facing CLI: stable JSON on stdout and distinct exit codes (#3966).
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 const EXIT_OK: i32 = 0;
-const EXIT_USAGE: i32 = 2;
 const EXIT_NOT_FOUND: i32 = 10;
 const EXIT_FORBIDDEN: i32 = 11;
 const EXIT_CONFLICT: i32 = 12;

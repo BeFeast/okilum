@@ -1,11 +1,10 @@
 //! Agent-facing CLI subcommands over the same vault operations as MCP (#3966).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use okilum_core::agent_cli::{
-    exit_for_source, exit_for_write, resolve_vault_arg, EXIT_CONFLICT, EXIT_ERROR, EXIT_FORBIDDEN,
-    EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE,
+    exit_for_source, exit_for_write, resolve_vault_arg, EXIT_ERROR, EXIT_OK, EXIT_USAGE,
 };
 use okilum_core::Vault;
 
@@ -69,13 +68,13 @@ impl GlobalOpts {
         while i < rest.len() {
             match rest[i].as_str() {
                 "--vault" => {
-                    vault = Some(flag_value(&rest, &mut i, "--vault")?);
+                    vault = Some(flag_value(rest, &mut i, "--vault")?);
                 }
                 "--index-dir" => {
-                    index_dir = Some(flag_value(&rest, &mut i, "--index-dir")?);
+                    index_dir = Some(flag_value(rest, &mut i, "--index-dir")?);
                 }
                 "--state-dir" => {
-                    state_dir = Some(flag_value(&rest, &mut i, "--state-dir")?);
+                    state_dir = Some(flag_value(rest, &mut i, "--state-dir")?);
                 }
                 "-h" | "--help" => {
                     print!("{USAGE}");
@@ -307,16 +306,16 @@ fn merge_flags(rest: &[String], args: &mut Value, require_operation_id: bool) ->
 
 fn emit_op_result(command: &str, result: AgentOpResult) -> i32 {
     match result {
-        AgentOpResult::Success(mut value) => {
+        AgentOpResult::Success(value) => {
             let mut out = json!({"ok": true});
             match command {
                 "search" => {
                     out["hits"] = value;
                 }
                 _ => {
-                    if let Some(obj) = value.as_object_mut() {
-                        for (k, v) in obj.drain() {
-                            out[k] = v;
+                    if let Some(obj) = value.as_object() {
+                        for (k, v) in obj {
+                            out[k] = v.clone();
                         }
                     } else {
                         out["result"] = value;
@@ -374,10 +373,10 @@ fn run_skill(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--dest" => {
                 i += 1;
-                let path = args.get(i).ok_or_else(|| {
+                let Some(path) = args.get(i) else {
                     eprintln!("missing --dest value");
-                    EXIT_USAGE
-                })?;
+                    return EXIT_USAGE;
+                };
                 if path == "--dest" || path.starts_with('-') {
                     eprintln!("missing --dest value");
                     return EXIT_USAGE;
