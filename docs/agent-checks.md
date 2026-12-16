@@ -498,8 +498,8 @@ device` with the largest `target/debug` directories, so the helper classifies
 it as infrastructure rather than a code verdict.
 
 The `forgejo-native-core-pr/**` Windows lane also runs the complete deleted-note
-Reader group. Its #2700 controls reproduce the three old test failures at
-runtime, restore the current tests and require a nonempty pass for each.
+Reader group and verifies the three exact #2700 recovery controls on the current
+tree, requiring a nonempty pass for each (`windows-main-recovery-check.py`).
 Recovery refusal uses a directory at the journal JSON destination while keeping
 the held lock and its parent in place. The quick-file changed-parent test
 requires authority refusal for the replacement and recovers the exact queued
