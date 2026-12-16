@@ -522,7 +522,7 @@ struct Opts {
     validation_hold: Option<async_channel::Receiver<()>>,
     #[cfg(test)]
     panel_preferences_hold: Option<async_channel::Receiver<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     panel_settings_override: Option<PathBuf>,
     #[cfg(test)]
     rest_snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1841,11 +1841,7 @@ mod brand_reader_style_tests;
 /// Fixture entry points of `tests/reader_outline.rs` (#3517, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_outline::fixture as reader_outline_fixture;
-
+/// Fixture entry points of `tests/reader_tree_breadcrumbs.rs` and
+/// `tests/reader_batch.rs` (#3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
-mod reader_tree_breadcrumbs_fixture;
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub use reader_tree_breadcrumbs_fixture;
-
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub mod reader_integration_exports;
+pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;

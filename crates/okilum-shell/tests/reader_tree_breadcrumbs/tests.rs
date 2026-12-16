@@ -1,11 +1,15 @@
 //! GPUI tree breadcrumb tests, moved from `okilum-shell/src/reader_tree_breadcrumbs.rs`.
-use gpui::{Modifiers, ScrollStrategy, TestAppContext};
-use okilum_shell::reader_integration_exports::{
-    reader_daily_notes, reader_features, reader_project_navigation, reader_sidebar, Vault,
-};
-use okilum_shell::reader_tree_breadcrumbs_fixture::{self as fixture, SideItem};
+use gpui::{px, Modifiers, ScrollStrategy, TestAppContext};
+use okilum_core::Vault;
+use okilum_shell::reader_tree_fixture::{fixture, fixture_with_branch, set_feature};
+use okilum_shell_kit::reader_features::Feature;
+use okilum_shell_kit::reader_sidebar;
 use okilum_shell_kit::reader_tree_breadcrumbs::HEIGHT;
+use okilum_shell_project::reader_project_navigation::Section;
+use okilum_shell_text::reader_daily_notes;
+use okilum_shell_text::reader_sidebar_actions::SideItem;
 use std::sync::Arc;
+
 /// #3182: the header's Today's note button creates today's note in the
 /// daily folder from the daily template and opens it for editing; the
 /// next press opens it again and only appends a `## HH:MM` entry.
@@ -22,9 +26,9 @@ fn issue3182_todays_note_button_creates_then_reopens(cx: &mut TestAppContext) {
         template: "Templates/Day.md".into(),
         entry: String::new(),
     };
-    reader.read_with(visual, |view, _| {
-        let state = view.session_directory.clone().unwrap();
-        reader_daily_notes::save(&state, &view.vault_root, &settings).unwrap();
+    reader.update(visual, |view| {
+        let state = view.session_directory().clone().unwrap();
+        reader_daily_notes::save(&state, view.vault_root(), &settings).unwrap();
     });
     let now = reader_daily_notes::now();
     let rel = okilum_core::vault::note_path(&settings.relative_path(now).unwrap());
@@ -38,24 +42,17 @@ fn issue3182_todays_note_button_creates_then_reopens(cx: &mut TestAppContext) {
     visual.simulate_click(button.center(), Modifiers::default());
     visual.run_until_parked();
     assert_eq!(std::fs::read_to_string(vault.join(&rel)).unwrap(), source);
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, rel);
-        assert!(
-            view.pane.editing.is_some(),
-            "today's note opens for writing"
-        );
+    reader.update(visual, |view| {
+        assert_eq!(view.current_rel(), rel);
+        assert!(view.editing(), "today's note opens for writing");
     });
-    reader.update_in(visual, |view, window, cx| {
-        view.open_note("Other.md", None, window, cx)
-    });
+    reader.update(visual, |view| view.open_note("Other.md"));
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, "Other.md")
-    });
+    reader.update(visual, |view| assert_eq!(view.current_rel(), "Other.md"));
     let button = visual.debug_bounds("sidebar-daily-note").unwrap();
     visual.simulate_click(button.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| assert_eq!(view.pane.current_rel, rel));
+    reader.update(visual, |view| assert_eq!(view.current_rel(), rel));
     // The second press adds a `## HH:MM` entry; the template is not
     // applied again.
     let text = std::fs::read_to_string(vault.join(&rel)).unwrap();
@@ -85,34 +82,29 @@ fn issue3182_todays_note_button_creates_then_reopens(cx: &mut TestAppContext) {
 fn issue3598_turning_logs_off_leaves_the_logs_section(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(cx);
     // Logs does not depend on Agents: its section opens with Agents off.
-    visual
-        .update(|_, cx| reader_features::set_enabled(reader_features::Feature::Agents, false, cx));
+    visual.update(|_, cx| set_feature(Feature::Agents, false, cx));
     visual.run_until_parked();
-    reader.update_in(visual, |view, window, cx| {
-        view.show_app_section(reader_project_navigation::Section::Logs, window, cx)
-    });
+    reader.update(visual, |view| view.show_app_section(Section::Logs));
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
-            view.project_navigation.section == reader_project_navigation::Section::Logs,
+            view.section() == Section::Logs,
             "control: the Logs section is on screen while Logs is on"
         )
     });
-    visual.update(|_, cx| reader_features::set_enabled(reader_features::Feature::Logs, false, cx));
+    visual.update(|_, cx| set_feature(Feature::Logs, false, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
-            view.project_navigation.section == reader_project_navigation::Section::Reader,
+            view.section() == Section::Reader,
             "turning Logs off returns to the Reader"
         )
     });
-    reader.update_in(visual, |view, window, cx| {
-        view.show_app_section(reader_project_navigation::Section::Logs, window, cx)
-    });
+    reader.update(visual, |view| view.show_app_section(Section::Logs));
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
-            view.project_navigation.section == reader_project_navigation::Section::Reader,
+            view.section() == Section::Reader,
             "with Logs off its section does not open"
         )
     });
@@ -124,21 +116,19 @@ fn issue3182_todays_note_from_logs_section_shows_the_new_note(cx: &mut TestAppCo
     let (reader, visual, temp) = fixture(cx);
     let vault = temp.path().join("vault");
     let settings = okilum_core::daily_notes::Settings::default();
-    reader.read_with(visual, |view, _| {
-        let state = view.session_directory.clone().unwrap();
-        reader_daily_notes::save(&state, &view.vault_root, &settings).unwrap();
+    reader.update(visual, |view| {
+        let state = view.session_directory().clone().unwrap();
+        reader_daily_notes::save(&state, view.vault_root(), &settings).unwrap();
     });
     let rel =
         okilum_core::vault::note_path(&settings.relative_path(reader_daily_notes::now()).unwrap());
     assert!(rel.starts_with("Daily/"), "never the vault root: {rel}");
     assert!(!vault.join(&rel).exists());
-    reader.update_in(visual, |view, window, cx| {
-        view.show_app_section(reader_project_navigation::Section::Logs, window, cx)
-    });
+    reader.update(visual, |view| view.show_app_section(Section::Logs));
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
-            view.project_navigation.section == reader_project_navigation::Section::Logs,
+            view.section() == Section::Logs,
             "control: the Logs section is on screen"
         )
     });
@@ -146,13 +136,13 @@ fn issue3182_todays_note_from_logs_section_shows_the_new_note(cx: &mut TestAppCo
         visual.debug_bounds("reader-source").is_none(),
         "control: no note toolbar while Logs is shown"
     );
-    reader.update_in(visual, |view, window, cx| view.open_daily_note(window, cx));
+    reader.update(visual, |view| view.open_daily_note());
     visual.run_until_parked();
     assert!(vault.join(&rel).is_file(), "today's note was created");
-    reader.read_with(visual, |view, _| {
-        assert!(view.project_navigation.section == reader_project_navigation::Section::Reader);
-        assert_eq!(view.pane.current_rel, rel);
-        assert!(view.pane.editing.is_some());
+    reader.update(visual, |view| {
+        assert!(view.section() == Section::Reader);
+        assert_eq!(view.current_rel(), rel);
+        assert!(view.editing());
     });
     assert!(
         visual.debug_bounds("reader-source").is_some(),
@@ -182,12 +172,12 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
         )
         .unwrap();
     }
-    reader.update(visual, |view, cx| {
-        view.vault = Arc::new(Vault::scan(&vault).unwrap());
+    reader.update(visual, |view| {
+        *view.vault() = Arc::new(Vault::scan(&vault).unwrap());
         view.sync_tree();
-        view.tree.set_expanded("Project", false);
-        view.tree.cursor = Some("Other".into());
-        cx.notify();
+        view.tree().set_expanded("Project", false);
+        view.tree().cursor = Some("Other".into());
+        view.notify();
     });
     visual.run_until_parked();
     assert!(
@@ -197,14 +187,14 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
     assert!(visual
         .debug_bounds("tree-agent-rules-Other/AGENTS.md")
         .is_none());
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(!view
-            .tree
+            .tree()
             .rows
             .iter()
             .any(|r| r.path.ends_with("/AGENTS.md")));
         assert_eq!(
-            view.tree.rules_of("Project").as_deref(),
+            view.tree().rules_of("Project").as_deref(),
             Some("Project/AGENTS.md")
         );
     });
@@ -215,17 +205,18 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
     assert!(badge.left() >= row.left() && badge.right() <= row.right());
     visual.simulate_click(badge.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert_eq!(
-            view.pane.current_rel, "Project/AGENTS.md",
+            view.current_rel(),
+            "Project/AGENTS.md",
             "real click opens the hidden file"
         );
         assert!(
-            !view.tree.expanded_paths().contains("Project"),
+            !view.tree().expanded_paths().contains("Project"),
             "badge click must not expand the folder"
         );
         assert_ne!(
-            view.tree.cursor.as_deref(),
+            view.tree().cursor.as_deref(),
             Some("Project"),
             "folder selection must not receive the click"
         );
@@ -233,23 +224,21 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
     let root = visual.debug_bounds("tree-agent-rules-AGENTS.md").unwrap();
     visual.simulate_click(root.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, "AGENTS.md")
-    });
-    reader.update(visual, |view, cx| {
-        view.tree.set_subtree("Project", true);
-        cx.notify();
+    reader.update(visual, |view| assert_eq!(view.current_rel(), "AGENTS.md"));
+    reader.update(visual, |view| {
+        view.tree().set_subtree("Project", true);
+        view.notify();
     });
     visual.run_until_parked();
-    reader.update(visual, |view, cx| {
-        view.tree.set_show_hidden(true);
-        view.sidebar.show_hidden = true;
-        view.refresh_tree_rules(cx);
+    reader.update(visual, |view| {
+        view.tree().set_show_hidden(true);
+        view.sidebar().show_hidden = true;
+        view.refresh_tree_rules();
     });
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
-            view.tree
+            view.tree()
                 .rows
                 .iter()
                 .find(|r| r.path == "Project/CLAUDE.md")
@@ -258,16 +247,16 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
         )
     });
     std::fs::write(vault.join("Project/CLAUDE.md"), "# Own rules\n").unwrap();
-    reader.update(visual, |view, cx| {
+    reader.update(visual, |view| {
         // Source-only changes can reuse the same inventory Arc.
-        view.source_publication_epoch += 1;
-        view.refresh_tree_rules(cx);
+        *view.source_publication_epoch() += 1;
+        view.refresh_tree_rules();
     });
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert!(
             !view
-                .tree
+                .tree()
                 .rows
                 .iter()
                 .find(|r| r.path == "Project/CLAUDE.md")
@@ -275,18 +264,18 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
                 .agent_shim
         )
     });
-    reader.update(visual, |view, cx| {
-        view.tree.set_show_hidden(false);
-        view.sidebar.show_hidden = false;
-        cx.notify();
+    reader.update(visual, |view| {
+        view.tree().set_show_hidden(false);
+        view.sidebar().show_hidden = false;
+        view.notify();
     });
     visual.run_until_parked();
     for enabled in [true, false] {
         let toggle = visual.debug_bounds("sidebar-show-hidden").unwrap();
         visual.simulate_click(toggle.center(), Modifiers::default());
         visual.run_until_parked();
-        reader.read_with(visual, |view, _| {
-            assert_eq!(view.tree.show_hidden(), enabled);
+        reader.update(visual, |view| {
+            assert_eq!(view.tree().show_hidden(), enabled);
             for path in [
                 "Project/AGENTS.md",
                 "Project/CLAUDE.md",
@@ -296,7 +285,7 @@ fn issue1587_folder_rules_badge_opens_hidden_rules_without_toggling_folder(
                 "Project/.codex",
             ] {
                 assert_eq!(
-                    view.tree.rows.iter().any(|r| r.path == path),
+                    view.tree().rows.iter().any(|r| r.path == path),
                     enabled,
                     "{path}"
                 );
@@ -329,53 +318,51 @@ fn index_header_uses_actual_file_and_permanent_creation_actions(cx: &mut TestApp
     let index = visual.debug_bounds("tree-vault-index").unwrap();
     visual.simulate_click(index.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.selected_file(), "@Index.md")
-    });
+    reader.update(visual, |view| assert_eq!(view.selected_file(), "@Index.md"));
     assert_eq!(
         std::fs::read_to_string(temp.path().join("vault/@Index.md")).unwrap(),
         "# Vault Index — Bird View\n"
     );
-    reader.update(visual, |view, cx| {
-        view.tree.cursor = Some("Area/LongDeepDirectory/Leaf".into());
-        cx.notify();
+    reader.update(visual, |view| {
+        view.tree().cursor = Some("Area/LongDeepDirectory/Leaf".into());
+        view.notify();
     });
     visual.run_until_parked();
     let note = visual.debug_bounds("sidebar-new-note").unwrap();
     visual.simulate_click(note.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert_eq!(
-            view.creation.as_ref().unwrap().folder,
+            view.creation_folder().unwrap(),
             "Area/LongDeepDirectory/Leaf"
         )
     });
-    reader.update_in(visual, |view, window, cx| {
-        view.cancel_creation(window, cx);
+    reader.update(visual, |view| {
+        view.cancel_creation();
         // #1512: a selected file creates beside itself, just like keyboard creation.
-        view.tree.cursor = Some("Area/LongDeepDirectory/Leaf/Note 00.md".into());
+        view.tree().cursor = Some("Area/LongDeepDirectory/Leaf/Note 00.md".into());
     });
     visual.run_until_parked();
     let folder = visual.debug_bounds("sidebar-new-folder").unwrap();
     visual.simulate_click(folder.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert_eq!(
-            view.creation.as_ref().unwrap().folder,
+            view.creation_folder().unwrap(),
             "Area/LongDeepDirectory/Leaf"
         )
     });
-    reader.update_in(visual, |view, window, cx| {
-        view.cancel_creation(window, cx);
-        view.tree.cursor = None;
+    reader.update(visual, |view| {
+        view.cancel_creation();
+        view.tree().cursor = None;
     });
     visual.run_until_parked();
     let folder = visual.debug_bounds("sidebar-new-folder").unwrap();
     visual.simulate_click(folder.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
+    reader.update(visual, |view| {
         assert_eq!(
-            view.creation.as_ref().unwrap().folder,
+            view.creation_folder().unwrap(),
             "",
             "no selection creates at root"
         );
@@ -385,13 +372,13 @@ fn index_header_uses_actual_file_and_permanent_creation_actions(cx: &mut TestApp
 #[gpui::test]
 fn index_alignment_and_hidden_toggle_keep_the_same_header_row(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(cx);
-    reader.update(visual, |view, _| {
-        view.sidebar_path = Some(temp.path().join("sidebar-toggle.json"));
+    reader.update(visual, |view| {
+        *view.sidebar_path() = Some(temp.path().join("sidebar-toggle.json"));
     });
     for width in [225., 400.] {
-        reader.update(visual, |view, cx| {
-            view.panel_widths.notes = width;
-            cx.notify();
+        reader.update(visual, |view| {
+            view.panel_widths().notes = width;
+            view.notify();
         });
         visual.run_until_parked();
         let header = visual.debug_bounds("tree-index-header").unwrap();
@@ -432,21 +419,21 @@ fn index_alignment_and_hidden_toggle_keep_the_same_header_row(cx: &mut TestAppCo
             assert_eq!(action.center().y, header.center().y);
         }
     }
-    reader.read_with(visual, |view, _| {
-        assert!(!view.sidebar.show_hidden);
-        assert!(!view.tree.rows.iter().any(|row| row.path == "@hidden.md"));
+    reader.update(visual, |view| {
+        assert!(!view.sidebar().show_hidden);
+        assert!(!view.tree().rows.iter().any(|row| row.path == "@hidden.md"));
     });
     for enabled in [true, false] {
         let toggle = visual.debug_bounds("sidebar-show-hidden").unwrap();
         visual.simulate_click(toggle.center(), Modifiers::default());
         visual.run_until_parked();
-        reader.read_with(visual, |view, _| {
-            assert_eq!(view.sidebar.show_hidden, enabled);
+        reader.update(visual, |view| {
+            assert_eq!(view.sidebar().show_hidden, enabled);
             assert_eq!(
-                view.tree.rows.iter().any(|row| row.path == "@hidden.md"),
+                view.tree().rows.iter().any(|row| row.path == "@hidden.md"),
                 enabled
             );
-            let saved = reader_sidebar::State::load(view.sidebar_path.as_ref().unwrap());
+            let saved = reader_sidebar::State::load(view.sidebar_path().as_ref().unwrap());
             assert_eq!(
                 saved.show_hidden, enabled,
                 "the existing per-vault setting persists"
@@ -465,7 +452,7 @@ fn earlier_roots_indicator_preserves_viewport_and_folder_navigation(cx: &mut Tes
     let viewport = visual.debug_bounds("sidebar-tree-body").unwrap();
     assert!(visual.debug_bounds("tree-earlier-roots").is_none());
     let first = reader
-        .sidebar_items_named(visual, "")
+        .update(visual, |view| view.sidebar_items_named(""))
         .iter()
         .position(|item| {
             matches!(item,
@@ -473,19 +460,19 @@ fn earlier_roots_indicator_preserves_viewport_and_folder_navigation(cx: &mut Tes
             )
         })
         .unwrap();
-    reader.update(visual, |view, cx| {
+    reader.update(visual, |view| {
         assert!(
-            view.vault
+            view.vault()
                 .entries
                 .iter()
                 .any(|entry| entry.path == "@filtered"),
             "positive control: hidden root exists in inventory"
         );
-        assert!(!view.tree.rows.iter().any(|row| row.path == "@filtered"));
-        view.tree.set_subtree("AI", true);
-        view.tree_scroll
+        assert!(!view.tree().rows.iter().any(|row| row.path == "@filtered"));
+        view.tree().set_subtree("AI", true);
+        view.tree_scroll()
             .scroll_to_item_strict(first, ScrollStrategy::Top);
-        cx.notify();
+        view.notify();
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("tree-earlier-roots").is_some());
@@ -498,9 +485,9 @@ fn earlier_roots_indicator_preserves_viewport_and_folder_navigation(cx: &mut Tes
         px(HEIGHT)
     );
     assert_eq!(visual.debug_bounds("sidebar-tree-body").unwrap(), viewport);
-    let (expanded, offset) = reader.read_with(visual, |view, _| {
+    let (expanded, offset) = reader.update(visual, |view| {
         assert_eq!(
-            view.tree_earlier_roots
+            view.tree_earlier_roots()
                 .iter()
                 .map(|row| row.path.as_str())
                 .collect::<Vec<_>>(),
@@ -508,21 +495,21 @@ fn earlier_roots_indicator_preserves_viewport_and_folder_navigation(cx: &mut Tes
         );
         assert_eq!(view.selected_file(), "Other.md");
         (
-            view.tree.expanded_paths().clone(),
-            view.tree_scroll.0.borrow().base_handle.offset(),
+            view.tree().expanded_paths().clone(),
+            view.tree_scroll().0.borrow().base_handle.offset(),
         )
     });
-    reader.update(visual, |_, cx| cx.notify());
+    reader.update(visual, |view| view.notify());
     visual.run_until_parked();
-    reader.update(visual, |view, cx| {
-        assert_eq!(view.tree_scroll.0.borrow().base_handle.offset(), offset);
+    reader.update(visual, |view| {
+        assert_eq!(view.tree_scroll().0.borrow().base_handle.offset(), offset);
         // This is the same path-bound navigation callback used by the menu.
-        view.scroll_to_tree_ancestor("AI", cx);
+        view.scroll_to_tree_ancestor("AI");
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("tree-earlier-roots").is_none());
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.tree.expanded_paths(), &expanded);
+    reader.update(visual, |view| {
+        assert_eq!(view.tree().expanded_paths(), &expanded);
         assert_eq!(view.selected_file(), "Other.md");
     });
 }
@@ -533,18 +520,17 @@ fn one_scroll_context_row_preserves_geometry_expansion_and_document(cx: &mut Tes
     assert!(visual.debug_bounds("tree-scroll-breadcrumbs").is_none());
     let header = visual.debug_bounds("tree-index-header").unwrap();
     let viewport = visual.debug_bounds("sidebar-tree-body").unwrap();
-    let expanded = reader.read_with(visual, |view, _| view.tree.expanded_paths().clone());
-    let first = reader
-            .sidebar_items_named(visual, "")
+    let expanded = reader.update(visual, |view| view.tree().expanded_paths().clone());
+    let first = reader.update(visual, |view| view.sidebar_items_named(""))
             .iter()
             .position(|item| {
                 matches!(item, SideItem::Tree(row) if row.path == "Area/LongDeepDirectory/Leaf/Note 10.md")
             })
             .unwrap();
-    reader.update(visual, |view, cx| {
-        view.tree_scroll
+    reader.update(visual, |view| {
+        view.tree_scroll()
             .scroll_to_item_strict(first, ScrollStrategy::Top);
-        cx.notify();
+        view.notify();
     });
     visual.run_until_parked();
     let strip = visual
@@ -554,14 +540,14 @@ fn one_scroll_context_row_preserves_geometry_expansion_and_document(cx: &mut Tes
     assert!(visual.debug_bounds("tree-breadcrumb-more").is_some());
     assert_eq!(header, visual.debug_bounds("tree-index-header").unwrap());
     assert_eq!(viewport, visual.debug_bounds("sidebar-tree-body").unwrap());
-    let offset = reader.read_with(visual, |view, _| {
+    let offset = reader.update(visual, |view| {
         assert_eq!(
             view.selected_file(),
             "Other.md",
             "breadcrumbs follow scrolling, not document"
         );
         assert_eq!(
-            view.tree_sticky
+            view.tree_sticky()
                 .iter()
                 .map(|row| row.path.as_str())
                 .collect::<Vec<_>>(),
@@ -571,20 +557,20 @@ fn one_scroll_context_row_preserves_geometry_expansion_and_document(cx: &mut Tes
                 "Area/LongDeepDirectory/Leaf"
             ]
         );
-        view.tree_scroll.0.borrow().base_handle.offset()
+        view.tree_scroll().0.borrow().base_handle.offset()
     });
-    reader.update(visual, |_, cx| cx.notify());
+    reader.update(visual, |view| view.notify());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.tree_scroll.0.borrow().base_handle.offset(), offset)
+    reader.update(visual, |view| {
+        assert_eq!(view.tree_scroll().0.borrow().base_handle.offset(), offset)
     });
     let parent = visual
         .debug_bounds("tree-breadcrumb-Area/LongDeepDirectory/Leaf")
         .unwrap();
     visual.simulate_click(parent.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.tree.expanded_paths(), &expanded);
+    reader.update(visual, |view| {
+        assert_eq!(view.tree().expanded_paths(), &expanded);
         assert_eq!(view.selected_file(), "Other.md");
     });
     let target = visual
@@ -597,10 +583,10 @@ fn one_scroll_context_row_preserves_geometry_expansion_and_document(cx: &mut Tes
                 .map_or(viewport.top(), |strip| strip.bottom())
     );
     assert!(target.bottom() <= viewport.bottom());
-    reader.update(visual, |view, cx| {
-        view.tree_scroll
+    reader.update(visual, |view| {
+        view.tree_scroll()
             .scroll_to_item_strict(0, ScrollStrategy::Top);
-        cx.notify();
+        view.notify();
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("tree-scroll-breadcrumbs").is_none());

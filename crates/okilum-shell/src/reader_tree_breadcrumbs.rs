@@ -5,6 +5,11 @@ use okilum_shell_kit::reader_tree_breadcrumbs::compact;
 #[allow(unused_imports)]
 pub(crate) use okilum_shell_kit::reader_tree_breadcrumbs::HEIGHT;
 
+// Tree GPUI Reader tests run from tests/reader_tree_breadcrumbs.rs and
+// tests/reader_batch.rs through these entry points (#3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
+
 impl Reader {
     pub(crate) fn vault_index_path(&self) -> Option<String> {
         match self.tree.index_of("") {

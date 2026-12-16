@@ -3080,12 +3080,12 @@ impl Reader {
                             let _ = hold.recv().await;
                         }
                         cancel.check()?;
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "reader-test-support"))]
                         let path = match &opts.panel_settings_override {
                             Some(path) => reader_layout::settings_path_at(&root, path.clone()),
                             None => reader_layout::settings_path(&root),
                         };
-                        #[cfg(not(test))]
+                        #[cfg(not(any(test, feature = "reader-test-support")))]
                         let path = reader_layout::settings_path(&root);
                         let widths = path
                             .as_ref()
