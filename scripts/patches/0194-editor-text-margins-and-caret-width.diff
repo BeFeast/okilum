@@ -1,0 +1,266 @@
+diff --git a/crates/base/src/input/base/blink_cursor.rs b/crates/base/src/input/base/blink_cursor.rs
+index 009d0fa6..c9bc04e4 100644
+--- a/crates/base/src/input/base/blink_cursor.rs
++++ b/crates/base/src/input/base/blink_cursor.rs
+@@ -5,7 +5,10 @@ use web_time::Instant;
+ static INTERVAL: Duration = Duration::from_millis(500);
+ static PAUSE_DELAY: Duration = Duration::from_millis(300);
+ 
+-pub(super) const CURSOR_WIDTH: Pixels = px(1.);
++#[cfg(target_os = "macos")]
++pub(super) const CURSOR_WIDTH: Pixels = px(1.5);
++#[cfg(not(target_os = "macos"))]
++pub(super) const CURSOR_WIDTH: Pixels = px(2.);
+ 
+ /// Application-wide caret visibility policy.
+ ///
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index aacb5bb2..ce27b783 100644
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4291,8 +4291,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         };
+ 
+         // Wrapping and pointer mapping must share the gutter geometry used for painting.
+-        let (line_number_width, gutter_gap) =
++        let (raw_line_number_width, gutter_gap) =
+             self.layout_line_numbers(&state, &text, &text_style, window);
++        let line_number_width = if !state.mode.line_number() && state.is_multi_line() {
++            raw_line_number_width.max(state.editor_paddings.left)
++        } else {
++            raw_line_number_width
++        };
+         let line_number_baseline_offset = if state.mode.line_number() {
+             self.line_number_renderer
+                 .resolve_line_number_baseline_offset(&text_style, window)
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index fc4ab174..ee6d1cdd 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -1799,6 +1799,71 @@ impl<M: InputModeKind> InputBaseState<M> {
+         true
+     }
+ 
++    /// Runs the editor's native paste path (including exact clipboard / smart paste)
++    /// when focus is held by an external Live Preview host.
++    pub fn trigger_paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.paste_with_mode_for_host(super::clipboard::PasteMode::Smart, window, cx);
++    }
++
++    /// Runs `paste_with_mode` when focus is held by an external Live Preview host.
++    pub fn paste_with_mode_for_host(
++        &mut self,
++        mode: super::clipboard::PasteMode,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if self.exact_clipboard.enabled {
++            self.paste_exact_inner(mode, true, window, cx);
++            return;
++        }
++        if !self.is_editable() {
++            return;
++        }
++        if let Some(clipboard) = cx.read_from_clipboard() {
++            self.insert_clipboard(clipboard, window, cx);
++        }
++    }
++
++    /// Runs the editor's native undo.
++    pub fn trigger_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.undo(&Undo, window, cx);
++    }
++
++    /// Runs the editor's native redo.
++    pub fn trigger_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
++        self.redo(&Redo, window, cx);
++    }
++
++    /// Replaces a UTF-8 byte range using the editor's native undo grouping for typing.
++    pub fn replace_text_grouped(
++        &mut self,
++        range: std::ops::Range<usize>,
++        replacement: &str,
++        group_typing: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if group_typing {
++            if !range.is_empty() {
++                self.undo_manager.break_transaction_coalescing();
++            }
++            self.undo_manager.set_pending_intent(EditIntent::Typing);
++            self.exact_replacement = true;
++            self.replace_text_in_ranges(&[(range, replacement.to_owned())], window, cx);
++            self.exact_replacement = false;
++            self.update_preferred_column();
++            cx.notify();
++        } else {
++            let new_cursor = range.start + replacement.len();
++            self.replace_source_edits(
++                &[(range, replacement.to_owned())],
++                new_cursor..new_cursor,
++                window,
++                cx,
++            );
++        }
++    }
++
+     /// True while a completion menu is open or an inline completion is
+     /// shown: Enter and Tab belong to it, not to editing (#1635).
+     pub fn completion_active(&self, cx: &App) -> bool {
+@@ -4406,12 +4471,22 @@ impl<M: InputModeKind> InputBaseState<M> {
+         mode: super::clipboard::PasteMode,
+         window: &mut Window,
+         cx: &mut Context<Self>,
++    ) {
++        self.paste_exact_inner(mode, false, window, cx);
++    }
++
++    fn paste_exact_inner(
++        &mut self,
++        mode: super::clipboard::PasteMode,
++        allow_unfocused: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
+     ) {
+         // Key and menu commands only reach the key window, so window activity is
+         // not checked here: GPUI records an activation one executor turn after
+         // AppKit, and a paste posted right after another app hands focus back
+         // (a clipboard manager) would otherwise be dropped (#1602).
+-        if !self.is_editable() || !self.focus_handle.is_focused(window) {
++        if !self.is_editable() || (!allow_unfocused && !self.focus_handle.is_focused(window)) {
+             cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
+             return;
+         }
+@@ -4449,7 +4524,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 let valid = state.exact_clipboard.complete(nonce, revision)
+                     && snapshot == state.exact_clipboard_snapshot()
+                     && state.is_editable()
+-                    && state.focus_handle.is_focused(window);
++                    && (allow_unfocused || state.focus_handle.is_focused(window));
+                 if !valid {
+                     cx.emit(ClipboardPasteEvent::Failed(ClipboardReadError::Cancelled));
+                     return;
+@@ -6198,7 +6273,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             .iter()
+             .map(|(range, text)| (self.normalize_token_range(range.clone()), text.as_str()))
+             .collect();
+-        sorted.sort_by_key(|edit| std::cmp::Reverse(edit.0.start));
++        sorted.sort_by_key(|edit| (std::cmp::Reverse(edit.0.start), std::cmp::Reverse(edit.0.end)));
+         if !self.token_spans().is_empty() {
+             let mut merged: Vec<(Range<usize>, &str)> = Vec::with_capacity(sorted.len());
+             for (range, text) in sorted {
+@@ -7378,7 +7453,11 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 this.pt(self.editor_paddings.top)
+                     .pr(self.editor_paddings.right)
+                     .pb(self.editor_paddings.bottom)
+-                    .pl(self.editor_paddings.left)
++                    .pl(if self.mode.line_number() {
++                        self.editor_paddings.left
++                    } else {
++                        px(0.)
++                    })
+             })
+             .child(
+                 TextElement::new(entity.clone())
+diff --git a/crates/base/src/input/base/undo_manager.rs b/crates/base/src/input/base/undo_manager.rs
+index 3c23b690..93c64604 100644
+--- a/crates/base/src/input/base/undo_manager.rs
++++ b/crates/base/src/input/base/undo_manager.rs
+@@ -472,7 +472,7 @@ fn is_adjacent(intent: EditIntent, previous: &Change, current: &Change) -> bool
+     }
+     match intent {
+         EditIntent::Typing => {
+-            previous.old_range.is_empty()
++            current.old_range.is_empty()
+                 && !previous.new_text.contains(['\n', '\r'])
+                 && !current.new_text.contains(['\n', '\r'])
+                 && previous.new_range.start <= current.old_range.start
+diff --git a/crates/component/src/input/editor.rs b/crates/component/src/input/editor.rs
+index a624b53a..5b55a9eb 100644
+--- a/crates/component/src/input/editor.rs
++++ b/crates/component/src/input/editor.rs
+@@ -28,6 +28,7 @@ pub struct Editor {
+     tab_index: isize,
+     role: RoleOverride,
+     aria_label: Option<SharedString>,
++    text_margins: Option<(gpui::Pixels, gpui::Pixels)>,
+ 
+     /// An optional context menu builder to allow a custom context menu.
+     ///
+@@ -52,6 +53,7 @@ impl Editor {
+             tab_index: 0,
+             role: RoleOverride::default(),
+             aria_label: None,
++            text_margins: None,
+             context_menu_builder: None,
+             paste_handler: None,
+         }
+@@ -110,6 +112,12 @@ impl Editor {
+         self
+     }
+ 
++    /// Margins around the text; replaces the default horizontal editor paddings.
++    pub fn text_margins(mut self, left: gpui::Pixels, right: gpui::Pixels) -> Self {
++        self.text_margins = Some((left, right));
++        self
++    }
++
+     /// Replace the built-in context menu shown on right-click.
+     ///
+     /// The closure receives an empty menu and returns the one to show, so it
+@@ -178,6 +186,9 @@ impl RenderOnce for Editor {
+             .role(self.role)
+             .when_some(self.height, |this, height| this.h(height))
+             .when_some(self.aria_label, |this, label| this.aria_label(label))
++            .when_some(self.text_margins, |this, (left, right)| {
++                this.text_margins(left, right)
++            })
+             .when_some(self.context_menu_builder, |this, build| {
+                 this.context_menu(move |menu, window, cx| build(menu, window, cx))
+             })
+diff --git a/crates/component/src/input/input.rs b/crates/component/src/input/input.rs
+index e996ceb5..a9756a0d 100644
+--- a/crates/component/src/input/input.rs
++++ b/crates/component/src/input/input.rs
+@@ -246,6 +246,7 @@ pub struct Input {
+     role: RoleOverride,
+     accessibility_id: Option<SharedString>,
+     aria_label: Option<SharedString>,
++    text_margins: Option<(gpui::Pixels, gpui::Pixels)>,
+ 
+     /// An optional context menu builder to allow a custom context menu on the input.
+     ///
+@@ -368,6 +369,7 @@ impl Input {
+             token_click_listener: None,
+             token_hover_listener: None,
+             list: None,
++            text_margins: None,
+         }
+     }
+ 
+@@ -420,6 +422,12 @@ impl Input {
+         self
+     }
+ 
++    /// Margins around the text; replaces the default horizontal editor paddings.
++    pub fn text_margins(mut self, left: gpui::Pixels, right: gpui::Pixels) -> Self {
++        self.text_margins = Some((left, right));
++        self
++    }
++
+     pub fn prefix(mut self, prefix: impl IntoElement) -> Self {
+         self.prefix = Some(prefix.into_any_element());
+         self
+@@ -745,7 +753,9 @@ impl RenderOnce for Input {
+                 } else {
+                     self.size.input_px()
+                 };
+-                let (left, right) = if presentation.gutter_side().is_left() {
++                let (left, right) = if let Some((left, right)) = self.text_margins {
++                    (left, right)
++                } else if presentation.gutter_side().is_left() {
+                     (gutter_padding, self.size.input_px())
+                 } else {
+                     (self.size.input_px(), gutter_padding)

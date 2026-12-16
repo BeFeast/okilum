@@ -564,8 +564,15 @@ impl Editing {
         self.live_preview.enabled
     }
 
+    pub(super) fn is_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.input.focus_handle(cx).is_focused(window)
+            || (self.live_preview.enabled
+                && self.markdown
+                && self.live_host.focus_handle(cx).is_focused(window))
+    }
+
     pub(super) fn selected_markdown(&self, window: &Window, cx: &App) -> Option<String> {
-        (self.markdown && self.input.focus_handle(cx).is_focused(window))
+        (self.markdown && self.is_editor_focused(window, cx))
             .then(|| self.input.read(cx).selected_text().to_string())
     }
 
@@ -1842,7 +1849,22 @@ impl Reader {
         self.ui_state.auto_edit = self.ui_state.opening_by_default;
         self.start_editor_layout_diagnostics(input.clone(), cx);
         self.start_spelling(cx);
-        input.focus_handle(cx).focus(window, cx);
+        if self
+            .pane
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.live_preview.enabled && e.markdown)
+        {
+            self.pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .live_host
+                .focus_handle(cx)
+                .focus(window, cx);
+        } else {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -3412,15 +3434,37 @@ impl Reader {
             let selection_color = cx.theme().selection;
             let caret_color = palette.accent;
             let host = editing.live_host.clone();
+            let facts = editing.menu_facts.clone();
+            let markdown = editing.markdown;
+            let spelling = editing.spelling.shared();
+            let context_menu = std::rc::Rc::new(
+                move |position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App| {
+                    let menu = gpui_component::native_menu::NativeMenu::new();
+                    let menu = spelling::menu(menu, &spelling, facts.caret());
+                    let menu = context_menu::editor_menu(menu, &facts, markdown, cx);
+                    let menu = if markdown && facts.editable() {
+                        menu.separator().submenu(
+                            "Table",
+                            gpui_component::native_menu::NativeMenu::from(tables::menu()),
+                        )
+                    } else {
+                        menu
+                    };
+                    menu.show(position, window, cx);
+                },
+            );
+            let background_color = cx.theme().background;
             host.update(cx, |host, _| {
                 host.set_appearance(
                     font,
                     font_size,
                     margins,
+                    background_color,
                     marker_color,
                     selection_color,
                     caret_color,
                 );
+                host.set_context_menu(Some(context_menu));
             });
             return host.into_any_element();
         }
@@ -3428,7 +3472,7 @@ impl Reader {
             .appearance(false)
             .map(|editor| {
                 let (left, right) = self.note_text_margins(window, cx);
-                editor.pl(left).pr(right)
+                editor.text_margins(left, right)
             })
             .context_menu({
                 let facts = editing.menu_facts.clone();

@@ -33,7 +33,7 @@ impl Reader {
         let editing = self.pane.editing.as_ref()?;
         let input = editing.input.read(cx);
         (editing.markdown
-            && input.focus_handle(cx).is_focused(window)
+            && editing.is_editor_focused(window, cx)
             && input.is_editable()
             && !input.completion_active(cx))
         .then(|| editing.input.clone())
