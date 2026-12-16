@@ -35,7 +35,7 @@ SUITES = {
         "strays_reports_only_entries_outside_the_vault_notes",
         "explicit_values_index_and_override_environment",
         "unsupported_brain_refuses_before_creating_state_but_reader_still_works")},
-    "mcp": {"count": 7, "controls": (
+    "mcp": {"count": 9, "controls": (
         "handshake_then_tools_list",
         "a_notification_gets_no_reply_and_the_next_call_still_works")},
 }

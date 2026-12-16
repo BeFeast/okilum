@@ -62,13 +62,14 @@ class WindowsCoredSuitesTests(unittest.TestCase):
                     check.discover(suite, "x.exe")
 
     def test_run_requires_every_test_to_pass_and_none_skipped(self):
-        with patch.object(check, "tee", return_value=(0, summary(7), [])):
+        n = check.SUITES["mcp"]["count"]
+        with patch.object(check, "tee", return_value=(0, summary(n), [])):
             check.execute("mcp", "mcp.exe")
-        for output in (summary(6), summary(7, ignored=1), summary(7, filtered=1), "no summary\n"):
+        for output in (summary(n - 1), summary(n, ignored=1), summary(n, filtered=1), "no summary\n"):
             with patch.object(check, "tee", return_value=(0, output, [])):
                 with self.assertRaises(check.SuiteFailure):
                     check.execute("mcp", "mcp.exe")
-        with patch.object(check, "tee", return_value=(101, summary(6, verdict="FAILED"), [])):
+        with patch.object(check, "tee", return_value=(101, summary(n - 1, verdict="FAILED"), [])):
             with self.assertRaisesRegex(check.SuiteFailure, "failed"):
                 check.execute("mcp", "mcp.exe")
 
