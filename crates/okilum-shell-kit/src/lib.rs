@@ -11,6 +11,7 @@
 mod diagnostic_io;
 
 pub mod actions;
+pub mod agent_write_settings;
 pub mod appearance;
 pub mod attachment_settings;
 pub mod brand;

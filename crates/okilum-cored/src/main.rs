@@ -21,7 +21,7 @@ const USAGE: &str = "\
 okilum-cored - JSON-lines sidecar over a Okilum vault
 
 USAGE:
-    okilum-cored [index|mcp] --vault <PATH> [--index-dir <PATH>]
+    okilum-cored [index|mcp] --vault <PATH> [--index-dir <PATH>] [--state-dir <PATH>]
     okilum-cored render --profile mobile <NOTE> --vault <PATH>
     okilum-cored render --profile mobile --view-snapshot <FILE.json>
     okilum-cored view --help
@@ -69,6 +69,7 @@ fn main() -> Result<()> {
     }
     let mut vault_root = std::env::var_os("OKILUM_VAULT").map(PathBuf::from);
     let mut index_dir_arg = std::env::var_os("OKILUM_INDEX_DIR").map(PathBuf::from);
+    let mut state_dir_arg = std::env::var_os("OKILUM_STATE_DIR").map(PathBuf::from);
     let mut rest = args.iter().skip(1).peekable();
     let mut do_index = false;
     let mut do_mcp = false;
@@ -78,6 +79,7 @@ fn main() -> Result<()> {
             "mcp" => do_mcp = true,
             "--vault" => vault_root = Some(flag_value(&mut rest, "--vault")),
             "--index-dir" => index_dir_arg = Some(flag_value(&mut rest, "--index-dir")),
+            "--state-dir" => state_dir_arg = Some(flag_value(&mut rest, "--state-dir")),
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -108,7 +110,7 @@ fn main() -> Result<()> {
     if do_mcp {
         // No readiness line: MCP clients speak first (initialize), and a stray
         // non-JSON-RPC line on stdout would break them.
-        return mcp::serve(&vault, &index_dir);
+        return mcp::serve(&vault, &index_dir, state_dir_arg.as_deref());
     }
     let searcher = Searcher::open_or_build(&vault, &index_dir)?;
     let stdin = std::io::stdin();

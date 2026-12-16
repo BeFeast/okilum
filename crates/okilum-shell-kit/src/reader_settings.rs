@@ -308,6 +308,8 @@ pub enum Section {
     Keyboard,
     /// Current vault settings and the other known vaults (#2572).
     Vaults,
+    /// Vault-level agent write permissions (Settings -> Agents, #3963).
+    Agents,
     /// Log source links: for logs of software you build (#1355).
     Logs,
     Updates,
@@ -326,6 +328,7 @@ impl Section {
         Self::Spelling,
         Self::Keyboard,
         Self::Vaults,
+        Self::Agents,
         Self::T3,
         Self::Updates,
         Self::Inbox,
@@ -353,6 +356,7 @@ impl Section {
             Self::Appearance => "appearance",
             Self::Reader => "reader",
             Self::Vaults => "vaults",
+            Self::Agents => "agents",
             Self::Logs => "logs",
             Self::Updates => "updates",
             Self::About => "about",
@@ -372,6 +376,7 @@ impl Section {
             Some("appearance") => Self::Appearance,
             Some("reader") => Self::Reader,
             Some("vaults") => Self::Vaults,
+            Some("agents") => Self::Agents,
             Some("logs") => Self::Logs,
             Some("updates") => Self::Updates,
             Some("inbox") => Self::Inbox,
@@ -391,6 +396,7 @@ impl Section {
             Self::Spelling => Icon::default().path("icons/spell-check.svg"),
             Self::Keyboard => Icon::new(IconName::Settings),
             Self::Vaults => Icon::new(IconName::Folder),
+            Self::Agents => Icon::new(IconName::SquareTerminal),
             Self::Logs => Icon::new(IconName::SquareTerminal),
             Self::Updates => Icon::default().path("icons/arrow-down-circle.svg"),
             Self::About => Icon::new(IconName::Info),
@@ -410,6 +416,7 @@ impl Section {
             Self::Spelling => "Spelling",
             Self::Keyboard => "Keyboard Shortcuts",
             Self::Vaults => "Vaults",
+            Self::Agents => "Agents",
             Self::Logs => "Logs",
             Self::Updates => "Updates",
             Self::About => "About",

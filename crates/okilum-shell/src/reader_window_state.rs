@@ -217,6 +217,8 @@ impl Reader {
             trash_undo: reader_trash::UndoHistory::default(),
             #[cfg(any(unix, windows))]
             move_index: None,
+            #[cfg(any(unix, windows))]
+            agent_proposals: reader_agent_proposals::State::default(),
             link_notice: None,
             displayed_deleted_notice: None,
             deleted_notice_generation: 0,
@@ -417,6 +419,8 @@ impl Reader {
     pub(super) fn poll_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_workbench_clock(cx);
         self.refresh_open_drafts_clock(cx);
+        #[cfg(any(unix, windows))]
+        self.refresh_agent_proposals(cx);
         if self.shared_session.is_some() {
             if !self.loading.as_ref().is_some_and(|load| load.active) {
                 self.poll_shared_session(window, cx);

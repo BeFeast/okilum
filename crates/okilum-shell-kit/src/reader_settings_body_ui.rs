@@ -42,6 +42,7 @@ pub struct SettingsBody {
     pub appearance: AppearanceBody,
     pub vaults_card: AnyElement,
     pub vaults_list: Vec<AnyElement>,
+    pub agents: Vec<AnyElement>,
     pub logs: LogsBody,
     pub updates: updates_ui::UpdatesSection,
     pub sync_panel: Option<Vec<AnyElement>>,
@@ -86,6 +87,7 @@ pub fn settings_body(body: SettingsBody, window: &mut Window, cx: &mut App) -> A
             .child(body.vaults_card)
             .children(body.vaults_list)
             .into_any_element(),
+        Section::Agents => content.children(body.agents).into_any_element(),
         Section::Logs => {
             let LogsBody {
                 log_editor,

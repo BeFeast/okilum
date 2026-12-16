@@ -59,6 +59,25 @@ impl Client {
         }
     }
 
+    fn spawn_with_state(vault: &PathBuf, state: &std::path::Path) -> Client {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_okilum-cored"))
+            .args(["mcp", "--vault"])
+            .arg(vault)
+            .arg("--state-dir")
+            .arg(state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn okilum-cored");
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        Client {
+            child,
+            reader,
+            next_id: 1,
+        }
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -133,6 +152,10 @@ fn handshake_then_tools_list() {
         "backlinks",
         "resolve_link",
         "explain_hit",
+        "propose_edit",
+        "list_proposals",
+        "proposal_status",
+        "write_source",
     ] {
         assert!(
             names.contains(&expected),
@@ -586,4 +609,138 @@ fn note_outline_and_read_fragment_cover_headings_duplicates_blocks_and_cyrillic(
             .contains("not_found"),
         "{bad_blk}"
     );
+}
+
+#[test]
+fn propose_edit_list_status_and_write_source_over_mcp() {
+    let v = fixture();
+    let state_tmp = tempfile::tempdir().unwrap();
+    let mut c = Client::spawn_with_state(&v, state_tmp.path());
+
+    // Read exact revision via read_source.
+    let src = c.tool_json("read_source", json!({"path": "notes/alpha.md"}));
+    let rev = src["revision"].as_str().unwrap().to_owned();
+    let orig_bytes = fs::read(v.join("notes/alpha.md")).unwrap();
+
+    // 1. write_source is forbidden by default (Settings -> Agents folder list is empty).
+    let forbidden = c.tool(
+        "write_source",
+        json!({
+            "path": "notes/alpha.md",
+            "expected_revision": rev,
+            "content_base64": STANDARD.encode(b"blocked"),
+            "operation_id": "mcp-op-forbidden"
+        }),
+    );
+    assert_eq!(forbidden["isError"], true);
+    let forbidden_json: Value =
+        serde_json::from_str(forbidden["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(forbidden_json["error"], "forbidden");
+    assert!(forbidden_json["hint"]
+        .as_str()
+        .unwrap()
+        .contains("propose_edit"));
+    assert_eq!(fs::read(v.join("notes/alpha.md")).unwrap(), orig_bytes);
+
+    // 2. propose_edit stores a proposal without touching the note.
+    let proposed_bytes = b"---\ntitle: Alpha\ntags: [widget]\n---\n\n# Alpha\n\nProposed body.\n";
+    let prop = c.tool_json(
+        "propose_edit",
+        json!({
+            "path": "notes/alpha.md",
+            "expected_revision": rev,
+            "content_base64": STANDARD.encode(proposed_bytes),
+            "rationale": "Refine alpha body",
+            "sources": ["demo.md"],
+            "operation_id": "mcp-prop-1"
+        }),
+    );
+    let proposal_id = prop["proposal_id"].as_str().unwrap().to_owned();
+    assert_eq!(prop["status"], "pending");
+    assert_eq!(fs::read(v.join("notes/alpha.md")).unwrap(), orig_bytes);
+
+    // list_proposals & proposal_status reflect the stored proposal.
+    let listed = c.tool_json(
+        "list_proposals",
+        json!({"path": "notes/alpha.md", "status": "pending"}),
+    );
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["proposals"][0]["proposal_id"], proposal_id);
+
+    let status = c.tool_json("proposal_status", json!({"proposal_id": proposal_id}));
+    assert_eq!(status["status"], "pending");
+    assert_eq!(status["rationale"], "Refine alpha body");
+
+    // Stale propose_edit returns conflict with current_revision.
+    let stale_prop = c.tool(
+        "propose_edit",
+        json!({
+            "path": "notes/alpha.md",
+            "expected_revision": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "content_base64": STANDARD.encode(b"stale"),
+            "rationale": "stale",
+            "operation_id": "mcp-prop-stale"
+        }),
+    );
+    assert_eq!(stale_prop["isError"], true);
+    let stale_json: Value =
+        serde_json::from_str(stale_prop["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stale_json["error"], "conflict");
+    assert_eq!(stale_json["current_revision"], rev);
+
+    // 3. Enable `notes` in Settings -> Agents and test direct write_source + idempotent retry + stale conflict.
+    let store =
+        okilum_core::agent_write::AgentWriteStore::open(&v, Some(state_tmp.path())).unwrap();
+    store.add_allowed_folder("notes").unwrap();
+
+    let direct_bytes = b"---\ntitle: Alpha\ntags: [widget]\n---\n\n# Alpha\n\nDirect write.\n";
+    let write_args = json!({
+        "path": "notes/alpha.md",
+        "expected_revision": rev,
+        "content_base64": STANDARD.encode(direct_bytes),
+        "operation_id": "mcp-write-1"
+    });
+    let receipt = c.tool_json("write_source", write_args.clone());
+    assert_eq!(receipt["outcome"], "written");
+    assert_eq!(receipt["previous_revision"], rev);
+    let new_rev = receipt["revision"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read(v.join("notes/alpha.md")).unwrap(), direct_bytes);
+
+    // Idempotent retry with same operation_id returns identical receipt.
+    let retry_receipt = c.tool_json("write_source", write_args);
+    assert_eq!(retry_receipt, receipt);
+
+    // Stale write_source returns conflict and never overwrites.
+    let stale_write = c.tool(
+        "write_source",
+        json!({
+            "path": "notes/alpha.md",
+            "expected_revision": rev,
+            "content_base64": STANDARD.encode(b"overwrite attempt"),
+            "operation_id": "mcp-write-stale"
+        }),
+    );
+    assert_eq!(stale_write["isError"], true);
+    let stale_write_json: Value =
+        serde_json::from_str(stale_write["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stale_write_json["error"], "conflict");
+    assert_eq!(stale_write_json["conflict_id"], "mcp-write-stale");
+    assert_eq!(stale_write_json["current_revision"], new_rev);
+    assert_eq!(fs::read(v.join("notes/alpha.md")).unwrap(), direct_bytes);
+
+    // Outside selected folder (`dup/alpha.md`) is still forbidden.
+    let dup_src = c.tool_json("read_source", json!({"path": "dup/alpha.md"}));
+    let outside = c.tool(
+        "write_source",
+        json!({
+            "path": "dup/alpha.md",
+            "expected_revision": dup_src["revision"],
+            "content_base64": STANDARD.encode(b"nope"),
+            "operation_id": "mcp-write-outside"
+        }),
+    );
+    assert_eq!(outside["isError"], true);
+    let outside_json: Value =
+        serde_json::from_str(outside["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(outside_json["error"], "forbidden");
 }
