@@ -7,9 +7,7 @@ pub(super) use okilum_shell_kit::reader_window_chrome::{
     note_gutter, READER_HEADER_HEIGHT, READER_SIDE_PADDING,
 };
 
-pub(super) use okilum_shell_kit::reader_chrome::{
-    header_controls, preserve_reader_selection, reader_icon_button,
-};
+pub(super) use okilum_shell_kit::reader_chrome::{preserve_reader_selection, reader_icon_button};
 
 /// More (⋯): open actions and appearance. Themes are picked in Settings (#349).
 pub(super) fn reader_more_menu(

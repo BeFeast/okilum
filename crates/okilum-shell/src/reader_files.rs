@@ -787,6 +787,8 @@ impl Reader {
                 SharedString::from(preview.details.clone()),
             )
         });
+        #[cfg(not(any(target_os = "macos", all(test, unix))))]
+        let thumbnail_scroll = None;
         let typed = preview.virtual_log.is_some()
             || preview.audio.is_some()
             || preview.unavailable.is_some()
@@ -798,9 +800,8 @@ impl Reader {
             || code.is_some()
             || video.is_some()
             || drawing_scroll.is_some()
-            || pdf.is_some();
-        #[cfg(any(target_os = "macos", all(test, unix)))]
-        let typed = typed || thumbnail_scroll.is_some();
+            || pdf.is_some()
+            || thumbnail_scroll.is_some();
         let fallback = (!typed).then(|| FilePreviewFallback {
             image: preview.image,
             details: SharedString::from(preview.details.clone()),
@@ -856,7 +857,6 @@ impl Reader {
                 video,
                 drawing_scroll,
                 pdf,
-                #[cfg(any(target_os = "macos", all(test, unix)))]
                 thumbnail_scroll,
                 fallback,
             },

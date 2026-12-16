@@ -12,9 +12,9 @@ use okilum_core::SearchHit;
 use okilum_shell_kit::layout_search::{self, LayoutSearch};
 use okilum_shell_kit::quick_open::{
     assemble_items, eligible_paths, exact_note_fragment, filtered_entries, matching,
-    next_section_item, palette_footer, palette_key, palette_lines, render_all_projects_row,
-    render_note_row, result_folder, result_snippet, result_title, Line, LineState,
-    PaletteCommandContext, PINNED_SHOWN, PROJECTS_SHOWN, QUERY_LIMIT,
+    next_section_item, palette_footer, palette_key, palette_lines, render_note_row, result_folder,
+    result_snippet, result_title, Line, LineState, PaletteCommandContext, PINNED_SHOWN,
+    PROJECTS_SHOWN, QUERY_LIMIT,
 };
 pub(super) use okilum_shell_kit::quick_open::{
     drawing_title, result_location, PaletteItem, PaletteSection, Sections,
@@ -989,7 +989,7 @@ impl Reader {
             active_project,
             SharedString::from(self.window_mode_label()),
             reader_files::TERMINAL_LABEL,
-            |section, cx| section_jump_hint(section, cx),
+            section_jump_hint,
             move |ix| section_row(ix),
             file_row,
             move |ix, entry| {

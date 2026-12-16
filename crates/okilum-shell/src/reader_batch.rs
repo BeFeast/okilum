@@ -154,8 +154,10 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod issue2681_batch_moves_tests {
+mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
     #[gpui::test]
     fn issue2681_batch_moves_rename_recovery_and_locked_item_stop(cx: &mut TestAppContext) {
         cx.update(|cx| {
