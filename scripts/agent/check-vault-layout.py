@@ -25,6 +25,8 @@ ALLOW = {
     "quick_open.rs": {"Projects", "projects"},
     "reader_shortcuts.rs": {"Projects"},
     "reader_title_nav.rs": {"Projects"},
+    # reader-test-support fixture moved out of an inline #[cfg(test)] module (38cb76a8c).
+    "reader_title_nav/fixture.rs": {"_Assets/Templates"},
     "reader_window_view.rs": {"Projects"},
     "reader_workbench.rs": {"Areas"},
     "brain/maestro_ui.rs": {"projects"},
