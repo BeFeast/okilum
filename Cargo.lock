@@ -6972,6 +6972,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "similar",
+ "symphonia",
  "tar",
  "tempfile",
  "tree-sitter",

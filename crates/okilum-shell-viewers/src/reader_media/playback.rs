@@ -32,6 +32,9 @@ mod backend;
 #[cfg(windows)]
 #[path = "playback/windows.rs"]
 mod backend;
+#[cfg(any(target_os = "linux", windows))]
+#[path = "playback/mp4_audio.rs"]
+mod mp4_audio;
 
 actions!(reader_media, [ExitVideoFullscreen]);
 

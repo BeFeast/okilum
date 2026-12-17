@@ -4,7 +4,7 @@
 //! synchronized by a shared playback clock.
 use super::*;
 use async_channel::{Sender, TryRecvError, TrySendError};
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{OutputStream, OutputStreamBuilder, Sink, Source};
 use std::{
     fs::File,
     io::{self, Read},
@@ -280,13 +280,13 @@ impl AudioPipeline {
     ) -> Self {
         match container {
             VideoContainer::Mp4 => {
-                let Ok(mut decoder) = Decoder::try_from(file) else {
+                let Ok(mut audio) = super::mp4_audio::Mp4Audio::from_file(file) else {
                     return Self::NoAudioTrack;
                 };
-                if !from.is_zero() && decoder.try_seek(from).is_err() {
+                if !from.is_zero() && audio.seek(from).is_err() {
                     return Self::OutputUnavailable;
                 }
-                Self::open_with_source(decoder, None)
+                Self::open_with_source(audio, None)
             }
             VideoContainer::QuickTime | VideoContainer::Avi | VideoContainer::Matroska => {
                 Self::open_ffmpeg(file, container, paused, session_stopped, from)
@@ -1448,7 +1448,8 @@ Output #0, rawvideo, to 'pipe:1':
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../okilum-core/tests/fixtures/viewers/video-playback");
         let tone = File::open(dir.join("Tone.mp4")).unwrap();
-        let mut decoder = Decoder::try_from(tone).expect("Tone.mp4 should have playable AAC audio");
+        let mut decoder = super::super::mp4_audio::Mp4Audio::from_file(tone)
+            .expect("Tone.mp4 should have playable AAC audio");
         assert_eq!(decoder.sample_rate(), 48_000);
         let samples: Vec<f32> = decoder.by_ref().take(4800).collect();
         let peak = samples
@@ -1463,7 +1464,7 @@ Output #0, rawvideo, to 'pipe:1':
 
         let video_only = File::open(dir.join("Prism.mp4")).unwrap();
         assert!(
-            Decoder::try_from(video_only).is_err(),
+            super::super::mp4_audio::Mp4Audio::from_file(video_only).is_err(),
             "Prism.mp4 is video-only and must not report an audio track"
         );
     }

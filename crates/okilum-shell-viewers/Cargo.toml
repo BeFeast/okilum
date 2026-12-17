@@ -41,6 +41,8 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 resvg = "=0.45.1"
 rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "wav", "flac", "vorbis", "mp4", "symphonia-alac"] }
+# Direct use of the rodio 0.21.1 Symphonia stack for the MP4 audio track (#4002).
+symphonia = { version = "=0.5.5", default-features = false, features = ["isomp4", "aac"] }
 serde.workspace = true
 serde_json = "1"
 serde_yaml = "0.9"

@@ -1,8 +1,8 @@
 //! Media Foundation decodes inline video on Windows. Sources are opened as
 //! local byte streams and workers own all COM objects for their lifetime.
 use super::*;
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
-use std::{fs::File, os::windows::ffi::OsStrExt as _, ptr, sync::Mutex};
+use rodio::{OutputStream, OutputStreamBuilder, Sink};
+use std::{os::windows::ffi::OsStrExt as _, ptr, sync::Mutex};
 use windows::{
     core::{Interface as _, GUID, PCWSTR},
     Win32::{
@@ -424,11 +424,9 @@ impl AudioOutput {
         // Probe the default output device first so a missing endpoint fails
         // fast without enumerating fallback devices or opening the decoder.
         let (stream, output_error) = open_stream()?;
-        let mut decoder = Decoder::try_from(File::open(path)?)?;
+        let mut decoder = super::mp4_audio::Mp4Audio::open(path)?;
         if !from.is_zero() {
-            decoder
-                .try_seek(from)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            decoder.seek(from)?;
         }
         let sink = Sink::connect_new(stream.mixer());
         sink.pause();
