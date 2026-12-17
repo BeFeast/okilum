@@ -771,9 +771,9 @@ impl Reader {
                         Button::new("projects-vault-dashboard")
                             .ghost()
                             .icon(IconName::LayoutDashboard)
-                            .label(format!("Пульт {name}"))
+                            .label(format!("{name} Dashboard"))
                             .tooltip(reader_shortcuts::hint(
-                                "Open the vault's Пульт",
+                                "Open the vault dashboard",
                                 &OpenVaultDashboard,
                                 cx,
                             ))

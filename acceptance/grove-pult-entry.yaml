@@ -1,7 +1,7 @@
-# #3582: the vault's Пульт is one key (or the title-bar «Пульт») away from a
-# note, opens on start even after a session that ended in a note, names
+# #3582: the vault's dashboard is one key (or the title-bar «Dashboard») away
+# from a note, opens on start even after a session that ended in a note, names
 # projects by the rollup's title, lists idle projects and opens a project
-# that has no T3 entry.
+# that has no T3 entry. #3994: the title bar reads in English, «Dashboard».
 note: '# Workspace entry'
 open: null
 appearance: light
@@ -55,7 +55,12 @@ steps:
     click_word: Sonereli
     wait: 3
     text: Rehearse the chorus
+  - id: top-bar-english
+    wait: 1
+    region: [0, 0, 1366, 40]
+    text: Dashboard
+    text_absent: [Пульт, Pult, Myner]
   - id: pult-title-button
-    click: [324, 22]
+    click_word: {word: Dashboard, region: [0, 0, 1366, 40]}
     wait: 3
     text_order: [Lighthouse, Sonereli, Apertune]

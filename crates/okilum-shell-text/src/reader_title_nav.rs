@@ -185,7 +185,7 @@ pub trait TitleNavHost: Sized + 'static {
 }
 
 /// The title-bar button of the vault's Пульт (#3582).
-pub const VAULT_DASHBOARD_LABEL: &str = "Пульт";
+pub const VAULT_DASHBOARD_LABEL: &str = "Dashboard";
 
 pub fn render_title_nav<H: TitleNavHost>(host: &H, available: f32, cx: &mut Context<H>) -> Div {
     let compact = available < COMPACT_BELOW;
@@ -614,4 +614,13 @@ fn render_nav_menu<H: TitleNavHost>(host: &H, menu: Menu, cx: &mut Context<H>) -
         );
     }
     panel
+}
+
+#[cfg(test)]
+mod vault_dashboard_label_tests {
+    /// #3994: the title-bar button matches the English UI locale.
+    #[test]
+    fn title_dashboard_button_is_english() {
+        assert_eq!(super::VAULT_DASHBOARD_LABEL, "Dashboard");
+    }
 }

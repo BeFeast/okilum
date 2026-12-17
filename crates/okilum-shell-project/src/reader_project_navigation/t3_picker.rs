@@ -651,7 +651,7 @@ pub fn open_vault_dashboard<H: Host>(host: &mut H, window: &mut Window, cx: &mut
         return;
     }
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-        host.set_link_notice("The Пульт is part of Agents; turn on Agents in Settings.".into());
+        host.set_link_notice("The Dashboard is part of Agents; turn on Agents in Settings.".into());
         cx.notify();
         return;
     }
@@ -675,7 +675,7 @@ pub fn open_vault_dashboard<H: Host>(host: &mut H, window: &mut Window, cx: &mut
                     start_vault_dashboard(host, name, window, cx);
                 }
                 None => host.set_link_notice(
-                    "This vault has no Пульт: set \"start\": {\"dashboard\": true} in .okilum/vault.json."
+                    "This vault has no Dashboard: set \"start\": {\"dashboard\": true} in .okilum/vault.json."
                         .into(),
                 ),
             }

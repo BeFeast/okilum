@@ -232,7 +232,7 @@ fn catalog() -> Vec<Entry> {
         menu_entry::<ToggleLeftMode>("Now / Tree", View),
         entry::<FocusCurrentFolder>("Reveal in Tree", Navigation),
         entry::<ToggleProject>("Projects", Navigation),
-        entry::<OpenVaultDashboard>("Пульт (vault dashboard)", Navigation),
+        entry::<OpenVaultDashboard>("Open vault dashboard", Navigation),
         entry::<project_terminal::OpenTerminal>("Open terminal", Navigation),
         entry::<ToggleBacklinks>("On this page panel", View),
         entry::<MaximizeNote>("Maximize / restore note", View),

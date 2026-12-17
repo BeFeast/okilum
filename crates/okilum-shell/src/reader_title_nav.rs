@@ -375,7 +375,7 @@ impl TitleNavHost for Reader {
     }
 
     fn vault_dashboard_tooltip(&self, cx: &App) -> SharedString {
-        reader_shortcuts::hint("Open the vault's Пульт", &OpenVaultDashboard, cx)
+        reader_shortcuts::hint("Open the vault dashboard", &OpenVaultDashboard, cx)
     }
 
     fn open_vault_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {

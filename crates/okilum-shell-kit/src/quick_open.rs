@@ -159,12 +159,12 @@ pub struct PaletteCommandContext<'a> {
 }
 
 /// The Quick Open row of the vault's Пульт (#3582).
-pub const VAULT_DASHBOARD_LABEL: &str = "Пульт";
+pub const VAULT_DASHBOARD_LABEL: &str = "Dashboard";
 
 /// Words that find the Пульт row in Quick Open.
 fn vault_dashboard_matches(query: &str) -> bool {
     query.is_empty()
-        || ["пульт", "dashboard", "control plane"]
+        || ["dashboard", "пульт", "pult", "control plane"]
             .iter()
             .any(|word| word.contains(query))
 }
@@ -1517,5 +1517,21 @@ mod at_index_tests {
         for path in ["Area/@index.md", "Area/@INDEX.md", "Area/@Index.md"] {
             assert!(is_folder_note(path));
         }
+    }
+}
+
+#[cfg(test)]
+mod vault_dashboard_label_tests {
+    use super::*;
+
+    /// #3994: the row reads in the UI's English locale; the Russian and
+    /// transliterated names still find it.
+    #[test]
+    fn dashboard_row_is_english_and_still_found_by_pult() {
+        assert_eq!(VAULT_DASHBOARD_LABEL, "Dashboard");
+        for query in ["dash", "dashboard", "пульт", "пул", "pult", "control"] {
+            assert!(vault_dashboard_matches(query), "{query}");
+        }
+        assert!(!vault_dashboard_matches("terminal"));
     }
 }

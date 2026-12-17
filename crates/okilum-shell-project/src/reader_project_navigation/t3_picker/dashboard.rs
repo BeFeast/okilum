@@ -2122,7 +2122,9 @@ pub fn open_t3_dashboard_topic<H: Host>(
     cx: &mut Context<H>,
 ) {
     if !reader_features::enabled(reader_features::Feature::Agents, cx) {
-        host.set_link_notice("Topic links open in the Пульт; turn on Agents in Settings.".into());
+        host.set_link_notice(
+            "Topic links open in the Dashboard; turn on Agents in Settings.".into(),
+        );
         cx.notify();
         return;
     }
