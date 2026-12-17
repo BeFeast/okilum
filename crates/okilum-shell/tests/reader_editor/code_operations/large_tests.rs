@@ -1,7 +1,96 @@
-use super::tests::{click, open, open_file, settle, value, Fixture};
-use super::*;
 use ::core::prelude::v1::test;
-use gpui_component::input::{Redo, Undo};
+use gpui::*;
+use gpui_component::input::{EditorState, Redo, Undo};
+use okilum_core::code_operations as model;
+use okilum_shell::reader_editor_code_operations_fixture::{
+    self as harness, indent_unit, preview_excerpt, Action, CodeOpsReader, Launch, PREVIEW_BYTES,
+};
+use std::io::Write as _;
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    reader: CodeOpsReader,
+    input: Entity<EditorState>,
+    directory: tempfile::TempDir,
+}
+
+fn open<'a>(cx: &'a mut TestAppContext, source: &str) -> (Fixture, &'a mut VisualTestContext) {
+    open_file(cx, source, "note.md")
+}
+
+fn open_file<'a>(
+    cx: &'a mut TestAppContext,
+    source: &str,
+    relative: &str,
+) -> (Fixture, &'a mut VisualTestContext) {
+    // These tests cover the code toolbar that hotfix #3695 hides in the
+    // product; `hotfix3695_edit_mode_hides_code_chrome_by_default` pins
+    // the shipped default.
+    harness::set_edit_code_chrome_for_test(true);
+    cx.update(harness::test_init);
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(relative), source).unwrap();
+    let (reader, visual) = CodeOpsReader::open(
+        Launch {
+            vault: Some(root.clone()),
+            open_path: Some(root.join(relative)),
+            index_dir: Some(directory.path().join("index")),
+            session_directory: Some(directory.path().join("state")),
+            ..Launch::default()
+        },
+        cx,
+    );
+    visual.run_until_parked();
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    let input = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let start = source.find('{').unwrap();
+    input.update(visual, |state, cx| {
+        state.set_selected_range(start..start, cx)
+    });
+    settle(visual);
+    (
+        Fixture {
+            reader,
+            input,
+            directory,
+        },
+        visual,
+    )
+}
+
+fn value(f: &Fixture, cx: &App) -> String {
+    f.input.read(cx).value().to_string()
+}
+
+fn settle(visual: &mut VisualTestContext) {
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(101));
+    visual.run_until_parked();
+}
+
+fn measured_bounds(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Option<Bounds<Pixels>> {
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    visual.debug_bounds(selector)
+}
+
+fn click(visual: &mut VisualTestContext, selector: &'static str) {
+    settle(visual);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    visual.simulate_click(bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+}
 
 fn document(valid: bool) -> String {
     // Same scale as the tester's OpenAPI, with spaces and Unicode retained.
@@ -15,39 +104,30 @@ fn document(valid: bool) -> String {
 #[gpui::test]
 fn large2804_plain_file_open_retires_markdown_outline(cx: &mut TestAppContext) {
     let (f, visual) = open(cx, "# A real heading\n\n{note}\n");
-    f.reader.read_with(visual, |reader, _| {
-        assert!(reader
-            .visible_outline()
+    visual.update(|_, cx| {
+        assert!(f
+            .reader
+            .visible_outline_texts(cx)
             .iter()
-            .any(|h| h.text == "A real heading"));
+            .any(|h| h == "A real heading"));
     });
     let text = "# Literal plain-file data\n{value}\n";
     std::fs::write(f.directory.path().join("vault/data.txt"), text).unwrap();
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx);
-        reader.preview_file("data.txt", window, cx);
+    visual.update(|window, cx| {
+        f.reader.toggle_source(window, cx);
+        f.reader.preview_file("data.txt", window, cx);
     });
     visual.run_until_parked();
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| f.reader.toggle_source(window, cx));
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
-        assert_eq!(reader.selected_file(), "data.txt");
+    visual.update(|_, cx| {
+        assert_eq!(f.reader.selected_file(cx), "data.txt");
         assert_eq!(
-            reader
-                .pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .input
-                .read(cx)
-                .value()
-                .as_ref(),
+            f.reader.source_input(cx).unwrap().read(cx).value().as_ref(),
             text
         );
         assert!(
-            reader.visible_outline().is_empty(),
+            f.reader.visible_outline_texts(cx).is_empty(),
             "plain data must not be parsed as Markdown or inherit the old note's headings"
         );
     });
@@ -57,17 +137,17 @@ fn large2804_plain_file_open_retires_markdown_outline(cx: &mut TestAppContext) {
 fn large2804_plain_file_mutation_never_parses_markdown_outline(cx: &mut TestAppContext) {
     let original = "Plain data\n{value}\n";
     let (f, visual) = open_file(cx, original, "data.txt");
-    f.reader.read_with(visual, |reader, _| {
-        assert!(reader.visible_outline().is_empty())
+    visual.update(|_, cx| {
+        assert!(f.reader.visible_outline_texts(cx).is_empty());
     });
     f.input.update_in(visual, |input, window, cx| {
         input.replace_source_range(0..0, "# Still plain data\n", window, cx);
     });
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(value(&f, cx), format!("# Still plain data\n{original}"));
         assert!(
-            reader.visible_outline().is_empty(),
+            f.reader.visible_outline_texts(cx).is_empty(),
             "a plain-file mutation cannot launch the Markdown parser"
         );
     });
@@ -78,24 +158,23 @@ fn large2804_plain_json_format_growth_retires_small_read_preview(cx: &mut TestAp
     let source = format!("{{\"rows\":[{}0]}}", "0,".repeat(600_000));
     assert!(source.len() < 4 * 1024 * 1024);
     let (f, visual) = open_file(cx, &source, "growth.json");
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert!(
-            reader.code_view_input(cx).is_some(),
+            f.reader.code_view_input(cx).is_some(),
             "small read preview positive control"
         );
     });
     click(visual, "file-format");
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert!(value(&f, cx).len() > 4 * 1024 * 1024);
         assert!(
-            reader.code_view_input(cx).is_none(),
+            f.reader.code_view_input(cx).is_none(),
             "growing Format result must release the hidden small preview too"
         );
     });
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), source));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), source));
 }
 
 #[gpui::test]
@@ -110,25 +189,32 @@ fn large2804_multi_mb_json_file_edits_formats_and_reopens(cx: &mut TestAppContex
     // open_file enters Edit through the real Reader toggle and unwraps the
     // editing session: before the fix a 5 MiB JSON file stayed read-only.
     let (f, visual) = open_file(cx, &source, "large.JSON");
-    f.reader.read_with(visual, |reader, cx| {
-        assert!(reader.code_file_editable(cx));
+    visual.update(|_, cx| {
+        assert!(f.reader.code_file_editable(cx));
         assert_eq!(value(&f, cx), source);
     });
     file_validate(visual);
-    f.reader.read_with(visual, |reader, _| {
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert_eq!(state.status.as_ref().unwrap().3, "Valid strict JSON");
-        assert!(state.notice.is_none(), "one message, no size refusal");
+    visual.update(|_, cx| {
+        assert_eq!(
+            f.reader.operations_status_text(cx).as_deref(),
+            Some("Valid strict JSON")
+        );
+        assert!(
+            f.reader.operations_notice(cx).is_none(),
+            "one message, no size refusal"
+        );
     });
     // The button handler only pins a snapshot; formatting runs on the worker.
     let mut handler_elapsed = None;
-    f.reader.update_in(visual, |reader, window, cx| {
+    visual.update(|window, cx| {
         let started = Instant::now();
-        reader.code_operation(Action::Format, window, cx);
+        f.reader.code_operation(Action::Format, window, cx);
         handler_elapsed = Some(started.elapsed());
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert!(state.busy, "Format of a multi-MB file is in flight");
-        assert!(state.notice.is_none());
+        assert!(
+            f.reader.operations_busy(cx),
+            "Format of a multi-MB file is in flight"
+        );
+        assert!(f.reader.operations_notice(cx).is_none());
         assert_eq!(value(&f, cx), source, "nothing applied on the UI turn");
     });
     let handler_elapsed = handler_elapsed.expect("operation handler was dispatched");
@@ -142,33 +228,28 @@ fn large2804_multi_mb_json_file_edits_formats_and_reopens(cx: &mut TestAppContex
         .read_with(visual, |input, _| input.value().to_string());
     assert_ne!(formatted, source);
     assert!(formatted.len() > source.len());
-    f.reader.read_with(visual, |reader, cx| {
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert!(!state.busy);
+    visual.update(|_, cx| {
+        assert!(!f.reader.operations_busy(cx));
         assert!(
-            reader.code_view_input(cx).is_none(),
+            f.reader.code_view_input(cx).is_none(),
             "formatting large Source retires the hidden read preview"
         );
     });
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), source));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), source));
     click(visual, "file-format");
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), formatted));
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|_, cx| assert_eq!(value(&f, cx), formatted));
+    visual.update(|window, cx| f.reader.toggle_source(window, cx));
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
-        assert!(reader.pane.editing.is_none());
+    visual.update(|_, cx| {
+        assert!(!f.reader.editing_is_some(cx));
         assert!(
-            reader.code_file_editable(cx),
+            f.reader.code_file_editable(cx),
             "the saved, larger Format result stays editable"
         );
         assert!(
-            !reader.code_view_input(cx).unwrap().read(cx).is_editable(),
+            !f.reader.code_view_input(cx).unwrap().read(cx).is_editable(),
             "the viewer itself stays read-only"
         );
     });
@@ -176,35 +257,24 @@ fn large2804_multi_mb_json_file_edits_formats_and_reopens(cx: &mut TestAppContex
         std::fs::read_to_string(f.directory.path().join("vault/large.JSON")).unwrap(),
         formatted
     );
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| f.reader.toggle_source(window, cx));
     visual.run_until_parked();
     // Reopening creates a new EditorState; f.input is the detached first one.
-    f.reader.read_with(visual, |reader, cx| {
-        let editing = reader
-            .pane
-            .editing
-            .as_ref()
+    visual.update(|_, cx| {
+        let input = f
+            .reader
+            .source_input(cx)
             .expect("Edit reopens the saved result");
-        assert_eq!(editing.input.read(cx).value().as_ref(), formatted);
+        assert_eq!(input.read(cx).value().as_ref(), formatted);
     });
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(
-            reader
-                .pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .input
-                .read(cx)
-                .value()
-                .as_ref(),
+            f.reader.source_input(cx).unwrap().read(cx).value().as_ref(),
             source,
             "one Undo survives the round trip"
-        )
+        );
     });
 }
 
@@ -221,36 +291,27 @@ fn large2804_plain_json_below_cap_reopens_and_undoes_format(cx: &mut TestAppCont
         .input
         .read_with(visual, |input, _| input.value().to_string());
     assert_ne!(formatted, source);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| f.reader.toggle_source(window, cx));
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
-        assert!(reader.pane.editing.is_none());
-        assert!(reader.code_file_editable(cx), "below-cap re-entry positive");
-        assert!(!reader.code_view_input(cx).unwrap().read(cx).is_editable());
+    visual.update(|_, cx| {
+        assert!(!f.reader.editing_is_some(cx));
+        assert!(
+            f.reader.code_file_editable(cx),
+            "below-cap re-entry positive"
+        );
+        assert!(!f.reader.code_view_input(cx).unwrap().read(cx).is_editable());
     });
     assert_eq!(
         std::fs::read_to_string(f.directory.path().join("vault/reopen.JSON")).unwrap(),
         formatted
     );
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| f.reader.toggle_source(window, cx));
     visual.run_until_parked();
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(
-            reader
-                .pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .input
-                .read(cx)
-                .value()
-                .as_ref(),
+            f.reader.source_input(cx).unwrap().read(cx).value().as_ref(),
             source
         );
     });
@@ -265,18 +326,16 @@ fn large2804_worker_cancel_keeps_source_and_ui_responsive(cx: &mut TestAppContex
     // update separate from the handler's preparation budget; real paint and
     // Cancel are still checked below.
     let mut handler_elapsed = None;
-    f.reader.update_in(visual, |reader, window, cx| {
+    visual.update(|window, cx| {
         let handler_started = Instant::now();
-        reader.code_operation(Action::Format, window, cx);
+        f.reader.code_operation(Action::Format, window, cx);
         handler_elapsed = Some(handler_started.elapsed());
-        assert!(reader.pane.editing.as_ref().unwrap().operations.busy);
-        assert!(cx
-            .global::<JobGate>()
-            .0
-            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(f.reader.operations_busy(cx));
+        assert!(harness::job_gate_active(cx));
     });
     let handler_elapsed = handler_elapsed.expect("operation handler was dispatched");
-    diagnostic_error!(
+    let _ = writeln!(
+        std::io::stderr(),
         "LARGE2804_DISPATCH handler={:?} enclosing_update={:?}",
         handler_elapsed,
         started.elapsed()
@@ -324,20 +383,21 @@ fn large2804_worker_cancel_keeps_source_and_ui_responsive(cx: &mut TestAppContex
             cx,
         );
     });
-    f.reader.read_with(visual, |reader, _| {
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert_eq!(state.notice.as_deref(), Some("Cancelling…"));
-        assert!(state.running.as_ref().unwrap().control.cancelled());
+    visual.update(|_, cx| {
+        assert_eq!(
+            f.reader.operations_notice(cx).as_deref(),
+            Some("Cancelling…")
+        );
+        assert!(f.reader.operations_running_cancelled(cx));
     });
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert!(!state.busy && state.preview.is_none());
-        assert_eq!(state.notice.as_deref(), Some("Operation cancelled."));
-        assert!(!cx
-            .global::<JobGate>()
-            .0
-            .load(std::sync::atomic::Ordering::Acquire));
+    visual.update(|_, cx| {
+        assert!(!f.reader.operations_busy(cx) && f.reader.operations_preview(cx).is_none());
+        assert_eq!(
+            f.reader.operations_notice(cx).as_deref(),
+            Some("Operation cancelled.")
+        );
+        assert!(!harness::job_gate_active(cx));
         assert_eq!(value(&f, cx), original);
     });
     assert_eq!(
@@ -346,12 +406,10 @@ fn large2804_worker_cancel_keeps_source_and_ui_responsive(cx: &mut TestAppContex
     );
     // Positive control: cancellation retired a real formatter, not a refused job.
     click(visual, "source-code-format");
-    f.reader
-        .read_with(visual, |_, cx| assert_ne!(value(&f, cx), original));
+    visual.update(|_, cx| assert_ne!(value(&f, cx), original));
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), original));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), original));
 }
 
 #[gpui::test]
@@ -359,20 +417,15 @@ fn large2804_repair_preview_is_bounded_apply_and_format_are_single_undo(cx: &mut
     let original = document(false);
     let (f, visual) = open(cx, &original);
     click(visual, "source-code-repair");
-    f.reader.read_with(visual, |reader, cx| {
-        let preview = reader
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .operations
-            .preview
-            .as_ref()
+    visual.update(|_, cx| {
+        let preview = f
+            .reader
+            .operations_preview(cx)
             .expect("multi-MB repair available");
-        assert!(preview.target.text.len() > 3 * 1024 * 1024);
-        assert!(preview.proposed.len() > 3 * 1024 * 1024);
-        assert!(preview.before.read(cx).value().len() <= PREVIEW_BYTES);
-        assert!(preview.after.read(cx).value().len() <= PREVIEW_BYTES);
+        assert!(preview.target_text_len > 3 * 1024 * 1024);
+        assert!(preview.proposed_len > 3 * 1024 * 1024);
+        assert!(preview.before_len <= PREVIEW_BYTES);
+        assert!(preview.after_len <= PREVIEW_BYTES);
         assert!(preview.explanation.contains("first 64 KiB"));
         assert_eq!(preview.validation, "Valid strict JSON");
         assert_eq!(value(&f, cx), original);
@@ -382,11 +435,10 @@ fn large2804_repair_preview_is_bounded_apply_and_format_are_single_undo(cx: &mut
         original
     );
     click(visual, "source-code-repair-cancel");
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), original));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), original));
     click(visual, "source-code-repair");
     click(visual, "source-code-repair-apply");
-    f.reader.read_with(visual, |_, cx| {
+    visual.update(|_, cx| {
         let text = value(&f, cx);
         assert_eq!(text, original.replacen("{payload:", "{\"payload\":", 1));
         assert!(text.ends_with("}\n```\nAfter\n"));
@@ -394,26 +446,27 @@ fn large2804_repair_preview_is_bounded_apply_and_format_are_single_undo(cx: &mut
     });
     visual.dispatch_action(Undo);
     settle(visual);
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), original));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), original));
 }
 
 #[gpui::test]
 fn large2804_stale_completion_never_replaces_newer_large_source(cx: &mut TestAppContext) {
     let original = document(true);
     let (f, visual) = open(cx, &original);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Format, window, cx)
-    });
+    visual.update(|window, cx| f.reader.code_operation(Action::Format, window, cx));
     f.input.update_in(visual, |input, window, cx| {
         input.replace_source_range(0..6, "Newer!", window, cx);
     });
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(value(&f, cx), original.replacen("Before", "Newer!", 1));
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
-        assert!(!state.busy);
-        assert!(state.notice.as_deref().unwrap().contains("Source changed"));
+        assert!(!f.reader.operations_busy(cx));
+        assert!(f
+            .reader
+            .operations_notice(cx)
+            .as_deref()
+            .unwrap()
+            .contains("Source changed"));
     });
 }
 
@@ -427,13 +480,12 @@ fn large2804_resource_refusal_has_one_message_not_invalid(cx: &mut TestAppContex
     let (f, visual) = open(cx, &original);
     click(visual, "source-code-validate");
     click(visual, "source-code-format");
-    f.reader.read_with(visual, |reader, cx| {
-        let state = &reader.pane.editing.as_ref().unwrap().operations;
+    visual.update(|_, cx| {
         assert!(
-            state.status.is_none(),
+            f.reader.operations_status_text(cx).is_none(),
             "no separate validation refusal line"
         );
-        let message = state.notice.as_ref().unwrap();
+        let message = f.reader.operations_notice(cx).unwrap();
         assert!(message.contains("128 levels") && message.contains("bytes"));
         assert!(!message.to_lowercase().contains("invalid"));
         assert_eq!(value(&f, cx), original);
@@ -453,9 +505,7 @@ fn large2804_completion_retains_composition_started_after_request(cx: &mut TestA
     use gpui::EntityInputHandler;
     let original = "```json\n{\"a\":1}\n```\n";
     let (f, visual) = open(cx, original);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Format, window, cx)
-    });
+    visual.update(|window, cx| f.reader.code_operation(Action::Format, window, cx));
     f.input.update_in(visual, |input, window, cx| {
         input.replace_and_mark_text_in_range(None, "か", None, window, cx)
     });
@@ -463,9 +513,9 @@ fn large2804_completion_retains_composition_started_after_request(cx: &mut TestA
         .input
         .read_with(visual, |input, _| input.value().to_string());
     visual.run_until_parked();
-    f.reader.read_with(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(value(&f, cx), composing);
-        assert!(!reader.pane.editing.as_ref().unwrap().operations.busy);
+        assert!(!f.reader.operations_busy(cx));
     });
     f.input.update_in(visual, |input, window, cx| {
         assert!(input.marked_text_range(window, cx).is_some());
@@ -478,20 +528,16 @@ fn large2804_completion_retains_composition_started_after_request(cx: &mut TestA
 fn large2804_cancel_stays_visible_when_caret_leaves_requested_fence(cx: &mut TestAppContext) {
     let original = "Before\n```json\n{\"a\":1}\n```\nAfter\n";
     let (f, visual) = open(cx, original);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Format, window, cx)
-    });
+    visual.update(|window, cx| f.reader.code_operation(Action::Format, window, cx));
     f.input
         .update(visual, |input, cx| input.set_selected_range(0..0, cx));
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(visual
         .debug_bounds("source-code-operation-cancel")
         .is_some());
-    f.reader
-        .update(visual, |reader, cx| reader.cancel_code_operation(cx));
+    visual.update(|_, cx| f.reader.cancel_code_operation(cx));
     visual.run_until_parked();
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), original));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), original));
 }
 
 #[gpui::test]
@@ -502,10 +548,10 @@ fn large2804_rebound_reader_rejects_result_even_with_identical_native_stamp(
     let (f, visual) = open(cx, original);
     let before = f.input.read_with(visual, |input, _| input.source_stamp());
     std::fs::write(f.directory.path().join("vault/other.md"), original).unwrap();
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Format, window, cx);
-        reader.pane.current_rel = "other.md".into();
-        assert_eq!(reader.selected_file(), "other.md");
+    visual.update(|window, cx| {
+        f.reader.code_operation(Action::Format, window, cx);
+        f.reader.set_current_rel("other.md", cx);
+        assert_eq!(f.reader.selected_file(cx), "other.md");
     });
     assert_eq!(
         f.input.read_with(visual, |input, _| input.source_stamp()),
@@ -513,19 +559,15 @@ fn large2804_rebound_reader_rejects_result_even_with_identical_native_stamp(
         "positive control: a stamp-only completion guard would accept this result"
     );
     visual.run_until_parked();
-    f.reader.update(visual, |reader, cx| {
+    visual.update(|_, cx| {
         assert_eq!(value(&f, cx), original);
-        assert!(reader
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .operations
-            .notice
+        assert!(f
+            .reader
+            .operations_notice(cx)
             .as_deref()
             .unwrap()
             .contains("Source changed"));
-        reader.pane.current_rel = "note.md".into();
+        f.reader.set_current_rel("note.md", cx);
     });
     assert_eq!(
         std::fs::read_to_string(f.directory.path().join("vault/other.md")).unwrap(),
@@ -539,38 +581,26 @@ fn large2804_repair_apply_rejects_rebound_binding_with_same_source(cx: &mut Test
     let (f, visual) = open(cx, original);
     click(visual, "source-code-repair");
     std::fs::write(f.directory.path().join("vault/other.md"), original).unwrap();
-    f.reader.update_in(visual, |reader, window, cx| {
-        assert!(reader
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .operations
-            .preview
-            .is_some());
-        reader.pane.current_rel = "other.md".into();
-        assert_eq!(reader.selected_file(), "other.md");
-        reader.apply_code_repair(window, cx);
+    visual.update(|window, cx| {
+        assert!(f.reader.operations_preview(cx).is_some());
+        f.reader.set_current_rel("other.md", cx);
+        assert_eq!(f.reader.selected_file(cx), "other.md");
+        f.reader.apply_code_repair(window, cx);
         assert_eq!(value(&f, cx), original);
-        assert!(reader
-            .pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .operations
-            .notice
+        assert!(f
+            .reader
+            .operations_notice(cx)
             .as_deref()
             .unwrap()
             .contains("stale"));
-        reader.pane.current_rel = "note.md".into();
+        f.reader.set_current_rel("note.md", cx);
     });
 }
 
 // File-only selector migration: the same real Validate command now lives in
 // the split menu. Fenced-note selectors and all data/revision assertions stay.
 fn file_validate(visual: &mut VisualTestContext) {
-    let bounds = crate::reader_viewer_chrome::tests::measured_bounds(visual, "file-format-split")
-        .expect("file Format split mounted");
+    let bounds = measured_bounds(visual, "file-format-split").expect("file Format split mounted");
     visual.simulate_click(
         point(bounds.right() - px(10.), bounds.center().y),
         Modifiers::default(),
@@ -633,43 +663,23 @@ fn large2804_apply_and_undo_touch_only_changed_lines(cx: &mut TestAppContext) {
     f.input
         .update(visual, |input, _| input.enable_layout_diagnostics());
     rewrapped_lines(&f, visual);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Repair, window, cx)
-    });
+    visual.update(|window, cx| f.reader.code_operation(Action::Repair, window, cx));
     visual.run_until_parked();
-    f.reader.update_in(visual, |reader, window, cx| {
-        assert_eq!(
-            reader
-                .pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .operations
-                .preview
-                .as_ref()
-                .unwrap()
-                .edits
-                .len(),
-            3
-        );
-        reader.apply_code_repair(window, cx)
+    visual.update(|window, cx| {
+        assert_eq!(f.reader.operations_preview(cx).unwrap().edits_len, 3);
+        f.reader.apply_code_repair(window, cx);
     });
-    f.reader.read_with(visual, |_, cx| {
-        assert_eq!(value(&f, cx), pretty, "exact Repair result")
-    });
+    visual.update(|_, cx| assert_eq!(value(&f, cx), pretty, "exact Repair result"));
     let applied = rewrapped_lines(&f, visual);
     visual.dispatch_action(Undo);
-    f.reader.read_with(visual, |_, cx| {
-        assert_eq!(value(&f, cx), broken, "one Undo restores every byte")
-    });
+    visual.update(|_, cx| assert_eq!(value(&f, cx), broken, "one Undo restores every byte"));
     let undone = rewrapped_lines(&f, visual);
     assert!(
         applied <= 16 && undone <= 16,
         "Repair re-wrapped {applied} and Undo {undone} of {lines} lines"
     );
     visual.dispatch_action(Redo);
-    f.reader
-        .read_with(visual, |_, cx| assert_eq!(value(&f, cx), pretty));
+    visual.update(|_, cx| assert_eq!(value(&f, cx), pretty));
     visual.dispatch_action(Undo);
     settle(visual);
 
@@ -689,18 +699,12 @@ fn large2804_apply_and_undo_touch_only_changed_lines(cx: &mut TestAppContext) {
     settle(visual);
     rewrapped_lines(&f, visual);
     let source = value_of(&f, visual);
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.code_operation(Action::Format, window, cx)
-    });
+    visual.update(|window, cx| f.reader.code_operation(Action::Format, window, cx));
     visual.run_until_parked();
-    f.reader.read_with(visual, |_, cx| {
-        assert_eq!(value(&f, cx), pretty, "exact Format result")
-    });
+    visual.update(|_, cx| assert_eq!(value(&f, cx), pretty, "exact Format result"));
     let applied = rewrapped_lines(&f, visual);
     visual.dispatch_action(Undo);
-    f.reader.read_with(visual, |_, cx| {
-        assert_eq!(value(&f, cx), source, "one Undo restores every byte")
-    });
+    visual.update(|_, cx| assert_eq!(value(&f, cx), source, "one Undo restores every byte"));
     let undone = rewrapped_lines(&f, visual);
     assert!(
         applied <= 64 && undone <= 64,
@@ -729,7 +733,7 @@ fn value_of(f: &Fixture, visual: &mut VisualTestContext) -> String {
 /// the old full-source String copies. Rejected groups must remain atomic.
 #[gpui::test]
 fn large2804_grouped_edit_boundaries_do_not_copy_the_document(cx: &mut TestAppContext) {
-    use crate::reader_editor::work;
+    use crate::work;
 
     let rows = "row\r\n".repeat(180_000);
     // The shared file fixture places its initial caret at the first brace.
@@ -821,7 +825,7 @@ fn large2804_grouped_edit_boundaries_do_not_copy_the_document(cx: &mut TestAppCo
 /// The source/history strings are deliberately much smaller than that buffer.
 #[gpui::test]
 fn large2804_bulk_rows_do_not_allocate_a_contiguous_row_buffer(cx: &mut TestAppContext) {
-    use crate::reader_editor::work;
+    use crate::work;
 
     let original = format!("{{{}tail", "a\r\n".repeat(160_000));
     let replacement = format!("{{{}end🙂", "ב\n".repeat(180_000));

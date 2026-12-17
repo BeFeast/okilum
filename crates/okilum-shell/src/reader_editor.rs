@@ -3,6 +3,8 @@ mod block_entry;
 mod code_comforts;
 mod code_operations;
 pub(crate) use code_operations::file_chrome::FileChrome;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use code_operations::fixture as code_operations_fixture;
 pub(crate) use code_operations::{FormatCode, RepairCode, ValidateCode};
 pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
@@ -33,7 +35,7 @@ mod writing_modes;
 /// hints stay off until fenced-code editing keeps a constant height.
 pub(crate) const EDIT_CODE_CHROME: bool = false;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static EDIT_CODE_CHROME_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -42,14 +44,14 @@ thread_local! {
 /// toolbar turn it on for their own thread so its behaviour stays covered
 /// while the hotfix keeps it hidden in the product (#3695).
 pub(crate) fn edit_code_chrome() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     if EDIT_CODE_CHROME_IN_TEST.with(std::cell::Cell::get) {
         return true;
     }
     EDIT_CODE_CHROME
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn set_edit_code_chrome_for_test(on: bool) {
     EDIT_CODE_CHROME_IN_TEST.with(|cell| cell.set(on));
 }

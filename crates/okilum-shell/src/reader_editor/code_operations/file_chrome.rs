@@ -7,8 +7,6 @@ use crate::reader_viewer_chrome::{LiveSlot, ViewerAction, ViewerChrome, ViewerVi
 use gpui::Action as _;
 use gpui_component::{input::InputState, menu::PopupMenu};
 use okilum_shell_kit::code_operation_status::location;
-#[cfg(test)]
-use okilum_shell_kit::code_operation_status::status_text;
 use okilum_shell_viewers::file_chrome_ui as ui;
 use okilum_shell_viewers::reader_file_outline::JsonSnapshot;
 
@@ -20,9 +18,9 @@ pub(crate) struct FileChrome {
     read_state: Option<PresentationState>,
     json: bool,
     generation: u64,
-    parsing: bool,
+    pub(super) parsing: bool,
     control: model::Control,
-    task: Option<Task<()>>,
+    pub(super) task: Option<Task<()>>,
     pub(crate) current: Option<Arc<JsonSnapshot>>,
     pub(crate) last_valid: Option<Arc<JsonSnapshot>>,
     format: LiveSlot,
@@ -30,13 +28,13 @@ pub(crate) struct FileChrome {
     language: LiveSlot,
     bottom: Entity<Part>,
     sheet: Entity<Part>,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) scans: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) parses: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) installs: usize,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) worker_gate: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
@@ -61,15 +59,15 @@ struct Part {
     _subscriptions: [Subscription; 2],
 }
 
-#[cfg(test)]
-type DrawnStatus = (usize, String, Vec<&'static str>);
-#[cfg(test)]
-type PopupState = Option<(WeakEntity<PopupMenu>, Vec<(String, bool)>)>;
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(super) type DrawnStatus = (usize, String, Vec<&'static str>);
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(super) type PopupState = Option<(WeakEntity<PopupMenu>, Vec<(String, bool)>)>;
+#[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
-    static DRAWN_STATUS: std::cell::RefCell<std::collections::HashMap<EntityId, DrawnStatus>> = Default::default();
-    static FORMAT_POPUP: std::cell::RefCell<PopupState> = const { std::cell::RefCell::new(None) };
-    static DRAWN_FORMAT: std::cell::RefCell<std::collections::HashMap<EntityId, Option<String>>> = Default::default();
+    pub(super) static DRAWN_STATUS: std::cell::RefCell<std::collections::HashMap<EntityId, DrawnStatus>> = Default::default();
+    pub(super) static FORMAT_POPUP: std::cell::RefCell<PopupState> = const { std::cell::RefCell::new(None) };
+    pub(super) static DRAWN_FORMAT: std::cell::RefCell<std::collections::HashMap<EntityId, Option<String>>> = Default::default();
 }
 
 impl Part {
@@ -170,13 +168,13 @@ impl FileChrome {
             language,
             bottom: part(Kind::Bottom, cx),
             sheet: part(Kind::Sheet, cx),
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             scans: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             parses: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             installs: 0,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             worker_gate: None,
         }
     }
@@ -229,7 +227,7 @@ impl FileChrome {
             else {
                 return;
             };
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             let (scans, parses, gate) = match file.update(cx, |s, _| {
                 (s.scans.clone(), s.parses.clone(), s.worker_gate.take())
             }) {
@@ -239,7 +237,7 @@ impl FileChrome {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(all(feature = "reader-test-support", not(test)))]
                     {
                         scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if let Some(gate) = gate {
@@ -249,7 +247,7 @@ impl FileChrome {
                     if control.cancelled() {
                         return None;
                     }
-                    #[cfg(test)]
+                    #[cfg(all(feature = "reader-test-support", not(test)))]
                     parses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let text = source.text.rope().to_string();
                     let verdict = model::json_validation_controlled(&text, &control)?;
@@ -311,7 +309,7 @@ impl FileChrome {
                         drop((old, old_valid));
                     })
                     .detach();
-                #[cfg(test)]
+                #[cfg(all(feature = "reader-test-support", not(test)))]
                 {
                     state.installs += 1;
                 }
@@ -693,7 +691,7 @@ fn language_control(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement
 fn format_control(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
     let owner = state.reader.clone();
     let reason = disabled_reason(reader, cx);
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     DRAWN_FORMAT.with(|f| {
         f.borrow_mut()
             .insert(state.source.entity_id(), reason.clone());
@@ -703,11 +701,11 @@ fn format_control(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
     let owner_fallback = owner.clone();
     let owner_lang = owner.clone();
     let owner_op = owner;
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     let on_popup_built: Option<ui::PopupRecordCallback> = Some(Rc::new(|menu, items| {
         FORMAT_POPUP.with(|m| *m.borrow_mut() = Some((menu, items)));
     }));
-    #[cfg(not(test))]
+    #[cfg(not(all(feature = "reader-test-support", not(test))))]
     let on_popup_built: Option<ui::PopupRecordCallback> = None;
     ui::format_control(
         ui::FormatControlProps {
@@ -834,7 +832,7 @@ fn bottom(reader: &Reader, state: &FileChrome, cx: &App) -> AnyElement {
         },
         cx,
     );
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     DRAWN_STATUS.with(|all| {
         let mut all = all.borrow_mut();
         let previous = all.get(&state.source.entity_id()).map_or(0, |s| s.0);
@@ -897,9 +895,6 @@ fn sheet(reader: &Reader, window: &Window, cx: &App) -> AnyElement {
         cx,
     )
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(feature = "data-view-native-harness")]
 mod native;

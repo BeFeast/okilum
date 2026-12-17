@@ -17,6 +17,10 @@ OUT = ROOT / 'target/file-edit-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
 BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
         '--features', 'data-view-native-harness']
+# file_chrome tests run from the reader-test-support integration target (#3982).
+FILE_CHROME = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
+               '--test', 'reader_editor_file_chrome',
+               '--features', 'data-view-native-harness,reader-test-support']
 # brand moved into okilum-shell-kit (#3233): its icon control runs that crate's
 # own test binary.
 KIT = ['cargo', 'test', '--locked', '-p', 'okilum-shell-kit', '--lib']
@@ -25,13 +29,16 @@ KIT = ['cargo', 'test', '--locked', '-p', 'okilum-shell-kit', '--lib']
 PLATFORM = ['cargo', 'test', '--locked', '-p', 'okilum-shell-platform', '--lib']
 if '--release' in sys.argv:
     BASE.append('--release')
+    FILE_CHROME.append('--release')
     KIT.append('--release')
     PLATFORM.append('--release')
 if '--linux-sprint' in sys.argv:
     BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    FILE_CHROME[FILE_CHROME.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
     PLATFORM.extend(['--features', 'linux-sprint'])
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
+    FILE_CHROME.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k: v for k, v in os.environ.items() if k != 'OKILUM_FILE2811_CONTROL'}
 original = {}
 patch = []
@@ -138,10 +145,10 @@ fn file2811_control(name: &str) -> bool {
 pub mod brand;''', crate='okilum-shell-kit')
     edit('reader_toast.rs', '.filter(|notice| !self.file_conflict_in_status(notice))',
          '.filter(|notice| !self.file_conflict_in_status(notice) || crate::file2811_control("conflict-toast"))')
-    # The app's tests are in the lib crate since the shell split (#3241).
+    # Not cfg(test): integration test harnesses compile okilum-shell as a library.
     edit('lib.rs', 'mod diagnostic_io;', '''mod diagnostic_io;
 
-#[cfg(test)]
+#[allow(dead_code)]
 fn file2811_control(name: &str) -> bool {
     std::env::var("OKILUM_FILE2811_CONTROL").is_ok_and(|v|v==name)
 }''')
@@ -224,6 +231,11 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
         artifacts = [json.loads(s) for s in build.stdout.splitlines() if s.startswith('{')]
         binary = next(x['executable'] for x in artifacts if x.get('reason') == 'compiler-artifact'
                       and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+        chrome_build = run('compile-file-chrome-controls', FILE_CHROME + ['--no-run', '--message-format=json-render-diagnostics'])
+        assert chrome_build.returncode == 0, 'compiled file_chrome controls must compile before any negative can count'
+        file_chrome_binary = next(x['executable'] for x in (json.loads(s) for s in chrome_build.stdout.splitlines() if s.startswith('{'))
+                                  if x.get('reason') == 'compiler-artifact' and x.get('executable')
+                                  and x.get('profile', {}).get('test') and x['target']['name'] == 'reader_editor_file_chrome')
         kit_build = run('compile-kit-controls', KIT + ['--no-run', '--message-format=json-render-diagnostics'])
         assert kit_build.returncode == 0, 'compiled kit controls must compile before any negative can count'
         kit_binary = next(x['executable'] for x in (json.loads(s) for s in kit_build.stdout.splitlines() if s.startswith('{'))
@@ -236,10 +248,13 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
                                and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell_platform')
         positive(platform_binary, 'platform::shaped_line_cache::tests::edit2803_native_geometry_', expected=3)
         positive(kit_binary, 'brand::tests::every_local_functional_icon_is_embedded')
-        positive(binary, 'file2811_')
+        positive(binary, 'file2811_pending_read_restore_yields_to_a_new_view_choice')
+        positive(file_chrome_binary, 'file2811_')
         for control, test in CONTROLS:
             owner = (kit_binary if test.startswith('brand::') else
-                     platform_binary if test.startswith('edit2803_') else binary)
+                     platform_binary if test.startswith('edit2803_') else
+                     binary if test == 'file2811_pending_read_restore_yields_to_a_new_view_choice' else
+                     file_chrome_binary)
             result = run('negative-' + control, [owner, test, '--nocapture', '--test-threads=1'], control)
             assert result.returncode != 0 and 'running 1 test' in result.stdout, (control, 'did not execute exactly one failing control')
             assert 'test result: FAILED' in result.stdout and 'panicked at' in result.stdout and test in result.stdout, control
@@ -259,6 +274,8 @@ assert all(p.read_bytes() == data for p, data in original.items())
 if '--check-mutations' not in sys.argv:
     restored = run('restored-production', BASE + ['file2811_', '--', '--nocapture', '--test-threads=1'])
     assert restored.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored.stdout)
+    restored_chrome = run('restored-file-chrome', FILE_CHROME + ['file2811_', '--', '--nocapture', '--test-threads=1'])
+    assert restored_chrome.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed', restored_chrome.stdout)
     restored_geometry = run('restored-native-geometry', PLATFORM + [
         'platform::shaped_line_cache::tests::edit2803_native_geometry_', '--', '--nocapture', '--test-threads=1'])
     assert restored_geometry.returncode == 0 and re.search(

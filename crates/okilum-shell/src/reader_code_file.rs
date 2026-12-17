@@ -1,6 +1,6 @@
 //! Reader glue, native harnesses, and Reader-integration tests for code files (#998, #3238).
 use super::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 use gpui_component::input::EditorState;
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -156,7 +156,7 @@ impl Reader {
 
 impl Reader {
     /// Native regression tests inspect the loaded read-only editor directly.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) fn code_view_input(&self, cx: &App) -> Option<Entity<EditorState>> {
         self.pane
             .file_preview

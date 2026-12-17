@@ -1,29 +1,127 @@
-use super::*;
 use ::core::prelude::v1::test;
-use gpui_component::{input::Undo, WindowExt as _};
-use std::sync::atomic::Ordering;
+use gpui::*;
+use gpui_component::input::{EditorState, Undo};
+use gpui_component::menu::PopupMenu;
+use gpui_component::WindowExt as _;
+use okilum_core::code_operations as model;
+use okilum_shell::reader_editor_code_operations_fixture::{
+    self as harness, status_text, Action, CachedPanels, CodeOpsReader, FileChromeHandle, Launch,
+    AUTOSAVE_PAUSE, FORMAT_CODE_KEY, REPAIR_CODE_KEY, VALIDATE_CODE_KEY,
+};
+use okilum_shell_kit::{brand, reader_ui_state};
+use okilum_shell_viewers::reader_code_file::View;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 type Open<'a> = (
-    Entity<Reader>,
-    Entity<FileChrome>,
+    CodeOpsReader,
+    FileChromeHandle,
     Entity<EditorState>,
     &'a mut VisualTestContext,
     tempfile::TempDir,
 );
 
+fn fixture_with_files<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    files: &[(&str, &str)],
+) -> (CodeOpsReader, &'a mut VisualTestContext, tempfile::TempDir) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir_all(root.join("Folder/A long parent folder name")).unwrap();
+    for (file_name, value) in [
+        ("data.json", "{\"a\":1,\"a\":2e2}\r\n"),
+        ("data.csv", "name,value\r\none,1\r\n"),
+        ("source.rs", "fn main() {}\n"),
+        ("text.txt", "hello שלום\r\n"),
+        ("Folder/text.txt", "nested text\n"),
+        ("Folder/A long parent folder name/file.txt", "nested text\n"),
+        ("gateway.log", "2026-11-10T12:00:00Z INFO ready\n"),
+        (
+            "columns.log",
+            "{\"ts\":\"2026-11-10T12:00:00Z\",\"level\":\"warn\",\"msg\":\"ready\",\"status\":502}\n",
+        ),
+        ("note.md", "# Note\n\nBody\n"),
+        (
+            "view.okilog",
+            r#"{"version":1,"name":"Header geometry","vault_root":true,"glob":"columns.log"}"#,
+        ),
+        (
+            "Folder/A very long attachment name that must keep a usable title.txt",
+            "text\n",
+        ),
+        ("scene.canvas", "{\"nodes\":[],\"edges\":[]}"),
+        (
+            "drawing.excalidraw",
+            r##"{"type":"excalidraw","version":2,"elements":[{"id":"tall","type":"rectangle","x":0,"y":0,"width":600,"height":4000,"strokeColor":"#000000","backgroundColor":"#0969e8","fillStyle":"solid","seed":42,"roughness":0}],"appState":{},"files":{}}"##,
+        ),
+    ] {
+        std::fs::write(root.join(file_name), value).unwrap();
+    }
+    for (file_name, text) in files {
+        std::fs::write(root.join(file_name), text).unwrap();
+    }
+    std::fs::write(
+        root.join("image.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"4000\"><rect width=\"600\" height=\"4000\" fill=\"blue\"/></svg>",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .save(root.join("image.png"))
+        .unwrap();
+    std::fs::write(
+        root.join("document.pdf"),
+        okilum_shell_platform::pdf_engine::fixture::pdf(&[(200., 4000., [1., 1., 1.])]),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_ui_state(&temp.path().join("state"), cx);
+    });
+    let (reader, visual) = CodeOpsReader::open(
+        Launch {
+            vault: Some(root),
+            note: Some(name.into()),
+            index_dir: Some(temp.path().join("index")),
+            session_directory: Some(temp.path().join("session")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+        cx,
+    );
+    visual.simulate_resize(size(px(1100.), px(800.)));
+    visual.run_until_parked();
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), name));
+    (reader, visual, temp)
+}
+
+fn measured_bounds(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Option<Bounds<Pixels>> {
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    visual.debug_bounds(selector)
+}
+
 fn open<'a>(cx: &'a mut TestAppContext, name: &str, source: &str) -> Open<'a> {
     cx.executor().allow_parking();
-    let (reader, visual, temp) =
-        crate::reader_viewer_chrome::tests::fixture_with_files(cx, name, &[(name, source)]);
+    let (reader, visual, temp) = fixture_with_files(cx, name, &[(name, source)]);
     visual.simulate_resize(size(px(1440.), px(900.)));
-    reader.update_in(visual, |r, w, cx| {
+    visual.update(|w, cx| {
         w.activate_window();
-        r.toggle_source(w, cx);
+        reader.toggle_source(w, cx);
     });
     tick(visual, 130);
-    let (file, input) = reader.read_with(visual, |r, _| {
-        let e = r.pane.editing.as_ref().expect("real file Edit entry");
-        (e.file_chrome.clone().unwrap(), e.input.clone())
+    let (file, input) = visual.update(|_, cx| {
+        (
+            reader.file_chrome(cx).expect("real file Edit entry"),
+            reader.source_input(cx).expect("real file Edit entry"),
+        )
     });
     frame(visual);
     measured(visual, "file-edit-status-line");
@@ -40,8 +138,7 @@ fn tick(visual: &mut VisualTestContext, ms: u64) {
     frame(visual);
 }
 fn measured(visual: &mut VisualTestContext, name: &'static str) -> Bounds<Pixels> {
-    crate::reader_viewer_chrome::tests::measured_bounds(visual, name)
-        .unwrap_or_else(|| panic!("required mounted control: {name}"))
+    measured_bounds(visual, name).unwrap_or_else(|| panic!("required mounted control: {name}"))
 }
 fn click(visual: &mut VisualTestContext, name: &'static str) {
     let at = measured(visual, name).center();
@@ -49,57 +146,21 @@ fn click(visual: &mut VisualTestContext, name: &'static str) {
     frame(visual);
 }
 fn drawn(input: &Entity<EditorState>) -> (usize, String, Vec<&'static str>) {
-    DRAWN_STATUS.with(|all| {
-        all.borrow()
-            .get(&input.entity_id())
-            .cloned()
-            .expect("real bottom line rendered")
-    })
+    harness::drawn_status(input.entity_id()).expect("real bottom line rendered")
 }
 fn text(input: &Entity<EditorState>, visual: &VisualTestContext) -> String {
     input.read_with(visual, |s, _| s.value().to_string())
 }
 
-// Initial inventory can be followed by a watcher batch and another Workbench
-// publication. `workbench_ready.is_some()` can still name the previous batch.
-fn startup_publication(reader: &Reader) -> Option<(u64, u64, u64)> {
-    let current_rules = reader
-        .tree_rules_source
-        .as_ref()
-        .is_some_and(|(vault, epoch)| {
-            vault.ptr_eq(&Arc::downgrade(&reader.vault))
-                && *epoch == reader.source_publication_epoch
-        });
-    let ready = !reader.loading.as_ref().is_some_and(|load| load.active)
-        && !reader.incremental_initializing
-        && !reader.incremental_active
-        && reader.incremental_state.is_some()
-        && reader.deferred_vault_changes.is_empty()
-        && reader.watcher.is_some()
-        && !reader.watcher_poll_active
-        && reader
-            .workbench_ready
-            .as_ref()
-            .is_some_and(|ready| Arc::ptr_eq(ready, &reader.workbench))
-        && !reader.tree_rules_running
-        && current_rules
-        && Arc::ptr_eq(&reader.pane.prepared_links, &reader.pane.link_presentations);
-    ready.then_some((
-        reader.source_publication_epoch,
-        reader.workbench_pending,
-        reader.pane.link_preparation_generation,
-    ))
-}
-
-fn settle_startup(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> (u64, u64, u64) {
+fn settle_startup(reader: &CodeOpsReader, visual: &mut VisualTestContext) -> (u64, u64, u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut stable = None;
     loop {
         // Keep the real watcher and its ordinary debounce/publication path.
         // The debounce uses wall time, while Workbench uses the test clock.
-        reader.update_in(visual, |r, w, cx| r.poll_vault(w, cx));
+        visual.update(|w, cx| reader.poll_vault(w, cx));
         tick(visual, 50);
-        let current = reader.read_with(visual, |r, _| startup_publication(r));
+        let current = visual.update(|_, cx| reader.startup_publication(cx));
         if let Some(current) = current {
             let (previous, since) = stable.get_or_insert((current, std::time::Instant::now()));
             if *previous != current {
@@ -107,7 +168,8 @@ fn settle_startup(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> (u
                 *since = std::time::Instant::now();
             }
             if since.elapsed() >= okilum_core::watch::QUIET_WINDOW {
-                diagnostic_error!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "FILE2811_STARTUP_SETTLED epoch={} workbench={} links={} current_rules=true current_links=true watcher=true incremental_idle=true",
                     current.0, current.1, current.2
                 );
@@ -128,32 +190,28 @@ fn settle_startup(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> (u
 fn file2811_note_host_has_a_positive_control_and_file_keeps_one_header(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     // The note host's code toolbar is hidden in the product by hotfix #3695.
-    crate::reader_editor::set_edit_code_chrome_for_test(true);
+    harness::set_edit_code_chrome_for_test(true);
     let note = "```json\n{\"needle\":1}\n```\n";
-    let (reader, visual, _temp) =
-        crate::reader_viewer_chrome::tests::fixture_with_files(cx, "note.md", &[("note.md", note)]);
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
-    reader
-        .read_with(visual, |r, _| r.source_input().unwrap())
+    let (reader, visual, _temp) = fixture_with_files(cx, "note.md", &[("note.md", note)]);
+    visual.update(|w, cx| reader.toggle_source(w, cx));
+    visual
+        .update(|_, cx| reader.source_input(cx).unwrap())
         .update(visual, |i, cx| i.set_selected_range(12..12, cx));
     tick(visual, 150);
     measured(visual, "source-code-format");
     measured(visual, "source-code-validate");
     measured(visual, "source-code-repair");
     measured(visual, "note-find");
-    reader.update_in(visual, |r, w, cx| {
-        r.open_source_find(cx);
-        let _ = w;
-    });
+    visual.update(|_, cx| reader.open_source_find(cx));
     tick(visual, 70);
     measured(visual, "search-panel");
-    reader.update_in(visual, |r, w, cx| {
-        r.toggle_source(w, cx);
-        r.preview_file("data.json", w, cx);
+    visual.update(|w, cx| {
+        reader.toggle_source(w, cx);
+        reader.preview_file("data.json", w, cx);
     });
     tick(visual, 150);
     let header = measured(visual, "document-header-viewport");
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+    visual.update(|w, cx| reader.toggle_source(w, cx));
     tick(visual, 130);
     assert_eq!(measured(visual, "document-header-viewport"), header);
     measured(visual, "file-format");
@@ -172,12 +230,12 @@ fn file2811_note_host_has_a_positive_control_and_file_keeps_one_header(cx: &mut 
         "search-panel",
     ] {
         assert!(
-            crate::reader_viewer_chrome::tests::measured_bounds(visual, old).is_none(),
+            measured_bounds(visual, old).is_none(),
             "file never mounts legacy {old}"
         );
     }
-    reader.read_with(visual, |r, cx| {
-        let chrome = r.viewer_chrome(cx);
+    visual.update(|_, cx| {
+        let chrome = reader.viewer_chrome(cx);
         assert!(chrome
             .views
             .iter()
@@ -216,11 +274,11 @@ fn file2811_live_json_badge_and_bottom_follow_one_revision_without_refresh(
 ) {
     let (_reader, file, input, visual, _temp) = open(cx, "test1.json", "{\"a\":1}");
     assert_eq!(drawn(&input).1, "Valid JSON.");
-    let before = file.read_with(visual, |s, _| (s.installs, s.scans.load(Ordering::SeqCst)));
+    let before = visual.update(|_, cx| (file.installs(cx), file.scans(cx)));
     input.update_in(visual, |i, w, cx| i.replace_source_range(6..6, ",", w, cx));
     tick(visual, 119);
     assert_eq!(
-        file.read_with(visual, |s, _| s.installs),
+        visual.update(|_, cx| file.installs(cx)),
         before.0,
         "120 ms debounce is real"
     );
@@ -232,20 +290,14 @@ fn file2811_live_json_badge_and_bottom_follow_one_revision_without_refresh(
         visual.debug_bounds("file-json-warning").is_some(),
         "live warning actually mounted without refresh"
     );
-    file.read_with(visual, |s, cx| {
-        assert_eq!(s.installs, before.0 + 1);
+    visual.update(|_, cx| {
+        assert_eq!(file.installs(cx), before.0 + 1);
         assert_eq!(
-            s.current.as_ref().unwrap().source.stamp,
+            file.current(cx).unwrap().source.stamp,
             input.read(cx).source_stamp()
         );
         assert_eq!(
-            s.last_valid
-                .as_ref()
-                .unwrap()
-                .source
-                .text
-                .rope()
-                .to_string(),
+            file.last_valid(cx).unwrap().source.text.rope().to_string(),
             "{\"a\":1}"
         );
     });
@@ -259,111 +311,73 @@ fn file2811_live_json_badge_and_bottom_follow_one_revision_without_refresh(
 #[gpui::test]
 fn file2811_live_json_coalesces_keys_and_cancels_an_inflight_revision(cx: &mut TestAppContext) {
     let (_reader, file, input, visual, _temp) = open(cx, "test1.json", "{\"value\":\"\"}");
-    let before = file.read_with(visual, |s, _| {
-        (
-            s.scans.load(Ordering::SeqCst),
-            s.parses.load(Ordering::SeqCst),
-            s.installs,
-        )
-    });
+    let before = visual.update(|_, cx| (file.scans(cx), file.parses(cx), file.installs(cx)));
     for _ in 0..8 {
         input.update_in(visual, |i, w, cx| {
             i.replace_source_range(10..10, "n", w, cx)
         });
         tick(visual, 5);
     }
-    assert_eq!(
-        file.read_with(visual, |s, _| s.scans.load(Ordering::SeqCst)),
-        before.0
-    );
+    assert_eq!(visual.update(|_, cx| file.scans(cx)), before.0);
     tick(visual, 121);
-    assert_eq!(
-        file.read_with(visual, |s, _| s.parses.load(Ordering::SeqCst)),
-        before.1 + 1
-    );
+    assert_eq!(visual.update(|_, cx| file.parses(cx)), before.1 + 1);
     let (send, receive) = futures::channel::oneshot::channel();
-    file.update(visual, |s, _| s.worker_gate = Some(receive));
+    visual.update(|_, cx| file.set_worker_gate(receive, cx));
     input.update_in(visual, |i, w, cx| i.replace_source_range(0..1, "[", w, cx));
     tick(visual, 121);
     assert!(
-        file.read_with(visual, |s, _| s.parsing),
+        visual.update(|_, cx| file.parsing(cx)),
         "old worker is genuinely in flight"
     );
     input.update_in(visual, |i, w, cx| i.replace_source_range(0..1, "{", w, cx));
     send.send(()).unwrap();
     frame(visual);
     tick(visual, 121);
-    file.read_with(visual, |s, cx| {
+    visual.update(|_, cx| {
         assert_eq!(
-            s.parses.load(Ordering::SeqCst),
+            file.parses(cx),
             before.1 + 2,
             "cancelled worker never invokes the strict parser"
         );
         assert_eq!(
-            s.installs,
+            file.installs(cx),
             before.2 + 2,
             "only coalesced and current revisions install"
         );
         assert_eq!(
-            s.current.as_ref().unwrap().source.stamp,
+            file.current(cx).unwrap().source.stamp,
             input.read(cx).source_stamp()
         );
-        assert!(matches!(s.current.as_ref().unwrap().verdict, Ok(Ok(()))));
+        assert!(matches!(file.current(cx).unwrap().verdict, Ok(Ok(()))));
     });
 }
 
 #[gpui::test]
 fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut TestAppContext) {
-    struct Observer {
-        _subscriptions: Vec<Subscription>,
-    }
-    let _cached = crate::reader_side_panel::tests::CachedPanels::on();
+    let _cached = CachedPanels::on();
     let (reader, file, input, visual, temp) = open(
         cx,
         "test1.json",
         r#"{"a":"needle","b":"needle","c":"needle"}"#,
     );
-    reader.update_in(visual, |r, w, cx| r.open_find(w, cx));
+    visual.update(|w, cx| reader.open_find(w, cx));
     visual.simulate_keystrokes("home");
     let startup = settle_startup(&reader, visual);
-    reader.read_with(visual, |r, _| {
-        let editing = r.pane.editing.as_ref().unwrap();
-        assert!(editing.autosave_schedule.deadline.is_none());
-        assert!(editing.autosaving.is_none());
-        assert!(!editing.store.has_pending_revision());
+    visual.update(|_, cx| {
+        assert!(reader.editing_autosave_idle(cx));
     });
     let counts = Rc::new(std::cell::Cell::new([0; 2]));
-    let panels = reader.read_with(visual, |r, _| r.side_panels.clone());
-    let _watch = visual.update(|_, cx| {
-        cx.new(|cx: &mut Context<Observer>| Observer {
-            _subscriptions: panels
-                .into_iter()
-                .enumerate()
-                .map(|(n, p)| {
-                    let counts = counts.clone();
-                    cx.observe(&p.unwrap(), move |_, _, _| {
-                        let mut c = counts.get();
-                        c[n] += 1;
-                        counts.set(c);
-                    })
-                })
-                .collect(),
-        })
-    });
-    let initial = crate::reader_viewer_chrome::header_renders(reader.entity_id());
+    let _watch = visual.update(|_, cx| reader.observe_side_panels(counts.clone(), cx));
+    let initial = harness::header_renders(reader.entity_id());
     assert!(initial > 0, "positive control: real cached header rendered");
     for c in "needle".chars() {
         visual.simulate_input(&c.to_string());
         frame(visual);
-        assert_eq!(
-            crate::reader_viewer_chrome::header_renders(reader.entity_id()),
-            initial
-        );
+        assert_eq!(harness::header_renders(reader.entity_id()), initial);
         assert_eq!(counts.get(), [0, 0]);
     }
     tick(visual, 70);
-    let target = file.read_with(visual, |s, _| s.find.clone());
-    assert_eq!(target.read_with(visual, |s, cx| s.count(cx)), (0, 3));
+    assert_eq!(visual.update(|_, cx| file.find_count(cx)), (0, 3));
     visual.simulate_keystrokes("enter");
     tick(visual, 70);
     let second =
@@ -374,7 +388,7 @@ fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut
     );
     visual.simulate_keystrokes("shift-enter");
     tick(visual, 70);
-    assert_eq!(target.read_with(visual, |s, cx| s.count(cx)), (0, 3));
+    assert_eq!(visual.update(|_, cx| file.find_count(cx)), (0, 3));
     assert!(input.read_with(visual, |s, _| s.search_session().external_presentation));
     assert!(visual.debug_bounds("search-panel").is_none());
     // Source mutation uses the same worker adapter; no matcher is rebuilt on a key.
@@ -391,9 +405,9 @@ fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut
         );
         assert!(input.focus_handle(cx).is_focused(w));
     });
-    let initial = crate::reader_viewer_chrome::header_renders(reader.entity_id());
+    let initial = harness::header_renders(reader.entity_id());
     let typing_started = visual.update(|_, cx| cx.background_executor().now());
-    let saves = reader.read_with(visual, |r, _| r.pane.editing.as_ref().unwrap().saves);
+    let saves = visual.update(|_, cx| reader.editing_saves(cx));
     let disk_path = temp.path().join("vault/test1.json");
     let disk_before = std::fs::read(&disk_path).unwrap();
     counts.set([0, 0]);
@@ -402,7 +416,7 @@ fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut
         frame(visual);
         tick(visual, 121);
         assert_eq!(
-            crate::reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             initial,
             "typing and live parse render zero cached slots"
         );
@@ -412,16 +426,15 @@ fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut
             "typing and live parse notify zero panels"
         );
         let elapsed = visual.update(|_, cx| cx.background_executor().now()) - typing_started;
-        assert!(elapsed < crate::reader_editor::AUTOSAVE_PAUSE);
-        reader.read_with(visual, |r, _| {
-            assert_eq!(startup_publication(r), Some(startup));
-            let editing = r.pane.editing.as_ref().unwrap();
-            assert_eq!(editing.saves, saves);
-            assert!(editing.autosaving.is_none());
+        assert!(elapsed < AUTOSAVE_PAUSE);
+        visual.update(|_, cx| {
+            assert_eq!(reader.startup_publication(cx), Some(startup));
+            assert_eq!(reader.editing_saves(cx), saves);
+            assert!(!reader.editing_autosaving(cx));
         });
         assert_eq!(std::fs::read(&disk_path).unwrap(), disk_before);
     }
-    reader.update(visual, |_, cx| cx.notify());
+    visual.update(|_, cx| reader.notify(cx));
     frame(visual);
     assert_eq!(
         counts.get(),
@@ -431,15 +444,14 @@ fn file2811_header_find_and_typing_do_not_render_slots_or_notify_panels(cx: &mut
 }
 
 fn open_menu(visual: &mut VisualTestContext) -> (Entity<PopupMenu>, Vec<(String, bool)>) {
-    FORMAT_POPUP.with(|m| *m.borrow_mut() = None);
+    harness::clear_format_popup();
     let b = measured(visual, "file-format-split");
     visual.simulate_click(
         point(b.right() - px(10.), b.center().y),
         Modifiers::default(),
     );
     frame(visual);
-    let (popup, items) =
-        FORMAT_POPUP.with(|m| m.borrow().clone().expect("caret built its real menu"));
+    let (popup, items) = harness::format_popup().expect("caret built its real menu");
     let popup = popup.upgrade().expect("popup remains mounted");
     assert!(
         visual.update(|w, cx| popup.focus_handle(cx).is_focused(w)),
@@ -463,27 +475,25 @@ fn file2811_format_menu_has_live_commands_language_and_busy_explanations(cx: &mu
     );
     visual.simulate_keystrokes("down down enter");
     frame(visual);
-    reader.read_with(visual, |r, _| {
+    visual.update(|_, cx| {
         assert_eq!(
-            r.pane.editing.as_ref().unwrap().operations.last_action,
+            reader.operations_last_action(cx),
             Some(Action::Validate),
             "menu actually dispatches Validate"
-        )
+        );
     });
     assert!(!visual.update(|w, cx| popup.focus_handle(cx).is_focused(w)));
     let (send, receive) = futures::channel::oneshot::channel();
-    reader.update_in(visual, |r, w, cx| {
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(receive);
-        r.code_operation(Action::Format, w, cx);
+    visual.update(|w, cx| {
+        reader.set_operations_worker_gate(receive, cx);
+        reader.code_operation(Action::Format, w, cx);
     });
     frame(visual);
-    assert!(DRAWN_FORMAT.with(|d| d
-        .borrow()
-        .get(&input.entity_id())
+    assert!(harness::drawn_format(input.entity_id())
         .unwrap()
         .as_ref()
         .unwrap()
-        .contains("Formatting")));
+        .contains("Formatting"));
     let (_, items) = open_menu(visual);
     for (label, disabled) in items.iter().take(3) {
         assert!(*disabled);
@@ -492,7 +502,7 @@ fn file2811_format_menu_has_live_commands_language_and_busy_explanations(cx: &mu
     visual.simulate_keystrokes("escape");
     send.send(()).unwrap();
     frame(visual);
-    assert!(DRAWN_FORMAT.with(|d| d.borrow().get(&input.entity_id()).unwrap().is_none()));
+    assert!(harness::drawn_format(input.entity_id()).unwrap().is_none());
 }
 
 #[gpui::test]
@@ -504,7 +514,7 @@ fn file2811_repair_sheet_keeps_top_cancel_bytes_apply_and_undo(cx: &mut TestAppC
     let invalid = drawn(&input);
     assert!(invalid.1.starts_with("Not valid JSON. Line 1, column"));
     let original_stamp = input.read_with(visual, |s, _| s.source_stamp());
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Repair, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
     frame(visual);
     measured(visual, "file-repair-sheet");
     assert_eq!(
@@ -526,7 +536,7 @@ fn file2811_repair_sheet_keeps_top_cancel_bytes_apply_and_undo(cx: &mut TestAppC
         "Cancel restores the live invalid JSON bottom line"
     );
     assert_eq!(drawn(&input).2, invalid.2);
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Repair, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
     frame(visual);
     click(visual, "file-repair-apply");
     assert_eq!(text(&input, visual), "{ \"a\": 1 }");
@@ -547,10 +557,10 @@ fn file2811_repair_sheet_keeps_top_cancel_bytes_apply_and_undo(cx: &mut TestAppC
         original,
         "one Undo restores all of the repair"
     );
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Repair, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
     frame(visual);
     click(visual, "file-repair-apply");
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         text(&input, visual)
@@ -560,16 +570,13 @@ fn file2811_repair_sheet_keeps_top_cancel_bytes_apply_and_undo(cx: &mut TestAppC
 #[gpui::test]
 fn file2811_repair_from_read_enters_edit_and_stale_sheet_closes(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (reader, visual, _temp) = crate::reader_viewer_chrome::tests::fixture_with_files(
-        cx,
-        "broken.json",
-        &[("broken.json", "{ a: 1 }")],
-    );
+    let (reader, visual, _temp) =
+        fixture_with_files(cx, "broken.json", &[("broken.json", "{ a: 1 }")]);
     tick(visual, 150);
     click(visual, "code-repair");
-    assert!(reader.read_with(visual, |r, _| r.pane.editing.is_some()));
+    assert!(visual.update(|_, cx| reader.editing_is_some(cx)));
     measured(visual, "file-repair-sheet");
-    let input = reader.read_with(visual, |r, _| r.source_input().unwrap());
+    let input = visual.update(|_, cx| reader.source_input(cx).unwrap());
     input.update_in(visual, |s, w, cx| s.replace_source_range(5..6, "2", w, cx));
     frame(visual);
     assert!(
@@ -577,7 +584,7 @@ fn file2811_repair_from_read_enters_edit_and_stale_sheet_closes(cx: &mut TestApp
         "source mutation retires the actual sheet"
     );
     assert_eq!(text(&input, visual), "{ a: 2 }");
-    reader.update_in(visual, |r, w, cx| r.apply_code_repair(w, cx));
+    visual.update(|w, cx| reader.apply_code_repair(w, cx));
     assert_eq!(text(&input, visual), "{ a: 2 }", "stale Apply is harmless");
     assert!(
         visual.update(|w, cx| !w.notifications(cx).is_empty()),
@@ -647,10 +654,10 @@ fn file2884_format_split_halves_form_one_control(cx: &mut TestAppContext) {
     }
     // The measured menu half is the real trigger: clicking its centre opens
     // the Format menu.
-    FORMAT_POPUP.with(|m| *m.borrow_mut() = None);
+    harness::clear_format_popup();
     click(visual, "file-format-split-menu");
     assert!(
-        FORMAT_POPUP.with(|m| m.borrow().is_some()),
+        harness::format_popup().is_some(),
         "the measured menu half opens the Format menu"
     );
 }
@@ -692,9 +699,7 @@ fn file2811_narrow_header_protects_find_read_save_format_and_more(cx: &mut TestA
             );
             assert!(bounds.size.height >= px(28.), "{id} has a full hit area");
         }
-        assert!(
-            crate::reader_viewer_chrome::tests::measured_bounds(visual, "file-language").is_none()
-        );
+        assert!(measured_bounds(visual, "file-language").is_none());
         let (_, items) = open_menu(visual);
         assert!(
             !items.iter().any(|i| i.0.starts_with("Language:")),
@@ -710,44 +715,31 @@ fn file2811_return_to_read_restores_view_folds_query_and_does_not_remember_raw(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
-    let (reader, visual, _temp) = crate::reader_viewer_chrome::tests::fixture_with_files(
+    let (reader, visual, _temp) = fixture_with_files(
         cx,
         "test1.json",
         &[("test1.json", r#"{"a":{"needle":1},"b":{"needle":2}}"#)],
     );
     tick(visual, 150);
-    let code = reader.read_with(visual, |r, _| {
-        r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-    });
-    code.update_in(visual, |s, w, cx| s.set_view(View::Tree, w, cx));
+    visual.update(|w, cx| reader.code_view_set_view(View::Tree, w, cx));
     frame(visual);
     click(visual, "data-node-fold-1");
-    let target = code.read_with(visual, |s, cx| s.find_target(code.clone(), cx));
-    visual.update(|w, cx| target.set_query("needle", w, cx));
+    visual.update(|w, cx| reader.code_view_set_find_query("needle", w, cx));
     tick(visual, 70);
-    let saved = code.read_with(visual, |s, cx| s.save_presentation(cx));
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+    let saved = visual.update(|_, cx| reader.code_view_save_presentation(cx));
+    visual.update(|w, cx| reader.toggle_source(w, cx));
     tick(visual, 130);
     assert_eq!(
-        reader.read_with(visual, |r, cx| r
-            .file_editor_find_target(cx)
-            .unwrap()
-            .input
-            .read(cx)
-            .value()
-            .to_string()),
+        visual.update(|_, cx| reader.file_editor_find_query(cx).unwrap()),
         "needle"
     );
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+    visual.update(|w, cx| reader.toggle_source(w, cx));
     tick(visual, 150);
-    let restored = reader.read_with(visual, |r, _| {
-        r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-    });
     assert_eq!(
-        restored.read_with(visual, |s, cx| s.save_presentation(cx)),
+        visual.update(|_, cx| reader.code_view_save_presentation(cx)),
         saved
     );
-    reader.read_with(visual, |_, cx| {
+    visual.update(|_, cx| {
         assert_eq!(
             reader_ui_state::code_view("json", cx),
             Some(View::Tree),
@@ -834,9 +826,8 @@ fn file2811_every_legacy_outcome_has_a_plain_file_home() {
 #[gpui::test]
 fn file2811_error_navigation_uses_utf8_offsets(cx: &mut TestAppContext) {
     let (_reader, file, input, visual, _temp) = open(cx, "broken.json", "{\"é\":1,}");
-    let expected = file.read_with(visual, |s, _| {
-        s.current
-            .as_ref()
+    let expected = visual.update(|_, cx| {
+        file.current(cx)
             .unwrap()
             .diagnostic
             .as_ref()
@@ -881,9 +872,9 @@ fn file2811_actual_save_failure_and_conflict_disable_all_commands(cx: &mut TestA
         permissions.set_readonly(true);
         std::fs::set_permissions(&protected, permissions).unwrap();
     }
-    reader.update(visual, |r, cx| {
-        assert!(!r.save_source(cx));
-        assert!(r.pane.editing.as_ref().unwrap().save_failed);
+    visual.update(|_, cx| {
+        assert!(!reader.save_source(cx));
+        assert!(reader.editing_save_failed(cx));
     });
     frame(visual);
     assert!(drawn(&input).1.starts_with("Saving failed."));
@@ -895,12 +886,12 @@ fn file2811_actual_save_failure_and_conflict_disable_all_commands(cx: &mut TestA
     visual.simulate_keystrokes("escape");
     frame(visual);
     drop(restore);
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     input.update_in(visual, |i, w, cx| i.replace_source_range(0..0, " ", w, cx));
     std::fs::write(&path, "{\"disk\":2}").unwrap();
-    reader.update(visual, |r, cx| {
-        assert!(!r.save_source(cx));
-        assert!(r.pane.editing.as_ref().unwrap().conflict_detected);
+    visual.update(|_, cx| {
+        assert!(!reader.save_source(cx));
+        assert!(reader.editing_conflict_detected(cx));
     });
     frame(visual);
     assert!(drawn(&input).1.starts_with("This file changed on disk."));
@@ -924,26 +915,24 @@ fn file2811_explicit_non_json_validation_refusal_and_shortcuts_use_the_new_host(
     let bytes = std::fs::read(temp.path().join("vault/source.rs")).unwrap();
     input.update_in(visual, |i, w, cx| i.focus(w, cx));
     frame(visual);
-    visual.simulate_keystrokes(crate::VALIDATE_CODE_KEY);
+    visual.simulate_keystrokes(VALIDATE_CODE_KEY);
     frame(visual);
     assert!(drawn(&input).1.contains("No syntax problems found"));
     assert_eq!(
         std::fs::read(temp.path().join("vault/source.rs")).unwrap(),
         bytes
     );
-    visual.simulate_keystrokes(crate::FORMAT_CODE_KEY);
+    visual.simulate_keystrokes(FORMAT_CODE_KEY);
     frame(visual);
     assert!(drawn(&input).1.starts_with("Not formatted."));
-    visual.simulate_keystrokes(crate::REPAIR_CODE_KEY);
+    visual.simulate_keystrokes(REPAIR_CODE_KEY);
     frame(visual);
     assert!(drawn(&input).1.starts_with("No safe repair."));
     assert_eq!(
         std::fs::read(temp.path().join("vault/source.rs")).unwrap(),
         bytes
     );
-    reader.read_with(visual, |r, _| {
-        assert!(!r.pane.editing.as_ref().unwrap().operations.busy)
-    });
+    visual.update(|_, cx| assert!(!reader.operations_busy(cx)));
 }
 
 #[gpui::test]
@@ -953,13 +942,10 @@ fn file2811_primary_format_preserves_tokens_bom_crlf_and_one_undo(cx: &mut TestA
     // Minimal-edit apply leaves an unchanged BOM alone, so the span itself
     // must keep the BOM out of the operation (Undo would restore a second one
     // through any path that replaces it).
-    reader.read_with(visual, |r, cx| {
-        let target = r.code_target(cx).unwrap();
-        assert_eq!(
-            target.range.start, 3,
-            "the BOM stays outside the Format span"
-        );
-        assert!(!target.text.starts_with('\u{feff}'));
+    visual.update(|_, cx| {
+        let (range, target_text) = reader.code_target(cx).unwrap();
+        assert_eq!(range.start, 3, "the BOM stays outside the Format span");
+        assert!(!target_text.starts_with('\u{feff}'));
     });
     click(visual, "file-format");
     let formatted = text(&input, visual);
@@ -975,9 +961,9 @@ fn file2811_primary_format_preserves_tokens_bom_crlf_and_one_undo(cx: &mut TestA
         visual.update(|w, cx| !w.notifications(cx).is_empty()),
         "Format actually posted its toast"
     );
-    reader.read_with(visual, |r, _| {
+    visual.update(|_, cx| {
         assert!(
-            r.pane.editing.as_ref().unwrap().operations.notice.is_none(),
+            reader.operations_notice(cx).is_none(),
             "success no longer occupies the bottom line"
         )
     });
@@ -997,27 +983,22 @@ fn file2811_late_format_and_park_cannot_apply_to_a_newer_source(cx: &mut TestApp
     frame(visual);
     assert_eq!(text(&input, visual), original);
     let (send, receive) = futures::channel::oneshot::channel();
-    reader.update_in(visual, |r, w, cx| {
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(receive);
-        r.code_operation(Action::Format, w, cx);
+    visual.update(|w, cx| {
+        reader.set_operations_worker_gate(receive, cx);
+        reader.code_operation(Action::Format, w, cx);
     });
     frame(visual);
     input.update_in(visual, |i, w, cx| i.replace_source_range(5..6, "2", w, cx));
     send.send(()).unwrap();
     frame(visual);
     assert_eq!(text(&input, visual), "{\"a\":2}");
-    reader.read_with(visual, |r, _| {
-        assert!(!r.pane.editing.as_ref().unwrap().operations.busy)
-    });
+    visual.update(|_, cx| assert!(!reader.operations_busy(cx)));
     assert!(visual.update(|w, cx| !w.notifications(cx).is_empty()));
     let (send, receive) = futures::channel::oneshot::channel();
-    reader.update_in(visual, |r, w, cx| {
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(receive);
-        r.code_operation(Action::Format, w, cx);
-        let editing = r.pane.editing.take().unwrap();
-        let (store, restore) = editing.park(cx);
-        r.pane.editing = Some(restore(store));
-        input.update(cx, |i, cx| i.set_disabled(false, cx));
+    visual.update(|w, cx| {
+        reader.set_operations_worker_gate(receive, cx);
+        reader.code_operation(Action::Format, w, cx);
+        reader.park_and_restore_editing(&input, cx);
     });
     send.send(()).unwrap();
     frame(visual);
@@ -1088,7 +1069,7 @@ fn file2811_real_refusals_and_syntax_verdicts_have_one_bottom_home(cx: &mut Test
         ),
     ] {
         let (reader, _file, input, visual, temp) = open(cx, name, source);
-        reader.update_in(visual, |r, w, cx| r.code_operation(action, w, cx));
+        visual.update(|w, cx| reader.code_operation(action, w, cx));
         frame(visual);
         let bottom = drawn(&input).1;
         assert!(
@@ -1126,36 +1107,27 @@ fn file2811_raw_parts_and_async_formatted_restore_after_edit(cx: &mut TestAppCon
     );
     for view in [View::Raw, View::Formatted] {
         cx.executor().allow_parking();
-        let (reader, visual, _temp) = crate::reader_viewer_chrome::tests::fixture_with_files(
-            cx,
-            "paged.json",
-            &[("paged.json", &source)],
-        );
+        let (reader, visual, _temp) =
+            fixture_with_files(cx, "paged.json", &[("paged.json", &source)]);
         tick(visual, 150);
-        let code = reader.read_with(visual, |r, _| {
-            r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-        });
-        code.update_in(visual, |c, w, cx| c.set_view(view, w, cx));
+        visual.update(|w, cx| reader.code_view_set_view(view, w, cx));
         frame(visual);
         if view == View::Raw {
             click(visual, "code-next-part");
         }
-        reader.update_in(visual, |r, _, cx| {
-            r.code_view_input(cx).unwrap().update(cx, |i, cx| {
+        visual.update(|_, cx| {
+            reader.code_view_input(cx).unwrap().update(cx, |i, cx| {
                 i.set_selected_range(2..8, cx);
                 i.set_scroll_offset(point(px(-20.), px(-4.)), cx);
             });
         });
-        let saved = code.read_with(visual, |c, cx| c.save_presentation(cx));
-        reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+        let saved = visual.update(|_, cx| reader.code_view_save_presentation(cx));
+        visual.update(|w, cx| reader.toggle_source(w, cx));
         tick(visual, 130);
-        reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+        visual.update(|w, cx| reader.toggle_source(w, cx));
         tick(visual, 150);
-        let restored = reader.read_with(visual, |r, _| {
-            r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-        });
         assert_eq!(
-            restored.read_with(visual, |c, cx| c.save_presentation(cx)),
+            visual.update(|_, cx| reader.code_view_save_presentation(cx)),
             saved,
             "{view:?} restores its page, selection and scroll after worker preparation"
         );
@@ -1175,7 +1147,7 @@ fn file2811_ambiguous_language_has_a_button_then_a_narrow_menu(cx: &mut TestAppC
     frame(visual);
     visual.simulate_resize(size(px(700.), px(800.)));
     frame(visual);
-    assert!(crate::reader_viewer_chrome::tests::measured_bounds(visual, "file-language").is_none());
+    assert!(measured_bounds(visual, "file-language").is_none());
     let (_, items) = open_menu(visual);
     assert!(
         items.iter().any(|i| i.0 == "Language: Plain text"),
@@ -1196,8 +1168,7 @@ fn file2909_known_file_types_have_no_language_picker(cx: &mut TestAppContext) {
             visual.simulate_resize(size(px(width), px(900.)));
             frame(visual);
             assert!(
-                crate::reader_viewer_chrome::tests::measured_bounds(visual, "file-language")
-                    .is_none(),
+                measured_bounds(visual, "file-language").is_none(),
                 "{name} at {width}: no standalone Language button"
             );
             let (_, items) = open_menu(visual);
@@ -1219,15 +1190,15 @@ fn file2811_conflicting_repair_closes_the_sheet_without_applying_or_writing(
     let (reader, _file, input, visual, temp) = open(cx, "broken.json", original);
     input.update_in(visual, |i, w, cx| i.replace_source_range(0..0, " ", w, cx));
     tick(visual, 121);
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Repair, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
     frame(visual);
     measured(visual, "file-repair-sheet");
     let path = temp.path().join("vault/broken.json");
     let remote = "{\"remote\":2}";
     std::fs::write(&path, remote).unwrap();
-    reader.update(visual, |r, cx| {
-        assert!(!r.save_source(cx));
-        assert!(r.pane.editing.as_ref().unwrap().conflict_detected);
+    visual.update(|_, cx| {
+        assert!(!reader.save_source(cx));
+        assert!(reader.editing_conflict_detected(cx));
     });
     frame(visual);
     visual.update(|w, cx| w.clear_notifications(cx));
@@ -1250,15 +1221,15 @@ fn file2811_app_teardown_releases_live_parts_and_pending_json_validation(cx: &mu
     let (reader, file, input, visual, temp) = open(&mut app, "test1.json", "{\"a\":1}");
     input.update_in(visual, |i, w, cx| i.replace_source_range(6..6, ",", w, cx));
     visual.run_until_parked();
-    file.read_with(visual, |s, _| {
+    visual.update(|_, cx| {
         assert!(
-            s.task.is_some() && !s.parsing,
+            file.has_pending_task(cx) && !file.parsing(cx),
             "positive control: strict validation debounce is still pending"
         );
     });
     let weak_file = file.downgrade();
     let weak_input = input.downgrade();
-    assert!(weak_file.upgrade().is_some() && weak_input.upgrade().is_some());
+    assert!(weak_file.is_alive() && weak_input.upgrade().is_some());
     visual.update(|w, cx| {
         // VisualTestContext retains its TestWindow after close. Retire the
         // platform input handler, as destroying a native window would do.
@@ -1274,7 +1245,7 @@ fn file2811_app_teardown_releases_live_parts_and_pending_json_validation(cx: &mu
     app.update(|_| {});
     app.run_until_parked();
     assert!(
-        weak_file.upgrade().is_none(),
+        !weak_file.is_alive(),
         "closing the window releases its live parts before App shutdown"
     );
     assert!(
@@ -1291,18 +1262,16 @@ fn file2811_app_teardown_releases_live_parts_and_pending_json_validation(cx: &mu
 fn file2811_conflict_bottom_actions_are_not_covered_by_a_duplicate_toast(cx: &mut TestAppContext) {
     let (reader, _file, input, visual, temp) = open(cx, "test1.json", "{\"a\":1}");
     settle_startup(&reader, visual);
-    reader.update(visual, |r, cx| {
-        r.link_notice = Some("Unrelated notice remains visible".into());
-        cx.notify();
+    visual.update(|_, cx| {
+        reader.set_link_notice(Some("Unrelated notice remains visible"), cx);
     });
     frame(visual);
     assert!(
         visual.update(|w, cx| !w.notifications(cx).is_empty()),
         "positive control: the real persistent notice host is live"
     );
-    reader.update(visual, |r, cx| {
-        r.link_notice = None;
-        cx.notify();
+    visual.update(|_, cx| {
+        reader.set_link_notice(None, cx);
     });
     frame(visual);
     // Retire only the unrelated positive-control fixture before the conflict.
@@ -1316,9 +1285,9 @@ fn file2811_conflict_bottom_actions_are_not_covered_by_a_duplicate_toast(cx: &mu
     let path = temp.path().join("vault/test1.json");
     let remote = "{\"remote\":2}";
     std::fs::write(&path, remote).unwrap();
-    reader.update(visual, |r, cx| {
-        assert!(!r.save_source(cx));
-        assert!(r.pane.editing.as_ref().unwrap().conflict_detected);
+    visual.update(|_, cx| {
+        assert!(!reader.save_source(cx));
+        assert!(reader.editing_conflict_detected(cx));
     });
     frame(visual);
     assert!(drawn(&input).1.contains("This file changed on disk"));
@@ -1328,7 +1297,7 @@ fn file2811_conflict_bottom_actions_are_not_covered_by_a_duplicate_toast(cx: &mu
     );
     click(visual, "source-park");
     assert!(
-        reader.read_with(visual, |r, _| r.pane.editing.is_none()),
+        visual.update(|_, cx| !reader.editing_is_some(cx)),
         "the actual Close, keeping draft action remains clickable"
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), remote);
@@ -1344,27 +1313,23 @@ fn xml2887_edit_button_typing_validate_format_and_save(cx: &mut TestAppContext) 
     cx.executor().allow_parking();
     let name = "apache-ant-build.xml";
     let source = "<?xml version=\"1.0\"?>\n<project name=\"demo\" default=\"jar\">\n  <target name=\"jar\">\n    <jar destfile=\"demo.jar\" basedir=\"build\"/>\n  </target>\n</project>\n";
-    let (reader, visual, temp) =
-        crate::reader_viewer_chrome::tests::fixture_with_files(cx, name, &[(name, source)]);
+    let (reader, visual, temp) = fixture_with_files(cx, name, &[(name, source)]);
     let path = temp.path().join("vault").join(name);
     visual.simulate_resize(size(px(1440.), px(900.)));
-    reader.update_in(visual, |_, w, _| w.activate_window());
+    visual.update(|w, _| w.activate_window());
     tick(visual, 130);
-    reader.read_with(visual, |r, cx| {
-        assert_eq!(r.selected_file(), name);
-        assert!(r.code_file_editable(cx), "XML must be editable");
-        assert!(r.pane.editing.is_none());
+    visual.update(|_, cx| {
+        assert_eq!(reader.selected_file(cx), name);
+        assert!(reader.code_file_editable(cx), "XML must be editable");
+        assert!(!reader.editing_is_some(cx));
     });
     // The user's path: the header Edit button, not a direct call.
     click(visual, "reader-edit");
     tick(visual, 130);
-    let input = reader.read_with(visual, |r, _| {
-        r.pane
-            .editing
-            .as_ref()
+    let input = visual.update(|_, cx| {
+        reader
+            .source_input(cx)
             .expect("Edit button opens the XML editor")
-            .input
-            .clone()
     });
     measured(visual, "reader-read");
     measured(visual, "file-edit-status-line");
@@ -1387,11 +1352,11 @@ fn xml2887_edit_button_typing_validate_format_and_save(cx: &mut TestAppContext) 
     assert_eq!(edited, format!("{source}<!-- edited -->"));
 
     // Validate runs the XML grammar; the text already has Format's layout.
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Validate, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Validate, w, cx));
     frame(visual);
     let bottom = drawn(&input).1;
     assert!(bottom.contains("No syntax problems found"), "{bottom}");
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Format, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Format, w, cx));
     frame(visual);
     let bottom = drawn(&input).1;
     assert!(bottom.contains("No syntax problems found"), "{bottom}");
@@ -1399,7 +1364,7 @@ fn xml2887_edit_button_typing_validate_format_and_save(cx: &mut TestAppContext) 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
 
     // Save writes the edited text.
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 
     // A broken document gets the XML syntax verdict, not a silent pass.
@@ -1408,7 +1373,7 @@ fn xml2887_edit_button_typing_validate_format_and_save(cx: &mut TestAppContext) 
         i.replace_source_range(end..end, "<broken", w, cx)
     });
     frame(visual);
-    reader.update_in(visual, |r, w, cx| r.code_operation(Action::Validate, w, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Validate, w, cx));
     frame(visual);
     let bottom = drawn(&input).1;
     assert!(bottom.starts_with("Syntax problem in XML."), "{bottom}");
@@ -1424,15 +1389,14 @@ fn xml2887_non_utf8_declaration_offers_no_edit_and_never_writes(cx: &mut TestApp
     ] {
         cx.executor().allow_parking();
         let source = format!("<?xml version=\"1.0\" encoding=\"{encoding}\"?>\n<a>cafe</a>\n");
-        let (reader, visual, temp) =
-            crate::reader_viewer_chrome::tests::fixture_with_files(cx, name, &[(name, &source)]);
+        let (reader, visual, temp) = fixture_with_files(cx, name, &[(name, &source)]);
         visual.simulate_resize(size(px(1440.), px(900.)));
         tick(visual, 130);
-        reader.update_in(visual, |r, w, cx| {
-            assert_eq!(r.selected_file(), name);
-            assert!(!r.code_file_editable(cx), "{name}");
-            r.toggle_source(w, cx);
-            assert!(r.pane.editing.is_none(), "{name}: Edit must not open");
+        visual.update(|w, cx| {
+            assert_eq!(reader.selected_file(cx), name);
+            assert!(!reader.code_file_editable(cx), "{name}");
+            reader.toggle_source(w, cx);
+            assert!(!reader.editing_is_some(cx), "{name}: Edit must not open");
         });
         frame(visual);
         assert!(visual.debug_bounds("reader-edit").is_none(), "{name}");
@@ -1461,7 +1425,7 @@ fn xml2887_utf8_non_ascii_round_trip(cx: &mut TestAppContext) {
     frame(visual);
     let expected = format!("{source}<!-- café Ж -->");
     assert_eq!(text(&input, visual), expected);
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     assert_eq!(
         std::fs::read(temp.path().join("vault/utf8.xml")).unwrap(),
         expected.as_bytes()
@@ -1498,13 +1462,13 @@ fn xml2912_format_button_and_shortcut_pretty_print_as_one_undo_step(cx: &mut Tes
     // The keyboard path runs the same operation.
     input.update_in(visual, |i, w, cx| i.focus(w, cx));
     frame(visual);
-    visual.simulate_keystrokes(crate::FORMAT_CODE_KEY);
+    visual.simulate_keystrokes(FORMAT_CODE_KEY);
     frame(visual);
     assert_eq!(text(&input, visual), pretty);
     // Formatting the result again changes nothing.
     click(visual, "file-format");
     assert_eq!(text(&input, visual), pretty);
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     assert_eq!(std::fs::read(&path).unwrap(), pretty.as_bytes());
 }
 
@@ -1556,7 +1520,7 @@ fn xml2912_invalid_xml_is_unchanged_and_shares_the_validate_position(cx: &mut Te
             format_line,
             "{name}: Go to error lands on the reported line"
         );
-        reader.update_in(visual, |r, w, cx| r.code_operation(Action::Validate, w, cx));
+        visual.update(|w, cx| reader.code_operation(Action::Validate, w, cx));
         frame(visual);
         let bottom = drawn(&input).1;
         assert!(
@@ -1580,27 +1544,19 @@ fn xml2912_large_file_formats_off_thread_and_cancels(cx: &mut TestAppContext) {
     assert!(original.len() > 256 * 1024);
     let (reader, _file, input, visual, _temp) = open(cx, "big.xml", &original);
     let (send, receive) = futures::channel::oneshot::channel();
-    reader.update_in(visual, |r, w, cx| {
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(receive);
-        r.code_operation(Action::Format, w, cx);
-        assert!(
-            r.pane.editing.as_ref().unwrap().operations.busy,
-            "queued, not run inline"
-        );
-        assert_eq!(
-            r.pane.editing.as_ref().unwrap().input.read(cx).value(),
-            original
-        );
+    visual.update(|w, cx| {
+        reader.set_operations_worker_gate(receive, cx);
+        reader.code_operation(Action::Format, w, cx);
+        assert!(reader.operations_busy(cx), "queued, not run inline");
+        assert_eq!(reader.source_input(cx).unwrap().read(cx).value(), original);
     });
     frame(visual);
     assert_eq!(drawn(&input).1, "Formatting…");
-    reader.update(visual, |r, cx| r.cancel_code_operation(cx));
+    visual.update(|_, cx| reader.cancel_code_operation(cx));
     send.send(()).unwrap();
     frame(visual);
     assert_eq!(text(&input, visual), original, "cancel applies nothing");
-    reader.read_with(visual, |r, _| {
-        assert!(!r.pane.editing.as_ref().unwrap().operations.busy)
-    });
+    visual.update(|_, cx| assert!(!reader.operations_busy(cx)));
     // Positive control: the same file really formats.
     click(visual, "file-format");
     let formatted = text(&input, visual);
@@ -1625,16 +1581,15 @@ fn xml2912_read_mode_format_matches_json_and_non_utf8_stays_read_only(cx: &mut T
         ),
     ] {
         cx.executor().allow_parking();
-        let (reader, visual, temp) =
-            crate::reader_viewer_chrome::tests::fixture_with_files(cx, name, &[(name, &source)]);
+        let (reader, visual, temp) = fixture_with_files(cx, name, &[(name, &source)]);
         visual.simulate_resize(size(px(1440.), px(900.)));
         tick(visual, 130);
-        reader.update_in(visual, |r, w, cx| {
-            assert_eq!(r.selected_file(), name);
-            assert_eq!(r.code_file_editable(cx), editable, "{name}");
-            r.run_format_code(w, cx);
+        visual.update(|w, cx| {
+            assert_eq!(reader.selected_file(cx), name);
+            assert_eq!(reader.code_file_editable(cx), editable, "{name}");
+            reader.run_format_code(w, cx);
             assert!(
-                r.pane.editing.is_none(),
+                !reader.editing_is_some(cx),
                 "{name}: Format does not open Edit"
             );
         });
@@ -1708,7 +1663,7 @@ fn xml2912_grammar_never_vetoes_valid_xml(cx: &mut TestAppContext) {
         ),
     ] {
         let (reader, _file, input, visual, _temp) = open(cx, name, source);
-        reader.update_in(visual, |r, w, cx| r.code_operation(Action::Validate, w, cx));
+        visual.update(|w, cx| reader.code_operation(Action::Validate, w, cx));
         frame(visual);
         let bottom = drawn(&input).1;
         assert!(
@@ -1727,10 +1682,10 @@ fn file2804_repair_depth_notice_is_exact_and_keeps_source(cx: &mut TestAppContex
     let source = format!("{{\"deep\":{}0{}}}", "[".repeat(129), "]".repeat(129));
     let (reader, _file, input, visual, temp) = open(cx, "repair-budget.json", &source);
     let (send, gate) = futures::channel::oneshot::channel();
-    reader.update_in(visual, |r, w, cx| {
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(gate);
-        r.code_operation(Action::Repair, w, cx);
-        assert!(r.pane.editing.as_ref().unwrap().operations.busy);
+    visual.update(|w, cx| {
+        reader.set_operations_worker_gate(gate, cx);
+        reader.code_operation(Action::Repair, w, cx);
+        assert!(reader.operations_busy(cx));
     });
     frame(visual);
     let (_, busy, actions) = drawn(&input);
@@ -1746,9 +1701,12 @@ fn file2804_repair_depth_notice_is_exact_and_keeps_source(cx: &mut TestAppContex
             source.len()
         )
     );
-    reader.read_with(visual, |r, _| {
-        let ops = &r.pane.editing.as_ref().unwrap().operations;
-        assert!(!ops.busy && ops.running.is_none() && ops.preview.is_none());
+    visual.update(|_, cx| {
+        assert!(
+            !reader.operations_busy(cx)
+                && !reader.operations_running_is_some(cx)
+                && reader.operations_preview(cx).is_none()
+        );
     });
     assert_eq!(text(&input, visual), source);
     assert_eq!(

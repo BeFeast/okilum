@@ -29,7 +29,7 @@ pub(super) struct State {
     inventory: Option<Inventory>,
     inventory_requested: Option<SourceStamp>,
     inventory_task: Option<Task<()>>,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     worker_gate: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
@@ -332,7 +332,7 @@ impl Reader {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     fn code_target(&self, cx: &App) -> Option<Target> {
         let scope = self.code_scope(cx)?;
         let input = self.pane.editing.as_ref()?.input.read(cx);
@@ -442,10 +442,10 @@ impl Reader {
         let indent = indent_unit();
         let target_root = binding_root.clone();
         let target_file = binding_file.clone();
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         let worker_gate = editing.operations.worker_gate.take();
         let task = cx.background_executor().spawn(async move {
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             if let Some(gate) = worker_gate { let _ = gate.await; }
             let worker_started = Instant::now();
             let result = (|| {
@@ -1760,8 +1760,8 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod large_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 #[cfg(test)]
 mod registry_tests;

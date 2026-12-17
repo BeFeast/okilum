@@ -51,27 +51,21 @@ fn corpus() -> (String, String) {
 }
 
 fn run_worker(
-    reader: &Entity<Reader>,
+    reader: &CodeOpsReader,
     input: &Entity<EditorState>,
     visual: &mut VisualTestContext,
     action: Action,
 ) {
     let (send, gate) = futures::channel::oneshot::channel();
     let before = text(input, visual);
-    reader.update_in(visual, |r, window, cx| {
-        let scope = r.code_scope(cx).expect("actual XML scope");
-        assert_eq!(scope.language, "xml");
-        assert_eq!(scope.range.end, before.len());
-        assert_eq!(
-            scope.range.start,
-            usize::from(before.starts_with('\u{feff}')) * 3
-        );
-        r.pane.editing.as_mut().unwrap().operations.worker_gate = Some(gate);
-        r.code_operation(action, window, cx);
-        assert!(
-            r.pane.editing.as_ref().unwrap().operations.busy,
-            "worker admission fired"
-        );
+    visual.update(|window, cx| {
+        let (range, language) = reader.code_scope(cx).expect("actual XML scope");
+        assert_eq!(language, "xml");
+        assert_eq!(range.end, before.len());
+        assert_eq!(range.start, usize::from(before.starts_with('\u{feff}')) * 3);
+        reader.set_operations_worker_gate(gate, cx);
+        reader.code_operation(action, window, cx);
+        assert!(reader.operations_busy(cx), "worker admission fired");
     });
     frame(visual);
     exact(
@@ -88,10 +82,9 @@ fn run_worker(
     send.send(())
         .expect("actual queued worker still owns the gate");
     frame(visual);
-    reader.read_with(visual, |r, _| {
-        let ops = &r.pane.editing.as_ref().unwrap().operations;
+    visual.update(|_, cx| {
         assert!(
-            !ops.busy && ops.running.is_none(),
+            !reader.operations_busy(cx) && !reader.operations_running_is_some(cx),
             "worker delivered to the real host"
         );
     });
@@ -128,7 +121,7 @@ fn xml2804_multimegabyte_worker_preserves_mixed_markup_and_exact_undo_redo(
         &expected,
         "one Redo restores complete format",
     );
-    reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+    visual.update(|_, cx| assert!(reader.save_source(cx)));
     exact(
         &std::fs::read_to_string(&path).unwrap(),
         &expected,

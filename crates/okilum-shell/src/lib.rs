@@ -1853,6 +1853,10 @@ pub mod document_link_landing_fixture;
 /// Fixture entry points of `tests/project.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
+/// Fixture entry points of `tests/reader_editor_file_chrome.rs` and
+/// `tests/reader_editor_code_operations_large.rs` (#3982, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_editor::code_operations_fixture as reader_editor_code_operations_fixture;
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
