@@ -38,6 +38,9 @@ pub(super) fn controls<H: Host>(
             .then_with(|| a.id.cmp(&b.id))
     });
     let choose = directory.dashboard.manager_choice;
+    // Never offer a new Manager where one may already exist elsewhere: the
+    // Grove root and templated projects bind only an existing session.
+    let can_create = !super::template::blocks_manager_create(host, entry);
     Some(
         v_flex()
             .gap_2()
@@ -61,14 +64,14 @@ pub(super) fn controls<H: Host>(
                                 cx.notify();
                             })),
                     )
-                    .child(
+                    .when(can_create, |row| row.child(
                         Button::new("create-manager-thread")
                             .small()
                             .outline()
                             .disabled(busy)
                             .label("Create manager thread")
                             .on_click(cx.listener(|host: &mut H, _, _, cx| bind(host, None, cx))),
-                    ),
+                    )),
             )
             .when(busy, |view| {
                 view.child(div().text_sm().child("Saving manager binding…"))

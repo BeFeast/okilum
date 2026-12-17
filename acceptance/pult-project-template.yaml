@@ -1,0 +1,102 @@
+# #3993: a templated project inside the existing Пульт. Synthetic IDs mirror
+# the OK Player pilot topology: the Manager lives in another T3 project
+# (the Grove project) and also owns Linux; Mac is a rotated successor;
+# Bugs & Ideas is one shared session; research threads have no direction.
+# - The Grove root shows no empty Manager pane and never offers
+#   «Create manager thread».
+# - The project view shows the two persistent entries plus Mac / Linux and
+#   states where Enter goes in each view.
+# - Launch's queue state is merged: a commission that finished without a
+#   result stays on top with its next step; «Исследования» / «Исполнение»
+#   are collapsed until opened, and a finished one collapses under its result.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Maintain the shared archive
+rig:
+  persistent_pointer: true
+region: [0, 38, 1366, 710]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/ok-player/@index.md, kind: text, text: "# OK Player\n\nPlay the family library."}
+  - path: state/dev/ok-player/.okilum/project.toml
+    kind: text
+    text: |
+      project_id = "00000000-0000-4000-8000-0000000000aa"
+      slug = "ok-player"
+      display_name = "OK Player"
+
+      [t3.manager]
+      project_id = "okp"
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        ok-player:
+          title: OK Player
+          manager_thread: "thread:synthetic-manager"
+          bugs_ideas_thread: "mcp:launch:synthetic-bugs"
+          directions:
+            mac:
+              title: Player on the Mac
+              owner_thread: "mcp:rot:synthetic-mac-successor"
+            linux:
+              title: Linux beta and merge queue
+              owner_thread: "thread:synthetic-manager"
+  - path: state/dev/launch/ops/queue/state.json
+    kind: text
+    text: |
+      {"schema":"launch-queue-state/v1","updated_at":"2026-12-17T10:00:00Z","items":{
+        "work-a":{"operation_id":"work-a","project":"ok-player","direction":null,"action":"to_work","status":"completed_no_result","title":"Fix resume crash","result_present":false,"next_step":"Pick the codec","created_at":"2026-12-17T09:00:00Z"},
+        "work-b":{"operation_id":"work-b","project":"ok-player","direction":"mac","action":"to_work","status":"completed","title":"Cover art QUEUEDONE","result_present":true,"result_summary":"PRMERGED","created_at":"2026-12-17T08:00:00Z"},
+        "research-c":{"operation_id":"research-c","project":"ok-player","direction":null,"action":"research","status":"running","title":"Theme palette RESEARCHROW","created_at":"2026-12-17T07:00:00Z"}}}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-17T10:00:00Z","open":1,"blocking":0,"projects":{"ok-player":{"open":1,"blocking":0,"last_at":"2026-12-17T09:00:00Z","title":"OK Player","folder":"state/dev/ok-player","slug":"ok-player","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+    - {id: okp, title: Jukebox, workspaceRoot: '{vault}/state/dev/ok-player'}
+  threads:
+    - {id: 'thread:synthetic-manager', projectId: grove, title: Display name that must not matter, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:rot:synthetic-mac-successor', projectId: okp, title: Owner after rotation, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-bugs', projectId: okp, title: Shared intake, status: completed, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-1', projectId: okp, title: Research one, status: completed, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-2', projectId: okp, title: Research two, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-3', projectId: okp, title: Research three, status: completed, updatedAt: '{now}'}
+steps:
+  - id: grove-root-without-manager-pane
+    restart: session
+    wait: 3
+    text: OK Player
+    text_absent: [Create manager thread, No manager thread]
+  - id: open-ok-player
+    click_word: Player
+    wait: 4
+    region: [0, 38, 800, 700]
+    text_order: [Bugs, Mac, Linux, Fix resume crash, Enter]
+    text_absent: [Create manager thread, QUEUEDONE, RESEARCHROW]
+  - id: execution-expands-to-result
+    click: [402, 310]
+    wait: 1
+    region: [0, 38, 800, 700]
+    text: [QUEUEDONE, PRMERGED]
+    text_absent: RESEARCHROW
+  - id: mac-routes-to-owner
+    click_word: Mac
+    wait: 1
+    region: [0, 38, 800, 700]
+    text: Mac owner
+  - id: bugs-routes-to-intake
+    click_word: Ideas
+    wait: 1
+    region: [0, 38, 800, 700]
+    text: save to Bugs

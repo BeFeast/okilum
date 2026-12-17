@@ -80,6 +80,7 @@ pub mod now_actions;
 pub mod now_feed;
 pub mod obsidian;
 pub mod open_diagnostics;
+pub mod project_template;
 pub mod projects;
 pub mod properties;
 pub mod prose;
