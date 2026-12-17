@@ -285,8 +285,17 @@ impl Reader {
     /// Project workspace never allocates a second folder browser, even if an
     /// older layout or another command leaves Notes enabled in raw panel state.
     pub(super) fn workspace_panels(&self) -> reader_layout::Panels {
-        self.panels
-            .workspace(self.project_navigation.active.is_some())
+        let project = self.project_navigation.active.is_some();
+        let mut panels = self.panels.workspace(project);
+        // The Grove root Пульт without a bound Manager has no Manager pane;
+        // only this derived view changes, never the saved layout (#3993).
+        if project && t3_picker::hides_t3_dashboard_manager(self) {
+            panels.backlinks = false;
+            if panels.active == reader_layout::Panel::Backlinks {
+                panels.active = reader_layout::Panel::Closed;
+            }
+        }
+        panels
     }
 
     pub(super) fn active_project_folder_in_vault(&self) -> Option<String> {

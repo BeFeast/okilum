@@ -20,6 +20,9 @@ mod grove;
 mod ideas;
 mod life_today;
 mod replies;
+mod template;
+#[cfg(test)]
+mod test_host;
 mod topic;
 use chat::Chat;
 pub(super) use chat::ManagerDrafts;
@@ -125,6 +128,8 @@ pub(super) struct Dashboard {
     topic_notice: Option<(String, String)>,
     /// Keys of items whose «Подробности» block is expanded (#3991).
     pub(super) expanded_details: BTreeSet<String>,
+    /// The project template view (#3993).
+    template: template::State,
 }
 
 impl Dashboard {
@@ -373,6 +378,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     cx: &mut Context<H>,
 ) {
     folder::sync_folder(host, changes.is_some(), cx);
+    template::sync(host, changes.is_some(), cx);
     let root = host.vault_root().to_path_buf();
     let directory = &mut host.navigation_mut().t3;
     let sources = directory
@@ -743,6 +749,19 @@ fn render_t3_dashboard_manager_fallback<H: Host>(host: &H, cx: &mut Context<H>) 
         .into_any_element()
 }
 
+/// The Grove root Пульт is a portfolio overview: without a bound Manager it
+/// shows no Manager pane at all (no empty «No manager thread» column, no
+/// «Create manager thread»). The saved panel layout is not changed.
+pub fn hides_t3_dashboard_manager<H: Host>(host: &H) -> bool {
+    let directory = &host.navigation().t3;
+    viewing_t3_dashboard(host)
+        && directory.dashboard.manager.is_none()
+        && directory.active_entry().is_some_and(|entry| {
+            entry.vault_folder.as_deref() == Some(host.vault_root())
+                && matches!(directory.manager_for(entry), ManagerMatch::None)
+        })
+}
+
 pub fn has_t3_dashboard_manager<H: Host>(host: &H) -> bool {
     host.navigation().t3.dashboard.manager.is_some()
 }
@@ -824,6 +843,7 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .py_5()
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
+                .children(template::render(host, entry, cx))
                 .when(is_grove, |view| {
                     view.child(life_today::render(
                         host,

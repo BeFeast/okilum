@@ -149,7 +149,7 @@ impl Directory {
             .or_else(|| self.entry(id))
     }
 
-    fn peer_snapshot(&self, entry: &T3Entry) -> Option<&Snapshot> {
+    pub(super) fn peer_snapshot(&self, entry: &T3Entry) -> Option<&Snapshot> {
         let peer = entry.peer.as_ref()?;
         self.linked
             .get(&peer.environment_id)
