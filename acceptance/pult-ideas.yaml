@@ -88,26 +88,26 @@ steps:
   - id: badge-prototype-amber
     wait: 0.5
     pixels:
-      region: [21, 555, 377, 180]
+      region: [21, 534, 377, 180]
       expression: 'abs(r-240/255)<0.012 && abs(g-235/255)<0.012 && abs(b-224/255)<0.012 ? 1 : 0'
       min: 500
       max: 4000
   - id: badge-promoted-green
     wait: 0.5
     pixels:
-      region: [21, 555, 377, 180]
+      region: [21, 534, 377, 180]
       expression: 'abs(r-227/255)<0.012 && abs(g-238/255)<0.012 && abs(b-233/255)<0.012 ? 1 : 0'
       min: 500
       max: 4000
   - id: no-raw-badge-yet
     wait: 0.5
     pixels:
-      region: [21, 555, 377, 180]
+      region: [21, 534, 377, 180]
       expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
       min: 0
       max: 200
   - id: capture-url
-    click: [165, 541]
+    click: [165, 520]
     type: https://example.com/raw-idea
     keys_after_type: [Return]
     wait: 2
@@ -115,12 +115,12 @@ steps:
     vault_text_contains:
       'state/dev/intake/ideas/*-example-com-raw-idea.md': "status_legacy: captured\nlayer: state\n"
   - id: type-second
-    click: [165, 541]
+    click: [165, 520]
     type: Second raw thought
     wait: 1
     text: Second raw thought
   - id: capture-button
-    click: [343, 541]
+    click: [623, 520]
     wait: 2
     text_order: [Second raw thought, example.com/raw-idea, Voice prototype]
     vault_text_contains:
@@ -128,7 +128,7 @@ steps:
   - id: raw-badges-blue
     wait: 0.5
     pixels:
-      region: [21, 555, 377, 180]
+      region: [21, 534, 377, 180]
       expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
       min: 700
       max: 6000
@@ -139,7 +139,7 @@ steps:
   - id: raw-badges-after-restart
     wait: 0.5
     pixels:
-      region: [21, 555, 377, 180]
+      region: [21, 534, 377, 180]
       expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
       min: 700
       max: 6000

@@ -1009,7 +1009,9 @@ fn open_control_plane_topic(topic: String, cx: &mut App) {
     });
     let Some(reader) = reader else {
         return show_error(
-            anyhow::anyhow!("Open your vault in Okilum first; the topic link opens in its Dashboard."),
+            anyhow::anyhow!(
+                "Open your vault in Okilum first; the topic link opens in its Dashboard."
+            ),
             cx,
         );
     };
