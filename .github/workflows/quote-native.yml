@@ -92,6 +92,9 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/quote-tests.txt"
             cargo test --locked -p "$package" --lib quote_2625_ -- --nocapture --test-threads=1
           done
+          cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_keymap quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-keymap-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/quote-keymap-tests.txt"
+          cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_keymap quote_2625_ -- --nocapture --test-threads=1
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/quote-check.py
           fi

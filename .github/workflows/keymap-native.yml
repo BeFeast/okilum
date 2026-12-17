@@ -88,13 +88,14 @@ jobs:
           fi
           run_filter() {
             local package="$1" filter="$2"
-            cargo test --locked -p "$package" --lib "$filter" -- --list | tee "$RUNNER_TEMP/keymap-tests.txt"
+            shift 2
+            cargo test --locked -p "$package" "$@" "$filter" -- --list | tee "$RUNNER_TEMP/keymap-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/keymap-tests.txt"
-            cargo test --locked -p "$package" --lib "$filter" -- --nocapture --test-threads=1
+            cargo test --locked -p "$package" "$@" "$filter" -- --nocapture --test-threads=1
           }
-          run_filter okilum-shell-platform keymap_2626_
-          run_filter okilum-shell keymap_2626_
-          run_filter okilum-shell issue2798_
+          run_filter okilum-shell-platform keymap_2626_ --lib
+          run_filter okilum-shell keymap_2626_ --features okilum-shell/reader-test-support --test reader_keymap
+          run_filter okilum-shell issue2798_ --lib
           python3 scripts/ci/settings-navigation-check.py
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/keymap-check.py

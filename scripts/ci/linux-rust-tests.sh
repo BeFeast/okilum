@@ -73,8 +73,8 @@ suite issue1622 120 cargo test --locked -p okilum-shell --lib issue1622_ -- --no
 # Keep an explicit non-empty Settings dismissal verdict ahead of the full shell (#3981).
 suite settings-2487 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_settings_sync settings_2487_ -- --nocapture
 suite board-order 120 cargo test --locked -p okilum-t3 board::order:: -- --nocapture
-# Keep the inline agent-document regression verdict non-empty and independent.
-suite issue1588 120 cargo test --locked -p okilum-shell --lib issue1588_ -- --nocapture --test-threads=1
+# Keep the inline agent-document regression verdict non-empty and independent (#3999).
+suite issue1588 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_agent_imports issue1588_ -- --nocapture --test-threads=1
 suite board-waiting 120 cargo test --locked -p okilum-t3 board::waiting::tests:: -- --nocapture
 # #2497: explicit non-empty performance/cache and picker verdicts.
 suite manager-performance 120 cargo test --locked -p okilum-shell --lib project::performance::tests:: -- --nocapture

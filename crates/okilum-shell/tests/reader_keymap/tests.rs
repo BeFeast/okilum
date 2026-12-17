@@ -1,18 +1,21 @@
-use super::*;
 use ::core::prelude::v1::test;
-use gpui::TestAppContext;
-use keymap::{adopt, context, key_label, Document, Keymap, Override};
+use gpui::*;
+use okilum_shell::reader_keymap_fixture::{
+    self as harness, adopt, context, key_label, matches_query, Document, Keymap, Override,
+};
+use std::path::Path;
+use std::sync::Arc;
 
 gpui::actions!(keymap_fixture, [First, Second]);
 
 fn setup(cx: &mut App, path: &Path) {
-    crate::test_init(cx);
+    harness::test_init(cx);
     cx.bind_keys([
         KeyBinding::new("f8", First, None),
         KeyBinding::new("f9", First, Some("ReaderRead && !Input && !ReaderTree")),
         KeyBinding::new("f10", First, Some("ReaderSource > Input")),
     ]);
-    install_at(Some(path.to_owned()), cx);
+    harness::install_at(Some(path.to_owned()), cx);
 }
 
 fn override_for(scope: &str, key: &str, action: Option<&str>) -> Override {
@@ -49,13 +52,12 @@ fn actions(key: &str, context: &[&str], cx: &App) -> Vec<String> {
 
 #[gpui::test]
 fn quote_2625_editor_binding_can_be_disabled_rebound_and_reset(cx: &mut TestAppContext) {
-    use crate::reader_editor::format::{self, ToggleQuote};
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        format::bind_keys(cx);
-        install_at(Some(directory.path().join("keymap.json")), cx);
-        let quote = ToggleQuote::name_for_type();
+        harness::test_init(cx);
+        harness::bind_format_keys(cx);
+        harness::install_at(Some(directory.path().join("keymap.json")), cx);
+        let quote = harness::toggle_quote_action_name();
         assert_eq!(
             actions("ctrl-shift-q", &["ReaderSource", "Input"], cx),
             [quote]
@@ -108,19 +110,8 @@ fn keymap_2626_context_menu_hints_and_parameterized_input_actions_follow_overrid
     let path = directory.path().join("keymap.json");
     cx.update(|cx| {
         setup(cx, &path);
-        cx.bind_keys([
-            KeyBinding::new(
-                "f6",
-                reader_read_menu::CopyAsMarkdown,
-                Some("ReaderRead && !Input && !ReaderTree"),
-            ),
-            KeyBinding::new(
-                "f7",
-                reader_read_menu::CopyAsMarkdown,
-                Some("ReaderSource > Input"),
-            ),
-        ]);
-        install_at(Some(path), cx);
+        harness::bind_copy_as_markdown_test_keys(cx);
+        harness::install_at(Some(path), cx);
         let enter = Override {
             context: "Input".into(),
             key: "f12".into(),
@@ -133,18 +124,18 @@ fn keymap_2626_context_menu_hints_and_parameterized_input_actions_follow_overrid
                 override_for(
                     "Editor",
                     "f8",
-                    Some(reader_read_menu::CopyAsMarkdown::name_for_type()),
+                    Some(harness::copy_as_markdown_action_name()),
                 ),
                 enter,
             ]))),
             cx,
         );
         assert_eq!(
-            reader_shortcuts::content_shortcuts(&reader_read_menu::CopyAsMarkdown, false, cx),
+            harness::copy_as_markdown_shortcuts(false, cx),
             key_label("f6")
         );
         assert_eq!(
-            reader_shortcuts::content_shortcuts(&reader_read_menu::CopyAsMarkdown, true, cx),
+            harness::copy_as_markdown_shortcuts(true, cx),
             key_label("f8")
         );
         let map = cx.key_bindings();
@@ -178,13 +169,7 @@ fn keymap_2626_record_cancel_reassign_dispatch_reset_and_search_use_the_live_map
         let second = events.clone();
         cx.on_action(move |_: &Second, _| second.lock().unwrap().push("second"));
     });
-    let mut panel = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| panel::new(None, window, cx));
-        panel = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let panel = panel.unwrap();
+    let (panel, visual) = harness::open_keyboard_settings(cx);
     visual.simulate_resize(size(px(1000.), px(760.)));
     panel.update_in(visual, |panel, window, cx| {
         panel.search.update(cx, |input, cx| {
@@ -229,7 +214,7 @@ fn keymap_2626_record_cancel_reassign_dispatch_reset_and_search_use_the_live_map
             .find(|r| r.action == Second::name_for_type() && r.context == "Global")
             .unwrap()
             .clone();
-        assert!(row.changed && panel::matches_query(&row, "f8"));
+        assert!(row.changed && matches_query(&row, "f8"));
         panel.reset_row(row, window, cx);
     });
     visual.run_until_parked();
@@ -242,23 +227,21 @@ fn keymap_2626_record_cancel_reassign_dispatch_reset_and_search_use_the_live_map
 fn code2809_view_and_bracket_bindings_keep_source_editing_context_and_follow_overrides(
     cx: &mut TestAppContext,
 ) {
-    use reader_code_file::{
-        CopyNode, FoldAll, ShowFormatted, ShowRaw, ShowTable, ShowTree, UnfoldAll,
-    };
+    let names = harness::code_file_action_names();
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
         let modifier = if cfg!(target_os = "macos") {
             "ctrl"
         } else {
             "alt"
         };
         for (n, expected) in [
-            (1, ShowTable::name_for_type()),
-            (2, ShowTree::name_for_type()),
-            (3, ShowFormatted::name_for_type()),
-            (4, ShowRaw::name_for_type()),
+            (1, names.show_table),
+            (2, names.show_tree),
+            (3, names.show_formatted),
+            (4, names.show_raw),
         ] {
             let key = format!("{modifier}-{n}");
             assert_eq!(actions(&key, &["Reader ReaderCode"], cx)[0], expected);
@@ -270,35 +253,29 @@ fn code2809_view_and_bracket_bindings_keep_source_editing_context_and_follow_ove
                 .iter()
                 .any(|a| a == expected));
         }
-        for (key, expected) in [
-            ("ctrl-{", FoldAll::name_for_type()),
-            ("ctrl-}", UnfoldAll::name_for_type()),
-        ] {
+        for (key, expected) in [("ctrl-{", names.fold_all), ("ctrl-}", names.unfold_all)] {
             assert_eq!(actions(key, &["ReaderCode", "Input"], cx)[0], expected);
         }
         #[cfg(not(target_os = "macos"))]
         for (key, expected) in [
-            ("ctrl-shift-[", FoldAll::name_for_type()),
-            ("ctrl-shift-]", UnfoldAll::name_for_type()),
+            ("ctrl-shift-[", names.fold_all),
+            ("ctrl-shift-]", names.unfold_all),
         ] {
             assert_eq!(actions(key, &["ReaderCode", "Input"], cx)[0], expected);
         }
         assert_eq!(
             actions("ctrl-shift-c", &["ReaderCode", "Input"], cx)[0],
-            CopyNode::name_for_type()
+            names.copy_node
         );
-        install_at(Some(directory.path().join("keymap.json")), cx);
+        harness::install_at(Some(directory.path().join("keymap.json")), cx);
         adopt(
             Ok(Some(bytes(vec![override_for(
                 "ReaderCode",
                 "f7",
-                Some(ShowTree::name_for_type()),
+                Some(names.show_tree),
             )]))),
             cx,
         );
-        assert_eq!(
-            actions("f7", &["ReaderCode"], cx)[0],
-            ShowTree::name_for_type()
-        );
+        assert_eq!(actions("f7", &["ReaderCode"], cx)[0], names.show_tree);
     });
 }

@@ -12,6 +12,8 @@ pub(super) mod native_harness;
 mod source_hover;
 pub(super) use source_hover::provider as source_hover;
 mod save;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use save::fixture as save_fixture;
 
 pub(super) use okilum_shell_viewers::reader_image_actions::{
     open_modifier, prepare, Command, ImageCommand, Prepared, Target,

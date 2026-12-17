@@ -77,7 +77,7 @@ pub(super) struct Spelling {
     timer: Option<Task<()>>,
     request: Option<Task<()>>,
     /// Requests sent, for tests.
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     sent: Vec<(SourceStamp, Range<usize>)>,
 }
 
@@ -295,7 +295,7 @@ impl Reader {
         else {
             return;
         };
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         editing.spelling.sent.push((stamp, range.clone()));
         editing.spelling.request = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -483,5 +483,5 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

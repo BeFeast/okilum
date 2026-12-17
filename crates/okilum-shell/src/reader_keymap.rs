@@ -4,8 +4,8 @@ use okilum_shell_platform::reader_keymap as keymap;
 
 pub(crate) mod panel;
 pub(crate) use panel::KeyboardSettings;
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 use keymap::Hooks;
 pub(crate) use keymap::{default_path, is_recording, stop_recording, Prepared};

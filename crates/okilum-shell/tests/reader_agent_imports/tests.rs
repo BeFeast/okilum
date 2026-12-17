@@ -1,10 +1,12 @@
 //! End-to-end regression checks use only the pre-existing Reader API, so the
 //! same tests can be compiled against main as a negative control.
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::reader_agent_language_fixture::{self as harness, AgentLanguageReader};
+use std::path::PathBuf;
 
 struct Fixture<'a> {
-    reader: Entity<Reader>,
+    reader: AgentLanguageReader,
     visual: &'a mut VisualTestContext,
     root: PathBuf,
     _directory: tempfile::TempDir,
@@ -37,30 +39,14 @@ fn open_with<'a>(cx: &'a mut TestAppContext, note: &str, source: &str) -> Fixtur
     .unwrap();
     // A wrong host-relative resolution has a real competing target.
     std::fs::write(root.join("project/target.md"), "# Wrong host target\n").unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        cx.set_reduce_motion(true);
-    });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some(note.into()),
-                    session_directory: Some(directory.path().join("state")),
-                    index_dir: Some(directory.path().join("index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    visual.simulate_resize(size(px(1400.), px(960.)));
+    cx.update(harness::init);
+    let (reader, visual) = AgentLanguageReader::open(
+        cx,
+        root.clone(),
+        note,
+        directory.path().join("state"),
+        directory.path().join("index"),
+    );
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert!(
@@ -68,7 +54,7 @@ fn open_with<'a>(cx: &'a mut TestAppContext, note: &str, source: &str) -> Fixtur
         "positive control: actual Reader document painted"
     );
     Fixture {
-        reader: reader.unwrap(),
+        reader,
         visual,
         root,
         _directory: directory,
@@ -118,21 +104,9 @@ fn issue2939_double_at_line_is_text_with_hint_not_an_import(cx: &mut TestAppCont
             .is_some(),
         "the ignored line carries its hint"
     );
-    let targets = f.reader.update(f.visual, |reader, _| {
-        reader
-            .agent_document
-            .as_ref()
-            .unwrap()
-            .imports
-            .links()
-            .iter()
-            .map(|link| link.import.target.clone())
-            .collect::<Vec<_>>()
-    });
+    let targets = f.visual.update(|_, cx| f.reader.import_targets(cx));
     assert_eq!(targets, ["../@AgentContract.md"]);
-    let ignored = f.reader.update(f.visual, |reader, _| {
-        reader.agent_document.as_ref().unwrap().imports.ignored()
-    });
+    let ignored = f.visual.update(|_, cx| f.reader.ignored_imports(cx));
     assert_eq!(
         ignored,
         [(
@@ -173,30 +147,31 @@ fn issue1588_line_click_and_inline_nested_expansion(cx: &mut TestAppContext) {
         .expect("expansion painted at the directive");
     assert!(body.origin.y >= line.bottom());
     let panel = f
-        .reader
-        .update(f.visual, |r, cx| r.render_agent_document(cx).is_some());
+        .visual
+        .update(|_, cx| f.reader.has_agent_document_panel(cx));
     assert!(panel, "auxiliary panel remains available");
     f.click("agent-disclosure-nested.md");
     assert!(f.visual.debug_bounds("agent-expanded-nested.md").is_some());
     f.click("agent-line-nested.md");
     assert_eq!(
-        f.reader
-            .read_with(f.visual, |r, _| r.pane.current_rel.clone()),
+        f.visual.update(|_, cx| f.reader.current_rel(cx)),
         "project/imports/nested.md"
     );
-    assert_eq!(std::fs::read_to_string(f.root.join("project/AGENTS.md")).unwrap(), "# Agent instructions\n\nBefore import.\n\n@imports/rules.md\n\nAfter import.\n\n```text\n@not-an-import.md\n```\n");
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("project/AGENTS.md")).unwrap(),
+        "# Agent instructions\n\nBefore import.\n\n@imports/rules.md\n\nAfter import.\n\n```text\n@not-an-import.md\n```\n"
+    );
 }
 #[gpui::test]
 fn issue1588_expanded_markdown_link_uses_imported_origin(cx: &mut TestAppContext) {
     let mut f = open(cx, "project/AGENTS.md");
     for live in [false, true] {
         if live {
-            f.reader.update_in(f.visual, |r, window, cx| {
-                r.open_note_at("project/AGENTS.md", None, None, window, cx)
-            });
+            f.visual
+                .update(|window, cx| f.reader.open_note("project/AGENTS.md", window, cx));
             f.draw();
-            f.reader
-                .update_in(f.visual, |r, window, cx| r.open_live_preview(window, cx));
+            f.visual
+                .update(|window, cx| f.reader.open_live_preview(window, cx));
             f.draw();
         }
         f.click("agent-disclosure-imports/rules.md");
@@ -212,8 +187,7 @@ fn issue1588_expanded_markdown_link_uses_imported_origin(cx: &mut TestAppContext
         );
         f.draw();
         assert_eq!(
-            f.reader
-                .read_with(f.visual, |r, _| r.pane.current_rel.clone()),
+            f.visual.update(|_, cx| f.reader.current_rel(cx)),
             "project/imports/target.md"
         );
     }
@@ -223,23 +197,11 @@ fn issue1588_entered_project_note_and_contract_keep_document_features(cx: &mut T
     let mut f = open(cx, "@AgentContract.md");
     assert!(!okilum_core::quick_open::FileFilter::Default.admits("@AgentContract.md"));
     assert!(okilum_core::quick_open::FileFilter::AgentFiles.admits("@AgentContract.md"));
-    f.reader.update(f.visual, |r, cx| {
-        r.project_open = true;
-        r.project_navigation.active = Some(okilum_t3::projects::Project {
-            folder: r.vault_root.clone(),
-            name: "Fixture project".into(),
-            kind: okilum_t3::projects::Kind::Code,
-            environment: None,
-            manager_project: None,
-            manager: okilum_t3::projects::Manager::NotStarted,
-            appearance: Default::default(),
-        });
-        cx.notify();
-    });
+    f.visual.update(|_, cx| f.reader.enter_fixture_project(cx));
     f.draw();
     assert!(
-        f.reader
-            .update(f.visual, |r, cx| r.render_agent_document(cx).is_some()),
+        f.visual
+            .update(|_, cx| f.reader.has_agent_document_panel(cx)),
         "entered-project note retains agent panel"
     );
     assert!(
@@ -252,12 +214,10 @@ fn issue1588_entered_project_note_and_contract_keep_document_features(cx: &mut T
 #[gpui::test]
 fn issue1588_source_command_click_and_live_preview_disclosure(cx: &mut TestAppContext) {
     let mut f = open(cx, "project/AGENTS.md");
-    f.reader
-        .update_in(f.visual, |r, window, cx| r.toggle_source(window, cx));
+    f.visual
+        .update(|window, cx| f.reader.toggle_source(window, cx));
     f.draw();
-    let input = f
-        .reader
-        .read_with(f.visual, |r, _| r.source_input().unwrap());
+    let input = f.visual.update(|_, cx| f.reader.source_input(cx).unwrap());
     let at = input.read_with(f.visual, |input, _| {
         let offset = input.value().find("@imports").unwrap();
         input
@@ -275,19 +235,16 @@ fn issue1588_source_command_click_and_live_preview_disclosure(cx: &mut TestAppCo
     );
     f.draw();
     assert_eq!(
-        f.reader
-            .read_with(f.visual, |r, _| r.pane.current_rel.clone()),
+        f.visual.update(|_, cx| f.reader.current_rel(cx)),
         "project/imports/rules.md"
     );
-    f.reader.update_in(f.visual, |r, window, cx| {
-        if r.pane.editing.is_some() {
-            r.toggle_source(window, cx);
-        }
-        r.open_note_at("project/AGENTS.md", None, None, window, cx);
+    f.visual.update(|window, cx| {
+        f.reader
+            .close_source_and_open_note("project/AGENTS.md", window, cx);
     });
     f.draw();
-    f.reader
-        .update_in(f.visual, |r, window, cx| r.open_live_preview(window, cx));
+    f.visual
+        .update(|window, cx| f.reader.open_live_preview(window, cx));
     f.draw();
     f.click("agent-disclosure-imports/rules.md");
     assert!(f
@@ -295,14 +252,14 @@ fn issue1588_source_command_click_and_live_preview_disclosure(cx: &mut TestAppCo
         .debug_bounds("agent-expanded-imports/rules.md")
         .is_some());
     f.visual
-        .update(|_, cx| reader_features::set_enabled(reader_features::Feature::Agents, false, cx));
+        .update(|_, cx| harness::set_agents_feature_enabled(false, cx));
     f.draw();
     assert!(f
         .visual
         .debug_bounds("agent-disclosure-imports/rules.md")
         .is_none());
     f.visual
-        .update(|_, cx| reader_features::set_enabled(reader_features::Feature::Agents, true, cx));
+        .update(|_, cx| harness::set_agents_feature_enabled(true, cx));
     f.draw();
     f.click("agent-disclosure-imports/rules.md");
     assert!(

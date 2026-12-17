@@ -27,6 +27,8 @@ mod paste_jobs;
 mod paste_upload;
 mod recovery;
 mod spelling;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use spelling::fixture as spelling_fixture;
 pub(crate) use spelling::{ApplySpellingCorrection, IgnoreSpellingMatch, ShowSpellingCorrections};
 mod status;
 mod tables;

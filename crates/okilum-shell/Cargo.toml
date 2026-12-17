@@ -246,6 +246,38 @@ name = "reader_incremental"
 path = "tests/reader_incremental.rs"
 required-features = ["reader-test-support"]
 
+# #2957 chords, agent imports, Edit spelling, image Save As, keymap settings,
+# and project terminal Reader tests (#3999, epic #3241).
+[[test]]
+name = "issue2957"
+path = "tests/issue2957.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_agent_imports"
+path = "tests/reader_agent_imports.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_spelling"
+path = "tests/reader_editor_spelling.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_image_actions_save"
+path = "tests/reader_image_actions_save.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_keymap"
+path = "tests/reader_keymap.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "project_terminal"
+path = "tests/project_terminal.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

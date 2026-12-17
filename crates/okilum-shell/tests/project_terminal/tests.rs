@@ -1,12 +1,18 @@
-use super::*;
-use crate::*;
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::project_terminal_fixture::{
+    self as harness, command, initial_for_project, open_project, process, setting_file, Launches,
+    OpenTerminal, ProjectTerminalReader,
+};
+#[cfg(target_os = "linux")]
+use okilum_shell::project_terminal_fixture::{excluded, folder_launch};
+#[cfg(target_os = "linux")]
+use std::path::{Path, PathBuf};
 
 #[gpui::test]
 fn shortcuts_preserve_input_conflicts_and_are_shown_in_keyboard_settings(cx: &mut TestAppContext) {
     let keymap = cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
+        harness::test_init_and_bind_keys(cx);
         gpui::Keymap::new(cx.key_bindings().borrow().bindings().cloned().collect())
     });
     let matches = |key: &str, contexts: &[&str]| {
@@ -41,15 +47,10 @@ fn shortcuts_preserve_input_conflicts_and_are_shown_in_keyboard_settings(cx: &mu
     }
     assert!(
         matches("ctrl-`", &["Reader", "ReaderSource", "Input"])
-            .contains(&reader_editor::format::ToggleInlineCode::name_for_type()),
+            .contains(&harness::toggle_inline_code_action_name()),
         "positive control: the editor conflict remains bound"
     );
-    let rows = reader_shortcuts::rows(&keymap, platform::labels::Os::CURRENT);
-    let row = rows
-        .iter()
-        .find(|row| row.label == "Open terminal")
-        .unwrap();
-    assert_eq!(row.keys.len(), 2);
+    assert_eq!(harness::open_terminal_shortcut_count(&keymap), 2);
 }
 
 #[gpui::test]
@@ -59,36 +60,15 @@ fn keys_menu_and_palette_reach_the_project_launcher_fake(cx: &mut TestAppContext
     std::fs::create_dir_all(root.join("ops")).unwrap();
     std::fs::write(root.join("ops/project.yaml"), "kind: knowledge\n").unwrap();
     std::fs::write(root.join("One.md"), "# One\n").unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
-        cx.set_global(Launches::default());
-    });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("One.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    panel_settings_override: Some(fixture.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
-    visual.run_until_parked();
-    reader.update_in(visual, |this, window, cx| {
-        this.project_navigation.active = Some(okilum_t3::projects::Project::read(&root).unwrap());
-        this.focus_handle.focus(window, cx);
-    });
+    let (reader, visual) = ProjectTerminalReader::open(
+        cx,
+        root.clone(),
+        "One.md",
+        fixture.path().join("index"),
+        fixture.path().join("state"),
+        fixture.path().join("panels.json"),
+    );
+    visual.update(|window, cx| reader.set_active_project_and_focus(&root, window, cx));
     for (ix, key) in ["secondary-j", "ctrl-`"].iter().enumerate() {
         visual.simulate_keystrokes(key);
         visual.run_until_parked();
@@ -97,37 +77,20 @@ fn keys_menu_and_palette_reach_the_project_launcher_fake(cx: &mut TestAppContext
     // Manager menu's path-based entry uses the same project launcher.
     visual.update(|window, cx| open_project(root.clone(), window, cx));
     visual.update(|_, cx| assert_eq!(cx.global::<Launches>().0.len(), 3));
-    reader.update_in(visual, |this, window, cx| {
-        this.open_quick_open(false, window, cx);
-        this.quick_open
-            .input
-            .update(cx, |input, cx| input.set_value("terminal", window, cx));
-        this.refresh_quick_open(cx);
-    });
+    visual.update(|window, cx| reader.open_quick_open_with_query("terminal", window, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |this, cx| {
-        let items = this.palette_items();
-        assert!(items
-            .iter()
-            .any(|(_, item)| matches!(item, quick_open::PaletteItem::OpenTerminal)));
-        assert!(items
-            .iter()
-            .any(|(_, item)| matches!(item, quick_open::PaletteItem::TerminalSettings)));
-        assert!(!reader_shortcuts::all_shortcuts(&OpenTerminal, cx).is_empty());
+    visual.update(|_, cx| {
+        let (has_open, has_settings) = reader.palette_has_terminal_entries(cx);
+        assert!(has_open);
+        assert!(has_settings);
+        assert!(harness::has_open_terminal_shortcuts(cx));
     });
     // The palette's focused Input retains both keys. Entering its terminal
     // row explicitly still invokes the launch handler.
     visual.simulate_keystrokes("secondary-j ctrl-`");
     visual.run_until_parked();
     visual.update(|_, cx| assert_eq!(cx.global::<Launches>().0.len(), 3));
-    reader.update_in(visual, |this, window, cx| {
-        let ix = this
-            .palette_items()
-            .iter()
-            .position(|(_, item)| matches!(item, quick_open::PaletteItem::OpenTerminal))
-            .unwrap();
-        this.open_palette_item(ix, window, cx);
-    });
+    visual.update(|window, cx| reader.open_palette_terminal_item(window, cx));
     visual.update(|_, cx| assert_eq!(cx.global::<Launches>().0, vec![root.clone(); 4]));
 }
 

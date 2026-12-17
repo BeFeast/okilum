@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use okilum_core::note_files::PreparedCopy;
 use std::io::Read as _;
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
     static HOLD: std::cell::RefCell<Option<futures::channel::oneshot::Receiver<()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -243,7 +243,7 @@ impl Reader {
                 .background_executor()
                 .spawn(async move { source.prepare(&work, &destination, &drafts) })
                 .await;
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             if let Some(hold) = HOLD.with(|hold| hold.borrow_mut().take()) {
                 let _ = hold.await;
             }
@@ -273,5 +273,5 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

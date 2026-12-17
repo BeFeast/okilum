@@ -10,7 +10,11 @@ PREFIX = 'reader_keymap::tests::keymap_2626_'
 
 
 def run(package, name, *args):
-    command = ['cargo', 'test', '--locked', '-p', package, '--lib', name, '--', *args]
+    if package == 'okilum-shell':
+        target = ['--features', 'okilum-shell/reader-test-support', '--test', 'reader_keymap']
+    else:
+        target = ['--lib']
+    command = ['cargo', 'test', '--locked', '-p', package, *target, name, '--', *args]
     result = subprocess.run(command, cwd=ROOT,
                             capture_output=True, text=True, timeout=1200)
     print(result.stdout, end='', flush=True)

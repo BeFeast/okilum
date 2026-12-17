@@ -53,8 +53,6 @@ input::Tab
 input::ToggleCodeActions
 input::Undo
 inspector::ToggleInspector
-keymap_fixture::First
-keymap_fixture::Second
 kubernetes_workspace::FocusResourceFilter
 kubernetes_workspace::OpenSelectedLogs
 kubernetes_workspace::SelectNextResource

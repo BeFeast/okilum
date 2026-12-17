@@ -1,6 +1,7 @@
-//! Fixture entry points for the agent language integration harness
-//! (`tests/reader_agent_language.rs`, #3987, epic #3241). Compiled only into
-//! the `reader-test-support` library; `Reader` stays private to the app and is
+//! Fixture entry points for the agent language and agent imports integration
+//! harnesses (`tests/reader_agent_language.rs` #3987,
+//! `tests/reader_agent_imports.rs` #3999, epic #3241). Compiled only into the
+//! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use super::*;
 use gpui::{size, TestAppContext, VisualTestContext};
@@ -115,4 +116,70 @@ impl AgentLanguageReader {
         self.entity
             .update(cx, |r, cx| r.agent_language_policy_changed(cx));
     }
+
+    pub fn import_targets(&self, cx: &App) -> Vec<String> {
+        self.entity
+            .read(cx)
+            .agent_document
+            .as_ref()
+            .unwrap()
+            .imports
+            .links()
+            .iter()
+            .map(|link| link.import.target.clone())
+            .collect()
+    }
+
+    pub fn ignored_imports(&self, cx: &App) -> Vec<(usize, String)> {
+        self.entity
+            .read(cx)
+            .agent_document
+            .as_ref()
+            .unwrap()
+            .imports
+            .ignored()
+    }
+
+    pub fn has_agent_document_panel(&self, cx: &mut App) -> bool {
+        self.entity
+            .update(cx, |r, cx| r.render_agent_document(cx).is_some())
+    }
+
+    pub fn current_rel(&self, cx: &App) -> String {
+        self.entity.read(cx).pane.current_rel.clone()
+    }
+
+    pub fn open_note(&self, rel: &str, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.open_note_at(rel, None, None, window, cx));
+    }
+
+    pub fn close_source_and_open_note(&self, rel: &str, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            if r.pane.editing.is_some() {
+                r.toggle_source(window, cx);
+            }
+            r.open_note_at(rel, None, None, window, cx);
+        });
+    }
+
+    pub fn enter_fixture_project(&self, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.project_open = true;
+            r.project_navigation.active = Some(okilum_t3::projects::Project {
+                folder: r.vault_root.clone(),
+                name: "Fixture project".into(),
+                kind: okilum_t3::projects::Kind::Code,
+                environment: None,
+                manager_project: None,
+                manager: okilum_t3::projects::Manager::NotStarted,
+                appearance: Default::default(),
+            });
+            cx.notify();
+        });
+    }
+}
+
+pub fn set_agents_feature_enabled(enabled: bool, cx: &mut App) {
+    reader_features::set_enabled(reader_features::Feature::Agents, enabled, cx);
 }

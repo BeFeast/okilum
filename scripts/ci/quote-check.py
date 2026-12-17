@@ -42,8 +42,23 @@ def main():
         assert path.read_bytes() == original
     inventory = run('quote_2625_', '--list', include_editor=True)
     assert inventory.returncode == 0
-    assert len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M)) >= 5
+    keymap_cmd = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
+                  '--features', 'okilum-shell/reader-test-support',
+                  '--test', 'reader_keymap', 'quote_2625_', '--']
+    keymap_inv = subprocess.run(keymap_cmd + ['--list'], cwd=ROOT,
+                                capture_output=True, text=True, timeout=1200)
+    print(keymap_inv.stdout, end='', flush=True)
+    print(keymap_inv.stderr, end='', flush=True)
+    assert keymap_inv.returncode == 0
+    found = (len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M))
+             + len(re.findall(r'^.*quote_2625_.*: test$', keymap_inv.stdout, re.M)))
+    assert found >= 5
     assert run('quote_2625_', '--nocapture', '--test-threads=1', include_editor=True).returncode == 0
+    keymap_run = subprocess.run(keymap_cmd + ['--nocapture', '--test-threads=1'], cwd=ROOT,
+                                capture_output=True, text=True, timeout=1200)
+    print(keymap_run.stdout, end='', flush=True)
+    print(keymap_run.stderr, end='', flush=True)
+    assert keymap_run.returncode == 0
     print('QUOTE_RESTORED_PASS', flush=True)
 
 

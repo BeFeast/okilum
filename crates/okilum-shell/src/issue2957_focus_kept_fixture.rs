@@ -1,7 +1,8 @@
-//! Fixture entry points for the #2957 focus integration harness
-//! (`tests/issue2957_focus_kept.rs`, #3987, epic #3241). Compiled only into
-//! the `reader-test-support` library; `Reader` stays private to the app and is
-//! reached through the narrow handle below.
+//! Fixture entry points for the #2957 focus integration harnesses
+//! (`tests/issue2957_focus_kept.rs` #3987, `tests/issue2957.rs` #3999,
+//! epic #3241). Compiled only into the `reader-test-support` library;
+//! `Reader` stays private to the app and is reached through the narrow handle
+//! below.
 use super::*;
 use gpui::{TestAppContext, VisualTestContext};
 
@@ -41,14 +42,38 @@ impl FocusReader {
         session_directory: PathBuf,
         index_dir: PathBuf,
     ) -> (Self, &'a mut VisualTestContext) {
-        let note = note.to_owned();
+        Self::open_with_note(
+            cx,
+            vault,
+            Some(note.to_owned()),
+            session_directory,
+            index_dir,
+        )
+    }
+
+    pub fn open_empty(
+        cx: &mut TestAppContext,
+        vault: PathBuf,
+        session_directory: PathBuf,
+        index_dir: PathBuf,
+    ) -> (Self, &mut VisualTestContext) {
+        Self::open_with_note(cx, vault, None, session_directory, index_dir)
+    }
+
+    fn open_with_note(
+        cx: &mut TestAppContext,
+        vault: PathBuf,
+        note: Option<String>,
+        session_directory: PathBuf,
+        index_dir: PathBuf,
+    ) -> (Self, &mut VisualTestContext) {
         let mut reader = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
             let entity = cx.new(|cx| {
                 let mut reader = Reader::new(
                     Opts {
                         vault: Some(vault),
-                        note: Some(note),
+                        note,
                         session_directory: Some(session_directory),
                         index_dir: Some(index_dir),
                         ..Default::default()
@@ -78,6 +103,17 @@ impl FocusReader {
             r.panels.open(panel);
             cx.notify();
         });
+    }
+
+    pub fn close_panel(&self, panel: Panel, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.panels.close(panel);
+            cx.notify();
+        });
+    }
+
+    pub fn is_overlay_layout(&self, cx: &App) -> bool {
+        reader_layout::overlay(f32::from(self.entity.read(cx).body_bounds.size.width))
     }
 
     /// `panel` is drawn at the current body width.
@@ -147,6 +183,73 @@ impl FocusReader {
             r.renaming = None;
             let focus = r.pane.content.read(cx).focus_handle().clone();
             focus.focus(window, cx);
+            cx.notify();
+        });
+    }
+
+    /// Asserts that a Formatted code viewer preview is open with loaded content
+    /// and not in Edit mode.
+    pub fn assert_formatted_code_loaded(&self, cx: &App) {
+        let r = self.entity.read(cx);
+        let preview = r
+            .pane
+            .file_preview
+            .as_ref()
+            .expect("JSON opens as a file preview");
+        let code = preview
+            .code
+            .as_ref()
+            .expect("JSON opens in the code viewer");
+        assert_eq!(
+            code.read(cx).active_view(),
+            reader_code_file::View::Formatted
+        );
+        assert!(code.read(cx).input().is_some(), "content loaded");
+        assert!(r.pane.editing.is_none(), "read-only view, not Edit");
+    }
+
+    pub fn code_contains_focus(&self, window: &Window, cx: &App) -> bool {
+        let code = self
+            .entity
+            .read(cx)
+            .pane
+            .file_preview
+            .as_ref()
+            .unwrap()
+            .code
+            .as_ref()
+            .unwrap();
+        code.read(cx).contains_focus(window, cx)
+    }
+
+    pub fn edit_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.entity
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .input()
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    pub fn selected_file_is_empty(&self, cx: &App) -> bool {
+        self.entity.read(cx).selected_file().is_empty()
+    }
+
+    pub fn showing_now_feed(&self, cx: &App) -> bool {
+        self.entity.read(cx).showing_now_feed()
+    }
+
+    pub fn set_now_enabled(&self, enabled: bool, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.set_now_enabled(enabled, window, cx));
+    }
+
+    pub fn focus_reader(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.focus_handle.focus(window, cx);
             cx.notify();
         });
     }

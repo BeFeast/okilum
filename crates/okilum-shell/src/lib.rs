@@ -168,10 +168,8 @@ mod reader_workbench;
 use okilum_shell_platform::t3_sign_in_cli;
 mod vault_name;
 mod version_info;
-use reader_link_navigation::handle_link;
-#[cfg(test)]
-mod reader_agent_imports_tests;
 pub(crate) use okilum_shell_kit::reader_agent_search;
+use reader_link_navigation::handle_link;
 mod reader_agents_offer;
 mod reader_document_decorations;
 mod reader_features;
@@ -1819,9 +1817,6 @@ mod issue2821_tests;
 mod issue2825_stack_tests;
 
 #[cfg(test)]
-mod issue2957_tests;
-
-#[cfg(test)]
 mod action_inventory_tests;
 
 /// Fixture entry points of `tests/reader_log.rs` (epic #3241).
@@ -1840,15 +1835,20 @@ pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
 /// (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
-/// Fixture entry points of `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
+/// Fixture entry points of `tests/issue2957_focus_kept.rs` (#3987) and
+/// `tests/issue2957.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod issue2957_focus_kept_fixture;
-/// Fixture entry points of `tests/reader_agent_language.rs` (#3987, epic #3241).
+/// Fixture entry points of `tests/reader_agent_language.rs` (#3987) and
+/// `tests/reader_agent_imports.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_agent_language_fixture;
 /// Fixture entry points of `tests/project.rs` (#3981, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
+/// Fixture entry points of `tests/project_terminal.rs` (#3999, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use project_terminal::fixture as project_terminal_fixture;
 /// Fixture entry points of `tests/reader_capture.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;
@@ -1866,15 +1866,24 @@ pub use reader_editor::context_menu_fixture as reader_editor_context_menu_fixtur
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
+/// Fixture entry points of `tests/reader_editor_spelling.rs` (#3999, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_editor::spelling_fixture as reader_editor_spelling_fixture;
 /// Fixture entry points of `tests/reader_feedback.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_feedback::fixture as reader_feedback_fixture;
 /// Fixture entry points of `tests/reader_har.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_har::fixture as reader_har_fixture;
+/// Fixture entry points of `tests/reader_image_actions_save.rs` (#3999, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_image_actions::save_fixture as reader_image_save_fixture;
 /// Fixture entry points of `tests/reader_incremental.rs` (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_incremental::fixture as reader_incremental_fixture;
+/// Fixture entry points of `tests/reader_keymap.rs` (#3999, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_keymap::fixture as reader_keymap_fixture;
 /// Fixture entry points of `tests/reader_open.rs` (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_open::missing_note_fixture as reader_open_missing_note_fixture;

@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(test)]
-pub(super) use okilum_shell_platform::reader_keymap_panel::matches_query;
 pub(crate) use okilum_shell_platform::reader_keymap_panel::KeyboardSettings;
 use std::rc::Rc;
 
