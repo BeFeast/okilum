@@ -154,7 +154,7 @@ jobs:
       run: |
         # #3109: the Velopack hook stops Sync first and keeps Okilum\Sync on NTFS.
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
-        $shellList = & cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --list
+        $shellList = & cargo test --locked -p okilum-shell --features reader-test-support --test app_footprint app_footprint::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $platformList = & cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --list
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -176,7 +176,7 @@ jobs:
         }
         cargo test --locked -p okilum-shell-platform --lib app_footprint_purge::tests:: -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        cargo test --locked -p okilum-shell --lib app_footprint::tests:: -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --features reader-test-support --test app_footprint app_footprint::tests:: -- --nocapture --test-threads=1
         exit $LASTEXITCODE
 
     - name: Run owned non-modal tool regressions
@@ -191,7 +191,7 @@ jobs:
         }
         cargo test --locked -p okilum-shell-platform --lib reader_owned_windows:: -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        cargo test --locked -p okilum-shell --lib owned_ -- --nocapture --test-threads=1
+        cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings owned_ -- --nocapture --test-threads=1
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # The owned Feedback window runs from the reader-test-support integration target (#3977).
         cargo test --locked -p okilum-shell --features reader-test-support --test reader_feedback owned_ -- --nocapture --test-threads=1

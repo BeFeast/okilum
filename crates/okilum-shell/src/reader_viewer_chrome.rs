@@ -18,7 +18,7 @@ thread_local! {
 
 // Header slot instrumentation for the app's tests and the reader-test-support
 // harnesses (tests/reader_log.rs).
-#[cfg(feature = "reader-test-support")]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
     static HEADER_RENDERS: std::cell::RefCell<std::collections::HashMap<EntityId, usize>> = Default::default();
 }
@@ -29,7 +29,7 @@ thread_local! {
     static RENDERED_ACTIONS: std::cell::RefCell<std::collections::HashMap<EntityId, Vec<RenderedAction>>> = Default::default();
 }
 
-#[cfg(feature = "reader-test-support")]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn header_renders(reader: EntityId) -> usize {
     HEADER_RENDERS.with(|counts| counts.borrow().get(&reader).copied().unwrap_or(0))
 }
@@ -502,7 +502,7 @@ impl Reader {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        #[cfg(feature = "reader-test-support")]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         HEADER_RENDERS.with(|counts| {
             *counts.borrow_mut().entry(cx.entity_id()).or_default() += 1;
         });

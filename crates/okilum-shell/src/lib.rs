@@ -278,8 +278,6 @@ use okilum_core::{Backlink, Searcher, Vault, VaultWatcher};
 // Former app modules, now in okilum-shell-kit (#3233); `crate::brand::…`
 // paths keep working through these imports.
 use okilum_shell_kit::appearance::{appearance_settings_path, AppearancePreference};
-#[cfg(test)]
-use okilum_shell_kit::reader_layout::READER_MAX_WIDTH;
 use okilum_shell_kit::{
     brand, count_label, reader_history, reader_projects_help, reader_recent_vaults, reader_sidebar,
 };
@@ -370,7 +368,7 @@ fn set_appearance(
 }
 /// One app-wide color theme (#349); Light/Dark/System stays a separate choice.
 fn set_theme(theme: brand::ThemeId, vault: Option<&Path>, window: &mut Window, cx: &mut App) {
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     cx.set_global(theme_picker::ThemeActionVault(vault.map(Path::to_path_buf)));
     cx.set_global(brand::ThemeChoice(theme));
     sync_appearance(window, cx);
@@ -382,9 +380,9 @@ fn set_theme(theme: brand::ThemeId, vault: Option<&Path>, window: &mut Window, c
     save_appearance(vault, cx);
 }
 fn save_appearance(vault: Option<&Path>, cx: &App) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     let _ = (vault, cx);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "reader-test-support")))]
     if let Some(path) = appearance_settings_path().filter(|path| {
         // Never write presentation state into the opened canonical tree.
         vault.is_none_or(|vault| reader_layout::settings_path_at(vault, path.clone()).is_some())
@@ -413,6 +411,7 @@ fn save_appearance(vault: Option<&Path>, cx: &App) {
         }
     }
 }
+#[cfg(any(test, not(feature = "reader-test-support")))]
 fn appearance_settings_json(appearance: &str, theme: brand::ThemeId) -> serde_json::Value {
     serde_json::json!({ "appearance": appearance, "theme": theme.key() })
 }
@@ -1939,9 +1938,15 @@ pub mod editor_allocation_work {
 /// epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod windows_note_clipboard_reader_fixture;
+/// Fixture entry points of `tests/app_footprint.rs` (#4005, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use app_footprint::fixture as app_footprint_fixture;
 /// Fixture entry points of `tests/reader_document_menu.rs` (#4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_document_menu::fixture as reader_document_menu_fixture;
+/// Fixture entry points of `tests/reader_settings.rs` (#4005, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_settings::fixture as reader_settings_fixture;
 /// Fixture entry points of `tests/reader_tree_follow.rs` (#4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_follow::fixture as reader_tree_follow_fixture;

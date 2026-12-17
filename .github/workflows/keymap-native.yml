@@ -95,7 +95,7 @@ jobs:
           }
           run_filter okilum-shell-platform keymap_2626_ --lib
           run_filter okilum-shell keymap_2626_ --features okilum-shell/reader-test-support --test reader_keymap
-          run_filter okilum-shell issue2798_ --lib
+          run_filter okilum-shell issue2798_ --features okilum-shell/reader-test-support --test reader_settings
           python3 scripts/ci/settings-navigation-check.py
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/keymap-check.py

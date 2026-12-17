@@ -69,7 +69,7 @@ def main():
         ("okilum-sync-controller", "--lib", "sidecar::macos::bootstrap::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::authority::launch::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::macos::uninstall::tests::"),
-        ("okilum-shell", "--lib", "app_footprint::tests::a_refused_sync_stop_removes_nothing"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "app_footprint"], "app_footprint::tests::a_refused_sync_stop_removes_nothing"),
         ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::purge_keeps_sync_identity_inside_a_config_root_that_shares_its_folder"),
         ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::a_symlinked_config_root_is_never_followed_or_emptied"),
         ("okilum-shell-platform", "--lib", "app_footprint_purge::tests::kept_paths_match_a_config_root_reached_through_a_symlinked_home"),

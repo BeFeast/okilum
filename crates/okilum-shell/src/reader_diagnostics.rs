@@ -4,7 +4,7 @@ use super::*;
 
 #[cfg(any(unix, windows))]
 pub(super) use okilum_shell_platform::diagnostic_trace::record_move_preview;
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) use okilum_shell_platform::diagnostic_trace::LOG_FILE;
 pub(crate) use okilum_shell_platform::diagnostic_trace::{
     feedback_delivery, feedback_log_path, network_failure, phase, record_failure,
@@ -29,7 +29,7 @@ pub(crate) fn start_details() -> impl FnOnce() -> serde_json::Value + Send + 'st
 }
 
 /// Test support (#2805): the logged events of one phase, in order.
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 // Its callers are Linux window-control tests (macos-sync lint, -D dead-code).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn logged(state: &Path, phase: &str) -> Vec<serde_json::Value> {
@@ -43,7 +43,7 @@ pub(crate) fn logged(state: &Path, phase: &str) -> Vec<serde_json::Value> {
 
 /// Test support (#2805): log closes under a fresh trace and draw GNOME's
 /// client-side window controls, which test windows otherwise never show.
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 // Its callers are Linux window-control tests (macos-sync lint, -D dead-code).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn record_closes_with_drawn_controls(state: &Path, cx: &mut App) {

@@ -100,11 +100,17 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/code-core-tests.txt"
             cargo test --locked -p okilum-core "$filter" -- --nocapture --test-threads=1
           done
-          filters=(reader_service_storage::tests:: service2772_ issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
+          filters=(reader_service_storage::tests:: service2772_)
           for filter in "${filters[@]}"; do
             cargo test --locked -p okilum-shell --lib "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
+          done
+          settings_filters=(issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
+          for filter in "${settings_filters[@]}"; do
+            cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+            grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
+            cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings "$filter" -- --nocapture --test-threads=1
           done
           cargo test --locked -p okilum-shell --features reader-test-support --test reader_project_create reader_project_create::tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"

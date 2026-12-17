@@ -95,11 +95,14 @@ run_tests okilum-shell-kit --lib reader_features::tests::missing_application_pre
 run_tests okilum-shell-kit --lib reader_features::tests::new_profile_is_core_only_and_preferences_survive_reopen_without_touching_data --exact
 run_tests okilum-shell-kit --lib reader_features::tests::invalid_profile_is_preserved_and_disabling_still_revokes_when_storage_fails --exact
 # #2755/#2770: integrated caption, original-press dispatch, Close and ownership.
-run_tests okilum-shell --lib reader_settings::tests::issue2755_
-run_tests okilum-shell --lib issue2770_
-run_tests okilum-shell --lib reader_settings::tests::window_chrome_settings_about_
-run_tests okilum-shell --lib reader_settings::tests::about_keeps_each_reader_owner_and_reuses_only_its_own_window
-run_tests okilum-shell --lib reader_settings::tests::owned_settings_center_reuse_escape_and_close_with_owner
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_settings reader_settings::tests::issue2755_
+run_tests okilum-shell --test=reader_settings issue2770_
+run_tests okilum-shell --test=reader_settings reader_settings::tests::window_chrome_settings_about_
+run_tests okilum-shell --test=reader_settings reader_settings::tests::about_keeps_each_reader_owner_and_reuses_only_its_own_window
+run_tests okilum-shell --test=reader_settings reader_settings::tests::owned_settings_center_reuse_escape_and_close_with_owner
+cargo_args=("${base_cargo_args[@]}")
 
 # #2518: run the real-paint, missing-snapshot and row-measurement controls as
 # an explicit non-empty group, in addition to their feed/native module suites.
@@ -171,7 +174,9 @@ run_tests okilum-shell --lib prepared_links::tests::the_first_click_on_a_link_op
 # #1248: the .stignore offer for a Syncthing vault (core detection and append, the offer, Settings).
 run_tests okilum-core --lib syncthing_ignore::
 run_tests okilum-shell --lib reader_stignore::
-run_tests okilum-shell --lib reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_settings reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
+cargo_args=("${base_cargo_args[@]}")
 # The shell has a single binary target; avoid example/test harnesses with zero matches.
 # #1510: dispatch unit tests run on hosted macOS; the real-NSApp fixture is
 # ignored because hosted runners cannot establish an active/key application.

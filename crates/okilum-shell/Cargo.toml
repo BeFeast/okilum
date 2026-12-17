@@ -295,6 +295,17 @@ required-features = ["reader-test-support"]
 name = "reader_document_menu"
 path = "tests/reader_document_menu.rs"
 required-features = ["reader-test-support"]
+
+# Settings window and app footprint / uninstall tests (#4005, epic #3241).
+[[test]]
+name = "reader_settings"
+path = "tests/reader_settings.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "app_footprint"
+path = "tests/app_footprint.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

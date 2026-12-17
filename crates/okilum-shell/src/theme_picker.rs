@@ -9,9 +9,9 @@ use okilum_shell_kit::theme_picker_card::card;
 
 /// Captures the actual UI action's canonical-root guard in tests; preference
 /// writes are disabled by the existing test-only `save_appearance` boundary.
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) struct ThemeActionVault(pub Option<PathBuf>);
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 impl Global for ThemeActionVault {}
 
 pub(crate) struct ThemePicker {

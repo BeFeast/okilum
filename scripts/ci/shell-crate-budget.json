@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 151015,
+      "max_lines": 148315,
       "measured": {
-        "lines": 150015,
-        "commit": "Move attachment_index, tree keyboard, file outline panel, code file view, manager performance, tree follow, and document menu reveal tests into integration harnesses (Fixes #4000, Refs #3241)",
+        "lines": 147315,
+        "commit": "Move reader_settings and app_footprint unit test suites into integration harnesses (Fixes #4005, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 151895,
-        "reason": "Seven unit suites (~1,710 lines) under src/reader_incremental/attachment_index_tests.rs, reader_tree_preview/keyboard_tests.rs, reader_file_outline/tests.rs, reader_code_file/view_tests.rs, project/performance/tests.rs, reader_tree_follow/tests.rs, and reader_document_menu/reveal_tests.rs now run from reader_incremental_attachment, reader_tree_preview/, reader_file_outline/panel_tests.rs, reader_code_file/, project/performance/, reader_tree_follow.rs, and reader_document_menu.rs via reader-test-support fixtures. Rebased on #3999 (150,895 lines); this commit has 150,015 (-880), leaving 1,000 lines of headroom."
+        "lowered_from": 151015,
+        "reason": "Inline #[cfg(test)] suites from src/reader_settings.rs (~2,075 lines) and src/app_footprint.rs (~1,428 lines) now run as tests/reader_settings.rs and tests/app_footprint.rs via reader-test-support fixtures (reader_settings::fixture and app_footprint::fixture). Rebased on #3965; this commit measures 147,315 lines under crates/okilum-shell/src, leaving 1,000 lines of headroom."
       },
       "raised": [
         {

@@ -66,7 +66,7 @@ suite issue2049 120 cargo test --locked -p okilum-shell -p okilum-shell-sync --f
 suite appimage 120 cargo test -p okilum-appimage --all-features --no-fail-fast -- --test-threads=1
 suite http-updates 180 cargo test --locked -p okilum-http --features updates --no-fail-fast
 # #2572: retain a separate non-empty verdict for unified Vaults and log sources.
-suite issue2572 120 cargo test --locked -p okilum-shell --lib issue2572_ -- --nocapture
+suite issue2572 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_settings issue2572_ -- --nocapture
 # #1587: preserve explicit non-empty classifier/tree/badge click evidence.
 suite issue1587 120 cargo test --locked -p okilum-shell -p okilum-shell-text --lib issue1587_ -- --nocapture
 suite issue1622 120 cargo test --locked -p okilum-shell --lib issue1622_ -- --nocapture

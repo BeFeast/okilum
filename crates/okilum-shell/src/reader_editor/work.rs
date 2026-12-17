@@ -66,7 +66,7 @@ struct Meter;
 
 /// Installed by integration harness binaries that measure through
 /// [`reset`]/[`take`] while the library is built without `cfg(test)`.
-#[cfg(feature = "reader-test-support")]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub struct IntegrationAllocator;
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! The UI layout lives in `okilum_shell_platform::about` (epic #3241).
 use super::*;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(feature = "reader-test-support", not(test))))]
 pub(crate) fn show_from_menu(cx: &mut App) {
     reader_settings::show_about(cx);
 }

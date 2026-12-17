@@ -276,12 +276,9 @@ impl TreeKeyboardReader {
         self.entity.read(cx).pane.navigation.history.clone()
     }
 
-    pub fn notifications_empty_app(&self, window: &Window, cx: &App) -> bool {
-        Root::read(window, cx)
-            .notification
-            .read(cx)
-            .notifications()
-            .is_empty()
+    pub fn notifications_empty_app(&self, window: &mut Window, cx: &mut App) -> bool {
+        use gpui_component::WindowExt as _;
+        window.notifications(cx).is_empty()
     }
 
     pub fn current_rel(&self, visual: &VisualTestContext) -> String {
