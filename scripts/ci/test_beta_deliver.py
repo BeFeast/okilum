@@ -924,5 +924,40 @@ class Units(unittest.TestCase):
         self.assertIn('OKILUM_APPIMAGE_UPDATE_RECEIPT', unset)
 
 
+class UnpackedHelpers(unittest.TestCase):
+    def test_type2_appimage_header(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            real = root / 'real.AppImage'
+            real.write_bytes(b'\x7fELF' + b'\x00' * 4 + b'AI\x02')
+            self.assertTrue(D.looks_like_type2_appimage(real))
+            fake = root / 'fake.AppImage'
+            fake.write_bytes(b'AI\x02')
+            self.assertFalse(D.looks_like_type2_appimage(fake))
+
+    def test_promote_squashfs_extract(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / 'next'
+            runtime = root / 'squashfs-root' / 'usr' / 'bin' / 'okilum'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text('#!/bin/sh\n', encoding='utf-8')
+            runtime.chmod(0o755)
+            self.assertTrue(D.promote_squashfs_extract(root))
+            self.assertTrue((root / 'usr' / 'bin' / 'okilum').is_file())
+
+    def test_restore_without_previous_clears_active(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            share = root / 'okilum'
+            share.mkdir()
+            image = share / 'Okilum.AppImage'
+            image.write_bytes(b'image')
+            D.atomic_write(image.parent / '.unpacked-active', '9000\n')
+            stage = root / 'stage'
+            stage.mkdir()
+            self.assertTrue(D.restore_previous_unpacked_active(image, stage))
+            self.assertFalse((image.parent / '.unpacked-active').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

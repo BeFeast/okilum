@@ -712,7 +712,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         mv -f -- "$stage/previous.AppImage" "$target"
         sync -- "$target" "$parent"
         restore_previous_build_record_sh "$stage" "$target"
-        restore_previous_unpacked_active_sh "$stage" || true
+        restore_previous_unpacked_active_sh "$stage"
         rm -f -- "$state"
         sync -- "$parent"
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
@@ -793,7 +793,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appi
 fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
 sync -- "$target" "$parent"
-restore_previous_unpacked_active_sh "$best_stage" || true
+restore_previous_unpacked_active_sh "$best_stage"
 if test -n "$_prev_build"; then
     commit_incoming_build_record_sh "$target"
 elif test "$target_name" = Okilum.AppImage; then
@@ -1664,18 +1664,22 @@ fn exec_image(
     rolled_back_stage: Option<&Path>,
 ) -> std::io::Error {
     if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
+        let mut bundled = format!(
+            "{}:{}",
+            appdir.join("usr/lib").display(),
+            appdir.join("usr/lib/x86_64-linux-gnu").display()
+        );
+        if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+            if !existing.is_empty() {
+                bundled.push(':');
+                bundled.push_str(&existing);
+            }
+        }
         let mut command = Command::new(&binary);
         command
             .args(args)
             .env("APPDIR", &appdir)
-            .env(
-                "LD_LIBRARY_PATH",
-                format!(
-                    "{}:{}",
-                    appdir.join("usr/lib").display(),
-                    appdir.join("usr/lib/x86_64-linux-gnu").display()
-                ),
-            )
+            .env("LD_LIBRARY_PATH", bundled)
             .env_remove("APPIMAGE")
             .env_remove("APPIMAGE_EXTRACT_AND_RUN")
             .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");

@@ -569,7 +569,7 @@ pub(crate) fn install_with_desktop_changed(
     }
     if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage"))
         && owned(&image).is_ok()
-        && looks_like_appimage(&image)
+        && crate::unpacked::looks_like_type2_appimage(&image)
     {
         let publish_build = committed_build(&image).unwrap_or(build);
         let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
@@ -581,15 +581,6 @@ pub(crate) fn install_with_desktop_changed(
         let _ = crate::unpacked::prune_versions(&image, &retain);
     }
     Ok((image, desktop_changed))
-}
-
-fn looks_like_appimage(path: &Path) -> bool {
-    use std::io::Read;
-    let mut header = [0u8; 8];
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    file.read_exact(&mut header).is_ok() && header.starts_with(b"AI")
 }
 
 /// Locks and ownership proof taken before uninstall deletes anything else.
