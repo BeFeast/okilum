@@ -113,6 +113,48 @@ pub fn prose_spans(text: &str) -> Vec<Range<usize>> {
     prose
 }
 
+/// For each line of `text` (matching `text.split_inclusive('\n')`), returns
+/// `true` if that line is inside a fenced or indented code block.
+pub(crate) fn code_block_lines(text: &str) -> Vec<bool> {
+    let mut fence: Option<Fence> = None;
+    let mut prev_blank = true;
+    let mut prev_indented_code = false;
+    let mut last_nonblank_is_list = false;
+    let mut flags = Vec::new();
+
+    for line in text.split_inclusive('\n') {
+        let blank = line.trim().is_empty();
+        let kind = if let Some(open) = &fence {
+            if fence_close(line, open) {
+                fence = None;
+            }
+            Kind::Fence
+        } else if let Some(open) = fence_open(line) {
+            fence = Some(open);
+            Kind::Fence
+        } else if blank {
+            Kind::Blank
+        } else if is_indented(line)
+            && ((prev_blank && !last_nonblank_is_list) || prev_indented_code)
+        {
+            Kind::Indented
+        } else {
+            Kind::Prose
+        };
+
+        let is_code = matches!(kind, Kind::Fence | Kind::Indented);
+        flags.push(is_code);
+        match kind {
+            Kind::Fence | Kind::Indented => last_nonblank_is_list = false,
+            Kind::Blank => {}
+            Kind::Prose => last_nonblank_is_list = is_list_item(line),
+        }
+        prev_indented_code = matches!(kind, Kind::Indented);
+        prev_blank = blank;
+    }
+    flags
+}
+
 /// Apply `f` to every prose span of `text` and splice the results back between
 /// the code spans, which are copied verbatim.
 pub fn replace_in_prose(text: &str, mut f: impl FnMut(&str) -> String) -> String {

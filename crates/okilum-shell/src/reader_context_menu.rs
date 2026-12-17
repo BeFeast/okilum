@@ -85,8 +85,33 @@ pub(super) fn menu(
     }
     let code = state.pressed_code(position);
     let heading = state.heading_at(position, cx);
+    let block_target =
+        (!state.pane.outside_link && !state.single_file && code.is_none()).then(|| {
+            state
+                .pressed_text_segment(position)
+                .map(
+                    |(segment, segment_offset)| reader_block_link::ReadBlockTarget {
+                        segment,
+                        segment_offset,
+                        text: state
+                            .pressed_text(position)
+                            .map(|(text, _)| text.to_string()),
+                    },
+                )
+        });
     let menu = reader_spellcheck::context_menu(menu, reader, position, cx);
     let mut menu = reader_read_menu::menu(menu, reader, cx);
+    if let Some(target) = block_target {
+        let block_reader = reader.clone();
+        menu = menu.item(PopupMenuItem::new("Copy link to block").on_click(
+            move |_, window, cx| {
+                let target = target.clone();
+                let _ = block_reader.update(cx, |reader, cx| {
+                    reader.copy_link_to_block(target, window, cx);
+                });
+            },
+        ));
+    }
     if let Some(code) = code {
         menu = menu.separator().item(
             PopupMenuItem::element(|_, _| {

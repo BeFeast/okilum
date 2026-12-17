@@ -1224,6 +1224,11 @@ impl Reader {
                     this.copy_for_agent(window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &reader_block_link::CopyLinkToBlock, window, cx| {
+                    this.copy_link_to_block(None, window, cx)
+                }),
+            )
             .on_action(cx.listener(
                 |this, _: &reader_agent_edit_queue::QueueAgentEdit, window, cx| {
                     this.begin_queue_agent_edit(window, cx)
