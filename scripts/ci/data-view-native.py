@@ -15,6 +15,7 @@ def harness(target):
 DELIMITED = harness('reader_delimited')
 VIEWER_CHROME = harness('reader_viewer_chrome')
 ROW_LAYOUT = harness('reader_editor_row_layout')
+CODE_FILE = harness('reader_code_file')
 STRUCTURED_TREE_FILTERS = ('data2813_', 'xml2813_', 'toml2813_', 'yaml2813_', 'verdicts2813_', 'corpus2813_')
 
 
@@ -75,8 +76,11 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     suite('reader_viewer_chrome::', base=VIEWER_CHROME)
     if sys.platform == 'linux':
         suite('edit2803_', base=ROW_LAYOUT)
+    # The code file viewer's file2811_/code2810_ Reader tests run from the
+    # reader_code_file integration target (#3987).
+    suite('file2811_', base=CODE_FILE)
+    suite('code2810_', base=CODE_FILE)
     for regression in [
-        'file2811_',
         'edit2803_',
         'code2810_',
         'reader_shortcuts::tests::markdown_copy_shortcut_has_no_reader_or_toolkit_collision',
@@ -117,4 +121,6 @@ for filter_, marker in [
     suite(filter_)
     if filter_ in ('code2810_', 'data_view_2669_'):
         suite(filter_, base=VIEWERS)
+    if filter_ == 'code2810_':
+        suite(filter_, base=CODE_FILE)
     print(marker, flush=True)

@@ -7,16 +7,22 @@
 //!
 //! Only Reader APIs that predate the fix are used, so these tests also
 //! build against the production code before #2957.
-use super::*;
-use crate::reader_layout::Panel;
+use crate::file_viewer::measured_bounds;
 use ::core::prelude::v1::test;
+use gpui::*;
+use gpui_component::input::InputState;
+use okilum_shell::issue2957_focus_kept_fixture::{
+    self as harness, FocusReader, MaximizeNote, Panel, BACKLINKS_KEY, MAXIMIZE_NOTE_KEY,
+    NOTE_WIDTH_KEY,
+};
+use std::time::Duration;
 
 const TEST_JSON: &str =
     "{\n  \"name\": \"sample\",\n  \"items\": [1, 2, 3],\n  \"nested\": {\"flag\": true}\n}\n";
 const TEST_NOTE: &str = "# Note\n\nSynthetic text for the find field.\n";
 
 struct Fixture {
-    reader: Entity<Reader>,
+    reader: FocusReader,
     _temp: tempfile::TempDir,
 }
 
@@ -27,41 +33,18 @@ fn open<'a>(cx: &'a mut TestAppContext, note: &str) -> (Fixture, &'a mut VisualT
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("test1.json"), TEST_JSON).unwrap();
     std::fs::write(root.join("note.md"), TEST_NOTE).unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        reader_ui_state::install(&state, cx);
-        reader_ui_state::set_code_view("json", reader_code_file::View::Formatted, cx);
-    });
-    let mut reader = None;
-    let note = note.to_owned();
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some(note.clone()),
-                    session_directory: Some(state.clone()),
-                    index_dir: Some(temp.path().join("index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
+    cx.update(|cx| harness::init(&state, cx));
+    let (reader, visual) =
+        FocusReader::open(cx, root, note, state.clone(), temp.path().join("index"));
     visual.simulate_resize(size(px(1366.), px(768.)));
     settle(visual);
     let fixture = Fixture {
-        reader: reader.unwrap(),
+        reader,
         _temp: temp,
     };
-    fixture.reader.update(visual, |r, cx| {
-        r.panels.open(Panel::Notes);
-        r.panels.open(Panel::Backlinks);
-        cx.notify();
+    visual.update(|_, cx| {
+        fixture.reader.open_panel(Panel::Notes, cx);
+        fixture.reader.open_panel(Panel::Backlinks, cx);
     });
     settle(visual);
     assert!(visible(&fixture, visual, Panel::Notes));
@@ -91,21 +74,16 @@ fn type_text(visual: &mut VisualTestContext, text: &str) {
 }
 
 fn visible(fixture: &Fixture, visual: &mut VisualTestContext, panel: Panel) -> bool {
-    fixture.reader.read_with(visual, |r, _| {
-        r.panels.visible(panel, f32::from(r.body_bounds.size.width))
-    })
+    visual.update(|_, cx| fixture.reader.visible(panel, cx))
 }
 
 fn maximized(fixture: &Fixture, visual: &mut VisualTestContext) -> bool {
-    fixture
-        .reader
-        .read_with(visual, |r, _| r.panels.maximized())
+    visual.update(|_, cx| fixture.reader.maximized(cx))
 }
 
 /// A real click on a control measured in a fresh frame.
 fn click(visual: &mut VisualTestContext, selector: &'static str) {
-    let bounds = reader_viewer_chrome::tests::measured_bounds(visual, selector)
-        .unwrap_or_else(|| panic!("{selector} is drawn"));
+    let bounds = measured_bounds(visual, selector).unwrap_or_else(|| panic!("{selector} is drawn"));
     visual.simulate_click(bounds.center(), Modifiers::default());
     settle(visual);
 }
@@ -123,10 +101,11 @@ fn click_code_viewer(visual: &mut VisualTestContext) {
 
 /// The query field of the header Find (the viewer's or the file editor's).
 fn find_query(fixture: &Fixture, visual: &mut VisualTestContext) -> Entity<InputState> {
-    fixture.reader.read_with(visual, |r, cx| {
-        r.viewer_find_target(cx)
+    visual.update(|_, cx| {
+        fixture
+            .reader
+            .viewer_find_input(cx)
             .expect("the viewer offers Find")
-            .input
     })
 }
 
@@ -139,7 +118,7 @@ fn value(input: &Entity<InputState>, visual: &mut VisualTestContext) -> String {
 }
 
 fn note_width(visual: &mut VisualTestContext) -> bool {
-    visual.update(|_, cx| reader_ui_state::full_note_width(cx))
+    visual.update(|_, cx| harness::full_note_width(cx))
 }
 
 /// (a) Find in the Formatted JSON viewer, then in its Edit view.
@@ -148,14 +127,16 @@ fn issue2957_find_keeps_focus_and_query_through_maximize_and_panel_hide_in_forma
     cx: &mut TestAppContext,
 ) {
     let (fixture, visual) = open(cx, "test1.json");
-    fixture.reader.read_with(visual, |r, _| {
-        let preview = r
-            .pane
-            .file_preview
-            .as_ref()
-            .expect("JSON opens as a preview");
-        assert!(preview.code.is_some(), "JSON opens in the code viewer");
-        assert!(r.pane.editing.is_none(), "read-only Formatted view");
+    visual.update(|_, cx| {
+        assert!(
+            fixture.reader.preview_rel(cx).is_some(),
+            "JSON opens as a preview"
+        );
+        assert!(
+            fixture.reader.preview_is_code(cx),
+            "JSON opens in the code viewer"
+        );
+        assert!(!fixture.reader.editing(cx), "read-only Formatted view");
     });
     click_code_viewer(visual);
 
@@ -165,14 +146,14 @@ fn issue2957_find_keeps_focus_and_query_through_maximize_and_panel_hide_in_forma
     type_text(visual, "na");
     assert_eq!(value(&query, visual), "na", "positive control: typing");
 
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(maximized(&fixture, visual), "the chord maximizes from Find");
     assert!(!visible(&fixture, visual, Panel::Notes));
     assert!(focused(&query, visual), "Find keeps focus after Maximize");
     type_text(visual, "me");
     assert_eq!(value(&query, visual), "name", "typing continues the query");
 
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(!maximized(&fixture, visual), "the chord restores from Find");
     assert!(visible(&fixture, visual, Panel::Backlinks));
     assert!(focused(&query, visual), "Find keeps focus after restore");
@@ -190,8 +171,8 @@ fn issue2957_find_keeps_focus_and_query_through_maximize_and_panel_hide_in_forma
     // editor taking it.
     click_code_viewer(visual);
     press(visual, "secondary-e");
-    fixture.reader.read_with(visual, |r, _| {
-        assert!(r.pane.editing.is_some(), "positive control: Edit view");
+    visual.update(|_, cx| {
+        assert!(fixture.reader.editing(cx), "positive control: Edit view");
     });
     press(visual, "secondary-f");
     let edit_query = find_query(&fixture, visual);
@@ -200,7 +181,7 @@ fn issue2957_find_keeps_focus_and_query_through_maximize_and_panel_hide_in_forma
         "positive control: the Edit view's Find has focus"
     );
     let typed = value(&edit_query, visual);
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(maximized(&fixture, visual));
     assert!(
         focused(&edit_query, visual),
@@ -212,7 +193,7 @@ fn issue2957_find_keeps_focus_and_query_through_maximize_and_panel_hide_in_forma
         format!("{typed}it"),
         "typing continues the Edit view's query"
     );
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(!maximized(&fixture, visual));
     assert!(focused(&edit_query, visual));
 }
@@ -226,21 +207,18 @@ fn issue2957_sidebar_rename_keeps_focus_when_the_toolbar_hides_the_right_panel_o
 ) {
     let (fixture, visual) = open(cx, "test1.json");
     click_code_viewer(visual);
-    fixture.reader.update_in(visual, |r, window, cx| {
-        r.begin_rename("note.md".into(), window, cx);
-    });
+    visual.update(|window, cx| fixture.reader.begin_rename("note.md", window, cx));
     settle(visual);
-    let rename = fixture.reader.read_with(visual, |r, _| {
+    let rename = visual.update(|_, cx| {
         assert_eq!(
-            r.pane.file_preview.as_ref().map(|p| p.rel.as_str()),
+            fixture.reader.preview_rel(cx).as_deref(),
             Some("test1.json"),
             "positive control: the JSON stays shown"
         );
-        r.renaming
-            .as_ref()
+        fixture
+            .reader
+            .rename_input(cx)
             .expect("positive control: rename started")
-            .input
-            .clone()
     });
     assert!(
         focused(&rename, visual),
@@ -272,20 +250,19 @@ fn issue2957_rename_field_and_note_find_keep_focus_and_a_hidden_field_hands_it_t
     cx: &mut TestAppContext,
 ) {
     let (fixture, visual) = open(cx, "note.md");
-    fixture.reader.update_in(visual, |r, window, cx| {
+    visual.update(|window, cx| {
         assert!(
-            r.pane.file_preview.is_none() && r.pane.editing.is_none(),
+            fixture.reader.preview_rel(cx).is_none() && !fixture.reader.editing(cx),
             "a note"
         );
-        r.begin_rename("note.md".into(), window, cx);
+        fixture.reader.begin_rename("note.md", window, cx);
     });
     settle(visual);
-    let rename = fixture.reader.read_with(visual, |r, _| {
-        r.renaming
-            .as_ref()
+    let rename = visual.update(|_, cx| {
+        fixture
+            .reader
+            .rename_input(cx)
             .expect("positive control: rename started")
-            .input
-            .clone()
     });
     assert!(
         focused(&rename, visual),
@@ -302,35 +279,28 @@ fn issue2957_rename_field_and_note_find_keep_focus_and_a_hidden_field_hands_it_t
     type_text(visual, "re");
     assert_eq!(value(&rename, visual), "re", "typing continues the rename");
 
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(maximized(&fixture, visual));
     assert!(!visible(&fixture, visual, Panel::Notes));
-    fixture.reader.update_in(visual, |r, window, cx| {
+    visual.update(|window, cx| {
         assert!(
-            r.pane.content.read(cx).focus_handle().is_focused(window),
+            fixture.reader.content_focused(window, cx),
             "the hidden rename field hands focus to the drawn note"
         );
     });
     let width = note_width(visual);
     press(visual, NOTE_WIDTH_KEY);
     assert_ne!(note_width(visual), width, "a chord works without a click");
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(!maximized(&fixture, visual), "restores without a click");
-    fixture.reader.update_in(visual, |r, window, cx| {
-        r.renaming = None;
-        let focus = r.pane.content.read(cx).focus_handle().clone();
-        focus.focus(window, cx);
-        cx.notify();
-    });
+    visual.update(|window, cx| fixture.reader.end_rename_and_focus_content(window, cx));
     settle(visual);
 
     press(visual, "secondary-f");
-    let query = fixture
-        .reader
-        .read_with(visual, |r, _| r.pane.find_input.clone());
+    let query = visual.update(|_, cx| fixture.reader.note_find_input(cx));
     assert!(focused(&query, visual), "positive control: note Find");
     type_text(visual, "Syn");
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(maximized(&fixture, visual));
     assert!(
         focused(&query, visual),
@@ -338,7 +308,7 @@ fn issue2957_rename_field_and_note_find_keep_focus_and_a_hidden_field_hands_it_t
     );
     type_text(visual, "th");
     assert_eq!(value(&query, visual), "Synth", "typing continues the query");
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(!maximized(&fixture, visual));
     press(visual, BACKLINKS_KEY);
     assert!(visible(&fixture, visual, Panel::Backlinks), "shown again");
@@ -369,7 +339,7 @@ fn issue2957_toolbar_and_menu_maximize_and_panel_toggle_keep_chords_without_a_cl
         document_focused(&fixture, visual),
         "focus stays in the document, not on the button"
     );
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(
         !maximized(&fixture, visual),
         "the chord restores right after the button"
@@ -388,18 +358,18 @@ fn issue2957_toolbar_and_menu_maximize_and_panel_toggle_keep_chords_without_a_cl
         "the chord shows it again right after the toolbar toggle"
     );
 
-    visual.dispatch_action(crate::MaximizeNote);
+    visual.dispatch_action(MaximizeNote);
     settle(visual);
     assert!(maximized(&fixture, visual), "the menu action maximizes");
     let width = note_width(visual);
     press(visual, NOTE_WIDTH_KEY);
     assert_ne!(note_width(visual), width, "a chord works after the menu");
-    press(visual, crate::MAXIMIZE_NOTE_KEY);
+    press(visual, MAXIMIZE_NOTE_KEY);
     assert!(!maximized(&fixture, visual), "the chord restores");
     press(visual, "secondary-e");
-    fixture.reader.read_with(visual, |r, _| {
+    visual.update(|_, cx| {
         assert!(
-            r.pane.editing.is_some(),
+            fixture.reader.editing(cx),
             "the Edit chord works without a click"
         );
     });

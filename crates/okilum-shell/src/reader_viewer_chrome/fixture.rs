@@ -1,8 +1,8 @@
 //! Fixture entry points for the file viewer integration harnesses
-//! (`tests/reader_viewer_chrome.rs` and `tests/reader_file_outline.rs`,
-//! #3976, epic #3241). Compiled only into the `reader-test-support` library;
-//! `Reader` stays private to the app and is reached through borrowed views
-//! that expose what those tests assert.
+//! (`tests/reader_viewer_chrome.rs`, `tests/reader_file_outline.rs` and
+//! `tests/reader_code_file.rs`, #3976, #3987, epic #3241). Compiled only into
+//! the `reader-test-support` library; `Reader` stays private to the app and is
+//! reached through borrowed views that expose what those tests assert.
 use super::*;
 use gpui_component::input::EditorState;
 
@@ -306,6 +306,17 @@ macro_rules! read_accessors {
                 let header = self.reader.viewer_header.borrow();
                 Some(header.as_ref()?.read(&*self.cx).key.views.clone())
             }
+            /// The open file is shown in a source viewer (#2994).
+            pub fn file_is_source(&self) -> bool {
+                self.reader.file_is_source()
+            }
+            /// The notice shown for the last refused link or Edit.
+            pub fn link_notice(&self) -> Option<String> {
+                self.reader.link_notice.as_ref().map(|notice| notice.to_string())
+            }
+            pub fn session_directory(&self) -> Option<PathBuf> {
+                self.reader.session_directory.clone()
+            }
         }
     )+};
 }
@@ -318,6 +329,10 @@ impl ReaderMut<'_, '_> {
     }
     pub fn app(&mut self) -> &mut App {
         self.cx
+    }
+    /// The window and the app together, for entity updates that need both.
+    pub fn window_and_app(&mut self) -> (&mut Window, &mut App) {
+        (&mut *self.window, &mut **self.cx)
     }
     pub fn notify(&mut self) {
         self.cx.notify();
@@ -350,6 +365,17 @@ impl ReaderMut<'_, '_> {
     }
     pub fn focus(&mut self) {
         self.reader.focus_handle.focus(self.window, self.cx);
+    }
+    /// The Reader's own focus handle holds focus.
+    pub fn focused(&self) -> bool {
+        self.reader.focus_handle.is_focused(self.window)
+    }
+    pub fn set_session_directory(&mut self, directory: PathBuf) {
+        self.reader.session_directory = Some(directory);
+    }
+    /// Saves the Source editor; false when the save is refused.
+    pub fn save_source(&mut self) -> bool {
+        self.reader.save_source(self.cx)
     }
     /// Moves the tree cursor to `rel` and focuses the tree.
     pub fn focus_tree_at(&mut self, rel: &str) {

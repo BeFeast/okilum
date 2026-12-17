@@ -1,6 +1,8 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::*;
 use gpui_component::WindowExt as _;
+use okilum_shell::reader_pin_row_fixture::{self as harness, PinReader, PIN_ROW_HEIGHT};
+use std::path::{Path, PathBuf};
 
 const FILES: [(&str, &str); 5] = [
     ("A.md", "# Alpha\n\nalpha body\n"),
@@ -20,10 +22,7 @@ fn vault(fixture: &Path) -> PathBuf {
 }
 
 fn init(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+    cx.update(harness::init);
 }
 
 /// One Reader window on `root`, its state in `fixture` so a second launch
@@ -33,29 +32,8 @@ fn launch<'a>(
     fixture: &Path,
     root: &Path,
     note: &str,
-) -> (Entity<Reader>, &'a mut VisualTestContext) {
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.to_path_buf()),
-                    note: Some(note.into()),
-                    index_dir: Some(fixture.join("index")),
-                    session_directory: Some(fixture.join("state")),
-                    panel_settings_override: Some(fixture.join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    visual.simulate_resize(size(px(1400.), px(900.)));
-    visual.run_until_parked();
-    (reader.unwrap(), visual)
+) -> (PinReader, &'a mut VisualTestContext) {
+    PinReader::launch(cx, fixture, root, note)
 }
 
 /// Bounds from a freshly drawn frame: cached views do not replay debug bounds.
@@ -81,10 +59,10 @@ fn pin_from_document_menu(visual: &mut VisualTestContext) {
     visual.run_until_parked();
 }
 
-fn open(reader: &Entity<Reader>, visual: &mut VisualTestContext, rel: &str) {
-    reader.update_in(visual, |r, window, cx| r.open_note(rel, None, window, cx));
+fn open(reader: &PinReader, visual: &mut VisualTestContext, rel: &str) {
+    visual.update(|window, cx| reader.open_note(rel, window, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), rel));
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), rel));
 }
 
 /// #2789: Pin from the file's ⋯ menu puts the file in the row above the
@@ -116,12 +94,12 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
 
         // Pin the open note from its ⋯ menu.
         pin_from_document_menu(visual);
-        reader.read_with(visual, |r, _| {
+        visual.update(|_, cx| {
             assert!(
-                r.sidebar.is_pinned("A.md"),
+                reader.is_pinned("A.md", cx),
                 "Pin from the note menu pins A.md"
             );
-            assert_eq!(r.selected_file(), "A.md", "pinning opens nothing");
+            assert_eq!(reader.selected_file(cx), "A.md", "pinning opens nothing");
         });
         let row = bounds(visual, "reader-pin-row").expect("the pinned row is drawn");
         let chip = bounds(visual, "reader-pin-A.md").expect("A.md is in the row");
@@ -147,10 +125,11 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
 
         // A plain file is pinned from the file viewer's ⋯ menu.
         pin_from_document_menu(visual);
-        reader.read_with(visual, |r, _| {
-            assert!(r.sidebar.is_pinned("notes.txt"), "Pin from the file menu");
+        visual.update(|_, cx| {
+            assert!(reader.is_pinned("notes.txt", cx), "Pin from the file menu");
             assert_eq!(
-                r.pinned_files()
+                reader
+                    .pinned_files(cx)
                     .iter()
                     .map(|p| p.path.as_str())
                     .collect::<Vec<_>>(),
@@ -161,25 +140,20 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
 
         // A click on a pin opens it; the row is the same afterwards.
         click(visual, "reader-pin-A.md");
-        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "A.md"));
+        visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "A.md"));
         click(visual, "reader-pin-notes.txt");
-        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "notes.txt"));
+        visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "notes.txt"));
 
         // Unsaved edits: leaving B through a pin is ordinary navigation, so
         // the edit is saved as on any other switch and nothing is discarded.
         #[cfg(any(unix, windows))]
         {
             open(&reader, visual, "B.md");
-            reader.update_in(visual, |r, window, cx| {
-                r.toggle_source(window, cx);
-                r.set_live_preview(false, window, cx);
-            });
+            visual.update(|window, cx| reader.edit_source(window, cx));
             visual.run_until_parked();
             visual.simulate_input("pinned draft sentinel ");
             visual.run_until_parked();
-            reader.read_with(visual, |r, cx| {
-                assert!(r.source_is_dirty(cx), "control: dirty")
-            });
+            visual.update(|_, cx| assert!(reader.source_is_dirty(cx), "control: dirty"));
             assert!(
                 !std::fs::read_to_string(root.join("B.md"))
                     .unwrap()
@@ -190,22 +164,17 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
             let on_disk = std::fs::read_to_string(root.join("B.md"))
                 .unwrap()
                 .contains("pinned draft sentinel");
-            let kept = reader.read_with(visual, |r, cx| {
-                r.selected_file() == "B.md" && r.source_is_dirty(cx)
-            });
+            let kept = visual
+                .update(|_, cx| reader.selected_file(cx) == "B.md" && reader.source_is_dirty(cx));
             assert!(on_disk || kept, "the unsaved edit is saved or still open");
             if on_disk {
-                reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "A.md"));
+                visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "A.md"));
             }
         }
 
         // The Pinned menu (#1517) reads the same pins.
-        reader.read_with(visual, |r, _| {
-            let listed: Vec<_> = r
-                .nav_entries(reader_title_nav::Menu::Pinned, reader_sidebar::now())
-                .into_iter()
-                .map(|entry| entry.path)
-                .collect();
+        visual.update(|_, cx| {
+            let listed = reader.pinned_menu(cx);
             assert!(listed.contains(&"A.md".to_owned()), "{listed:?}");
         });
         visual.update(|window, _| window.remove_window());
@@ -214,8 +183,8 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
 
     // Relaunch on the same vault and state: the pins and the row are back.
     let (reader, visual) = launch(cx, fixture.path(), &root, "B.md");
-    reader.read_with(visual, |r, _| {
-        assert!(r.sidebar.is_pinned("A.md") && r.sidebar.is_pinned("notes.txt"));
+    visual.update(|_, cx| {
+        assert!(reader.is_pinned("A.md", cx) && reader.is_pinned("notes.txt", cx));
     });
     assert!(
         bounds(visual, "reader-pin-row").is_some(),
@@ -223,21 +192,19 @@ fn pin_from_file_menu_keeps_the_file_in_the_row_across_navigation_and_relaunch(
     );
     assert!(bounds(visual, "reader-pin-A.md").is_some());
     click(visual, "reader-pin-A.md");
-    reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "A.md"));
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "A.md"));
 
     // Unpin from the open note's ⋯ menu, then from the row's ×.
     pin_from_document_menu(visual);
-    reader.read_with(visual, |r, _| {
-        assert!(!r.sidebar.is_pinned("A.md"), "Unpin")
-    });
+    visual.update(|_, cx| assert!(!reader.is_pinned("A.md", cx), "Unpin"));
     assert!(bounds(visual, "reader-pin-A.md").is_none());
     click(visual, "reader-unpin-notes.txt");
-    reader.read_with(visual, |r, _| assert!(r.sidebar.pinned.is_empty()));
+    visual.update(|_, cx| assert!(reader.pins(cx).is_empty()));
     assert!(
         bounds(visual, "reader-pin-row").is_none(),
         "no pins, no row"
     );
-    reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "A.md"));
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "A.md"));
 }
 
 /// #2789: a pinned file deleted or moved out of the vault outside Okilum
@@ -253,15 +220,15 @@ fn a_pin_moved_or_deleted_elsewhere_shows_as_missing_until_removed(cx: &mut Test
     let fixture = tempfile::tempdir().unwrap();
     let root = vault(fixture.path());
     let (reader, visual) = launch(cx, fixture.path(), &root, "A.md");
-    reader.update(visual, |r, cx| {
-        assert!(r.vault.inventory_complete, "control: complete inventory");
-        r.toggle_pin("Docs/C.md", cx);
-        r.toggle_pin("Folder", cx);
-        r.toggle_pin("B.md", cx);
+    visual.update(|_, cx| {
+        assert!(reader.inventory_complete(cx), "control: complete inventory");
+        reader.toggle_pin("Docs/C.md", cx);
+        reader.toggle_pin("Folder", cx);
+        reader.toggle_pin("B.md", cx);
     });
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        let pins = r.pinned_files();
+    visual.update(|_, cx| {
+        let pins = reader.pinned_files(cx);
         assert_eq!(
             pins.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
             ["Docs/C.md", "B.md"],
@@ -273,12 +240,10 @@ fn a_pin_moved_or_deleted_elsewhere_shows_as_missing_until_removed(cx: &mut Test
     // Renamed inside the vault outside Okilum: a verified move, so the pin
     // follows the file (docs/vault-move-map.md, 0c58d1565).
     std::fs::rename(root.join("Docs/C.md"), root.join("Docs/C renamed.md")).unwrap();
-    reader.update_in(visual, |r, window, cx| {
-        r.refresh_inventory(okilum_core::Changes::default(), window, cx)
-    });
+    visual.update(|window, cx| reader.refresh_inventory(window, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        let pins = r.pinned_files();
+    visual.update(|_, cx| {
+        let pins = reader.pinned_files(cx);
         assert_eq!(
             pins.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
             ["Docs/C renamed.md", "B.md"],
@@ -294,23 +259,18 @@ fn a_pin_moved_or_deleted_elsewhere_shows_as_missing_until_removed(cx: &mut Test
         fixture.path().join("C renamed.md"),
     )
     .unwrap();
-    reader.update_in(visual, |r, window, cx| {
-        r.refresh_inventory(okilum_core::Changes::default(), window, cx)
-    });
+    visual.update(|window, cx| reader.refresh_inventory(window, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
+    visual.update(|_, cx| {
         assert!(
-            !r.vault
-                .entries
-                .iter()
-                .any(|e| e.path == "Docs/C renamed.md"),
+            !reader.in_inventory("Docs/C renamed.md", cx),
             "control: the inventory saw the move out"
         );
         assert!(
-            r.sidebar.is_pinned("Docs/C renamed.md"),
+            reader.is_pinned("Docs/C renamed.md", cx),
             "the vanished pin stays"
         );
-        let missing = r.pinned_files();
+        let missing = reader.pinned_files(cx);
         assert!(
             missing
                 .iter()
@@ -318,11 +278,7 @@ fn a_pin_moved_or_deleted_elsewhere_shows_as_missing_until_removed(cx: &mut Test
             "{missing:?}"
         );
         assert!(missing.iter().any(|p| p.path == "B.md" && !p.missing));
-        let menu: Vec<_> = r
-            .nav_entries(reader_title_nav::Menu::Pinned, reader_sidebar::now())
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
+        let menu = reader.pinned_menu(cx);
         assert!(!menu.contains(&"Docs/C renamed.md".to_owned()), "{menu:?}");
         assert!(menu.contains(&"B.md".to_owned()), "control: {menu:?}");
     });
@@ -331,23 +287,21 @@ fn a_pin_moved_or_deleted_elsewhere_shows_as_missing_until_removed(cx: &mut Test
         "shown as missing"
     );
     click(visual, "reader-pin-Docs/C renamed.md");
-    reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "A.md"));
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "A.md"));
     visual.update(|window, cx| window.clear_notifications(cx));
 
     // Deleted outside Okilum: the same, and the × removes it.
     std::fs::remove_file(root.join("B.md")).unwrap();
-    reader.update_in(visual, |r, window, cx| {
-        r.refresh_inventory(okilum_core::Changes::default(), window, cx)
-    });
+    visual.update(|window, cx| reader.refresh_inventory(window, cx));
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert!(r.pinned_files().iter().all(|p| p.missing));
+    visual.update(|_, cx| {
+        assert!(reader.pinned_files(cx).iter().all(|p| p.missing));
     });
     click(visual, "reader-unpin-B.md");
     click(visual, "reader-unpin-Docs/C renamed.md");
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.sidebar.pinned, ["Folder"], "only the folder pin is left");
-        assert!(r.pinned_files().is_empty());
+    visual.update(|_, cx| {
+        assert_eq!(reader.pins(cx), ["Folder"], "only the folder pin is left");
+        assert!(reader.pinned_files(cx).is_empty());
     });
     assert!(bounds(visual, "reader-pin-row").is_none());
 }
@@ -367,10 +321,10 @@ fn many_pins_keep_one_usable_row(cx: &mut TestAppContext) {
         .unwrap();
     }
     let (reader, visual) = launch(cx, fixture.path(), &root, "A.md");
-    reader.update(visual, |r, cx| {
-        r.toggle_pin("B.md", cx);
+    visual.update(|_, cx| {
+        reader.toggle_pin("B.md", cx);
         for i in 0..40 {
-            r.toggle_pin(&format!("Many {i:02} with a long descriptive name.md"), cx);
+            reader.toggle_pin(&format!("Many {i:02} with a long descriptive name.md"), cx);
         }
     });
     visual.run_until_parked();
@@ -381,7 +335,7 @@ fn many_pins_keep_one_usable_row(cx: &mut TestAppContext) {
     assert!(row.right() <= window.width + px(0.5), "row fits the window");
     assert!(header.top() >= row.bottom() - px(0.5) && header.bottom() < window.height);
     click(visual, "reader-pin-B.md");
-    reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), "B.md"));
+    visual.update(|_, cx| assert_eq!(reader.selected_file(cx), "B.md"));
 }
 
 /// #2789: a single file opened without its vault has no pins, so no Pin item
@@ -394,38 +348,22 @@ fn a_single_file_has_no_pins(cx: &mut TestAppContext) {
     // Control: the same item exists for a vault.
     {
         let (reader, visual) = launch(cx, fixture.path(), &root, "A.md");
-        let weak = reader.downgrade();
-        visual.update(|_, cx| assert!(pin_menu_item(&weak, "A.md", cx).is_some()));
+        visual.update(|_, cx| assert!(reader.has_pin_menu_item("A.md", cx)));
         visual.update(|window, _| window.remove_window());
         visual.run_until_parked();
     }
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    open_path: Some(root.join("A.md")),
-                    single_file: true,
-                    session_directory: Some(fixture.path().join("single-state")),
-                    panel_settings_override: Some(fixture.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = PinReader::launch_single_file(
+        cx,
+        root.join("A.md"),
+        fixture.path().join("single-state"),
+        fixture.path().join("panels.json"),
+    );
     visual.run_until_parked();
-    reader.update(visual, |r, cx| {
-        assert!(r.single_file, "control: single-file mode");
-        r.sidebar.pinned = vec!["A.md".into()];
-        cx.notify();
+    visual.update(|_, cx| {
+        assert!(reader.single_file(cx), "control: single-file mode");
+        reader.set_pins(vec!["A.md".into()], cx);
     });
-    let weak = reader.downgrade();
-    visual.update(|_, cx| assert!(pin_menu_item(&weak, "A.md", cx).is_none()));
-    reader.read_with(visual, |r, _| assert!(r.pinned_files().is_empty()));
+    visual.update(|_, cx| assert!(!reader.has_pin_menu_item("A.md", cx)));
+    visual.update(|_, cx| assert!(reader.pinned_files(cx).is_empty()));
     assert!(bounds(visual, "reader-pin-row").is_none());
 }

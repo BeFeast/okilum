@@ -1,35 +1,27 @@
 //! The provisional editor remains an interactive, stable presentation.
-use super::view_tests::settle;
-use super::*;
+use super::support::settle;
+use crate::file_viewer::{fixture_with_files, measured_bounds};
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::reader_file_viewer_fixture::FileReader;
+use okilum_shell_viewers::reader_code_file::{CodePreview, View};
 
 fn held<'a>(
     cx: &'a mut TestAppContext,
     source: &str,
 ) -> (
-    Entity<Reader>,
+    FileReader,
     Entity<CodePreview>,
     &'a mut VisualTestContext,
     tempfile::TempDir,
     futures::channel::oneshot::Sender<()>,
 ) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture_with_files(
-        cx,
-        "source.rs",
-        &[("pending.json", source)],
-    );
+    let (reader, visual, temp) = fixture_with_files(cx, "source.rs", &[("pending.json", source)]);
     let (release, gate) = futures::channel::oneshot::channel();
-    let code = reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("pending.json", window, cx);
-        let code = reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .code
-            .clone()
-            .unwrap();
-        code.update(cx, |code, _| code.preparation_gate = Some(gate));
+    let code = reader.update(visual, |reader| {
+        reader.preview_file("pending.json");
+        let code = reader.code().unwrap();
+        code.update(reader.app(), |code, _| code.preparation_gate = Some(gate));
         code
     });
     settle(visual);
@@ -194,27 +186,18 @@ fn code2809_interaction_during_default_format_keeps_the_provisional_place(cx: &m
 #[gpui::test]
 fn code2809_real_park_draft_resumes_the_retained_header(cx: &mut TestAppContext) {
     let source = "{\n\"value\":1\n}";
-    let (reader, visual, temp) =
-        reader_viewer_chrome::tests::fixture_with_files(cx, "data.json", &[("data.json", source)]);
+    let (reader, visual, temp) = fixture_with_files(cx, "data.json", &[("data.json", source)]);
     settle(visual);
-    let code = reader.read_with(visual, |reader, _| {
-        reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .code
-            .clone()
-            .unwrap()
-    });
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx);
-        let input = reader.pane.editing.as_ref().unwrap().input().clone();
+    let code = reader.read_with(visual, |reader| reader.code().unwrap());
+    reader.update(visual, |reader| {
+        reader.toggle_source();
+        let input = reader.editing_input().unwrap();
+        let (window, cx) = reader.window_and_app();
         input.update(cx, |input, cx| {
             input.replace_source_range(0..source.len(), "{\"local\":2}", window, cx)
         });
         std::fs::write(temp.path().join("vault/data.json"), "{\"incoming\":3}").unwrap();
-        assert!(!reader.save_source(cx), "real disk conflict");
+        assert!(!reader.save_source(), "real disk conflict");
     });
     settle(visual);
     let close = visual
@@ -222,25 +205,17 @@ fn code2809_real_park_draft_resumes_the_retained_header(cx: &mut TestAppContext)
         .expect("real Close, keeping draft action");
     visual.simulate_click(close.center(), Modifiers::default());
     settle(visual);
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.editing.is_none());
+    reader.read_with(visual, |reader| {
+        assert!(reader.editing_input().is_none());
         assert_eq!(
-            reader
-                .pane
-                .file_preview
-                .as_ref()
-                .unwrap()
-                .code
-                .as_ref()
-                .unwrap()
-                .entity_id(),
+            reader.code().unwrap().entity_id(),
             code.entity_id(),
             "same retained preview"
         );
     });
     // Geometry helper replays cached header selectors; it cannot change
     // read_active. The missing-resume compiled control must still fail here.
-    let tree = reader_viewer_chrome::tests::measured_bounds(visual, "code-view-tree").unwrap();
+    let tree = measured_bounds(visual, "code-view-tree").unwrap();
     visual.simulate_click(tree.center(), Modifiers::default());
     settle(visual);
     code.read_with(visual, |code, _| {
@@ -259,7 +234,7 @@ fn code2809_real_park_draft_resumes_the_retained_header(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn code2809_explicit_table_choice_keeps_a_mounted_focus_target(cx: &mut TestAppContext) {
-    let (code, visual, _temp) = super::view_tests::fixture(cx, "array.json", "[{\"value\":1}]");
+    let (code, visual, _temp) = super::support::fixture(cx, "array.json", "[{\"value\":1}]");
     code.update_in(visual, |code, window, cx| {
         code.set_view(View::Tree, window, cx);
         code.open_find(window, cx);
@@ -293,7 +268,7 @@ fn code2810_provisional_find_names_its_scope_and_keeps_the_pending_query(cx: &mu
             "Find in whole file"
         )
     });
-    reader.update_in(visual, |r, w, cx| r.open_find(w, cx));
+    reader.update(visual, |r| r.open_find());
     settle(visual);
     visual.simulate_input("NEEDLE");
     settle(visual);

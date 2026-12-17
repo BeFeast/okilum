@@ -15,8 +15,11 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/file-edit-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# file2811_pending_read_restore_yields_to_a_new_view_choice runs from the
+# reader_code_file reader-test-support integration target (#3987).
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
+        '--test', 'reader_code_file',
+        '--features', 'data-view-native-harness,reader-test-support']
 # file_chrome tests run from the reader-test-support integration target (#3982).
 FILE_CHROME = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
                '--test', 'reader_editor_file_chrome',
@@ -33,7 +36,7 @@ if '--release' in sys.argv:
     KIT.append('--release')
     PLATFORM.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
     FILE_CHROME[FILE_CHROME.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
     PLATFORM.extend(['--features', 'linux-sprint'])
 if '--shell-no-opt' in sys.argv:
@@ -230,7 +233,7 @@ reader.pane.editing.as_ref().map(|e| if crate::file2811_control("source-header")
         assert build.returncode == 0, 'compiled controls must compile before any negative can count'
         artifacts = [json.loads(s) for s in build.stdout.splitlines() if s.startswith('{')]
         binary = next(x['executable'] for x in artifacts if x.get('reason') == 'compiler-artifact'
-                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+                      and x.get('executable') and x.get('profile', {}).get('test') and x['target']['name'] == 'reader_code_file')
         chrome_build = run('compile-file-chrome-controls', FILE_CHROME + ['--no-run', '--message-format=json-render-diagnostics'])
         assert chrome_build.returncode == 0, 'compiled file_chrome controls must compile before any negative can count'
         file_chrome_binary = next(x['executable'] for x in (json.loads(s) for s in chrome_build.stdout.splitlines() if s.startswith('{'))

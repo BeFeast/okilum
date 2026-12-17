@@ -17,16 +17,10 @@ use std::time::Instant;
 mod find_review_tests;
 #[cfg(test)]
 mod find_tests;
-#[cfg(test)]
-mod loading_tests;
 #[cfg(feature = "data-view-native-harness")]
 pub(crate) mod native_harness;
 #[cfg(test)]
 mod native_tests;
-#[cfg(test)]
-mod review_tests;
-#[cfg(test)]
-mod schema_tests;
 #[cfg(feature = "data-view-native-harness")]
 mod toolbar_native;
 #[cfg(test)]

@@ -1,0 +1,153 @@
+//! Fixture entry points for the #2957 focus integration harness
+//! (`tests/issue2957_focus_kept.rs`, #3987, epic #3241). Compiled only into
+//! the `reader-test-support` library; `Reader` stays private to the app and is
+//! reached through the narrow handle below.
+use super::*;
+use gpui::{TestAppContext, VisualTestContext};
+
+pub use okilum_shell_kit::reader_actions::{
+    MaximizeNote, BACKLINKS_KEY, MAXIMIZE_NOTE_KEY, NOTE_WIDTH_KEY,
+};
+pub use okilum_shell_kit::reader_layout::Panel;
+
+/// Installs the app's test globals and key bindings and the UI state store
+/// under `state`, with JSON files opening in the Formatted view.
+pub fn init(state: &Path, cx: &mut App) {
+    assert!(
+        okilum_write_authority::test_isolation::active(),
+        "the harness runs only inside write-authority test isolation"
+    );
+    crate::reader_features::test_init(cx);
+    crate::bind_keys(cx);
+    reader_ui_state::install(state, cx);
+    reader_ui_state::set_code_view("json", reader_code_file::View::Formatted, cx);
+}
+
+/// The UI state's «full note width» setting.
+pub fn full_note_width(cx: &App) -> bool {
+    reader_ui_state::full_note_width(cx)
+}
+
+#[derive(Clone)]
+pub struct FocusReader {
+    entity: Entity<Reader>,
+}
+
+impl FocusReader {
+    pub fn open<'a>(
+        cx: &'a mut TestAppContext,
+        vault: PathBuf,
+        note: &str,
+        session_directory: PathBuf,
+        index_dir: PathBuf,
+    ) -> (Self, &'a mut VisualTestContext) {
+        let note = note.to_owned();
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                let mut reader = Reader::new(
+                    Opts {
+                        vault: Some(vault),
+                        note: Some(note),
+                        session_directory: Some(session_directory),
+                        index_dir: Some(index_dir),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                // The app's unit tests start with both side panels closed (#321,
+                // `cfg!(not(test))` in the Reader's construction). This library is
+                // built without cfg(test), so apply the same default here.
+                reader.panels = reader_layout::Panels::default();
+                reader
+            });
+            reader = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        (
+            Self {
+                entity: reader.expect("Reader view was created"),
+            },
+            visual,
+        )
+    }
+
+    pub fn open_panel(&self, panel: Panel, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.panels.open(panel);
+            cx.notify();
+        });
+    }
+
+    /// `panel` is drawn at the current body width.
+    pub fn visible(&self, panel: Panel, cx: &App) -> bool {
+        let r = self.entity.read(cx);
+        r.panels.visible(panel, f32::from(r.body_bounds.size.width))
+    }
+
+    pub fn maximized(&self, cx: &App) -> bool {
+        self.entity.read(cx).panels.maximized()
+    }
+
+    /// The query field of the header Find (the viewer's or the file editor's).
+    pub fn viewer_find_input(&self, cx: &App) -> Option<Entity<InputState>> {
+        Some(self.entity.read(cx).viewer_find_target(cx)?.input)
+    }
+
+    /// The note's own Find field.
+    pub fn note_find_input(&self, cx: &App) -> Entity<InputState> {
+        self.entity.read(cx).pane.find_input.clone()
+    }
+
+    /// The vault-relative path of the open file preview, if one is open.
+    pub fn preview_rel(&self, cx: &App) -> Option<String> {
+        Some(self.entity.read(cx).pane.file_preview.as_ref()?.rel.clone())
+    }
+
+    /// The open file preview is shown in the code viewer.
+    pub fn preview_is_code(&self, cx: &App) -> bool {
+        self.entity
+            .read(cx)
+            .pane
+            .file_preview
+            .as_ref()
+            .is_some_and(|preview| preview.code.is_some())
+    }
+
+    /// The Source (Edit) editor is open.
+    pub fn editing(&self, cx: &App) -> bool {
+        self.entity.read(cx).pane.editing.is_some()
+    }
+
+    pub fn begin_rename(&self, path: &str, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.begin_rename(path.into(), window, cx));
+    }
+
+    /// The inline rename field, while a rename runs.
+    pub fn rename_input(&self, cx: &App) -> Option<Entity<InputState>> {
+        Some(self.entity.read(cx).renaming.as_ref()?.input.clone())
+    }
+
+    /// The note's rendered content holds focus.
+    pub fn content_focused(&self, window: &Window, cx: &App) -> bool {
+        self.entity
+            .read(cx)
+            .pane
+            .content
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+    }
+
+    /// Drops the rename and focuses the note's rendered content.
+    pub fn end_rename_and_focus_content(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.renaming = None;
+            let focus = r.pane.content.read(cx).focus_handle().clone();
+            focus.focus(window, cx);
+            cx.notify();
+        });
+    }
+}

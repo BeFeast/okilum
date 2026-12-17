@@ -192,6 +192,28 @@ name = "reader_viewer"
 path = "tests/reader_viewer.rs"
 required-features = ["reader-test-support"]
 
+# Code file viewer, agent language, pinned row, and #2957 focus Reader tests
+# (#3987, epic #3241).
+[[test]]
+name = "reader_code_file"
+path = "tests/reader_code_file.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_agent_language"
+path = "tests/reader_agent_language.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_pin_row"
+path = "tests/reader_pin_row.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "issue2957_focus_kept"
+path = "tests/issue2957_focus_kept.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

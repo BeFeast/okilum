@@ -170,8 +170,6 @@ mod version_info;
 use reader_link_navigation::handle_link;
 #[cfg(test)]
 mod reader_agent_imports_tests;
-#[cfg(test)]
-mod reader_agent_language_tests;
 pub(crate) use okilum_shell_kit::reader_agent_search;
 mod reader_agents_offer;
 mod reader_document_decorations;
@@ -1823,9 +1821,6 @@ mod issue2825_stack_tests;
 mod issue2957_tests;
 
 #[cfg(test)]
-mod issue2957_focus_kept_tests;
-
-#[cfg(test)]
 mod action_inventory_tests;
 
 #[cfg(test)]
@@ -1844,6 +1839,12 @@ pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
 /// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
+/// Fixture entry points of `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod issue2957_focus_kept_fixture;
+/// Fixture entry points of `tests/reader_agent_language.rs` (#3987, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_agent_language_fixture;
 /// Fixture entry points of `tests/project.rs` (#3981, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
@@ -1870,6 +1871,9 @@ pub use reader_har::fixture as reader_har_fixture;
 /// Fixture entry points of `tests/reader_pane.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_pane::fixture as reader_pane_fixture;
+/// Fixture entry points of `tests/reader_pin_row.rs` (#3987, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_pin_row::fixture as reader_pin_row_fixture;
 /// Fixture entry points of `tests/reader_project_create.rs` (#3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_project_create::fixture as reader_project_create_fixture;
@@ -1899,7 +1903,8 @@ pub use reader_title_nav::fixture as reader_title_nav_fixture;
 pub use reader_tree_preview::fixture as reader_tree_preview_fixture;
 /// Fixture entry points of `tests/reader_viewer_chrome.rs`,
 /// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs`,
-/// `tests/reader_find_field.rs` (#3983) and `tests/reader_viewer.rs` (#3988,
+/// `tests/reader_find_field.rs` (#3983), `tests/reader_viewer.rs` (#3988),
+/// `tests/reader_code_file.rs` and `tests/issue2957_focus_kept.rs` (#3987,
 /// epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;

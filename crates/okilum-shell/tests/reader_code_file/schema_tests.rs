@@ -1,8 +1,13 @@
-use super::view_tests::settle;
-use super::*;
+use super::support::settle;
+use crate::file_viewer::fixture;
 use ::core::prelude::v1::test;
+use gpui::*;
 use gpui_component::WindowExt as _;
 use okilum_core::json_schema::Verdict;
+use okilum_shell::reader_file_viewer_fixture::FileReader;
+use okilum_shell_viewers::reader_code_file::{document::Document, CodePreview, View};
+use std::path::Path;
+use std::sync::Arc;
 
 fn project(root: &Path) {
     for directory in [".okilum", "jobs", "schemas"] {
@@ -39,19 +44,12 @@ fn project(root: &Path) {
         std::fs::write(root.join(path), content).unwrap();
     }
 }
-fn open(reader: &Entity<Reader>, rel: &str, visual: &mut VisualTestContext) -> Entity<CodePreview> {
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file(rel, window, cx)
-    });
+fn open(reader: &FileReader, rel: &str, visual: &mut VisualTestContext) -> Entity<CodePreview> {
+    reader.update(visual, |reader| reader.preview_file(rel));
     settle(visual);
-    reader.read_with(visual, |reader, _| {
+    reader.read_with(visual, |reader| {
         reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .code
-            .clone()
+            .code()
             .expect("explicit project JSON association routed the custom extension")
     })
 }
@@ -60,7 +58,7 @@ fn open(reader: &Entity<Reader>, rel: &str, visual: &mut VisualTestContext) -> E
 fn schema2994_custom_extension_uses_existing_views_metadata_source_edit_and_undo(
     cx: &mut TestAppContext,
 ) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "source.rs");
+    let (reader, visual, temp) = fixture(cx, "source.rs");
     let root = temp.path().join("vault");
     project(&root);
     let source = std::fs::read(root.join("jobs/demo.samplejob")).unwrap();
@@ -106,13 +104,15 @@ fn schema2994_custom_extension_uses_existing_views_metadata_source_edit_and_undo
         assert_eq!(code.input().unwrap().read(cx).value().as_bytes(), source);
         assert!(!code.input().unwrap().read(cx).is_editable());
     });
-    reader.update_in(visual, |reader, window, cx| {
+    let input = reader.update(visual, |reader| {
         assert!(reader.file_is_source());
-        assert!(reader.code_file_editable(cx));
-        reader.toggle_source(window, cx);
-        let input = reader
+        assert!(reader.code_file_editable());
+        reader.toggle_source();
+        reader
             .source_input()
-            .expect("explicit Edit opens custom JSON source");
+            .expect("explicit Edit opens custom JSON source")
+    });
+    visual.update(|window, cx| {
         input.update(cx, |input, cx| {
             input.set_selected_range(0..0, cx);
             gpui::EntityInputHandler::replace_text_in_range(input, Some(0..0), " ", window, cx);
@@ -130,9 +130,14 @@ fn schema2994_custom_extension_uses_existing_views_metadata_source_edit_and_undo
         "ctrl-z"
     });
     settle(visual);
-    reader.read_with(visual, |reader, cx| {
+    reader.read_with(visual, |reader| {
         assert_eq!(
-            reader.source_input().unwrap().read(cx).value().as_bytes(),
+            reader
+                .source_input()
+                .unwrap()
+                .read(reader.cx())
+                .value()
+                .as_bytes(),
             source
         )
     });
@@ -141,9 +146,7 @@ fn schema2994_custom_extension_uses_existing_views_metadata_source_edit_and_undo
         source,
         "schema never writes source"
     );
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    reader.update(visual, |reader| reader.toggle_source());
     settle(visual);
 }
 
@@ -151,7 +154,7 @@ fn schema2994_custom_extension_uses_existing_views_metadata_source_edit_and_undo
 fn schema2994_custom_array_keeps_table_and_schema_action_and_broken_schema_falls_back(
     cx: &mut TestAppContext,
 ) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "source.rs");
+    let (reader, visual, temp) = fixture(cx, "source.rs");
     let root = temp.path().join("vault");
     project(&root);
     let source = r#"[{"state":"queued","attempts":2},{"state":"bad","attempts":1}]"#;
@@ -205,7 +208,7 @@ fn schema2994_custom_array_keeps_table_and_schema_action_and_broken_schema_falls
 
 #[gpui::test]
 fn schema2994_stale_refresh_cannot_replace_newer_snapshot_or_selection(cx: &mut TestAppContext) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "source.rs");
+    let (reader, visual, temp) = fixture(cx, "source.rs");
     let root = temp.path().join("vault");
     project(&root);
     let code = open(&reader, "jobs/demo.samplejob", visual);
@@ -253,11 +256,8 @@ fn schema2994_stale_refresh_cannot_replace_newer_snapshot_or_selection(cx: &mut 
     );
     release.send(()).unwrap();
     settle(visual);
-    reader.read_with(visual, |reader, _| {
-        assert_eq!(
-            reader.pane.file_preview.as_ref().unwrap().code.as_ref(),
-            Some(&next)
-        )
+    reader.read_with(visual, |reader| {
+        assert_eq!(reader.code().as_ref(), Some(&next))
     });
     assert_eq!(
         next.read_with(visual, |code, _| code
@@ -280,7 +280,7 @@ fn schema2994_json_pointer_projection_preserves_escaped_keys_and_array_indices()
 
 #[gpui::test]
 fn schema2994_tree_inline_help_and_infile_schema_resolution(cx: &mut TestAppContext) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "source.rs");
+    let (reader, visual, temp) = fixture(cx, "source.rs");
     let root = temp.path().join("vault");
     project(&root);
 

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 155631,
+      "max_lines": 153722,
       "measured": {
-        "lines": 154631,
-        "commit": "Move reader_pointer_gesture_tests, reader_capture/mounted_tests, windows_note_clipboard_reader_tests, reader_tree_preview/quick_look_tests, reader_viewer_tests, and project/panel_tests into integration harnesses (Fixes #3988, Refs #3241)",
+        "lines": 152722,
+        "commit": "Move reader_code_file loading/review/schema tests, reader_agent_language_tests, reader_pin_row tests, and issue2957_focus_kept_tests into integration harnesses (Fixes #3987, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 157204,
-        "reason": "The 6 tests of src/reader_pointer_gesture_tests.rs (378 lines), 6 of src/reader_capture/mounted_tests.rs (369 lines), 4 of src/windows_note_clipboard_reader_tests.rs (366 lines), 3 of src/reader_tree_preview/quick_look_tests.rs (362 lines), 3 of src/reader_viewer_tests.rs (350 lines), and 3 of src/project/panel_tests.rs (330 lines) run from tests/reader_split.rs, tests/reader_capture.rs, tests/windows_note_clipboard_reader.rs, tests/reader_tree_preview.rs, tests/reader_viewer.rs, and tests/project.rs against the reader-test-support library through narrow fixtures (about 600 lines); the test-only src/reader_split.rs wrapper is removed. On 61b4bcb47 okilum-shell had 156,204 lines; this commit has 154,631 (-1,573), leaving 1,000 lines of headroom."
+        "lowered_from": 155631,
+        "reason": "The 17 tests of src/reader_code_file/{review,schema,loading}_tests.rs (1,108 lines), 3 of src/reader_agent_language_tests.rs (439 lines), 4 of src/reader_pin_row/tests.rs (431 lines), and 4 of src/issue2957_focus_kept_tests.rs (406 lines) run from tests/reader_code_file.rs, tests/reader_agent_language.rs, tests/reader_pin_row.rs, and tests/issue2957_focus_kept.rs against the reader-test-support library through narrow fixtures (reader_viewer_chrome::fixture, reader_agent_language_fixture, reader_pin_row::fixture, issue2957_focus_kept_fixture). On c5fd70f50 okilum-shell had 154,631 lines; this commit has 152,722 (-1,909), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

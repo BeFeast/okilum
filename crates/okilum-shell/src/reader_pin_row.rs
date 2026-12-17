@@ -168,5 +168,6 @@ fn pin_row_menu(
     reader_files::menu(menu.separator(), root, path.to_owned(), scope, window, cx)
 }
 
-#[cfg(test)]
-mod tests;
+/// Entry points for `tests/reader_pin_row.rs` (#3987, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
