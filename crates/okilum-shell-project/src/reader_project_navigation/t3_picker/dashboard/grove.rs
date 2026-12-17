@@ -389,6 +389,9 @@ pub(super) fn cards<H: Host>(
         ),
         projects,
     ]
+    .into_iter()
+    .chain(super::ideas::render(directory.dashboard.ideas.as_ref(), cx))
+    .collect()
 }
 
 fn project_group<H: Host>(name: &str, rows: Vec<AnyElement>, cx: &Context<H>) -> gpui::Div {

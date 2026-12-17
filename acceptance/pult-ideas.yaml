@@ -1,0 +1,153 @@
+# Issue #3990 (refs #3582, #3576): Пульт Grove gets an «Идеи» card.
+# State: a Grove vault opening on the root dashboard, with
+# state/dev/intake/ideas holding one prototyping idea and one promoted idea
+# (promoted_to [[state/dev/okilum/@index]]), plus the folder's @index.md.
+# Action: type a raw URL into the card's field and press Enter, then save a
+# second raw idea with the Save button, restart the session, open the outcome.
+# Visible: both new ideas are listed first with the blue raw-idea badge, the
+# prototyping idea keeps its amber badge and the promoted one its green badge
+# with a «→ okilum» outcome link; the notes are on disk with the Grove
+# frontmatter and are still listed after the restart.
+# Before #3990 the dashboard has no ideas card, so the first check fails.
+# OCR is English-only: titles are Latin, badges are checked by colour.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Firing Worker
+rig:
+  persistent_pointer: true
+region: [0, 38, 1366, 710]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/okilum/@index.md, kind: text, text: "# Okilum product area\n\nPromoted from an idea."}
+  - path: state/dev/intake/ideas/@index.md
+    kind: text
+    text: "---\ntitle: Dev Idea Inventory\ntype: meta\n---\n\n# Dev Idea Inventory\n"
+  - path: state/dev/intake/ideas/voice-prototype.md
+    kind: text
+    text: |
+      ---
+      type: idea
+      area: Dev
+      context: intake
+      status: active
+      status_legacy: prototyping
+      layer: state
+      idea_id: 11111111-1111-4111-8111-111111111111
+      promotion_ready: false
+      waiting_on: null
+      resume_when: null
+      promoted_to: null
+      created: 2026-12-01
+      updated: 2026-12-10
+      tags: [dev, intake, ideation]
+      ---
+
+      # Voice prototype
+
+      Spike in progress.
+  - path: state/dev/intake/ideas/markdown-reader.md
+    kind: text
+    text: |
+      ---
+      type: idea
+      area: Dev
+      context: intake
+      status: active
+      status_legacy: promoted
+      layer: state
+      idea_id: 22222222-2222-4222-8222-222222222222
+      promotion_ready: true
+      waiting_on: null
+      resume_when: null
+      promoted_to: "[[state/dev/okilum/@index]]"
+      created: 2026-11-01
+      updated: 2026-11-20
+      tags: [dev, intake, ideation]
+      ---
+
+      # Markdown reader
+
+      Became Okilum.
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+  threads:
+    - {id: firing, projectId: grove, title: Firing Worker, status: running, updatedAt: '{now}'}
+steps:
+  - id: ideas-card
+    wait: 2
+    text_order: [Voice prototype, Markdown reader, okilum]
+  - id: badge-prototype-amber
+    wait: 0.5
+    pixels:
+      region: [21, 555, 377, 180]
+      expression: 'abs(r-240/255)<0.012 && abs(g-235/255)<0.012 && abs(b-224/255)<0.012 ? 1 : 0'
+      min: 500
+      max: 4000
+  - id: badge-promoted-green
+    wait: 0.5
+    pixels:
+      region: [21, 555, 377, 180]
+      expression: 'abs(r-227/255)<0.012 && abs(g-238/255)<0.012 && abs(b-233/255)<0.012 ? 1 : 0'
+      min: 500
+      max: 4000
+  - id: no-raw-badge-yet
+    wait: 0.5
+    pixels:
+      region: [21, 555, 377, 180]
+      expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
+      min: 0
+      max: 200
+  - id: capture-url
+    click: [165, 541]
+    type: https://example.com/raw-idea
+    keys_after_type: [Return]
+    wait: 2
+    text_order: [example.com/raw-idea, Voice prototype, Markdown reader]
+    vault_text_contains:
+      'state/dev/intake/ideas/*-example-com-raw-idea.md': "status_legacy: captured\nlayer: state\n"
+  - id: type-second
+    click: [165, 541]
+    type: Second raw thought
+    wait: 1
+    text: Second raw thought
+  - id: capture-button
+    click: [343, 541]
+    wait: 2
+    text_order: [Second raw thought, example.com/raw-idea, Voice prototype]
+    vault_text_contains:
+      'state/dev/intake/ideas/*-second-raw-thought.md': "# Second raw thought\n\nSecond raw thought\n"
+  - id: raw-badges-blue
+    wait: 0.5
+    pixels:
+      region: [21, 555, 377, 180]
+      expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
+      min: 700
+      max: 6000
+  - id: restart-keeps-ideas
+    restart: session
+    wait: 3
+    text_order: [Second raw thought, example.com/raw-idea, Voice prototype]
+  - id: raw-badges-after-restart
+    wait: 0.5
+    pixels:
+      region: [21, 555, 377, 180]
+      expression: 'r>0.85 && b>0.93 && b-r>0.03 && b>g ? 1 : 0'
+      min: 700
+      max: 6000
+  - id: scroll-to-outcome
+    scroll: [200, 640, 600]
+    wait: 1
+    text_order: [Voice prototype, Markdown reader, okilum]
+  - id: open-outcome
+    click_word: okilum
+    wait: 2
+    text: Okilum product area

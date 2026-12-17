@@ -51,6 +51,7 @@ pub mod frontmatter_edit;
 pub mod goal_criteria;
 pub mod har;
 pub mod html_profile;
+pub mod ideas;
 pub mod ideas_ranked;
 pub mod ir;
 pub mod json_schema;

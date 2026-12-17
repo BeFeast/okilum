@@ -17,6 +17,7 @@ mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+mod ideas;
 mod life_today;
 mod replies;
 mod topic;
@@ -113,6 +114,7 @@ pub(super) struct Dashboard {
     ai_news: ai_news::State,
     life_today: life_today::State,
     life_today_clock: Option<Task<()>>,
+    ideas: Option<Entity<ideas::IdeasCard>>,
     checkout_root: Option<PathBuf>,
     checkout_rules: Option<okilum_core::agent_rules::RuleStack>,
     checkout_load: Option<Task<()>>,
@@ -427,6 +429,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         |host| &mut host.navigation_mut().t3.dashboard.life_today,
         cx,
     );
+    ideas::sync(&mut dashboard.ideas, grove_root, changes, cx);
     if scope_changed {
         dashboard.life_today_clock = grove_root.map(|_| life_today::watch_date(cx));
         dashboard.vault_sources = sources.clone();
