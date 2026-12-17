@@ -232,6 +232,7 @@ fn catalog() -> Vec<Entry> {
         menu_entry::<ToggleLeftMode>("Now / Tree", View),
         entry::<FocusCurrentFolder>("Reveal in Tree", Navigation),
         entry::<ToggleProject>("Projects", Navigation),
+        entry::<OpenVaultDashboard>("Пульт (vault dashboard)", Navigation),
         entry::<project_terminal::OpenTerminal>("Open terminal", Navigation),
         entry::<ToggleBacklinks>("On this page panel", View),
         entry::<MaximizeNote>("Maximize / restore note", View),
@@ -406,6 +407,30 @@ mod tests {
             let bindings = keymap.borrow().bindings().cloned().collect();
             gpui::Keymap::new(bindings)
         })
+    }
+
+    #[gpui::test]
+    fn grove3582_vault_dashboard_shortcut_is_bound_without_collision(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let keymap = reader_keymap(cx);
+        let bound: Vec<_> = keymap
+            .bindings()
+            .filter(|binding| binding.action().name() == OpenVaultDashboard::name_for_type())
+            .collect();
+        assert_eq!(bound.len(), 1, "OpenVaultDashboard has one default");
+        let keys = bound[0].keystrokes().to_vec();
+        let expected = KeyBinding::new(OPEN_VAULT_DASHBOARD_KEY, OpenVaultDashboard, None);
+        assert_eq!(keys, expected.keystrokes());
+        let others: Vec<_> = keymap
+            .bindings()
+            .filter(|binding| binding.keystrokes() == keys.as_slice())
+            .map(|binding| binding.action().name())
+            .filter(|name| *name != OpenVaultDashboard::name_for_type())
+            .collect();
+        assert!(
+            others.is_empty(),
+            "{OPEN_VAULT_DASHBOARD_KEY} is taken by {others:?}"
+        );
     }
 
     #[gpui::test]

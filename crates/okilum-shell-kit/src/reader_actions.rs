@@ -81,6 +81,7 @@ gpui::actions!(
         ToggleBacklinks,
         MaximizeNote,
         ToggleProject,
+        OpenVaultDashboard,
         ToggleHiddenFiles,
         CopyFilePath,
         CopyFileWikilink,
@@ -137,6 +138,10 @@ pub const COPY_AS_JIRA_KEY: &str = windows_key("secondary-shift-j", "alt-j");
 /// gpui-component's inspector).
 pub const PASTE_FROM_JIRA_KEY: &str = windows_key("secondary-shift-k", "alt-k");
 pub const TOGGLE_PROJECT_KEY: &str = windows_key("secondary-alt-p", "ctrl-shift-p");
+/// The vault's Пульт from anywhere (#3582): ⇧⌘D / Ctrl+Shift+D (D for
+/// dashboard). Alt+D on Windows, where Ctrl+Shift+D opens a block
+/// externally; Ctrl+Alt is AltGr there and no new Ctrl+Alt+letter is allowed.
+pub const OPEN_VAULT_DASHBOARD_KEY: &str = windows_key("secondary-shift-d", "alt-d");
 pub const OPEN_BLOCK_EXTERNALLY_KEY: &str = windows_key("secondary-alt-e", "ctrl-shift-d");
 pub const PASTE_AS_TITLED_LINK_KEY: &str = windows_key("secondary-alt-v", "ctrl-shift-k");
 pub const MAXIMIZE_NOTE_KEY: &str = windows_key("secondary-alt-f", "ctrl-shift-enter");
@@ -212,6 +217,11 @@ pub fn bind_mode_and_surface_keys(open_in_editor: KeyBinding, cx: &mut App) {
     ]);
     cx.bind_keys([
         KeyBinding::new(TOGGLE_PROJECT_KEY, ToggleProject, Some(READER_CONTEXT)),
+        KeyBinding::new(
+            OPEN_VAULT_DASHBOARD_KEY,
+            OpenVaultDashboard,
+            Some(READER_CONTEXT),
+        ),
         KeyBinding::new(REVEAL_FILE_KEY, RevealFile, Some(READER_CONTEXT)),
         open_in_editor,
         KeyBinding::new("alt-cmd-c", CopyVaultPath, Some(READER_CONTEXT)),

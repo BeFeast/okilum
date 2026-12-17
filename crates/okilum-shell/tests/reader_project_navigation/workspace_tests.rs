@@ -448,3 +448,100 @@ fn opening_project_in_another_vault_from_reader_update_does_not_reenter_reader(
         "expected vault_b to be opened without re-entrant Reader borrow panic"
     );
 }
+
+/// #3582: a vault with `start.dashboard` opens on its Пульт even when the
+/// last session ended in a note, keeps that note (and its history) under the
+/// Пульт, and the Пульт is one action away from any note afterwards.
+#[gpui::test]
+fn grove3582_start_dashboard_wins_over_saved_note_and_reopens_from_a_note(cx: &mut TestAppContext) {
+    cx.update(harness::test_init);
+    let temp = canonical_tempdir();
+    let vault = temp.path().join("vault");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(vault.join(".okilum")).unwrap();
+    std::fs::write(
+        vault.join(".okilum/vault.json"),
+        r#"{"version": 1, "name": "Grove", "start": {"dashboard": true}}"#,
+    )
+    .unwrap();
+    std::fs::write(vault.join("home.md"), "# Home\n").unwrap();
+    std::fs::write(vault.join("note.md"), "# Note\n\nKept under the Пульт.\n").unwrap();
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        vault: &Path,
+        state: &Path,
+        base: &Path,
+    ) -> (WorkspaceReader, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| harness::install_ui_state(state, cx));
+        let (reader, visual) = WorkspaceReader::open(
+            cx,
+            Launch {
+                vault: Some(vault.to_path_buf()),
+                restore_workspace: true,
+                index_dir: Some(base.join("index")),
+                session_directory: Some(state.to_path_buf()),
+                panel_settings_override: Some(base.join("widths.json")),
+                ..Default::default()
+            },
+        );
+        visual.run_until_parked();
+        (reader, visual)
+    }
+    let (first, visual) = open(cx, &vault, &state, temp.path());
+    first.read_with(visual, |reader| {
+        assert!(
+            reader.viewing_vault_dashboard(),
+            "positive control: a fresh start opens the Пульт"
+        );
+        assert_eq!(reader.start_dashboard(), Some("Grove"));
+    });
+    // Leave the Пульт for a note, as Oleg does, and quit there.
+    first.update(visual, |reader| {
+        reader.show_vault_files();
+        reader.open_note("note.md");
+    });
+    visual.run_until_parked();
+    first.update(visual, |reader| {
+        assert!(!reader.viewing_vault_dashboard());
+        assert_eq!(reader.current_rel(), "note.md");
+        reader.record_ui_state(true);
+        reader.flush_ui_state();
+        reader.remove_window();
+    });
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("reader-ui.json")).unwrap()).unwrap();
+    let saved = &saved["vaults"][vault.to_str().unwrap()];
+    assert_eq!(saved["note"], "note.md");
+    assert!(
+        saved["workspace_view"].get("files").is_some(),
+        "the session ended in Files: {saved}"
+    );
+
+    // Restart: the Пульт wins over the saved Files view; the note stays.
+    let (restarted, visual) = open(cx, &vault, &state, temp.path());
+    restarted.read_with(visual, |reader| {
+        assert!(
+            reader.viewing_vault_dashboard(),
+            "start.dashboard must open the Пульт after a session that ended in a note"
+        );
+        assert_eq!(reader.current_rel(), "note.md", "the saved note is kept");
+    });
+    restarted.update(visual, |reader| reader.show_vault_files());
+    visual.run_until_parked();
+    restarted.update(visual, |reader| {
+        assert!(!reader.viewing_vault_dashboard());
+        assert_eq!(reader.current_rel(), "note.md", "Files shows the same note");
+        // One action back to the Пульт from the note.
+        reader.open_vault_dashboard();
+    });
+    visual.run_until_parked();
+    restarted.read_with(visual, |reader| {
+        assert!(reader.viewing_vault_dashboard(), "the Пульт reopens");
+        assert_eq!(reader.current_rel(), "note.md");
+    });
+    restarted.update(visual, |reader| reader.remove_window());
+    assert_eq!(
+        std::fs::read_to_string(vault.join("note.md")).unwrap(),
+        "# Note\n\nKept under the Пульт.\n"
+    );
+}

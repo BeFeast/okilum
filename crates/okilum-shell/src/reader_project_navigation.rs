@@ -437,6 +437,26 @@ impl Reader {
         t3_picker::enter_t3_project(self, id, window, cx);
     }
 
+    /// The vault's Пульт from anywhere (#3582): the title-bar button,
+    /// OpenVaultDashboard, Projects, Quick Open and `okilum://dashboard`.
+    pub(crate) fn open_vault_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        t3_picker::open_vault_dashboard(self, window, cx);
+    }
+
+    /// `.okilum/vault.json` names a Пульт (read only while Agents is on).
+    pub(crate) fn vault_dashboard_named(&self) -> bool {
+        !self.single_file && !self.read_only && self.project_navigation.t3.start_dashboard.is_some()
+    }
+
+    /// The vault has a Пульт and Agents is on.
+    pub(crate) fn vault_dashboard_available(&self, cx: &App) -> bool {
+        self.vault_dashboard_named()
+            && reader_features::enabled(reader_features::Feature::Agents, cx)
+    }
+
     /// An `okilum://control-plane` topic link (#3578): the topic in its Пульт.
     pub(crate) fn open_control_plane_topic(
         &mut self,
@@ -739,6 +759,30 @@ impl Reader {
                         .child(div().text_lg().child("Projects"))
                         .child(crate::reader_projects_help::entry()),
                 );
+                // The vault's Пульт first, one click away (#3582).
+                if self.vault_dashboard_available(cx) {
+                    let name = self
+                        .project_navigation
+                        .t3
+                        .start_dashboard
+                        .clone()
+                        .unwrap_or_default();
+                    body = body.child(
+                        Button::new("projects-vault-dashboard")
+                            .ghost()
+                            .icon(IconName::LayoutDashboard)
+                            .label(format!("Пульт {name}"))
+                            .tooltip(reader_shortcuts::hint(
+                                "Open the vault's Пульт",
+                                &OpenVaultDashboard,
+                                cx,
+                            ))
+                            .debug_selector(|| "projects-vault-dashboard".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_vault_dashboard(window, cx);
+                            })),
+                    );
+                }
                 body = match &self.project_navigation.picker {
                     Some(picker) => body.child(div().flex_1().min_h_0().child(picker.clone())),
                     None => body.child("Loading projects…"),

@@ -419,6 +419,7 @@ impl Reader {
             has_active_project: self.project_navigation.active.is_some(),
             clear_recent_available: self.has_recents()
                 && reader_recent_clear::command_matches(&palette.query),
+            vault_dashboard: self.vault_dashboard_named(),
         };
         assemble_items(
             palette.full_text,
@@ -853,6 +854,10 @@ impl Reader {
                     }
                 }
             }
+            PaletteItem::VaultDashboard => {
+                self.close_quick_open(window, cx);
+                self.open_vault_dashboard(window, cx);
+            }
             PaletteItem::AllProjects => {
                 let query = self.quick_open.query.clone();
                 self.close_quick_open(window, cx);
@@ -1063,6 +1068,9 @@ impl Reader {
                 PaletteItem::OpenInTerminal => Some(
                     reader_shortcuts::all_shortcuts(&project_terminal::OpenInTerminal, cx)
                         .into_any_element(),
+                ),
+                PaletteItem::VaultDashboard => Some(
+                    reader_shortcuts::all_shortcuts(&OpenVaultDashboard, cx).into_any_element(),
                 ),
                 _ => None,
             },
@@ -2238,6 +2246,9 @@ canaryhidden [[Target]]",
                     PaletteItem::TerminalSettings => "Terminal settings".into(),
                     PaletteItem::ClearRecent => "Clear recent notes".into(),
                     PaletteItem::AllProjects => "All projects…".into(),
+                    PaletteItem::VaultDashboard => {
+                        okilum_shell_kit::quick_open::VAULT_DASHBOARD_LABEL.into()
+                    }
                     PaletteItem::File(ix) => v.quick_open.rows[*ix].path.clone(),
                 };
                 format!("{}: {what}", section.label())

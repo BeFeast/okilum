@@ -173,7 +173,19 @@ pub trait TitleNavHost: Sized + 'static {
     fn nav_scope(&self) -> Option<Scope>;
     fn set_nav_scope(&mut self, scope: Scope, cx: &mut Context<Self>);
     fn focus_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>);
+    /// The vault's Пульт (#3582): `None` when the vault has none, otherwise
+    /// whether it is on screen.
+    fn vault_dashboard(&self, _cx: &App) -> Option<bool> {
+        None
+    }
+    fn vault_dashboard_tooltip(&self, _cx: &App) -> SharedString {
+        VAULT_DASHBOARD_LABEL.into()
+    }
+    fn open_vault_dashboard(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
+
+/// The title-bar button of the vault's Пульт (#3582).
+pub const VAULT_DASHBOARD_LABEL: &str = "Пульт";
 
 pub fn render_title_nav<H: TitleNavHost>(host: &H, available: f32, cx: &mut Context<H>) -> Div {
     let compact = available < COMPACT_BELOW;
@@ -184,6 +196,9 @@ pub fn render_title_nav<H: TitleNavHost>(host: &H, available: f32, cx: &mut Cont
     row = row.child(render_title_vault(host, compact, cx));
     if host.agents_enabled(cx) {
         row = row.child(render_title_switcher(host, compact, cx));
+        if let Some(active) = host.vault_dashboard(cx) {
+            row = row.child(render_title_dashboard(host, active, cx));
+        }
     }
     row.child(render_title_menu_button(
         host,
@@ -252,6 +267,27 @@ fn render_title_vault<H: TitleNavHost>(host: &H, compact: bool, cx: &mut Context
     face.dropdown_caret(true)
         .tooltip(vault_name::path_tooltip(vault_root))
         .dropdown_menu(move |menu, window, cx| H::build_vault_menu(weak.clone(), menu, window, cx))
+        .into_any_element()
+}
+
+/// «Пульт»: one click back to the vault's dashboard from any note or
+/// project (#3582).
+#[inline(never)]
+fn render_title_dashboard<H: TitleNavHost>(
+    host: &H,
+    active: bool,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    Button::new("title-dashboard")
+        .ghost()
+        .label(VAULT_DASHBOARD_LABEL)
+        .selected(active)
+        .h(px(28.))
+        .rounded(px(6.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .tooltip(host.vault_dashboard_tooltip(cx))
+        .debug_selector(|| "title-dashboard".into())
+        .on_click(cx.listener(|this, _, window, cx| this.open_vault_dashboard(window, cx)))
         .into_any_element()
 }
 

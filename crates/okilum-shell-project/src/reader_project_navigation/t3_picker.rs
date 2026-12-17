@@ -41,6 +41,10 @@ pub struct Directory {
     // The root keeps its vault dashboard while the T3 directory is offline.
     vault_dashboard: Option<T3Entry>,
     active_vault_dashboard: bool,
+    /// The name of the vault's Пульт when `.okilum/vault.json` sets
+    /// `start.dashboard` (#3582): the title bar, Projects and Quick Open
+    /// offer it only then.
+    pub start_dashboard: Option<String>,
     portfolio: Option<Portfolio>,
     portfolio_loaded: bool,
     portfolio_invalid: bool,
@@ -81,6 +85,11 @@ pub struct Directory {
 }
 
 impl Directory {
+    /// The vault's Пульт is on screen.
+    pub fn viewing_vault_dashboard(&self) -> bool {
+        self.active_vault_dashboard && self.active_id.is_some()
+    }
+
     pub fn active_workspace_view(
         &self,
         name: &str,
@@ -606,6 +615,75 @@ pub fn fixture_t3_projects<H: Host>(host: &mut H, projects: &[(&str, &str)], cx:
 }
 
 const VAULT_DASHBOARD_ID: &str = "vault-dashboard/";
+
+/// Reads `start.dashboard` off the UI thread and keeps the Пульт's name, so
+/// the title bar, Projects and Quick Open can offer it (#3582).
+pub fn load_vault_dashboard_name<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    if host.is_single_file() || !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        return;
+    }
+    let root = host.vault_root().to_path_buf();
+    cx.spawn(async move |this, cx| {
+        let read_root = root.clone();
+        let name = cx
+            .background_executor()
+            .spawn(
+                async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) },
+            )
+            .await;
+        let _ = this.update(cx, |host: &mut H, cx| {
+            if host.vault_root() == root && host.navigation().t3.start_dashboard != name {
+                host.navigation_mut().t3.start_dashboard = name;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Opens the vault's Пульт from anywhere: the title-bar button, the
+/// OpenVaultDashboard shortcut, Projects, Quick Open and `okilum://dashboard`
+/// (#3582). The descriptor is read again, so a just-added `start.dashboard`
+/// works without a restart. The open note stays as it was: leaving the
+/// Пульт shows it again.
+pub fn open_vault_dashboard<H: Host>(host: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    if host.is_single_file() {
+        return;
+    }
+    if !reader_features::enabled(reader_features::Feature::Agents, cx) {
+        host.set_link_notice("The Пульт is part of Agents; turn on Agents in Settings.".into());
+        cx.notify();
+        return;
+    }
+    host.cancel_workspace_restore();
+    let root = host.vault_root().to_path_buf();
+    let generation = host.navigation().generation;
+    cx.spawn_in(window, async move |this, cx| {
+        let read_root = root.clone();
+        let name = cx
+            .background_executor()
+            .spawn(async move { okilum_core::vault_descriptor::start_project_dashboard(&read_root) })
+            .await;
+        let _ = this.update_in(cx, |host: &mut H, window, cx| {
+            if host.vault_root() != root || host.navigation().generation != generation {
+                return;
+            }
+            host.navigation_mut().t3.start_dashboard.clone_from(&name);
+            match name {
+                Some(name) => {
+                    host.close_project_switcher(window, cx);
+                    start_vault_dashboard(host, name, window, cx);
+                }
+                None => host.set_link_notice(
+                    "This vault has no Пульт: set \"start\": {\"dashboard\": true} in .okilum/vault.json."
+                        .into(),
+                ),
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
 
 pub fn start_vault_dashboard<H: Host>(
     host: &mut H,

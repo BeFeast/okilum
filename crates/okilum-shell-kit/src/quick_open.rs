@@ -117,6 +117,8 @@ pub enum PaletteItem {
     Project(Box<ProjectRow>),
     /// Opens the full project switcher with the same query.
     AllProjects,
+    /// Opens the vault's Пульт (`start.dashboard`, #3582).
+    VaultDashboard,
     /// Index into `Palette::rows`.
     File(usize),
 }
@@ -152,6 +154,19 @@ pub struct PaletteCommandContext<'a> {
     pub window_mode_label: &'a str,
     pub has_active_project: bool,
     pub clear_recent_available: bool,
+    /// The vault opens a Пульт (`start.dashboard` in `.okilum/vault.json`).
+    pub vault_dashboard: bool,
+}
+
+/// The Quick Open row of the vault's Пульт (#3582).
+pub const VAULT_DASHBOARD_LABEL: &str = "Пульт";
+
+/// Words that find the Пульт row in Quick Open.
+fn vault_dashboard_matches(query: &str) -> bool {
+    query.is_empty()
+        || ["пульт", "dashboard", "control plane"]
+            .iter()
+            .any(|word| word.contains(query))
 }
 
 /// State needed to build section headers and hints around palette items.
@@ -186,6 +201,7 @@ pub fn palette_key(
         PaletteItem::TerminalSettings => "terminal-settings".into(),
         PaletteItem::ClearRecent => "clear-recent".into(),
         PaletteItem::AllProjects => String::new(),
+        PaletteItem::VaultDashboard => "vault-dashboard".into(),
         PaletteItem::File(row) => rows
             .get(*row)
             .map(|hit| hit.path.clone())
@@ -289,6 +305,9 @@ pub fn assemble_items(
                 .filter(|entry| !shown_files.contains(entry.path.as_str()))
                 .map(|entry| (section, PaletteItem::Note(entry.clone()))),
         );
+    }
+    if commands.vault_dashboard && vault_dashboard_matches(&query) {
+        items.push((PaletteSection::Projects, PaletteItem::VaultDashboard));
     }
     items.extend(sections.projects.iter().map(|row| {
         (
@@ -1131,6 +1150,7 @@ mod tests {
             window_mode_label: "",
             has_active_project: false,
             clear_recent_available: true,
+            vault_dashboard: false,
         };
         let items = assemble_items(false, true, "clear recent", &sections, &rows, &commands);
         assert!(matches!(

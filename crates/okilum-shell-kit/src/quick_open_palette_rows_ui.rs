@@ -147,6 +147,13 @@ pub fn build_palette_children(
                     command_trailing(&items[*ix].1),
                 ),
                 PaletteItem::AllProjects => render_all_projects_row(section_row(*ix), muted),
+                PaletteItem::VaultDashboard => render_command_row(
+                    section_row(*ix),
+                    Some("palette-vault-dashboard"),
+                    crate::quick_open::VAULT_DASHBOARD_LABEL,
+                    false,
+                    command_trailing(&items[*ix].1),
+                ),
             },
         })
         .collect()

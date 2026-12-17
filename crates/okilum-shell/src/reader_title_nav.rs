@@ -368,6 +368,19 @@ impl TitleNavHost for Reader {
     fn focus_nav_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         Reader::focus_nav_menu(self, window, cx)
     }
+
+    fn vault_dashboard(&self, cx: &App) -> Option<bool> {
+        self.vault_dashboard_available(cx)
+            .then(|| self.project_navigation.t3.viewing_vault_dashboard())
+    }
+
+    fn vault_dashboard_tooltip(&self, cx: &App) -> SharedString {
+        reader_shortcuts::hint("Open the vault's Пульт", &OpenVaultDashboard, cx)
+    }
+
+    fn open_vault_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Reader::open_vault_dashboard(self, window, cx)
+    }
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]

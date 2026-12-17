@@ -1,0 +1,61 @@
+# #3582: the vault's Пульт is one key (or the title-bar «Пульт») away from a
+# note, opens on start even after a session that ended in a note, names
+# projects by the rollup's title, lists idle projects and opens a project
+# that has no T3 entry.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Maintain the shared archive
+rig:
+  persistent_pointer: true
+region: [0, 38, 1040, 710]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/karaoke/@index.md, kind: text, text: "# Karaoke\n\nRehearse the chorus."}
+  - {path: state/dev/apertune/@index.md, kind: text, text: "# Apertune\n\nCalibrate the lens."}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-04T12:00:00Z","open":2,"blocking":1,"projects":{"karaoke":{"open":1,"blocking":0,"last_at":"2026-12-04T10:00:00Z","title":"Sonereli (Karaoke)","folder":"state/dev/karaoke","slug":"karaoke","topics":{}},"lighthouse":{"open":1,"blocking":1,"last_at":"2026-12-04T09:00:00Z","title":"Lighthouse","folder":"state/dev/lighthouse","topics":{}},"apertune":{"open":0,"blocking":0,"last_at":"2026-12-03T09:00:00Z","title":"Apertune","folder":"state/dev/apertune","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+  threads: []
+steps:
+  - id: start-on-pult
+    restart: session
+    text_order: [Lighthouse, Sonereli, Apertune]
+  - id: leave-to-note
+    reopen: scenario.md
+    wait: 7
+    text: Workspace entry
+    text_absent: Sonereli
+  - id: pult-shortcut
+    keys: [d]
+    mods: [ctrl, shift]
+    wait: 3
+    text_order: [Lighthouse, Sonereli, Apertune]
+  - id: back-to-note
+    reopen: scenario.md
+    wait: 7
+    text: Workspace entry
+    text_absent: Sonereli
+  - id: restart-after-note
+    restart: session
+    wait: 3
+    text_order: [Lighthouse, Sonereli, Apertune]
+  - id: open-project-without-t3
+    click_word: Sonereli
+    wait: 3
+    text: Rehearse the chorus
+  - id: pult-title-button
+    click: [324, 22]
+    wait: 3
+    text_order: [Lighthouse, Sonereli, Apertune]

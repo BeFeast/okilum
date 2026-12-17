@@ -183,6 +183,14 @@ macro_rules! read_accessors {
             pub fn current_rel(&self) -> &str {
                 &self.reader.pane.current_rel
             }
+            /// The vault's Пульт is on screen (#3582).
+            pub fn viewing_vault_dashboard(&self) -> bool {
+                self.reader.project_navigation.t3.viewing_vault_dashboard()
+            }
+            /// The Пульт name read from `.okilum/vault.json` (#3582).
+            pub fn start_dashboard(&self) -> Option<&str> {
+                self.reader.project_navigation.t3.start_dashboard.as_deref()
+            }
             /// The folder of the open «New …» field, if any.
             pub fn creation_folder(&self) -> Option<&str> {
                 Some(self.reader.creation.as_ref()?.folder.as_str())
@@ -245,6 +253,10 @@ impl WorkspaceMut<'_, '_> {
     }
     pub fn show_vault_files(&mut self) {
         self.reader.show_vault_files(self.window, self.cx);
+    }
+    /// The title-bar «Пульт» button, OpenVaultDashboard and `okilum://dashboard`.
+    pub fn open_vault_dashboard(&mut self) {
+        self.reader.open_vault_dashboard(self.window, self.cx);
     }
     pub fn show_app_section(&mut self, section: Section) {
         self.reader.show_app_section(section, self.window, self.cx);

@@ -437,8 +437,8 @@ fn reads_and_orders_a_200_project_rollup_within_the_dashboard_budget() {
         panic!("expected rollup");
     };
     let parsed = start.elapsed();
-    let (rows, quiet) = view::rollup_projects(&rollup);
-    assert_eq!((rows.len(), quiet), (25, 175));
+    let view::RollupRows { active: rows, idle } = view::rollup_projects(&rollup);
+    assert_eq!((rows.len(), idle.len()), (25, 175));
     assert_eq!((rows[0].0, rows[1].0), ("project-008", "project-004"));
     diagnostic_println!(
         "200 projects, {} bytes: read + parse {:?}, read + parse + order {:?}",
@@ -532,4 +532,60 @@ fn overseer_answer_shapes_win_over_the_open_revision() {
     // A known channel serializes back as written.
     let json = serde_json::to_value(&find(&fold, "01M90DWH000000000000000013").item).unwrap();
     assert_eq!(json["answer"]["via"], "overseer-policy");
+}
+
+/// #3582: the overseer's rollup names projects (`Sonereli (Karaoke)` for
+/// `karaoke`) and gives their folder; idle projects are listed by title
+/// instead of collapsing into a count.
+#[test]
+fn grove3582_rollup_keeps_titles_folders_and_idle_projects() {
+    let rollup: Rollup = serde_json::from_value(serde_json::json!({
+        "schema": ROLLUP_SCHEMA, "generated": "2026-12-17T09:48:08Z", "open": 2, "blocking": 1,
+        "projects": {
+            "karaoke": {"open": 1, "blocking": 0, "title": "Sonereli (Karaoke)",
+                        "folder": "state/dev/karaoke", "slug": "karaoke"},
+            "scribe": {"open": 1, "blocking": 1, "title": "Scribe",
+                       "folder": "state/dev/scribe-service", "slug": "scribe-service"},
+            "pomoi": {"open": 0, "blocking": 0, "title": "pomoi", "folder": "state/dev/pomoi"},
+            "apertune": {"open": 0, "blocking": 0, "title": "Apertune"},
+            "untitled": {"open": 0, "blocking": 0, "title": "  "}
+        }
+    }))
+    .unwrap();
+    let karaoke = &rollup.projects["karaoke"];
+    assert_eq!(karaoke.display_title("karaoke"), "Sonereli (Karaoke)");
+    assert_eq!(karaoke.folder.as_deref(), Some("state/dev/karaoke"));
+    assert_eq!(
+        rollup.projects["scribe"].slug.as_deref(),
+        Some("scribe-service")
+    );
+    // A blank title falls back to the key.
+    assert_eq!(
+        rollup.projects["untitled"].display_title("untitled"),
+        "untitled"
+    );
+    let rows = view::rollup_projects(&rollup);
+    let active: Vec<_> = rows.active.iter().map(|(slug, _)| *slug).collect();
+    assert_eq!(active, ["scribe", "karaoke"]);
+    let idle: Vec<_> = rows.idle.iter().map(|(slug, _)| *slug).collect();
+    assert_eq!(idle, ["apertune", "pomoi", "untitled"]);
+}
+
+#[test]
+fn grove3582_dashboard_link_is_recognised() {
+    for link in [
+        "okilum://dashboard",
+        "okilum://dashboard/",
+        "OKILUM://Dashboard?v=1",
+    ] {
+        assert!(view::is_dashboard_link(link), "{link}");
+    }
+    for link in [
+        "okilum://control-plane?v=1&topic=x",
+        "okilum://file/dashboard",
+        "https://dashboard",
+        "dashboard",
+    ] {
+        assert!(!view::is_dashboard_link(link), "{link}");
+    }
 }

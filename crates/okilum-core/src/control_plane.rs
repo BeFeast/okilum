@@ -297,6 +297,27 @@ pub struct RollupProject {
     pub last_at: Option<String>,
     #[serde(default)]
     pub topics: BTreeMap<String, RollupTopic>,
+    /// The project's display name (`Sonereli (Karaoke)` for `karaoke`).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The project's vault-relative folder (`state/dev/karaoke`).
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// The folder's name when it differs from the rollup key
+    /// (`scribe-service` for `scribe`).
+    #[serde(default)]
+    pub slug: Option<String>,
+}
+
+impl RollupProject {
+    /// The title when the overseer wrote one, otherwise the rollup key.
+    pub fn display_title<'a>(&'a self, key: &'a str) -> &'a str {
+        self.title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(key)
+    }
 }
 
 /// `@views/out/control-plane.json` as the overseer writes it.

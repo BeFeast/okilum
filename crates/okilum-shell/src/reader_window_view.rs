@@ -1569,6 +1569,9 @@ impl Reader {
                     this.show_app_section(reader_project_navigation::Section::Projects, window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &OpenVaultDashboard, window, cx| {
+                this.open_vault_dashboard(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleNotes, window, cx| {
                 this.toggle_panel(reader_layout::Panel::Notes, window, cx)
             }))

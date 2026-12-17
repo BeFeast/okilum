@@ -187,13 +187,19 @@ pub fn recent_topics(fold: &Fold) -> Vec<&TopicFold> {
     rows
 }
 
-/// Project rows from the rollup alone, with all zero-count projects collapsed.
-pub fn rollup_projects(rollup: &Rollup) -> (Vec<(&str, &RollupProject)>, usize) {
+/// Project rows of the rollup: projects with open items, most urgent first,
+/// and the idle (zero-count) projects, by title, shown under them.
+pub struct RollupRows<'a> {
+    pub active: Vec<(&'a str, &'a RollupProject)>,
+    pub idle: Vec<(&'a str, &'a RollupProject)>,
+}
+
+pub fn rollup_projects(rollup: &Rollup) -> RollupRows<'_> {
     let mut rows = Vec::new();
-    let mut quiet = 0;
+    let mut idle = Vec::new();
     for (slug, project) in &rollup.projects {
         if project.open == 0 && project.blocking == 0 {
-            quiet += 1;
+            idle.push((slug.as_str(), project));
             continue;
         }
         // v1 gives the last activity, so for a blocking project use the oldest
@@ -216,12 +222,14 @@ pub fn rollup_projects(rollup: &Rollup) -> (Vec<(&str, &RollupProject)>, usize) 
         ));
     }
     rows.sort_by_key(|(key, _)| *key);
-    (
-        rows.into_iter()
+    idle.sort_by_cached_key(|(slug, project)| project.display_title(slug).to_lowercase());
+    RollupRows {
+        active: rows
+            .into_iter()
             .map(|((_, _, _, slug), project)| (slug, project))
             .collect(),
-        quiet,
-    )
+        idle,
+    }
 }
 
 /// One block of the topic column: an item, the corrections shown under it
@@ -308,6 +316,19 @@ pub fn earlier_answer<'a>(fold: &'a Fold, item: &FoldedItem) -> Option<&'a Folde
                 && parse_at(&other.item.at).is_some_and(|other_at| other_at < at)
         })
         .max_by_key(|other| parse_at(&other.item.at))
+}
+
+/// Host of `okilum://dashboard`: the vault's Пульт (#3582).
+pub const DASHBOARD_LINK_HOST: &str = "dashboard";
+
+/// `okilum://dashboard` (any path, query or trailing slash): open the Пульт.
+pub fn is_dashboard_link(link: &str) -> bool {
+    url::Url::parse(link).is_ok_and(|url| {
+        url.scheme().eq_ignore_ascii_case("okilum")
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(DASHBOARD_LINK_HOST))
+    })
 }
 
 /// The topic id of `okilum://control-plane?v=1&topic=<percent-encoded id>`.

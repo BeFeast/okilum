@@ -133,7 +133,8 @@ Answers always leave through T3.
   they correct.
 - **Projects** (replaces Notes on Grove): one row per project with urgent, to
   answer and new results. Sorted by oldest blocking item. Projects with all
-  counts at zero collapse into one row («N проектов без новостей»).
+  counts at zero are listed by title under «Простой · N» (#3582), so idle
+  projects stay visible.
 - **Hidden by default**: resolved and superseded items, read results older than
   48 h, topics idle for 14 days.
 - **Filters**: kind, blocking only, area, project, text. «Пройти вопросы» walks
@@ -153,7 +154,9 @@ other fields already present in that file. For a descriptor without a
 ```
 
 With Agents enabled, the root Пульт is the default on the first open of a vault.
-A session restore reopens Files or the project that was active
+It is also the start after a session that ended in Files (#3582): the saved
+note, its history and drafts are restored under the Пульт, and leaving the
+Пульт shows them. A session restore reopens the project that was active
 when the session was saved. A lone vault window reopens the note saved with its
 layout. Multiple windows on the same vault each keep their own recorded note.
 Direct opens of a note or deep link keep their destination. The root can show
@@ -161,6 +164,23 @@ vault data before T3 connects. When the T3 entry
 for that root arrives it supplies the live snapshot and Manager pane. Set
 `start.dashboard` to `false` or remove the key to disable the root dashboard
 default. Okilum only reads this setting.
+
+### Back to the Пульт (#3582)
+
+When the vault has `start.dashboard`, the Пульт is one action away from any
+note or project: the «Пульт» button in the title bar, OpenVaultDashboard
+(⇧⌘D on macOS, Ctrl+Shift+D on Linux, Alt+D on Windows), «Пульт <vault>» at
+the top of Projects, «Пульт» in Quick Open, and the `okilum://dashboard` link
+(the most recent window whose vault has a Пульт).
+
+The Projects card names a project by the rollup's `title` (`Sonereli
+(Karaoke)` for `karaoke`). Every row opens something: the project's T3 entry
+(the one bound to the rollup `folder`, then one whose manager runs, then the
+local one), else its latest topic, else the folder's `@index.md` or the
+folder in Files. A project that T3 has on more than one computer names the
+computer (`OK Player (macOS · local-manager)` and `OK Player (<linked
+label>)`), so a Mac and a server project are never shown as one. A linked
+computer is named by its T3 label; Okilum does not know its OS.
 
 ### S5-min delivery
 
@@ -171,7 +191,7 @@ for its counts and order. v1 provides `blocking` and `open`; it does not publish
 separate question and new-result counts or an oldest-blocking timestamp. The
 card shows the available counts and orders blocking projects by the earliest
 last-activity timestamp of a blocking topic. Zero-count projects in the
-rollup share one row.
+rollup are listed by title under «Простой».
 
 The rollup loads independently on a background worker and refreshes if the
 overseer replaces or edits it. The first three cards load the fold on a

@@ -897,6 +897,11 @@ pub(crate) fn open_deep_link(link: &str, cx: &mut App) {
 fn open_deep_link_among(link: &str, known: &[PathBuf], cx: &mut App) {
     use okilum_core::deep_link::{parse, resolve, Resolution};
     super::reader_startup::supersede(cx);
+    // `okilum://dashboard` opens the vault's Пульт (#3582).
+    if okilum_core::control_plane::view::is_dashboard_link(link) {
+        open_vault_dashboard_link(cx);
+        return;
+    }
     // `okilum://control-plane` opens a topic in the Пульт (#3578).
     if let Some(topic) = okilum_core::control_plane::view::parse_topic_link(link) {
         match topic {
@@ -1014,6 +1019,42 @@ fn open_control_plane_topic(topic: String, cx: &mut App) {
         reader.update(cx, |reader, cx| {
             reader.open_control_plane_topic(topic, window, cx);
         });
+    });
+}
+
+/// The most recent vault window whose vault has a Пульт, otherwise the most
+/// recent vault window (which then says the vault has none).
+fn open_vault_dashboard_link(cx: &mut App) {
+    let windows: Vec<_> = readers(cx)
+        .into_iter()
+        .filter(|reader| {
+            let reader = reader.read(cx);
+            !reader.single_file && cx.windows().contains(&reader.reader_window)
+        })
+        .collect();
+    let reader = windows
+        .iter()
+        .rev()
+        .find(|reader| {
+            reader
+                .read(cx)
+                .project_navigation
+                .t3
+                .start_dashboard
+                .is_some()
+        })
+        .or(windows.last())
+        .cloned();
+    let Some(reader) = reader else {
+        return show_error(
+            anyhow::anyhow!("Open your vault in Okilum first; the link opens its Пульт."),
+            cx,
+        );
+    };
+    let handle = reader.read(cx).reader_window;
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        reader.update(cx, |reader, cx| reader.open_vault_dashboard(window, cx));
     });
 }
 

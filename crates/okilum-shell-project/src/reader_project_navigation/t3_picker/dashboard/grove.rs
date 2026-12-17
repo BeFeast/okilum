@@ -1,7 +1,7 @@
 //! The vault-root dashboard joins the active T3 snapshots with the item fold.
 //! Projects counts and priority come exclusively from the overseer's rollup.
 use super::*;
-use okilum_core::control_plane::{Rollup, RollupOutcome};
+use okilum_core::control_plane::{Fold, Rollup, RollupOutcome, RollupProject};
 
 #[derive(Default)]
 struct Group {
@@ -25,24 +25,124 @@ fn title_slug(title: &str) -> String {
         .to_lowercase()
 }
 
+/// The computer a T3 entry runs on: a linked peer by its label, this
+/// computer by its OS (and its T3 label when it has one).
+fn machine_label(entry: &T3Entry, local: Option<&okilum_t3::ServerIdentity>) -> String {
+    if let Some(peer) = &entry.peer {
+        return peer.label.clone();
+    }
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "windows" => "Windows",
+        other => other,
+    };
+    match local.map(|identity| identity.label.trim()) {
+        Some(label) if !label.is_empty() => format!("{os} · {label}"),
+        _ => format!("{os} · этот компьютер"),
+    }
+}
+
+/// Display names: a project that T3 has on more than one computer (OK
+/// Player on the Mac and on a linked server) names its computer, so the two
+/// are never shown as one.
+fn display_names<'a>(
+    entries: &[&'a T3Entry],
+    local: Option<&okilum_t3::ServerIdentity>,
+) -> BTreeMap<&'a str, String> {
+    let machine = |entry: &T3Entry| entry.peer.as_ref().map(|peer| peer.environment_id.clone());
+    let mut machines: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
+    for entry in entries {
+        machines
+            .entry(title_slug(&entry.project.name))
+            .or_default()
+            .insert(machine(entry));
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let shared = machines
+                .get(&title_slug(&entry.project.name))
+                .is_some_and(|set| set.len() > 1);
+            let name = if shared {
+                format!("{} ({})", entry.project.name, machine_label(entry, local))
+            } else {
+                entry.project.name.clone()
+            };
+            (entry.id.as_str(), name)
+        })
+        .collect()
+}
+
+/// Which entry a rollup key names when several do: one bound to a vault
+/// folder, then one whose manager runs, then the local one.
+fn entry_rank(directory: &Directory, entry: &T3Entry, root: &Path) -> (bool, bool, bool) {
+    (
+        folder_slug(entry, root).is_none(),
+        directory.manager_for(entry).thread_id().is_none(),
+        entry.peer.is_some(),
+    )
+}
+
+/// The T3 entry of a rollup project: the one bound to its vault folder,
+/// otherwise the one named by its key or folder name.
+fn rollup_entry<'a>(
+    directory: &Directory,
+    root: &Path,
+    key: &str,
+    project: &RollupProject,
+    entries: &[&'a T3Entry],
+    by_slug: &BTreeMap<String, &'a T3Entry>,
+) -> Option<&'a T3Entry> {
+    let folder = project
+        .folder
+        .as_deref()
+        .filter(|folder| !folder.trim().is_empty())
+        .map(|folder| root.join(folder));
+    folder
+        .and_then(|folder| {
+            entries
+                .iter()
+                .copied()
+                .filter(|entry| entry.vault_folder.as_deref() == Some(folder.as_path()))
+                .min_by_key(|entry| entry_rank(directory, entry, root))
+        })
+        .or_else(|| by_slug.get(key).copied())
+        .or_else(|| {
+            project
+                .slug
+                .as_deref()
+                .and_then(|slug| by_slug.get(slug).copied())
+        })
+}
+
 pub(super) fn cards<H: Host>(
     host: &H,
     root_entry: &T3Entry,
     cx: &mut Context<H>,
 ) -> Vec<gpui::Div> {
     let directory = &host.navigation().t3;
+    let root = host.vault_root();
     let blocks = &directory.dashboard.vault_blocks;
     let now = chrono::Local::now();
     let fold = topic::fold(host);
-    let rollup = directory.dashboard.rollup.as_ref();
+    let rollup = match directory.dashboard.rollup.as_ref() {
+        Some(RollupOutcome::Ready { rollup }) => Some(rollup),
+        _ => None,
+    };
     let mut entries: Vec<_> = directory.all_entries().collect();
-    // Prefer the local T3 entry when the same project is linked twice.
-    entries.sort_by_key(|entry| entry.peer.is_some());
+    entries.sort_by_cached_key(|entry| entry_rank(directory, entry, root));
+    let names = display_names(&entries, directory.identity.as_ref());
+    let name_of = |entry: &T3Entry| {
+        names
+            .get(entry.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| entry.project.name.clone())
+    };
     let mut by_slug = BTreeMap::new();
     let mut by_id = BTreeMap::new();
-    for entry in entries {
-        let slug = folder_slug(entry, host.vault_root())
-            .unwrap_or_else(|| title_slug(&entry.project.name));
+    for &entry in &entries {
+        let slug = folder_slug(entry, root).unwrap_or_else(|| title_slug(&entry.project.name));
         for alias in [
             slug.clone(),
             title_slug(&entry.project.name),
@@ -68,10 +168,33 @@ pub(super) fn cards<H: Host>(
             }
         }
     }
+    let by_rollup: BTreeMap<&str, (String, Option<&T3Entry>)> = rollup
+        .map(|rollup| {
+            rollup
+                .projects
+                .iter()
+                .map(|(key, project)| {
+                    let entry = rollup_entry(directory, root, key, project, &entries, &by_slug);
+                    // The rollup's title, unless the entry names its computer.
+                    let name = entry
+                        .map(name_of)
+                        .filter(|name| entry.is_some_and(|entry| *name != entry.project.name))
+                        .unwrap_or_else(|| project.display_title(key).to_owned());
+                    (key.as_str(), (name, entry))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let group_key = |slug: &str| {
+        if let Some((name, entry)) = by_rollup.get(slug) {
+            return (
+                name.clone(),
+                entry.map_or_else(String::new, |entry| entry.id.clone()),
+            );
+        }
         by_slug.get(slug).map_or_else(
             || (slug.to_owned(), String::new()),
-            |entry| (entry.project.name.clone(), entry.id.clone()),
+            |entry| (name_of(entry), entry.id.clone()),
         )
     };
     let mut groups: BTreeMap<_, Group> = BTreeMap::new();
@@ -138,7 +261,7 @@ pub(super) fn cards<H: Host>(
             is_root && replies::can_reply(host, entry),
         );
         let group = groups
-            .entry((entry.project.name.clone(), entry.id.clone()))
+            .entry((name_of(entry), entry.id.clone()))
             .or_default();
         let other = (!is_root).then(|| entry.id.clone());
         group
@@ -227,8 +350,8 @@ pub(super) fn cards<H: Host>(
             done.push(project_group::<H>(&name, group.done, cx));
         }
     }
-    let projects = match rollup {
-        Some(RollupOutcome::Ready { rollup }) => projects_card::<H>(rollup, &by_slug, cx),
+    let projects = match directory.dashboard.rollup.as_ref() {
+        Some(RollupOutcome::Ready { rollup }) => projects_card::<H>(rollup, &by_rollup, fold, cx),
         Some(RollupOutcome::Invalid { error }) => {
             card("Проекты", "", cx).child(format!("Не удалось прочитать сводку: {error}"))
         }
@@ -304,47 +427,231 @@ fn activity_card<H: Host>(
         .when(empty, |card| card.child(div().text_sm().child(empty_label)))
 }
 
+/// What a project row opens: its T3 project, else its latest topic in this
+/// Пульт, else its index note or folder in the vault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProjectTarget {
+    T3(String),
+    Topic(String),
+    Folder(String),
+}
+
+fn project_target(
+    key: &str,
+    project: &RollupProject,
+    entry: Option<&T3Entry>,
+    fold: Option<&Fold>,
+) -> Option<ProjectTarget> {
+    if let Some(entry) = entry {
+        return Some(ProjectTarget::T3(entry.id.clone()));
+    }
+    let topic = fold.and_then(|fold| {
+        fold.projects
+            .iter()
+            .filter(|folded| folded.project == key)
+            .flat_map(|folded| folded.topics.iter())
+            .max_by_key(|topic| view::parse_at(&topic.last_at))
+            .map(|topic| topic.id.clone())
+    });
+    topic.map(ProjectTarget::Topic).or_else(|| {
+        project
+            .folder
+            .as_deref()
+            .map(|folder| folder.trim().trim_matches('/'))
+            .filter(|folder| {
+                !folder.is_empty()
+                    && Path::new(folder)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+            .map(|folder| ProjectTarget::Folder(folder.to_owned()))
+    })
+}
+
+fn open_project_target<H: Host>(
+    host: &mut H,
+    target: &ProjectTarget,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
+    match target {
+        ProjectTarget::T3(id) => super::super::enter_t3_project(host, id, window, cx),
+        ProjectTarget::Topic(topic) => {
+            host.navigation_mut().t3.dashboard.topic = Some(topic.clone());
+            cx.notify();
+        }
+        ProjectTarget::Folder(folder) => {
+            let index = format!("{folder}/@index.md");
+            let has_index = host
+                .vault()
+                .markdown_entries()
+                .any(|entry| entry.path == index);
+            if has_index {
+                host.open_dashboard_note(&index, window, cx);
+            } else {
+                host.open_project_files(Some(folder), window, cx);
+            }
+        }
+    }
+}
+
+fn project_row<H: Host>(
+    key: &str,
+    name: String,
+    meta: String,
+    target: Option<ProjectTarget>,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let row = item_row::<H>(None, name, Some(meta), cx);
+    div()
+        .id(SharedString::from(format!("grove-project-{key}")))
+        .child(row)
+        .when_some(target, |row, target| {
+            row.cursor_pointer()
+                .hover(|row| row.text_color(palette.link))
+                .on_click(cx.listener(move |host: &mut H, _, window, cx| {
+                    open_project_target(host, &target, window, cx);
+                }))
+        })
+}
+
 fn projects_card<H: Host>(
     rollup: &Rollup,
-    entries: &BTreeMap<String, &T3Entry>,
+    resolved: &BTreeMap<&str, (String, Option<&T3Entry>)>,
+    fold: Option<&Fold>,
     cx: &mut Context<H>,
 ) -> gpui::Div {
-    let (rows, quiet) = view::rollup_projects(rollup);
+    let rows = view::rollup_projects(rollup);
     let palette = okilum_shell_kit::brand::palette(cx);
+    let resolve = |key: &str, project: &RollupProject| {
+        resolved
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| (project.display_title(key).to_owned(), None))
+    };
+    let mut active = Vec::new();
+    for (key, project) in rows.active {
+        let (name, entry) = resolve(key, project);
+        active.push(project_row::<H>(
+            key,
+            name,
+            format!("{} срочно · {} открыто", project.blocking, project.open),
+            project_target(key, project, entry, fold),
+            cx,
+        ));
+    }
+    let mut idle = Vec::new();
+    for (key, project) in rows.idle {
+        let (name, entry) = resolve(key, project);
+        idle.push(project_row::<H>(
+            key,
+            name,
+            "простой · нет открытых".to_owned(),
+            project_target(key, project, entry, fold),
+            cx,
+        ));
+    }
+    let idle_count = idle.len();
     card(
         "Проекты",
         format!("{} срочно · {} открыто", rollup.blocking, rollup.open),
         cx,
     )
-    .children(rows.into_iter().map(|(slug, project)| {
-        let entry = entries.get(slug).copied();
-        let row = item_row::<H>(
-            None,
-            entry.map_or_else(|| slug.to_owned(), |entry| entry.project.name.clone()),
-            Some(format!(
-                "{} срочно · {} открыто",
-                project.blocking, project.open
-            )),
-            cx,
-        );
-        div()
-            .id(SharedString::from(format!("grove-project-{slug}")))
-            .child(row)
-            .when_some(entry, |row, entry| {
-                let id = entry.id.clone();
-                row.cursor_pointer()
-                    .hover(|row| row.text_color(palette.link))
-                    .on_click(cx.listener(move |host: &mut H, _, window, cx| {
-                        super::super::enter_t3_project(host, &id, window, cx);
-                    }))
-            })
-    }))
-    .when(quiet > 0, |card| {
+    .children(active)
+    .when(idle_count > 0, |card| {
         card.child(
             div()
-                .text_sm()
+                .pt_2()
+                .text_size(px(12.))
+                .font_semibold()
                 .text_color(palette.text_muted)
-                .child(format!("{quiet} проектов без новостей")),
+                .child(format!("Простой · {idle_count}")),
         )
+        .children(idle)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use okilum_t3::ServerIdentity;
+
+    fn entry(id: &str, name: &str, peer: Option<&str>, folder: Option<&Path>) -> T3Entry {
+        T3Entry {
+            id: id.into(),
+            peer: peer.map(|label| ServerIdentity {
+                environment_id: format!("env-{label}"),
+                label: label.into(),
+            }),
+            group: catalog::Group::Brain,
+            vault_folder: folder.map(Path::to_path_buf),
+            vault_root: None,
+            vault_name: None,
+            linked_vault_issue: None,
+            workspace_root: None,
+            local_workspace: None,
+            sort_name: None,
+            cadence: None,
+            archived: false,
+            repository: None,
+            activity: Default::default(),
+            threads: Vec::new(),
+            project: Project {
+                folder: PathBuf::new(),
+                name: name.into(),
+                kind: okilum_t3::projects::Kind::Knowledge,
+                environment: None,
+                manager_project: None,
+                manager: okilum_t3::projects::Manager::NotStarted,
+                appearance: Default::default(),
+            },
+        }
+    }
+
+    fn project(value: serde_json::Value) -> RollupProject {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn grove3582_same_project_on_two_computers_names_each_computer() {
+        let mac = entry("local-ok", "OK Player", None, None);
+        let server = entry("linked-ok", "OK Player", Some("server"), None);
+        let other = entry("local-k", "Karaoke", None, None);
+        let local = ServerIdentity {
+            environment_id: "env-local".into(),
+            label: "local-manager".into(),
+        };
+        let names = display_names(&[&mac, &server, &other], Some(&local));
+        let os = machine_label(&mac, Some(&local));
+        assert!(os.ends_with("· local-manager"), "{os}");
+        assert_eq!(names["local-ok"], format!("OK Player ({os})"));
+        assert_eq!(names["linked-ok"], "OK Player (server)");
+        // A project on one computer keeps its plain name.
+        assert_eq!(names["local-k"], "Karaoke");
+        assert_ne!(names["local-ok"], names["linked-ok"]);
+        assert!(machine_label(&mac, None).ends_with("· этот компьютер"));
+    }
+
+    #[test]
+    fn grove3582_every_rollup_project_row_has_a_target() {
+        let karaoke = project(serde_json::json!({
+            "open": 1, "blocking": 0, "title": "Sonereli (Karaoke)", "folder": "state/dev/karaoke"
+        }));
+        let bound = entry("t3-k", "Karaoke", None, None);
+        assert_eq!(
+            project_target("karaoke", &karaoke, Some(&bound), None),
+            Some(ProjectTarget::T3("t3-k".into()))
+        );
+        // No T3 entry (no .okilum/project.toml): the vault folder still opens.
+        assert_eq!(
+            project_target("karaoke", &karaoke, None, None),
+            Some(ProjectTarget::Folder("state/dev/karaoke".into()))
+        );
+        let escaping = project(serde_json::json!({
+            "open": 0, "blocking": 0, "folder": "../outside"
+        }));
+        assert_eq!(project_target("x", &escaping, None, None), None);
+    }
 }
