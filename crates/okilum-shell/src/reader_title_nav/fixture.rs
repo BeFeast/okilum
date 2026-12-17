@@ -215,6 +215,73 @@ impl TitleNavReader {
         })
     }
 
+    /// Shows the Folders tree in the left panel (#4003).
+    pub fn show_tree(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |view, cx| {
+            view.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+            view.panels.open(reader_layout::Panel::Notes);
+            view.sync_tree();
+            cx.notify();
+        });
+    }
+
+    /// Closes the left panel, as a narrow window or the user would.
+    pub fn hide_tree(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |view, cx| {
+            view.panels.close(reader_layout::Panel::Notes);
+            cx.notify();
+        });
+    }
+
+    /// The Folders tree is what the left panel shows and it has focus.
+    pub fn tree_shown_and_focused(&self, visual: &mut VisualTestContext) -> (bool, bool) {
+        self.entity.update_in(visual, |view, window, _| {
+            (
+                view.sidebar.left_mode == reader_sidebar::LeftMode::Tree
+                    && view
+                        .workspace_panels()
+                        .visible(reader_layout::Panel::Notes, 1400.),
+                view.tree_focus.is_focused(window),
+            )
+        })
+    }
+
+    /// Turns the left panel's auto-hide on, as the panel's pin toggle does,
+    /// and leaves it hidden at the edge.
+    /// `ui_state` holds the saved preference the window syncs from.
+    pub fn auto_hide_tree(&self, visual: &mut VisualTestContext, ui_state: &Path) {
+        self.entity.update(visual, |view, cx| {
+            if !reader_ui_state::installed(cx) {
+                reader_ui_state::install(ui_state, cx);
+            }
+            reader_ui_state::set_panel_auto_hide(reader_layout::DockPanelId::Vault, true, cx);
+            view.panels.set_notes_auto_hide(true);
+            view.panels
+                .collapse_edge_reveal(reader_layout::DockEdge::Left);
+            cx.notify();
+        });
+    }
+
+    /// Pins or unpins `path` the way the folder's Pin menu item does.
+    pub fn toggle_pin(&self, visual: &mut VisualTestContext, path: &str) {
+        self.entity
+            .update(visual, |view, cx| view.toggle_pin(path, cx));
+    }
+
+    pub fn is_pinned(&self, visual: &mut VisualTestContext, path: &str) -> bool {
+        self.entity
+            .read_with(visual, |view, _| view.sidebar.is_pinned(path))
+    }
+
+    /// The tree's cursor row and whether that row is an expanded folder.
+    pub fn tree_cursor(&self, visual: &mut VisualTestContext) -> Option<(String, bool)> {
+        self.entity.read_with(visual, |view, _| {
+            let ix = view.tree.cursor_index()?;
+            let row = &view.tree.rows[ix];
+            Some((row.path.clone(), row.expanded))
+        })
+    }
+
     pub fn tree_scope(&self, visual: &mut VisualTestContext) -> String {
         self.entity
             .read_with(visual, |view, _| view.tree.scope().to_owned())

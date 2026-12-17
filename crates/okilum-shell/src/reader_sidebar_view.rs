@@ -626,16 +626,27 @@ impl Reader {
 
     /// Breadcrumb target (#366): show the tree and select
     /// `path`; a folder is also expanded, the current note is revealed.
+    ///
+    /// Pinned, Recent and Now folders land here too (#4003), so the tree has
+    /// to become visible from wherever the request came: a vault project's
+    /// workspace has no folder browser (leave it, as Files does), and an
+    /// auto-hidden left panel shows only as an edge reveal.
     pub(super) fn reveal_in_tree(
         &mut self,
         path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.project_navigation.active.is_some() {
+            self.leave_vault_project(window, cx);
+        }
         self.tree.clear_selection();
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
         self.panels.open(reader_layout::Panel::Notes);
+        if self.panels.auto_hide_left {
+            self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
+        }
         if self
             .sidebar
             .collapsed

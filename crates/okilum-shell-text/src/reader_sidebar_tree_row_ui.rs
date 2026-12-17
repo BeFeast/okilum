@@ -80,6 +80,10 @@ pub fn render_sidebar_tree_row(
         let dispatch = dispatch.clone();
         div()
             .id(SharedString::from(format!("pin-{group}")))
+            .debug_selector({
+                let group = group.clone();
+                move || format!("pin-{group}")
+            })
             .flex_none()
             .opacity(if on { 1. } else { 0. })
             .group_hover(group, |s| s.opacity(1.))

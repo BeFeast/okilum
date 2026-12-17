@@ -727,3 +727,206 @@ fn a_newer_standalone_open_lifts_its_current_vault_row(cx: &mut TestAppContext) 
         [("sub/note.md", Some(300)), (far.as_str(), Some(200))]
     );
 }
+
+/// #4003: the pin button on a folder row pins the folder, and choosing the
+/// pinned folder in the title-bar Pinned menu reveals, selects and expands
+/// it in the tree. Before the fix the tester (Windows) saw neither work.
+#[gpui::test]
+fn folder_pin_button_pins_and_the_pinned_folder_opens_in_the_tree(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join("vault");
+    for (path, body) in [
+        ("note.md", "# Note\n"),
+        ("Work/Projects/plan.md", "# Plan\n"),
+        ("Work/todo.md", "# Todo\n"),
+        ("Other/far.md", "# Far\n"),
+    ] {
+        std::fs::create_dir_all(vault.join(path).parent().unwrap()).unwrap();
+        std::fs::write(vault.join(path), body).unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    reader.show_tree(visual);
+    visual.run_until_parked();
+    let rows = reader.tree_row_paths(visual);
+    assert!(rows.iter().any(|r| r == "Work"), "{rows:?}");
+    // Top-level folders head the tree without a pin button; open Work to
+    // reach a nested folder row.
+    if !rows.iter().any(|r| r == "Work/Projects") {
+        click(visual, "folder-disclosure-Work");
+    }
+    let rows = reader.tree_row_paths(visual);
+    assert!(rows.iter().any(|r| r == "Work/Projects"), "{rows:?}");
+    assert!(
+        !reader.is_pinned(visual, "Work/Projects"),
+        "control: nothing pinned"
+    );
+
+    // The pin button on the folder row toggles its pin.
+    click(visual, "pin-tree-row-Work/Projects");
+    assert!(
+        reader.is_pinned(visual, "Work/Projects"),
+        "the folder pin button pins Work/Projects"
+    );
+    assert_eq!(reader.nav_paths(visual, Menu::Pinned), ["Work/Projects"]);
+    assert!(reader.nav_entries(visual, Menu::Pinned, reader_sidebar::now())[0].folder);
+    assert_eq!(
+        reader.current_rel(visual),
+        "note.md",
+        "pinning opens nothing"
+    );
+
+    // Close Work again: choosing the pinned folder must open its parent,
+    // then select and expand the folder itself.
+    click(visual, "folder-disclosure-Work");
+    let rows = reader.tree_row_paths(visual);
+    assert!(!rows.iter().any(|r| r == "Work/Projects"), "{rows:?}");
+    click(visual, "title-pinned");
+    assert_eq!(reader.title_nav_menu(visual), Some(Menu::Pinned));
+    click(visual, "title-nav-entry-0");
+    assert_eq!(reader.title_nav_menu(visual), None, "the menu closes");
+    assert_eq!(
+        reader.tree_cursor(visual),
+        Some(("Work/Projects".to_owned(), true)),
+        "the pinned folder is selected and expanded in the tree"
+    );
+    let rows = reader.tree_row_paths(visual);
+    assert!(
+        rows.iter().any(|r| r == "Work/Projects/plan.md"),
+        "{rows:?}"
+    );
+
+    // The button toggles back.
+    click(visual, "pin-tree-row-Work/Projects");
+    assert!(
+        !reader.is_pinned(visual, "Work/Projects"),
+        "a second click unpins"
+    );
+    assert!(reader.nav_paths(visual, Menu::Pinned).is_empty());
+}
+
+/// Whether `selector` is drawn on screen in a fresh frame: an auto-hidden
+/// panel can keep its rows laid out beyond the window edge. Debug selectors
+/// are `'static`; the few built here are leaked for the test's lifetime.
+fn drawn(visual: &mut VisualTestContext, selector: &str) -> bool {
+    let selector: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+    let viewport = visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        window.viewport_size()
+    });
+    visual
+        .debug_bounds(selector)
+        .is_some_and(|b| b.size.width > px(1.) && b.left() >= px(0.) && b.right() <= viewport.width)
+}
+
+/// #4003: a pinned folder chosen while the left panel is hidden (closed, or
+/// auto-hidden at the edge) brings the Folders tree back with the folder
+/// drawn, selected and expanded; it never changes state out of sight.
+#[gpui::test]
+fn a_pinned_folder_shows_the_tree_when_the_left_panel_is_hidden(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join("vault");
+    for (path, body) in [
+        ("note.md", "# Note\n"),
+        ("Work/Projects/plan.md", "# Plan\n"),
+        ("Other/far.md", "# Far\n"),
+    ] {
+        std::fs::create_dir_all(vault.join(path).parent().unwrap()).unwrap();
+        std::fs::write(vault.join(path), body).unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    reader.toggle_pin(visual, "Work/Projects");
+    reader.toggle_pin(visual, "Other");
+    visual.run_until_parked();
+    assert_eq!(
+        reader.nav_paths(visual, Menu::Pinned),
+        ["Work/Projects", "Other"]
+    );
+
+    for (hide, index, folder, child) in [
+        (
+            "closed",
+            "title-nav-entry-0",
+            "Work/Projects",
+            "Work/Projects/plan.md",
+        ),
+        ("auto-hidden", "title-nav-entry-1", "Other", "Other/far.md"),
+    ] {
+        if hide == "closed" {
+            reader.hide_tree(visual);
+        } else {
+            reader.auto_hide_tree(visual, &fixture.path().join("ui-state"));
+        }
+        visual.run_until_parked();
+        assert!(
+            !reader.tree_shown_and_focused(visual).0,
+            "control ({hide}): the tree is not shown"
+        );
+        assert!(
+            !drawn(visual, &format!("tree-row-{folder}")),
+            "control ({hide}): the tree is not drawn"
+        );
+        click(visual, "title-pinned");
+        click(visual, index);
+        assert_eq!(
+            reader.tree_cursor(visual),
+            Some((folder.to_owned(), true)),
+            "{hide}: {folder} is selected and expanded"
+        );
+        assert!(
+            drawn(visual, &format!("tree-row-{folder}")),
+            "{hide}: choosing pinned {folder} shows it in the tree"
+        );
+        assert!(
+            drawn(visual, &format!("tree-row-{child}")),
+            "{hide}: {folder} is open"
+        );
+        assert_eq!(
+            reader.tree_shown_and_focused(visual),
+            (true, true),
+            "{hide}: the tree is shown and has focus"
+        );
+    }
+}
+
+/// #4003: inside a vault project the left side has no folder browser, so a
+/// pinned folder chosen there has to bring back the vault's Folders tree,
+/// as Files does for the project's own folder.
+#[gpui::test]
+fn a_pinned_folder_chosen_inside_a_project_opens_the_tree(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join("vault");
+    write_project(&vault, "Dev/Areas/App");
+    for (path, body) in [
+        ("note.md", "# Note\n"),
+        ("Dev/Areas/App/plan.md", "# Plan\n"),
+        ("Dev/Areas/App/design/rules.md", "# Rules\n"),
+    ] {
+        std::fs::create_dir_all(vault.join(path).parent().unwrap()).unwrap();
+        std::fs::write(vault.join(path), body).unwrap();
+    }
+    let (reader, visual) = open_reader(cx, fixture.path(), &vault);
+    reader.toggle_pin(visual, "Dev/Areas/App/design");
+    let project = okilum_t3::projects::Project::read(&vault.join("Dev/Areas/App")).unwrap();
+    reader.enter_vault_project(visual, project);
+    visual.run_until_parked();
+    assert_eq!(
+        reader.nav_paths(visual, Menu::Pinned),
+        ["Dev/Areas/App/design"]
+    );
+    assert!(
+        !drawn(visual, "tree-row-Dev/Areas/App/design"),
+        "control: no folder tree inside the project"
+    );
+    click(visual, "title-pinned");
+    click(visual, "title-nav-entry-0");
+    assert_eq!(
+        reader.tree_cursor(visual),
+        Some(("Dev/Areas/App/design".to_owned(), true))
+    );
+    assert!(
+        drawn(visual, "tree-row-Dev/Areas/App/design"),
+        "choosing the pinned folder shows it in the tree"
+    );
+    assert!(drawn(visual, "tree-row-Dev/Areas/App/design/rules.md"));
+}
