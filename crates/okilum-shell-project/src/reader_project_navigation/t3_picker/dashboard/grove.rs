@@ -505,6 +505,9 @@ pub(super) fn cards<H: Host>(
         ),
         projects,
     ]
+    .into_iter()
+    .chain(super::ideas::render(directory.dashboard.ideas.as_ref(), cx))
+    .collect()
 }
 
 fn actionable_topic_row<H: Host>(
