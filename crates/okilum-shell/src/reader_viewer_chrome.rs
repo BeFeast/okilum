@@ -2,10 +2,16 @@
 use super::*;
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 pub(crate) use okilum_shell_viewers::reader_viewer_chrome::*;
+/// Entry points for the file viewer integration harnesses (#3976, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
+/// Reader fixtures shared by the app's file viewer unit tests.
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(test)]
+// The «Open with» popup as built, for the app's tests and the file viewer
+// harness (tests/reader_viewer_chrome.rs).
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static OPEN_WITH_ITEMS: std::cell::RefCell<Option<(WeakEntity<PopupMenu>, Vec<SharedString>)>> = const { std::cell::RefCell::new(None) };
 }
@@ -1021,11 +1027,11 @@ fn open_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     let mut rendered_labels = Vec::new();
     if let Some(target) = reader.upgrade() {
         for action in target.read(cx).viewer_chrome(cx).open_actions {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             rendered_labels.push(action.label.clone());
             menu = menu.item(action.menu_item());
         }
@@ -1042,13 +1048,13 @@ fn open_menu(
                     reader_files::run(action, &r.vault_root, r.selected_file(), w, cx)
                 });
             });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if let PopupMenuItem::Item { label, .. } = &item {
             rendered_labels.push(label.clone());
         }
         menu = menu.item(item);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     OPEN_WITH_ITEMS
         .with(|record| *record.borrow_mut() = Some((cx.entity().downgrade(), rendered_labels)));
     menu

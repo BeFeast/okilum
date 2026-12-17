@@ -79,8 +79,5 @@ fn edit_contents_language(reader: &Reader) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-#[path = "reader_file_outline/contents_tests.rs"]
-mod contents_tests;
-#[cfg(test)]
 #[path = "reader_file_outline/tests.rs"]
 mod tests;

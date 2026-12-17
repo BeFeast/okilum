@@ -11,12 +11,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/header-closing-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# labels2813_ runs from the reader-test-support integration target
+# tests/reader_viewer_chrome.rs (#3976); altgr2813_ from the shell's lib.
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--test', 'reader_viewer_chrome',
+        '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:
     BASE.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_CLOSE2813_CONTROL'}
@@ -61,6 +63,8 @@ INJECT = ''.join('\n    #[cfg(test)]\n    if crate::close2813_control("%s") {\n'
                  '        cx.bind_keys([KeyBinding::new("%s", reader_code_file::FoldAll, None)]);\n    }'
                  % (control, chord.replace('\\', '\\\\')) for control, chord in INJECTED)
 TESTS = ['labels2813_', 'altgr2813_']
+# The test binary (cargo target name) of each prefix.
+TARGET = {'labels2813_': 'reader_viewer_chrome', 'altgr2813_': 'okilum_shell'}
 CONTROL_FN = '''#[cfg(test)]
 fn close2813_control(name: &str) -> bool {
     std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == name)
@@ -85,13 +89,15 @@ pub mod hooks;''', crate='okilum-shell-viewers')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason') == 'compiler-artifact' and x.get('executable')
-                  and x.get('profile', {}).get('test') and x['target']['name'] == 'okilum_shell')
+    binaries = {x['target']['name']: x['executable'] for x in rows if x.get('reason') == 'compiler-artifact'
+                and x.get('executable') and x.get('profile', {}).get('test')
+                and x['target']['name'] in TARGET.values()}
+    binary = lambda test: binaries[next(t for p, t in TARGET.items() if test.startswith(p))]
     for prefix in TESTS:
-        result = run('positive-' + prefix, [binary, prefix, '--test-threads=1'])
+        result = run('positive-' + prefix, [binary(prefix), prefix, '--test-threads=1'])
         assert result.returncode == 0 and re.search(r'test result: ok\. [1-9]\d* passed;', result.stdout), prefix
     for control, test in CONTROLS:
-        result = run(control, [binary, test, '--test-threads=1'], control)
+        result = run(control, [binary(test), test, '--test-threads=1'], control)
         assert (result.returncode != 0 and 'running 1 test' in result.stdout
                 and 'test result: FAILED' in result.stdout and 'panicked at' in result.stdout), control
         print('CLOSE2813_COMPILED_NEGATIVE_FIRED', control, flush=True)

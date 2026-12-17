@@ -1,13 +1,32 @@
 //! Contents from the viewer's tree (#2814 9a): rows, groups, expansion,
-//! states and navigation in every view.
-use super::*;
+//! states and navigation in every view. Moved from
+//! `okilum-shell/src/reader_file_outline/contents_tests.rs` with unchanged
+//! names and assertions (#3976, epic #3241).
 use ::core::prelude::v1::test;
+use gpui::*;
 use gpui_component::input::EditorState;
+use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};
+use okilum_shell_kit::reader_layout;
+use okilum_shell_text::reader_right_panel_ui::OUTLINE_ROW_HEIGHT;
+use okilum_shell_text::source_presentation;
+use okilum_shell_viewers::contents_tree as tree;
+use okilum_shell_viewers::reader_code_file::{self, document::Document, View as CodeView};
+use okilum_shell_viewers::reader_delimited;
 use okilum_shell_viewers::reader_file_outline::test_support::SnapshotState;
-use reader_code_file::{document::Document, View as CodeView};
+use okilum_shell_viewers::reader_file_outline::View;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The app's console sink: a closed output pipe is not a test failure.
+macro_rules! diagnostic_println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
 
 fn doc(text: &str) -> Arc<Document> {
-    crate::source_presentation::code_languages::install();
+    source_presentation::code_languages::install();
     Arc::new(Document::for_file(text.to_owned(), "json", true))
 }
 
@@ -41,7 +60,7 @@ fn reader_with<'a>(
     cx: &'a mut TestAppContext,
     files: &[(&str, &str)],
     open: &str,
-) -> (Entity<Reader>, &'a mut VisualTestContext, tempfile::TempDir) {
+) -> (FileReader, &'a mut VisualTestContext, tempfile::TempDir) {
     reader_indexed(cx, files, open, None)
 }
 
@@ -52,11 +71,8 @@ fn reader_indexed<'a>(
     files: &[(&str, &str)],
     open: &str,
     index: Option<&std::path::Path>,
-) -> (Entity<Reader>, &'a mut VisualTestContext, tempfile::TempDir) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+) -> (FileReader, &'a mut VisualTestContext, tempfile::TempDir) {
+    cx.update(harness::test_init);
     let root = tempfile::tempdir().unwrap();
     for (name, text) in files {
         std::fs::write(root.path().join(name), text).unwrap();
@@ -64,28 +80,19 @@ fn reader_indexed<'a>(
     let open = open.to_owned();
     let path = root.path().to_path_buf();
     let index_dir = index.map_or_else(|| path.join(".index"), |dir| dir.to_path_buf());
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            let mut reader = Reader::new(
-                Opts {
-                    vault: Some(path.clone()),
-                    note: Some(open.clone()),
-                    index_dir: Some(index_dir.clone()),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            reader.panels.open(reader_layout::Panel::Backlinks);
-            reader
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(path),
+            note: Some(open),
+            index_dir: Some(index_dir),
+            backlinks_panel: true,
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(800.)));
     settle(visual);
-    (reader.unwrap(), visual, root)
+    (reader, visual, root)
 }
 
 fn settle(visual: &mut VisualTestContext) {
@@ -96,25 +103,12 @@ fn settle(visual: &mut VisualTestContext) {
     }
 }
 
-fn outline(reader: &Entity<Reader>, visual: &VisualTestContext) -> Entity<View> {
-    reader.read_with(visual, |reader, cx| {
-        reader.side_panels[1]
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .file_outline
-            .clone()
-            .unwrap()
-    })
+fn outline(reader: &FileReader, visual: &VisualTestContext) -> Entity<View> {
+    reader.read_with(visual, |reader| reader.file_outline().unwrap())
 }
 
-fn code(
-    reader: &Entity<Reader>,
-    visual: &VisualTestContext,
-) -> Entity<reader_code_file::CodePreview> {
-    reader.read_with(visual, |r, _| {
-        r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-    })
+fn code(reader: &FileReader, visual: &VisualTestContext) -> Entity<reader_code_file::CodePreview> {
+    reader.read_with(visual, |r| r.code().unwrap())
 }
 
 fn shown(view: &View) -> Vec<String> {
@@ -150,7 +144,7 @@ fn contents2814_json_rows_states_and_table_columns(cx: &mut TestAppContext) {
         ("array.json", Some("columns")),
         ("plain.txt", None),
     ] {
-        reader.update_in(visual, |r, w, cx| r.open_note(file, None, w, cx));
+        reader.update(visual, |r| r.open_note(file));
         settle(visual);
         match expect {
             Some("rows") => {
@@ -240,7 +234,7 @@ fn contents2814_click_goes_to_the_node_in_every_view_without_switching(cx: &mut 
 
 #[gpui::test]
 fn contents2814_open_rows_survive_view_switch_and_panel_close(cx: &mut TestAppContext) {
-    let _cache = reader_side_panel::tests::CachedPanels::on();
+    let _cache = harness::CachedPanels::on();
     let source = "{\"a\":{\"b\":{\"c\":{\"d\":1}}},\"z\":1}";
     let (reader, visual, _root) = reader_with(cx, &[("keep.json", source)], "keep.json");
     let view = outline(&reader, visual);
@@ -261,14 +255,14 @@ fn contents2814_open_rows_survive_view_switch_and_panel_close(cx: &mut TestAppCo
     code.update_in(visual, |p, w, cx| p.set_view(CodeView::Raw, w, cx));
     settle(visual);
     assert!(has_d(visual), "a view switch keeps open rows");
-    reader.update(visual, |r, cx| {
-        r.panels.close(reader_layout::Panel::Backlinks);
-        cx.notify();
+    reader.update(visual, |r| {
+        r.close_panel(reader_layout::Panel::Backlinks);
+        r.notify();
     });
     settle(visual);
-    reader.update(visual, |r, cx| {
-        r.panels.open(reader_layout::Panel::Backlinks);
-        cx.notify();
+    reader.update(visual, |r| {
+        r.open_panel(reader_layout::Panel::Backlinks);
+        r.notify();
     });
     settle(visual);
     assert!(
@@ -344,9 +338,9 @@ fn linked2885_data_files_hide_linked_from_and_notes_keep_it(cx: &mut TestAppCont
         ("api.har", false),
         ("gateway.log", false),
     ] {
-        reader.update_in(visual, |r, w, cx| r.open_note(file, None, w, cx));
+        reader.update(visual, |r| r.open_note(file));
         settle(visual);
-        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), file));
+        reader.read_with(visual, |r| assert_eq!(r.selected_file(), file));
         assert_eq!(
             visual.debug_bounds("file-linked-from-heading").is_some(),
             keeps,
@@ -380,15 +374,15 @@ fn linked2905_a_linked_data_file_keeps_linked_from(cx: &mut TestAppContext) {
         "data.json",
         Some(index.path()),
     );
-    reader.read_with(visual, |r, _| {
-        assert!(r.vault.inventory_complete, "positive control: real vault");
+    reader.read_with(visual, |r| {
+        assert!(r.inventory_complete(), "positive control: real vault");
         assert_eq!(r.selected_file(), "data.json");
     });
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.pane.backlinks.len(), 1);
-        assert_eq!(r.pane.backlinks[0].path, "note.md");
+    reader.read_with(visual, |r| {
+        assert_eq!(r.backlinks().len(), 1);
+        assert_eq!(r.backlinks()[0].path, "note.md");
         assert_eq!(
-            r.pane.backlinks[0].context,
+            r.backlinks()[0].context,
             "See [[data.json]] for the numbers."
         );
     });
@@ -402,10 +396,10 @@ fn linked2905_a_linked_data_file_keeps_linked_from(cx: &mut TestAppContext) {
         visual.debug_bounds("backlinks-list").is_some(),
         "with its note"
     );
-    reader.update_in(visual, |r, w, cx| r.open_note("other.json", None, w, cx));
+    reader.update(visual, |r| r.open_note("other.json"));
     settle(visual);
-    reader.read_with(visual, |r, _| {
-        assert!(r.pane.backlinks.is_empty(), "positive: unlinked")
+    reader.read_with(visual, |r| {
+        assert!(r.backlinks().is_empty(), "positive: unlinked")
     });
     assert!(visual.debug_bounds("file-contents-heading").is_some());
     assert!(
@@ -469,7 +463,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
         ("Cargo.toml", "package 1 key"),
         ("feed.xml", "feed 2 elements"),
     ] {
-        reader.update_in(visual, |r, w, cx| r.open_note(file, None, w, cx));
+        reader.update(visual, |r| r.open_note(file));
         settle(visual);
         view.read_with(visual, |v, _| assert_eq!(shown(v)[0], first, "{file}"));
     }
@@ -481,12 +475,12 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
         );
         assert!(rows.contains(&"  entry r-0.9.4".to_owned()), "{rows:?}");
     });
-    reader.update_in(visual, |r, w, cx| r.open_note("Cargo.toml", None, w, cx));
+    reader.update(visual, |r| r.open_note("Cargo.toml"));
     settle(visual);
     view.read_with(visual, |v, _| {
         assert!(shown(v).contains(&"bin 2 items".to_owned()))
     });
-    reader.update_in(visual, |r, w, cx| r.open_note("broken.yaml", None, w, cx));
+    reader.update(visual, |r| r.open_note("broken.yaml"));
     settle(visual);
     view.read_with(visual, |v, _| {
         assert_eq!(
@@ -494,7 +488,7 @@ fn contents2814_yaml_toml_xml_rows_states_and_where_you_are(cx: &mut TestAppCont
             SnapshotState::Invalid("No outline: the file is not valid YAML.")
         )
     });
-    reader.update_in(visual, |r, w, cx| r.open_note("broken.toml", None, w, cx));
+    reader.update(visual, |r| r.open_note("broken.toml"));
     settle(visual);
     view.read_with(visual, |v, _| {
         assert_eq!(
@@ -991,14 +985,11 @@ fn editable_reader_with<'a>(
     files: &[(&str, &str)],
     open: &str,
 ) -> (
-    Entity<Reader>,
+    FileReader,
     &'a mut VisualTestContext,
     [tempfile::TempDir; 2],
 ) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+    cx.update(harness::test_init);
     let root = tempfile::tempdir().unwrap();
     let session = tempfile::tempdir().unwrap();
     for (name, text) in files {
@@ -1007,36 +998,27 @@ fn editable_reader_with<'a>(
     let open = open.to_owned();
     let path = root.path().to_path_buf();
     let session_path = session.path().to_path_buf();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            let mut reader = Reader::new(
-                Opts {
-                    vault: Some(path.clone()),
-                    note: Some(open.clone()),
-                    session_directory: Some(session_path.clone()),
-                    index_dir: Some(session_path.join(".index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            reader.panels.open(reader_layout::Panel::Backlinks);
-            reader
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(path),
+            note: Some(open),
+            session_directory: Some(session_path.clone()),
+            index_dir: Some(session_path.join(".index")),
+            backlinks_panel: true,
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(800.)));
     settle(visual);
-    (reader.unwrap(), visual, [root, session])
+    (reader, visual, [root, session])
 }
 
-fn edit_mode(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Entity<EditorState> {
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+fn edit_mode(reader: &FileReader, visual: &mut VisualTestContext) -> Entity<EditorState> {
+    reader.update(visual, |r| r.toggle_source());
     settle(visual);
     paint(visual);
-    reader.read_with(visual, |r, _| r.source_input().expect("Edit mode"))
+    reader.read_with(visual, |r| r.source_input().expect("Edit mode"))
 }
 
 fn type_at(
@@ -1175,9 +1157,9 @@ fn contents2814_edit_yaml_is_stale_while_invalid_and_toml_keeps_tolerant_rows(
             "YAML has a strict verdict"
         );
     });
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+    reader.update(visual, |r| r.toggle_source());
     settle(visual);
-    reader.update_in(visual, |r, w, cx| r.open_note("Cargo.toml", None, w, cx));
+    reader.update(visual, |r| r.open_note("Cargo.toml"));
     settle(visual);
     let input = edit_mode(&reader, visual);
     type_at(&input, visual, 0..0, "[broken\n");
@@ -1209,7 +1191,7 @@ fn contents2814_edit_reload_with_other_content_refreshes_contents_and_clears_the
     });
     // Reload replaces the buffer with `set_value`, which emits no Change.
     std::fs::write(dirs[0].path().join("reload.yml"), "reloaded: 3\n").unwrap();
-    reader.update_in(visual, |r, w, cx| r.resolve_source(true, w, cx));
+    reader.update(visual, |r| r.resolve_source(true));
     settle(visual);
     paint(visual);
     assert_eq!(
@@ -1324,7 +1306,7 @@ fn contents2814_csv_and_tsv_list_their_columns_and_follow_the_selected_cell(
         assert_eq!(t.selection_for_tests(), Some((2, 3)))
     });
     assert_eq!(column_mark(&view, visual), Some(3));
-    reader.update_in(visual, |r, w, cx| r.open_note("people.tsv", None, w, cx));
+    reader.update(visual, |r| r.open_note("people.tsv"));
     settle(visual);
     paint(visual);
     assert_eq!(columns(&view, visual), ["name", "age"]);
@@ -1345,7 +1327,7 @@ fn contents2814_a_wide_table_without_a_header_scrolls_sideways_to_the_column(
         editable_reader_with(cx, &[("wide.csv", text.as_str())], "wide.csv");
     // The header choice lives in the UI state, which the grid reads on render.
     let state = dirs[1].path().join("state");
-    visual.update(|_, cx| reader_ui_state::install(&state, cx));
+    visual.update(|_, cx| harness::install_ui_state(&state, cx));
     let view = outline(&reader, visual);
     let code = code(&reader, visual);
     paint(visual);
@@ -1461,7 +1443,7 @@ fn openapi_fixture(target: usize) -> String {
 #[test]
 #[ignore = "a release-build measurement; prints the budget receipt"]
 fn contents2814_budget_numbers() {
-    crate::source_presentation::code_languages::install();
+    source_presentation::code_languages::install();
     for (label, target) in [("3.4MB", 3_400_000), ("32MiB", 32 * 1024 * 1024)] {
         let text = openapi_fixture(target);
         let bytes = text.len();

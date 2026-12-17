@@ -14,8 +14,11 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/contents-tree-controls'
 OUT.mkdir(parents=True, exist_ok=True)
+# The shell's Contents tests run from the reader-test-support integration
+# target tests/reader_file_outline.rs (#3976); the viewers' from its lib.
 BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '-p', 'okilum-shell-viewers',
-        '--lib', '--features', 'okilum-shell/data-view-native-harness']
+        '--lib', '--test', 'reader_file_outline',
+        '--features', 'okilum-shell/data-view-native-harness,okilum-shell/reader-test-support']
 if '--linux-sprint' in sys.argv:
     BASE[-1] += ',okilum-shell/linux-sprint'
 if '--release' in sys.argv:
@@ -101,12 +104,12 @@ VIEW_CONTROLS = [
  ('map-unchanged', 'contents2814_offsets_map_through_line_edits'),
 ]
 SUITES = {
-    'okilum_shell': (['contents2814_', 'linked2885_'], CONTROLS),
+    'reader_file_outline': (['contents2814_', 'linked2885_'], CONTROLS),
     'okilum_shell_viewers': (['contents2814_'], TREE_CONTROLS + VIEW_CONTROLS),
 }
 CONTROL_FN = """mod diagnostic_io;
 
-#[cfg(test)]
+#[allow(dead_code)]
 fn contents2814_control(name: &str) -> bool {
     std::env::var("OKILUM_CONTENTS2814_CONTROL").is_ok_and(|v| v == name)
 }

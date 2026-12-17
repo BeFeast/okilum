@@ -1850,3 +1850,7 @@ pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
 /// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
+/// Fixture entry points of `tests/reader_viewer_chrome.rs` and
+/// `tests/reader_file_outline.rs` (#3976, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;

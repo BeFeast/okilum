@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 171656,
+      "max_lines": 169258,
       "measured": {
-        "lines": 170656,
-        "commit": "Move the document link landing Reader tests into an integration harness (Fixes #3972, Refs #3241)",
+        "lines": 168258,
+        "commit": "Move the viewer chrome and Contents Reader tests into integration harnesses (Fixes #3976, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 173757,
-        "reason": "The 33 tests of src/document_link_landing_tests.rs (3,981 lines) run from tests/document_link_landing.rs against the reader-test-support library through document_link_landing_fixture (about 500 lines); the test-only reader_manager_occlusion re-export goes with them. On 3eccb6dcb okilum-shell had 174,148 lines; this commit has 170,656 (-3,492), leaving 1,000 lines of headroom."
+        "lowered_from": 171656,
+        "reason": "The 23 tests of src/reader_viewer_chrome/tests.rs and the 27 of src/reader_file_outline/contents_tests.rs (3,103 lines) run from tests/reader_viewer_chrome.rs and tests/reader_file_outline.rs against the reader-test-support library through reader_file_viewer_fixture (about 350 lines); the Reader fixtures that other unit tests share stay in src/reader_viewer_chrome/tests.rs. On 9559d8720 okilum-shell had 170,902 lines; this commit has 168,258 (-2,644), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

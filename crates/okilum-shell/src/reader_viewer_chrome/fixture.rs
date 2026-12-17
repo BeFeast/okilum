@@ -1,0 +1,349 @@
+//! Fixture entry points for the file viewer integration harnesses
+//! (`tests/reader_viewer_chrome.rs` and `tests/reader_file_outline.rs`,
+//! #3976, epic #3241). Compiled only into the `reader-test-support` library;
+//! `Reader` stays private to the app and is reached through borrowed views
+//! that expose what those tests assert.
+use super::*;
+use gpui_component::input::EditorState;
+
+/// Installs the app's test globals and key bindings, as the app's own unit
+/// tests do.
+pub fn test_init(cx: &mut App) {
+    assert!(
+        okilum_write_authority::test_isolation::active(),
+        "the harness runs only inside write-authority test isolation"
+    );
+    crate::reader_features::test_init(cx);
+    crate::bind_keys(cx);
+}
+
+/// Installs the UI state store under `directory` with the Reader registry,
+/// as `reader_ui_state::install` does for the app's unit tests.
+pub fn install_ui_state(directory: &Path, cx: &mut App) {
+    crate::reader_ui_state::install(directory, cx);
+}
+
+/// How many times the cached header slots of `reader` were rendered.
+pub fn header_renders(reader: EntityId) -> usize {
+    super::header_renders(reader)
+}
+
+/// The commands of the header's «Open with» menu.
+pub fn open_commands() -> Vec<(&'static str, reader_files::FileAction, Box<dyn Action>)> {
+    super::open_commands()
+}
+
+/// The last «Open with» popup built, with the labels it was built with.
+pub fn open_with_record() -> Option<(WeakEntity<PopupMenu>, Vec<SharedString>)> {
+    OPEN_WITH_ITEMS.with(|record| record.borrow().clone())
+}
+
+/// Forgets the recorded «Open with» popup.
+pub fn clear_open_with_record() {
+    OPEN_WITH_ITEMS.with(|record| record.borrow_mut().take());
+}
+
+/// Side panels drawn through their cache, as in the app, while it lives.
+pub struct CachedPanels(());
+
+impl CachedPanels {
+    pub fn on() -> Self {
+        crate::reader_side_panel::set_cache_in_tests(true);
+        Self(())
+    }
+}
+
+impl Drop for CachedPanels {
+    fn drop(&mut self) {
+        crate::reader_side_panel::set_cache_in_tests(false);
+    }
+}
+
+/// Launch options of a Reader window; unset fields keep the app default.
+#[derive(Default)]
+pub struct Launch {
+    pub vault: Option<PathBuf>,
+    pub note: Option<String>,
+    pub index_dir: Option<PathBuf>,
+    pub session_directory: Option<PathBuf>,
+    pub panel_settings_override: Option<PathBuf>,
+    /// Opens the right panel («On this page» / Contents) after construction.
+    pub backlinks_panel: bool,
+}
+
+impl Launch {
+    fn opts(self) -> Opts {
+        // The app's unit tests leave the session directory unset when a test
+        // gives none (`cfg(test)` in `Reader::new`); this library would fall
+        // back to the process-wide isolated state directory instead, shared
+        // by every test of the binary. A fresh empty directory keeps each
+        // Reader's session state its own.
+        let session_directory = self.session_directory.or_else(|| {
+            let directory = std::env::temp_dir()
+                .join("file-viewer-sessions")
+                .join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&directory).expect("session directory");
+            Some(directory)
+        });
+        Opts {
+            vault: self.vault,
+            note: self.note,
+            index_dir: self.index_dir,
+            session_directory,
+            panel_settings_override: self.panel_settings_override,
+            ..Opts::default()
+        }
+    }
+}
+
+/// Opens a Reader window.
+pub fn open(cx: &mut TestAppContext, launch: Launch) -> (FileReader, &mut VisualTestContext) {
+    let backlinks = launch.backlinks_panel;
+    let mut entity = None;
+    let (_, visual) = cx.add_window_view(|window, cx| {
+        let reader = cx.new(|cx| {
+            let mut reader = Reader::new(launch.opts(), window, cx);
+            // The app's unit tests start with both side panels closed (#321,
+            // `cfg!(not(test))` in the Reader's construction). This library is
+            // built without cfg(test), so apply the same default here.
+            reader.panels = reader_layout::Panels::default();
+            if backlinks {
+                reader.panels.open(reader_layout::Panel::Backlinks);
+            }
+            reader
+        });
+        entity = Some(reader.clone());
+        Root::new(reader, window, cx)
+    });
+    let entity = entity.expect("Reader view was created");
+    (FileReader { entity }, visual)
+}
+
+/// The presentation key of a Reader's cached viewer header.
+pub struct HeaderKeyProbe(HeaderKey);
+
+impl HeaderKeyProbe {
+    /// Forgets which viewer entities own the header's callbacks.
+    pub fn clear_viewers(&mut self) {
+        self.0.viewers.clear();
+    }
+}
+
+impl PartialEq for HeaderKeyProbe {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+/// A Reader window opened by [`open`].
+#[derive(Clone)]
+pub struct FileReader {
+    entity: Entity<Reader>,
+}
+
+impl FileReader {
+    pub fn entity_id(&self) -> EntityId {
+        self.entity.entity_id()
+    }
+
+    pub fn read_with<R>(
+        &self,
+        visual: &VisualTestContext,
+        f: impl FnOnce(&ReaderRef<'_>) -> R,
+    ) -> R {
+        self.entity
+            .read_with(visual, |reader, cx| f(&ReaderRef { reader, cx }))
+    }
+
+    pub fn update<R>(
+        &self,
+        visual: &mut VisualTestContext,
+        f: impl FnOnce(&mut ReaderMut<'_, '_>) -> R,
+    ) -> R {
+        self.entity.update_in(visual, |reader, window, cx| {
+            f(&mut ReaderMut { reader, window, cx })
+        })
+    }
+
+    /// The header's presentation key, built as the header cache builds it.
+    pub fn header_key(&self, visual: &mut VisualTestContext) -> HeaderKeyProbe {
+        let entity = self.entity.clone();
+        visual.update(|window, cx| HeaderKeyProbe(HeaderKey::new(entity.read(cx), window, cx)))
+    }
+
+    /// Calls `notified(i)` whenever side panel `i` notifies, while the
+    /// returned subscriptions live.
+    pub fn observe_side_panels(
+        &self,
+        visual: &mut VisualTestContext,
+        notified: impl Fn(usize) + Clone + 'static,
+    ) -> Vec<Subscription> {
+        let panels = self
+            .entity
+            .read_with(visual, |reader, _| reader.side_panels.clone());
+        visual.update(|_, cx| {
+            panels
+                .into_iter()
+                .enumerate()
+                .map(|(index, panel)| {
+                    let notified = notified.clone();
+                    cx.observe(&panel.expect("side panel"), move |_, _| notified(index))
+                })
+                .collect()
+        })
+    }
+}
+
+/// Read access to the Reader state the tests assert. The same accessors are
+/// available on [`ReaderMut`].
+pub struct ReaderRef<'a> {
+    reader: &'a Reader,
+    cx: &'a App,
+}
+
+/// Mutable access to a Reader inside its window, for test actions.
+pub struct ReaderMut<'a, 'w> {
+    reader: &'a mut Reader,
+    window: &'a mut Window,
+    cx: &'a mut Context<'w, Reader>,
+}
+
+macro_rules! read_accessors {
+    ($($ty:ty),+) => {$(
+        impl $ty {
+            pub fn cx(&self) -> &App {
+                &*self.cx
+            }
+            pub fn selected_file(&self) -> &str {
+                self.reader.selected_file()
+            }
+            pub fn vault_root(&self) -> &Path {
+                &self.reader.vault_root
+            }
+            pub fn inventory_complete(&self) -> bool {
+                self.reader.vault.inventory_complete
+            }
+            pub fn backlinks(&self) -> &[Backlink] {
+                &self.reader.pane.backlinks
+            }
+            /// The open file's path on disk.
+            pub fn preview_path(&self) -> Option<PathBuf> {
+                Some(self.reader.pane.file_preview.as_ref()?.path.clone())
+            }
+            pub fn code(&self) -> Option<Entity<reader_code_file::CodePreview>> {
+                self.reader.pane.file_preview.as_ref()?.code.clone()
+            }
+            pub fn pdf(&self) -> Option<Entity<reader_pdf::PdfViewer>> {
+                self.reader.pane.file_preview.as_ref()?.pdf.clone()
+            }
+            /// The Source editor, when one is open.
+            pub fn editing_input(&self) -> Option<Entity<EditorState>> {
+                Some(self.reader.pane.editing.as_ref()?.input().clone())
+            }
+            pub fn source_input(&self) -> Option<Entity<EditorState>> {
+                self.reader.source_input()
+            }
+            /// Contents in the right side panel.
+            pub fn file_outline(
+                &self,
+            ) -> Option<Entity<okilum_shell_viewers::reader_file_outline::View>> {
+                self.reader.side_panels[1]
+                    .as_ref()?
+                    .read(&*self.cx)
+                    .file_outline
+                    .clone()
+            }
+            pub fn viewer_chrome(&self) -> ViewerChrome {
+                self.reader.viewer_chrome(&*self.cx)
+            }
+            pub fn copy_content_available(&self) -> bool {
+                copy_content_available(&*self.reader)
+            }
+            pub fn code_file_editable(&self) -> bool {
+                self.reader.code_file_editable(&*self.cx)
+            }
+            pub fn source_indicator_dirty(&self) -> bool {
+                self.reader.source_indicator_dirty(&*self.cx)
+            }
+            /// The cached viewer header's entity.
+            pub fn viewer_header(&self) -> Option<EntityId> {
+                let header = self.reader.viewer_header.borrow();
+                header.as_ref().map(|header| header.entity_id())
+            }
+            /// Whether the cached header was built for an editable file.
+            pub fn header_editable(&self) -> Option<bool> {
+                let header = self.reader.viewer_header.borrow();
+                Some(header.as_ref()?.read(&*self.cx).key.editable)
+            }
+            /// The active flags of the cached header's view switch.
+            pub fn header_views(&self) -> Option<Vec<bool>> {
+                let header = self.reader.viewer_header.borrow();
+                Some(header.as_ref()?.read(&*self.cx).key.views.clone())
+            }
+        }
+    )+};
+}
+
+read_accessors!(ReaderRef<'_>, ReaderMut<'_, '_>);
+
+impl ReaderMut<'_, '_> {
+    pub fn window(&mut self) -> &mut Window {
+        self.window
+    }
+    pub fn app(&mut self) -> &mut App {
+        self.cx
+    }
+    pub fn notify(&mut self) {
+        self.cx.notify();
+    }
+    pub fn open_panel(&mut self, panel: reader_layout::Panel) {
+        self.reader.panels.open(panel);
+    }
+    pub fn close_panel(&mut self, panel: reader_layout::Panel) {
+        self.reader.panels.close(panel);
+    }
+    pub fn open_note(&mut self, rel: &str) {
+        self.reader.open_note(rel, None, self.window, self.cx);
+    }
+    pub fn preview_file(&mut self, rel: &str) {
+        self.reader.preview_file(rel, self.window, self.cx);
+    }
+    pub fn toggle_source(&mut self) {
+        self.reader.toggle_source(self.window, self.cx);
+    }
+    /// Replaces the Source editor's text.
+    pub fn set_editing_value(&mut self, text: &str) {
+        let editing = self.reader.pane.editing.as_ref().expect("Source editor");
+        editing.set_value(text, self.window, self.cx);
+    }
+    pub fn resolve_source(&mut self, reload: bool) {
+        self.reader.resolve_source(reload, self.window, self.cx);
+    }
+    pub fn open_find(&mut self) {
+        self.reader.open_find(self.window, self.cx);
+    }
+    pub fn focus(&mut self) {
+        self.reader.focus_handle.focus(self.window, self.cx);
+    }
+    /// Moves the tree cursor to `rel` and focuses the tree.
+    pub fn focus_tree_at(&mut self, rel: &str) {
+        self.reader.tree.cursor = Some(rel.into());
+        self.reader.tree_focus.focus(self.window, self.cx);
+    }
+    pub fn open_in_default_editor(&mut self) {
+        self.reader.open_in_default_editor(self.window, self.cx);
+    }
+    pub fn header_layout(&self, chrome: &ViewerChrome, width: f32) -> HeaderLayout {
+        self.reader
+            .header_layout(chrome, width, &*self.window, &*self.cx)
+    }
+    /// Replaces the open PDF's viewer entity.
+    pub fn set_pdf(&mut self, pdf: Entity<reader_pdf::PdfViewer>) {
+        self.reader
+            .pane
+            .file_preview
+            .as_mut()
+            .expect("open file")
+            .pdf = Some(pdf);
+    }
+}

@@ -55,6 +55,18 @@ name = "document_link_landing"
 path = "tests/document_link_landing.rs"
 required-features = ["reader-test-support"]
 
+# File viewer header chrome Reader tests (#3976, epic #3241).
+[[test]]
+name = "reader_viewer_chrome"
+path = "tests/reader_viewer_chrome.rs"
+required-features = ["reader-test-support"]
+
+# Data file Contents Reader tests (#3976, epic #3241).
+[[test]]
+name = "reader_file_outline"
+path = "tests/reader_file_outline.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
