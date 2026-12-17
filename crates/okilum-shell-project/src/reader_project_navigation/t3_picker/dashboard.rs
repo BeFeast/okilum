@@ -20,7 +20,7 @@ mod grove;
 mod ideas;
 mod life_today;
 mod replies;
-mod template;
+pub(super) mod template;
 #[cfg(test)]
 mod test_host;
 mod topic;
@@ -323,6 +323,7 @@ pub fn sync_t3_dashboard_manager<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     let linked_bound = directory.active_entry().is_some_and(|entry| {
                         matches!(directory.portfolio_manager(entry), Ok(Some((_, Some(_)))))
                             || matches!(directory.manager_binding(entry), Some(Ok(_)))
+                            || matches!(template::manager_binding(directory, entry), Some(Ok(_)))
                     });
                     chat.enable_composer(state, directory, linked_bound, cx);
                 }
@@ -673,7 +674,9 @@ fn manager_loading(directory: &Directory, entry: Option<&T3Entry>) -> bool {
     directory.loading
         || !directory.portfolio_loaded
         || directory.folder_manager_loading()
-        || entry.is_some_and(|entry| directory.linked_project_loading(entry))
+        || entry.is_some_and(|entry| {
+            directory.linked_project_loading(entry) || template::loading(directory, entry)
+        })
 }
 
 fn rules_reread_fallback(directory: &Directory, entry: &T3Entry, cx: &App) -> Option<String> {
@@ -2111,49 +2114,87 @@ fn thread_row<H: Host>(
             })
             .collect()
     };
-    h_flex()
-        .w_full()
+    // One pill sits beside the title, as in the mockup. More pills wrap on
+    // their own line under the text: beside it they would take the row's
+    // width and squeeze the title and «running · model · age» into a
+    // one-letter column (#3993, six PR pills on idunn).
+    let inline_pills = pills.len() <= 1;
+    let text_indent = if dot_color.is_some() { 15. } else { 0. };
+    let main = h_flex()
+        .id(SharedString::from(format!("t3-dashboard-thread-{id}")))
+        .flex_1()
         .min_w_0()
         .items_start()
         .gap_2()
+        .py(px(5.))
+        .cursor_pointer()
+        .hover(|row| row.text_color(palette.link))
+        .children(dot_color.map(|color| div().pt(px(7.)).child(dot(color))))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| "t3-thread-row-title".into())
+                        .min_w_0()
+                        .line_clamp(2)
+                        .child(title),
+                )
+                .when(!meta.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .debug_selector(|| "t3-thread-row-meta".into())
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(meta),
+                    )
+                }),
+        )
+        .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+            if let Some(project) = project.as_deref() {
+                super::enter_t3_project_thread(this, project, &id, window, cx);
+            } else {
+                open_dashboard_thread(this, &id, cx);
+            }
+        }));
+    let (beside, below) = if inline_pills {
+        (pills, Vec::new())
+    } else {
+        (Vec::new(), pills)
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
         .when(
             matches!(kind, RowKind::Running { child: true, .. }),
             |row| row.pl_4(),
         )
         .child(
             h_flex()
-                .id(SharedString::from(format!("t3-dashboard-thread-{id}")))
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .items_start()
                 .gap_2()
-                .py(px(5.))
-                .cursor_pointer()
-                .hover(|row| row.text_color(palette.link))
-                .children(dot_color.map(|color| div().pt(px(7.)).child(dot(color))))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().min_w_0().line_clamp(2).child(title))
-                        .when(!meta.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(meta),
-                            )
-                        }),
-                )
-                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                    if let Some(project) = project.as_deref() {
-                        super::enter_t3_project_thread(this, project, &id, window, cx);
-                    } else {
-                        open_dashboard_thread(this, &id, cx);
-                    }
-                })),
+                .child(main)
+                .when(!beside.is_empty(), |row| {
+                    row.child(h_flex().flex_none().pt(px(6.)).gap_1().children(beside))
+                }),
         )
-        .child(h_flex().flex_none().pt(px(6.)).gap_1().children(pills))
+        .when(!below.is_empty(), |row| {
+            row.child(
+                h_flex()
+                    .debug_selector(|| "t3-thread-row-pills".into())
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_1()
+                    .pl(px(text_indent))
+                    .pb(px(5.))
+                    .children(below),
+            )
+        })
 }
 
 /// Opens a control-plane topic (an `okilum://control-plane` link, #3578) in
@@ -2655,5 +2696,91 @@ mod tests {
             label: "M4".into(),
         });
         assert_eq!(super::local_checkout_root(&vault, &linked), None);
+    }
+}
+
+#[cfg(test)]
+mod row_layout_tests {
+    use super::test_host::TestHost;
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_t3::stream::shell::PullRequest;
+
+    /// #3993 on idunn: six PR pills beside a Running now row squeezed
+    /// «running · model · age» into a one-letter column.
+    #[gpui::test]
+    async fn many_pull_requests_leave_the_text_full_width(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::test_init);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().to_path_buf();
+        let now = chrono::Local::now();
+        let started = (now - chrono::Duration::minutes(29)).to_rfc3339();
+        let thread = Thread {
+            id: "t-running".into(),
+            project_id: "p".into(),
+            title: "Linux beta merge queue".into(),
+            status: "running".into(),
+            model: Some("synthetic-model".into()),
+            activity_run_started_at: Some(started),
+            pull_requests: Some(
+                [1180, 1190, 1186, 1188, 1210, 1211]
+                    .into_iter()
+                    .map(|number| PullRequest {
+                        url: format!("https://forge.example.org/demo/player/pulls/{number}"),
+                        number,
+                        source: None,
+                        state: Some("open".into()),
+                        snapshot: None,
+                        watch: None,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        const WIDTH: f32 = 420.;
+        let (_view, cx) = cx.add_window_view(|window, _| {
+            let mut host = TestHost::new(root.clone(), window.window_handle());
+            host.content = Some(Box::new(move |cx| {
+                div()
+                    .w(px(WIDTH))
+                    .child(thread_row::<TestHost>(
+                        &thread,
+                        RowKind::Running {
+                            child: false,
+                            children: None,
+                        },
+                        now,
+                        None,
+                        cx,
+                    ))
+                    .into_any_element()
+            }));
+            host
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let meta = cx.debug_bounds("t3-thread-row-meta").expect("meta line");
+        let title = cx.debug_bounds("t3-thread-row-title").expect("title");
+        let pills = cx.debug_bounds("t3-thread-row-pills").expect("pill row");
+        for (name, bounds) in [("title", title), ("meta", meta)] {
+            assert!(
+                bounds.size.width > px(WIDTH * 0.8),
+                "{name} keeps the row width: {bounds:?}"
+            );
+            assert!(
+                bounds.size.height < px(40.),
+                "{name} is not wrapped letter by letter: {bounds:?}"
+            );
+        }
+        assert!(
+            pills.top() >= meta.bottom(),
+            "the pills wrap below the text: {pills:?} vs {meta:?}"
+        );
+        assert!(
+            pills.right() <= px(WIDTH),
+            "the pills stay inside the row: {pills:?}"
+        );
     }
 }

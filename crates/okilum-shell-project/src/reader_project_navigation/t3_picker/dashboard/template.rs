@@ -101,6 +101,8 @@ pub(super) fn sync<H: Host>(host: &mut H, changed: bool, cx: &mut Context<H>) {
             if template.key == key {
                 template.snapshot = Some(result);
                 ensure_composer(host, cx);
+                // The template may bind the Manager (#3993): open it now.
+                sync_t3_dashboard_manager(host, cx);
                 cx.notify();
             }
         });
@@ -1050,6 +1052,54 @@ fn create_missing<H: Host>(host: &mut H, cx: &mut Context<H>) {
     );
 }
 
+/// The Manager the template resolved for this entry (manifest `[t3.manager]`
+/// or the portfolio mapping's `manager_thread`, or this device's ledger),
+/// with the T3 project the manifest says it lives in. It may be a thread of
+/// another T3 project on the same environment (the OK Player Manager is).
+/// `None` while the template is loading, for a project without a template,
+/// and when no Manager is bound; `Some(Err)` for a visible conflict. Never
+/// creates, wakes or sends anything.
+pub(in crate::reader_project_navigation::t3_picker) fn manager_binding<'a>(
+    directory: &'a Directory,
+    entry: &T3Entry,
+) -> Option<Result<(&'a str, Option<&'a str>), &'a str>> {
+    let state = &directory.dashboard.template;
+    if state.key.as_ref().is_none_or(|(id, _)| *id != entry.id) {
+        return None;
+    }
+    let snapshot = state.snapshot()?;
+    let resolved = snapshot
+        .resolved
+        .iter()
+        .find(|resolved| resolved.role == Role::Manager)?;
+    match &resolved.binding {
+        Binding::Conflict(error) => Some(Err(error)),
+        Binding::Bound { thread_id, source } => {
+            let project = match source {
+                tpl::Source::Manifest => snapshot
+                    .template
+                    .session(&Role::Manager)
+                    .and_then(|session| session.t3_project_id.as_deref()),
+                tpl::Source::Ledger => None,
+            };
+            Some(Ok((thread_id, project)))
+        }
+        Binding::Missing | Binding::Pending { .. } => None,
+    }
+}
+
+/// The template of the active entry is still being read: the Manager pane
+/// waits instead of reporting «No manager thread».
+pub(in crate::reader_project_navigation::t3_picker) fn loading(
+    directory: &Directory,
+    entry: &T3Entry,
+) -> bool {
+    let state = &directory.dashboard.template;
+    state.key.as_ref().is_some_and(|(id, _)| *id == entry.id)
+        && state.load.is_some()
+        && state.snapshot.is_none()
+}
+
 /// The Manager pane never offers «Create manager thread» for a templated
 /// project: its Manager is bound only through the manifest or mapping.
 pub(super) fn blocks_manager_create<H: Host>(host: &H, entry: &T3Entry) -> bool {
@@ -1186,6 +1236,56 @@ mod tests {
             host.navigation.t3.dashboard.template.composer = composer;
         });
         // Nothing was created, sent or queued by opening the project.
+        assert!(!state.path().join("project-template").exists());
+        assert!(!vault.path().join(tpl::QUEUE_DIR).exists());
+    }
+
+    /// #3993 on idunn: OK Player's `manager_thread` lives in another T3
+    /// project (here the Grove one). The template card showed `Manager`, the
+    /// right Manager pane said «No manager thread».
+    #[gpui::test]
+    async fn cross_project_manager_binding_reaches_the_manager_pane(cx: &mut gpui::TestAppContext) {
+        let vault = vault();
+        let state = tempfile::tempdir().unwrap();
+        let (view, cx) = setup(cx, vault.path(), state.path());
+        view.update(cx, |host, _| {
+            let t3 = &mut host.navigation.t3;
+            t3.portfolio = okilum_t3::projects::portfolio::Portfolio::load(vault.path());
+            assert!(t3.portfolio.is_some(), "the synthetic portfolio loads");
+            t3.portfolio_loaded = true;
+        });
+        open(&view, "okp", cx);
+        view.update(cx, |host, _| {
+            let directory = &host.navigation.t3;
+            let entry = directory.active_entry().unwrap().clone();
+            // The portfolio alone does not bind this T3 project: the goal's
+            // folder is not its workspace.
+            assert_eq!(directory.portfolio_manager(&entry), Ok(None));
+            match directory.manager_for(&entry) {
+                ManagerMatch::Found(thread) => {
+                    assert_eq!(thread.id, "thread:synthetic-manager");
+                    assert_eq!(thread.project_id, "grove", "another T3 project");
+                }
+                other => panic!("the cross-project Manager is not bound: {other:?}"),
+            }
+            let fallback = super::super::manager_fallback_info(directory, Some(&entry));
+            assert_ne!(fallback.title, "No manager thread");
+            assert!(blocks_manager_create(host, &entry));
+        });
+        // An archived Manager is reported missing by id, never replaced by
+        // another thread.
+        view.update(cx, |host, _| {
+            let t3 = &mut host.navigation.t3;
+            t3.threads
+                .get_mut("thread:synthetic-manager")
+                .unwrap()
+                .archived_at = Some("2026-12-17T00:00:00Z".into());
+            let entry = t3.active_entry().unwrap().clone();
+            assert_eq!(
+                t3.manager_for(&entry),
+                ManagerMatch::Unavailable("thread:synthetic-manager")
+            );
+        });
         assert!(!state.path().join("project-template").exists());
         assert!(!vault.path().join(tpl::QUEUE_DIR).exists());
     }

@@ -9,6 +9,9 @@
 # - Launch's queue state is merged: a commission that finished without a
 #   result stays on top with its next step; «Исследования» / «Исполнение»
 #   are collapsed until opened, and a finished one collapses under its result.
+# - The right Manager pane binds the template's Manager even though that
+#   thread lives in another T3 project: no «No manager thread» (#3993 on
+#   idunn 0.1.8586).
 note: '# Workspace entry'
 open: null
 appearance: light
@@ -84,6 +87,11 @@ steps:
     region: [0, 38, 800, 700]
     text_order: [Bugs, Mac, Linux, Fix resume crash, Enter]
     text_absent: [Create manager thread, QUEUEDONE, RESEARCHROW]
+  - id: manager-pane-binds-cross-project-manager
+    wait: 2
+    region: [800, 38, 566, 710]
+    text: Display name that must not matter
+    text_absent: [No manager thread, Create manager thread, Manager thread missing]
   - id: execution-expands-to-result
     click: [402, 310]
     wait: 1

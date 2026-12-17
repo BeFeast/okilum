@@ -116,6 +116,28 @@ impl Directory {
         if let (true, Some(error)) = (folder_only, self.folder_manager_error) {
             return ManagerMatch::InvalidBinding(error);
         }
+        // A templated project's Manager is the one its template resolved,
+        // by stable ID only. It may live in another T3 project of the same
+        // environment, so the thread's own project is not required to match
+        // unless the manifest names it.
+        if !folder_only {
+            match super::dashboard::template::manager_binding(self, entry) {
+                Some(Err(error)) => return ManagerMatch::InvalidBinding(error),
+                Some(Ok((id, project))) => {
+                    return match self.thread_for(entry, id) {
+                        Some(thread)
+                            if project.is_none_or(|project| project == thread.project_id)
+                                && thread.archived_at.is_none()
+                                && thread.deleted_at.is_none() =>
+                        {
+                            ManagerMatch::Found(thread)
+                        }
+                        _ => ManagerMatch::Unavailable(id),
+                    };
+                }
+                None => {}
+            }
+        }
         match self.portfolio_manager(entry) {
             Err(error) => return ManagerMatch::InvalidBinding(error),
             Ok(Some((slug, manager))) => {

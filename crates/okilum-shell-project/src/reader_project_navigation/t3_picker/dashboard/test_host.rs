@@ -4,6 +4,9 @@ use okilum_shell_kit::reader_sidebar;
 use okilum_t3::projects::{catalog, Kind};
 use okilum_t3::ServerIdentity;
 
+/// What a layout test draws in the host window.
+pub(super) type Content = Box<dyn Fn(&mut Context<TestHost>) -> AnyElement>;
+
 pub(super) struct TestHost {
     pub(super) vault_root: PathBuf,
     pub(super) vault: Arc<okilum_core::Vault>,
@@ -14,6 +17,8 @@ pub(super) struct TestHost {
     pub(super) link_notice: Option<String>,
     /// The durable session directory, when a test needs one.
     pub(super) state: Option<PathBuf>,
+    /// What the window draws, when a test measures layout.
+    pub(super) content: Option<Content>,
 }
 
 impl TestHost {
@@ -27,13 +32,17 @@ impl TestHost {
             window,
             link_notice: None,
             state: None,
+            content: None,
         }
     }
 }
 
 impl Render for TestHost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.content {
+            Some(content) => content(cx),
+            None => div().into_any_element(),
+        }
     }
 }
 
