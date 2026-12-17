@@ -60,7 +60,6 @@ jobs:
           # #848: Enter and paste in a CRLF note insert CRLF; Undo restores the bytes.
           @('okilum-shell-text', 'input_newline_tests::crlf_enter_paste_and_undo_preserve_document_bytes'),
           @('okilum-shell-text', 'input_newline_tests::crlf_exact_clipboard_and_undo_preserve_document_bytes'),
-          @('okilum-shell', 'prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection'),
           # #1269: an okilum: link's line lands, cold and in a running window (verbatim roots).
           @('okilum-shell', 'reader_open::entry_tests::line_links_land_on_the_line_cold_and_in_a_running_window'),
           # #1271: Enter opens and Esc cancels the link confirmation.
@@ -75,13 +74,16 @@ jobs:
           if (-not ($found -match ': test$')) { throw "the shell link test was not found in $($pkg): $test" }
           cargo test --locked -p $pkg --lib $test -- --nocapture --test-threads=1 --exact; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
-        # The two shell tests of #1120 and #1188 run from the reader-test-support integration
-        # target (#3972); list first, as above.
-        foreach ($test in @(
-          'document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes',
-          'document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start'
+        # The shell tests of #1120, #1188 (#3972) and #1234 (#4006) run from
+        # reader-test-support integration targets; list first, as above.
+        foreach ($entry in @(
+          @('document_link_landing', 'document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes'),
+          @('document_link_landing', 'document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start'),
+          @('prepared_links', 'prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection')
         )) {
-          $a = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'document_link_landing', $test)
+          $target = $entry[0]
+          $test = $entry[1]
+          $a = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', $target, $test)
           $found = & cargo @a -- --list --exact 2>$null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not ($found -match ': test$')) { throw "the shell link test was not found: $test" }

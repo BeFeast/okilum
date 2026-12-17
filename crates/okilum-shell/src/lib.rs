@@ -1819,15 +1819,24 @@ pub mod issue2957_focus_kept_fixture;
 /// `tests/reader_agent_imports.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_agent_language_fixture;
+/// Fixture entry points of `tests/prepared_links.rs` (#4006, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use prepared_links::fixture as prepared_links_fixture;
 /// Fixture entry points of `tests/project.rs` (#3981, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
 /// Fixture entry points of `tests/project_terminal.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project_terminal::fixture as project_terminal_fixture;
+/// Fixture entry points of `tests/quick_open.rs` (#4006, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use quick_open::fixture as quick_open_fixture;
 /// Fixture entry points of `tests/reader_capture.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_capture::fixture as reader_capture_fixture;
+/// Fixture entry points of `tests/reader_create.rs` (#4006, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_create::fixture as reader_create_fixture;
 /// Fixture entry points of `tests/reader_deleted_note.rs` (#3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_deleted_note::fixture as reader_deleted_note_fixture;

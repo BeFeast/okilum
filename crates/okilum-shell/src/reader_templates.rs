@@ -5,8 +5,6 @@ use super::*;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 pub(super) use okilum_shell_text::reader_templates::configured_folder;
 use okilum_shell_text::reader_templates::list;
-#[cfg(test)]
-pub(super) use okilum_shell_text::reader_templates::preferences_path;
 pub use okilum_shell_text::reader_templates::{load, save, DEFAULT_FOLDER};
 
 impl Reader {

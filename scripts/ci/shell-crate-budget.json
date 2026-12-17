@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 147248,
+      "max_lines": 143728,
       "measured": {
-        "lines": 146248,
-        "commit": "Move remaining 15 non-updater standalone test suites into integration harnesses (Fixes #4004, Refs #3241)",
+        "lines": 142728,
+        "commit": "Move quick_open, prepared_links, and reader_create inline tests into integration harnesses (Fixes #4006, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 148315,
-        "reason": "Fifteen standalone non-updater test suites (1,215 lines) under src/ (reader_files/tests/terminal_tests.rs, reader_editor/gutter_tests.rs, reader_code_file/{find_review,native}_tests.rs, reader_obsidian_reader_tests.rs, reader_scroll_key_tests.rs, reader_editor/code_operations/registry_tests.rs, issue2825_stack_tests.rs, reader_viewer_chrome/tests.rs, issue2821_tests.rs, action_inventory_tests.rs, brain_reader_tests.rs, agent_publication_tests.rs, test_state_isolation_tests.rs, reader_markdown_conformance_tests.rs) now run from integration harnesses against reader-test-support (and reader_viewer_chrome/tests.rs is removed). Rebased on #4005 (147,315 lines); this commit measures 146,248 (-1,067 net), leaving 1,000 lines of headroom."
+        "lowered_from": 147248,
+        "reason": "The inline #[cfg(test)] suites of src/quick_open.rs (13 tests, ~2,043 lines), src/prepared_links.rs (14 tests, ~1,178 lines), and src/reader_create.rs (18 tests, ~1,741 lines) now run from tests/quick_open.rs, tests/prepared_links.rs, and tests/reader_create.rs against the reader-test-support library through narrow fixtures (quick_open::fixture, prepared_links::fixture, reader_create::fixture). Rebased on #4004 (146,248 lines); this commit measures 142,728 (-3,520 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

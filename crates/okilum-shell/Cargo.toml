@@ -367,6 +367,23 @@ required-features = ["reader-test-support"]
 name = "reader_markdown_conformance"
 path = "tests/reader_markdown_conformance.rs"
 required-features = ["reader-test-support"]
+
+# Quick Open / content search, prepared links, and inline creation Reader tests
+# (#4006, epic #3241).
+[[test]]
+name = "quick_open"
+path = "tests/quick_open.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "prepared_links"
+path = "tests/prepared_links.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_create"
+path = "tests/reader_create.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
