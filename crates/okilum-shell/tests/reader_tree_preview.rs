@@ -8,5 +8,6 @@
 //!
 //! Run: `cargo test -p okilum-shell --features reader-test-support --test reader_tree_preview`.
 mod reader_tree_preview {
+    mod keyboard_tests;
     mod quick_look_tests;
 }

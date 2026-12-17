@@ -11,9 +11,9 @@
 use super::*;
 
 /// A closed folder with more entries than this is not opened by auto-reveal.
-pub(crate) const AUTO_REVEAL_MAX_CHILDREN: usize = 200;
+pub const AUTO_REVEAL_MAX_CHILDREN: usize = 200;
 /// How long after the last wheel scroll over the tree auto-reveal waits.
-pub(crate) const TREE_WHEEL_QUIET: Duration = Duration::from_millis(1200);
+pub const TREE_WHEEL_QUIET: Duration = Duration::from_millis(1200);
 
 impl Reader {
     /// Render-time inputs of `sync_tree`: the app preference and whether the
@@ -110,6 +110,6 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-#[path = "reader_tree_follow/tests.rs"]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+#[path = "reader_tree_follow/fixture.rs"]
+pub mod fixture;

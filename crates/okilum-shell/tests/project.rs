@@ -12,6 +12,10 @@ mod project {
     mod agent_skills {
         mod tests;
     }
+    #[cfg(target_os = "linux")]
+    mod performance {
+        mod tests;
+    }
     #[cfg(native_manager)]
     mod panel_tests;
     mod tests;

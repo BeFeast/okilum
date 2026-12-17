@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 151895,
+      "max_lines": 151015,
       "measured": {
-        "lines": 150895,
-        "commit": "Move issue2957_tests, reader_agent_imports_tests, reader_editor/spelling/tests, reader_image_actions/save/tests, reader_keymap/tests, and project_terminal/tests into integration harnesses (Fixes #3999, Refs #3241)",
+        "lines": 150015,
+        "commit": "Move attachment_index, tree keyboard, file outline panel, code file view, manager performance, tree follow, and document menu reveal tests into integration harnesses (Fixes #4000, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 153098,
-        "reason": "The 4 tests of src/issue2957_tests.rs (337 lines), 6 of src/reader_agent_imports_tests.rs (331 lines), 5 of src/reader_editor/spelling/tests.rs (322 lines), 5 of src/reader_image_actions/save/tests.rs (319 lines), 4 of src/reader_keymap/tests.rs (304 lines), and 5 of src/project_terminal/tests.rs (298 lines) run from tests/issue2957.rs, tests/reader_agent_imports.rs, tests/reader_editor_spelling.rs, tests/reader_image_actions_save.rs, tests/reader_keymap.rs, and tests/project_terminal.rs against the reader-test-support library through narrow fixtures (issue2957_focus_kept_fixture, reader_agent_language_fixture, reader_editor_spelling_fixture, reader_image_save_fixture, reader_keymap_fixture, project_terminal_fixture). On e4d606249 okilum-shell had 152,098 lines; this commit has 150,895 (-1,203), leaving 1,000 lines of headroom."
+        "lowered_from": 151895,
+        "reason": "Seven unit suites (~1,710 lines) under src/reader_incremental/attachment_index_tests.rs, reader_tree_preview/keyboard_tests.rs, reader_file_outline/tests.rs, reader_code_file/view_tests.rs, project/performance/tests.rs, reader_tree_follow/tests.rs, and reader_document_menu/reveal_tests.rs now run from reader_incremental_attachment, reader_tree_preview/, reader_file_outline/panel_tests.rs, reader_code_file/, project/performance/, reader_tree_follow.rs, and reader_document_menu.rs via reader-test-support fixtures. Rebased on #3999 (150,895 lines); this commit has 150,015 (-880), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

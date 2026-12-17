@@ -3,7 +3,7 @@ use super::*;
 
 use okilum_shell_viewers::reader_quick_look as readonly;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 type NativePresenter = Rc<dyn Fn(&Path) -> anyhow::Result<bool>>;
 
 // The native macOS panel is off in tests and in the `reader-test-support`
@@ -12,7 +12,7 @@ type NativePresenter = Rc<dyn Fn(&Path) -> anyhow::Result<bool>>;
 pub(super) struct Session {
     active: bool,
     preview: Option<(String, Entity<readonly::Preview>)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     native_presenter: Option<NativePresenter>,
     #[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
     panel: Option<native::Panel>,
@@ -24,7 +24,7 @@ impl Session {
         if self.preview.is_some() {
             return Ok(false);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if let Some(present) = &self.native_presenter {
             return present(path);
         }
@@ -187,10 +187,6 @@ mod native {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "reader_tree_preview/keyboard_tests.rs"]
-mod keyboard_tests;
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;

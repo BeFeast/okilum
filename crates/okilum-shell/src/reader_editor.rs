@@ -32,7 +32,7 @@ pub use spelling::fixture as spelling_fixture;
 pub(crate) use spelling::{ApplySpellingCorrection, IgnoreSpellingMatch, ShowSpellingCorrections};
 mod status;
 mod tables;
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) mod work;
 mod writing_modes;
 /// Hotfix #3695 (showstopper #3688): the edit-mode code toolbar and blank-line

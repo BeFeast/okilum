@@ -2,7 +2,7 @@
 use super::*;
 use okilum_shell_platform::running_clock::RunningClock;
 pub(super) use okilum_shell_viewers::reader_code_file::toolbar_native::trace;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn submit_frame(window: &mut Window) -> f64 {
     let mut frames = gpui::profiler::FrameTimingCollector::new();
@@ -188,7 +188,7 @@ mod tests {
     #[gpui::test]
     fn code2810_native_budget_submits_each_draw_before_next_sample(cx: &mut TestAppContext) {
         let (_, visual, _temp) =
-            super::super::view_tests::fixture(cx, "data.json", "{\"answer\":42}");
+            super::super::preview_harness::fixture(cx, "data.json", "{\"answer\":42}");
         gpui::profiler::set_trace_enabled(true);
         visual.update(|window, cx| {
             window.refresh();

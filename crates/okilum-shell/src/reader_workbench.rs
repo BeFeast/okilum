@@ -117,7 +117,7 @@ impl Reader {
                 .timer(Duration::from_millis(500))
                 .await;
             let labels = labels.await;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             let _work = reader_editor::work::scope();
             // A superseded or orphaned completion still owns a whole index.
             // Keep it outside the UI update until acceptance is established.
@@ -128,7 +128,7 @@ impl Reader {
                     // flush after the update redraws dirty windows; that frame
                     // belongs to whoever measures rendering, not to this
                     // publication (it inflated #2405's autosave accounting).
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     let _work = reader_editor::work::scope();
                     if this.vault_root == root
                         && this.watcher_generation == generation
@@ -155,9 +155,9 @@ impl Reader {
                     }
                 })
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             let _ = reader_editor::work::unscoped(|| publish(cx));
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "reader-test-support")))]
             let _ = publish(cx);
             cx.background_executor()
                 .spawn(async move { drop(publication) })

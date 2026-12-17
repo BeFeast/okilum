@@ -10,9 +10,12 @@
 mod diagnostic_io;
 
 // The test allocation meter wraps the same backend as the binary's allocator.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, feature = "reader-test-support"), target_os = "linux"))]
 pub(crate) const NATIVE_ALLOCATION: mimalloc::MiMalloc = mimalloc::MiMalloc;
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(
+    any(test, feature = "reader-test-support"),
+    not(target_os = "linux")
+))]
 pub(crate) const NATIVE_ALLOCATION: std::alloc::System = std::alloc::System;
 
 mod about;
@@ -1927,7 +1930,21 @@ pub use reader_tree_preview::fixture as reader_tree_preview_fixture;
 /// `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
+/// Editor allocation metering for `reader_editor_code_operations_large` and
+/// `reader_incremental` integration harnesses (#3982, #4000, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod editor_allocation_work {
+    pub use crate::reader_editor::work::{
+        reset, scope, take, IntegrationAllocator, Work,
+    };
+}
 /// Fixture entry points of `tests/windows_note_clipboard_reader.rs` (#3988,
 /// epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod windows_note_clipboard_reader_fixture;
+/// Fixture entry points of `tests/reader_document_menu.rs` (#4000, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_document_menu::fixture as reader_document_menu_fixture;
+/// Fixture entry points of `tests/reader_tree_follow.rs` (#4000, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_tree_follow::fixture as reader_tree_follow_fixture;

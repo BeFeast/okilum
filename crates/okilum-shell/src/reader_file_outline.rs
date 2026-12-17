@@ -1,7 +1,5 @@
 //! Bind the right-panel Contents view to the current Reader pane.
 use super::super::*;
-#[cfg(test)]
-use okilum_shell_viewers::contents_tree as tree;
 use okilum_shell_viewers::outline_parser as parse;
 pub(crate) use okilum_shell_viewers::reader_file_outline::View;
 use reader_code_file::contents::ContentsSource;
@@ -77,7 +75,3 @@ fn edit_contents_language(reader: &Reader) -> Option<&'static str> {
     }
     reader_code_file::language(rel).filter(|l| matches!(*l, "yaml" | "toml" | "xml"))
 }
-
-#[cfg(test)]
-#[path = "reader_file_outline/tests.rs"]
-mod tests;

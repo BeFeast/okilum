@@ -10,19 +10,16 @@ pub(crate) use okilum_shell_viewers::reader_code_file::*;
 pub(crate) use okilum_shell_viewers::reader_code_file::{
     bind_keys, structure, Availability, TreeDown, TreeLeft, TreeRight, TreeUp, View,
 };
-#[cfg(any(test, feature = "data-view-native-harness"))]
-use std::time::Instant;
-
 #[cfg(test)]
 mod find_review_tests;
 #[cfg(feature = "data-view-native-harness")]
 pub(crate) mod native_harness;
 #[cfg(test)]
 mod native_tests;
+#[cfg(any(test, feature = "data-view-native-harness"))]
+mod preview_harness;
 #[cfg(feature = "data-view-native-harness")]
 mod toolbar_native;
-#[cfg(test)]
-mod view_tests;
 
 impl Reader {
     #[inline(never)]

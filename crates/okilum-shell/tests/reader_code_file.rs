@@ -17,4 +17,5 @@ mod reader_code_file {
     mod review_tests;
     mod schema_tests;
     mod support;
+    mod view_tests;
 }

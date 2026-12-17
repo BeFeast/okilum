@@ -1,44 +1,20 @@
-use super::*;
+use super::support::{fixture, settle};
+use crate::file_viewer::fixture_with_files;
 use ::core::prelude::v1::test;
-
-pub(super) fn fixture<'a>(
-    cx: &'a mut TestAppContext,
-    name: &str,
-    text: &str,
-) -> (
-    Entity<CodePreview>,
-    &'a mut VisualTestContext,
-    tempfile::TempDir,
-) {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join(name);
-    std::fs::write(&path, text).unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
-    });
-    let mut preview = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| CodePreview::new(temp.path().into(), name.into(), path, window, cx));
-        preview = Some(view.clone());
-        Root::new(cx.new(|_| Surface(view)), window, cx)
-    });
-    visual.simulate_resize(size(px(1100.), px(700.)));
-    visual.run_until_parked();
-    (preview.unwrap(), visual, temp)
-}
+use gpui::*;
+use gpui_component::{Root, WindowExt};
+use okilum_shell::reader_file_viewer_fixture::{self as harness};
+use okilum_shell_viewers::reader_code_file::{view, View};
+use std::time::{Duration, Instant};
 
 #[gpui::test]
 fn code2809_copy_node_publishes_feedback_after_the_native_host_root_update(
     cx: &mut TestAppContext,
 ) {
-    use gpui_component::WindowExt;
     let source = "<root>\n  <value>hello</value>\n</root>\n";
     let (preview, visual, _temp) = fixture(cx, "data.xml", source);
     visual.update(|window, cx| {
         let root = window.root::<Root>().flatten().unwrap();
-        // Typed WindowHandle::update holds this same Root lease in the real
-        // native harness. Copy must work without trying to reborrow that Root.
         root.update(cx, |_, cx| {
             preview.update(cx, |preview, cx| {
                 let offset = source.find("hello").unwrap();
@@ -62,39 +38,16 @@ fn code2809_copy_node_publishes_feedback_after_the_native_host_root_update(
     });
 }
 
-struct GuardObserver {
-    _subscriptions: Vec<Subscription>,
-}
-pub(super) fn settle(visual: &mut VisualTestContext) {
-    for _ in 0..3 {
-        visual.run_until_parked();
-        visual
-            .executor()
-            .advance_clock(std::time::Duration::from_millis(70));
-        visual.update(|window, cx| window.draw(cx).clear(cx));
-    }
-    visual.run_until_parked();
-}
 #[gpui::test]
 fn code2809_find_and_paging_render_zero_header_slots_and_notify_zero_side_panels(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let source = format!("{{\"payload\":\"{} target\"}}", "x".repeat(150_000));
-    let (reader, visual, _temp) =
-        reader_viewer_chrome::tests::fixture_with_files(cx, "find.json", &[("find.json", &source)]);
+    let (reader, visual, _temp) = fixture_with_files(cx, "find.json", &[("find.json", &source)]);
     settle(visual);
-    let code = reader.read_with(visual, |reader, _| {
-        reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .code
-            .clone()
-            .unwrap()
-    });
+    let code = reader.read_with(visual, |reader| reader.code().unwrap());
     let started = Instant::now();
     while code.read_with(visual, |code, _| code.document.is_none()) {
         settle(visual);
@@ -104,37 +57,21 @@ fn code2809_find_and_paging_render_zero_header_slots_and_notify_zero_side_panels
     code.update_in(visual, |code, window, cx| code.open_find(window, cx));
     visual.simulate_keystrokes("home");
     settle(visual);
-    let panels = reader.read_with(visual, |reader, _| reader.side_panels.clone());
-    assert_eq!(panels.iter().flatten().count(), 2);
-    let notifications = std::rc::Rc::new(std::cell::Cell::new([0; 2]));
-    let _observer = visual.update(|_, cx| {
-        cx.new(|cx: &mut Context<GuardObserver>| GuardObserver {
-            _subscriptions: panels
-                .iter()
-                .enumerate()
-                .map(|(i, panel)| {
-                    let notifications = notifications.clone();
-                    cx.observe(panel.as_ref().unwrap(), move |_, _, _| {
-                        let mut value = notifications.get();
-                        value[i] += 1;
-                        notifications.set(value);
-                    })
-                })
-                .collect(),
-        })
+    let notifications = std::rc::Rc::new(std::cell::Cell::new([0u32; 2]));
+    let n = notifications.clone();
+    let _observer = reader.observe_side_panels(visual, move |i| {
+        let mut value = n.get();
+        value[i] += 1;
+        n.set(value);
     });
-    visual.update(|_, cx| {
-        for panel in panels.into_iter().flatten() {
-            panel.update(cx, |_, cx| cx.notify());
-        }
-    });
+    reader.notify_side_panels(visual);
     settle(visual);
     assert!(
         notifications.get().into_iter().all(|n| n > 0),
         "observer positive control"
     );
     notifications.set([0, 0]);
-    let renders = reader_viewer_chrome::header_renders(reader.entity_id());
+    let renders = harness::header_renders(reader.entity_id());
     assert!(renders > 0);
     let mut query = String::new();
     for ch in "target".chars() {
@@ -151,7 +88,7 @@ fn code2809_find_and_paging_render_zero_header_slots_and_notify_zero_side_panels
             );
         });
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             renders,
             "Find renders zero slots"
         );
@@ -162,13 +99,13 @@ fn code2809_find_and_paging_render_zero_header_slots_and_notify_zero_side_panels
     });
     settle(visual);
     notifications.set([0, 0]);
-    let renders = reader_viewer_chrome::header_renders(reader.entity_id());
+    let renders = harness::header_renders(reader.entity_id());
     for part in [1, 2, 3, 0] {
         code.update_in(visual, |code, window, cx| code.show_page(part, window, cx));
         settle(visual);
         code.read_with(visual, |code, _| assert_eq!(code.page, part));
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             renders,
             "paging renders zero slots"
         );
@@ -180,7 +117,6 @@ fn code2809_find_and_paging_render_zero_header_slots_and_notify_zero_side_panels
 fn code2809_copy_menu_disables_tree_selection_and_copies_exact_node_with_counted_toast(
     cx: &mut TestAppContext,
 ) {
-    use gpui_component::WindowExt as _;
     let properties = (0..210)
         .map(|i| format!("  \"key{i}\": {i}"))
         .collect::<Vec<_>>()

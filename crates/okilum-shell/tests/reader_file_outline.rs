@@ -9,4 +9,5 @@
 //! Run: `cargo test -p okilum-shell --features reader-test-support --test reader_file_outline`.
 mod reader_file_outline {
     mod contents_tests;
+    mod panel_tests;
 }

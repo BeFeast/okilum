@@ -157,3 +157,203 @@ impl QuickLookReader {
         self.entity.read(cx).tree_preview.preview.clone()
     }
 }
+
+/// Tree keyboard dispatch tests (#4000), formerly `keyboard_tests.rs`.
+type NativeQuickLookPresenter = std::rc::Rc<dyn Fn(&std::path::Path) -> anyhow::Result<bool>>;
+
+#[derive(Clone)]
+pub struct TreeKeyboardReader {
+    entity: Entity<Reader>,
+}
+
+impl TreeKeyboardReader {
+    pub fn mount<'a>(
+        cx: &'a mut TestAppContext,
+        directory: &std::path::Path,
+    ) -> (Self, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::reader_features::test_init(cx);
+            crate::bind_keys(cx);
+        });
+        let root = directory.join("vault");
+        std::fs::create_dir_all(root.join("Folder")).unwrap();
+        for (name, text) in [
+            ("Start.md", "# Start"),
+            ("Folder/@index.md", "# Folder"),
+            ("Folder/Child.md", "# Child"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../okilum-core/tests/fixtures/viewers/images");
+        std::fs::copy(fixtures.join("bitmap.bmp"), root.join("Alpha.bmp")).unwrap();
+        std::fs::copy(fixtures.join("photo.jpg"), root.join("Beta.jpg")).unwrap();
+        std::fs::write(root.join("Unknown.bin"), [0, 1, 2]).unwrap();
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root.clone()),
+                        note: Some("Start.md".into()),
+                        index_dir: Some(directory.join("index")),
+                        session_directory: Some(directory.join("state")),
+                        panel_settings_override: Some(directory.join("panels.json")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        visual.simulate_resize(size(px(1400.), px(860.)));
+        visual.run_until_parked();
+        (
+            Self {
+                entity: reader.expect("Reader view was created"),
+            },
+            visual,
+        )
+    }
+
+    pub fn entity_id(&self) -> EntityId {
+        self.entity.entity_id()
+    }
+
+    pub fn focus_reader(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.focus_handle.focus(window, cx));
+    }
+
+    pub fn focus_tree_path(&self, path: &str, visual: &mut VisualTestContext) {
+        let path = path.to_owned();
+        self.entity.update_in(visual, |r, window, cx| {
+            r.reveal_in_tree(&path, window, cx);
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("sidebar-tree-body").is_some());
+        self.entity.update_in(visual, |r, window, _| {
+            assert_eq!(r.tree.cursor.as_deref(), Some(path.as_str()));
+            assert!(r.tree_focus.is_focused(window));
+        });
+    }
+
+    pub fn teardown(self, visual: &mut VisualTestContext, directory: tempfile::TempDir) {
+        drop(self);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+        directory.close().unwrap();
+    }
+
+    pub fn tree_cursor(&self, visual: &VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, _| r.tree.cursor.clone())
+    }
+
+    pub fn tree_focused(&self, window: &Window, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.tree_focus.is_focused(window))
+    }
+
+    pub fn tree_focused_app(&self, window: &Window, cx: &App) -> bool {
+        self.entity.read(cx).tree_focus.is_focused(window)
+    }
+
+    pub fn tree_preview_open_app(&self, cx: &App) -> bool {
+        self.entity.read(cx).tree_preview.is_open()
+    }
+
+    pub fn current_rel_app(&self, cx: &App) -> String {
+        self.entity.read(cx).pane.current_rel.clone()
+    }
+
+    pub fn file_preview_none_app(&self, cx: &App) -> bool {
+        self.entity.read(cx).pane.file_preview.is_none()
+    }
+
+    pub fn navigation_history_app(&self, cx: &App) -> Vec<String> {
+        self.entity.read(cx).pane.navigation.history.clone()
+    }
+
+    pub fn notifications_empty_app(&self, window: &Window, cx: &App) -> bool {
+        Root::read(window, cx)
+            .notification
+            .read(cx)
+            .notifications()
+            .is_empty()
+    }
+
+    pub fn current_rel(&self, visual: &VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.pane.current_rel.clone())
+    }
+
+    pub fn file_preview_none(&self, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.pane.file_preview.is_none())
+    }
+
+    pub fn selected_file(&self, visual: &VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.selected_file().to_owned())
+    }
+
+    pub fn preview_is_image(&self, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.pane.file_preview.as_ref().unwrap().image)
+    }
+
+    pub fn preview_is_not_image(&self, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| !r.pane.file_preview.as_ref().unwrap().image)
+    }
+
+    pub fn renaming_active(&self, visual: &VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, _| r.renaming.is_some())
+    }
+
+    pub fn notifications_empty(&self, _window: &Window, visual: &mut VisualTestContext) -> bool {
+        visual.update(|window, cx| self.notifications_empty_app(window, cx))
+    }
+
+    pub fn folder_collapsed(&self, folder: &str, visual: &VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, _| {
+            !r.tree
+                .rows
+                .iter()
+                .find(|row| row.path == folder)
+                .unwrap()
+                .expanded
+        })
+    }
+
+    pub fn set_native_presenter(
+        &self,
+        visual: &mut VisualTestContext,
+        presenter: NativeQuickLookPresenter,
+    ) {
+        self.entity.update(visual, |r, _| {
+            r.tree_preview.native_presenter = Some(presenter);
+        });
+    }
+
+    pub fn navigation_history(&self, visual: &VisualTestContext) -> Vec<String> {
+        self.entity
+            .read_with(visual, |r, _| r.pane.navigation.history.clone())
+    }
+
+    pub fn tree_preview_open(&self, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.tree_preview.is_open())
+    }
+
+    pub fn tree_preview_path(&self, visual: &VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, _| {
+            r.tree_preview
+                .preview
+                .as_ref()
+                .map(|preview| preview.0.clone())
+        })
+    }
+}

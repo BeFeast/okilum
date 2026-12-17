@@ -1,4 +1,4 @@
-use super::view_tests::settle;
+use super::preview_harness::settle;
 use super::*;
 use ::core::prelude::v1::test;
 use std::sync::atomic::Ordering;

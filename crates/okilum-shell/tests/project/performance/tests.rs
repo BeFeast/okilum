@@ -1,60 +1,29 @@
-//! Real Reader, native wheel/click/drag dispatch and the same reference data as native QA.
-use super::*;
+//! Manager timeline performance regressions (#4000), moved from
+//! `src/project/performance/tests.rs`.
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::project_fixture::{self as app, ProjectReader};
 
 #[gpui::test]
 fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(app::test_init);
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
     std::fs::create_dir_all(vault.join("ops")).unwrap();
     std::fs::write(vault.join("ops/project.toml"), "kind = 'knowledge'\n").unwrap();
     std::fs::write(vault.join("home.md"), "# Home\n").unwrap();
-    let (root, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("home.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        Root::new(reader, window, cx)
-    });
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "home.md",
+        temp.path().join("index"),
+        temp.path().join("state"),
+        Some(temp.path().join("panels.json")),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(900.)));
     visual.run_until_parked();
-    let reader = root.read_with(visual, |root, _| {
-        root.view().clone().downcast::<Reader>().unwrap()
-    });
-    let project = reader.update_in(visual, |reader, window, cx| {
-        let project = cx.new(|cx| {
-            fixture::view(
-                temp.path().join("fixture"),
-                Arc::new(fixture::Fake::default()),
-                window,
-                cx,
-            )
-        });
-        populate(&project, cx);
-        reader.project_navigation.active =
-            Some(okilum_t3::projects::Project::read(&vault).unwrap());
-        reader.project = Some(project.clone());
-        reader.project_open = true;
-        reader.panels.close(reader_layout::Panel::Notes);
-        reader.panels.open(reader_layout::Panel::Backlinks);
-        reader.panel_widths.backlinks = 560.;
-        cx.notify();
-        project
-    });
+    let project = reader.mount_reference_performance(temp.path().join("fixture"), &vault, visual);
     visual.run_until_parked();
-    // This must be Reader-mounted: its Dismiss action consumes Escape before
-    // low-level key listeners, which a standalone ProjectView cannot reproduce.
     let draft = "Keep the mounted Manager draft.";
     project.update_in(visual, |project, window, cx| {
         project
@@ -79,30 +48,22 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
         assert_eq!(project.compose.read(cx).value().as_str(), draft);
         assert!(project.model_candidate.is_none());
     });
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.panels.backlinks);
-        assert!(
-            !reader.panels.notes,
-            "picker Escape must not toggle background panels"
-        );
-    });
+    let (backlinks, notes) = reader.backlinks_open_notes_closed(visual);
+    assert!(backlinks);
+    assert!(!notes, "picker Escape must not toggle background panels");
     let feed = project.read_with(visual, |project, _| project.feed.clone());
     let chrome = project.read_with(visual, |project, _| project.chrome.clone());
-    let header = reader.read_with(visual, |reader, _| reader.header_cache.clone());
-    let renders = header.read_with(visual, |header, _| header.render_calls.get());
+    let renders = reader.header_render_calls(visual);
     assert!(
         renders > 0,
         "positive control: production fixed header is mounted"
     );
-    reader.update(visual, |_, cx| cx.notify());
+    reader.notify(visual);
     visual.run_until_parked();
     assert!(
-        header.read_with(visual, |header, _| header.render_calls.get()) > renders,
+        reader.header_render_calls(visual) > renders,
         "Reader publications must still update the header"
     );
-    // Reader-mounted typing must keep the existing inner Feed cache (#2410).
-    // Wrapping all of Manager in another cached view forces a subtree refresh
-    // and silently defeats that boundary, unlike a standalone ProjectView test.
     project.update_in(visual, |project, window, cx| {
         project.compose.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -129,9 +90,6 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
         0,
         "composer typing must not rebuild history"
     );
-    // Native probes settle the pointer before timing. Match that here: GPUI
-    // deliberately refreshes every cached view when keyboard modality changes
-    // back to mouse after the Escape check above.
     visual.simulate_mouse_move(point(px(1100.), px(400.)), None, Modifiers::default());
     visual.run_until_parked();
     visual.update(|window, _| window.refresh());
@@ -142,11 +100,11 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
     let start = feed.read_with(visual, |feed, cx| feed.performance_scroll_position(cx));
     for _ in 0..6 {
         chrome.read_with(visual, |chrome, _| chrome.render_calls.set(0));
-        header.read_with(visual, |header, _| header.render_calls.set(0));
+        reader.set_header_render_calls(visual, 0);
         feed.read_with(visual, |feed, _| feed.row_calls.set(0));
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(ScrollWheelEvent {
             position: history.center(),
-            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(240.))),
+            delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
             ..Default::default()
         });
         visual.run_until_parked();
@@ -156,7 +114,7 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
             "Manager scrolling must not rebuild fixed identity/navigation chrome"
         );
         assert_eq!(
-            header.read_with(visual, |header, _| header.render_calls.get()),
+            reader.header_render_calls(visual),
             0,
             "scroll must not rebuild the fixed Reader header"
         );
@@ -173,16 +131,11 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
         start,
         "positive control: physical wheel moved the source viewport"
     );
-    let handle = reader.read_with(visual, |reader, _| {
-        point(
-            reader.body_bounds.right() - px(560.) + px(2.),
-            reader.body_bounds.top() + px(100.),
-        )
-    });
+    let handle = reader.splitter_anchor(visual);
     visual.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
     visual.run_until_parked();
     for delta in [20., 50., 80., 40., 0.] {
-        header.read_with(visual, |header, _| header.render_calls.set(0));
+        reader.set_header_render_calls(visual, 0);
         feed.read_with(visual, |feed, _| feed.row_calls.set(0));
         visual.simulate_mouse_move(
             handle + point(px(delta), px(0.)),
@@ -191,7 +144,7 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
         );
         visual.run_until_parked();
         assert_eq!(
-            header.read_with(visual, |header, _| header.render_calls.get()),
+            reader.header_render_calls(visual),
             0,
             "splitter geometry must not publish a whole-Reader source change"
         );
@@ -209,12 +162,10 @@ fn reference_scroll_and_splitter_have_bounded_manager_timeline_work(cx: &mut Tes
             )
         });
     }
-    reader.read_with(visual, |reader, _| {
-        assert!(
-            reader.resizing_panel.is_some(),
-            "positive control: production splitter is dragging"
-        )
-    });
+    assert!(
+        reader.resizing_panel_active(visual),
+        "positive control: production splitter is dragging"
+    );
     visual.simulate_mouse_up(handle, MouseButton::Left, Modifiers::default());
     visual.run_until_parked();
     visual.update(|window, _| {

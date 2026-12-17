@@ -2,11 +2,15 @@
 //! #3981, epic #3241). Compiled only into the `reader-test-support` library;
 //! `Reader` stays private to the app and is reached through `ProjectReader`.
 use crate::{reader_features, reader_layout, reader_project_navigation, Opts, Reader};
-use gpui::{App, AppContext, Context, Entity, EntityId, TestAppContext, VisualTestContext, Window};
+use gpui::{
+    point, px, App, AppContext, Context, Entity, EntityId, Pixels, Point, TestAppContext,
+    VisualTestContext, Window,
+};
 use gpui_component::Root;
 use okilum_shell_kit::projects_picker::ProjectsPicker;
 use okilum_shell_project::project::ProjectView;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Installs the app's test globals, as the Project unit tests did.
 pub fn test_init(cx: &mut App) {
@@ -394,5 +398,75 @@ impl ProjectReader {
             }
             cx.notify();
         });
+    }
+
+    /// Synthetic Manager on the right panel for performance regressions (#4000).
+    pub fn mount_reference_performance(
+        &self,
+        fixture_dir: PathBuf,
+        vault: &Path,
+        visual: &mut VisualTestContext,
+    ) -> Entity<ProjectView> {
+        use okilum_shell_project::project::{fixture as native_fixture, performance::populate};
+        self.entity.update_in(visual, |reader, window, cx| {
+            let project = cx.new(|cx| {
+                native_fixture::view(
+                    fixture_dir,
+                    Arc::new(native_fixture::Fake::default()),
+                    window,
+                    cx,
+                )
+            });
+            populate(&project, cx);
+            reader.project_navigation.active =
+                Some(okilum_t3::projects::Project::read(vault).unwrap());
+            reader.project = Some(project.clone());
+            reader.project_open = true;
+            reader.panels.close(reader_layout::Panel::Notes);
+            reader.panels.open(reader_layout::Panel::Backlinks);
+            reader.panel_widths.backlinks = 560.;
+            cx.notify();
+            project
+        })
+    }
+
+    pub fn header_render_calls(&self, visual: &VisualTestContext) -> usize {
+        self.entity.read_with(visual, |reader, _| {
+            reader
+                .header_cache
+                .read_with(visual, |header, _| header.render_calls.get())
+        })
+    }
+
+    pub fn set_header_render_calls(&self, visual: &VisualTestContext, count: usize) {
+        self.entity.read_with(visual, |reader, _| {
+            reader
+                .header_cache
+                .read_with(visual, |header, _| header.render_calls.set(count));
+        });
+    }
+
+    pub fn splitter_anchor(&self, visual: &VisualTestContext) -> Point<Pixels> {
+        self.entity.read_with(visual, |reader, _| {
+            point(
+                reader.body_bounds.right() - px(560.) + px(2.),
+                reader.body_bounds.top() + px(100.),
+            )
+        })
+    }
+
+    pub fn resizing_panel_active(&self, visual: &VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |reader, _| reader.resizing_panel.is_some())
+    }
+
+    pub fn backlinks_open_notes_closed(&self, visual: &VisualTestContext) -> (bool, bool) {
+        self.entity.read_with(visual, |reader, _| {
+            (reader.panels.backlinks, reader.panels.notes)
+        })
+    }
+
+    pub fn notify(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |_, cx| cx.notify());
     }
 }

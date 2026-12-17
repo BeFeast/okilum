@@ -215,7 +215,8 @@ path = "tests/issue2957_focus_kept.rs"
 required-features = ["reader-test-support"]
 
 # Navigation, wheel geometry, brand style, editor context menu, missing note
-# open, and incremental reconcile Reader tests (#4001, epic #3241).
+# open, incremental reconcile, tree follow, and document Reveal Reader tests
+# (#4000, #4001, epic #3241).
 [[test]]
 name = "reader_navigation"
 path = "tests/reader_navigation.rs"
@@ -278,6 +279,22 @@ name = "project_terminal"
 path = "tests/project_terminal.rs"
 required-features = ["reader-test-support"]
 
+# Tree follow, document Reveal, and attachment-index incremental tests
+# (#4000, epic #3241).
+[[test]]
+name = "reader_incremental_attachment"
+path = "tests/reader_incremental_attachment.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_tree_follow"
+path = "tests/reader_tree_follow.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_document_menu"
+path = "tests/reader_document_menu.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

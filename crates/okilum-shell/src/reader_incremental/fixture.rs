@@ -3,8 +3,36 @@
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through borrowed views that expose what those tests assert.
 use super::*;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{App, TestAppContext, VisualTestContext};
+use okilum_core::vault::attachment_index_builds as attachment_index_builds;
 use okilum_core::vault::warm::incremental::State;
+use std::sync::Arc;
+
+pub fn ui_render(vault: &okilum_core::Vault, source: &str) -> String {
+    okilum_core::render::reader_document_from_source(vault, "message.md", source).rendered
+}
+
+pub fn attachment_builds() -> usize {
+    attachment_index_builds()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EditorWork {
+    pub nanos: u128,
+    pub frees: usize,
+}
+
+pub fn reset_editor_work() {
+    reader_editor::work::reset();
+}
+
+pub fn take_editor_work() -> EditorWork {
+    let work = reader_editor::work::take();
+    EditorWork {
+        nanos: work.nanos,
+        frees: work.frees,
+    }
+}
 
 /// Installs the app's test globals and key bindings, as the app's own unit
 /// tests do.
@@ -91,6 +119,115 @@ impl IncrementalReader {
                 predicate(&ReaderRef { reader })
             })
             .await;
+    }
+
+    pub fn incremental_state_present(&self, cx: &App) -> bool {
+        self.entity.read(cx).incremental_state.is_some()
+    }
+
+    pub fn attachment_index_ready(&self, cx: &App) -> bool {
+        self.entity.read(cx).vault.attachment_index_ready()
+    }
+
+    pub fn attachment_index_identity(&self, cx: &App) -> Option<usize> {
+        self.entity.read(cx).vault.attachment_index_identity()
+    }
+
+    pub fn vault(&self, cx: &App) -> Arc<okilum_core::Vault> {
+        self.entity.read(cx).vault.clone()
+    }
+
+    pub fn toggle_source(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.toggle_source(window, cx));
+    }
+
+    pub fn set_editing_value(&self, text: &str, visual: &mut VisualTestContext) {
+        let text = text.to_owned();
+        self.entity.update_in(visual, |r, window, cx| {
+            r.pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .set_value(&text, window, cx);
+        });
+    }
+
+    pub fn save_source(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.update(visual, |r, cx| r.save_source(cx))
+    }
+
+    pub fn incremental_active(&self, cx: &App) -> bool {
+        self.entity.read(cx).incremental_active
+    }
+
+    pub fn queue_vault_mutation(
+        &self,
+        changes: okilum_core::Changes,
+        visual: &mut VisualTestContext,
+    ) {
+        self.entity
+            .update(visual, |r, cx| r.queue_vault_mutation(changes, cx));
+    }
+
+    pub fn backlinks_len(&self, path: &str, cx: &App) -> usize {
+        self.entity.read(cx).vault.backlinks(path).len()
+    }
+
+    pub fn quick_open_len(&self, cx: &App) -> usize {
+        self.quick_open_inventory(cx).len()
+    }
+
+    pub fn quick_open_inventory(&self, cx: &App) -> Arc<Vec<okilum_core::vault::Note>> {
+        self.entity
+            .read(cx)
+            .quick_open
+            .inventory
+            .as_ref()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn inventory_has_note(&self, path: &str, cx: &App) -> bool {
+        self.quick_open_inventory(cx)
+            .iter()
+            .any(|note| note.path == path)
+    }
+
+    pub fn backlink_titles_len(&self, cx: &App) -> usize {
+        self.entity.read(cx).backlink_titles.len()
+    }
+
+    pub fn backlink_title(&self, path: &str, cx: &App) -> String {
+        self.entity.read(cx).backlink_titles[path].clone()
+    }
+
+    pub fn weak_inventory(&self, cx: &App) -> std::sync::Weak<Vec<okilum_core::vault::Note>> {
+        Arc::downgrade(
+            self.entity
+                .read(cx)
+                .quick_open
+                .inventory
+                .as_ref()
+                .unwrap(),
+        )
+    }
+
+    pub fn weak_titles(
+        &self,
+        cx: &App,
+    ) -> std::sync::Weak<std::collections::HashMap<String, String>> {
+        Arc::downgrade(&self.entity.read(cx).backlink_titles)
+    }
+
+    pub fn weak_workbench(&self, cx: &App) -> std::sync::Weak<okilum_core::workbench::Index> {
+        Arc::downgrade(&self.entity.read(cx).workbench)
+    }
+
+    pub fn start_incremental(&self, changes: okilum_core::Changes, visual: &mut VisualTestContext) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.start_incremental(changes, window, cx)
+        });
     }
 }
 

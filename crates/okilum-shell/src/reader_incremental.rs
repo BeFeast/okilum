@@ -221,7 +221,7 @@ impl Reader {
                         return None;
                     }
                     let publish_started = std::time::Instant::now();
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     let _work = reader_editor::work::scope();
                     match result {
                         Ok((
@@ -915,9 +915,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
-mod attachment_index_tests;
-
-/// Entry points for `tests/reader_incremental.rs` (#4001, epic #3241).
+/// Entry points for `tests/reader_incremental.rs` (#4001, #4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub mod fixture;

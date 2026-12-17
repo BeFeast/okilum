@@ -23,6 +23,26 @@ pub fn install_ui_state(directory: &Path, cx: &mut App) {
     crate::reader_ui_state::install(directory, cx);
 }
 
+/// Default JSON view for file-panel regressions moved from unit tests.
+pub fn set_json_code_view_formatted(cx: &mut App) {
+    crate::reader_ui_state::set_code_view(
+        "json",
+        crate::reader_code_file::View::Formatted,
+        cx,
+    );
+}
+
+pub fn measured_bounds(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Option<Bounds<Pixels>> {
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    visual.debug_bounds(selector)
+}
+
 /// How many times the cached header slots of `reader` were rendered.
 pub fn header_renders(reader: EntityId) -> usize {
     super::header_renders(reader)
@@ -183,6 +203,14 @@ impl FileReader {
 
     /// Calls `notified(i)` whenever side panel `i` notifies, while the
     /// returned subscriptions live.
+    pub fn notify_side_panels(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |reader, cx| {
+            for panel in reader.side_panels.iter().flatten() {
+                panel.update(cx, |_, cx| cx.notify());
+            }
+        });
+    }
+
     pub fn observe_side_panels(
         &self,
         visual: &mut VisualTestContext,

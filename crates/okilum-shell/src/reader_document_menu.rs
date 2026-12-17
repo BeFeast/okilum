@@ -1,6 +1,13 @@
 //! Actions and empty selection for the document, separate from app controls.
 use super::*;
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+#[path = "reader_document_menu/fixture.rs"]
+pub mod fixture;
 use crate::platform::labels::Os;
+use okilum_shell_text::reader_empty_vault_ui::{
+    document_more_button, file_surface, header_icon_button, note_surface, pinned_surface,
+};
 
 impl Reader {
     #[cfg(test)]
@@ -1233,11 +1240,3 @@ mod tests {
         std::fs::remove_dir_all(fixture).unwrap();
     }
 }
-
-#[cfg(test)]
-#[path = "reader_document_menu/reveal_tests.rs"]
-mod reveal_tests;
-
-use okilum_shell_text::reader_empty_vault_ui::{
-    document_more_button, file_surface, header_icon_button, note_surface, pinned_surface,
-};

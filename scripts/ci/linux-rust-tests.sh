@@ -77,7 +77,7 @@ suite board-order 120 cargo test --locked -p okilum-t3 board::order:: -- --nocap
 suite issue1588 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_agent_imports issue1588_ -- --nocapture --test-threads=1
 suite board-waiting 120 cargo test --locked -p okilum-t3 board::waiting::tests:: -- --nocapture
 # #2497: explicit non-empty performance/cache and picker verdicts.
-suite manager-performance 120 cargo test --locked -p okilum-shell --lib project::performance::tests:: -- --nocapture
+suite manager-performance 120 cargo test --locked -p okilum-shell --features reader-test-support --test project project::performance::tests:: -- --nocapture
 suite board-model-interactions 120 cargo test --locked -p okilum-shell-project --lib project::models::interaction_tests:: -- --nocapture
 suite board-peek-model 120 cargo test --locked -p okilum-t3 peek_2531_ -- --nocapture
 # Run the source/input acceptance groups independently, so an unrelated native

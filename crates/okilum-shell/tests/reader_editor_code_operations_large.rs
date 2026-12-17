@@ -8,81 +8,13 @@
 //!
 //! Run: `cargo test -p okilum-shell --features reader-test-support --test reader_editor_code_operations_large`.
 
-#[cfg(target_os = "linux")]
-const NATIVE_ALLOCATION: mimalloc::MiMalloc = mimalloc::MiMalloc;
-#[cfg(not(target_os = "linux"))]
-const NATIVE_ALLOCATION: std::alloc::System = std::alloc::System;
+use okilum_shell::editor_allocation_work::IntegrationAllocator;
+
+#[global_allocator]
+static INTEGRATION_ALLOCATOR: IntegrationAllocator = IntegrationAllocator;
 
 mod work {
-    use super::NATIVE_ALLOCATION;
-    use std::alloc::{GlobalAlloc, Layout};
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct Work {
-        pub largest: usize,
-    }
-
-    thread_local! {
-        static WORK: Cell<Option<Work>> = const { Cell::new(None) };
-        static DEPTH: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(crate) struct Scope;
-
-    pub(crate) fn scope() -> Scope {
-        DEPTH.with(|d| d.set(d.get() + 1));
-        Scope
-    }
-
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            DEPTH.with(|d| d.set(d.get() - 1));
-        }
-    }
-
-    struct Meter;
-
-    #[global_allocator]
-    static ALLOCATOR: Meter = Meter;
-
-    fn charge(bytes: usize) {
-        if !DEPTH.try_with(|d| d.get() > 0).unwrap_or(false) {
-            return;
-        }
-        let _ = WORK.try_with(|slot| {
-            if let Some(mut work) = slot.get() {
-                work.largest = work.largest.max(bytes);
-                slot.set(Some(work));
-            }
-        });
-    }
-
-    unsafe impl GlobalAlloc for Meter {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            charge(layout.size());
-            unsafe { NATIVE_ALLOCATION.alloc(layout) }
-        }
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            charge(layout.size());
-            unsafe { NATIVE_ALLOCATION.alloc_zeroed(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { NATIVE_ALLOCATION.dealloc(ptr, layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            charge(size);
-            unsafe { NATIVE_ALLOCATION.realloc(ptr, layout, size) }
-        }
-    }
-
-    pub(crate) fn reset() {
-        WORK.with(|s| s.set(Some(Work::default())));
-    }
-
-    pub(crate) fn take() -> Work {
-        WORK.with(|s| s.replace(None).unwrap())
-    }
+    pub use okilum_shell::editor_allocation_work::*;
 }
 
 mod reader_editor {
