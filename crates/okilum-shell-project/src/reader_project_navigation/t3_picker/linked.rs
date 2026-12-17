@@ -197,6 +197,31 @@ impl Directory {
             .values()
             .filter(move |thread| thread.project_id == project_id)
     }
+
+    #[cfg(test)]
+    pub(super) fn insert_linked_for_test(
+        &mut self,
+        identity: ServerIdentity,
+        entries: Vec<T3Entry>,
+        threads: BTreeMap<String, okilum_t3::stream::shell::Thread>,
+    ) {
+        let env_id = identity.environment_id.clone();
+        self.linked.insert(
+            env_id,
+            Machine {
+                group: LinkedGroup {
+                    identity,
+                    error: None,
+                },
+                snapshot: Snapshot {
+                    entries,
+                    threads,
+                    ..Default::default()
+                },
+                loading_projects: BTreeSet::new(),
+            },
+        );
+    }
 }
 
 pub(super) fn raw_project_id(entry: &T3Entry) -> &str {

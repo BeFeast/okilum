@@ -533,8 +533,8 @@ fn ask_in_topic<H: Host>(host: &mut H, topic_id: &str, window: &mut Window, cx: 
 }
 
 /// A «Где посмотреть» link: a topic link opens the topic here, a vault link
-/// opens in Okilum, a T3 thread of this project opens in the reading column,
-/// anything else in the browser.
+/// opens in Okilum, a T3 thread opens in the reading column (switching to its
+/// project when needed), anything else in the browser.
 fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mut Context<H>) {
     match view::parse_topic_link(url) {
         Some(Ok(topic)) => return open_t3_dashboard_topic(host, topic, window, cx),
@@ -545,23 +545,18 @@ fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mu
         }
         None => {}
     }
-    if let Some(thread) = url
-        .strip_prefix("t3-thread://v2/")
-        .and_then(|rest| rest.split('/').nth(1))
-    {
-        let known = {
-            let directory = &host.navigation().t3;
-            directory.active_entry().is_some_and(|entry| {
-                directory
-                    .threads_for(entry)
-                    .any(|candidate| candidate.id == thread)
-            })
-        };
-        if known {
-            open_dashboard_thread(host, thread, cx);
-        } else {
-            host.set_link_notice("This T3 thread is not in this project's thread list.".into());
-            cx.notify();
+    if let Some((env, thread)) = parse_t3_thread_v2_link(url) {
+        match resolve_t3_thread_link(&host.navigation().t3, env, thread) {
+            Some(ThreadLinkTarget::Active) => open_dashboard_thread(host, thread, cx),
+            Some(ThreadLinkTarget::Project(entry_id)) => {
+                super::super::enter_t3_project_thread(host, &entry_id, thread, window, cx);
+            }
+            None => {
+                host.set_link_notice(
+                    "This T3 thread is not in any loaded project's thread list.".into(),
+                );
+                cx.notify();
+            }
         }
         return;
     }
@@ -569,5 +564,414 @@ fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mu
         host.open_okilum_link(&link, window, cx);
     } else {
         cx.open_url(url);
+    }
+}
+
+fn parse_t3_thread_v2_link(url: &str) -> Option<(Option<&str>, &str)> {
+    let rest = url.strip_prefix("t3-thread://v2/")?;
+    let mut parts = rest.split('/');
+    let env = parts.next().filter(|env| !env.is_empty());
+    let thread = parts.next()?;
+    Some((env, thread))
+}
+
+enum ThreadLinkTarget {
+    Active,
+    Project(String),
+}
+
+fn resolve_t3_thread_link(
+    directory: &Directory,
+    env: Option<&str>,
+    thread: &str,
+) -> Option<ThreadLinkTarget> {
+    if directory.active_entry().is_some_and(|entry| {
+        directory
+            .threads_for(entry)
+            .any(|candidate| candidate.id == thread)
+    }) {
+        return Some(ThreadLinkTarget::Active);
+    }
+    directory
+        .all_entries()
+        .filter(|entry| {
+            directory
+                .threads_for(entry)
+                .any(|candidate| candidate.id == thread)
+        })
+        .min_by_key(|entry| {
+            let env_matches = env.is_some_and(|env| {
+                entry
+                    .peer
+                    .as_ref()
+                    .or(directory.identity.as_ref())
+                    .is_some_and(|id| id.environment_id == env)
+            });
+            (!env_matches, entry.peer.is_some())
+        })
+        .map(|entry| ThreadLinkTarget::Project(entry.id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use okilum_shell_kit::reader_sidebar;
+    use okilum_t3::projects::{catalog, Kind};
+    use okilum_t3::ServerIdentity;
+
+    struct TestHost {
+        vault_root: PathBuf,
+        vault: Arc<okilum_core::Vault>,
+        navigation: crate::reader_project_navigation::State<()>,
+        sidebar: reader_sidebar::State,
+        file_menu: Option<(Entity<gpui_component::menu::PopupMenu>, Point<Pixels>)>,
+        window: gpui::AnyWindowHandle,
+        link_notice: Option<String>,
+    }
+
+    impl TestHost {
+        fn new(vault_root: PathBuf, window: gpui::AnyWindowHandle) -> Self {
+            Self {
+                vault_root,
+                vault: Arc::new(okilum_core::Vault::from_note_paths(std::iter::empty())),
+                navigation: Default::default(),
+                sidebar: Default::default(),
+                file_menu: None,
+                window,
+                link_notice: None,
+            }
+        }
+    }
+
+    impl Render for TestHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    impl Host for TestHost {
+        type Saved = ();
+
+        fn navigation(&self) -> &crate::reader_project_navigation::State<()> {
+            &self.navigation
+        }
+        fn navigation_mut(&mut self) -> &mut crate::reader_project_navigation::State<()> {
+            &mut self.navigation
+        }
+        fn is_single_file(&self) -> bool {
+            false
+        }
+        fn vault_root(&self) -> &Path {
+            &self.vault_root
+        }
+        fn vault(&self) -> &Arc<okilum_core::Vault> {
+            &self.vault
+        }
+        fn open_vault_roots(&self, _cx: &Context<Self>) -> Vec<PathBuf> {
+            vec![self.vault_root.clone()]
+        }
+        fn open_project_vault(
+            &mut self,
+            _root: PathBuf,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn session_directory(&self) -> Option<&Path> {
+            None
+        }
+        fn project_request(&self) -> u64 {
+            0
+        }
+        fn project_view(&self) -> Option<&Entity<crate::project::ProjectView>> {
+            None
+        }
+        fn sidebar(&self) -> &reader_sidebar::State {
+            &self.sidebar
+        }
+        fn sidebar_mut(&mut self) -> &mut reader_sidebar::State {
+            &mut self.sidebar
+        }
+        fn save_sidebar(&self, _cx: &mut Context<Self>) {}
+        fn file_menu_mut(
+            &mut self,
+        ) -> &mut Option<(Entity<gpui_component::menu::PopupMenu>, Point<Pixels>)> {
+            &mut self.file_menu
+        }
+        fn default_new_project_folder(&self) -> String {
+            String::new()
+        }
+        fn project_picker_open(&self) -> bool {
+            false
+        }
+        fn pointer_on_switcher(&self, _position: Point<Pixels>) -> bool {
+            false
+        }
+        fn cancel_workspace_restore(&mut self) {}
+        fn close_project_switcher(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn restore_document_focus(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn refresh_palette_sections(&mut self, _cx: &mut Context<Self>) {}
+        fn refresh_waiting(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn finish_enter_t3_project(
+            &mut self,
+            project: Project,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+            self.navigation.active = Some(project);
+        }
+        fn leave_vault_project(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn open_project_files(
+            &mut self,
+            _folder: Option<&str>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn dashboard_note_preview(
+            &self,
+            row: gpui::Stateful<gpui::Div>,
+            _path: &str,
+            _label: String,
+        ) -> gpui::AnyElement {
+            row.into_any_element()
+        }
+        fn open_dashboard_note(
+            &mut self,
+            _path: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn open_dashboard_note_at_top(
+            &mut self,
+            _path: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn open_outside_file(
+            &mut self,
+            _path: &Path,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+        fn set_backlinks_panel_open(&mut self, _open: bool) {}
+        fn show_dashboard_manager(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn open_t3_settings(&mut self, _cx: &mut Context<Self>) {}
+        fn set_link_notice(&mut self, notice: String) {
+            self.link_notice = Some(notice);
+        }
+        fn open_okilum_link(&mut self, _link: &str, _window: &mut Window, _cx: &mut Context<Self>) {
+        }
+        fn window_handle(&self) -> gpui::AnyWindowHandle {
+            self.window
+        }
+    }
+
+    fn make_entry(
+        vault_root: &Path,
+        id: &str,
+        raw_project_id: &str,
+        name: &str,
+        peer: Option<ServerIdentity>,
+    ) -> T3Entry {
+        let folder = vault_root.join(name);
+        T3Entry {
+            id: id.to_owned(),
+            peer,
+            group: catalog::Group::Brain,
+            vault_folder: Some(folder.clone()),
+            vault_root: Some(vault_root.to_path_buf()),
+            vault_name: None,
+            linked_vault_issue: None,
+            workspace_root: Some(folder.to_string_lossy().into_owned()),
+            local_workspace: None,
+            sort_name: None,
+            cadence: None,
+            archived: false,
+            repository: None,
+            activity: Default::default(),
+            threads: Vec::new(),
+            project: Project {
+                folder,
+                name: name.to_owned(),
+                kind: Kind::Knowledge,
+                manager_project: None,
+                manager: okilum_t3::projects::Manager::NotStarted,
+                environment: None,
+                appearance: okilum_t3::projects::Appearance {
+                    executor_project: Some(raw_project_id.to_owned()),
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    fn make_thread(id: &str, project_id: &str) -> Thread {
+        Thread {
+            id: id.to_owned(),
+            project_id: project_id.to_owned(),
+            title: format!("Thread {id}"),
+            status: "idle".into(),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn open_item_link_resolves_cross_project_t3_thread(cx: &mut gpui::TestAppContext) {
+        cx.update(reader_features::enable_test_modules);
+        let dir = tempfile::tempdir().unwrap();
+        let vault_root = dir.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(|window, _cx| {
+            TestHost::new(vault_root.clone(), window.window_handle())
+        });
+
+        let local_env = ServerIdentity {
+            environment_id: "env-local".into(),
+            label: "Local".into(),
+        };
+        let peer_env = ServerIdentity {
+            environment_id: "env-peer".into(),
+            label: "Peer".into(),
+        };
+
+        view.update_in(cx, |host, window, cx| {
+            let dir = &mut host.navigation.t3;
+            dir.identity = Some(local_env.clone());
+            dir.entries = vec![
+                make_entry(&vault_root, "proj-grove", "proj-grove", "Grove", None),
+                make_entry(&vault_root, "proj-okilum", "proj-okilum", "Okilum", None),
+            ];
+            dir.threads.insert(
+                "mcp:grove:1".into(),
+                make_thread("mcp:grove:1", "proj-grove"),
+            );
+            dir.threads.insert(
+                "mcp:okilum:2".into(),
+                make_thread("mcp:okilum:2", "proj-okilum"),
+            );
+            dir.threads.insert(
+                "mcp:shared:3".into(),
+                make_thread("mcp:shared:3", "proj-okilum"),
+            );
+            let linked_id = linked::project_key(&peer_env.environment_id, "proj-okilum");
+            let linked_entry = make_entry(
+                &vault_root,
+                &linked_id,
+                "proj-okilum",
+                "Okilum (peer)",
+                Some(peer_env.clone()),
+            );
+            let mut peer_threads = BTreeMap::new();
+            peer_threads.insert(
+                "mcp:shared:3".into(),
+                make_thread("mcp:shared:3", "proj-okilum"),
+            );
+            peer_threads.insert(
+                "mcp:peer-only:4".into(),
+                make_thread("mcp:peer-only:4", "proj-okilum"),
+            );
+            dir.insert_linked_for_test(peer_env.clone(), vec![linked_entry], peer_threads);
+            dir.active_id = Some("proj-grove".into());
+            dir.dashboard.topic = Some("okilum/issue-3984".into());
+
+            // 1. Cross-project link from another local project switches project and opens thread.
+            open_item_link(host, "t3-thread://v2/env-local/mcp:okilum:2", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-okilum"));
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:okilum:2"));
+
+            // 2. When linked twice, matching <env> selects the linked peer entry.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-peer/mcp:shared:3", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(
+                host.navigation.t3.active_id.as_deref(),
+                Some(linked_id.as_str())
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:shared:3"));
+
+            // 3. When linked twice and <env> does not match either, prefer local entry.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/other-env/mcp:shared:3", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-okilum"));
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:shared:3"));
+
+            // 4. Thread in active entry opens directly without resetting the open topic.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            host.navigation.t3.dashboard.topic = Some("grove/topic-1".into());
+            open_item_link(host, "t3-thread://v2/env-local/mcp:grove:1", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-grove"));
+            assert_eq!(
+                host.navigation.t3.dashboard.topic.as_deref(),
+                Some("grove/topic-1")
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:grove:1"));
+
+            // 5. No active entry (e.g. vault-root without active T3 project) still resolves.
+            host.navigation.t3.active_id = None;
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-peer/mcp:peer-only:4", window, cx);
+            assert_eq!(host.link_notice, None);
+            assert_eq!(
+                host.navigation.t3.active_id.as_deref(),
+                Some(linked_id.as_str())
+            );
+            let opened = host
+                .navigation
+                .t3
+                .dashboard
+                .chat
+                .as_ref()
+                .map(|chat| chat.read(cx).thread_id.clone());
+            assert_eq!(opened.as_deref(), Some("mcp:peer-only:4"));
+
+            // 6. Negative control: unknown thread ID sets explicit notice and leaves state alone.
+            host.navigation.t3.active_id = Some("proj-grove".into());
+            host.navigation.t3.dashboard.chat = None;
+            open_item_link(host, "t3-thread://v2/env-local/mcp:missing:999", window, cx);
+            assert!(
+                host.link_notice.is_some(),
+                "unknown thread should show an explicit link notice"
+            );
+            assert_eq!(host.navigation.t3.active_id.as_deref(), Some("proj-grove"));
+            assert!(host.navigation.t3.dashboard.chat.is_none());
+        });
     }
 }

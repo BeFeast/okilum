@@ -268,7 +268,8 @@ Choices made here (the simplest that fits the PRD):
   or `not opened`. `okilum://` links and the overseer's
   `https://oklb.uk/okl/v/…` note redirects open in Okilum (as `okilum://v/…`),
   `t3-thread://v2/<env>/<thread>` opens the thread in the reading column when
-  it is one of this project's threads, everything else opens in the browser.
+  it belongs to this project or another loaded T3 project (switching to that
+  project when needed), everything else opens in the browser.
 - **Topic link.** `okilum://control-plane?v=1&topic=<percent-encoded
   topic.id>` (the overseer's «тема в Пульте») opens the topic in the most
   recently used vault window. The Пульт is the active one if its fold has the
