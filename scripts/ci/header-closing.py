@@ -65,13 +65,14 @@ INJECT = ''.join('\n    #[cfg(test)]\n    if crate::close2813_control("%s") {\n'
 TESTS = ['labels2813_', 'altgr2813_']
 # The test binary (cargo target name) of each prefix.
 TARGET = {'labels2813_': 'reader_viewer_chrome', 'altgr2813_': 'okilum_shell'}
-CONTROL_FN = '''#[cfg(test)]
+CONTROL_FN = '''mod diagnostic_io;
+
+#[cfg(test)]
 fn close2813_control(name: &str) -> bool {
     std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == name)
-}
-fn main() {'''
+}'''
 try:
-    edit('main.rs', 'fn main() {', CONTROL_FN)
+    edit('lib.rs', 'mod diagnostic_io;', CONTROL_FN)
     edit('lib.rs', 'pub mod hooks;', '''#[allow(dead_code)]
 pub(crate) fn close2813_control(name: &str) -> bool {
     std::env::var("OKILUM_CLOSE2813_CONTROL").is_ok_and(|v| v == name)
@@ -79,7 +80,7 @@ pub(crate) fn close2813_control(name: &str) -> bool {
 pub mod hooks;''', crate='okilum-shell-viewers')
     edit('reader_code_file/toolbar.rs', '                action.labelled = true;\n                if let Availability::Disabled(reason) = &folding {',
          '                action.labelled = !crate::close2813_control("fold-unlabelled");\n                if let Availability::Disabled(reason) = &folding {', crate='okilum-shell-viewers')
-    edit('main.rs', 'fn bind_keys(cx: &mut App) {', 'fn bind_keys(cx: &mut App) {' + INJECT)
+    edit('reader_actions.rs', 'pub(super) fn bind_keys(cx: &mut App) {', 'pub(super) fn bind_keys(cx: &mut App) {' + INJECT)
     edit('reader_viewer_chrome.rs', '                step.priority = self.collapse_priority;', '                step.priority = if crate::close2813_control("labels-after-overflow") { 60_000 } else { self.collapse_priority };', crate='okilum-shell-viewers')
     edit('reader_viewer_chrome/overflow.rs', '            steps.push(OverflowStep {\n                priority: 0,\n                width: minimum,', '            steps.push(OverflowStep {\n                priority: if crate::close2813_control("labels-after-overflow") { 60_000 } else { 0 },\n                width: minimum,', crate='okilum-shell-viewers')
     (OUT / 'mutations.diff').write_text('\n'.join(patches))
