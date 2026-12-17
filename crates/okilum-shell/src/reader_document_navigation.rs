@@ -1,8 +1,5 @@
 use super::*;
 
-#[cfg(test)]
-pub(super) use okilum_shell_text::{reader_landing_state, ReaderLanding};
-
 impl Reader {
     pub(super) fn open_note(
         &mut self,

@@ -103,8 +103,6 @@ mod reader_loading;
 mod reader_log;
 #[cfg(any(native_manager, test))]
 mod reader_manager_links;
-#[cfg(test)]
-mod reader_manager_occlusion;
 mod reader_manager_panel;
 use okilum_shell_project::reader_t3_settings;
 mod reader_markdown;
@@ -248,17 +246,12 @@ mod workspace;
 use reader_actions::*;
 #[cfg(test)]
 use reader_agent_document::agent_publication_is_current;
-#[cfg(test)]
-use reader_document_navigation::{reader_landing_state, ReaderLanding};
 use reader_markdown::{
     markdown_plugins, note_outline, reader_plugins, reader_plugins_at, reader_text_style,
     MarkdownImage, MarkdownScope,
 };
 #[cfg(test)]
-use reader_sidebar_view::{
-    reader_item_menu, sidebar_visible_actions, SIDEBAR_ACTION_SLOT, SIDEBAR_NAME_GAP,
-    SIDEBAR_NAME_MIN,
-};
+use reader_sidebar_view::reader_item_menu;
 use reader_sidebar_view::{
     SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU, TREE_ROW_HEIGHT,
     VAULT_ACCENT_LINE,
@@ -880,9 +873,6 @@ impl Reader {
 
 #[cfg(test)]
 use reader_markdown::backlink_occurrence;
-
-#[cfg(test)]
-use okilum_shell_kit::quick_open::display_title;
 
 fn display_title_source(source: &str) -> Option<String> {
     // Reconciliation already owns these bytes; do not miss an H1 after a long
@@ -1808,9 +1798,6 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod document_link_landing_tests;
-
-#[cfg(test)]
 mod reader_scroll_key_tests;
 
 /// Explicit acceptance scope before state, threads or services are opened. A
@@ -1860,3 +1847,6 @@ pub use reader_outline::fixture as reader_outline_fixture;
 /// `tests/reader_batch.rs` (#3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
+/// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod document_link_landing_fixture;

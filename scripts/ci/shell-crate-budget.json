@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 173757,
+      "max_lines": 171656,
       "measured": {
-        "lines": 172757,
-        "commit": "Run the last five Logs viewer Reader tests from the reader_log harness (Refs #3241)",
-        "date": "2026-12-16",
-        "lowered_from": 174305,
-        "reason": "All 70 Logs viewer Reader-hosted GPUI tests run from tests/reader_log.rs: reader_log::fixture now opens Readers with both side panels closed, as the app's unit tests do (#321), and src/reader_log/tests.rs is gone. On 8932c4352 okilum-shell had 173,305 lines; this commit has 172,757 (-548), leaving 1,000 lines of headroom."
+        "lines": 170656,
+        "commit": "Move the document link landing Reader tests into an integration harness (Fixes #3972, Refs #3241)",
+        "date": "2026-12-17",
+        "lowered_from": 173757,
+        "reason": "The 33 tests of src/document_link_landing_tests.rs (3,981 lines) run from tests/document_link_landing.rs against the reader-test-support library through document_link_landing_fixture (about 500 lines); the test-only reader_manager_occlusion re-export goes with them. On 3eccb6dcb okilum-shell had 174,148 lines; this commit has 170,656 (-3,492), leaving 1,000 lines of headroom."
       },
       "raised": [
         {
