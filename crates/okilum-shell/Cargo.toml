@@ -165,6 +165,33 @@ name = "reader_project_create"
 path = "tests/reader_project_create.rs"
 required-features = ["reader-test-support"]
 
+# Pointer gesture, capture menu, Windows clipboard paste, Tree Quick Look, and
+# viewer dispatch Reader tests (#3988, epic #3241).
+[[test]]
+name = "reader_split"
+path = "tests/reader_split.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_capture"
+path = "tests/reader_capture.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "windows_note_clipboard_reader"
+path = "tests/windows_note_clipboard_reader.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_tree_preview"
+path = "tests/reader_tree_preview.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_viewer"
+path = "tests/reader_viewer.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

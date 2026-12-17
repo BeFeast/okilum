@@ -1,12 +1,22 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::{
+    px, size, Entity, EntityInputHandler as _, Modifiers, RenderImage, TestAppContext,
+    VisualTestContext,
+};
+use okilum_shell::reader_tree_preview_fixture::{
+    self as harness, Launch, Preview, QuickLookReader,
+};
+use okilum_shell_viewers::reader_files::checked_path;
 use okilum_shell_viewers::reader_quick_look::test_support::{
     decoder, image_notice, inject, permits, relative_path, selected_path, DecodeResult, Decoder,
 };
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 struct Fixture {
-    reader: Entity<Reader>,
+    reader: QuickLookReader,
     root: PathBuf,
     directory: tempfile::TempDir,
 }
@@ -28,14 +38,13 @@ fn png(path: &Path) {
         .unwrap();
 }
 
-fn opts(f: &Fixture, root: &Path) -> Opts {
-    Opts {
-        vault: Some(root.to_owned()),
-        note: Some("Start.md".into()),
-        session_directory: Some(f.directory.path().join("state")),
-        index_dir: Some(f.directory.path().join("index")),
-        panel_settings_override: Some(f.directory.path().join("panels.json")),
-        ..Default::default()
+fn opts(directory: &Path, root: &Path) -> Launch {
+    Launch {
+        vault: root.to_owned(),
+        note: "Start.md".into(),
+        session_directory: directory.join("state"),
+        index_dir: directory.join("index"),
+        panel_settings_override: directory.join("panels.json"),
     }
 }
 
@@ -50,52 +59,24 @@ fn mount(cx: &mut TestAppContext, broken: bool) -> (Fixture, &mut VisualTestCont
         png(&root.join("Alpha.png"));
     }
     png(&root.join("Beta.png"));
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        reader_fonts::install(cx);
-        reader_ui_state::install(&directory.path().join("state"), cx);
-    });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Start.md".into()),
-                    session_directory: Some(directory.path().join("state")),
-                    index_dir: Some(directory.path().join("index")),
-                    panel_settings_override: Some(directory.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    cx.update(|cx| harness::init(&directory.path().join("state"), cx));
+    let (reader, visual) = QuickLookReader::open(opts(directory.path(), &root), cx);
     visual.simulate_resize(size(px(1400.), px(900.)));
     draw(visual);
     let fixture = Fixture {
-        reader: reader.unwrap(),
+        reader,
         root: root.canonicalize().unwrap(),
         directory,
     };
-    fixture.reader.read_with(visual, |reader, _| {
-        assert!(reader.document_ready());
-        assert_eq!(reader.pane.current_rel, "Start.md");
+    visual.update(|_, cx| {
+        assert!(fixture.reader.document_ready(cx));
+        assert_eq!(fixture.reader.current_rel(cx), "Start.md");
     });
     (fixture, visual)
 }
 
 fn select(f: &Fixture, rel: &str, visual: &mut VisualTestContext) {
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.reveal_in_tree(rel, window, cx);
-        reader.tree.cursor = Some(rel.into());
-        reader.tree_focus.focus(window, cx);
-        cx.notify();
-    });
+    visual.update(|window, cx| f.reader.select_in_tree(rel, window, cx));
     draw(visual);
     let selector = match rel {
         "Alpha.png" => "tree-row-Alpha.png",
@@ -108,10 +89,10 @@ fn select(f: &Fixture, rel: &str, visual: &mut VisualTestContext) {
     );
 }
 
-fn preview(f: &Fixture, visual: &mut VisualTestContext) -> Entity<readonly::Preview> {
-    f.reader.read_with(visual, |reader, _| {
-        assert!(reader.tree_preview.is_open());
-        reader.tree_preview.preview.as_ref().unwrap().1.clone()
+fn preview(f: &Fixture, visual: &mut VisualTestContext) -> Entity<Preview> {
+    visual.update(|_, cx| {
+        assert!(f.reader.tree_preview_open(cx));
+        f.reader.tree_preview(cx).unwrap().1
     })
 }
 
@@ -119,22 +100,23 @@ fn preview(f: &Fixture, visual: &mut VisualTestContext) -> Entity<readonly::Prev
 fn quicklook38_tree_space_arrows_close_preserve_dirty_source_and_undo(cx: &mut TestAppContext) {
     let (f, visual) = mount(cx, false);
     let original = std::fs::read_to_string(f.root.join("Start.md")).unwrap();
-    let input = f.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx);
-        reader.pane.editing.as_ref().unwrap().input().clone()
+    let input = visual.update(|window, cx| {
+        f.reader.toggle_source(window, cx);
+        f.reader.editing_input(cx).unwrap()
     });
     draw(visual);
     input.update_in(visual, |input, window, cx| {
         input.replace_text_in_range(Some(0..0), "Draft Ω\n", window, cx);
     });
     draw(visual);
-    let (history, history_ix, content, stamp, range) = f.reader.read_with(visual, |reader, cx| {
-        assert!(reader.source_is_dirty(cx), "dirty draft positive control");
-        assert!(reader.pane.file_preview.is_none());
+    let (history, history_ix, content, stamp, range) = visual.update(|_, cx| {
+        assert!(f.reader.source_is_dirty(cx), "dirty draft positive control");
+        assert!(f.reader.file_preview_is_none(cx));
+        let (history, history_ix) = f.reader.navigation(cx);
         (
-            reader.pane.navigation.history.clone(),
-            reader.pane.navigation.history_ix,
-            reader.pane.content.clone(),
+            history,
+            history_ix,
+            f.reader.content_id(cx),
             input.read(cx).source_stamp(),
             input.read(cx).selected_range(),
         )
@@ -150,28 +132,27 @@ fn quicklook38_tree_space_arrows_close_preserve_dirty_source_and_undo(cx: &mut T
     for (key, expected) in [("down", "Beta.png"), ("up", "Alpha.png")] {
         visual.simulate_keystrokes(key);
         draw(visual);
-        f.reader.update_in(visual, |reader, window, cx| {
-            assert_eq!(reader.tree.cursor.as_deref(), Some(expected));
-            let (rel, preview) = reader.tree_preview.preview.as_ref().unwrap();
+        visual.update(|window, cx| {
+            assert_eq!(f.reader.tree_cursor(cx).as_deref(), Some(expected));
+            let (rel, preview) = f.reader.tree_preview(cx).unwrap();
             assert_eq!(rel, expected);
             assert_eq!(selected_path(preview.read(cx)), f.root.join(expected));
-            assert!(reader.tree_focus.is_focused(window));
+            assert!(f.reader.tree_focused(window, cx));
         });
     }
     for key in ["space", "escape"] {
         visual.simulate_keystrokes(key);
         draw(visual);
         assert!(visual.debug_bounds("tree-readonly-quick-look").is_none());
-        f.reader.update_in(visual, |reader, window, cx| {
-            assert!(!reader.tree_preview.is_open());
-            assert!(reader.tree_preview.preview.is_none());
-            assert!(reader.tree_focus.is_focused(window));
-            assert_eq!(reader.pane.current_rel, "Start.md");
-            assert_eq!(reader.pane.navigation.history, history);
-            assert_eq!(reader.pane.navigation.history_ix, history_ix);
-            assert_eq!(reader.pane.content, content);
-            assert!(reader.pane.file_preview.is_none());
-            assert_eq!(reader.pane.editing.as_ref().unwrap().input(), &input);
+        visual.update(|window, cx| {
+            assert!(!f.reader.tree_preview_open(cx));
+            assert!(f.reader.tree_preview(cx).is_none());
+            assert!(f.reader.tree_focused(window, cx));
+            assert_eq!(f.reader.current_rel(cx), "Start.md");
+            assert_eq!(f.reader.navigation(cx), (history.clone(), history_ix));
+            assert_eq!(f.reader.content_id(cx), content);
+            assert!(f.reader.file_preview_is_none(cx));
+            assert_eq!(f.reader.editing_input(cx).unwrap(), input);
             assert_eq!(
                 input.read(cx).value().as_ref(),
                 format!("Draft Ω\n{original}")
@@ -208,9 +189,7 @@ fn quicklook38_tree_space_arrows_close_preserve_dirty_source_and_undo(cx: &mut T
 fn quicklook38_actual_retry_click_uses_captured_path_without_navigation(cx: &mut TestAppContext) {
     let (f, visual) = mount(cx, true);
     let saved = std::fs::read(f.root.join("Start.md")).unwrap();
-    let history = f
-        .reader
-        .read_with(visual, |reader, _| reader.pane.navigation.history.clone());
+    let history = visual.update(|_, cx| f.reader.navigation(cx).0);
     let paths = Rc::new(RefCell::new(Vec::new()));
     let capture = paths.clone();
     let real = decoder();
@@ -218,7 +197,7 @@ fn quicklook38_actual_retry_click_uses_captured_path_without_navigation(cx: &mut
         capture.borrow_mut().push(path.clone());
         real(path, kind, ticket, cx)
     });
-    let path = reader_files::checked_path(&f.root, "Alpha.png").unwrap();
+    let path = checked_path(&f.root, "Alpha.png").unwrap();
     let _reset = inject(path.clone(), record);
     select(&f, "Alpha.png", visual);
     visual.simulate_keystrokes("space");
@@ -230,10 +209,7 @@ fn quicklook38_actual_retry_click_uses_captured_path_without_navigation(cx: &mut
     png(&path);
     // A changed Tree cursor is not a new preview selection. Retry must use
     // its captured selection, rather than read this unrelated cursor.
-    f.reader.update_in(visual, |reader, _, cx| {
-        reader.tree.cursor = Some("Beta.png".into());
-        cx.notify();
-    });
+    visual.update(|_, cx| f.reader.set_tree_cursor("Beta.png", cx));
     visual.simulate_click(retry.center(), Modifiers::default());
     draw(visual);
     assert_eq!(&*paths.borrow(), &[path.clone(), path]);
@@ -246,10 +222,10 @@ fn quicklook38_actual_retry_click_uses_captured_path_without_navigation(cx: &mut
         assert_eq!(relative_path(preview), "Alpha.png");
         assert!(image_notice(preview).is_some());
     });
-    f.reader.read_with(visual, |reader, _| {
-        assert_eq!(reader.pane.current_rel, "Start.md");
-        assert_eq!(reader.pane.navigation.history, history);
-        assert!(reader.pane.file_preview.is_none());
+    visual.update(|_, cx| {
+        assert_eq!(f.reader.current_rel(cx), "Start.md");
+        assert_eq!(f.reader.navigation(cx).0, history);
+        assert!(f.reader.file_preview_is_none(cx));
     });
     assert_eq!(std::fs::read(f.root.join("Start.md")).unwrap(), saved);
 }
@@ -291,7 +267,7 @@ fn quicklook38_held_decode_close_and_accepted_root_rebind_refuse_stale_reply(
 ) {
     let (f, visual) = mount(cx, false);
     let (decoder, requests) = held();
-    let path = reader_files::checked_path(&f.root, "Alpha.png").unwrap();
+    let path = checked_path(&f.root, "Alpha.png").unwrap();
     let _reset = inject(path.clone(), decoder.clone());
     select(&f, "Alpha.png", visual);
     visual.simulate_keystrokes("space");
@@ -323,22 +299,23 @@ fn quicklook38_held_decode_close_and_accepted_root_rebind_refuse_stale_reply(
     std::fs::write(next_root.join("Start.md"), "# New root\n").unwrap();
     png(&next_root.join("Alpha.png"));
     let next_root = next_root.canonicalize().unwrap();
-    f.reader.update_in(visual, |reader, window, cx| {
-        reader.start_loading(opts(&f, &next_root), window, cx);
+    visual.update(|window, cx| {
+        f.reader
+            .start_loading(opts(f.directory.path(), &next_root), window, cx)
     });
     draw(visual);
-    f.reader.read_with(visual, |reader, _| {
+    visual.update(|_, cx| {
         assert!(
-            reader.document_ready(),
+            f.reader.document_ready(cx),
             "accepted new-root publication positive control"
         );
-        assert_eq!(reader.vault_root, next_root);
-        assert!(!reader.tree_preview.is_open());
-        assert!(reader.tree_preview.preview.is_none());
+        assert_eq!(f.reader.vault_root(cx), next_root);
+        assert!(!f.reader.tree_preview_open(cx));
+        assert!(f.reader.tree_preview(cx).is_none());
     });
     assert!(rebound.upgrade().is_none());
     assert!(!permits(&requests.borrow()[1].ticket));
-    let next_path = reader_files::checked_path(&next_root, "Alpha.png").unwrap();
+    let next_path = checked_path(&next_root, "Alpha.png").unwrap();
     let _reset = inject(next_path.clone(), decoder);
     select(&f, "Alpha.png", visual);
     visual.simulate_keystrokes("space");

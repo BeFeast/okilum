@@ -1,70 +1,17 @@
 //! Mounted production menu item and existing composer, never a synthetic callback.
-use super::*;
 use ::core::prelude::v1::test;
-use futures::channel::oneshot;
-use gpui::{TestAppContext, VisualTestContext};
-use gpui_component::menu::DropdownMenu as _;
+use gpui::{px, size, Entity, Modifiers, TestAppContext, VisualTestContext};
+use gpui_component::WindowExt as _;
+use okilum_core::capture;
+use okilum_shell::reader_capture_fixture::{
+    self as harness, composer, hold, CaptureMenuHost, CaptureReader,
+};
+use okilum_shell_platform::reader_capture::composer::CaptureComposer;
+use std::path::PathBuf;
 
-struct Hold {
-    root: PathBuf,
-    reached: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-    finished: oneshot::Sender<()>,
-}
-thread_local! { static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) }; }
-
-thread_local! { static PREPARATION: RefCell<Option<(PathBuf, Option<String>)>> = const { RefCell::new(None) }; }
-
-pub(super) async fn pause_prepared(
-    root: &Path,
-    error: Option<String>,
-) -> Option<oneshot::Sender<()>> {
-    PREPARATION.with(|slot| *slot.borrow_mut() = Some((root.to_owned(), error)));
-    let hold = HOLD.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|hold| hold.root == root) {
-            slot.take()
-        } else {
-            None
-        }
-    });
-    let hold = hold?;
-    let _ = hold.reached.send(());
-    hold.release
-        .await
-        .expect("fixture releases actual completed preparation");
-    Some(hold.finished)
-}
-
-// A small menu host mounts the production PopupMenuItem unmodified. The shared
-// Reader menu route is the separately cleared two-line integration, not a test hook.
-struct MenuHost {
-    reader: Option<Entity<Reader>>,
-    root: PathBuf,
-}
-impl Render for MenuHost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let mut surface = v_flex().size_full();
-        if let Some(reader) = &self.reader {
-            let weak = reader.downgrade();
-            let root = self.root.clone();
-            surface = surface
-                .child(
-                    Button::new("capture-test-menu")
-                        .label("Capture menu")
-                        .debug_selector(|| "capture-test-menu".into())
-                        .dropdown_menu(move |menu, _, cx| {
-                            menu.item(menu_item(weak.clone(), root.clone(), cx))
-                        }),
-                )
-                .child(reader.clone());
-        }
-        surface
-    }
-}
 struct Fixture {
-    reader: Entity<Reader>,
-    host: Entity<MenuHost>,
+    reader: CaptureReader,
+    host: CaptureMenuHost,
     root: PathBuf,
     session: PathBuf,
     original: Vec<u8>,
@@ -83,34 +30,15 @@ fn fixture(cx: &mut TestAppContext) -> (Fixture, &mut VisualTestContext) {
     }
     let original = b"# Untouched\r\nUnicode: \xce\xbb\r\n".to_vec();
     std::fs::write(root.join("start.md"), &original).unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
-    let mut entities = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("start.md".into()),
-                    session_directory: Some(session.clone()),
-                    index_dir: Some(directory.path().join("index")),
-                    panel_settings_override: Some(directory.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        let host = cx.new(|_| MenuHost {
-            reader: Some(reader.clone()),
-            root: root.clone(),
-        });
-        entities = Some((reader, host.clone()));
-        Root::new(host, window, cx)
-    });
-    let (reader, host) = entities.unwrap();
+    cx.update(harness::init);
+    let (reader, host, visual) = CaptureReader::open(
+        root.clone(),
+        "start.md",
+        session.clone(),
+        directory.path().join("index"),
+        directory.path().join("panels.json"),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(1000.)));
     visual.run_until_parked();
     (
@@ -141,16 +69,6 @@ fn choose(visual: &mut VisualTestContext) {
     visual.simulate_keystrokes("down enter");
     visual.run_until_parked();
 }
-fn composer(root: &Path) -> Option<Entity<CaptureComposer>> {
-    ENTRIES.with(|entries| {
-        entries
-            .borrow()
-            .iter()
-            .find(|((_, path), _)| path == root)
-            .and_then(|(_, slot)| slot.composer.as_ref())
-            .and_then(WeakEntity::upgrade)
-    })
-}
 fn click(visual: &mut VisualTestContext, selector: &'static str) {
     let bounds = visual
         .debug_bounds(selector)
@@ -166,31 +84,8 @@ fn unchanged(f: &Fixture) {
         "opening/checkpointing never publishes notes"
     );
 }
-fn hold(
-    root: &Path,
-) -> (
-    oneshot::Receiver<()>,
-    oneshot::Sender<()>,
-    oneshot::Receiver<()>,
-) {
-    let (reached, waiting) = oneshot::channel();
-    let (release, held) = oneshot::channel();
-    let (finished, completed) = oneshot::channel();
-    HOLD.with(|slot| {
-        assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(Hold {
-            root: root.to_owned(),
-            reached,
-            release: held,
-            finished,
-        });
-    });
-    (waiting, release, completed)
-}
 async fn open(f: &Fixture, visual: &mut VisualTestContext) -> Entity<CaptureComposer> {
-    visual
-        .condition(&f.reader, |reader, _| binding(reader).ready)
-        .await;
+    f.reader.ready(visual).await;
     let (reached, release, finished) = hold(&f.root);
     menu(visual);
     choose(visual);
@@ -202,7 +97,7 @@ async fn open(f: &Fixture, visual: &mut VisualTestContext) -> Entity<CaptureComp
     release.send(()).unwrap();
     finished.await.unwrap();
     let view = composer(&f.root).unwrap_or_else(|| {
-        let preparation = PREPARATION.with(|slot| slot.borrow().clone());
+        let preparation = harness::preparation();
         panic!("current owner did not publish composer; actual preparation={preparation:?}");
     });
     visual.condition(&view, |view, _| !view.loading).await;
@@ -242,28 +137,23 @@ async fn capture_ready_menu_close_reopen_keeps_durable_draft(cx: &mut TestAppCon
 
 async fn stale(cx: &mut TestAppContext, kind: &str) {
     let (f, visual) = fixture(cx);
-    visual
-        .condition(&f.reader, |reader, _| binding(reader).ready)
-        .await;
+    f.reader.ready(visual).await;
     let (reached, release, finished) = hold(&f.root);
     menu(visual);
     choose(visual);
     reached.await.unwrap();
     assert!(composer(&f.root).is_none());
     match kind {
-        "root" => f.reader.update(visual, |reader, cx| {
-            reader.vault_root = f.root.with_file_name("other-vault");
-            cx.notify();
+        "root" => visual.update(|_, cx| {
+            f.reader
+                .set_vault_root(f.root.with_file_name("other-vault"), cx)
         }),
-        "session" => f.reader.update(visual, |reader, cx| {
-            reader.session_directory = Some(f.session.with_file_name("other-state"));
-            cx.notify();
+        "session" => visual.update(|_, cx| {
+            f.reader
+                .set_session_directory(f.session.with_file_name("other-state"), cx)
         }),
         "reader" => {
-            f.host.update(visual, |host, cx| {
-                host.reader = None;
-                cx.notify();
-            });
+            visual.update(|_, cx| f.host.detach_reader(cx));
             // Root/session cases exercise a still-live captured Reader. This
             // case additionally destroys the actual asking entity below.
         }
@@ -304,17 +194,15 @@ async fn capture_ready_reader_release_after_preparation_refuses(cx: &mut TestApp
 #[gpui::test]
 async fn capture_ready_stale_open_menu_refuses_before_namespace(cx: &mut TestAppContext) {
     let (f, visual) = fixture(cx);
-    visual
-        .condition(&f.reader, |reader, _| binding(reader).ready)
-        .await;
+    f.reader.ready(visual).await;
     menu(visual);
     assert!(
         !f.session.join("capture-records-v1").exists(),
         "menu construction performs no storage preparation"
     );
-    f.reader.update(visual, |reader, cx| {
-        reader.session_directory = Some(f.session.with_file_name("replacement-state"));
-        cx.notify();
+    visual.update(|_, cx| {
+        f.reader
+            .set_session_directory(f.session.with_file_name("replacement-state"), cx)
     });
     choose(visual);
     assert!(composer(&f.root).is_none());

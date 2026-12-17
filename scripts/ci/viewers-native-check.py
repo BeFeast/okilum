@@ -29,9 +29,11 @@ GROUPS = {
         "windows_media_foundation_decodes_poster_and_seeks",
         "windows_video_crop_keeps_the_padded_stride_and_row_order",
     ]),
-    "reader": ("okilum-shell", None, "reader_viewer_tests", [
+    # Integration target against the reader-test-support library (#3988).
+    "reader": ("okilum-shell", "reader_viewer", "reader_viewer_tests::", [
         "local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_writes",
         "cold_start_canvas_opens_its_exact_note_before_another_document",
+        "audio_file_preview_space_is_not_intercepted_by_quick_look",
     ]),
     "canvas": ("okilum-core", "--lib", "canvas::tests", [
         "json_canvas_sample_preserves_card_types_edges_and_negative_geometry",
@@ -72,11 +74,17 @@ GROUPS = {
 }
 
 
+# okilum-shell integration targets that need the fixture library (#3241).
+READER_TEST_SUPPORT_TARGETS = {"reader_viewer"}
+
+
 def build_command(package, target, prefix):
     command = ["cargo", "test", "--locked", "-p", package]
     if target == "--lib":
         command.append(target)
     elif target:
+        if package == "okilum-shell" and target in READER_TEST_SUPPORT_TARGETS:
+            command += ["--features", "reader-test-support"]
         command += ["--test", target]
     if prefix:
         command.append(prefix)

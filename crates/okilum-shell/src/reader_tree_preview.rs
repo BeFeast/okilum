@@ -6,13 +6,15 @@ use okilum_shell_viewers::reader_quick_look as readonly;
 #[cfg(test)]
 type NativePresenter = Rc<dyn Fn(&Path) -> anyhow::Result<bool>>;
 
+// The native macOS panel is off in tests and in the `reader-test-support`
+// library, which keep the in-app preview the Quick Look tests assert (#3988).
 #[derive(Default)]
 pub(super) struct Session {
     active: bool,
     preview: Option<(String, Entity<readonly::Preview>)>,
     #[cfg(test)]
     native_presenter: Option<NativePresenter>,
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
     panel: Option<native::Panel>,
 }
 impl Session {
@@ -26,7 +28,7 @@ impl Session {
         if let Some(present) = &self.native_presenter {
             return present(path);
         }
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
         {
             if self.panel.is_none() {
                 self.panel = Some(native::Panel::new()?);
@@ -34,23 +36,23 @@ impl Session {
             self.panel.as_ref().unwrap().show(path)?;
             Ok(true)
         }
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(target_os = "macos"), test, feature = "reader-test-support"))]
         {
             let _ = path;
             Ok(false)
         }
     }
     pub(super) fn is_open(&self) -> bool {
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
         return self.active
             && (self.preview.is_some() || self.panel.as_ref().is_some_and(native::Panel::is_open));
-        #[cfg(any(not(target_os = "macos"), test))]
+        #[cfg(any(not(target_os = "macos"), test, feature = "reader-test-support"))]
         self.active
     }
     pub(super) fn close(&mut self) {
         self.active = false;
         self.preview = None;
-        #[cfg(all(target_os = "macos", not(test)))]
+        #[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
         {
             self.panel = None;
         }
@@ -114,7 +116,10 @@ impl Reader {
                     diagnostic_error!(
                         "System Quick Look unavailable; using reader preview: {error:#}"
                     );
-                    #[cfg(all(target_os = "macos", not(test)))]
+                    #[cfg(all(
+                        target_os = "macos",
+                        not(any(test, feature = "reader-test-support"))
+                    ))]
                     {
                         self.tree_preview.panel = None;
                     }
@@ -142,7 +147,7 @@ impl Reader {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(target_os = "macos", not(any(test, feature = "reader-test-support"))))]
 mod native {
     use super::*;
     use std::{
@@ -187,8 +192,8 @@ mod native {
 #[path = "reader_tree_preview/keyboard_tests.rs"]
 mod keyboard_tests;
 
-#[cfg(test)]
-mod quick_look_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 #[cfg(test)]
 mod tests {

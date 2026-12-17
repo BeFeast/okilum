@@ -255,6 +255,13 @@ impl ProjectReader {
             .read_with(visual, |view, _| view.pane.content.entity_id())
     }
 
+    /// Toggles the right (Backlinks) side panel as the Reader's command does.
+    pub fn toggle_backlinks(&self, visual: &mut VisualTestContext) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.toggle_panel(reader_layout::Panel::Backlinks, window, cx)
+        });
+    }
+
     pub fn toggle_project(&self, visual: &mut VisualTestContext) {
         self.entity
             .update_in(visual, |r, window, cx| r.toggle_project(window, cx));
@@ -271,7 +278,6 @@ impl ProjectReader {
 
     /// Mounts a synthetic `ProjectView` in the right panel at `width` px with
     /// Notes closed and Backlinks open.
-    #[cfg(not(target_os = "macos"))]
     pub fn mount_backlinks_project(
         &self,
         vault: &Path,
@@ -291,7 +297,6 @@ impl ProjectReader {
         });
     }
 
-    #[cfg(not(target_os = "macos"))]
     pub fn set_backlinks_width(&self, width: f32, visual: &mut VisualTestContext) {
         self.entity.update(visual, |reader, cx| {
             reader.panel_widths.backlinks = width;

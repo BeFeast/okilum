@@ -1,13 +1,22 @@
 //! Actual Reader visibility and native Details paint, using synthetic state only.
-use super::*;
-use crate::reader_diagnostics;
 use ::core::prelude::v1::test;
+use gpui::{
+    point, px, size, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext,
+};
+use okilum_shell::project_fixture::{self as app, ProjectReader};
+use okilum_shell::reader_file_viewer_fixture::CachedPanels;
+use okilum_shell_platform::diagnostic_trace as reader_diagnostics;
+use okilum_shell_project::project::{fixture, ttfm, ProjectView};
 use okilum_t3::ServerIdentity;
 use serde_json::{json, Value};
-use std::{path::Path, time::Instant};
+use std::sync::Arc;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 struct Fixture {
-    reader: Entity<Reader>,
+    reader: ProjectReader,
     view: Entity<ProjectView>,
     gateway: Arc<fixture::Fake>,
     trace: reader_diagnostics::Trace,
@@ -23,35 +32,23 @@ fn mounted(cx: &mut TestAppContext, messages: u64) -> (Fixture, &mut VisualTestC
     std::fs::write(vault.join("start.md"), "# Synthetic Manager fixture\n").unwrap();
     let trace = reader_diagnostics::Trace::new(Some(files.path().join("diagnostics")), None);
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_features::enable_test_modules(cx);
+        app::test_init(cx);
+        app::enable_test_modules(cx);
         cx.set_global(reader_diagnostics::LaunchTrace(trace.clone()));
     });
-    let (root, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("start.md".into()),
-                    index_dir: Some(files.path().join("index")),
-                    session_directory: Some(files.path().join("state")),
-                    panel_settings_override: Some(files.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        Root::new(reader, window, cx)
-    });
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "start.md",
+        files.path().join("index"),
+        files.path().join("state"),
+        Some(files.path().join("panels.json")),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(800.)));
     visual.run_until_parked();
-    let reader = root.read_with(visual, |root, _| {
-        root.view().clone().downcast::<Reader>().unwrap()
-    });
     let gateway = Arc::new(fixture::Fake::default());
-    let view = reader.update_in(visual, |reader, window, cx| {
-        let view = cx.new(|cx| {
+    let view = visual.update(|window, cx| {
+        cx.new(|cx| {
             let mut view = fixture::view(files.path().join("drafts"), gateway.clone(), window, cx);
             view.area = Some(vault.clone());
             let env = view.environment.as_ref().unwrap();
@@ -78,16 +75,9 @@ fn mounted(cx: &mut TestAppContext, messages: u64) -> (Fixture, &mut VisualTestC
             view.feed.update(cx, |feed, cx| feed.apply(items.iter(), None, cx));
             view.ttfm_open(Instant::now(), cx);
             view
-        });
-        reader.project_navigation.active = Some(okilum_t3::projects::Project::read(&vault).unwrap());
-        reader.project = Some(view.clone());
-        reader.project_open = true;
-        reader.panels.close(reader_layout::Panel::Notes);
-        reader.panels.open(reader_layout::Panel::Backlinks);
-        reader.panel_widths.backlinks = 380.;
-        cx.notify();
-        view
+        })
     });
+    reader.mount_backlinks_project(&vault, view.clone(), 380., visual);
     visual.run_until_parked();
     (
         Fixture {
@@ -131,15 +121,13 @@ fn draw(visual: &mut VisualTestContext) {
 }
 
 fn toggle(fixture: &Fixture, visual: &mut VisualTestContext) {
-    fixture.reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
-    });
+    fixture.reader.toggle_backlinks(visual);
     visual.run_until_parked();
 }
 
 #[gpui::test]
 fn manager_2693_reader_toggle_rearms_retained_cached_paint_once(cx: &mut TestAppContext) {
-    let _cache = reader_side_panel::tests::CachedPanels::on();
+    let _cache = CachedPanels::on();
     let (fixture, visual) = mounted(cx, 2);
     barrier(&fixture);
     assert_eq!(
@@ -184,14 +172,12 @@ fn manager_2693_reader_toggle_rearms_retained_cached_paint_once(cx: &mut TestApp
     fixture.view.read_with(visual, |view, _| {
         assert!(Arc::ptr_eq(&client, &view.native.connection().unwrap().0));
     });
-    fixture.reader.update_in(visual, |reader, window, cx| {
-        reader.close_project(window, cx)
-    });
+    fixture.reader.close_project(visual);
 }
 
 #[gpui::test]
 fn manager_2693_reader_close_before_paint_and_empty_feed_never_succeed(cx: &mut TestAppContext) {
-    let _cache = reader_side_panel::tests::CachedPanels::on();
+    let _cache = CachedPanels::on();
     let (fixture, visual) = mounted(cx, 2);
     barrier(&fixture);
     let initial = events(fixture.files.path(), "manager_ttfm").len();
@@ -214,9 +200,7 @@ fn manager_2693_reader_close_before_paint_and_empty_feed_never_succeed(cx: &mut 
     }
     barrier(&fixture);
     assert_eq!(events(fixture.files.path(), "manager_ttfm").len(), initial);
-    fixture.reader.update_in(visual, |reader, window, cx| {
-        reader.close_project(window, cx)
-    });
+    fixture.reader.close_project(visual);
 }
 
 #[gpui::test]
@@ -233,10 +217,7 @@ fn manager_2694_expanded_details_clip_before_history_at_narrow_short_sizes(
         .read_with(visual, |view, _| view.native.connection().unwrap().0);
     for (width, height) in [(320., 440.), (380., 600.), (560., 700.)] {
         visual.simulate_resize(size(px(1400.), px(height)));
-        fixture.reader.update(visual, |reader, cx| {
-            reader.panel_widths.backlinks = width;
-            cx.notify();
-        });
+        fixture.reader.set_backlinks_width(width, visual);
         fixture.view.update(visual, |view, cx| {
             view.model_error = Some(
                 "Synthetic long diagnostic text that wraps without changing the connection. "
@@ -324,7 +305,5 @@ fn manager_2694_expanded_details_clip_before_history_at_narrow_short_sizes(
         });
         assert!(fixture.gateway.sends.lock().unwrap().is_empty());
     }
-    fixture.reader.update_in(visual, |reader, window, cx| {
-        reader.close_project(window, cx)
-    });
+    fixture.reader.close_project(visual);
 }

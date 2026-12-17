@@ -38,6 +38,16 @@ pub fn open_with_record() -> Option<(WeakEntity<PopupMenu>, Vec<SharedString>)> 
     OPEN_WITH_ITEMS.with(|record| record.borrow().clone())
 }
 
+/// The Reader text zoom (`tests/reader_viewer.rs`, #3988).
+pub fn text_zoom(cx: &App) -> f32 {
+    crate::reader_ui_state::text_zoom(cx)
+}
+
+/// Sets the Reader text zoom (`tests/reader_viewer.rs`, #3988).
+pub fn set_text_zoom(zoom: f32, cx: &mut App) {
+    crate::reader_ui_state::set_text_zoom(zoom, cx);
+}
+
 /// Forgets the recorded «Open with» popup.
 pub fn clear_open_with_record() {
     OPEN_WITH_ITEMS.with(|record| record.borrow_mut().take());
@@ -238,6 +248,19 @@ macro_rules! read_accessors {
             }
             pub fn archive(&self) -> Option<Entity<reader_archive::ArchivePreview>> {
                 self.reader.pane.file_preview.as_ref()?.archive.clone()
+            }
+            pub fn audio(&self) -> Option<Entity<reader_audio::AudioView>> {
+                self.reader.pane.file_preview.as_ref()?.audio.clone()
+            }
+            pub fn canvas(&self) -> Option<Entity<reader_canvas::CanvasView>> {
+                self.reader.pane.file_preview.as_ref()?.canvas.clone()
+            }
+            /// Whether the published inventory lists note `rel`.
+            pub fn has_note(&self, rel: &str) -> bool {
+                self.reader.vault.notes.iter().any(|note| note.path == rel)
+            }
+            pub fn focus_handle(&self) -> FocusHandle {
+                self.reader.focus_handle.clone()
             }
             /// The Source editor, when one is open.
             pub fn editing_input(&self) -> Option<Entity<EditorState>> {

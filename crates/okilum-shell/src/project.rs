@@ -10,9 +10,6 @@ pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
 pub(crate) mod performance;
 
-#[cfg(all(test, native_manager))]
-mod panel_tests;
-
 #[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn bind_reader_resources(
     view: &mut ProjectView,

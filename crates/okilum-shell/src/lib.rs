@@ -144,8 +144,6 @@ mod reader_sidebar_view;
 mod reader_viewer_chrome;
 #[cfg(feature = "data-view-native-harness")]
 mod reader_viewer_native;
-#[cfg(test)]
-mod reader_viewer_tests;
 mod reader_window_state;
 mod reader_window_view;
 // One module for Linux and macOS: an `include!` wrapper made every name in
@@ -159,8 +157,6 @@ mod reader_settings_sync;
 mod reader_settings_vaults;
 mod reader_shortcuts;
 mod reader_side_panel;
-#[cfg(test)]
-mod reader_split;
 mod reader_stignore;
 #[cfg(target_os = "linux")]
 mod reader_sync_conflicts;
@@ -238,8 +234,6 @@ mod vendor_document_newlines;
 #[path = "../../../vendor/gpui-component/crates/base/src/text_boundary.rs"]
 mod vendor_text_boundary;
 mod window_state;
-#[cfg(test)]
-mod windows_note_clipboard_reader_tests;
 #[cfg(all(unix, feature = "brain"))]
 mod workspace;
 
@@ -1853,6 +1847,9 @@ pub mod document_link_landing_fixture;
 /// Fixture entry points of `tests/project.rs` (#3981, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
+/// Fixture entry points of `tests/reader_capture.rs` (#3988, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_capture::fixture as reader_capture_fixture;
 /// Fixture entry points of `tests/reader_deleted_note.rs` (#3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_deleted_note::fixture as reader_deleted_note_fixture;
@@ -1888,14 +1885,25 @@ pub use reader_reminder::fixture as reader_reminder_fixture;
 /// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_split.rs` (#3988, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_split_fixture;
 /// Fixture entry points of `tests/reader_tasks.rs` (#3983, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_tasks::fixture as reader_tasks_fixture;
 /// Fixture entry points of `tests/reader_title_nav.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_title_nav::fixture as reader_title_nav_fixture;
+/// Fixture entry points of `tests/reader_tree_preview.rs` (#3988, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_tree_preview::fixture as reader_tree_preview_fixture;
 /// Fixture entry points of `tests/reader_viewer_chrome.rs`,
-/// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs` and
-/// `tests/reader_find_field.rs` (#3983, epic #3241).
+/// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs`,
+/// `tests/reader_find_field.rs` (#3983) and `tests/reader_viewer.rs` (#3988,
+/// epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
+/// Fixture entry points of `tests/windows_note_clipboard_reader.rs` (#3988,
+/// epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod windows_note_clipboard_reader_fixture;

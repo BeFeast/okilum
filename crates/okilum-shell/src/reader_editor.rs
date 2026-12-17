@@ -252,7 +252,7 @@ pub(super) struct Editing {
     current_input: Entity<EditorState>,
     /// Snapshot for the editor's context menu, which cannot read the editor.
     menu_facts: reader_reminder::MenuFacts,
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     paste_outbox: crate::note_paste::PasteOutbox,
     /// A Markdown note, not a code or text file: lists continue (#1635).
     markdown: bool,
@@ -617,7 +617,7 @@ impl Editing {
             saved_at,
             current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
             list_revert,
@@ -660,7 +660,7 @@ impl Editing {
             saved_at,
             current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox,
             markdown,
             list_revert,
@@ -714,7 +714,7 @@ impl Reader {
         self.pane.editing.as_ref()?.file_chrome.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn source_paste_outbox(&self) -> crate::note_paste::PasteOutbox {
         self.pane.editing.as_ref().unwrap().paste_outbox.clone()
     }
@@ -1596,7 +1596,7 @@ impl Reader {
         );
         // #1602: every paste outcome reaches the log (sizes and kinds only,
         // never clipboard text); one that inserts nothing also says why.
-        #[cfg(test)]
+        #[cfg(all(feature = "reader-test-support", not(test)))]
         let test_paste_outbox = paste_outbox.clone();
         let pasted = cx.subscribe_in(
             &input,
@@ -1754,7 +1754,7 @@ impl Reader {
             saved_at: None,
             current_input,
             menu_facts,
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             paste_outbox: test_paste_outbox,
             markdown: !plain_file,
             list_revert: None,

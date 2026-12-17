@@ -1,39 +1,32 @@
 //! Real event regressions for a MouseUp consumed by a compositor resize grab.
-use super::*;
 use ::core::prelude::v1::test;
 use gpui::InputEvent as _;
+use gpui::{
+    div, point, px, size, AppContext as _, Context, Entity, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Render,
+    Styled as _, TestAppContext, VisualTestContext, Window,
+};
 use gpui_component::input::{Editor, EditorState};
+use gpui_component::Root;
+use okilum_shell::reader_split_fixture::{self as harness, GestureReader};
+use okilum_shell_kit::reader_layout::DEFAULT_PANEL_WIDTH;
 
-fn with_reader(
-    cx: &mut TestAppContext,
-    check: impl FnOnce(Entity<Reader>, &mut VisualTestContext),
-) {
+fn with_reader(cx: &mut TestAppContext, check: impl FnOnce(GestureReader, &mut VisualTestContext)) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
     std::fs::create_dir(&vault).unwrap();
     std::fs::write(vault.join("start.md"), "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima.\n\nSecond paragraph with more words.\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("start.md".into()),
-                    session_directory: Some(temp.path().join("state")),
-                    index_dir: Some(temp.path().join("index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = GestureReader::open(
+        vault.clone(),
+        "start.md",
+        temp.path().join("state"),
+        temp.path().join("index"),
+        cx,
+    );
     visual.simulate_resize(size(px(1200.), px(700.)));
     visual.update(|window, _| window.activate_window());
     visual.run_until_parked();
@@ -43,17 +36,18 @@ fn with_reader(
             "lifecycle positive control: active window"
         )
     });
-    check(reader.unwrap(), visual);
+    check(reader, visual);
 }
 fn reader_press_and_drag(
-    reader: &Entity<Reader>,
+    reader: &GestureReader,
     visual: &mut VisualTestContext,
 ) -> (Point<Pixels>, String) {
     // Press on the first painted glyph, not at the first block's origin: the
     // document's opening space is part of that block (vendor 0097), so a fixed
     // offset from its origin lands above the text and selects nothing (#1695).
-    let start = reader.read_with(visual, |reader, cx| {
-        let content = reader.pane.content.read(cx);
+    let start = visual.update(|_, cx| {
+        let content = reader.content(cx);
+        let content = content.read(cx);
         let (segment, _, _) = content
             .rendered_source_at(None)
             .expect("first paragraph has painted geometry");
@@ -73,8 +67,9 @@ fn reader_press_and_drag(
         Modifiers::default(),
     );
     visual.run_until_parked();
-    let selection = reader.read_with(visual, |reader, cx| {
-        let content = reader.pane.content.read(cx);
+    let selection = visual.update(|_, cx| {
+        let content = reader.content(cx);
+        let content = content.read(cx);
         assert!(
             content.is_selecting(),
             "positive control: actual drag began"
@@ -100,8 +95,9 @@ fn lost_mouse_up_plain_motion_cannot_extend_read_selection(cx: &mut TestAppConte
         // Deliberately omit MouseUp, as when the WM/compositor grabs the pointer.
         visual.simulate_mouse_move(start + point(px(180.), px(0.)), None, Modifiers::default());
         visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            let content = reader.pane.content.read(cx);
+        visual.update(|_, cx| {
+            let content = reader.content(cx);
+            let content = content.read(cx);
             assert_eq!(
                 content.selected_text(),
                 selected,
@@ -116,9 +112,7 @@ fn lost_mouse_up_plain_motion_cannot_extend_read_selection(cx: &mut TestAppConte
             Modifiers::default(),
         );
         visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            assert_eq!(reader.pane.content.read(cx).selected_text(), selected)
-        });
+        visual.update(|_, cx| assert_eq!(reader.content(cx).read(cx).selected_text(), selected));
     });
 }
 
@@ -137,8 +131,9 @@ fn native_resize_focus_loss_and_pointer_leave_end_read_gestures(cx: &mut TestApp
                 }),
             }
             visual.run_until_parked();
-            reader.read_with(visual, |reader, cx| {
-                let content = reader.pane.content.read(cx);
+            visual.update(|_, cx| {
+                let content = reader.content(cx);
+                let content = content.read(cx);
                 assert!(!content.is_selecting(), "signal {signal} must end drag");
                 assert_eq!(
                     content.selected_text(),
@@ -153,11 +148,7 @@ fn native_resize_focus_loss_and_pointer_leave_end_read_gestures(cx: &mut TestApp
 #[gpui::test]
 fn cancellation_reflow_before_observer_delivery_keeps_selected_text(cx: &mut TestAppContext) {
     with_reader(cx, |reader, visual| {
-        reader.update_in(visual, |reader, window, cx| {
-            if !reader.panels.notes {
-                reader.toggle_panel(reader_layout::Panel::Notes, window, cx);
-            }
-        });
+        visual.update(|window, cx| reader.show_notes_panel(window, cx));
         visual.run_until_parked();
         let (_, selected) = reader_press_and_drag(&reader, visual);
         visual.update(|window, cx| {
@@ -166,25 +157,23 @@ fn cancellation_reflow_before_observer_delivery_keeps_selected_text(cx: &mut Tes
             // SelectionChanged observers can update TextView's mirror flag.
             gpui_base::TextSelection::end(window, cx);
             assert!(
-                reader.read(cx).pane.content.read(cx).is_selecting(),
+                reader.content(cx).read(cx).is_selecting(),
                 "positive control: the observer has not run yet"
             );
-            reader.update(cx, |reader, cx| {
-                let width = reader.panel_widths.notes;
-                reader.set_panel_width(reader_layout::Panel::Notes, width + 160.);
-                cx.notify();
-            });
+            let width = reader.notes_width(cx);
+            reader.set_notes_width(width + 160., cx);
             window.refresh();
             window.draw(cx).clear(cx);
             assert_eq!(
-                reader.read(cx).pane.content.read(cx).selected_text(),
+                reader.content(cx).read(cx).selected_text(),
                 selected,
                 "cancellation keeps the exact range even before observer delivery"
             );
         });
         visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            let content = reader.pane.content.read(cx);
+        visual.update(|_, cx| {
+            let content = reader.content(cx);
+            let content = content.read(cx);
             assert!(!content.is_selecting());
             assert_eq!(content.selected_text(), selected);
         });
@@ -234,8 +223,9 @@ fn cancellation_before_the_next_paint_keeps_the_last_drag_range(cx: &mut TestApp
             );
         });
         visual.run_until_parked();
-        reader.read_with(visual, |reader, cx| {
-            let content = reader.pane.content.read(cx);
+        visual.update(|_, cx| {
+            let content = reader.content(cx);
+            let content = content.read(cx);
             assert!(!content.is_selecting());
             assert_eq!(
                 content.selected_text(),
@@ -259,7 +249,7 @@ impl Render for EditorSurface {
 
 #[gpui::test]
 fn lost_mouse_up_and_lifecycle_cancel_the_editor_gesture(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(harness::test_init);
     for signal in 0..4 {
         let mut input = None;
         let (_, visual) = cx.add_window_view(|window, cx| {
@@ -331,17 +321,17 @@ fn lost_mouse_up_and_lifecycle_cancel_the_editor_gesture(cx: &mut TestAppContext
 #[gpui::test]
 fn sidebar_resize_lost_mouse_up_does_not_keep_a_toolkit_drag(cx: &mut TestAppContext) {
     with_reader(cx, |reader, visual| {
-        reader.update_in(visual, |reader, window, cx| {
-            if !reader.panels.notes {
-                reader.toggle_panel(reader_layout::Panel::Notes, window, cx);
-            }
-        });
+        visual.update(|window, cx| reader.show_notes_panel(window, cx));
         visual.run_until_parked();
-        let handle = reader.read_with(visual, |reader, _| {
-            assert!(reader.panels.notes, "positive control: sidebar shown");
+        let handle = visual.update(|_, cx| {
+            assert!(
+                reader.notes_panel_shown(cx),
+                "positive control: sidebar shown"
+            );
+            let body = reader.body_bounds(cx);
             point(
-                reader.body_bounds.left() + px(reader.panel_widths.notes) - px(2.),
-                reader.body_bounds.top() + px(100.),
+                body.left() + px(reader.notes_width(cx)) - px(2.),
+                body.top() + px(100.),
             )
         });
         visual.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
@@ -357,16 +347,16 @@ fn sidebar_resize_lost_mouse_up_does_not_keep_a_toolkit_drag(cx: &mut TestAppCon
             Modifiers::default(),
         );
         visual.run_until_parked();
-        let width = reader.read_with(visual, |reader, _| {
-            assert!(reader.resizing_panel.is_some(), "actual resize drag began");
-            assert!(reader.panel_widths.notes > reader_layout::DEFAULT_PANEL_WIDTH);
-            reader.panel_widths.notes
+        let width = visual.update(|_, cx| {
+            assert!(reader.resizing_panel(cx), "actual resize drag began");
+            assert!(reader.notes_width(cx) > DEFAULT_PANEL_WIDTH);
+            reader.notes_width(cx)
         });
         visual.simulate_mouse_move(handle + point(px(150.), px(0.)), None, Modifiers::default());
         visual.run_until_parked();
-        reader.read_with(visual, |reader, _| {
-            assert_eq!(reader.panel_widths.notes, width);
-            assert!(reader.resizing_panel.is_none());
+        visual.update(|_, cx| {
+            assert_eq!(reader.notes_width(cx), width);
+            assert!(!reader.resizing_panel(cx));
         });
         visual.update(|_, cx| {
             assert!(

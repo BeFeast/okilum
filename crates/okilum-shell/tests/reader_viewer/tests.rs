@@ -1,6 +1,45 @@
 //! Exercise actual Reader dispatch, inline media, Canvas input and note navigation.
-use super::{reader_viewer_chrome::tests::measured_bounds, *};
 use ::core::prelude::v1::test;
+use gpui::{
+    point, px, size, Bounds, KeyBinding, Modifiers, Pixels, ScrollDelta, ScrollWheelEvent,
+    TestAppContext, TouchPhase, VisualTestContext,
+};
+use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};
+use okilum_shell_kit::reader_actions::QuickLookFile;
+use std::path::{Path, PathBuf};
+
+fn measured_bounds(
+    visual: &mut VisualTestContext,
+    selector: &'static str,
+) -> Option<Bounds<Pixels>> {
+    // GPUI replays cached paint/hitboxes but clears its test-only debug_bounds
+    // map without replaying it. Measure a real fresh frame; all visibility,
+    // size and click assertions remain unchanged.
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    visual.debug_bounds(selector)
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    root: PathBuf,
+    note: &str,
+) -> (FileReader, &'a mut VisualTestContext) {
+    harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some(note.into()),
+            index_dir: Some(dir.join("index")),
+            session_directory: Some(dir.join("state")),
+            panel_settings_override: Some(dir.join("panels.json")),
+            ..Default::default()
+        },
+    )
+}
 
 #[gpui::test]
 fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_writes(
@@ -12,7 +51,8 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
     std::fs::create_dir_all(root.join("canvas")).unwrap();
     // Match production vault admission, including macOS /var -> /private/var.
     let root = root.canonicalize().unwrap();
-    let canvas = include_bytes!("../../okilum-core/tests/fixtures/viewers/canvas/read-only.canvas");
+    let canvas =
+        include_bytes!("../../../okilum-core/tests/fixtures/viewers/canvas/read-only.canvas");
     std::fs::write(root.join("canvas/read-only.canvas"), canvas).unwrap();
     std::fs::write(
         root.join("canvas/linked-note.md"),
@@ -35,30 +75,10 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         .unwrap();
     }
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_ui_state::install(&dir.path().join("state"), cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::install_ui_state(&dir.path().join("state"), cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(dir.path().join("index")),
-                    session_directory: Some(dir.path().join("state")),
-                    panel_settings_override: Some(dir.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = open(cx, dir.path(), root.clone(), "note.md");
     visual.simulate_resize(size(px(1400.), px(1000.)));
     visual.run_until_parked();
     assert!(
@@ -74,33 +94,21 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         "rendering never launches a system app"
     );
     for file in ["tone.mp3", "tone.wav", "tone.flac", "tone.ogg", "tone.m4a"] {
-        reader.update_in(visual, |r, window, cx| {
-            r.preview_file(file, window, cx);
-            assert!(r.pane.file_preview.as_ref().unwrap().audio.is_some());
-            r.toggle_source(window, cx);
-            assert!(r.pane.editing.is_none());
+        reader.update(visual, |r| {
+            r.preview_file(file);
+            assert!(r.audio().is_some());
+            r.toggle_source();
+            assert!(r.editing_input().is_none());
         });
         visual.run_until_parked();
         assert!(visual.debug_bounds("audio-toggle").is_some());
     }
-    reader.update_in(visual, |r, window, cx| {
-        r.preview_file("clip.mp4", window, cx)
-    });
+    reader.update(visual, |r| r.preview_file("clip.mp4"));
     visual.run_until_parked();
     assert!(measured_bounds(visual, "media-open-system").is_some());
-    reader.update_in(visual, |r, window, cx| {
-        r.preview_file("canvas/read-only.canvas", window, cx)
-    });
+    reader.update(visual, |r| r.preview_file("canvas/read-only.canvas"));
     visual.run_until_parked();
-    let view = reader.read_with(visual, |r, _| {
-        r.pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .canvas
-            .clone()
-            .unwrap()
-    });
+    let view = reader.read_with(visual, |r| r.canvas().unwrap());
     // Test windows do not run a platform frame loop. Deliver the frame requested
     // by first measurement, without simulating an input or pressing Fit.
     visual.update(|window, cx| window.simulate_next_frame(cx));
@@ -145,10 +153,10 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
     // The Reader's capture-phase text zoom must yield to Canvas even when
     // ordinary note text is already at its own maximum zoom.
     let original_text_zoom = visual.update(|_, cx| {
-        let zoom = reader_ui_state::text_zoom(cx);
-        reader_ui_state::set_text_zoom(3., cx);
+        let zoom = harness::text_zoom(cx);
+        harness::set_text_zoom(3., cx);
         assert_eq!(
-            reader_ui_state::text_zoom(cx),
+            harness::text_zoom(cx),
             3.,
             "the zoom-limit control must be active"
         );
@@ -168,15 +176,15 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
     visual.run_until_parked();
     view.read_with(visual, |v, _| assert!(v.view.scale > before));
     visual.update(|_, cx| {
-        assert_eq!(reader_ui_state::text_zoom(cx), 3.);
-        reader_ui_state::set_text_zoom(original_text_zoom, cx);
+        assert_eq!(harness::text_zoom(cx), 3.);
+        harness::set_text_zoom(original_text_zoom, cx);
     });
     let note = visual
         .debug_bounds("canvas-open-note-note")
         .expect("existing file card must render");
     visual.simulate_click(note.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
+    reader.read_with(visual, |r| {
         assert_eq!(r.selected_file(), "canvas/linked-note.md")
     });
     assert_eq!(
@@ -193,51 +201,28 @@ fn cold_start_canvas_opens_its_exact_note_before_another_document(cx: &mut TestA
     let root = dir.path().join("vault");
     std::fs::create_dir_all(root.join("canvas")).unwrap();
     let root = root.canonicalize().unwrap();
-    let canvas = include_bytes!("../../okilum-core/tests/fixtures/viewers/canvas/read-only.canvas");
+    let canvas =
+        include_bytes!("../../../okilum-core/tests/fixtures/viewers/canvas/read-only.canvas");
     let note = b"# Linked note\n\n## Acceptance\n\nNever change this source.\n";
     std::fs::write(root.join("canvas/read-only.canvas"), canvas).unwrap();
     std::fs::write(root.join("canvas/linked-note.md"), note).unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_ui_state::install(&dir.path().join("state"), cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::install_ui_state(&dir.path().join("state"), cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("canvas/read-only.canvas".into()),
-                    index_dir: Some(dir.path().join("index")),
-                    session_directory: Some(dir.path().join("state")),
-                    panel_settings_override: Some(dir.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = open(cx, dir.path(), root.clone(), "canvas/read-only.canvas");
     visual.simulate_resize(size(px(1400.), px(1000.)));
     visual.run_until_parked();
     visual.update(|window, cx| window.simulate_next_frame(cx));
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
+    reader.read_with(visual, |r| {
         assert_eq!(r.selected_file(), "canvas/read-only.canvas");
-        assert!(r
-            .vault
-            .notes
-            .iter()
-            .any(|note| note.path == "canvas/linked-note.md"));
+        assert!(r.has_note("canvas/linked-note.md"));
     });
     let button = visual.debug_bounds("canvas-open-note-note").unwrap();
     visual.simulate_click(button.center(), Modifiers::default());
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
+    reader.read_with(visual, |r| {
         assert_eq!(
             r.selected_file(),
             "canvas/linked-note.md",
@@ -270,9 +255,8 @@ fn audio_file_preview_space_is_not_intercepted_by_quick_look(cx: &mut TestAppCon
 
     cx.executor().allow_parking();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_ui_state::install(&dir.path().join("state"), cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::install_ui_state(&dir.path().join("state"), cx);
         // Bind the macOS Quick Look shortcut explicitly so this test catches
         // the regression on Linux CI as well as macOS.
         cx.bind_keys([KeyBinding::new(
@@ -282,38 +266,18 @@ fn audio_file_preview_space_is_not_intercepted_by_quick_look(cx: &mut TestAppCon
         )]);
     });
 
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(dir.path().join("index")),
-                    session_directory: Some(dir.path().join("state")),
-                    panel_settings_override: Some(dir.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = open(cx, dir.path(), root.clone(), "note.md");
     visual.simulate_resize(size(px(1400.), px(1000.)));
     visual.run_until_parked();
 
     // Positive control: a generic file preview binds Space to QuickLookFile.
-    reader.update_in(visual, |r, window, cx| {
-        r.preview_file("blob.bin", window, cx);
-    });
+    reader.update(visual, |r| r.preview_file("blob.bin"));
     visual.run_until_parked();
-    let generic_has_ql = visual.update(|window, cx| {
+    let reader_focus = reader.read_with(visual, |r| r.focus_handle());
+    let generic_has_ql = visual.update(|window, _| {
         !window.bindings_for_action(&QuickLookFile).is_empty()
             || !window
-                .bindings_for_action_in(&QuickLookFile, &reader.read(cx).focus_handle)
+                .bindings_for_action_in(&QuickLookFile, &reader_focus)
                 .is_empty()
     });
     assert!(
@@ -322,17 +286,12 @@ fn audio_file_preview_space_is_not_intercepted_by_quick_look(cx: &mut TestAppCon
     );
 
     // Open the dedicated audio viewer and focus it via the Play button.
-    reader.update_in(visual, |r, window, cx| {
-        r.preview_file("tone.wav", window, cx);
-    });
+    reader.update(visual, |r| r.preview_file("tone.wav"));
     visual.run_until_parked();
-    let audio_focus = reader.read_with(visual, |r, cx| {
-        r.pane
-            .file_preview
-            .as_ref()
-            .and_then(|p| p.audio.as_ref())
+    let audio_focus = reader.read_with(visual, |r| {
+        r.audio()
             .expect("audio viewer")
-            .read(cx)
+            .read(r.cx())
             .focus_handle()
             .clone()
     });

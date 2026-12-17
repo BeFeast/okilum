@@ -2,15 +2,13 @@
 //! on the background executor. No reader or Brain protocol is extended.
 use super::*;
 use gpui_component::{menu::PopupMenuItem, WindowExt as _};
-#[cfg(test)]
-use okilum_core::capture;
 use okilum_shell_platform::reader_capture::{
     composer::{self, CaptureClosed, CaptureHost, EntryKey},
     namespace::{Binding, PreparedNamespace, Snapshot},
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
-#[cfg(test)]
-mod mounted_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 pub(crate) use composer::CaptureComposer;
 
@@ -197,8 +195,8 @@ pub(crate) fn menu_item(
         let token = generation.clone();
         let task = cx.spawn(async move |cx| {
             let result: anyhow::Result<Arc<PreparedNamespace>> = work.await;
-            #[cfg(test)]
-            let test_done = mounted_tests::pause_prepared(
+            #[cfg(all(feature = "reader-test-support", not(test)))]
+            let test_done = fixture::pause_prepared(
                 &snapshot.root,
                 result.as_ref().err().map(|error| format!("{error:#}")),
             )
@@ -282,7 +280,7 @@ pub(crate) fn menu_item(
                     cx,
                 );
             });
-            #[cfg(test)]
+            #[cfg(all(feature = "reader-test-support", not(test)))]
             if let Some(done) = test_done {
                 let _ = done.send(());
             }

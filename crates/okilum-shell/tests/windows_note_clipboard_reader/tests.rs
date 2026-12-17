@@ -1,7 +1,9 @@
 //! Reader integration tests for WindowsNoteClipboard (moved from
 //! `platform::windows_note_clipboard::tests` during #3234 split).
-use crate::platform::windows_note_clipboard::{Snapshot, WindowsNoteClipboard};
 use gpui_component::input::clipboard::ClipboardReadError as Error;
+use okilum_shell::windows_note_clipboard_reader_fixture::{self as harness, ClipboardReader};
+use okilum_shell_platform::note_paste;
+use okilum_shell_platform::platform::windows_note_clipboard::{Snapshot, WindowsNoteClipboard};
 
 fn cf_html(fragment: &str) -> String {
     let header = |start, end, frag_start, frag_end| {
@@ -33,7 +35,6 @@ fn slack_paste_live_preview_preserves_links_save_and_undo(cx: &mut gpui::TestApp
 }
 
 fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
-    use crate::*;
     use gpui_component::input::clipboard::{ClipboardReadRequest, ExactClipboardProvider};
     use gpui_component::input::{EditorState, Paste, Redo, Undo};
     use std::sync::{
@@ -51,47 +52,30 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
         }
     }
     cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
-        crate::note_paste::install_menu(cx);
+        harness::init(cx);
+        note_paste::install_menu(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
     let original = "before target after\n";
     std::fs::write(root.join("note.md"), original).unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    open_path: Some(root.join("note.md")),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
-    let reader = entity.unwrap();
+    let (reader, visual) = ClipboardReader::open(
+        root.clone(),
+        root.join("note.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
     visual.run_until_parked();
-    reader.update_in(visual, |r, w, cx| r.toggle_source(w, cx));
+    visual.update(|w, cx| reader.toggle_source(w, cx));
     visual.run_until_parked();
     if live {
-        reader.update_in(visual, |r, w, cx| r.toggle_live_preview(w, cx));
+        visual.update(|w, cx| reader.toggle_live_preview(w, cx));
         visual.run_until_parked();
     }
-    assert_eq!(
-        reader.read_with(visual, |r, _| r.live_preview_shown()),
-        live
-    );
-    let input: gpui::Entity<EditorState> =
-        reader.read_with(visual, |r, _| r.source_input().unwrap());
+    assert_eq!(visual.update(|_, cx| reader.live_preview_shown(cx)), live);
+    let input: gpui::Entity<EditorState> = visual.update(|_, cx| reader.source_input(cx).unwrap());
     let reads = Arc::new(AtomicUsize::new(0));
     let counter = reads.clone();
     // Keep the real Slack anchor markup; substitute only its public label/URL.
@@ -150,7 +134,7 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
         };
         input.update(visual, |i, cx| i.set_selected_range(7..13, cx));
         if menu {
-            visual.dispatch_action(crate::note_paste::PasteFromMenu);
+            visual.dispatch_action(note_paste::PasteFromMenu);
         } else {
             visual.dispatch_action(Paste);
         }
@@ -160,7 +144,7 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
             input.read_with(visual, |i, _| i.value().to_string()),
             expected
         );
-        reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+        visual.update(|_, cx| assert!(reader.save_source(cx)));
         assert_eq!(
             std::fs::read_to_string(root.join("note.md")).unwrap(),
             expected
@@ -180,7 +164,7 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
         );
         visual.dispatch_action(Undo);
         visual.run_until_parked();
-        reader.update(visual, |r, cx| assert!(r.save_source(cx)));
+        visual.update(|_, cx| assert!(reader.save_source(cx)));
         assert_eq!(
             std::fs::read_to_string(root.join("note.md")).unwrap(),
             original
@@ -198,7 +182,7 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
     };
     input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
     visual.run_until_parked();
-    visual.dispatch_action(crate::note_paste::PasteAsPlainText);
+    visual.dispatch_action(note_paste::PasteAsPlainText);
     visual.run_until_parked();
     assert_eq!(
         reads.load(Ordering::SeqCst),
@@ -230,7 +214,6 @@ fn slack_editor_paste(cx: &mut gpui::TestAppContext, live: bool) {
 }
 
 fn deferred_offer_reaches_editor(cx: &mut gpui::TestAppContext, data_image: bool) {
-    use crate::*;
     use gpui_component::input::clipboard::{ClipboardReadRequest, ExactClipboardProvider};
     use gpui_component::input::{Paste, Undo};
     use std::sync::{
@@ -247,41 +230,24 @@ fn deferred_offer_reaches_editor(cx: &mut gpui::TestAppContext, data_image: bool
             gpui::Task::ready(Ok(Some("Docs label".into())))
         }
     }
-    cx.update(|cx| {
-        crate::test_init(cx);
-        crate::bind_keys(cx);
-    });
+    cx.update(harness::init);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
     let original = "seed\n";
     std::fs::write(root.join("note.md"), original).unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    open_path: Some(root.join("note.md")),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
-    let reader = entity.unwrap();
+    let (reader, visual) = ClipboardReader::open(
+        root.clone(),
+        root.join("note.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
     visual.run_until_parked();
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| reader.toggle_source(window, cx));
     visual.run_until_parked();
-    let input = reader.read_with(visual, |reader, _| reader.source_input().unwrap());
-    let outbox = reader.read_with(visual, |reader, _| reader.source_paste_outbox());
+    let input = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let outbox = visual.update(|_, cx| reader.source_paste_outbox(cx));
     let raw = if data_image {
         use base64::Engine as _;
         let image = ::image::DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(

@@ -464,9 +464,9 @@ mod tests {
                 .unwrap()
         });
         archive.update(visual, |a, cx| {
-            a.entry_split = reader_split::Split::new(
+            a.entry_split = okilum_shell_viewers::reader_split::Split::new(
                 "zip-entry-reset",
-                reader_split::Initial::Share(ENTRY_SHARE),
+                okilum_shell_viewers::reader_split::Initial::Share(ENTRY_SHARE),
                 ENTRY_MIN_HEIGHT,
                 ROW_HEIGHT * LIST_MIN_ROWS,
             );
