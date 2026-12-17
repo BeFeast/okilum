@@ -1,12 +1,18 @@
-use super::view_tests::settle;
-use super::*;
+//! Header Find in the code file viewer: typing renders no header slots and
+//! notifies no side panel, and Find keeps the header controls in place.
+use super::support::settle;
+use crate::file_viewer::{fixture_with_files, measured_bounds};
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::reader_file_viewer_fixture::{self as harness, CachedPanels};
+use okilum_shell_kit::reader_ui_state;
+use okilum_shell_viewers::reader_code_file::View;
 
 #[gpui::test]
 fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let _cached = reader_side_panel::tests::CachedPanels::on();
-    let (reader, v, _temp) = reader_viewer_chrome::tests::fixture_with_files(
+    let _cached = CachedPanels::on();
+    let (reader, v, _temp) = fixture_with_files(
         cx,
         "guard.json",
         &[(
@@ -15,29 +21,15 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
         )],
     );
     settle(v);
-    let code = reader.read_with(v, |r, _| {
-        r.pane.file_preview.as_ref().unwrap().code.clone().unwrap()
-    });
-    struct Watch {
-        _subs: Vec<Subscription>,
-    }
+    let code = reader.read_with(v, |r| r.code().unwrap());
     let counts = std::rc::Rc::new(std::cell::Cell::new([0; 2]));
-    let panels = reader.read_with(v, |r, _| r.side_panels.clone());
-    let _watch = v.update(|_, cx| {
-        cx.new(|cx: &mut Context<Watch>| Watch {
-            _subs: panels
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let counts = counts.clone();
-                    cx.observe(&p.unwrap(), move |_, _, _| {
-                        let mut c = counts.get();
-                        c[i] += 1;
-                        counts.set(c);
-                    })
-                })
-                .collect(),
-        })
+    let _watch = reader.observe_side_panels(v, {
+        let counts = counts.clone();
+        move |i| {
+            let mut c = counts.get();
+            c[i] += 1;
+            counts.set(c);
+        }
     });
     for view in [View::Tree, View::Formatted, View::Raw] {
         code.update_in(v, |s, w, cx| {
@@ -46,7 +38,7 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
             s.open_find(w, cx);
         });
         settle(v);
-        let target = reader.read_with(v, |r, cx| r.viewer_chrome(cx).find.unwrap());
+        let target = reader.read_with(v, |r| r.viewer_chrome().find.unwrap());
         v.update(|w, cx| target.set_query("", w, cx));
         settle(v);
         v.simulate_keystrokes("home");
@@ -57,10 +49,8 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
                 "{view:?}: field focused before typing"
             )
         });
-        let before = reader_viewer_chrome::header_renders(reader.entity_id());
-        let cached_header = reader.read_with(v, |r, _| {
-            r.viewer_header.borrow().as_ref().unwrap().entity_id()
-        });
+        let before = harness::header_renders(reader.entity_id());
+        let cached_header = reader.read_with(v, |r| r.viewer_header().unwrap());
         assert!(before > 0);
         counts.set([0, 0]);
         for ch in "target".chars() {
@@ -75,15 +65,13 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
                     "{view:?}: Find keeps focus through worker completion"
                 )
             });
-            let current_header = reader.read_with(v, |r, _| {
-                r.viewer_header.borrow().as_ref().unwrap().entity_id()
-            });
+            let current_header = reader.read_with(v, |r| r.viewer_header().unwrap());
             assert_eq!(
                 current_header, cached_header,
                 "{view:?}: typing does not change HeaderKey"
             );
             assert_eq!(
-                reader_viewer_chrome::header_renders(reader.entity_id()),
+                harness::header_renders(reader.entity_id()),
                 before,
                 "{view:?}: no slot renders on Find typing"
             );
@@ -104,7 +92,7 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
             .advance_clock(std::time::Duration::from_millis(70));
         settle(v);
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             before,
             "case click does not render slots"
         );
@@ -122,7 +110,6 @@ fn code2810_header_typing_renders_zero_slots_and_notifies_zero_panels(cx: &mut T
 fn code2810_header_find_keeps_switch_buttons_content_and_navigation_bounds(
     cx: &mut TestAppContext,
 ) {
-    use reader_viewer_chrome::tests::{fixture_with_files, measured_bounds};
     let source = format!(
         "{{\"components\":{{\"description\":\"{}\"}},\"paths\":{{}}}}",
         "x".repeat(100_000)
@@ -143,7 +130,7 @@ fn code2810_header_find_keeps_switch_buttons_content_and_navigation_bounds(
             v.debug_bounds(id)
                 .unwrap_or_else(|| panic!("required {id}"))
         });
-        reader.update_in(v, |r, w, cx| r.open_find(w, cx));
+        reader.update(v, |r| r.open_find());
         settle(v);
         let field = measured_bounds(v, "viewer-find-field").unwrap();
         assert!(field.left() >= header.left() && field.right() <= header.right());

@@ -21,5 +21,11 @@ pub(super) fn editor_menu(
     }
 }
 
-#[cfg(test)]
-mod tests;
+/// Entry points for `tests/reader_editor_context_menu.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture {
+    /// The right-click Format submenu offered for this kind of editor.
+    pub fn formatting_menu(markdown: bool, editable: bool) -> Option<super::Menu> {
+        super::formatting_menu(markdown, editable)
+    }
+}

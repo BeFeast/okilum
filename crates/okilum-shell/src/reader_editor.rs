@@ -8,6 +8,8 @@ pub use code_operations::fixture as code_operations_fixture;
 pub(crate) use code_operations::{FormatCode, RepairCode, ValidateCode};
 pub(crate) use link_complete::ShowCodeLanguages;
 mod context_menu;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use context_menu::fixture as context_menu_fixture;
 mod external_edit;
 mod focus_save;
 pub(crate) mod format;
@@ -551,6 +553,12 @@ impl Editing {
 
     pub(crate) fn is_markdown(&self) -> bool {
         self.markdown
+    }
+
+    /// Live Preview is on (`tests/reader_editor_context_menu.rs`, #4001).
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(crate) fn live_preview_enabled(&self) -> bool {
+        self.live_preview.enabled
     }
 
     pub(super) fn selected_markdown(&self, window: &Window, cx: &App) -> Option<String> {
@@ -6388,7 +6396,7 @@ mod tests {
         });
         // Read mode uses rendered link ranges over Unicode label text.
         let origin = reader.read_with(visual, |reader, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(reader, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(reader, cx, 0)
         });
         visual.simulate_click(origin + point(px(25.), px(10.)), gpui::Modifiers::default());
         visual.run_until_parked();

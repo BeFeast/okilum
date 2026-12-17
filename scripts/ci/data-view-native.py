@@ -16,6 +16,7 @@ DELIMITED = harness('reader_delimited')
 VIEWER_CHROME = harness('reader_viewer_chrome')
 ROW_LAYOUT = harness('reader_editor_row_layout')
 CODE_FILE = harness('reader_code_file')
+INCREMENTAL = harness('reader_incremental')
 STRUCTURED_TREE_FILTERS = ('data2813_', 'xml2813_', 'toml2813_', 'yaml2813_', 'verdicts2813_', 'corpus2813_')
 
 
@@ -76,8 +77,12 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     suite('reader_viewer_chrome::', base=VIEWER_CHROME)
     if sys.platform == 'linux':
         suite('edit2803_', base=ROW_LAYOUT)
+    # The incremental reconcile edit2803_ Reader tests (Unix only) run from the
+    # reader_incremental integration target (#4001).
+    if sys.platform != 'win32':
+        suite('edit2803_', base=INCREMENTAL)
     # The code file viewer's file2811_/code2810_ Reader tests run from the
-    # reader_code_file integration target (#3987).
+    # reader_code_file integration target (#3987, header Find #4001).
     suite('file2811_', base=CODE_FILE)
     suite('code2810_', base=CODE_FILE)
     for regression in [

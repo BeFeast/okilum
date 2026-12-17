@@ -2,8 +2,6 @@
 //! in `okilum_shell_platform::path_resolution` (epic #3241).
 use anyhow::Result;
 pub(super) use okilum_shell_platform::path_resolution::MissingParent;
-#[cfg(test)]
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn resolve_explicit_path(
@@ -15,5 +13,6 @@ pub(crate) fn resolve_explicit_path(
     })
 }
 
-#[cfg(test)]
-mod tests;
+/// Entry points for `tests/reader_open.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

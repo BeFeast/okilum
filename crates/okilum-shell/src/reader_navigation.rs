@@ -39,6 +39,3 @@ impl State {
         self.history_ix = self.history.len() - 1;
     }
 }
-
-#[cfg(test)]
-mod tests;

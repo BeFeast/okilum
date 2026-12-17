@@ -113,7 +113,7 @@ impl Reader {
         let cache_lease = self.cache_lease.clone();
         let worker_cancel = cancel.clone();
         let worker_trace = trace.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.incremental_hold.take();
         let mut tasks = self.tasks_index.clone().unwrap_or_default();
         let projects = self.projects.clone();
@@ -122,7 +122,7 @@ impl Reader {
         let previous_vault = self.vault.clone();
         let previous_titles = self.backlink_titles.clone();
         let task = cx.background_executor().spawn(async move {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             if let Some(hold) = hold { let _ = hold.recv().await; }
             worker_cancel.check()?;
             let start = std::time::Instant::now();
@@ -916,10 +916,8 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod reconcile_tests;
-
-#[cfg(all(test, unix))]
-mod save_work_tests;
-
-#[cfg(all(test, unix))]
 mod attachment_index_tests;
+
+/// Entry points for `tests/reader_incremental.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub mod fixture;

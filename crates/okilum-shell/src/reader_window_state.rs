@@ -153,7 +153,7 @@ impl Reader {
             incremental_active: false,
             incremental_epoch: 0,
             incremental_cancel: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             incremental_hold: None,
             single_file: false,
             read_only: opts.read_only,

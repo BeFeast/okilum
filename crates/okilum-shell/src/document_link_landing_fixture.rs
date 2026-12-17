@@ -1,8 +1,12 @@
 //! Fixture entry points for the document link landing integration harness
-//! (`tests/document_link_landing.rs`, #3972, epic #3241). Compiled only into
-//! the `reader-test-support` library; `Reader` stays private to the app and is
-//! reached through borrowed views that expose what those tests assert.
+//! (`tests/document_link_landing.rs`, #3972), also used by
+//! `tests/reader_navigation.rs`, `tests/reader_scroll_geometry.rs`,
+//! `tests/brand_reader_style.rs` and `tests/reader_editor_context_menu.rs`
+//! (#4001, epic #3241). Compiled only into the `reader-test-support` library;
+//! `Reader` stays private to the app and is reached through borrowed views
+//! that expose what those tests assert.
 use super::*;
+use gpui_component::input::EditorState;
 use okilum_core::document_links::prepared::LinkIdentity;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::properties::Property;
@@ -36,6 +40,8 @@ pub struct Launch {
     pub index_dir: Option<PathBuf>,
     pub session_directory: Option<PathBuf>,
     pub panel_settings_override: Option<PathBuf>,
+    /// Opens `open_path` on its own, without its vault (`--single-file`).
+    pub single_file: bool,
 }
 
 impl Launch {
@@ -59,6 +65,7 @@ impl Launch {
             index_dir: self.index_dir,
             session_directory,
             panel_settings_override: self.panel_settings_override,
+            single_file: self.single_file,
             ..Opts::default()
         }
     }
@@ -194,6 +201,22 @@ macro_rules! read_accessors {
             }
             pub fn navigation_history(&self) -> &[String] {
                 &self.reader.pane.navigation.history
+            }
+            /// The editor's input, while Source or Live Preview is open.
+            pub fn editing_input(&self) -> Option<Entity<EditorState>> {
+                self.reader.pane.editing.as_ref().map(|e| e.input().clone())
+            }
+            /// The open editor shows Live Preview.
+            pub fn live_preview(&self) -> Option<bool> {
+                self.reader
+                    .pane
+                    .editing
+                    .as_ref()
+                    .map(|e| e.live_preview_enabled())
+            }
+            /// A link landing's block highlight is showing.
+            pub fn navigation_flash(&self) -> bool {
+                self.reader.pane.navigation.flash.is_some()
             }
             pub fn table_overlay_open(&self) -> bool {
                 self.reader.pane.table_overlay.is_some()
@@ -424,6 +447,17 @@ impl ReaderMut<'_, '_> {
     pub fn open_note_at(&mut self, rel: &str, jump: Option<&str>, heading: Option<&str>) {
         self.reader
             .open_note_at(rel, jump, heading, self.window, self.cx);
+    }
+    pub fn set_live_preview(&mut self, enabled: bool) {
+        self.reader.set_live_preview(enabled, self.window, self.cx);
+    }
+    /// Back (`-1`) or Forward (`1`) through the note history.
+    pub fn history_move(&mut self, delta: isize) {
+        self.reader.history_move(delta, self.window, self.cx);
+    }
+    /// Opens `rel` as an `okilum://` deep link to `position` does.
+    pub fn open_link(&mut self, rel: &str, position: okilum_core::deep_link::Position) {
+        self.reader.open_link(rel, position, self.window, self.cx);
     }
     pub fn scroll_to_block(&mut self, block: usize) {
         self.reader.scroll_to_block(block, self.cx);

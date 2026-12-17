@@ -1,18 +1,22 @@
 //! Brand themes as the Reader draws them: `reader_text_style` lives in the
-//! app crate, so these two brand tests moved here from
-//! `okilum_shell_kit::brand::tests` (#3233).
-use super::*;
+//! text crate and the Reader's test globals in the app crate, so these brand
+//! tests moved here from `okilum_shell_kit::brand::tests` (#3233) and run
+//! against the `reader-test-support` library (#4001).
 // `gpui::test` expands to `#[test]`; without this the glob import makes it recurse.
-use brand::{
+use ::core::prelude::v1::test;
+use gpui::*;
+use gpui_component::text::TextView;
+use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
+use okilum_shell::document_link_landing_fixture::test_init;
+use okilum_shell_kit::brand::{
     apply_theme, palette, reader_palette_for_theme, syntax_theme, theme_palette, ThemeChoice,
     ThemeId,
 };
-use core::prelude::v1::test;
-use gpui_component::ThemeMode;
+use okilum_shell_text::markdown_style::reader_text_style;
 
 #[gpui::test]
 fn issue3156_theme_switch_swaps_the_live_syntax_palette(cx: &mut gpui::TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(test_init);
     cx.update(|cx| {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             Theme::change(mode, None, cx);
@@ -43,7 +47,7 @@ fn issue3156_theme_switch_swaps_the_live_syntax_palette(cx: &mut gpui::TestAppCo
 
 #[gpui::test]
 fn selected_theme_drives_palette_and_native_tokens(cx: &mut gpui::TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(test_init);
     cx.update(|cx| {
         for theme in [
             ThemeId::Nord,
@@ -101,7 +105,7 @@ fn issue3483_obsidianite_blockquote_lead_mark_never_appears_in_copy(cx: &mut gpu
         }
     }
 
-    cx.update(crate::test_init);
+    cx.update(test_init);
     cx.update(|cx| {
         cx.set_global(ThemeChoice(ThemeId::Obsidianite));
         Theme::change(ThemeMode::Dark, None, cx);

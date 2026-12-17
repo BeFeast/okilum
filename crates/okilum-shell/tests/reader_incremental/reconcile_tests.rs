@@ -1,7 +1,7 @@
 //! Rebinding derived views must not require rewriting equal canonical sources.
-use super::*;
-use ::core::prelude::v1::test;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{px, size, TestAppContext, VisualTestContext};
+use okilum_shell::reader_incremental_fixture::{self as harness, IncrementalReader, ReaderRef};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 enum Consumer {
@@ -13,12 +13,9 @@ enum Consumer {
 fn mounted<'a>(
     cx: &'a mut TestAppContext,
     temp: &tempfile::TempDir,
-) -> (Entity<Reader>, &'a mut VisualTestContext) {
+) -> (IncrementalReader, &'a mut VisualTestContext) {
     cx.executor().allow_parking();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+    cx.update(harness::init);
     let root = temp.path().join("vault");
     std::fs::create_dir_all(root.join("Demo")).unwrap();
     std::fs::write(
@@ -31,51 +28,39 @@ fn mounted<'a>(
         "---\ntype: Project\nstatus: active\n---\n# Demo\n",
     )
     .unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Work.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
+    let (reader, visual) = IncrementalReader::open(
+        cx,
+        root,
+        "Work.md",
+        temp.path().join("cache"),
+        temp.path().join("state"),
+    );
     visual.simulate_resize(size(px(1400.), px(960.)));
-    (reader.unwrap(), visual)
+    (reader, visual)
 }
 
-fn present(reader: &Reader, consumer: Consumer) -> bool {
+fn present(reader: &ReaderRef<'_>, consumer: Consumer) -> bool {
     match consumer {
         Consumer::Tasks => reader
-            .tasks_index
-            .as_ref()
+            .tasks_index()
             .is_some_and(|index| index.note_tasks("Work.md").len() == 2),
         Consumer::Projects => reader
-            .projects
+            .projects()
             .rows()
             .iter()
             .any(|p| p.path == "Demo/@index.md"),
-        Consumer::Now => reader.workbench.rows().any(|row| row.path == "Work.md"),
+        Consumer::Now => reader.workbench().rows().any(|row| row.path == "Work.md"),
     }
 }
 
 async fn exercise(cx: &mut TestAppContext, consumer: Consumer) {
     let temp = tempfile::tempdir().unwrap();
     let (reader, visual) = mounted(cx, &temp);
-    visual
-        .condition(&reader, |reader, _| {
-            reader.incremental_state.is_some()
-                && !reader.incremental_initializing
-                && !reader.incremental_active
+    reader
+        .condition(visual, |reader| {
+            reader.incremental_state().is_some()
+                && !reader.incremental_initializing()
+                && !reader.incremental_active()
                 && [Consumer::Tasks, Consumer::Projects, Consumer::Now]
                     .into_iter()
                     .all(|consumer| present(reader, consumer))
@@ -86,11 +71,10 @@ async fn exercise(cx: &mut TestAppContext, consumer: Consumer) {
         _ => "Work.md",
     };
     let source = std::fs::read(temp.path().join("vault").join(path)).unwrap();
-    let generation = reader.update_in(visual, |reader, window, cx| {
-        reader.watcher.take();
+    let generation = reader.update(visual, |reader| {
+        reader.stop_watcher();
         let generation = reader
-            .incremental_state
-            .as_ref()
+            .incremental_state()
             .unwrap()
             .snapshot
             .search_generation
@@ -100,40 +84,32 @@ async fn exercise(cx: &mut TestAppContext, consumer: Consumer) {
             "positive control: a committed search baseline exists"
         );
         match consumer {
-            Consumer::Tasks => reader.tasks_index = Some(Arc::default()),
-            Consumer::Projects => reader.projects = Arc::default(),
-            Consumer::Now => {
-                reader.workbench = Arc::default();
-                reader.workbench_ready = None;
-            }
+            Consumer::Tasks => reader.set_tasks_index(Some(Arc::default())),
+            Consumer::Projects => reader.set_projects(Arc::default()),
+            Consumer::Now => reader.retire_workbench(),
         }
         assert!(
-            !present(reader, consumer),
+            !present(&reader.view(), consumer),
             "positive control: derived view was retired"
         );
-        reader.start_incremental(
-            okilum_core::Changes {
-                changed: [path.to_owned()].into_iter().collect(),
-                ..Default::default()
-            },
-            window,
-            cx,
-        );
-        cx.notify();
+        reader.start_incremental(okilum_core::Changes {
+            changed: [path.to_owned()].into_iter().collect(),
+            ..Default::default()
+        });
+        reader.notify();
         generation
     });
-    visual
-        .condition(&reader, move |reader, _| {
-            !reader.incremental_active
-                && reader.incremental_state.is_some()
+    reader
+        .condition(visual, move |reader| {
+            !reader.incremental_active()
+                && reader.incremental_state().is_some()
                 && present(reader, consumer)
         })
         .await;
-    reader.read_with(visual, |reader, _| {
+    reader.read_with(visual, |reader| {
         assert_eq!(
             reader
-                .incremental_state
-                .as_ref()
+                .incremental_state()
                 .unwrap()
                 .snapshot
                 .search_generation,

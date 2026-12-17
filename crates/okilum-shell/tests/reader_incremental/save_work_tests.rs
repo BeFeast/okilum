@@ -1,14 +1,12 @@
 //! The real incremental launch must not copy the whole Projects snapshot on UI.
-use super::*;
-use crate::reader_editor::work;
-use ::core::prelude::v1::test;
+use crate::work;
+use gpui::TestAppContext;
+use okilum_shell::reader_incremental_fixture::{self as harness, IncrementalReader};
+use std::sync::Arc;
 
 #[gpui::test]
 fn edit2803_incremental_launch_moves_project_copy_off_foreground(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+    cx.update(harness::init);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     let project = root.join("Project");
@@ -32,32 +30,20 @@ fn edit2803_incremental_launch_moves_project_copy_off_foreground(cx: &mut TestAp
     for n in 0..256 {
         std::fs::write(project.join(format!("source{n:03}.rs")), "fn main() {}\n").unwrap();
     }
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Project/note000.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
-    let reader = entity.unwrap();
+    let (reader, visual) = IncrementalReader::open(
+        cx,
+        root.clone(),
+        "Project/note000.md",
+        temp.path().join("cache"),
+        temp.path().join("state"),
+    );
     visual.run_until_parked();
-    let published = reader.read_with(visual, |r, _| {
-        assert!(r.incremental_state.is_some());
-        assert_eq!(r.projects.rows().len(), 1);
-        assert_eq!(r.projects.rows()[0].title, title);
-        assert_eq!(r.projects.rows()[0].open_tasks, NOTES);
-        r.projects.clone()
+    let published = reader.read_with(visual, |r| {
+        assert!(r.incremental_state().is_some());
+        assert_eq!(r.projects().rows().len(), 1);
+        assert_eq!(r.projects().rows()[0].title, title);
+        assert_eq!(r.projects().rows()[0].open_tasks, NOTES);
+        r.projects().clone()
     });
     // Fired positive: measure the exact deep clone removed from this launch,
     // not a guessed byte/time threshold or a test-only annotated code path.
@@ -77,23 +63,19 @@ fn edit2803_incremental_launch_moves_project_copy_off_foreground(cx: &mut TestAp
     );
     std::fs::write(project.join("note000.md"), "- [x] completedword\n").unwrap();
     let (send, hold) = async_channel::bounded(1);
-    let foreground = reader.update_in(visual, |r, window, cx| {
-        r.incremental_hold = Some(hold);
+    let foreground = reader.update(visual, |r| {
+        r.hold_incremental(hold);
         work::reset();
         {
             let _scope = work::scope();
-            r.start_incremental(
-                okilum_core::Changes {
-                    changed: std::collections::BTreeSet::from(["Project/note000.md".into()]),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
+            r.start_incremental(okilum_core::Changes {
+                changed: std::collections::BTreeSet::from(["Project/note000.md".into()]),
+                ..Default::default()
+            });
         }
         let measured = work::take();
         assert!(
-            r.incremental_active && r.incremental_state.is_none(),
+            r.incremental_active() && r.incremental_state().is_none(),
             "actual worker path must fire"
         );
         measured
@@ -101,26 +83,25 @@ fn edit2803_incremental_launch_moves_project_copy_off_foreground(cx: &mut TestAp
     assert!(foreground.bytes < positive.bytes,
         "incremental launch copied the whole Projects snapshot on foreground: launch={foreground:?}, actual clone={positive:?}");
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert!(r.incremental_active, "worker gate must still be held");
-        assert!(Arc::ptr_eq(&r.projects, &published));
+    reader.read_with(visual, |r| {
+        assert!(r.incremental_active(), "worker gate must still be held");
+        assert!(Arc::ptr_eq(r.projects(), &published));
     });
     send.try_send(()).unwrap();
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert!(!r.incremental_active);
-        assert!(r.incremental_state.is_some());
-        assert!(!Arc::ptr_eq(&r.projects, &published));
+    reader.read_with(visual, |r| {
+        assert!(!r.incremental_active());
+        assert!(r.incremental_state().is_some());
+        assert!(!Arc::ptr_eq(r.projects(), &published));
         assert_eq!(
             published.rows()[0].open_tasks,
             NOTES,
             "published snapshot stays immutable"
         );
-        assert_eq!(r.projects.rows()[0].open_tasks, NOTES - 1);
-        assert_eq!(r.projects.rows()[0].title, title);
+        assert_eq!(r.projects().rows()[0].open_tasks, NOTES - 1);
+        assert_eq!(r.projects().rows()[0].title, title);
         assert_eq!(
-            r.searcher
-                .as_ref()
+            r.searcher()
                 .unwrap()
                 .search("completedword", 10)
                 .unwrap()

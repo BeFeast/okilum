@@ -183,6 +183,8 @@ use reader_features::test_init;
 mod reader_batch;
 #[cfg(any(unix, windows))]
 mod reader_daily_notes;
+#[cfg(any(test, feature = "reader-test-support"))]
+mod reader_paragraph_geometry;
 mod reader_recent;
 mod reader_recent_clear;
 #[cfg(any(unix, windows))]
@@ -190,8 +192,6 @@ mod reader_recovery_rows;
 mod reader_reminder;
 mod reader_reminder_notify;
 mod reader_reminder_settings;
-#[cfg(test)]
-mod reader_scroll_geometry_tests;
 #[cfg(any(unix, windows))]
 mod reader_source_history;
 mod reader_startup;
@@ -691,7 +691,7 @@ struct Reader {
     incremental_active: bool,
     incremental_epoch: u64,
     incremental_cancel: Option<reader_loading::Cancellation>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     incremental_hold: Option<async_channel::Receiver<()>>,
     reader_window: AnyWindowHandle,
     sidebar_search_focus: FocusHandle,
@@ -1824,9 +1824,6 @@ mod issue2957_tests;
 #[cfg(test)]
 mod action_inventory_tests;
 
-#[cfg(test)]
-mod brand_reader_style_tests;
-
 /// Fixture entry points of `tests/reader_log.rs` (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_log::fixture as reader_log_fixture;
@@ -1837,7 +1834,10 @@ pub use reader_outline::fixture as reader_outline_fixture;
 /// `tests/reader_batch.rs` (#3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
-/// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
+/// Fixture entry points of `tests/document_link_landing.rs` (#3972), and of
+/// `tests/reader_navigation.rs`, `tests/reader_scroll_geometry.rs`,
+/// `tests/brand_reader_style.rs` and `tests/reader_editor_context_menu.rs`
+/// (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
 /// Fixture entry points of `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
@@ -1860,6 +1860,9 @@ pub use reader_deleted_note::fixture as reader_deleted_note_fixture;
 /// `tests/reader_editor_row_layout.rs` (#3982, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::code_operations_fixture as reader_editor_code_operations_fixture;
+/// Fixture entry points of `tests/reader_editor_context_menu.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_editor::context_menu_fixture as reader_editor_context_menu_fixture;
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
@@ -1869,6 +1872,12 @@ pub use reader_feedback::fixture as reader_feedback_fixture;
 /// Fixture entry points of `tests/reader_har.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_har::fixture as reader_har_fixture;
+/// Fixture entry points of `tests/reader_incremental.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub use reader_incremental::fixture as reader_incremental_fixture;
+/// Fixture entry points of `tests/reader_open.rs` (#4001, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_open::missing_note_fixture as reader_open_missing_note_fixture;
 /// Fixture entry points of `tests/reader_pane.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_pane::fixture as reader_pane_fixture;
@@ -1905,8 +1914,8 @@ pub use reader_tree_preview::fixture as reader_tree_preview_fixture;
 /// Fixture entry points of `tests/reader_viewer_chrome.rs`,
 /// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs`,
 /// `tests/reader_find_field.rs` (#3983), `tests/reader_viewer.rs` (#3988),
-/// `tests/reader_code_file.rs` and `tests/issue2957_focus_kept.rs` (#3987,
-/// epic #3241).
+/// `tests/reader_code_file.rs` (#3987, #4001) and
+/// `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
 /// Fixture entry points of `tests/windows_note_clipboard_reader.rs` (#3988,

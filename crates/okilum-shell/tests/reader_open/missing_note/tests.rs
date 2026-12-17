@@ -1,6 +1,11 @@
-use super::*;
-use crate::*;
-use ::core::prelude::v1::test;
+//! Explicit OS/CLI paths may create a missing Markdown file, and only that.
+use okilum_shell::reader_open_missing_note_fixture::{
+    self as harness, open_error_text, resolve_explicit_path, MissingNoteReader,
+};
+use okilum_shell_viewers::reader_open_intent::OpenIntent;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
 
 #[test]
 fn explicit_creation_never_overwrites_or_creates_parent_folders() {
@@ -15,7 +20,7 @@ fn explicit_creation_never_overwrites_or_creates_parent_folders() {
     assert_eq!(std::fs::read(&existing).unwrap(), bytes);
     let new = root.join("new.MD");
     assert!(
-        reader_open::OpenIntent::validate(&new, None, None).is_err(),
+        OpenIntent::validate(&new, None, None).is_err(),
         "validation remains read-only"
     );
     assert!(!new.exists());
@@ -25,8 +30,8 @@ fn explicit_creation_never_overwrites_or_creates_parent_folders() {
     assert_eq!(std::fs::read(&new).unwrap(), b"");
     let absent_parent = root.join("missing-folder/new.md");
     let error = resolve_explicit_path(&absent_parent, None).unwrap_err();
-    assert!(reader_open::open_error_text(&error).contains("missing-folder"));
-    assert!(reader_open::open_error_text(&error).contains("folder"));
+    assert!(open_error_text(&error).contains("missing-folder"));
+    assert!(open_error_text(&error).contains("folder"));
     assert!(!root.join("missing-folder").exists());
     for path in [root.join("not-a-note.txt"), root.join("missing-directory")] {
         assert!(resolve_explicit_path(&path, None).is_err());
@@ -55,13 +60,7 @@ fn vd4_review_explicit_creation_refuses_nested_archive() {
 }
 
 fn init(cx: &mut gpui::TestAppContext, state: &Path) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        reader_open::install(cx);
-        cx.set_global(reader_history::TestSessionDirectory(state.to_path_buf()));
-        reader_ui_state::install(state, cx);
-    });
+    cx.update(|cx| harness::init(state, cx));
 }
 
 fn settle(visual: &mut gpui::VisualTestContext) {
@@ -80,27 +79,16 @@ fn missing_cli_markdown_opens_an_empty_editor_without_a_vault(cx: &mut gpui::Tes
     init(cx, &state);
     let existing = root.join("existing.md");
     std::fs::write(&existing, "# Existing positive control\n").unwrap();
-    assert!(reader_open::OpenIntent::validate(&existing, None, None).is_ok());
+    assert!(OpenIntent::validate(&existing, None, None).is_ok());
     let path = root.join("new-note.MD");
     assert!(!path.exists());
-    let reader_open::Command::Launch(mut opts) =
-        reader_open::parse_args([path.clone().into_os_string()], Opts::default()).unwrap()
-    else {
-        panic!("CLI must dispatch a Reader open");
-    };
-    opts.session_directory = Some(state);
-    opts.index_dir = Some(fixture.path().join("cache"));
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Reader::new(*opts, window, cx));
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) =
+        MissingNoteReader::launch_cli(cx, path.clone(), state, fixture.path().join("cache"));
     settle(visual);
-    reader.read_with(visual, |r, cx| {
+    visual.update(|_, cx| {
+        let r = &reader;
         assert!(
-            r.loading.is_some(),
+            r.loading(cx),
             "positive control: requested opener actually ran"
         );
         assert!(
@@ -109,15 +97,12 @@ fn missing_cli_markdown_opens_an_empty_editor_without_a_vault(cx: &mut gpui::Tes
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         assert!(
-            r.single_file,
+            r.single_file(cx),
             "outside a vault follows the existing quick-view path"
         );
-        assert_eq!(r.pane.current_rel, "new-note.MD");
-        assert!(
-            r.pane.editing.is_some(),
-            "a newly created note opens its editor"
-        );
-        assert!(r.source_input().unwrap().read(cx).value().is_empty());
+        assert_eq!(r.current_rel(cx), "new-note.MD");
+        assert!(r.editing(cx), "a newly created note opens its editor");
+        assert!(r.source_value(cx).unwrap().is_empty());
         assert_eq!(
             std::fs::read_to_string(&existing).unwrap(),
             "# Existing positive control\n"
@@ -138,25 +123,13 @@ fn running_vault_accepts_missing_cli_and_os_paths_without_overwriting(
     let existing = root.join("existing.md");
     let bytes = "# Keep this note\n\nOriginal content.\n";
     std::fs::write(&existing, bytes).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("existing.md".into()),
-                    session_directory: Some(state),
-                    index_dir: Some(fixture.path().join("cache")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = MissingNoteReader::launch_vault(
+        cx,
+        root.clone(),
+        "existing.md",
+        state,
+        fixture.path().join("cache"),
+    );
     settle(visual);
     let windows = visual.update(|_, cx| cx.windows().len());
     for (rel, os_event) in [("cli-new.md", false), ("os-new.md", true)] {
@@ -169,28 +142,22 @@ fn running_vault_accepts_missing_cli_and_os_paths_without_overwriting(
                     if path.starts_with('/') { "" } else { "/" },
                     path
                 );
-                reader_open::dispatch_urls(vec![url], cx);
+                harness::dispatch_urls(vec![url], cx);
             } else {
-                reader_open::open_window(
-                    Opts {
-                        open_path: Some(path.clone()),
-                        ..Default::default()
-                    },
-                    cx,
-                )
-                .unwrap();
+                harness::open_window(path.clone(), cx).unwrap();
             }
         });
         settle(visual);
-        reader.read_with(visual, |r, cx| {
+        visual.update(|_, cx| {
+            let r = &reader;
             assert_eq!(
                 cx.windows().len(),
                 windows,
                 "the existing vault window is reused"
             );
-            assert_eq!(r.pane.current_rel, rel);
-            assert!(!r.single_file);
-            assert!(r.pane.editing.is_some());
+            assert_eq!(r.current_rel(cx), rel);
+            assert!(!r.single_file(cx));
+            assert!(r.editing(cx));
             assert_eq!(std::fs::read(&path).unwrap(), b"");
             assert_eq!(std::fs::read_to_string(&existing).unwrap(), bytes);
         });

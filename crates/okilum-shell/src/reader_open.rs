@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context as _, Result};
 
 mod missing_note;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use missing_note::fixture as missing_note_fixture;
 pub(crate) use missing_note::resolve_explicit_path;
 
 pub(crate) use okilum_shell_viewers::reader_open_intent::OpenIntent;

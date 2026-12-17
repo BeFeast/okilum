@@ -608,7 +608,7 @@ mod tests {
             );
         });
         let origin = reader.read_with(visual, |r, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(r, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(r, cx, 0)
         });
         visual.simulate_mouse_move(origin + point(px(25.), px(10.)), None, Modifiers::default());
         visual.run_until_parked();

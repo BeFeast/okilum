@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 153722,
+      "max_lines": 153098,
       "measured": {
-        "lines": 152722,
-        "commit": "Move reader_code_file loading/review/schema tests, reader_agent_language_tests, reader_pin_row tests, and issue2957_focus_kept_tests into integration harnesses (Fixes #3987, Refs #3241)",
+        "lines": 152098,
+        "commit": "Move the missing note, navigation, incremental reconcile, editor context menu, code file Find, brand style, save work, and wheel geometry tests into integration harnesses (Fixes #4001, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 155631,
-        "reason": "The 17 tests of src/reader_code_file/{review,schema,loading}_tests.rs (1,108 lines), 3 of src/reader_agent_language_tests.rs (439 lines), 4 of src/reader_pin_row/tests.rs (431 lines), and 4 of src/issue2957_focus_kept_tests.rs (406 lines) run from tests/reader_code_file.rs, tests/reader_agent_language.rs, tests/reader_pin_row.rs, and tests/issue2957_focus_kept.rs against the reader-test-support library through narrow fixtures (reader_viewer_chrome::fixture, reader_agent_language_fixture, reader_pin_row::fixture, issue2957_focus_kept_fixture). On c5fd70f50 okilum-shell had 154,631 lines; this commit has 152,722 (-1,909), leaving 1,000 lines of headroom."
+        "lowered_from": 153722,
+        "reason": "The 4 tests of src/reader_open/missing_note/tests.rs (198 lines), 4 of src/reader_navigation/tests.rs (191), 3 of src/reader_incremental/reconcile_tests.rs (171), 5 of src/reader_editor/context_menu/tests.rs (167), 2 of src/reader_code_file/find_tests.rs (167), 3 of src/brand_reader_style_tests.rs (145), 1 of src/reader_incremental/save_work_tests.rs (135), and 1 of src/reader_scroll_geometry_tests.rs (134) run from tests/reader_open.rs, tests/reader_navigation.rs, tests/reader_incremental.rs, tests/reader_editor_context_menu.rs, tests/reader_code_file.rs, tests/brand_reader_style.rs, and tests/reader_scroll_geometry.rs against the reader-test-support library through narrow fixtures (reader_open::missing_note::fixture, reader_incremental::fixture, reader_editor::context_menu::fixture, document_link_landing_fixture, reader_viewer_chrome::fixture). The paragraph_origin helper the remaining unit tests share moved to src/reader_paragraph_geometry.rs. On 9a9a33a73 okilum-shell had 153,035 lines; this commit has 152,098 (-937), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

@@ -579,7 +579,7 @@ mod visual_tests {
         let (reader, visual) = mount(cx, &root, &state);
 
         let origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
         });
         // A selection that is more than a date must not offer the action. The
         // positive case below proves this probe would see the item if present.
@@ -675,7 +675,7 @@ mod visual_tests {
         let (reader, visual) = mount(cx, &root, &state);
         let bounds = reader.read_with(visual, |v, cx| v.pane.content.read(cx).bounds());
         let origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
         });
         let start = origin + point(px(2.), px(10.));
         let end = origin + point(px(400.), px(10.));

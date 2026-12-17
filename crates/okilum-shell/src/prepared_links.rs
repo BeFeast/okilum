@@ -1137,7 +1137,7 @@ mod tests {
         let reader = reader.unwrap();
         visual.run_until_parked();
         let link = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
         }) + point(px(25.), px(10.));
         visual.simulate_click(link, Modifiers::default());
         visual.run_until_parked();
@@ -1168,10 +1168,10 @@ mod tests {
         visual.run_until_parked();
         let bounds = reader.read_with(visual, |v, cx| v.pane.content.read(cx).bounds());
         let link = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
         }) + point(px(25.), px(10.));
         let start = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 1)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 1)
         }) + point(px(5.), px(10.));
         let end = start + point(px(90.), px(0.));
         visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
@@ -1297,10 +1297,10 @@ mod tests {
         let reader = reader.unwrap();
         visual.run_until_parked();
         let link_origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
         });
         let word_origin = reader.read_with(visual, |v, cx| {
-            crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 1)
+            crate::reader_paragraph_geometry::paragraph_origin(v, cx, 1)
         });
         let link = link_origin + point(px(25.), px(10.));
         // A real double-click: the first press and release, then the second with click_count 2.
@@ -1411,10 +1411,10 @@ mod tests {
             let reader = reader.unwrap();
             visual.run_until_parked();
             let link_origin = reader.read_with(visual, |v, cx| {
-                crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 0)
+                crate::reader_paragraph_geometry::paragraph_origin(v, cx, 0)
             });
             let word_origin = reader.read_with(visual, |v, cx| {
-                crate::reader_scroll_geometry_tests::paragraph_origin(v, cx, 1)
+                crate::reader_paragraph_geometry::paragraph_origin(v, cx, 1)
             });
             let link = link_origin + point(px(25.), px(10.));
             let start = word_origin + point(px(5.), px(10.));
