@@ -257,13 +257,20 @@ promote_squashfs_extract_sh() {
     fi
     test ! -L "$_pse_root/squashfs-root" || return 1
     test -x "$_pse_root/squashfs-root/usr/bin/okilum" || return 1
-    mv -- "$_pse_root/squashfs-root" "$_pse_root/.squashfs-promote" || return 1
+    _pse_dest=$(CDPATH= cd -- "$_pse_root" && pwd)
+    mv -- "$_pse_dest/squashfs-root" "$_pse_dest/.squashfs-promote" || return 1
     (
-        cd "$_pse_root/.squashfs-promote" || exit 1
-        shopt -s dotglob nullglob
-        mv -- * "$_pse_root/"
+        cd "$_pse_dest/.squashfs-promote" || exit 1
+        for _pse_entry in * .[!.]* ..?*; do
+            case $_pse_entry in
+                .|..) continue ;;
+            esac
+            if test -e "$_pse_entry" || test -L "$_pse_entry"; then
+                mv -- "$_pse_entry" "$_pse_dest/" || exit 1
+            fi
+        done
     ) || return 1
-    rmdir "$_pse_root/.squashfs-promote" 2>/dev/null || rm -rf -- "$_pse_root/.squashfs-promote"
+    rmdir "$_pse_dest/.squashfs-promote" 2>/dev/null || rm -rf -- "$_pse_dest/.squashfs-promote"
 }
 clear_unpacked_active_sh() {
     if is_owned_regular_0600 "$parent/.unpacked-active"; then
@@ -682,6 +689,40 @@ mod tests {
         let text = home.path().join("text");
         fs::write(&text, b"not an appimage").unwrap();
         assert!(!looks_like_type2_appimage(&text));
+    }
+
+    #[test]
+    fn promote_squashfs_extract_sh_posix_relative_root() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("unpacked-next");
+        let nested = root.join("squashfs-root");
+        let binary = runtime_binary(&nested);
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(nested.join(".DirIcon"), b"icon").unwrap();
+
+        let helpers = shell_helpers();
+        let script = format!(
+            "set -eu\n{helpers}\ncd -- {root} || exit 1\npromote_squashfs_extract_sh .\n",
+            root = shell_escape_single(&root.display().to_string())
+        );
+        let status = Command::new("/bin/sh")
+            .args(["-eu", "-c", &script])
+            .status()
+            .expect("run promote_squashfs_extract_sh under /bin/sh");
+        assert!(
+            status.success(),
+            "promote_squashfs_extract_sh failed: {status:?}"
+        );
+        assert!(runtime_binary(&root).exists());
+        assert_eq!(fs::read_to_string(root.join(".DirIcon")).unwrap(), "icon");
+        assert!(!nested.exists());
+        assert!(!root.join(".squashfs-promote").exists());
+    }
+
+    fn shell_escape_single(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
     }
 
     #[test]
