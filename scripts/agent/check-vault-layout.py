@@ -31,6 +31,7 @@ ALLOW = {
     "reader_workbench.rs": {"Areas"},
     "brain/maestro_ui.rs": {"projects"},
     "connectors.rs": {"projects"},
+    "project_template.rs": {"projects"},  # Top-level key of the portfolio mapping YAML.
     "daily_notes.rs": {"daily", "daily notes"},
     "kubernetes_workspace/harness.rs": {"resources"},
     "kubernetes_workspace/inspector.rs": {"RESOURCES"},
