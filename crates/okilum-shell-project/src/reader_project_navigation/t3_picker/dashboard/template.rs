@@ -6,6 +6,7 @@
 use super::*;
 use gpui::EventEmitter;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use okilum_core::feedback_intake::{self as intake, ProjectFeedback};
 use okilum_core::project_template::{
     self as tpl, Binding, EnterRoute, Phase, Role, RowState, Sections, View,
 };
@@ -18,6 +19,9 @@ pub(super) struct Snapshot {
     research: Vec<tpl::Research>,
     queue: Vec<tpl::QueueEntry>,
     queue_error: Option<String>,
+    /// Launch's Forgejo feedback intake for this project (#3996), read only.
+    feedback: Option<ProjectFeedback>,
+    feedback_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -134,6 +138,10 @@ fn load(root: &Path, folder: &Path, state: &Path) -> Result<Option<Snapshot>, St
         Ok(queue) => (queue, None),
         Err(error) => (Vec::new(), Some(text(error))),
     };
+    let (feedback, feedback_error) = match intake::read(root, &template.slug) {
+        Ok(feedback) => (feedback.filter(|feedback| !feedback.is_empty()), None),
+        Err(error) => (None, Some(text(error))),
+    };
     Ok(Some(Snapshot {
         template,
         resolved,
@@ -141,6 +149,8 @@ fn load(root: &Path, folder: &Path, state: &Path) -> Result<Option<Snapshot>, St
         research,
         queue,
         queue_error,
+        feedback,
+        feedback_error,
     }))
 }
 
@@ -299,6 +309,9 @@ pub(super) fn render<H: Host>(
         .map(|(composer, _)| composer.clone());
     let bugs_list =
         (state.view == View::BugsIdeas).then(|| bugs_list::<H>(snapshot, state.busy, cx));
+    let feedback_list = (state.view == View::BugsIdeas)
+        .then(|| feedback_list::<H>(snapshot, cx))
+        .flatten();
     Some(
         v_flex()
             .id("pult-project-template")
@@ -348,6 +361,7 @@ pub(super) fn render<H: Host>(
                 view.child(div().id("pult-template-notice").text_sm().child(notice))
             })
             .children(bugs_list)
+            .children(feedback_list)
             .when_some(snapshot.queue_error.clone(), |view, error| {
                 view.child(
                     div()
@@ -552,6 +566,93 @@ fn bugs_list<H: Host>(
         );
     }
     list
+}
+
+/// The heading of the Forgejo feedback block, with Launch's counts.
+pub(super) fn feedback_header(feedback: &ProjectFeedback) -> String {
+    let counts = &feedback.counts;
+    format!(
+        "Forgejo feedback · {} · bug {} · feature {} · разобрать {}",
+        counts.total, counts.bug, counts.feature, counts.needs_triage
+    )
+}
+
+/// The badges of one feedback row: source, type, status.
+pub(super) fn feedback_badges(item: &intake::Item) -> [&'static str; 3] {
+    [
+        item.source.label(),
+        item.category.label(),
+        item.state_label(),
+    ]
+}
+
+/// Launch's Forgejo feedback intake inside Bugs & Ideas: display only.
+/// Nothing here writes, fetches or dispatches; a title opens its issue.
+fn feedback_list<H: Host>(
+    snapshot: &Snapshot,
+    cx: &mut Context<H>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    if let Some(error) = &snapshot.feedback_error {
+        return Some(
+            v_flex().id("pult-feedback-intake").child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(format!("Forgejo feedback недоступен · {error}")),
+            ),
+        );
+    }
+    let feedback = snapshot.feedback.as_ref()?;
+    let badge = |text: &'static str| {
+        div()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(palette.border)
+            .text_xs()
+            .text_color(palette.text_muted)
+            .child(text)
+    };
+    let mut list = v_flex().id("pult-feedback-intake").gap_1().child(
+        div()
+            .id("pult-feedback-header")
+            .text_sm()
+            .font_semibold()
+            .child(feedback_header(feedback)),
+    );
+    for (index, item) in feedback.items.iter().enumerate() {
+        let link = item.link().map(str::to_owned);
+        let [source, category, status] = feedback_badges(item);
+        let title = div()
+            .id(SharedString::from(format!("pult-feedback-open-{index}")))
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .text_ellipsis()
+            .child(format!("{} · #{}", item.title, item.number))
+            .when_some(link, |title, url| {
+                title
+                    .cursor_pointer()
+                    .text_color(palette.accent)
+                    .hover(|style| style.underline())
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            });
+        list = list.child(
+            h_flex()
+                .id(SharedString::from(format!("pult-feedback-row-{index}")))
+                .gap_2()
+                .items_center()
+                .child(badge(source))
+                .child(badge(category))
+                .child(badge(status))
+                .child(title)
+                .when_some(item.reason.clone(), |row, reason| {
+                    row.child(div().text_xs().text_color(palette.text_muted).child(reason))
+                }),
+        );
+    }
+    Some(list)
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1174,8 @@ mod tests {
                 "Enter: Mac owner"
             );
             assert!(state.composer.is_some(), "the composer is mounted");
+            // No feedback intake file: nothing shown, no error.
+            assert!(snapshot.feedback.is_none() && snapshot.feedback_error.is_none());
             // Every section starts collapsed.
             assert!(!state.research_open && !state.execution_open);
             let entry = host.navigation.t3.active_entry().unwrap().clone();
@@ -1112,6 +1215,89 @@ mod tests {
             "free text never queues work"
         );
         assert!(!state.path().join("project-template").exists());
+    }
+
+    const FEEDBACK: &str = r#"{"schema":"feedback-intake-state/v1","updated_at":"2026-12-17T11:00:00Z",
+      "projects":{"ok-player":{"items":[
+        {"instance":"forge.example.org","repo_id":7,"number":11,"issue_url":"https://forge.example.org/demo/player/issues/11","title":"Crash on resume","state":"open","source":"user","category":"bug","updated_at":"2026-12-17T10:00:00Z"},
+        {"instance":"forge.example.org","repo_id":7,"number":12,"issue_url":"https://forge.example.org/demo/player/issues/12","title":"Dark theme","state":"open","source":"developer","category":"feature","updated_at":"2026-12-17T09:00:00Z"},
+        {"instance":"forge.example.org","repo_id":7,"number":12,"issue_url":"https://forge.example.org/demo/player/issues/12","title":"Dark theme (old)","state":"open","source":"developer","category":"feature","updated_at":"2026-12-16T09:00:00Z"},
+        {"instance":"forge.example.org","repo_id":7,"number":13,"issue_url":"https://forge.example.org/demo/player/issues/13","title":"Odd noise","state":"closed","source":"conflict","category":"needs_triage","reason":"labels disagree","updated_at":"2026-12-17T08:00:00Z"}]}}}"#;
+
+    #[gpui::test]
+    async fn bugs_ideas_shows_forgejo_feedback_read_only(cx: &mut gpui::TestAppContext) {
+        let vault = vault();
+        let path = vault.path().join(intake::STATE_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, FEEDBACK).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (view, cx) = setup(cx, vault.path(), state.path());
+        open(&view, "okp", cx);
+        view.update(cx, |host, cx| {
+            let snapshot = host.navigation.t3.dashboard.template.snapshot().unwrap();
+            assert!(snapshot.feedback_error.is_none());
+            let feedback = snapshot.feedback.as_ref().expect("feedback is loaded");
+            assert_eq!(
+                feedback_header(feedback),
+                "Forgejo feedback · 3 · bug 1 · feature 1 · разобрать 1"
+            );
+            let rows: Vec<_> = feedback
+                .items
+                .iter()
+                .map(|item| (item.title.as_str(), feedback_badges(item), item.link()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        "Crash on resume",
+                        ["user", "bug", "open"],
+                        Some("https://forge.example.org/demo/player/issues/11")
+                    ),
+                    (
+                        "Dark theme",
+                        ["developer", "feature", "open"],
+                        Some("https://forge.example.org/demo/player/issues/12")
+                    ),
+                    (
+                        "Odd noise",
+                        ["conflict", "разобрать", "closed"],
+                        Some("https://forge.example.org/demo/player/issues/13")
+                    ),
+                ]
+            );
+            let entry = host.navigation.t3.active_entry().unwrap().clone();
+            let composer = host.navigation.t3.dashboard.template.composer.take();
+            host.navigation.t3.dashboard.template.view = View::BugsIdeas;
+            assert!(render(host, &entry, cx).is_some());
+            host.navigation.t3.dashboard.template.composer = composer;
+        });
+        // Display only: the intake folder holds exactly Launch's file, and
+        // nothing was queued or created.
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), FEEDBACK);
+        assert!(!vault.path().join(tpl::QUEUE_DIR).exists());
+        assert!(!state.path().join("project-template").exists());
+    }
+
+    #[gpui::test]
+    async fn invalid_feedback_file_does_not_hide_the_template(cx: &mut gpui::TestAppContext) {
+        let vault = vault();
+        let path = vault.path().join(intake::STATE_PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (view, cx) = setup(cx, vault.path(), state.path());
+        open(&view, "okp", cx);
+        view.update(cx, |host, _| {
+            assert!(active(host), "the template still loads");
+            let snapshot = host.navigation.t3.dashboard.template.snapshot().unwrap();
+            assert!(snapshot.feedback.is_none());
+            assert!(snapshot.feedback_error.is_some());
+        });
     }
 
     #[gpui::test]

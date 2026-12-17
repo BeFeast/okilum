@@ -1,0 +1,92 @@
+# #3996: the Forgejo feedback intake (Launch's feedback-intake-state/v1)
+# inside the project template's Bugs & Ideas entry, display only.
+# - The Manager view does not show it; Bugs & Ideas lists one row per issue
+#   with source / type / status badges and the issue number.
+# - A duplicated issue (same instance, repo id and number) is shown once,
+#   with its latest update ("dark theme", not "stale copy").
+# - needs_triage renders as «разобрать» (not OCR-checked: English Tesseract);
+#   its row and the conflict / closed badges are checked instead.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Maintain the shared archive
+rig:
+  persistent_pointer: true
+region: [0, 38, 1366, 710]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/ok-player/@index.md, kind: text, text: "# OK Player\n\nPlay the family library."}
+  - path: state/dev/ok-player/.okilum/project.toml
+    kind: text
+    text: |
+      project_id = "00000000-0000-4000-8000-0000000000aa"
+      slug = "ok-player"
+      display_name = "OK Player"
+
+      [t3.manager]
+      project_id = "okp"
+  - path: state/dev/portfolio/goals.yaml
+    kind: text
+    text: |
+      projects:
+        ok-player:
+          title: OK Player
+          manager_thread: "thread:synthetic-manager"
+          bugs_ideas_thread: "mcp:launch:synthetic-bugs"
+          directions:
+            mac:
+              title: Player on the Mac
+              owner_thread: "mcp:rot:synthetic-mac-successor"
+            linux:
+              title: Linux beta and merge queue
+              owner_thread: "thread:synthetic-manager"
+  - path: state/dev/launch/ops/feedback-intake/state.json
+    kind: text
+    text: |
+      {"schema":"feedback-intake-state/v1","updated_at":"2026-12-17T11:00:00Z","projects":{"ok-player":{
+        "counts":{"total":3,"bug":1,"feature":1,"needs_triage":1},
+        "items":[
+          {"instance":"forge.example.org","repo_id":7,"number":11,"issue_url":"https://forge.example.org/demo/player/issues/11","title":"BUGROW resume crash","state":"open","source":"user","category":"bug","reason":null,"updated_at":"2026-12-17T10:00:00Z"},
+          {"instance":"forge.example.org","repo_id":7,"number":12,"issue_url":"https://forge.example.org/demo/player/issues/12","title":"FEATUREROW stale copy","state":"open","source":"developer","category":"feature","reason":null,"updated_at":"2026-12-16T09:00:00Z"},
+          {"instance":"forge.example.org","repo_id":7,"number":12,"issue_url":"https://forge.example.org/demo/player/issues/12","title":"FEATUREROW dark theme","state":"open","source":"developer","category":"feature","reason":null,"updated_at":"2026-12-17T09:00:00Z"},
+          {"instance":"forge.example.org","repo_id":7,"number":13,"issue_url":"https://forge.example.org/demo/player/issues/13","title":"TRIAGEROW odd noise","state":"closed","source":"conflict","category":"needs_triage","reason":null,"updated_at":"2026-12-17T08:00:00Z"}]}}}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-17T10:00:00Z","open":1,"blocking":0,"projects":{"ok-player":{"open":1,"blocking":0,"last_at":"2026-12-17T09:00:00Z","title":"OK Player","folder":"state/dev/ok-player","slug":"ok-player","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+    - {id: okp, title: Jukebox, workspaceRoot: '{vault}/state/dev/ok-player'}
+  threads:
+    - {id: 'thread:synthetic-manager', projectId: grove, title: Display name that must not matter, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:rot:synthetic-mac-successor', projectId: okp, title: Owner after rotation, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-bugs', projectId: okp, title: Shared intake, status: completed, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-1', projectId: okp, title: Research one, status: completed, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-2', projectId: okp, title: Research two, status: running, updatedAt: '{now}'}
+    - {id: 'mcp:launch:synthetic-research-3', projectId: okp, title: Research three, status: completed, updatedAt: '{now}'}
+steps:
+  - id: grove-root
+    restart: session
+    wait: 3
+    text: OK Player
+  - id: overview-hides-feedback
+    click_word: Player
+    wait: 4
+    region: [0, 38, 800, 700]
+    text: [Bugs, Enter]
+    text_absent: [BUGROW, Forgejo feedback]
+  - id: bugs-ideas-shows-feedback
+    click_word: Ideas
+    wait: 2
+    region: [0, 38, 800, 700]
+    text_order: [Forgejo feedback, BUGROW, FEATUREROW, TRIAGEROW]
+    text: [user, developer, conflict, bug, feature, open, closed, '#13']
+    text_absent: [stale copy]
