@@ -14,10 +14,7 @@ pub(crate) use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 // The test allocation meter wraps the same backend as the binary's allocator.
 #[cfg(all(any(test, feature = "reader-test-support"), target_os = "linux"))]
 pub(crate) const NATIVE_ALLOCATION: mimalloc::MiMalloc = mimalloc::MiMalloc;
-#[cfg(all(
-    any(test, feature = "reader-test-support"),
-    not(target_os = "linux")
-))]
+#[cfg(all(any(test, feature = "reader-test-support"), not(target_os = "linux")))]
 pub(crate) const NATIVE_ALLOCATION: std::alloc::System = std::alloc::System;
 
 mod about;
@@ -1936,9 +1933,7 @@ pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
 /// `reader_incremental` integration harnesses (#3982, #4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod editor_allocation_work {
-    pub use crate::reader_editor::work::{
-        reset, scope, take, IntegrationAllocator, Work,
-    };
+    pub use crate::reader_editor::work::{reset, scope, take, IntegrationAllocator, Work};
 }
 /// Fixture entry points of `tests/windows_note_clipboard_reader.rs` (#3988,
 /// epic #3241).

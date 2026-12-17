@@ -4,7 +4,7 @@
 //! reached through borrowed views that expose what those tests assert.
 use super::*;
 use gpui::{App, TestAppContext, VisualTestContext};
-use okilum_core::vault::attachment_index_builds as attachment_index_builds;
+use okilum_core::vault::attachment_index_builds;
 use okilum_core::vault::warm::incremental::State;
 use std::sync::Arc;
 
@@ -203,14 +203,7 @@ impl IncrementalReader {
     }
 
     pub fn weak_inventory(&self, cx: &App) -> std::sync::Weak<Vec<okilum_core::vault::Note>> {
-        Arc::downgrade(
-            self.entity
-                .read(cx)
-                .quick_open
-                .inventory
-                .as_ref()
-                .unwrap(),
-        )
+        Arc::downgrade(self.entity.read(cx).quick_open.inventory.as_ref().unwrap())
     }
 
     pub fn weak_titles(
