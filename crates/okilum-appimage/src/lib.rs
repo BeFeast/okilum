@@ -1261,7 +1261,7 @@ restore_previous_copy() {
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
     sync -- "$target" "$parent" || return 1
     restore_previous_build_record_sh "$stage" "$target"
-    restore_previous_unpacked_active_sh "$stage" || true
+    restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
 relaunch_previous() {
@@ -1279,6 +1279,7 @@ commit_transaction() {
             rm -f -- "$state"
         fi
     fi
+    prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
     echo 'Startup confirmed; transaction committed and update lock released'
 }
@@ -1322,8 +1323,7 @@ mv -f -- "$stage/new.AppImage" "$target"
 trap - EXIT HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
-    magic=$(dd if="$target" bs=2 count=1 2>/dev/null)
-    if test "$magic" = AI; then
+    if looks_like_type2_appimage_sh "$target"; then
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
         case $expected_build in
             *[!0-9]*|'')
@@ -1336,7 +1336,6 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
             ! activate_unpacked_build_sh "$expected_build" "$stage"; then
             echo 'Unpacked activation failed; restoring previous AppImage'
             restore_previous_copy || exit 1
-            restore_previous_unpacked_active_sh "$stage" || true
             exit 1
         fi
     fi

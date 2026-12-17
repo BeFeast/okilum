@@ -10,7 +10,8 @@ from pathlib import Path
 def main() -> None:
     directory = Path(sys.argv[1])
     build = sys.argv[2]
-    source = subprocess.check_output(["git", "-C", directory, "rev-parse", "HEAD"], text=True).strip()
+    repo = Path(__file__).resolve().parents[2]
+    source = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
     image = directory / "Okilum-x86_64.AppImage"
     digest = hashlib.file_digest(image.open("rb"), "sha256").hexdigest()
     record = {
