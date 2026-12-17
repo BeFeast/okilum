@@ -146,8 +146,12 @@ done
 # The integration test is its own target; the positive control keeps a renamed test from
 # passing by running nothing.
 run_tests okilum-core --test=prepared_links a_non_utf8_note_leaves_links_between_readable_notes_working --exact
-run_tests okilum-shell --lib document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes --exact
-run_tests okilum-shell --lib document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start --exact
+# The shell side runs from the reader-test-support integration target (#3972).
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=document_link_landing document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes --exact
+run_tests okilum-shell --test=document_link_landing document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start --exact
+cargo_args=("${base_cargo_args[@]}")
 # #1234: the first click on a link after a word selection (press and release in one frame).
 run_tests okilum-shell --lib prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection --exact
 # #1248: the .stignore offer for a Syncthing vault (core detection and append, the offer, Settings).

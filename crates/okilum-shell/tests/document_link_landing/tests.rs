@@ -1,4 +1,31 @@
-use super::*;
+//! Document link landing, outline, table, sidebar and panel GPUI Reader tests,
+//! moved from `okilum-shell/src/document_link_landing_tests.rs` with unchanged
+//! names and assertions (#3972, epic #3241).
+use gpui::*;
+use gpui_component::text::TextView;
+use gpui_component::ActiveTheme as _;
+use okilum_core::Vault;
+use okilum_shell::document_link_landing_fixture::{self as harness, Launch};
+use okilum_shell_kit::quick_open::display_title;
+use okilum_shell_kit::reader_actions::{BACKLINKS_KEY, NOTES_KEY};
+use okilum_shell_kit::reader_layout::{self, READER_MAX_WIDTH};
+use okilum_shell_kit::reader_window_chrome::READER_HEADER_HEIGHT;
+use okilum_shell_kit::{brand, reader_sidebar, reader_ui_state};
+use okilum_shell_platform::platform;
+use okilum_shell_project::reader_manager_occlusion;
+use okilum_shell_text::markdown_style::reader_text_style;
+use okilum_shell_text::reader_hover;
+use okilum_shell_text::reader_properties;
+use okilum_shell_text::reader_right_panel_ui::OUTLINE_ROW_HEIGHT;
+use okilum_shell_text::reader_sidebar_actions::{
+    sidebar_visible_actions, SideItem, SidebarAction, SidebarNameItem, SIDEBAR_ACTION_SLOT,
+    SIDEBAR_NAME_GAP, SIDEBAR_NAME_MIN, VAULT_ACCENT_LINE,
+};
+use okilum_shell_text::{reader_landing_state, ReaderLanding};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn linked_from_titles_prefer_h1_then_frontmatter_then_name() {
@@ -82,8 +109,8 @@ fn table_alias_fixture_uses_one_three_column_grid(cx: &mut gpui::TestAppContext)
             )
         }
     }
-    cx.update(crate::test_init);
-    let source = include_str!("../../../fixtures/reader/table-alias-columns.md");
+    cx.update(harness::test_init);
+    let source = include_str!("../../../../fixtures/reader/table-alias-columns.md");
     let vault = Vault::from_note_paths([
         "notes/alpha.md".into(),
         "notes/beta.md".into(),
@@ -123,33 +150,24 @@ fn table_alias_fixture_uses_one_three_column_grid(cx: &mut gpui::TestAppContext)
 #[gpui::test]
 fn escape_in_preview_and_source_preserves_docked_and_overlay_panels(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = std::env::temp_dir().join(format!("okilum-escape483-{}", uuid::Uuid::new_v4()));
     let root = fixture.join("vault");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("note.md"), "# Note\n\nKeep reading.\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let entity = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("note.md".into()),
-                    session_directory: Some(fixture.join("state")),
-                    index_dir: Some(fixture.join("index")),
-                    panel_settings_override: Some(fixture.join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(entity.clone());
-        Root::new(entity, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("note.md".into()),
+            session_directory: Some(fixture.join("state")),
+            index_dir: Some(fixture.join("index")),
+            panel_settings_override: Some(fixture.join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     for width in [1366., 700.] {
         visual.simulate_resize(size(px(width), px(768.)));
@@ -159,56 +177,43 @@ fn escape_in_preview_and_source_preserves_docked_and_overlay_panels(cx: &mut gpu
             .filter(|source| !source || cfg!(any(unix, windows)))
         {
             for panel in [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks] {
-                reader.update_in(visual, |reader, window, cx| {
-                    assert_eq!(
-                        reader.pane.current_rel, "note.md",
-                        "loaded note positive control"
-                    );
-                    reader.panels.open(panel);
-                    if reader.pane.editing.is_some() != source {
-                        reader.toggle_source(window, cx);
+                reader.update(visual, |v| {
+                    assert_eq!(v.current_rel(), "note.md", "loaded note positive control");
+                    v.panels_mut().open(panel);
+                    if v.editing() != source {
+                        v.toggle_source();
                     }
                     if !source {
-                        reader
-                            .pane
-                            .content
-                            .read(cx)
-                            .focus_handle()
-                            .clone()
-                            .focus(window, cx);
+                        v.focus_content();
                     }
-                    cx.notify();
+                    v.notify();
                 });
                 visual.run_until_parked();
-                let before = reader.read_with(visual, |reader, _| {
+                let before = reader.read_with(visual, |v| {
                     assert!(
-                        reader.panels.visible(panel, width),
+                        v.panels().visible(panel, width),
                         "open panel positive control"
                     );
                     (
-                        reader.panels.visible(reader_layout::Panel::Notes, width),
-                        reader
-                            .panels
-                            .visible(reader_layout::Panel::Backlinks, width),
+                        v.panels().visible(reader_layout::Panel::Notes, width),
+                        v.panels().visible(reader_layout::Panel::Backlinks, width),
                     )
                 });
                 let focus = visual.update(|window, cx| window.focused(cx).unwrap());
                 visual.simulate_keystrokes("escape escape");
                 visual.run_until_parked();
-                reader.update_in(visual, |reader, window, _| {
+                reader.update(visual, |v| {
                     assert_eq!(
                         before,
                         (
-                            reader.panels.visible(reader_layout::Panel::Notes, width),
-                            reader
-                                .panels
-                                .visible(reader_layout::Panel::Backlinks, width)
+                            v.panels().visible(reader_layout::Panel::Notes, width),
+                            v.panels().visible(reader_layout::Panel::Backlinks, width)
                         )
                     );
                     if !source {
-                        assert!(focus.is_focused(window), "Escape preserves Reader focus");
+                        assert!(v.is_focused(&focus), "Escape preserves Reader focus");
                     }
-                    assert!(reader.pane.editing.is_none(), "Escape returns to Reader");
+                    assert!(!v.editing(), "Escape returns to Reader");
                 });
             }
         }
@@ -221,8 +226,8 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-scroll377-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -231,28 +236,19 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
         "Paragraph for scrolling.\n\n".repeat(160),
     )
     .unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("long.md".into()),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("long.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1800.), px(860.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
-        v.panels = Default::default();
-        cx.notify();
+    view.update(visual, |v| {
+        *v.panels_mut() = Default::default();
+        v.notify();
     });
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -272,13 +268,9 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
         document.left() + px(20.),
         document.right() - px(20.),
     ] {
-        view.update_in(visual, |v, _, cx| {
-            v.pane
-                .content
-                .read(cx)
-                .list_state()
-                .scroll_to(ListOffset::default());
-            cx.notify();
+        view.update(visual, |v| {
+            v.list_state().scroll_to(ListOffset::default());
+            v.notify();
         });
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -288,9 +280,7 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
             ..Default::default()
         });
         visual.run_until_parked();
-        let offset = view.read_with(visual, |v, cx| {
-            v.pane.content.read(cx).list_state().logical_scroll_top()
-        });
+        let offset = view.read_with(visual, |v| v.list_state().logical_scroll_top());
         assert!(
             offset.item_ix > 0 || offset.offset_in_item > px(0.),
             "wheel positive control"
@@ -312,17 +302,13 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
     visual.simulate_resize(size(px(900.), px(860.)));
     for panel in [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks] {
         for open in [true, false] {
-            view.update_in(visual, |v, _, cx| {
-                v.panels = Default::default();
+            view.update(visual, |v| {
+                *v.panels_mut() = Default::default();
                 if open {
-                    v.panels.open(panel);
+                    v.panels_mut().open(panel);
                 }
-                v.pane
-                    .content
-                    .read(cx)
-                    .list_state()
-                    .scroll_to(ListOffset::default());
-                cx.notify();
+                v.list_state().scroll_to(ListOffset::default());
+                v.notify();
             });
             visual.run_until_parked();
             visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -349,9 +335,7 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
                 ..Default::default()
             });
             visual.run_until_parked();
-            let offset = view.read_with(visual, |v, cx| {
-                v.pane.content.read(cx).list_state().logical_scroll_top()
-            });
+            let offset = view.read_with(visual, |v| v.list_state().logical_scroll_top());
             let moved = offset.item_ix > 0 || offset.offset_in_item > px(0.);
             assert_eq!(moved, !open, "overlay {panel:?}, open={open}");
         }
@@ -362,8 +346,8 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
 #[gpui::test]
 fn outline_rows_contain_text_at_every_heading_level(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-outline417-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -377,28 +361,19 @@ fn outline_rows_contain_text_at_every_heading_level(cx: &mut gpui::TestAppContex
         })
         .collect::<String>();
     std::fs::write(root.join("headings.md"), source).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("headings.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("headings.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        assert_eq!(v.pane.outline.len(), 36, "long outline positive control");
-        v.panels.open(reader_layout::Panel::Backlinks);
-        cx.notify();
+    view.update(visual, |v| {
+        assert_eq!(v.outline().len(), 36, "long outline positive control");
+        v.panels_mut().open(reader_layout::Panel::Backlinks);
+        v.notify();
     });
     for height in [700., 1000.] {
         visual.simulate_resize(size(px(1400.), px(height)));
@@ -439,8 +414,8 @@ fn the_outline_builds_only_the_rows_in_view(cx: &mut gpui::TestAppContext) {
     // slower. Only the rows in view are built.
     const HEADINGS: usize = 436;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
@@ -450,38 +425,29 @@ fn the_outline_builds_only_the_rows_in_view(cx: &mut gpui::TestAppContext) {
         .collect::<String>();
     std::fs::write(root.join("many.md"), source).unwrap();
     std::fs::write(root.join("few.md"), "# One\n\n## Two\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("many.md".into()),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("many.md".into()),
+            session_directory: Some(fixture.path().join("state")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     visual.simulate_resize(size(px(1366.), px(768.)));
-    view.update(visual, |v, cx| {
-        v.panels.open(reader_layout::Panel::Backlinks);
-        cx.notify();
+    view.update(visual, |v| {
+        v.panels_mut().open(reader_layout::Panel::Backlinks);
+        v.notify();
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert_eq!(
-            v.pane.outline.len(),
+            v.outline().len(),
             HEADINGS,
             "positive control: all headings exist"
         );
-        assert_eq!(v.outline_list.item_count(), HEADINGS);
+        assert_eq!(v.outline_rows(), HEADINGS);
     });
     // `debug_bounds` takes a `&'static str`.
     let name = |prefix: &str, ix: usize| -> &'static str {
@@ -526,9 +492,9 @@ fn the_outline_builds_only_the_rows_in_view(cx: &mut gpui::TestAppContext) {
     assert_eq!(row.size.height, px(OUTLINE_ROW_HEIGHT));
 
     // Scrolling brings other rows into view (the list really works).
-    view.update(visual, |v, cx| {
-        v.outline_list.scroll_by(px(3000.));
-        cx.notify();
+    view.update(visual, |v| {
+        v.outline_list().scroll_by(px(3000.));
+        v.notify();
     });
     visual.run_until_parked();
     let scrolled = built(visual);
@@ -543,31 +509,21 @@ fn the_outline_builds_only_the_rows_in_view(cx: &mut gpui::TestAppContext) {
     let at = visual
         .debug_bounds(name("reader-outline-row", target))
         .unwrap();
-    let block = view.read_with(visual, |v, _| v.pane.outline[target].target.block);
+    let block = view.read_with(visual, |v| v.outline()[target].target.block);
     visual.simulate_click(at.center(), Modifiers::default());
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.read_with(visual, |v, cx| {
-        assert_eq!(
-            v.pane
-                .content
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-                .item_ix,
-            block
-        );
+    view.read_with(visual, |v| {
+        assert_eq!(v.list_state().logical_scroll_top().item_ix, block);
     });
 
     // Another note resets the list to its own headings.
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("few.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("few.md", None));
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.outline.len(), 2);
-        assert_eq!(v.outline_list.item_count(), 2);
+    view.read_with(visual, |v| {
+        assert_eq!(v.outline().len(), 2);
+        assert_eq!(v.outline_rows(), 2);
     });
     assert_eq!(built(visual), vec![0, 1]);
 }
@@ -577,8 +533,8 @@ fn reader_outline_follows_scroll_jumps_to_headings_and_clears_without_headings(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root =
         std::env::temp_dir().join(format!("okilum-reader348-outline-{}", uuid::Uuid::new_v4()));
@@ -589,30 +545,20 @@ fn reader_outline_follows_scroll_jumps_to_headings_and_clears_without_headings(
         );
     std::fs::write(root.join("long.md"), &source).unwrap();
     std::fs::write(root.join("plain.md"), "Just text, no headings.\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("long.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("long.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
     // Real top-level headings in source order: fenced examples excluded,
     // Setext included, repeated labels kept as separate entries.
-    let outline = view.read_with(visual, |v, _| {
-        v.pane
-            .outline
+    let outline = view.read_with(visual, |v| {
+        v.outline()
             .iter()
             .map(|h| (h.text.clone(), h.level))
             .collect::<Vec<_>>()
@@ -627,35 +573,25 @@ fn reader_outline_follows_scroll_jumps_to_headings_and_clears_without_headings(
             ("Alpha".to_string(), 2),
         ]
     );
-    view.read_with(visual, |v, cx| assert_eq!(v.current_section(cx), Some(0)));
+    view.read_with(visual, |v| assert_eq!(v.current_section(), Some(0)));
     // Jumping to the second «Alpha» lands on that exact block, and the
     // highlight follows the rendered scroll position, not the label.
-    let block = view.read_with(visual, |v, _| v.pane.outline[4].target.block);
-    view.update_in(visual, |v, _, cx| v.scroll_to_block(block, cx));
+    let block = view.read_with(visual, |v| v.outline()[4].target.block);
+    view.update(visual, |v| v.scroll_to_block(block));
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.read_with(visual, |v, cx| {
-        assert_eq!(
-            v.pane
-                .content
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-                .item_ix,
-            block
-        );
-        assert_eq!(v.current_section(cx), Some(4));
+    view.read_with(visual, |v| {
+        assert_eq!(v.list_state().logical_scroll_top().item_ix, block);
+        assert_eq!(v.current_section(), Some(4));
     });
     // A note without headings clears the previous outline.
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("plain.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("plain.md", None));
     visual.run_until_parked();
-    view.read_with(visual, |v, cx| {
-        assert_eq!(v.pane.current_rel, "plain.md");
-        assert!(v.pane.outline.is_empty());
-        assert_eq!(v.current_section(cx), None);
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "plain.md");
+        assert!(v.outline().is_empty());
+        assert_eq!(v.current_section(), None);
     });
     let _ = std::fs::remove_dir_all(root);
 }
@@ -663,8 +599,8 @@ fn reader_outline_follows_scroll_jumps_to_headings_and_clears_without_headings(
 #[gpui::test]
 fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader418-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -681,23 +617,14 @@ fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppCon
     );
     std::fs::write(root.join("wide.md"), source).unwrap();
     std::fs::write(root.join("narrow.md"), "| A | B |\n|---|---|\n| 1 | 2 |\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("wide.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("wide.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1500.), px(1000.)));
     visual.run_until_parked();
     for _ in 0..3 {
@@ -716,7 +643,7 @@ fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppCon
         .debug_bounds("expand-table-badge")
         .expect("badge visible without hovering table");
     visual.simulate_click(badge.center(), Modifiers::default());
-    reader.read_with(visual, |v, _| assert!(v.pane.table_overlay.is_some()));
+    reader.read_with(visual, |v| assert!(v.table_overlay_open()));
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     for delta in [-100., -10000.] {
@@ -742,9 +669,7 @@ fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppCon
             assert!((moved.right() - track.right()).abs() < px(2.));
         }
     }
-    reader.update_in(visual, |v, window, cx| {
-        v.open_note("narrow.md", None, window, cx)
-    });
+    reader.update(visual, |v| v.open_note("narrow.md", None));
     visual.run_until_parked();
     for _ in 0..3 {
         visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -770,7 +695,7 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
     // Exercise the real Reader overlay and shared paint-time registry on
     // every platform; no WKWebView or production T3 connection is needed.
     struct Probe {
-        reader: Entity<Reader>,
+        reader: AnyView,
         clear: Rc<Cell<Option<Bounds<Pixels>>>>,
         regions: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     }
@@ -801,8 +726,8 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
         }
     }
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
@@ -810,31 +735,25 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
     std::fs::write(root.join("a.md"), "# A\n").unwrap();
     let clear = Rc::new(Cell::new(None));
     let regions = Rc::new(RefCell::new(Vec::new()));
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root),
-                    note: Some("a.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        let probe = cx.new(|_| Probe {
-            reader: view,
-            clear: clear.clone(),
-            regions: regions.clone(),
-        });
-        Root::new(probe, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open_wrapped(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("a.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+        |reader, _, cx| {
+            cx.new(|_| Probe {
+                reader,
+                clear: clear.clone(),
+                regions: regions.clone(),
+            })
+            .into()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(960.)));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -843,8 +762,8 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
         Some(manager),
         "positive control: Manager area is initially available"
     );
-    view.update_in(visual, |v, window, cx| {
-        v.open_table_overlay("| x | y |\n|---|---|\n|1|2|\n", window, cx)
+    view.update(visual, |v| {
+        v.open_table_overlay("| x | y |\n|---|---|\n|1|2|\n")
     });
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -860,7 +779,7 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
         None,
         "Manager native view must hide beneath Table"
     );
-    view.update_in(visual, |v, window, cx| v.close_table_overlay(window, cx));
+    view.update(visual, |v| v.close_table_overlay());
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(
@@ -873,8 +792,8 @@ fn table_overlay_occludes_manager_bounds_and_restores_them(cx: &mut gpui::TestAp
 #[gpui::test]
 fn reader_table_overlay_opens_closes_and_leaves_on_navigation(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader368-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -884,44 +803,32 @@ fn reader_table_overlay_opens_closes_and_leaves_on_navigation(cx: &mut gpui::Tes
     )
     .unwrap();
     std::fs::write(root.join("b.md"), "# B\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("a.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("a.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
-    let document = view.read_with(visual, |v, _| v.pane.content.entity_id());
-    view.update_in(visual, |v, window, cx| {
-        v.open_table_overlay("| x | y |\n|---|---|\n| 1 | 2 |\n", window, cx);
-        assert!(
-            v.pane.table_overlay.is_some(),
-            "positive control: overlay opens"
-        );
+    let document = view.read_with(visual, |v| v.content_id());
+    view.update(visual, |v| {
+        v.open_table_overlay("| x | y |\n|---|---|\n| 1 | 2 |\n");
+        assert!(v.table_overlay_open(), "positive control: overlay opens");
         // Escape closes the overlay before anything else; the document
         // underneath is the same entity, so its position is untouched.
-        v.dismiss(window, cx);
-        assert!(v.pane.table_overlay.is_none());
-        assert_eq!(v.pane.content.entity_id(), document);
-        v.open_table_overlay("| x |\n|---|\n| 1 |\n", window, cx);
-        v.open_note("b.md", None, window, cx);
+        v.dismiss();
+        assert!(!v.table_overlay_open());
+        assert_eq!(v.content_id(), document);
+        v.open_table_overlay("| x |\n|---|\n| 1 |\n");
+        v.open_note("b.md", None);
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.current_rel, "b.md");
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "b.md");
         assert!(
-            v.pane.table_overlay.is_none(),
+            !v.table_overlay_open(),
             "navigation from the overlay closes it"
         );
     });
@@ -931,8 +838,8 @@ fn reader_table_overlay_opens_closes_and_leaves_on_navigation(cx: &mut gpui::Tes
 #[gpui::test]
 fn reader_properties_parse_on_open_and_links_navigate(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader386-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -942,26 +849,17 @@ fn reader_properties_parse_on_open_and_links_navigate(cx: &mut gpui::TestAppCont
     )
     .unwrap();
     std::fs::write(root.join("menu.md"), "# Menu\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("plan.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("plan.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        let props = v.pane.properties.as_ref().expect("valid frontmatter");
+    view.update(visual, |v| {
+        let props = v.properties().as_ref().expect("valid frontmatter");
         let keys: Vec<&str> = props.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, ["type", "related", "missing", "_id"]);
         assert_eq!(
@@ -971,18 +869,15 @@ fn reader_properties_parse_on_open_and_links_navigate(cx: &mut gpui::TestAppCont
         );
         // An unresolved relation says so and stays put (positive control
         // for the navigation below).
-        v.open_property_link("nowhere", window, cx);
-        assert_eq!(v.pane.current_rel, "plan.md");
-        assert!(v.link_notice.is_some());
-        v.open_property_link("menu", window, cx);
+        v.open_property_link("nowhere");
+        assert_eq!(v.current_rel(), "plan.md");
+        assert!(v.link_notice_shown());
+        v.open_property_link("menu");
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.current_rel, "menu.md");
-        assert!(
-            v.pane.properties.as_ref().unwrap().is_empty(),
-            "menu has none"
-        );
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "menu.md");
+        assert!(v.properties().as_ref().unwrap().is_empty(), "menu has none");
     });
     let _ = std::fs::remove_dir_all(root);
 }
@@ -993,8 +888,8 @@ fn one_non_utf8_note_does_not_block_links_between_readable_notes(cx: &mut gpui::
     // wikilinks between the other notes still open instead of saying "still loading".
     use okilum_core::document_links::prepared::LinkStatus;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
@@ -1013,44 +908,33 @@ fn one_non_utf8_note_does_not_block_links_between_readable_notes(cx: &mut gpui::
         "the fixture is really not UTF-8"
     );
     std::fs::write(root.join("Non-UTF8.md"), &legacy).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Target.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Target.md".into()),
+            index_dir: Some(fixture.path().join("index")),
+            session_directory: Some(fixture.path().join("state")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
-    let url = view.read_with(visual, |v, _| {
-        assert!(v.vault.inventory_scanned, "the vault finished loading");
+    let url = view.read_with(visual, |v| {
+        assert!(v.vault().inventory_scanned, "the vault finished loading");
         assert_eq!(
-            v.vault.unreadable.len(),
+            v.vault().unreadable.len(),
             1,
             "one item stays reported as unreadable"
         );
-        assert!(!v.vault.inventory_complete);
-        assert_eq!(v.pane.current_rel, "Target.md");
+        assert!(!v.vault().inventory_complete);
+        assert_eq!(v.current_rel(), "Target.md");
         let link = v
-            .pane
-            .link_identities
+            .link_identities()
             .iter()
             .find(|link| link.target == "Other vault")
             .expect("the wikilink is prepared");
         let state = v
-            .pane
-            .prepared_links
+            .prepared_links()
             .get(&link.url)
             .expect("its state is published");
         assert_eq!(
@@ -1060,12 +944,9 @@ fn one_non_utf8_note_does_not_block_links_between_readable_notes(cx: &mut gpui::
         );
         link.url.clone()
     });
-    let entity = view.downgrade();
-    visual.update(|window, cx| reader_link_navigation::handle_link(&entity, &url, window, cx));
+    view.handle_link(visual, &url);
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.current_rel, "Other vault.md")
-    });
+    view.read_with(visual, |v| assert_eq!(v.current_rel(), "Other vault.md"));
 }
 
 /// #1313: leaving a note for the vault home emptied the backlinks but not the cards'
@@ -1075,67 +956,58 @@ fn the_vault_home_empties_linked_from_and_a_stale_card_draws_nothing(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("Target.md"), "# Target\n\nLinked to.\n").unwrap();
     std::fs::write(root.join("Source.md"), "# Source\n\nsee [[Target]]\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Target.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Target.md".into()),
+            index_dir: Some(fixture.path().join("index")),
+            session_directory: Some(fixture.path().join("state")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     visual.simulate_resize(size(px(1366.), px(768.)));
-    view.update_in(visual, |v, window, cx| {
-        v.panel_settings = None;
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
+    view.update(visual, |v| {
+        v.set_panel_settings(None);
+        v.toggle_panel(reader_layout::Panel::Backlinks);
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| assert_eq!(v.pane.backlink_groups.len(), 1));
+    view.read_with(visual, |v| assert_eq!(v.backlink_groups().len(), 1));
     assert!(
         visual.debug_bounds("bl-card-0").is_some(),
         "positive control: the card is drawn"
     );
 
     // To the vault home, then a width change redraws the panel (the night QA steps).
-    view.update_in(visual, |v, window, cx| v.show_empty_vault(window, cx));
+    view.update(visual, |v| v.show_empty_vault());
     visual.run_until_parked();
     visual.simulate_resize(size(px(683.), px(768.)));
     visual.run_until_parked();
     visual.simulate_resize(size(px(1366.), px(768.)));
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(v.pane.backlinks.is_empty());
+    view.read_with(visual, |v| {
+        assert!(v.backlinks().is_empty());
         assert!(
-            v.pane.backlink_groups.is_empty(),
+            v.backlink_groups().is_empty(),
             "the cards went with the backlinks"
         );
-        assert_eq!(v.backlinks_list.item_count(), 0);
+        assert_eq!(v.backlink_cards(), 0);
     });
 
     // Even a pair out of step draws no card instead of crashing.
-    view.update(visual, |v, cx| {
-        v.pane.backlink_groups = std::iter::once(0..1).collect();
-        v.backlinks_list.reset_with_uniform_height(1, px(58.));
-        cx.notify();
+    view.update(visual, |v| {
+        v.set_backlink_groups(std::iter::once(0..1).collect());
+        v.backlinks_list().reset_with_uniform_height(1, px(58.));
+        v.notify();
     });
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
@@ -1148,8 +1020,8 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
     // typing anywhere in the Reader redrew all of them. Only the cards in view are built.
     const NOTES: usize = 400;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
@@ -1165,41 +1037,31 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
         };
         std::fs::write(root.join(format!("Note {ix:03}.md")), body).unwrap();
     }
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Hub.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Hub.md".into()),
+            index_dir: Some(fixture.path().join("index")),
+            session_directory: Some(fixture.path().join("state")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     visual.simulate_resize(size(px(1366.), px(768.)));
-    view.update_in(visual, |v, window, cx| {
-        v.panel_settings = None;
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
+    view.update(visual, |v| {
+        v.set_panel_settings(None);
+        v.toggle_panel(reader_layout::Panel::Backlinks);
     });
     visual.run_until_parked();
-    let (groups, many) = view.read_with(visual, |v, _| {
+    let (groups, many) = view.read_with(visual, |v| {
         let many = v
-            .pane
-            .backlink_groups
+            .backlink_groups()
             .iter()
-            .position(|g| v.pane.backlinks[g.start].path == "Note 007.md")
+            .position(|g| v.backlinks()[g.start].path == "Note 007.md")
             .expect("the note with five places is a group");
-        assert_eq!(v.backlinks_list.item_count(), v.pane.backlink_groups.len());
-        (v.pane.backlink_groups.len(), many)
+        assert_eq!(v.backlink_cards(), v.backlink_groups().len());
+        (v.backlink_groups().len(), many)
     });
     assert_eq!(
         groups, NOTES,
@@ -1228,9 +1090,9 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
 
     // Scrolling brings others into view and drops the first ones (the list really works).
     // The list does not ask for a redraw itself when scrolled from outside.
-    view.update(visual, |v, cx| {
-        v.backlinks_list.scroll_by(px(3000.));
-        cx.notify();
+    view.update(visual, |v| {
+        v.backlinks_list().scroll_by(px(3000.));
+        v.notify();
     });
     visual.run_until_parked();
     let scrolled = built(visual);
@@ -1242,10 +1104,10 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
 
     // A background refresh that finds the same notes keeps the position; another note starts
     // from the top.
-    view.update(visual, |v, cx| {
-        let same = v.pane.backlinks.clone();
+    view.update(visual, |v| {
+        let same = v.backlinks().to_vec();
         v.set_backlinks(same, false);
-        cx.notify();
+        v.notify();
     });
     visual.run_until_parked();
     let kept = built(visual);
@@ -1253,10 +1115,10 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
         !kept.is_empty() && !kept.contains(&0),
         "scroll lost by a refresh: {kept:?}"
     );
-    view.update(visual, |v, cx| {
-        let same = v.pane.backlinks.clone();
+    view.update(visual, |v| {
+        let same = v.backlinks().to_vec();
         v.set_backlinks(same, true);
-        cx.notify();
+        v.notify();
     });
     visual.run_until_parked();
     assert!(built(visual).contains(&0), "a new note starts at the top");
@@ -1264,12 +1126,12 @@ fn the_linked_from_list_builds_only_the_cards_in_view(cx: &mut gpui::TestAppCont
     // «Show 2 more» on a card makes that card taller without building the others.
     // The card sits at the foot of the first screen: bring it to the top so its «Show 2 more»
     // row is inside the window and can be clicked.
-    view.update(visual, |v, cx| {
-        v.backlinks_list.scroll_to(ListOffset {
+    view.update(visual, |v| {
+        v.backlinks_list().scroll_to(ListOffset {
             item_ix: many,
             offset_in_item: px(0.),
         });
-        cx.notify();
+        v.notify();
     });
     visual.run_until_parked();
     let before = visual
@@ -1299,8 +1161,8 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
     // on the one the click lands on, on a cold start and again on the warm start that follows.
     use okilum_core::document_links::prepared::LinkStatus;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
@@ -1336,38 +1198,30 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
     )
     .unwrap();
     for launch in ["cold", "warm"] {
-        let mut reader = None;
-        let (window, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("Alpha.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        ..Opts::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let _ = window;
-        let view = reader.unwrap();
+        let (view, visual) = harness::open(
+            cx,
+            Launch {
+                vault: Some(root.clone()),
+                note: Some("Alpha.md".into()),
+                index_dir: Some(fixture.path().join("index")),
+                session_directory: Some(fixture.path().join("state")),
+                ..Launch::default()
+            },
+        );
         visual.run_until_parked();
-        view.read_with(visual, |v, _| {
-            assert_eq!(v.vault.unreadable.len(), 1, "{launch}: one item unreadable");
+        view.read_with(visual, |v| {
+            assert_eq!(
+                v.vault().unreadable.len(),
+                1,
+                "{launch}: one item unreadable"
+            );
             let link = v
-                .pane
-                .link_identities
+                .link_identities()
                 .iter()
                 .find(|link| link.target == "Beta")
                 .unwrap_or_else(|| panic!("{launch}: the link is prepared"));
             let state = v
-                .pane
-                .prepared_links
+                .prepared_links()
                 .get(&link.url)
                 .unwrap_or_else(|| panic!("{launch}: no state for the link"));
             assert_eq!(
@@ -1376,25 +1230,20 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
                 "{launch}: the state the hover reads"
             );
             assert!(
-                reader_hover::resolved_target(
-                    &link.url,
-                    &v.pane.prepared_links,
-                    &v.pane.current_rel
-                )
-                .is_some(),
+                reader_hover::resolved_target(&link.url, v.prepared_links(), v.current_rel())
+                    .is_some(),
                 "{launch}: the hover has a note to preview"
             );
         });
         // The tooltip is painted from the presentation states, the click reads the
         // prepared ones: both must agree, on the note the click lands on as well.
-        let first = view.read_with(visual, |v, _| {
+        let first = view.read_with(visual, |v| {
             let link = v
-                .pane
-                .link_identities
+                .link_identities()
                 .iter()
                 .find(|l| l.target == "Beta")
                 .unwrap();
-            let shown = v.pane.link_presentations.get(&link.url);
+            let shown = v.link_presentations().get(&link.url);
             assert_eq!(
                 shown.map(|s| (s.status, s.reason.clone())),
                 Some((LinkStatus::Resolved, "Open document".into())),
@@ -1402,24 +1251,22 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
             );
             link.url.clone()
         });
-        let entity = view.downgrade();
-        visual
-            .update(|window, cx| reader_link_navigation::handle_link(&entity, &first, window, cx));
+        view.handle_link(visual, &first);
         visual.run_until_parked();
-        view.read_with(visual, |v, _| {
+        view.read_with(visual, |v| {
             assert_eq!(
-                v.pane.current_rel, "Beta.md",
+                v.current_rel(),
+                "Beta.md",
                 "{launch}: the click opened Beta"
             );
             let link = v
-                .pane
-                .link_identities
+                .link_identities()
                 .iter()
                 .find(|l| l.target == "Alpha")
                 .unwrap_or_else(|| panic!("{launch}: Beta's link is prepared"));
             for (name, states) in [
-                ("tooltip", &v.pane.link_presentations),
-                ("click", &v.pane.prepared_links),
+                ("tooltip", v.link_presentations()),
+                ("click", v.prepared_links()),
             ] {
                 let state = states
                     .get(&link.url)
@@ -1431,12 +1278,8 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
                 );
             }
             assert!(
-                reader_hover::resolved_target(
-                    &link.url,
-                    &v.pane.prepared_links,
-                    &v.pane.current_rel
-                )
-                .is_some(),
+                reader_hover::resolved_target(&link.url, v.prepared_links(), v.current_rel())
+                    .is_some(),
                 "{launch}: Beta's hover has a note to preview"
             );
         });
@@ -1450,39 +1293,35 @@ fn hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_sta
 #[gpui::test]
 fn tree_mode_is_the_folder_tree_only_even_with_recent_and_pins(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(cx, Launch::default());
     visual.run_until_parked();
     // #1512: no Folders row either; every sidebar item is a tree row.
-    let not_tree = |v: &Reader| {
+    let not_tree = |v: &harness::ReaderMut| {
         v.sidebar_items()
             .iter()
             .filter(|item| !matches!(item, SideItem::Tree(_)))
             .count()
     };
-    view.update(visual, |v, _| {
-        v.loading = None;
-        v.vault = Arc::new(Vault::from_note_paths(["Work/Plan.md".to_string()]));
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+    view.update(visual, |v| {
+        v.clear_loading();
+        v.set_vault(Arc::new(Vault::from_note_paths([
+            "Work/Plan.md".to_string()
+        ])));
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
         v.sync_tree();
-        v.sidebar.recent.clear();
-        v.sidebar.pinned.clear();
+        v.sidebar_mut().recent.clear();
+        v.sidebar_mut().pinned.clear();
         assert_eq!(not_tree(v), 0);
         // Filled stores still add nothing to the sidebar.
-        v.sidebar.record_open("Work/Plan.md", 0);
-        v.sidebar.toggle_pin("Work/Plan.md");
-        v.sidebar.toggle_pin("Work");
+        v.sidebar_mut().record_open("Work/Plan.md", 0);
+        v.sidebar_mut().toggle_pin("Work/Plan.md");
+        v.sidebar_mut().toggle_pin("Work");
         assert_eq!(not_tree(v), 0);
-        assert_eq!(v.sidebar.pinned, ["Work/Plan.md", "Work"]);
-        assert_eq!(v.sidebar.recent.len(), 1);
+        assert_eq!(v.sidebar().pinned, ["Work/Plan.md", "Work"]);
+        assert_eq!(v.sidebar().recent.len(), 1);
         // Positive control: the tree rows are there.
         assert!(v
             .sidebar_items()
@@ -1496,18 +1335,12 @@ fn tree_mode_is_the_folder_tree_only_even_with_recent_and_pins(cx: &mut gpui::Te
 #[gpui::test]
 fn empty_sidebar_tree_hint(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(cx, Launch::default());
     visual.run_until_parked();
-    let hints = |v: &Reader| -> Vec<&'static str> {
+    let hints = |v: &harness::ReaderMut| -> Vec<&'static str> {
         v.sidebar_items()
             .into_iter()
             .filter_map(|item| match item {
@@ -1516,16 +1349,18 @@ fn empty_sidebar_tree_hint(cx: &mut gpui::TestAppContext) {
             })
             .collect()
     };
-    view.update(visual, |v, _| {
-        v.loading = None;
-        v.sidebar.recent.clear();
-        v.sidebar.pinned.clear();
-        v.vault = Arc::new(Vault::from_note_paths(Vec::<String>::new()));
+    view.update(visual, |v| {
+        v.clear_loading();
+        v.sidebar_mut().recent.clear();
+        v.sidebar_mut().pinned.clear();
+        v.set_vault(Arc::new(Vault::from_note_paths(Vec::<String>::new())));
         assert!(hints(v).is_empty(), "an empty vault shows no hints");
-        v.vault = Arc::new(Vault::from_note_paths(["Work/Plan.md".to_string()]));
+        v.set_vault(Arc::new(Vault::from_note_paths([
+            "Work/Plan.md".to_string()
+        ])));
         assert_eq!(hints(v), ["Notes and folders appear here."]);
         // Positive control: a populated tree drops its hint.
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
         v.sync_tree();
         assert!(hints(v).is_empty());
     });
@@ -1534,81 +1369,70 @@ fn empty_sidebar_tree_hint(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn recursive_folder_actions_preserve_scroll_and_take_keyboard_focus(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(cx, Launch::default());
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
-        v.loading = None;
-        v.vault = Arc::new(Vault::from_note_paths(
+    view.update(visual, |v| {
+        v.clear_loading();
+        v.set_vault(Arc::new(Vault::from_note_paths(
             (0..1000).map(|i| format!("Big/Sub/Note {i}.md")),
-        ));
-        v.pane.current_rel = "Big/Sub/Note 0.md".into();
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        )));
+        v.set_current_rel("Big/Sub/Note 0.md".into());
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
         v.sync_tree();
-        v.tree.set_subtree("Big", true);
-        cx.notify();
+        v.tree_mut().set_subtree("Big", true);
+        v.notify();
     });
     visual.run_until_parked();
     // Start below the top, with keyboard focus in the document rather
     // than the tree. A mouse subtree action must establish both anchors.
-    view.update_in(visual, |v, window, cx| {
-        v.pane
-            .content
-            .read(cx)
-            .focus_handle()
-            .clone()
-            .focus(window, cx);
-        assert!(!v.tree_focus.is_focused(window));
-        v.tree_scroll
-            .scroll_to_item_strict(800, ScrollStrategy::Top);
-        cx.notify();
+    view.update(visual, |v| {
+        v.focus_content();
+        assert!(!v.tree_focused());
+        v.tree_scroll_to(800, ScrollStrategy::Top);
+        v.notify();
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.tree_scroll.0.borrow().base_handle.offset().y < px(-1000.));
-        v.set_folder_subtree("Big", false, window, cx);
-        assert!(v.tree_focus.is_focused(window));
+    view.update(visual, |v| {
+        assert!(v.tree_scroll_y() < px(-1000.));
+        v.set_folder_subtree("Big", false);
+        assert!(v.tree_focused());
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.tree.rows.len(), 1);
-        assert_eq!(v.tree_scroll.0.borrow().base_handle.offset().y, px(0.));
+    view.read_with(visual, |v| {
+        assert_eq!(v.tree().rows.len(), 1);
+        assert_eq!(v.tree_scroll_y(), px(0.));
     });
     visual.simulate_keystrokes("alt-right");
     visual.run_until_parked();
-    view.read_with(visual, |v, _| assert_eq!(v.tree.rows.len(), 1002));
-    view.update_in(visual, |v, _, cx| {
-        v.tree_scroll
-            .scroll_to_item_strict(800, ScrollStrategy::Top);
-        cx.notify();
+    view.read_with(visual, |v| assert_eq!(v.tree().rows.len(), 1002));
+    view.update(visual, |v| {
+        v.tree_scroll_to(800, ScrollStrategy::Top);
+        v.notify();
     });
     visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        assert!(v.tree_scroll.0.borrow().base_handle.offset().y < px(-1000.));
-        v.collapse_folders(cx);
+    view.update(visual, |v| {
+        assert!(v.tree_scroll_y() < px(-1000.));
+        v.collapse_folders();
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.tree_scroll.0.borrow().base_handle.offset().y, px(0.));
+    view.read_with(visual, |v| {
+        assert_eq!(v.tree_scroll_y(), px(0.));
     });
     // Reveal current also clears a Folders fold saved by an older build.
-    view.update_in(visual, |v, window, cx| {
-        v.sidebar.collapsed.insert(reader_sidebar::Section::Folders);
-        v.focus_current_folder(window, cx);
-        assert_eq!(v.tree.cursor.as_deref(), Some("Big/Sub/Note 0.md"));
+    view.update(visual, |v| {
+        v.sidebar_mut()
+            .collapsed
+            .insert(reader_sidebar::Section::Folders);
+        v.focus_current_folder();
+        assert_eq!(v.tree().cursor.as_deref(), Some("Big/Sub/Note 0.md"));
         assert!(!v
-            .sidebar
+            .sidebar()
             .collapsed
             .contains(&reader_sidebar::Section::Folders));
     });
@@ -1628,26 +1452,19 @@ fn vault_color_draws_line_and_toolbar_accent_in_every_window_of_that_vault(
     std::fs::create_dir(&other).unwrap();
     let state = fixture.path().join("state");
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        reader_ui_state::install(&state, cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+        harness::install_ui_state(&state, cx);
     });
     let open = |vault: &Path, cx: &mut gpui::TestAppContext| {
-        let mut reader = None;
-        let window = cx.add_window(|window, cx| {
-            let view = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        let view = reader.unwrap();
+        let (view, mut visual) = harness::open_window(cx, Launch::default());
         visual.simulate_resize(size(px(1200.), px(700.)));
-        view.update(&mut visual, |v, cx| {
-            v.loading = None;
-            v.vault_root = vault.to_owned();
-            v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-            v.panels.open(reader_layout::Panel::Notes);
-            cx.notify();
+        view.update(&mut visual, |v| {
+            v.clear_loading();
+            v.set_vault_root(vault.to_owned());
+            v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+            v.panels_mut().open(reader_layout::Panel::Notes);
+            v.notify();
         });
         visual.run_until_parked();
         visual
@@ -1711,30 +1528,24 @@ fn vault_color_draws_line_and_toolbar_accent_in_every_window_of_that_vault(
 #[gpui::test]
 fn sidebar_scroll_preserves_height_and_has_no_other_sections(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(cx, Launch::default());
     visual.simulate_resize(size(px(1400.), px(700.)));
     visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        v.loading = None;
-        v.vault = Arc::new(Vault::from_note_paths(
+    view.update(visual, |v| {
+        v.clear_loading();
+        v.set_vault(Arc::new(Vault::from_note_paths(
             (0..300).map(|i| format!("Note {i}.md")),
-        ));
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        )));
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
         v.sync_tree();
-        v.sidebar.pinned = (0..200).map(|i| format!("Note {i}.md")).collect();
-        v.sidebar.record_open("Note 0.md", 1);
-        cx.notify();
+        v.sidebar_mut().pinned = (0..200).map(|i| format!("Note {i}.md")).collect();
+        v.sidebar_mut().record_open("Note 0.md", 1);
+        v.notify();
     });
     visual.run_until_parked();
     let geometry = |visual: &mut gpui::VisualTestContext| {
@@ -1762,22 +1573,21 @@ fn sidebar_scroll_preserves_height_and_has_no_other_sections(cx: &mut gpui::Test
     );
     assert_eq!(before[2].top(), index_header.bottom());
     assert!(before[2].bottom() >= before[0].bottom() - px(16.));
-    view.update(visual, |v, cx| {
-        v.tree_scroll
-            .scroll_to_item_strict(150, ScrollStrategy::Top);
-        cx.notify();
+    view.update(visual, |v| {
+        v.tree_scroll_to(150, ScrollStrategy::Top);
+        v.notify();
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert!(
-            v.tree_scroll.0.borrow().base_handle.offset().y < px(-100.),
+            v.tree_scroll_y() < px(-100.),
             "real scroll positive control"
         )
     });
     assert_eq!(geometry(visual), before);
-    view.update(visual, |v, cx| {
-        v.tree_scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-        cx.notify();
+    view.update(visual, |v| {
+        v.tree_scroll_to(0, ScrollStrategy::Top);
+        v.notify();
     });
     visual.run_until_parked();
     assert_eq!(geometry(visual), before);
@@ -1792,8 +1602,8 @@ fn sidebar_pins_survive_relaunch_and_a_saved_folders_fold_hides_nothing(
 ) {
     use reader_sidebar::Section;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("vault");
@@ -1802,41 +1612,32 @@ fn sidebar_pins_survive_relaunch_and_a_saved_folders_fold_hides_nothing(
         std::fs::write(root.join(format!("Note {i:03}.md")), "# Note").unwrap();
     }
     for launch in 0..2 {
-        let mut entity = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(root.clone()),
-                        note: Some("Note 010.md".into()),
-                        index_dir: Some(fixture.path().join("cache")),
-                        session_directory: Some(fixture.path().join("state")),
-                        panel_settings_override: Some(fixture.path().join("panels.json")),
-                        ..Default::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            entity = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let view = entity.unwrap();
+        let (view, visual) = harness::open(
+            cx,
+            Launch {
+                vault: Some(root.clone()),
+                note: Some("Note 010.md".into()),
+                index_dir: Some(fixture.path().join("cache")),
+                session_directory: Some(fixture.path().join("state")),
+                panel_settings_override: Some(fixture.path().join("panels.json")),
+                ..Launch::default()
+            },
+        );
         visual.simulate_resize(size(px(1400.), px(960.)));
         visual.run_until_parked();
         if launch == 0 {
-            view.update(visual, |v, cx| {
-                v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-                v.panels.open(reader_layout::Panel::Notes);
-                v.toggle_pin("Note 001.md", cx);
-                v.toggle_section(Section::Folders, cx);
+            view.update(visual, |v| {
+                v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+                v.panels_mut().open(reader_layout::Panel::Notes);
+                v.toggle_pin("Note 001.md");
+                v.toggle_section(Section::Folders);
             });
             visual.run_until_parked();
         }
-        view.read_with(visual, |v, _| {
-            assert!(v.sidebar.is_pinned("Note 001.md"), "launch {launch}");
+        view.read_with(visual, |v| {
+            assert!(v.sidebar().is_pinned("Note 001.md"), "launch {launch}");
             assert!(
-                v.sidebar.recent.iter().any(|(p, _)| p == "Note 010.md"),
+                v.sidebar().recent.iter().any(|(p, _)| p == "Note 010.md"),
                 "launch {launch}"
             );
             assert!(
@@ -1846,7 +1647,7 @@ fn sidebar_pins_survive_relaunch_and_a_saved_folders_fold_hides_nothing(
                 "launch {launch}: the root entries stay listed"
             );
         });
-        view.update_in(visual, |_, window, _| window.remove_window());
+        view.update(visual, |v| v.remove_window());
         visual.run_until_parked();
     }
 }
@@ -1856,44 +1657,35 @@ fn sidebar_pins_survive_relaunch_and_a_saved_folders_fold_hides_nothing(
 #[gpui::test]
 fn folder_view_header_actions_and_collapse_keep_the_file_list(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("folder");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("Note.md"), "# Note").unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    open_path: Some(root.join("Note.md")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = entity.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            open_path: Some(root.join("Note.md")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     visual.simulate_resize(size(px(1400.), px(960.)));
-    view.update(visual, |v, cx| {
-        assert!(v.single_file, "exercise the non-vault launch path");
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.panel_widths.set(reader_layout::Panel::Notes, 320.);
-        v.load_quick_folder(String::new(), cx);
-        cx.notify();
+    view.update(visual, |v| {
+        assert!(v.single_file(), "exercise the non-vault launch path");
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.panel_widths_mut().set(reader_layout::Panel::Notes, 320.);
+        v.load_quick_folder(String::new());
+        v.notify();
     });
     visual.run_until_parked();
     let visible = |visual: &mut gpui::VisualTestContext| {
-        view.read_with(visual, |v, _| {
+        view.read_with(visual, |v| {
             v.sidebar_items()
                 .iter()
                 .any(|item| matches!(item, SideItem::Tree(_)))
@@ -1907,7 +1699,7 @@ fn folder_view_header_actions_and_collapse_keep_the_file_list(cx: &mut gpui::Tes
     ] {
         assert!(visual.debug_bounds(gone).is_none(), "{gone} is retired");
     }
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert_eq!(
             v.sidebar_name_menu(),
             [SidebarNameItem::SwitchVault, SidebarNameItem::RevealVault],
@@ -1928,8 +1720,8 @@ fn folder_view_header_actions_and_collapse_keep_the_file_list(cx: &mut gpui::Tes
     visual.simulate_click(collapse.center(), Modifiers::default());
     visual.run_until_parked();
     assert!(visible(visual), "Collapse all keeps the file list");
-    view.read_with(visual, |v, _| {
-        assert!(!v.sidebar.is_collapsed(reader_sidebar::Section::Folders))
+    view.read_with(visual, |v| {
+        assert!(!v.sidebar().is_collapsed(reader_sidebar::Section::Folders))
     });
 }
 
@@ -1940,40 +1732,31 @@ fn folder_view_header_actions_and_collapse_keep_the_file_list(cx: &mut gpui::Tes
 fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui::TestAppContext) {
     use reader_sidebar::Section;
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(root.join("Folder")).unwrap();
     std::fs::write(root.join("Folder/Note.md"), "# Note").unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Folder/Note.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = entity.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Folder/Note.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.run_until_parked();
     visual.simulate_resize(size(px(1400.), px(960.)));
-    view.update(visual, |v, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.panel_widths.set(reader_layout::Panel::Notes, 320.);
-        cx.notify();
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.panel_widths_mut().set(reader_layout::Panel::Notes, 320.);
+        v.notify();
     });
     visual.run_until_parked();
     let ids: &[&str] = if cfg!(any(unix, windows)) {
@@ -2034,7 +1817,7 @@ fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui
     for bounds in idle.iter().chain([&title]) {
         assert!(bounds.top() >= header.top() && bounds.bottom() <= header.bottom());
     }
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert_eq!(
             v.sidebar_name_menu(),
             [
@@ -2061,7 +1844,7 @@ fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui
     ] {
         assert!(visual.debug_bounds(gone).is_none(), "{gone} is retired");
     }
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert!(matches!(
             v.sidebar_items().first(),
             Some(SideItem::Tree(row)) if row.path == "Folder" && row.depth == 0
@@ -2079,28 +1862,23 @@ fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui
     let collapse = visual.debug_bounds("sidebar-collapse-all").unwrap();
     visual.simulate_click(collapse.center(), Modifiers::default());
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(!v.tree.rows.iter().any(|row| row.path == "Folder/Note.md"));
-        assert!(v.tree.rows.iter().any(|row| row.path == "Folder"));
+    view.read_with(visual, |v| {
+        assert!(!v.tree().rows.iter().any(|row| row.path == "Folder/Note.md"));
+        assert!(v.tree().rows.iter().any(|row| row.path == "Folder"));
     });
     assert!(visual.debug_bounds("sidebar-tree-body").is_some());
     // Show hidden is a toggle that keeps its slot.
     let hidden = visual.debug_bounds("sidebar-show-hidden").unwrap();
     visual.simulate_click(hidden.center(), Modifiers::default());
     visual.run_until_parked();
-    view.read_with(visual, |v, _| assert!(v.sidebar.show_hidden));
+    view.read_with(visual, |v| assert!(v.sidebar().show_hidden));
     assert_eq!(slots(visual), idle, "toggling Show hidden moves nothing");
     visual.simulate_click(hidden.center(), Modifiers::default());
     visual.run_until_parked();
-    view.read_with(visual, |v, _| assert!(!v.sidebar.show_hidden));
+    view.read_with(visual, |v| assert!(!v.sidebar().show_hidden));
     // The retired «Folders only» key does nothing to the sidebar now.
-    view.update_in(visual, |v, window, cx| {
-        v.pane
-            .content
-            .read(cx)
-            .focus_handle()
-            .clone()
-            .focus(window, cx);
+    view.update(visual, |v| {
+        v.focus_content();
     });
     visual.simulate_keystrokes(if cfg!(target_os = "macos") {
         "cmd-shift-left"
@@ -2108,8 +1886,8 @@ fn sidebar_header_is_one_row_with_fixed_actions_and_no_folders_row(cx: &mut gpui
         "ctrl-shift-left"
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(!v.sidebar.is_collapsed(Section::Folders))
+    view.read_with(visual, |v| {
+        assert!(!v.sidebar().is_collapsed(Section::Folders))
     });
     assert!(visual.debug_bounds("sidebar-sections-toggle").is_none());
     assert_eq!(
@@ -2140,59 +1918,50 @@ fn project_workspace_suppresses_stale_folder_panel_and_its_layout_width(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(root.join("Work/Proj/docs")).unwrap();
     std::fs::write(root.join("Work/Proj/Plan.md"), "# Plan").unwrap();
     std::fs::write(root.join("Other.md"), "# Other").unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Work/Proj/Plan.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = entity.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Work/Proj/Plan.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(960.)));
-    view.update(visual, |v, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        cx.notify();
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.notify();
     });
     visual.run_until_parked();
     assert!(
         visual.debug_bounds("sidebar-tree-body").is_some(),
         "Files positive control"
     );
-    view.update(visual, |v, cx| {
-        v.tree.scope_to("Work/Proj");
-        v.project_navigation.active = Some(okilum_t3::projects::Project {
-            folder: v.vault_root.join("Work/Proj"),
+    view.update(visual, |v| {
+        v.tree_mut().scope_to("Work/Proj");
+        v.set_active_project(Some(okilum_t3::projects::Project {
+            folder: v.vault_root().join("Work/Proj"),
             name: "Proj".into(),
             kind: okilum_t3::projects::Kind::Code,
             environment: None,
             manager_project: None,
             manager: okilum_t3::projects::Manager::NotStarted,
             appearance: Default::default(),
-        });
+        }));
         // Leave Notes enabled, as a stale restore or another command can.
-        assert!(v.panels.notes);
-        cx.notify();
+        assert!(v.panels().notes);
+        v.notify();
     });
     visual.run_until_parked();
     for width in [1400., 800., 600.] {
@@ -2207,10 +1976,10 @@ fn project_workspace_suppresses_stale_folder_panel_and_its_layout_width(
         assert!(visual.debug_bounds("title-recent").is_some());
         assert!(visual.debug_bounds("title-pinned").is_some());
         assert!(visual.debug_bounds("reader-search").is_some());
-        view.read_with(visual, |v, _| {
-            assert!(v.panels.notes, "presentation must not rewrite raw state");
+        view.read_with(visual, |v| {
+            assert!(v.panels().notes, "presentation must not rewrite raw state");
             assert_eq!(
-                v.workspace_panels().widths(&v.panel_widths, width).notes,
+                v.workspace_panels().widths(v.panel_widths(), width).notes,
                 0.
             );
         });
@@ -2222,8 +1991,8 @@ fn project_workspace_suppresses_stale_folder_panel_and_its_layout_width(
 #[gpui::test]
 fn typed_projects_do_not_reappear_as_sidebar_sections(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
@@ -2235,40 +2004,30 @@ fn typed_projects_do_not_reappear_as_sidebar_sections(cx: &mut gpui::TestAppCont
     }
     std::fs::write(root.join(first), source).unwrap();
     std::fs::write(root.join(done), source.replace("active", "closed")).unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some(first.into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = entity.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some(first.into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(960.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
         v.sync_tree();
-        cx.notify();
-        let _ = window;
+        v.notify();
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
+    view.read_with(visual, |v| {
         assert_eq!(
-            v.projects.rows().len(),
+            v.projects().rows().len(),
             2,
             "typed project inventory positive control"
         );
@@ -2284,8 +2043,8 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
@@ -2298,56 +2057,47 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     std::fs::write(root.join("Areas/apertune/specs/Spec.md"), "# Spec\n").unwrap();
     std::fs::write(root.join("Areas/plain/Note.md"), "# Note\n").unwrap();
     std::fs::write(root.join("Areas/other/@Index.md"), "# Other\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Start.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Start.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        cx.notify();
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.notify();
     });
     visual.run_until_parked();
     let row = |visual: &mut gpui::VisualTestContext, path: &str| {
-        view.update_in(visual, |v, _, _| {
-            v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        view.update(visual, |v| {
+            v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
             v.sync_tree();
-            v.tree.rows.iter().find(|r| r.path == path).cloned()
+            v.tree().rows.iter().find(|r| r.path == path).cloned()
         })
     };
     // (open note, tree selection, highlighted row), after the tree has
     // caught up with the open note.
     let state = |visual: &mut gpui::VisualTestContext| {
-        view.update_in(visual, |v, _, _| {
-            v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        view.update(visual, |v| {
+            v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
             v.sync_tree();
             (
-                v.pane.current_rel.clone(),
-                v.tree.cursor.clone(),
+                v.current_rel().to_owned(),
+                v.tree().cursor.clone(),
                 v.tree_current(),
             )
         })
     };
     let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
-        view.update(visual, |_, cx| cx.notify());
+        view.update(visual, |v| v.notify());
         visual.run_until_parked();
         visual.update(|window, cx| window.simulate_next_frame(cx));
         let bounds = visual
@@ -2358,7 +2108,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     };
     // A real double click: a first click, then a second with click_count 2.
     let double_click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
-        view.update(visual, |_, cx| cx.notify());
+        view.update(visual, |v| v.notify());
         visual.run_until_parked();
         visual.update(|window, cx| window.simulate_next_frame(cx));
         let at = visual
@@ -2393,9 +2143,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
         "one click never expands"
     );
     assert_eq!(state(visual), want("Start.md", "Areas", "Start.md"));
-    view.update_in(visual, |v, window, _| {
-        assert!(v.tree_focus.is_focused(window))
-    });
+    view.update(visual, |v| assert!(v.tree_focused()));
 
     // A double click on a folder without an index note only expands it.
     double_click(visual, "tree-row-Areas");
@@ -2420,27 +2168,25 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
         state(visual),
         want(index, "Areas/apertune", "Areas/apertune")
     );
-    view.update_in(visual, |v, window, _| {
-        assert!(v.tree_focus.is_focused(window))
-    });
+    view.update(visual, |v| assert!(v.tree_focused()));
 
     // The index row stays listed without Show hidden files: first in its
     // folder (above the subfolder), flagged for its muted style and icon.
-    view.read_with(visual, |v, _| {
-        assert!(!v.tree.show_hidden());
-        let paths: Vec<_> = v.tree.rows.iter().map(|r| r.path.as_str()).collect();
+    view.read_with(visual, |v| {
+        assert!(!v.tree().show_hidden());
+        let paths: Vec<_> = v.tree().rows.iter().map(|r| r.path.as_str()).collect();
         let folder = paths.iter().position(|p| *p == "Areas/apertune").unwrap();
         assert_eq!(
             paths[folder + 1..folder + 4],
             [index, "Areas/apertune/specs", "Areas/apertune/Alpha.md"]
         );
-        let rows: Vec<_> = v.tree.rows.iter().filter(|r| r.index).collect();
+        let rows: Vec<_> = v.tree().rows.iter().filter(|r| r.index).collect();
         assert_eq!(rows.len(), 1, "only the open folder's index is listed");
         assert_eq!(rows[0].path, index);
         assert!(!rows[0].hidden);
         // Positive control: an ordinary note is not an index row.
         assert!(
-            !v.tree
+            !v.tree()
                 .rows
                 .iter()
                 .find(|r| r.path == "Areas/apertune/Alpha.md")
@@ -2451,9 +2197,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
 
     // One click on an expanded folder neither collapses it nor opens
     // its index.
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("Start.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("Start.md", None));
     visual.run_until_parked();
     click(visual, "tree-row-Areas/apertune");
     assert!(
@@ -2480,7 +2224,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     );
 
     // The chevron only toggles: nothing opens, the selection stays.
-    view.update(visual, |v, _| v.tree.cursor = some("Areas/plain"));
+    view.update(visual, |v| v.tree_mut().cursor = some("Areas/plain"));
     click(visual, "folder-disclosure-Areas/apertune");
     assert!(!row(visual, "Areas/apertune").unwrap().expanded);
     click(visual, "folder-disclosure-Areas/other");
@@ -2491,7 +2235,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     assert_eq!(state(visual).1, some("Areas/plain"));
 
     // Reveal current with the index opened through its folder: the folder.
-    view.update_in(visual, |v, window, cx| v.focus_current_folder(window, cx));
+    view.update(visual, |v| v.focus_current_folder());
     visual.run_until_parked();
     assert_eq!(state(visual).1, some("Areas/apertune"));
 
@@ -2499,7 +2243,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     // Reveal current keeps it.
     click(visual, "tree-row-Areas/apertune/@index.md");
     assert_eq!(state(visual), want(index, index, index));
-    view.update_in(visual, |v, window, cx| v.focus_current_folder(window, cx));
+    view.update(visual, |v| v.focus_current_folder());
     visual.run_until_parked();
     assert_eq!(state(visual), want(index, index, index));
     // One click on the folder moves only the selection; the open index
@@ -2524,12 +2268,10 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     // another note) stands on its folder too.
     click(visual, "tree-row-Areas/apertune/@index.md");
     assert_eq!(state(visual).1, some(index));
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("Start.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("Start.md", None));
     visual.run_until_parked();
     assert_eq!(state(visual).0, "Start.md");
-    view.update_in(visual, |v, window, cx| v.open_note(index, None, window, cx));
+    view.update(visual, |v| v.open_note(index, None));
     visual.run_until_parked();
     assert_eq!(
         state(visual),
@@ -2549,7 +2291,7 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     assert!(!row(visual, "Areas/plain").unwrap().expanded);
     // Reveal current folded «Areas/other» away again.
     assert!(!row(visual, "Areas/other").unwrap().expanded);
-    view.update(visual, |v, _| v.tree.cursor = some("Areas/other"));
+    view.update(visual, |v| v.tree_mut().cursor = some("Areas/other"));
     visual.simulate_keystrokes("right");
     visual.run_until_parked();
     assert!(row(visual, "Areas/other").unwrap().expanded);
@@ -2582,13 +2324,11 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
     assert_eq!(state(visual), want(other, "Areas/other", "Areas/other"));
     // From another open note, Open on the collapsed folder expands it
     // and opens its index.
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("Start.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("Start.md", None));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        v.tree.cursor = some("Areas/other");
-        v.tree_focus.focus(window, cx);
+    view.update(visual, |v| {
+        v.tree_mut().cursor = some("Areas/other");
+        v.focus_tree();
     });
     visual.simulate_keystrokes(open);
     visual.run_until_parked();
@@ -2603,8 +2343,8 @@ fn folder_click_selects_double_click_and_open_key_open_its_index_and_the_chevron
 #[gpui::test]
 fn double_click_on_a_folder_name_toggles_the_folder(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
@@ -2612,39 +2352,30 @@ fn double_click_on_a_folder_name_toggles_the_folder(cx: &mut gpui::TestAppContex
     std::fs::write(root.join("Start.md"), "# Start\n").unwrap();
     std::fs::write(root.join("Areas/apertune/@index.md"), "# Apertune\n").unwrap();
     std::fs::write(root.join("Areas/apertune/Alpha.md"), "# Alpha\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Start.md".into()),
-                    index_dir: Some(temp.path().join("cache")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Start.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            session_directory: Some(temp.path().join("state")),
+            panel_settings_override: Some(temp.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
-    view.update(visual, |v, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        cx.notify();
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.notify();
     });
     visual.run_until_parked();
     let expanded = |visual: &mut gpui::VisualTestContext, path: &str| {
-        view.update_in(visual, |v, _, _| {
-            v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        view.update(visual, |v| {
+            v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
             v.sync_tree();
-            v.tree
+            v.tree()
                 .rows
                 .iter()
                 .find(|r| r.path == path)
@@ -2653,14 +2384,14 @@ fn double_click_on_a_folder_name_toggles_the_folder(cx: &mut gpui::TestAppContex
         })
     };
     let state = |visual: &mut gpui::VisualTestContext| {
-        view.update_in(visual, |v, _, _| {
-            v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        view.update(visual, |v| {
+            v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
             v.sync_tree();
-            (v.pane.current_rel.clone(), v.tree.cursor.clone())
+            (v.current_rel().to_owned(), v.tree().cursor.clone())
         })
     };
     let bounds = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
-        view.update(visual, |_, cx| cx.notify());
+        view.update(visual, |v| v.notify());
         visual.run_until_parked();
         visual.update(|window, cx| window.simulate_next_frame(cx));
         visual
@@ -2718,9 +2449,7 @@ fn double_click_on_a_folder_name_toggles_the_folder(cx: &mut gpui::TestAppContex
     double_click(visual, "tree-row-Areas/apertune");
     assert!(!expanded(visual, folder), "an expanded folder collapses");
     assert_eq!(state(visual), opened());
-    view.update_in(visual, |v, window, _| {
-        assert!(v.tree_focus.is_focused(window))
-    });
+    view.update(visual, |v| assert!(v.tree_focused()));
 
     // And back again.
     double_click(visual, "tree-row-Areas/apertune");
@@ -2744,10 +2473,10 @@ fn double_click_on_a_folder_name_toggles_the_folder(cx: &mut gpui::TestAppContex
 fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui::TestAppContext) {
     let state = tempfile::tempdir().unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
         // The tree follows the open note only with auto-reveal on (#1762).
-        reader_ui_state::install(state.path(), cx);
+        harness::install_ui_state(state.path(), cx);
         reader_ui_state::set_tree_auto_reveal(true, cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader348-tree-{}", uuid::Uuid::new_v4()));
@@ -2756,32 +2485,23 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
     }
     std::fs::write(root.join("Work/Projects/Cafe/Plan.md"), "# Plan\n\nText.\n").unwrap();
     std::fs::write(root.join("Work/Projects/Cafe/Menu.md"), "# Menu\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Work/Projects/Cafe/Plan.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Work/Projects/Cafe/Plan.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1400.), px(860.)));
-    view.update_in(visual, |v, window, cx| {
-        v.panel_settings = None;
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
+    view.update(visual, |v| {
+        v.set_panel_settings(None);
+        v.toggle_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
     let paths = |visual: &mut gpui::VisualTestContext| {
-        view.read_with(visual, |v, _| {
-            v.tree
+        view.read_with(visual, |v| {
+            v.tree()
                 .rows
                 .iter()
                 .map(|r| r.path.clone())
@@ -2801,22 +2521,22 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
         ]
     );
     // Docked: choosing a note keeps the navigator open.
-    view.update_in(visual, |v, window, cx| {
-        let row = v.tree.rows[4].clone();
-        v.activate_tree_row(&row, window, cx);
+    view.update(visual, |v| {
+        let row = v.tree().rows[4].clone();
+        v.activate_tree_row(&row);
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.current_rel, "Work/Projects/Cafe/Menu.md");
-        assert!(v.panels.visible(
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "Work/Projects/Cafe/Menu.md");
+        assert!(v.panels().visible(
             reader_layout::Panel::Notes,
-            f32::from(v.body_bounds.size.width)
+            f32::from(v.body_bounds().size.width)
         ));
     });
     // Folder rows toggle; the expanded Home folder shows its empty child.
-    view.update_in(visual, |v, window, cx| {
-        let row = v.tree.rows[0].clone();
-        v.activate_tree_row(&row, window, cx);
+    view.update(visual, |v| {
+        let row = v.tree().rows[0].clone();
+        v.activate_tree_row(&row);
     });
     visual.run_until_parked();
     assert!(paths(visual).contains(&"Home/Empty".to_string()));
@@ -2824,85 +2544,87 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
     // creates an overlay, and choosing a note dismisses it (#677).
     visual.simulate_resize(size(px(800.), px(860.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(!v.panels.visible(
+    view.update(visual, |v| {
+        assert!(!v.panels().visible(
             reader_layout::Panel::Notes,
-            f32::from(v.body_bounds.size.width)
+            f32::from(v.body_bounds().size.width)
         ));
-        v.focus_sidebar_search(window, cx);
+        v.focus_sidebar_search();
         v.select_panel_note(
             reader_layout::Panel::Notes,
             "Work/Projects/Cafe/Plan.md",
             None,
-            window,
-            cx,
         );
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.pane.current_rel, "Work/Projects/Cafe/Plan.md");
-        assert!(!v.panels.visible(
+    view.read_with(visual, |v| {
+        assert_eq!(v.current_rel(), "Work/Projects/Cafe/Plan.md");
+        assert!(!v.panels().visible(
             reader_layout::Panel::Notes,
-            f32::from(v.body_bounds.size.width)
+            f32::from(v.body_bounds().size.width)
         ));
     });
-    view.update_in(visual, |v, window, cx| v.focus_sidebar_search(window, cx));
+    view.update(visual, |v| v.focus_sidebar_search());
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-notes-panel").is_some());
-    view.update_in(visual, |v, window, cx| {
+    view.update(visual, |v| {
         let row = v
-            .tree
+            .tree()
             .rows
             .iter()
             .find(|r| r.path == "Work/Projects/Cafe/Menu.md")
             .unwrap()
             .clone();
-        v.activate_tree_row(&row, window, cx);
+        v.activate_tree_row(&row);
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-notes-panel").is_none());
-    view.update_in(visual, |v, window, cx| {
-        assert_eq!(v.pane.current_rel, "Work/Projects/Cafe/Menu.md");
-        assert!(v.pane.content.read(cx).focus_handle().is_focused(window));
-        assert!(v.panels.notes, "wide sidebar preference survives selection");
-        v.open_note("Work/Projects/Cafe/Plan.md", None, window, cx);
+    view.update(visual, |v| {
+        assert_eq!(v.current_rel(), "Work/Projects/Cafe/Menu.md");
+        assert!(v.content_focused());
+        assert!(
+            v.panels().notes,
+            "wide sidebar preference survives selection"
+        );
+        v.open_note("Work/Projects/Cafe/Plan.md", None);
     });
     // Breadcrumbs (#366): with the sidebar closed, a folder crumb
     // shows the tree, selects and expands the folder.
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        v.close_panel(reader_layout::Panel::Notes, window, cx);
-        v.tree.toggle("Work/Projects");
+    view.update(visual, |v| {
+        v.close_panel(reader_layout::Panel::Notes);
+        v.tree_mut().toggle("Work/Projects");
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(!v.panels.visible(
+    view.read_with(visual, |v| {
+        assert!(!v.panels().visible(
             reader_layout::Panel::Notes,
-            f32::from(v.body_bounds.size.width)
+            f32::from(v.body_bounds().size.width)
         ));
-        assert!(!v.tree.rows.iter().any(|r| r.path == "Work/Projects/Cafe"));
+        assert!(!v.tree().rows.iter().any(|r| r.path == "Work/Projects/Cafe"));
     });
-    view.update_in(visual, |v, window, cx| {
-        v.reveal_in_tree("Work/Projects", window, cx)
-    });
+    view.update(visual, |v| v.reveal_in_tree("Work/Projects"));
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert!(v.panels.visible(
+    view.read_with(visual, |v| {
+        assert!(v.panels().visible(
             reader_layout::Panel::Notes,
-            f32::from(v.body_bounds.size.width)
+            f32::from(v.body_bounds().size.width)
         ));
-        assert_eq!(v.tree.cursor.as_deref(), Some("Work/Projects"));
-        assert!(v.tree.rows.iter().any(|r| r.path == "Work/Projects/Cafe"));
+        assert_eq!(v.tree().cursor.as_deref(), Some("Work/Projects"));
+        assert!(v.tree().rows.iter().any(|r| r.path == "Work/Projects/Cafe"));
     });
     // The current-note crumb reveals the note itself.
-    view.update_in(visual, |v, window, cx| {
-        let current = v.pane.current_rel.clone();
-        v.reveal_in_tree(&current, window, cx)
+    view.update(visual, |v| {
+        let current = v.current_rel().to_owned();
+        v.reveal_in_tree(&current)
     });
     visual.run_until_parked();
-    view.read_with(visual, |v, _| {
-        assert_eq!(v.tree.cursor.as_deref(), Some("Work/Projects/Cafe/Plan.md"));
+    view.read_with(visual, |v| {
+        assert_eq!(
+            v.tree().cursor.as_deref(),
+            Some("Work/Projects/Cafe/Plan.md")
+        );
     });
     // Search lives in the app header, independent of sidebar width.
     let header_button = visual.debug_bounds("sidebar-search").unwrap();
@@ -2910,25 +2632,25 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
     assert!(header_button.bottom() <= panel.top() + px(READER_HEADER_HEIGHT));
     assert!(visual.debug_bounds("sidebar-search-shortcut").is_none());
     assert!(visual.debug_bounds("reader-close-notes-preserve").is_none());
-    view.update(visual, |v, cx| {
-        v.panel_widths.notes = 200.;
-        cx.notify();
+    view.update(visual, |v| {
+        v.panel_widths_mut().notes = 200.;
+        v.notify();
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("sidebar-search").is_some());
     assert!(visual.debug_bounds("sidebar-search-shortcut").is_none());
-    view.update(visual, |v, cx| {
-        v.panel_widths.notes = 280.;
-        cx.notify();
+    view.update(visual, |v| {
+        v.panel_widths_mut().notes = 280.;
+        v.notify();
     });
     visual.run_until_parked();
-    let saved_panels = view.read_with(visual, |v, _| v.panels.clone());
+    let saved_panels = view.read_with(visual, |v| v.panels().clone());
     visual.simulate_resize(size(px(800.), px(860.)));
     visual.run_until_parked();
     for side in [reader_layout::Panel::Notes, reader_layout::Panel::Backlinks] {
-        view.update(visual, |v, cx| {
-            v.panels.open(side);
-            cx.notify();
+        view.update(visual, |v| {
+            v.panels_mut().open(side);
+            v.notify();
         });
         visual.run_until_parked();
         let backdrop = visual
@@ -2942,15 +2664,15 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
             Modifiers::default(),
         );
         visual.run_until_parked();
-        view.read_with(visual, |v, _| assert!(!v.panels.visible(side, 800.)));
-        view.update(visual, |v, cx| {
-            v.panels.open(side);
-            cx.notify();
+        view.read_with(visual, |v| assert!(!v.panels().visible(side, 800.)));
+        view.update(visual, |v| {
+            v.panels_mut().open(side);
+            v.notify();
         });
         visual.run_until_parked();
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        view.read_with(visual, |v, _| assert!(v.panels.visible(side, 800.)));
+        view.read_with(visual, |v| assert!(v.panels().visible(side, 800.)));
         if side == reader_layout::Panel::Notes {
             // #773: the old chord now splits the view and no longer
             // toggles the sidebar; pressing it again unsplits.
@@ -2961,16 +2683,13 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
             };
             visual.simulate_keystrokes(split_key);
             visual.run_until_parked();
-            view.read_with(visual, |v, _| {
-                assert!(v.panels.visible(side, 800.));
-                assert!(
-                    v.split.is_some(),
-                    "positive control: the chord split the view"
-                );
+            view.read_with(visual, |v| {
+                assert!(v.panels().visible(side, 800.));
+                assert!(v.split_open(), "positive control: the chord split the view");
             });
             visual.simulate_keystrokes(split_key);
             visual.run_until_parked();
-            view.read_with(visual, |v, _| assert!(v.split.is_none()));
+            view.read_with(visual, |v| assert!(!v.split_open()));
         }
         visual.simulate_keystrokes(if side == reader_layout::Panel::Notes {
             NOTES_KEY
@@ -2978,11 +2697,11 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
             BACKLINKS_KEY
         });
         visual.run_until_parked();
-        view.read_with(visual, |v, _| assert!(!v.panels.visible(side, 800.)));
+        view.read_with(visual, |v| assert!(!v.panels().visible(side, 800.)));
     }
-    view.update(visual, |v, cx| {
-        v.panels = saved_panels;
-        cx.notify();
+    view.update(visual, |v| {
+        *v.panels_mut() = saved_panels;
+        v.notify();
     });
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
@@ -2992,57 +2711,50 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
         .debug_bounds("sidebar-search")
         .expect("search button rendered");
     visual.simulate_click(button.center(), Modifiers::default());
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.quick_open.open);
-        assert!(v
-            .quick_open
-            .input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window));
-        v.quick_open
-            .input
-            .update(cx, |input, cx| input.set_value("Menu", window, cx));
+    view.update(visual, |v| {
+        assert!(v.quick_open_shown());
+        assert!(v.quick_open_focused());
+        v.set_quick_open_query("Menu");
     });
     visual.run_until_parked();
     assert_eq!(paths(visual), before);
-    view.update_in(visual, |v, window, cx| v.close_quick_open(window, cx));
+    view.update(visual, |v| v.close_quick_open());
     // Keyboard activation shares the same palette; merely focusing the
     // sidebar does not open it.
-    view.update_in(visual, |v, window, cx| {
-        v.focus_sidebar_search(window, cx);
-        assert!(!v.quick_open.open);
+    view.update(visual, |v| {
+        v.focus_sidebar_search();
+        assert!(!v.quick_open_shown());
     });
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.quick_open.open);
-        v.close_quick_open(window, cx);
+    view.update(visual, |v| {
+        assert!(v.quick_open_shown());
+        v.close_quick_open();
     });
     visual.simulate_keystrokes("ctrl-k");
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.quick_open.open);
-        v.close_quick_open(window, cx);
+    view.update(visual, |v| {
+        assert!(v.quick_open_shown());
+        v.close_quick_open();
     });
     // Sections (#369): Recent remembers opens, pins toggle, and fresh
     // notes without incoming links are computed into Inbox.
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
+    view.update(visual, |v| {
         assert_eq!(
-            v.sidebar.recent.first().map(|(p, _)| p.as_str()),
+            v.sidebar().recent.first().map(|(p, _)| p.as_str()),
             Some("Work/Projects/Cafe/Plan.md")
         );
         assert!(v
-            .sidebar
+            .sidebar()
             .recent
             .iter()
             .any(|(p, _)| p == "Work/Projects/Cafe/Menu.md"));
         assert!(matches!(v.sidebar_items().first(), Some(SideItem::Tree(_))));
-        v.toggle_pin("Work/Projects", cx);
-        assert!(v.sidebar.is_pinned("Work/Projects"));
+        v.toggle_pin("Work/Projects");
+        assert!(v.sidebar().is_pinned("Work/Projects"));
         let inbox: Vec<_> = v
-            .inbox
+            .inbox()
             .iter()
             .map(|i| (i.path.as_str(), i.reason))
             .collect();
@@ -3054,55 +2766,49 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
             "fresh unlinked note in Inbox: {inbox:?}"
         );
         // A Folders fold saved by an older build hides nothing (#1512).
-        v.toggle_section(reader_sidebar::Section::Folders, cx);
+        v.toggle_section(reader_sidebar::Section::Folders);
         assert!(v
             .sidebar_items()
             .iter()
             .any(|item| matches!(item, SideItem::Tree(..))));
-        v.toggle_section(reader_sidebar::Section::Folders, cx);
+        v.toggle_section(reader_sidebar::Section::Folders);
     });
     // Find keeps docked panels open and Escape clears/closes it.
     visual.simulate_resize(size(px(1400.), px(860.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        v.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
-        v.panels.open(reader_layout::Panel::Notes);
-        v.panels.open(reader_layout::Panel::Backlinks);
-        let width = f32::from(v.body_bounds.size.width);
-        assert!(v.panels.visible(reader_layout::Panel::Notes, width));
-        v.open_find(window, cx);
-        assert!(v.panels.visible(reader_layout::Panel::Notes, width));
-        assert!(v.panels.visible(reader_layout::Panel::Backlinks, width));
-        v.pane
-            .find_input
-            .update(cx, |input, cx| input.set_value("Text", window, cx));
+    view.update(visual, |v| {
+        v.sidebar_mut().left_mode = reader_sidebar::LeftMode::Tree;
+        v.panels_mut().open(reader_layout::Panel::Notes);
+        v.panels_mut().open(reader_layout::Panel::Backlinks);
+        let width = f32::from(v.body_bounds().size.width);
+        assert!(v.panels().visible(reader_layout::Panel::Notes, width));
+        v.open_find();
+        assert!(v.panels().visible(reader_layout::Panel::Notes, width));
+        assert!(v.panels().visible(reader_layout::Panel::Backlinks, width));
+        v.set_find_query("Text");
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.pane.find_open, "positive control: find is open");
-        v.dismiss(window, cx);
-        assert!(v.pane.find_open);
-        assert!(v.pane.find_input.read(cx).value().is_empty());
-        v.dismiss(window, cx);
-        assert!(!v.pane.find_open);
+    view.update(visual, |v| {
+        assert!(v.find_open(), "positive control: find is open");
+        v.dismiss();
+        assert!(v.find_open());
+        assert!(v.find_input().read(v.cx()).value().is_empty());
+        v.dismiss();
+        assert!(!v.find_open());
     });
-    view.update_in(visual, |v, window, cx| {
+    view.update(visual, |v| {
         // Find marks follow the find field the same way.
-        v.open_find(window, cx);
-        v.pane
-            .find_input
-            .update(cx, |input, cx| input.set_value("Text", window, cx));
-        v.run_find(window, cx);
+        v.open_find();
+        v.set_find_query("Text");
+        v.run_find();
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.pane.content.read(cx).search_status().1 > 0);
-        v.pane
-            .find_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        v.run_find(window, cx);
-        assert_eq!(v.pane.content.read(cx).search_status().1, 0);
-        v.close_find(window, cx);
+    view.update(visual, |v| {
+        assert!(v.content().read(v.cx()).search_status().1 > 0);
+        v.set_find_query("");
+        v.run_find();
+        assert_eq!(v.content().read(v.cx()).search_status().1, 0);
+        v.close_find();
     });
     let _ = std::fs::remove_dir_all(root);
 }
@@ -3110,8 +2816,8 @@ fn reader_folder_tree_reveals_current_and_panels_survive_selection(cx: &mut gpui
 #[gpui::test]
 fn reader_compact_clamp_preserves_nonzero_document_position(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root =
         std::env::temp_dir().join(format!("okilum-reader321-scroll-{}", uuid::Uuid::new_v4()));
@@ -3126,46 +2832,37 @@ fn reader_compact_clamp_preserves_nonzero_document_position(cx: &mut gpui::TestA
             .join(" ")
     );
     std::fs::write(root.join("wrapped.md"), &source).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("wrapped.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("wrapped.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1600.), px(860.)));
-    view.update_in(visual, |v, window, cx| {
-        v.panel_settings = None;
-        v.panel_widths = reader_layout::Widths {
+    view.update(visual, |v| {
+        v.set_panel_settings(None);
+        *v.panel_widths_mut() = reader_layout::Widths {
             notes: 662.8242,
             backlinks: 355.79297,
         };
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
+        v.toggle_panel(reader_layout::Panel::Backlinks);
+        v.toggle_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
-        v.pane.content.read(cx).list_state().scroll_by(px(180.));
-        cx.notify();
+    view.update(visual, |v| {
+        v.list_state().scroll_by(px(180.));
+        v.notify();
     });
     visual.run_until_parked();
-    let before = view.read_with(visual, |v, cx| {
-        let p = v.pane.content.read(cx).list_state().logical_scroll_top();
+    let before = view.read_with(visual, |v| {
+        let p = v.list_state().logical_scroll_top();
         (
-            v.pane.content.entity_id(),
-            v.pane.current_rel.clone(),
-            v.vault_root.clone(),
-            v.pane.navigation.history.clone(),
+            v.content_id(),
+            v.current_rel().to_owned(),
+            v.vault_root().to_owned(),
+            v.navigation_history().to_vec(),
             p.item_ix,
             p.offset_in_item,
         )
@@ -3178,7 +2875,7 @@ fn reader_compact_clamp_preserves_nonzero_document_position(cx: &mut gpui::TestA
     visual.simulate_resize(size(px(600.), px(860.)));
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-notes-panel").is_none());
-    view.update_in(visual, |v, window, cx| v.focus_sidebar_search(window, cx));
+    view.update(visual, |v| v.focus_sidebar_search());
     visual.run_until_parked();
     assert_eq!(
         visual
@@ -3188,8 +2885,8 @@ fn reader_compact_clamp_preserves_nonzero_document_position(cx: &mut gpui::TestA
             .width,
         px(552.)
     );
-    view.read_with(visual, |v, cx| {
-        let position = v.pane.content.read(cx).list_state().logical_scroll_top();
+    view.read_with(visual, |v| {
+        let position = v.list_state().logical_scroll_top();
         assert_eq!(
             (position.item_ix, position.offset_in_item),
             (before.4, before.5)
@@ -3197,16 +2894,16 @@ fn reader_compact_clamp_preserves_nonzero_document_position(cx: &mut gpui::TestA
     });
     visual.simulate_resize(size(px(1600.), px(860.)));
     visual.run_until_parked();
-    let after = view.read_with(visual, |v, cx| {
-        assert_eq!(v.panel_widths.notes, 662.8242);
-        assert_eq!(v.panel_widths.backlinks, 355.79297);
-        assert_eq!(v.pane.note_source, source);
-        let p = v.pane.content.read(cx).list_state().logical_scroll_top();
+    let after = view.read_with(visual, |v| {
+        assert_eq!(v.panel_widths().notes, 662.8242);
+        assert_eq!(v.panel_widths().backlinks, 355.79297);
+        assert_eq!(v.note_source(), source);
+        let p = v.list_state().logical_scroll_top();
         (
-            v.pane.content.entity_id(),
-            v.pane.current_rel.clone(),
-            v.vault_root.clone(),
-            v.pane.navigation.history.clone(),
+            v.content_id(),
+            v.current_rel().to_owned(),
+            v.vault_root().to_owned(),
+            v.navigation_history().to_vec(),
             p.item_ix,
             p.offset_in_item,
         )
@@ -3224,8 +2921,8 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader321-wrap-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -3239,28 +2936,19 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
         "Replacement document has different content.",
     )
     .unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("wrapped.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("wrapped.md".into()),
+            ..Launch::default()
+        },
+    );
     visual.simulate_resize(size(px(1366.), px(768.)));
-    view.update_in(visual, |v, window, cx| {
-        v.panel_settings = None;
-        v.panel_widths = reader_layout::Widths::default();
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
+    view.update(visual, |v| {
+        v.set_panel_settings(None);
+        *v.panel_widths_mut() = reader_layout::Widths::default();
+        v.toggle_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
     let document = visual.debug_bounds("reader-document").unwrap();
@@ -3275,10 +2963,10 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
         visual.run_until_parked();
     };
     select(visual, first);
-    let first_text = view.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
+    let first_text = view.read_with(visual, |v| v.selected_text());
     assert!(!first_text.trim().is_empty());
     select(visual, later);
-    let selected = view.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
+    let selected = view.read_with(visual, |v| v.selected_text());
     assert!(
         !selected.trim().is_empty(),
         "later wrapped-line positive control"
@@ -3294,13 +2982,11 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
         selected_range.start > source.find(first_text.trim()).unwrap() + first_text.trim().len(),
         "selection is on a later visual line"
     );
-    let entity = view.read_with(visual, |v, _| v.pane.content.entity_id());
+    let entity = view.read_with(visual, |v| v.content_id());
     let anchor = visual.debug_bounds("reader-notes-splitter-anchor").unwrap();
     let start = point(anchor.left(), anchor.top() + px(140.));
     visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-    view.read_with(visual, |v, cx| {
-        assert_eq!(v.pane.content.read(cx).selected_text(), selected)
-    });
+    view.read_with(visual, |v| assert_eq!(v.selected_text(), selected));
     visual.simulate_mouse_move(
         start + point(px(35.), px(0.)),
         MouseButton::Left,
@@ -3320,9 +3006,9 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
     assert!(
         visual.debug_bounds("reader-document").unwrap().size.width < document.size.width - px(100.)
     );
-    view.read_with(visual, |v, cx| {
+    view.read_with(visual, |v| {
         assert_eq!(
-            v.pane.content.read(cx).selected_text(),
+            v.selected_text(),
             selected,
             "settled wrapped reflow after real Notes resize"
         )
@@ -3331,35 +3017,35 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
         let control = visual.debug_bounds("reader-notes-preserve").unwrap();
         visual.simulate_click(control.center(), Modifiers::default());
         visual.run_until_parked();
-        view.read_with(visual, |v, cx| {
-            let current = v.pane.content.read(cx).selected_text();
+        view.read_with(visual, |v| {
+            let current = v.selected_text();
             assert_eq!(current, selected, "settled registration after Notes toggle");
             assert_eq!(
                 source.find(current.trim()).unwrap()
                     ..source.find(current.trim()).unwrap() + current.trim().len(),
                 selected_range
             );
-            assert_eq!(v.pane.content.entity_id(), entity);
+            assert_eq!(v.content_id(), entity);
         });
     }
     for distance in [80., -80.] {
-        let before = view.update_in(visual, |v, _, cx| {
-            let list = v.pane.content.read(cx).list_state();
+        let before = view.update(visual, |v| {
+            let list = v.list_state();
             let before = list.logical_scroll_top();
             list.scroll_by(px(distance));
-            cx.notify();
+            v.notify();
             before
         });
         visual.run_until_parked();
-        view.read_with(visual, |v, cx| {
-            let after = v.pane.content.read(cx).list_state().logical_scroll_top();
+        view.read_with(visual, |v| {
+            let after = v.list_state().logical_scroll_top();
             assert_ne!(
                 (after.item_ix, after.offset_in_item),
                 (before.item_ix, before.offset_in_item),
                 "scroll positive control"
             );
             assert_eq!(
-                v.pane.content.read(cx).selected_text(),
+                v.selected_text(),
                 selected,
                 "settled scroll projection preserves range"
             );
@@ -3368,17 +3054,15 @@ fn reader_wrapped_selection_survives_notes_reflow_and_invalidates_on_new_input(
     // A new ordinary gesture must replace the settled byte range.
     let document = visual.debug_bounds("reader-column").unwrap();
     select(visual, reader_text_origin(document));
-    let next = view.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
+    let next = view.read_with(visual, |v| v.selected_text());
     assert!(!next.trim().is_empty());
     assert_ne!(next, selected);
     assert_eq!(source.matches(next.trim()).count(), 1);
-    view.update_in(visual, |v, window, cx| {
-        v.open_note("replacement.md", None, window, cx)
-    });
+    view.update(visual, |v| v.open_note("replacement.md", None));
     visual.run_until_parked();
-    view.read_with(visual, |v, cx| {
+    view.read_with(visual, |v| {
         assert!(
-            v.pane.content.read(cx).selected_text().is_empty(),
+            v.selected_text().is_empty(),
             "content replacement invalidates selection"
         )
     });
@@ -3390,8 +3074,8 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     cx: &mut gpui::TestAppContext,
 ) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let root = std::env::temp_dir().join(format!("okilum-reader314-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
@@ -3409,50 +3093,35 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     assert!(target.len() > 4096);
     std::fs::write(root.join("start.md"), &start).unwrap();
     std::fs::write(root.join("target.md"), &target).unwrap();
-    let mut reader = None;
-    let (_root_view, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("start.md".into()),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let view = reader.unwrap();
-    view.update_in(visual, |v, _, _| v.panel_settings = None);
+    let (view, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("start.md".into()),
+            ..Launch::default()
+        },
+    );
+    view.update(visual, |v| v.set_panel_settings(None));
     visual.run_until_parked();
     let origin = ListOffset {
         item_ix: 5,
         offset_in_item: px(7.),
     };
-    view.update_in(visual, |v, _, cx| {
-        v.pane.content.read(cx).list_state().scroll_to(origin);
-        cx.notify();
+    view.update(visual, |v| {
+        v.list_state().scroll_to(origin);
+        v.notify();
     });
     visual.run_until_parked();
-    let (old, origin) = view.update_in(visual, |v, _, cx| {
-        assert!(
-            v.pane.content.read(cx).list_state().item_count() > 5,
-            "old-list positive control"
-        );
-        (
-            v.pane.content.entity_id(),
-            v.pane.content.read(cx).list_state().logical_scroll_top(),
-        )
+    let (old, origin) = view.update(visual, |v| {
+        assert!(v.list_state().item_count() > 5, "old-list positive control");
+        (v.content_id(), v.list_state().logical_scroll_top())
     });
     // The actual rendered topology, both native drag directions, selection
     // and the document identity must survive docking/overlay transitions.
     visual.simulate_resize(size(px(1366.), px(768.)));
-    view.update_in(visual, |v, window, cx| {
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
+    view.update(visual, |v| {
+        v.toggle_panel(reader_layout::Panel::Notes);
+        v.toggle_panel(reader_layout::Panel::Backlinks);
     });
     visual.run_until_parked();
     let left = visual.debug_bounds("reader-notes-panel").unwrap();
@@ -3463,8 +3132,8 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     assert!(document.size.width >= px(reader_layout::DOCUMENT_MIN_WIDTH));
     // Select a measured visible paragraph, not a fixed y-coordinate that
     // can land in the inter-paragraph gap after layout changes.
-    let text_start = view.read_with(visual, |v, cx| {
-        let list = v.pane.content.read(cx).list_state();
+    let text_start = view.read_with(visual, |v| {
+        let list = v.list_state();
         let block = list
             .bounds_for_item(list.logical_scroll_top().item_ix + 1)
             .unwrap();
@@ -3475,7 +3144,7 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     visual.simulate_mouse_move(text_end, MouseButton::Left, Modifiers::default());
     visual.simulate_mouse_up(text_end, MouseButton::Left, Modifiers::default());
     visual.run_until_parked();
-    let selection = view.read_with(visual, |v, cx| v.pane.content.read(cx).selected_text());
+    let selection = view.read_with(visual, |v| v.selected_text());
     assert!(
         !selection.is_empty() && selection.len() < 100,
         "partial-selection positive control: {selection:?}"
@@ -3499,41 +3168,30 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
         for dx in [-3.75, 3.75] {
             let inside = point(edge + px(dx), left.bottom() - px(20.));
             visual.simulate_mouse_down(inside, MouseButton::Left, Modifiers::default());
-            view.read_with(visual, |v, cx| {
-                assert_eq!(
-                    v.pane.content.read(cx).selected_text(),
-                    selection,
-                    "inside {anchor} {dx}"
-                )
+            view.read_with(visual, |v| {
+                assert_eq!(v.selected_text(), selection, "inside {anchor} {dx}")
             });
             visual.simulate_mouse_up(inside, MouseButton::Left, Modifiers::default());
         }
         for dx in [-4.25, 4.25] {
             let outside = point(edge + px(dx), left.bottom() - px(20.));
             visual.simulate_mouse_down(outside, MouseButton::Left, Modifiers::default());
-            view.read_with(visual, |v, cx| {
-                assert!(
-                    v.pane.content.read(cx).selected_text().is_empty(),
-                    "outside live splitter {dx}"
-                )
+            view.read_with(visual, |v| {
+                assert!(v.selected_text().is_empty(), "outside live splitter {dx}")
             });
             visual.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
             // Restore the fixture viewport for the next independent
             // boundary case; ordinary outside clicks may move focus/scroll.
-            view.update_in(visual, |v, _, cx| {
-                v.pane.content.read(cx).list_state().scroll_to(origin);
-                cx.notify();
+            view.update(visual, |v| {
+                v.list_state().scroll_to(origin);
+                v.notify();
             });
             visual.run_until_parked();
             visual.simulate_mouse_down(text_start, MouseButton::Left, Modifiers::default());
             visual.simulate_mouse_move(text_end, MouseButton::Left, Modifiers::default());
             visual.simulate_mouse_up(text_end, MouseButton::Left, Modifiers::default());
-            view.read_with(visual, |v, cx| {
-                assert_eq!(
-                    v.pane.content.read(cx).selected_text(),
-                    selection,
-                    "reselect after {anchor} {dx}"
-                )
+            view.read_with(visual, |v| {
+                assert_eq!(v.selected_text(), selection, "reselect after {anchor} {dx}")
             });
         }
     }
@@ -3551,12 +3209,8 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     ] {
         visual.simulate_mouse_move(start, None, Modifiers::default());
         visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
-        view.read_with(visual, |v, cx| {
-            assert_eq!(
-                v.pane.content.read(cx).selected_text(),
-                selection,
-                "after MouseDown {panel:?}"
-            )
+        view.read_with(visual, |v| {
+            assert_eq!(v.selected_text(), selection, "after MouseDown {panel:?}")
         });
         visual.simulate_mouse_move(
             start + point(px(delta / 3.), px(0.)),
@@ -3576,16 +3230,16 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
             Modifiers::default(),
         );
         visual.run_until_parked();
-        view.read_with(visual, |v, cx| {
+        view.read_with(visual, |v| {
             assert_eq!(
-                v.pane.content.read(cx).selected_text(),
+                v.selected_text(),
                 selection,
                 "selection retained through actual drag"
             );
             assert!(
-                v.panel_widths.get(panel) > 320.,
+                v.panel_widths().get(panel) > 320.,
                 "real side-specific drag: {panel:?} width {}",
-                v.panel_widths.get(panel)
+                v.panel_widths().get(panel)
             )
         });
     }
@@ -3598,21 +3252,17 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     ] {
         let control = visual.debug_bounds(id).expect("visible Reader control");
         visual.simulate_mouse_down(control.center(), MouseButton::Left, Modifiers::default());
-        view.read_with(visual, |v, cx| {
+        view.read_with(visual, |v| {
             assert_eq!(
-                v.pane.content.read(cx).selected_text(),
+                v.selected_text(),
                 selection,
                 "control MouseDown {id}, {control:?}"
             )
         });
         visual.simulate_mouse_up(control.center(), MouseButton::Left, Modifiers::default());
         visual.run_until_parked();
-        view.read_with(visual, |v, cx| {
-            assert_eq!(
-                v.pane.content.read(cx).selected_text(),
-                selection,
-                "mouse control {id}"
-            )
+        view.read_with(visual, |v| {
+            assert_eq!(v.selected_text(), selection, "mouse control {id}")
         });
     }
     for width in [666., 1366., 640., 1366., 1000., 1366.] {
@@ -3620,7 +3270,7 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
         visual.run_until_parked();
         let document = visual.debug_bounds("reader-document").unwrap();
         if width < 1000. {
-            let state = view.read_with(visual, |v, _| (v.body_bounds, v.panels.clone()));
+            let state = view.read_with(visual, |v| (v.body_bounds(), v.panels().clone()));
             assert!(
                 visual.debug_bounds("reader-notes-panel").is_none(),
                 "compact state: {state:?}"
@@ -3636,45 +3286,39 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
             assert!(document.right() <= right.left());
             assert!(document.size.width >= px(479.9));
         }
-        view.read_with(visual, |v, cx| {
-            assert_eq!(v.pane.content.entity_id(), old);
-            assert_eq!(v.pane.content.read(cx).selected_text(), selection);
+        view.read_with(visual, |v| {
+            assert_eq!(v.content_id(), old);
+            assert_eq!(v.selected_text(), selection);
         });
     }
     // Switch the compact overlay to Notes and verify the opposite edge.
     visual.simulate_resize(size(px(640.), px(720.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| v.focus_sidebar_search(window, cx));
+    view.update(visual, |v| v.focus_sidebar_search());
     visual.run_until_parked();
     let left = visual.debug_bounds("reader-notes-panel").unwrap();
     let document = visual.debug_bounds("reader-document").unwrap();
     assert_eq!(left.left(), document.left());
     assert!(visual.debug_bounds("reader-backlinks-panel").is_none());
-    view.read_with(visual, |v, cx| {
-        assert_eq!(v.pane.content.read(cx).selected_text(), selection)
-    });
+    view.read_with(visual, |v| assert_eq!(v.selected_text(), selection));
     visual.simulate_resize(size(px(1366.), px(768.)));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        v.close_panel(reader_layout::Panel::Notes, window, cx);
+    view.update(visual, |v| {
+        v.close_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-notes-panel").is_none());
     assert!(visual.debug_bounds("reader-backlinks-panel").is_some());
-    view.read_with(visual, |v, cx| {
-        assert_eq!(v.pane.content.read(cx).selected_text(), selection)
-    });
+    view.read_with(visual, |v| assert_eq!(v.selected_text(), selection));
     // Lose the release of a control gesture; a subsequent ordinary press
     // must still clear selection after the panel has been dismissed.
     let close = visual.debug_bounds("reader-backlinks-preserve").unwrap();
     visual.simulate_mouse_down(close.center(), MouseButton::Left, Modifiers::default());
-    view.read_with(visual, |v, cx| {
-        assert_eq!(v.pane.content.read(cx).selected_text(), selection)
-    });
-    view.update_in(visual, |v, window, cx| {
-        v.close_panel(reader_layout::Panel::Backlinks, window, cx);
-        v.panel_widths = reader_layout::Widths::default();
-        v.pane.content.read(cx).list_state().scroll_to(origin);
+    view.read_with(visual, |v| assert_eq!(v.selected_text(), selection));
+    view.update(visual, |v| {
+        v.close_panel(reader_layout::Panel::Backlinks);
+        *v.panel_widths_mut() = reader_layout::Widths::default();
+        v.list_state().scroll_to(origin);
     });
     visual.run_until_parked();
     // Removed controls leave no stale exemption. An ordinary document
@@ -3684,58 +3328,58 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
         Modifiers::default(),
     );
     visual.run_until_parked();
-    view.read_with(visual, |v, cx| {
+    view.read_with(visual, |v| {
         assert!(
-            v.pane.content.read(cx).selected_text().is_empty(),
+            v.selected_text().is_empty(),
             "ordinary document click clears selection"
         )
     });
     // #321: toggling UI panels must not replace the parsed document or its
     // navigation/scroll state. Closing must not leave focus in a hidden control.
-    let history_before = view.read_with(visual, |v, _| v.pane.navigation.history.clone());
-    view.update_in(visual, |v, window, cx| {
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
+    let history_before = view.read_with(visual, |v| v.navigation_history().to_vec());
+    view.update(visual, |v| {
+        v.toggle_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, window, _| {
-        assert!(v.sidebar_search_focus.is_focused(window));
-        assert_eq!(v.pane.content.entity_id(), old);
-        assert_eq!(v.pane.navigation.history, history_before);
+    view.update(visual, |v| {
+        assert!(v.sidebar_search_focused());
+        assert_eq!(v.content_id(), old);
+        assert_eq!(v.navigation_history(), history_before);
     });
     for (width, height) in [(640., 720.), (1366., 768.), (640., 720.)] {
         visual.simulate_resize(size(px(width), px(height)));
         visual.run_until_parked();
         if width < reader_layout::DOCK_MIN_WIDTH {
-            view.update_in(visual, |v, window, cx| {
-                assert!(!v.panels.visible(reader_layout::Panel::Notes, width));
-                assert!(!v.sidebar_search_focus.is_focused(window));
-                assert!(v.pane.content.read(cx).focus_handle().is_focused(window));
-                v.focus_sidebar_search(window, cx);
+            view.update(visual, |v| {
+                assert!(!v.panels().visible(reader_layout::Panel::Notes, width));
+                assert!(!v.sidebar_search_focused());
+                assert!(v.content_focused());
+                v.focus_sidebar_search();
             });
             visual.run_until_parked();
         }
-        view.update_in(visual, |v, window, _| {
-            assert_eq!(v.pane.content.entity_id(), old);
-            assert_eq!(v.pane.navigation.history, history_before);
-            assert!(v.panels.visible(
+        view.update(visual, |v| {
+            assert_eq!(v.content_id(), old);
+            assert_eq!(v.navigation_history(), history_before);
+            assert!(v.panels().visible(
                 reader_layout::Panel::Notes,
-                f32::from(v.body_bounds.size.width)
+                f32::from(v.body_bounds().size.width)
             ));
-            assert!(v.sidebar_search_focus.is_focused(window));
+            assert!(v.sidebar_search_focused());
         });
     }
     // Drive the production drag handle, not a direct state setter.
     let preference = root.with_extension("layout.json");
-    let handle = view.update_in(visual, |v, _, _| {
-        v.panel_settings = Some(preference.clone());
+    let handle = view.update(visual, |v| {
+        v.set_panel_settings(Some(preference.clone()));
         point(
-            v.body_bounds.left()
+            v.body_bounds().left()
                 + px(reader_layout::displayed_width(
-                    v.panel_widths.notes,
-                    f32::from(v.body_bounds.size.width),
+                    v.panel_widths().notes,
+                    f32::from(v.body_bounds().size.width),
                 ))
                 - px(2.),
-            v.body_bounds.top() + px(100.),
+            v.body_bounds().top() + px(100.),
         )
     });
     visual.simulate_mouse_move(handle, None, Modifiers::default());
@@ -3758,25 +3402,25 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
         Modifiers::default(),
     );
     visual.run_until_parked();
-    view.update_in(visual, |v, _, _| {
+    view.update(visual, |v| {
         assert!(
-            v.panel_widths.notes > reader_layout::DEFAULT_PANEL_WIDTH + 40.,
+            v.panel_widths().notes > reader_layout::DEFAULT_PANEL_WIDTH + 40.,
             "real drag changed width"
         );
-        assert!(v.resizing_panel.is_none());
+        assert!(v.resizing_panel().is_none());
         assert_eq!(
             reader_layout::Widths::load(&preference).notes,
-            v.panel_widths.notes
+            v.panel_widths().notes
         );
-        assert_eq!(v.pane.content.entity_id(), old);
-        assert_eq!(v.pane.navigation.history, history_before);
+        assert_eq!(v.content_id(), old);
+        assert_eq!(v.navigation_history(), history_before);
     });
     // Close during a real drag must not let ordinary motion resize a
     // reopened/different panel after its release was lost.
-    let handle = view.read_with(visual, |v, _| {
+    let handle = view.read_with(visual, |v| {
         point(
-            v.body_bounds.left() + px(v.panel_widths.notes) - px(2.),
-            v.body_bounds.top() + px(100.),
+            v.body_bounds().left() + px(v.panel_widths().notes) - px(2.),
+            v.body_bounds().top() + px(100.),
         )
     });
     visual.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
@@ -3786,57 +3430,61 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
         Modifiers::default(),
     );
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.resizing_panel.is_some(), "active drag positive control");
+    view.update(visual, |v| {
+        assert!(v.resizing_panel().is_some(), "active drag positive control");
         #[cfg(target_os = "linux")]
         assert!(
-            window.captured_hitbox().is_some(),
+            v.window().captured_hitbox().is_some(),
             "native capture positive control"
         );
-        v.close_panel(reader_layout::Panel::Notes, window, cx);
-        assert!(v.resizing_panel.is_none());
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
+        v.close_panel(reader_layout::Panel::Notes);
+        assert!(v.resizing_panel().is_none());
+        v.toggle_panel(reader_layout::Panel::Backlinks);
     });
     visual.run_until_parked();
     visual.simulate_mouse_move(point(px(100.), px(300.)), None, Modifiers::default());
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert_eq!(v.panel_widths.backlinks, reader_layout::DEFAULT_PANEL_WIDTH);
-        assert!(v.resizing_panel.is_none());
+    view.update(visual, |v| {
+        assert_eq!(
+            v.panel_widths().backlinks,
+            reader_layout::DEFAULT_PANEL_WIDTH
+        );
+        assert!(v.resizing_panel().is_none());
         #[cfg(target_os = "linux")]
         assert!(
-            window.captured_hitbox().is_none(),
+            v.window().captured_hitbox().is_none(),
             "closing a panel releases its pointer"
         );
-        cx.stop_active_drag(window);
-        v.toggle_panel(reader_layout::Panel::Notes, window, cx);
+        v.stop_active_drag();
+        v.toggle_panel(reader_layout::Panel::Notes);
     });
     visual.run_until_parked();
     std::fs::remove_file(preference).unwrap();
     visual.simulate_keystrokes(NOTES_KEY);
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
+    view.update(visual, |v| {
         assert_eq!(
-            v.panels.dismiss_target(f32::from(v.body_bounds.size.width)),
+            v.panels()
+                .dismiss_target(f32::from(v.body_bounds().size.width)),
             reader_layout::Panel::Closed
         );
-        assert!(v.pane.content.read(cx).focus_handle().is_focused(window));
-        assert_eq!(v.pane.content.entity_id(), old);
-        let position = v.pane.content.read(cx).list_state().logical_scroll_top();
+        assert!(v.content_focused());
+        assert_eq!(v.content_id(), old);
+        let position = v.list_state().logical_scroll_top();
         assert_eq!(position.item_ix, origin.item_ix);
         assert_eq!(position.offset_in_item, origin.offset_in_item);
-        v.toggle_panel(reader_layout::Panel::Backlinks, window, cx);
+        v.toggle_panel(reader_layout::Panel::Backlinks);
     });
     visual.run_until_parked();
-    visual.simulate_keystrokes(crate::BACKLINKS_KEY);
+    visual.simulate_keystrokes(BACKLINKS_KEY);
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.pane.content.read(cx).focus_handle().is_focused(window));
-        assert_eq!(v.pane.content.entity_id(), old);
-        assert_eq!(v.pane.navigation.history, history_before);
-        v.open_note_at("target.md", None, Some("Landing"), window, cx);
+    view.update(visual, |v| {
+        assert!(v.content_focused());
+        assert_eq!(v.content_id(), old);
+        assert_eq!(v.navigation_history(), history_before);
+        v.open_note_at("target.md", None, Some("Landing"));
         assert_eq!(
-            v.pane.content.entity_id(),
+            v.content_id(),
             old,
             "pending preparation keeps the current document"
         );
@@ -3844,133 +3492,107 @@ fn reader_actual_large_heading_navigation_uses_new_parse_and_restores_back(
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert_eq!(v.pane.current_rel, "target.md");
+    view.update(visual, |v| {
+        assert_eq!(v.current_rel(), "target.md");
+        assert_eq!(v.list_state().logical_scroll_top().item_ix, 101);
+        v.open_note_at("start.md", None, Some("Missing"));
         assert_eq!(
-            v.pane
-                .content
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-                .item_ix,
-            101
-        );
-        v.open_note_at("start.md", None, Some("Missing"), window, cx);
-        assert_eq!(
-            v.pane.current_rel, "target.md",
+            v.current_rel(),
+            "target.md",
             "missing heading preserves document"
         );
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, _, _| {
-        assert_eq!(v.pane.current_rel, "target.md");
-        assert!(v.link_notice.is_some());
+    view.update(visual, |v| {
+        assert_eq!(v.current_rel(), "target.md");
+        assert!(v.link_notice_shown());
     });
     visual.simulate_keystrokes("alt-left");
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
-        assert_eq!(v.pane.current_rel, "start.md");
-        let actual = v.pane.content.read(cx).list_state().logical_scroll_top();
+    view.update(visual, |v| {
+        assert_eq!(v.current_rel(), "start.md");
+        let actual = v.list_state().logical_scroll_top();
         assert_eq!(actual.item_ix, origin.item_ix);
         assert_eq!(actual.offset_in_item, origin.offset_in_item);
     });
     // A later user focus change during parsing must survive the landing retry.
-    view.update_in(visual, |v, window, cx| {
-        v.open_note_at("target.md", None, Some("Landing"), window, cx);
-        v.focus_sidebar_search(window, cx);
+    view.update(visual, |v| {
+        v.open_note_at("target.md", None, Some("Landing"));
+        v.focus_sidebar_search();
     });
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.update_in(visual, |v, window, _| {
-        assert!(v.sidebar_search_focus.is_focused(window));
+    view.update(visual, |v| {
+        assert!(v.sidebar_search_focused());
     });
     // Selecting from a compact sidebar dismisses it (#677) and leaves
     // immediate history shortcuts live, with no search/focus workaround.
-    let before = view.read_with(visual, |v, _| {
-        v.panels.dismiss_target(f32::from(v.body_bounds.size.width))
+    let before = view.read_with(visual, |v| {
+        v.panels()
+            .dismiss_target(f32::from(v.body_bounds().size.width))
     });
     assert_eq!(before, reader_layout::Panel::Notes, "positive control");
-    view.update_in(visual, |v, window, cx| {
-        v.select_panel_note(reader_layout::Panel::Notes, "start.md", None, window, cx);
+    view.update(visual, |v| {
+        v.select_panel_note(reader_layout::Panel::Notes, "start.md", None);
     });
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
+    view.update(visual, |v| {
         assert_eq!(
-            v.panels.dismiss_target(f32::from(v.body_bounds.size.width)),
+            v.panels()
+                .dismiss_target(f32::from(v.body_bounds().size.width)),
             reader_layout::Panel::Closed
         );
-        assert!(v.pane.content.read(cx).focus_handle().is_focused(window));
+        assert!(v.content_focused());
     });
     visual.simulate_keystrokes("alt-left");
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.update_in(visual, |v, _, cx| {
-        assert_eq!(v.pane.current_rel, "target.md");
-        assert_eq!(
-            v.pane
-                .content
-                .read(cx)
-                .list_state()
-                .logical_scroll_top()
-                .item_ix,
-            101
-        );
+    view.update(visual, |v| {
+        assert_eq!(v.current_rel(), "target.md");
+        assert_eq!(v.list_state().logical_scroll_top().item_ix, 101);
     });
     visual.simulate_keystrokes("alt-right");
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(300));
     visual.run_until_parked();
-    view.update_in(visual, |v, _, _| assert_eq!(v.pane.current_rel, "start.md"));
+    view.update(visual, |v| assert_eq!(v.current_rel(), "start.md"));
     visual.simulate_keystrokes("ctrl-k");
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
-        assert!(v.quick_open.open);
-        assert!(v
-            .quick_open
-            .input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window));
+    view.update(visual, |v| {
+        assert!(v.quick_open_shown());
+        assert!(v.quick_open_focused());
     });
     #[cfg(not(target_os = "macos"))]
     visual.simulate_keystrokes("ctrl-f");
     #[cfg(target_os = "macos")]
     visual.simulate_keystrokes("cmd-f");
     visual.run_until_parked();
-    view.update_in(visual, |v, window, cx| {
+    view.update(visual, |v| {
         assert_eq!(
-            v.panels.dismiss_target(f32::from(v.body_bounds.size.width)),
+            v.panels()
+                .dismiss_target(f32::from(v.body_bounds().size.width)),
             reader_layout::Panel::Closed
         );
-        assert!(v.pane.find_open);
-        assert!(v
-            .pane
-            .find_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window));
+        assert!(v.find_open());
+        assert!(v.find_focused());
     });
     #[cfg(target_os = "macos")]
     {
-        view.update_in(visual, |v, window, cx| v.focus_sidebar_search(window, cx));
+        view.update(visual, |v| v.focus_sidebar_search());
         visual.simulate_keystrokes("cmd-f");
         visual.run_until_parked();
-        view.update_in(visual, |v, window, cx| {
+        view.update(visual, |v| {
             assert_eq!(
-                v.panels.dismiss_target(f32::from(v.body_bounds.size.width)),
+                v.panels()
+                    .dismiss_target(f32::from(v.body_bounds().size.width)),
                 reader_layout::Panel::Closed
             );
-            assert!(v.pane.find_open);
-            assert!(v
-                .pane
-                .find_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window));
+            assert!(v.find_open());
+            assert!(v.find_focused());
         });
     }
     assert_eq!(
