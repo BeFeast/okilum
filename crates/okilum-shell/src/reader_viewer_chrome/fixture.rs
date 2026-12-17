@@ -25,11 +25,7 @@ pub fn install_ui_state(directory: &Path, cx: &mut App) {
 
 /// Default JSON view for file-panel regressions moved from unit tests.
 pub fn set_json_code_view_formatted(cx: &mut App) {
-    crate::reader_ui_state::set_code_view(
-        "json",
-        crate::reader_code_file::View::Formatted,
-        cx,
-    );
+    crate::reader_ui_state::set_code_view("json", crate::reader_code_file::View::Formatted, cx);
 }
 
 pub fn measured_bounds(

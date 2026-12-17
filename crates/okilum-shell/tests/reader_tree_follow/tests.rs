@@ -1,9 +1,9 @@
 use ::core::prelude::v1::test;
 use gpui::*;
-use std::time::Duration;
 use okilum_shell::reader_tree_follow_fixture::{
     set_tree_auto_reveal, tree_auto_reveal, TreeFollowReader, TREE_WHEEL_QUIET,
 };
+use std::time::Duration;
 
 fn fixture(
     cx: &mut TestAppContext,
