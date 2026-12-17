@@ -58,6 +58,9 @@ pub(super) fn watch_editor(
             {
                 return;
             }
+            if this.pane.agent_edit_queue.items.is_empty() {
+                return;
+            }
             let Some(editing) = this.pane.editing.as_ref() else {
                 return;
             };
@@ -68,12 +71,13 @@ pub(super) fn watch_editor(
             let old_text = this.pane.agent_edit_queue.last_text().to_owned();
             if old_text.is_empty() {
                 this.pane.agent_edit_queue.snapshot_text(&new_text);
+                cx.notify();
             } else if old_text != new_text {
                 this.pane
                     .agent_edit_queue
                     .remap_for_text_change(&old_text, &new_text);
+                cx.notify();
             }
-            cx.notify();
         }),
     ]
 }
@@ -258,6 +262,7 @@ impl Reader {
     pub(super) fn remove_agent_queue_item(&mut self, id: String, cx: &mut Context<Self>) {
         self.pane.agent_edit_queue.remove(&id);
         if self.pane.agent_edit_queue.items.is_empty() {
+            self.pane.agent_edit_queue.clear();
             self.pane.agent_edit_queue_open = false;
         }
         cx.notify();

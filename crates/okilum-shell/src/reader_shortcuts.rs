@@ -172,6 +172,8 @@ fn catalog() -> Vec<Entry> {
         entry::<reader_read_menu::CopyAsMarkdown>("Copy as Markdown", Notes),
         entry::<reader_read_menu::CopyWithFormatting>("Copy as Rich Text", Notes),
         entry::<reader_read_menu::CopyAsJira>("Copy as Jira", Notes),
+        #[cfg(any(unix, windows))]
+        entry::<reader_agent_edit_queue::QueueAgentEdit>("Agent: Queue edit", Notes),
         entry::<reader_log::CopyRawLine>("Copy raw log line", Notes),
         entry::<reader_log::ToggleMark>("Mark log row", Notes),
         entry::<reader_log::NextMark>("Next marked log row", Navigation),
@@ -391,7 +393,7 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
+    use core::prelude::v1::test;
     use std::collections::BTreeSet;
 
     /// The binders a Reader window runs, without the toolkit's own inputs.

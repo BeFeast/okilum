@@ -1354,9 +1354,10 @@ mod tests {
             cx.notify();
         });
         visual.run_until_parked();
-        // «Open in ▸» comes first when an editor is installed; then Reveal,
-        // Open in terminal, Copy absolute path and Copy vault path.
-        let before = usize::from(!super::super::open_in::editors().is_empty());
+        // «Copy for agent» comes first for Markdown notes (#3967), then
+        // «Open in ▸» when an editor is installed, then Reveal, Open in
+        // terminal, Copy absolute path and Copy vault path.
+        let before = 1 + usize::from(!super::super::open_in::editors().is_empty());
         let downs = vec!["down"; before + 4].join(" ");
         visual.simulate_keystrokes(&format!("{downs} enter"));
         visual.run_until_parked();
