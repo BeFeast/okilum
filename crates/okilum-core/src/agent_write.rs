@@ -1960,11 +1960,19 @@ fn atomic_write_vault_file(
             Ok(AtomicWriteOutcome::Written)
         }
         Some(expected_bytes) => {
-            match dir
-                .replace(&name, expected_bytes, proposed)
-                .map_err(|err| {
-                    AgentWriteError::new(AgentWriteErrorCode::IoError, err.to_string())
-                })? {
+            // `Directory::replace` is test-support only; release builds use the
+            // production prepare/commit pair (same semantics: a byte mismatch
+            // before preparation is a conflict).
+            let io_error = |err: anyhow::Error| {
+                AgentWriteError::new(AgentWriteErrorCode::IoError, err.to_string())
+            };
+            let Some(plan) = dir
+                .prepare_replace(&name, expected_bytes, proposed)
+                .map_err(io_error)?
+            else {
+                return Ok(AtomicWriteOutcome::ConcurrentConflict);
+            };
+            match plan.commit().map_err(io_error)? {
                 okilum_safe_write::windows_files::Replacement::Saved { preimage } => {
                     let _ = fs::remove_file(preimage);
                     Ok(AtomicWriteOutcome::Written)
