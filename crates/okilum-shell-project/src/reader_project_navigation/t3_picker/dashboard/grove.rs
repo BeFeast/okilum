@@ -1,7 +1,12 @@
 //! The vault-root dashboard joins the active T3 snapshots with the item fold.
 //! Projects counts and priority come exclusively from the overseer's rollup.
 use super::*;
-use okilum_core::control_plane::{Fold, Rollup, RollupOutcome, RollupProject};
+use okilum_core::control_plane::{Fold, Item, Reply, Rollup, RollupOutcome, RollupProject};
+
+const CARD_NEEDS_ME: &str = "Нужно от меня";
+const EMPTY_NEEDS_ME: &str = "От тебя ничего не нужно";
+const CARD_IN_PROGRESS: &str = "В работе";
+const EMPTY_IN_PROGRESS: &str = "Нет задач в работе.";
 
 #[derive(Default)]
 struct Group {
@@ -9,6 +14,114 @@ struct Group {
     running: Vec<AnyElement>,
     done: Vec<AnyElement>,
     oldest_blocker: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkLineSpec {
+    status: &'static str,
+    tone: Tone,
+    task: String,
+    summary: String,
+}
+
+fn primary_pr_number(thread: &Thread) -> Option<u64> {
+    thread
+        .pull_requests
+        .iter()
+        .flatten()
+        .chain(thread.linked_pull_request.iter())
+        .find(|pr| {
+            pr.source.as_deref() != Some("stack-dismissed") && okilum_t3::is_http_link(&pr.url)
+        })
+        .map(|pr| pr.number)
+}
+
+fn work_line_for_thread(thread: &Thread, session_ended: bool) -> WorkLineSpec {
+    let pr = primary_pr_number(thread);
+    if session_ended {
+        let deliverable = pr
+            .map(|n| format!("PR #{n}"))
+            .unwrap_or_else(|| "закрыть".to_owned());
+        return WorkLineSpec {
+            status: "открыта",
+            tone: Tone::Warning,
+            task: thread.title.clone(),
+            summary: format!("сессия завершена · {deliverable}"),
+        };
+    }
+    let eff = thread.effective_status();
+    let (status, tone, next_step) = match eff {
+        "waiting" => ("ждёт", Tone::Warning, "агенты"),
+        "queued" | "preparing" | "starting" => ("очередь", Tone::Neutral, "запуск"),
+        _ => ("идёт", Tone::Success, "агент"),
+    };
+    let deliverable = pr
+        .map(|n| format!("PR #{n}"))
+        .unwrap_or_else(|| "тред".to_owned());
+    WorkLineSpec {
+        status,
+        tone,
+        task: thread.title.clone(),
+        summary: format!("{next_step} · {deliverable}"),
+    }
+}
+
+fn work_line_for_item(topic_title: &str, item: &Item) -> WorkLineSpec {
+    let raw = item.title.trim();
+    if let Some(deliverable) = raw.strip_prefix("PROOF не выполнен к сроку:") {
+        let deliverable = deliverable.trim();
+        let task = if topic_title.contains('/') || topic_title.is_empty() {
+            deliverable.to_owned()
+        } else {
+            topic_title.to_owned()
+        };
+        return WorkLineSpec {
+            status: "просрочено",
+            tone: Tone::Danger,
+            task,
+            summary: format!("агент · {deliverable}"),
+        };
+    }
+    if raw.starts_with("Thread стоит") {
+        return WorkLineSpec {
+            status: "стоит",
+            tone: Tone::Warning,
+            task: view::clean_display_title(raw).to_owned(),
+            summary: "проверить · закрыть".to_owned(),
+        };
+    }
+    WorkLineSpec {
+        status: "в работе",
+        tone: Tone::Neutral,
+        task: view::clean_display_title(raw).to_owned(),
+        summary: "агент · открыта".to_owned(),
+    }
+}
+
+fn item_thread_id(item: &Item) -> Option<&str> {
+    item.source
+        .thread_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| match item.reply.as_ref()? {
+            Reply::T3Thread { thread_id, .. } | Reply::T3PendingRequest { thread_id, .. }
+                if !thread_id.trim().is_empty() =>
+            {
+                Some(thread_id.as_str())
+            }
+            _ => None,
+        })
+}
+
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let excerpt: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{excerpt}…")
+    } else {
+        excerpt
+    }
 }
 
 fn folder_slug(entry: &T3Entry, root: &Path) -> Option<String> {
@@ -197,10 +310,11 @@ pub(super) fn cards<H: Host>(
             |entry| (name_of(entry), entry.id.clone()),
         )
     };
+    let expanded_details = &directory.dashboard.expanded_details;
     let mut groups: BTreeMap<_, Group> = BTreeMap::new();
     let mut urgent = 0;
     if let Some(fold) = fold {
-        for row in view::waiting_topics(fold) {
+        for row in view::actionable_waiting_topics(fold) {
             let group = groups
                 .entry(group_key(&row.latest.item.project))
                 .or_default();
@@ -210,25 +324,13 @@ pub(super) fn cards<H: Host>(
                     .topic
                     .items
                     .iter()
-                    .find(|item| item.item.blocking && view::is_waiting(item))
+                    .find(|item| item.item.blocking && view::is_actionable_for_user(item))
                     .and_then(|item| view::parse_at(&item.item.at));
                 group.oldest_blocker = group.oldest_blocker.into_iter().chain(first_blocking).min();
             }
-            group.waiting.push(
-                topic::topic_row::<H>(
-                    format!("grove-waiting-{}", row.topic.id),
-                    if row.blocking > 0 {
-                        pill("срочно", Tone::Danger, cx)
-                    } else {
-                        pill("ждёт", Tone::Warning, cx)
-                    },
-                    view::topic_title(row.topic).to_owned(),
-                    row.latest.item.title.clone(),
-                    &row.topic.id,
-                    cx,
-                )
-                .into_any_element(),
-            );
+            group
+                .waiting
+                .push(actionable_topic_row::<H>(&row, expanded_details, cx).into_any_element());
         }
         for row in view::overview_done_today(fold, now.date_naive(), &chrono::Local) {
             groups
@@ -249,6 +351,7 @@ pub(super) fn cards<H: Host>(
         }
     }
 
+    let mut seen_work_threads: BTreeSet<&str> = BTreeSet::new();
     for (id, threads) in directory.dashboard_threads() {
         let Some(&entry) = by_id.get(id) else {
             continue;
@@ -270,30 +373,32 @@ pub(super) fn cards<H: Host>(
                 if is_root {
                     replies::waiting_row(host, entry, thread, now, cx).into_any_element()
                 } else {
-                    thread_row::<H>(thread, RowKind::Waiting, now, other.clone(), cx)
-                        .into_any_element()
+                    actionable_thread_row::<H>(thread, false, other.clone(), cx).into_any_element()
                 }
             }));
         group
             .waiting
             .extend(buckets.failed.into_iter().map(|thread| {
-                thread_row::<H>(thread, RowKind::Failed, now, other.clone(), cx).into_any_element()
+                actionable_thread_row::<H>(thread, true, other.clone(), cx).into_any_element()
             }));
-        group
-            .running
-            .extend(buckets.running.into_iter().map(|(thread, child)| {
-                thread_row::<H>(
-                    thread,
-                    RowKind::Running {
-                        child,
-                        children: None,
-                    },
-                    now,
-                    other.clone(),
-                    cx,
-                )
-                .into_any_element()
-            }));
+        for (thread, _) in buckets.running {
+            seen_work_threads.insert(thread.id.as_str());
+            let spec = work_line_for_thread(thread, false);
+            group.running.push(
+                work_thread_row::<H>(thread.id.clone(), spec, other.clone(), cx).into_any_element(),
+            );
+        }
+        for thread in buckets
+            .open
+            .into_iter()
+            .filter(|thread| Some(thread.id.as_str()) != manager)
+        {
+            seen_work_threads.insert(thread.id.as_str());
+            let spec = work_line_for_thread(thread, true);
+            group.running.push(
+                work_thread_row::<H>(thread.id.clone(), spec, other.clone(), cx).into_any_element(),
+            );
+        }
         group.done.extend(
             threads
                 .iter()
@@ -313,6 +418,20 @@ pub(super) fn cards<H: Host>(
                         .into_any_element()
                 }),
         );
+    }
+
+    if let Some(fold) = fold {
+        for row in view::in_progress_topics(fold) {
+            if item_thread_id(&row.latest.item).is_some_and(|id| seen_work_threads.contains(id)) {
+                continue;
+            }
+            let spec = work_line_for_item(view::topic_title(row.topic), &row.latest.item);
+            groups
+                .entry(group_key(&row.latest.item.project))
+                .or_default()
+                .running
+                .push(work_topic_row::<H>(&row.topic.id, spec, cx).into_any_element());
+        }
     }
 
     // The previous root dashboard still owns its manually filed questions and reviews.
@@ -361,23 +480,20 @@ pub(super) fn cards<H: Host>(
         Some(RollupOutcome::Absent) => card("Проекты", "", cx).child("Сводка ещё не появилась."),
         None => card("Проекты", "", cx).child("Загрузка сводки…"),
     };
+    let waiting_counts = if to_answer == 0 {
+        String::new()
+    } else if urgent > 0 {
+        format!("{urgent} срочно · {to_answer} к ответу")
+    } else {
+        format!("{to_answer} к ответу")
+    };
     vec![
+        activity_card::<H>(CARD_NEEDS_ME, waiting_counts, waiting, EMPTY_NEEDS_ME, cx),
         activity_card::<H>(
-            "Ждёт тебя",
-            if to_answer == 0 {
-                String::new()
-            } else {
-                format!("{urgent} срочно · {to_answer} к ответу")
-            },
-            waiting,
-            "Нет открытых вопросов.",
-            cx,
-        ),
-        activity_card::<H>(
-            "Работают сейчас",
+            CARD_IN_PROGRESS,
             String::new(),
             running,
-            "Нет активных задач.",
+            EMPTY_IN_PROGRESS,
             cx,
         ),
         activity_card::<H>(
@@ -389,6 +505,269 @@ pub(super) fn cards<H: Host>(
         ),
         projects,
     ]
+}
+
+fn actionable_topic_row<H: Host>(
+    row: &view::WaitingTopic<'_>,
+    expanded_details: &BTreeSet<String>,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let item = &row.latest.item;
+    let topic_id = row.topic.id.clone();
+    let detail_key = format!("grove-waiting-{}", row.topic.id);
+    let details_open = expanded_details.contains(&detail_key);
+    let tag = if row.blocking > 0 {
+        pill("срочно", Tone::Danger, cx)
+    } else {
+        pill("нужно", Tone::Warning, cx)
+    };
+    let title = view::clean_display_title(&item.title).to_owned();
+    let context = row
+        .topic
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != title)
+        .map(str::to_owned);
+    let primary_label = if replies::topic::can_answer(row.latest) {
+        "Ответить"
+    } else {
+        "Открыть"
+    };
+    let open_topic = topic_id.clone();
+    let toggle_key = detail_key.clone();
+    let body_excerpt =
+        (!item.body_md.trim().is_empty()).then(|| truncate_excerpt(&item.body_md, 280));
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .py(px(5.))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .gap_2()
+                .child(div().pt(px(1.)).child(tag))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().min_w_0().line_clamp(2).child(title))
+                        .when_some(context, |col, ctx| {
+                            col.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(ctx),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!("grove-action-{}", row.topic.id)))
+                        .outline()
+                        .small()
+                        .label(primary_label)
+                        .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+                            this.navigation_mut().t3.dashboard.topic = Some(open_topic.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "grove-details-{}",
+                        row.topic.id
+                    )))
+                    .ghost()
+                    .small()
+                    .label(if details_open {
+                        "Скрыть"
+                    } else {
+                        "Подробности"
+                    })
+                    .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+                        this.navigation_mut()
+                            .t3
+                            .dashboard
+                            .toggle_details(&toggle_key);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .when(details_open, |container| {
+            container.child(
+                v_flex()
+                    .ml_4()
+                    .pl_3()
+                    .pb_1()
+                    .gap_1()
+                    .border_l_2()
+                    .border_color(palette.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(format!(
+                                "Тема: {} · {} · ID: {}",
+                                topic_id,
+                                topic::when(&item.at),
+                                item.id
+                            )),
+                    )
+                    .when_some(body_excerpt, |details, excerpt| {
+                        details.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.text_muted)
+                                .child(excerpt),
+                        )
+                    })
+                    .children(item.links.iter().enumerate().map(|(index, link)| {
+                        let url = link.url.clone();
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "grove-detail-link-{}-{index}",
+                                        item.id
+                                    )))
+                                    .flex_none()
+                                    .text_size(px(12.))
+                                    .text_color(palette.link)
+                                    .cursor_pointer()
+                                    .child(link.label.clone())
+                                    .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                                        topic::open_item_link(this, &url, window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_muted)
+                                    .child(link.url.clone()),
+                            )
+                    })),
+            )
+        })
+}
+
+fn actionable_thread_row<H: Host>(
+    thread: &Thread,
+    failed: bool,
+    project: Option<String>,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let id = thread.id.clone();
+    let tag = if failed {
+        pill("сбой", Tone::Danger, cx)
+    } else {
+        pill("нужно", Tone::Warning, cx)
+    };
+    let button_label = if failed {
+        "Открыть"
+    } else {
+        "Ответить"
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_start()
+        .gap_2()
+        .py(px(5.))
+        .child(div().pt(px(1.)).child(tag))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .line_clamp(2)
+                .child(thread.title.clone()),
+        )
+        .child(
+            Button::new(SharedString::from(format!("grove-thread-action-{id}")))
+                .outline()
+                .small()
+                .label(button_label)
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    if let Some(project) = project.as_deref() {
+                        super::super::enter_t3_project_thread(this, project, &id, window, cx);
+                    } else {
+                        open_dashboard_thread(this, &id, cx);
+                    }
+                })),
+        )
+}
+
+fn work_line_inner<H: Host>(spec: WorkLineSpec, cx: &mut Context<H>) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .py(px(4.))
+        .child(pill(spec.status, spec.tone, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(format!("{} · {}", spec.task, spec.summary))
+                .text_color(palette.text),
+        )
+}
+
+fn work_thread_row<H: Host>(
+    thread_id: String,
+    spec: WorkLineSpec,
+    project: Option<String>,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    div()
+        .id(SharedString::from(format!("grove-work-thread-{thread_id}")))
+        .w_full()
+        .cursor_pointer()
+        .hover(move |row| row.text_color(palette.link))
+        .child(work_line_inner::<H>(spec, cx))
+        .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+            if let Some(project) = project.as_deref() {
+                super::super::enter_t3_project_thread(this, project, &thread_id, window, cx);
+            } else {
+                open_dashboard_thread(this, &thread_id, cx);
+            }
+        }))
+}
+
+fn work_topic_row<H: Host>(
+    topic_id: &str,
+    spec: WorkLineSpec,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let open_topic = topic_id.to_owned();
+    div()
+        .id(SharedString::from(format!("grove-work-topic-{topic_id}")))
+        .w_full()
+        .cursor_pointer()
+        .hover(move |row| row.text_color(palette.link))
+        .child(work_line_inner::<H>(spec, cx))
+        .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+            this.navigation_mut().t3.dashboard.topic = Some(open_topic.clone());
+            cx.notify();
+        }))
 }
 
 fn project_group<H: Host>(name: &str, rows: Vec<AnyElement>, cx: &Context<H>) -> gpui::Div {
@@ -653,5 +1032,74 @@ mod tests {
             "open": 0, "blocking": 0, "folder": "../outside"
         }));
         assert_eq!(project_target("x", &escaping, None, None), None);
+    }
+
+    #[test]
+    fn grove3991_empty_state_and_details_toggle_defaults_collapsed() {
+        assert_eq!(CARD_NEEDS_ME, "Нужно от меня");
+        assert_eq!(EMPTY_NEEDS_ME, "От тебя ничего не нужно");
+        assert_eq!(CARD_IN_PROGRESS, "В работе");
+
+        let mut dashboard = Dashboard::default();
+        assert!(!dashboard
+            .expanded_details
+            .contains("grove-waiting-homelab/t-1"));
+        dashboard.toggle_details("grove-waiting-homelab/t-1");
+        assert!(dashboard
+            .expanded_details
+            .contains("grove-waiting-homelab/t-1"));
+        dashboard.toggle_details("grove-waiting-homelab/t-1");
+        assert!(!dashboard
+            .expanded_details
+            .contains("grove-waiting-homelab/t-1"));
+    }
+
+    #[test]
+    fn grove3991_in_progress_lines_persist_past_session_end() {
+        let running = Thread {
+            id: "t-live".into(),
+            project_id: "p1".into(),
+            title: "Build dashboard".into(),
+            status: "running".into(),
+            ..Default::default()
+        };
+        let live_spec = work_line_for_thread(&running, false);
+        assert_eq!(live_spec.status, "идёт");
+        assert_eq!(live_spec.task, "Build dashboard");
+        assert!(live_spec.summary.contains("агент"));
+        assert!(live_spec.summary.contains("тред"));
+
+        let ended = Thread {
+            id: "t-ended".into(),
+            project_id: "p1".into(),
+            title: "Unclosed task".into(),
+            status: "completed".into(),
+            settled: false,
+            ..Default::default()
+        };
+        let ended_spec = work_line_for_thread(&ended, true);
+        assert_eq!(ended_spec.status, "открыта");
+        assert_eq!(ended_spec.task, "Unclosed task");
+        assert!(ended_spec.summary.contains("сессия завершена"));
+
+        let overdue_item: Item = serde_json::from_value(serde_json::json!({
+            "schema": "control-plane-items/v1",
+            "id": "01M90DWJ0000000000000000P1",
+            "rev": 1,
+            "at": "2026-12-17T10:00:00Z",
+            "project": "ok-player",
+            "topic": {"id": "ok-player/t-proof", "title": "Release check"},
+            "kind": "incident",
+            "status": "open",
+            "blocking": false,
+            "title": "PROOF не выполнен к сроку: pr-merged demo/repo#42",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-gone"}
+        }))
+        .unwrap();
+        let item_spec = work_line_for_item("Release check", &overdue_item);
+        assert_eq!(item_spec.status, "просрочено");
+        assert_eq!(item_spec.task, "Release check");
+        assert!(item_spec.summary.contains("pr-merged demo/repo#42"));
+        assert_eq!(item_thread_id(&overdue_item), Some("t-gone"));
     }
 }

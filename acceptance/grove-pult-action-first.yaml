@@ -1,0 +1,66 @@
+# #3991: Grove Пульт is action-first:
+# - «Нужно от меня» shows only actionable items, hides raw links/body behind
+#   «Подробности», filters out status notices and superseded revisions, and
+#   shows «От тебя ничего не нужно» when empty.
+# - «В работе» shows 1 short line per active commission and retains unclosed
+#   tasks (unsettled ended threads and open non-blocking fold items) even when
+#   no T3 session is running for them.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: Live Worker
+rig:
+  persistent_pointer: true
+region: [0, 38, 1040, 710]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nMaintain the shared archive."}
+  - {path: state/dev/homelab/@index.md, kind: text, text: "# Homelab\n\nKeep services running."}
+  - {path: state/dev/ceramics/@index.md, kind: text, text: "# Ceramics\n\nPrepare the kiln."}
+  - {path: state/dev/okilum/@index.md, kind: text, text: "# Okilum\n\nDesktop reader."}
+  - path: state/dev/homelab/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AA","rev":1,"at":"2026-12-17T09:00:00Z","project":"homelab","topic":{"id":"homelab/t-restart","title":"Homelab Restart"},"kind":"decision","status":"open","blocking":true,"title":"Restart T3 Service","body_md":"HIDDEN-BODY-DETAIL","reply":{"kind":"t3_thread","env":"local","thread_id":"t-homelab"},"links":[{"label":"тема в Пульте","url":"okilum://control-plane?v=1&topic=homelab%2Ft-restart"},{"label":"T3 thread","url":"t3-thread://v2/env-1/t-homelab"}]}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AB","rev":1,"at":"2026-12-04T09:00:00Z","project":"homelab","topic":{"id":"homelab/t-old","title":"Old Dismissed"},"kind":"decision","status":"open","blocking":true,"title":"DISMISSED-OLD-ITEM"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AB","rev":2,"at":"2026-12-17T09:05:00Z","project":"homelab","topic":{"id":"homelab/t-old","title":"Old Dismissed"},"kind":"decision","status":"superseded","blocking":true,"title":"DISMISSED-OLD-ITEM"}
+  - path: state/dev/okilum/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AC","rev":1,"at":"2026-12-17T09:10:00Z","project":"okilum","topic":{"id":"okilum/t-notice","title":"Assistant Notice"},"kind":"question","status":"open","blocking":false,"title":"Ответ Ассистенту: okilum/issue-166, решение Олега записано. NOTICE-TOKEN","reply":{"kind":"t3_thread","env":"local","thread_id":"t-notice"}}
+  - path: state/dev/ceramics/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AD","rev":1,"at":"2026-12-17T09:15:00Z","project":"ceramics","topic":{"id":"ceramics/t-kiln","title":"Kiln PR Check"},"kind":"incident","status":"open","blocking":false,"title":"PROOF не выполнен к сроку: pr-merged ceramics/repo#77","reply":{"kind":"t3_thread","env":"local","thread_id":"t-gone"}}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-17T10:00:00Z","open":2,"blocking":1,"projects":{"homelab":{"open":1,"blocking":1,"last_at":"2026-12-17T09:00:00Z","title":"Homelab","folder":"state/dev/homelab","topics":{}},"ceramics":{"open":1,"blocking":0,"last_at":"2026-12-17T09:15:00Z","title":"Ceramics","folder":"state/dev/ceramics","topics":{}},"okilum":{"open":0,"blocking":0,"last_at":"2026-12-17T09:10:00Z","title":"Okilum","folder":"state/dev/okilum","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+    - {id: homelab, title: Homelab, workspaceRoot: '{vault}/state/dev/homelab'}
+    - {id: ceramics, title: Ceramics, workspaceRoot: '{vault}/state/dev/ceramics'}
+    - {id: okilum, title: Okilum, workspaceRoot: '{vault}/state/dev/okilum'}
+  threads:
+    - {id: live-worker, projectId: ceramics, title: Live Worker, status: running, updatedAt: '{now}'}
+    - {id: ended-task, projectId: ceramics, title: Ended Task, status: completed, updatedAt: '{now}'}
+steps:
+  - id: pult-action-first
+    restart: session
+    text_order: [Restart T3 Service, Live Worker, Ended Task, Kiln PR Check]
+    text_absent: [NOTICE-TOKEN, DISMISSED-OLD-ITEM, t3-thread, HIDDEN-BODY-DETAIL]
+  - id: resolve-last-actionable
+    vault_replace:
+      path: state/dev/homelab/ops/items/2026-12.jsonl
+      before: '"status":"open","blocking":true,"title":"Restart T3 Service"'
+      after: '"status":"resolved","blocking":true,"title":"Restart T3 Service"'
+    wait: 2
+    text_absent: [Restart T3 Service]
+    text_order: [Live Worker, Ended Task, Kiln PR Check]

@@ -19,7 +19,7 @@ pub(super) fn fold<H: Host>(host: &H) -> Option<&Fold> {
         .filter(|fold| !fold.projects.is_empty())
 }
 
-fn when(at: &str) -> String {
+pub(super) fn when(at: &str) -> String {
     view::parse_at(at)
         .map(|at| {
             at.with_timezone(&chrono::Local)
@@ -223,10 +223,31 @@ pub(super) fn render_topic<H: Host>(
         .when_some(notice, |column, notice| {
             column.child(div().text_sm().text_color(palette.text_muted).child(notice))
         });
+    let is_grove = host
+        .navigation()
+        .t3
+        .active_entry()
+        .is_some_and(|entry| entry.vault_folder.as_deref() == Some(host.vault_root()));
     let column = match (fold, topic) {
         (Some(fold), Some(topic)) => {
             let entries = view::topic_entries(fold, topic_id);
             let outbox = host.navigation().t3.topic_replies.as_ref();
+            let expanded = &host.navigation().t3.dashboard.expanded_details;
+            let subtitle = if is_grove {
+                if topic.blocking_open > 0 {
+                    format!("{} срочно · {} открыто", topic.blocking_open, topic.open)
+                } else {
+                    format!("{} открыто", topic.open)
+                }
+            } else {
+                format!(
+                    "{} · {} open · {} blocking · {} items",
+                    topic.id,
+                    topic.open,
+                    topic.blocking_open,
+                    topic.items.len()
+                )
+            };
             column
                 .child(
                     div()
@@ -238,19 +259,12 @@ pub(super) fn render_topic<H: Host>(
                     div()
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
-                        .child(format!(
-                            "{} · {} open · {} blocking · {} items",
-                            topic.id,
-                            topic.open,
-                            topic.blocking_open,
-                            topic.items.len()
-                        )),
+                        .child(subtitle),
                 )
-                .children(
-                    entries
-                        .iter()
-                        .map(|entry| entry_block::<H>(topic, entry, outbox, window, cx).into_any_element()),
-                )
+                .children(entries.iter().map(|entry| {
+                    entry_block::<H>(topic, entry, outbox, expanded, is_grove, window, cx)
+                        .into_any_element()
+                }))
         }
         (None, _) => column.child(div().text_sm().child("Loading topic…")),
         (Some(_), None) => column.child(empty::<H>(
@@ -271,6 +285,8 @@ fn entry_block<H: Host>(
     topic: &TopicFold,
     entry: &Entry<'_>,
     outbox: Option<&Entity<TopicReplies>>,
+    expanded: &BTreeSet<String>,
+    is_grove: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -316,7 +332,9 @@ fn entry_block<H: Host>(
                     .child(format!("Corrects «{}»", target.item.title)),
             )
         })
-        .child(item_block::<H>(entry.item, outbox, window, cx))
+        .child(item_block::<H>(
+            entry.item, outbox, expanded, is_grove, window, cx,
+        ))
         .children(entry.corrections.iter().map(|correction| {
             v_flex()
                 .ml(px(24.))
@@ -335,13 +353,71 @@ fn entry_block<H: Host>(
                             _ => "Correction".to_string(),
                         }),
                 )
-                .child(item_block::<H>(correction.item, outbox, window, cx))
+                .child(item_block::<H>(
+                    correction.item,
+                    outbox,
+                    expanded,
+                    is_grove,
+                    window,
+                    cx,
+                ))
         }))
+}
+
+fn render_link_row<H: Host>(
+    item_id: &str,
+    index: usize,
+    link: &okilum_core::control_plane::Link,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let url = link.url.clone();
+    h_flex()
+        .gap_2()
+        .min_w_0()
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "t3-topic-link-{item_id}-{index}"
+                )))
+                .flex_none()
+                .text_sm()
+                .text_color(palette.link)
+                .cursor_pointer()
+                .child(link.label.clone())
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    open_item_link(this, &url, window, cx);
+                })),
+        )
+        .child(pill::<H>(
+            if link.verified {
+                "opened by agent"
+            } else {
+                "not opened"
+            },
+            if link.verified {
+                Tone::Success
+            } else {
+                Tone::Neutral
+            },
+            cx,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .text_color(palette.text_muted)
+                .child(link.url.clone()),
+        )
 }
 
 fn item_block<H: Host>(
     folded: &FoldedItem,
     outbox: Option<&Entity<TopicReplies>>,
+    expanded: &BTreeSet<String>,
+    is_grove: bool,
     window: &mut Window,
     cx: &mut Context<H>,
 ) -> gpui::Div {
@@ -357,6 +433,28 @@ fn item_block<H: Host>(
     // revised, so a superseded or conflicting answer can be read and discarded.
     let can_answer = answers::can_answer(folded)
         || outbox.is_some_and(|outbox| answers::has_record(outbox.read(cx), item));
+    let detail_key = format!("topic-item-{}", item.id);
+    let details_open = expanded.contains(&detail_key);
+    let has_body = !item.body_md.trim().is_empty();
+    let (bounce_links, external_links): (Vec<_>, Vec<_>) = item
+        .links
+        .iter()
+        .enumerate()
+        .partition(|(_, link)| view::is_bounce_link(&link.url));
+    // On Grove Пульт, body, raw URLs, bounce links, and item IDs stay behind «Подробности».
+    // On individual project topics, bounce links stay behind «Подробности» while external links stay visible.
+    let visible_links = if is_grove { Vec::new() } else { external_links };
+    let hidden_links: Vec<_> = if is_grove {
+        item.links.iter().enumerate().collect()
+    } else {
+        bounce_links
+    };
+    let has_hidden_details = is_grove || !hidden_links.is_empty();
+    let title = if is_grove {
+        view::clean_display_title(&item.title).to_owned()
+    } else {
+        item.title.clone()
+    };
     v_flex()
         .gap_1()
         .px(px(14.))
@@ -403,9 +501,9 @@ fn item_block<H: Host>(
                 .when(struck, |title| {
                     title.line_through().text_color(palette.text_muted)
                 })
-                .child(item.title.clone()),
+                .child(title),
         )
-        .when(!item.body_md.trim().is_empty(), |block| {
+        .when(!is_grove && has_body, |block| {
             block.child(
                 div()
                     .text_sm()
@@ -454,7 +552,7 @@ fn item_block<H: Host>(
                     answer.text.clone().unwrap_or_default()
                 )))
         })
-        .when(!item.links.is_empty(), |block| {
+        .when(!visible_links.is_empty(), |block| {
             block
                 .child(
                     div()
@@ -464,49 +562,77 @@ fn item_block<H: Host>(
                         .text_color(palette.text_muted)
                         .child("Где посмотреть"),
                 )
-                .children(item.links.iter().enumerate().map(|(index, link)| {
-                    let url = link.url.clone();
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "t3-topic-link-{}-{index}",
-                                    item.id
-                                )))
-                                .flex_none()
-                                .text_sm()
-                                .text_color(palette.link)
-                                .cursor_pointer()
-                                .child(link.label.clone())
-                                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
-                                    open_item_link(this, &url, window, cx);
-                                })),
-                        )
-                        .child(pill::<H>(
-                            if link.verified {
-                                "opened by agent"
+                .children(
+                    visible_links
+                        .into_iter()
+                        .map(|(index, link)| render_link_row::<H>(&item.id, index, link, cx)),
+                )
+        })
+        .when(has_hidden_details, |block| {
+            let toggle_key = detail_key.clone();
+            block
+                .child(
+                    h_flex().pt_1().child(
+                        Button::new(SharedString::from(format!("t3-topic-details-{}", item.id)))
+                            .ghost()
+                            .small()
+                            .label(if details_open {
+                                "Скрыть подробности"
                             } else {
-                                "not opened"
-                            },
-                            if link.verified {
-                                Tone::Success
-                            } else {
-                                Tone::Neutral
-                            },
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_ellipsis()
-                                .text_size(px(12.))
-                                .text_color(palette.text_muted)
-                                .child(link.url.clone()),
-                        )
-                }))
+                                "Подробности"
+                            })
+                            .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+                                this.navigation_mut()
+                                    .t3
+                                    .dashboard
+                                    .toggle_details(&toggle_key);
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(details_open, |block| {
+                    block.child(
+                        v_flex()
+                            .gap_1()
+                            .pt_1()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(palette.border_subtle)
+                            .when(is_grove && has_body, |details| {
+                                details.child(
+                                    div()
+                                        .text_sm()
+                                        .when(struck, |body| body.text_color(palette.text_muted))
+                                        .child(item.body_md.trim().to_owned()),
+                                )
+                            })
+                            .when(is_grove, |details| {
+                                details.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(palette.text_muted)
+                                        .child(format!(
+                                            "Тема: {} · ID: {}",
+                                            item.topic.id, item.id
+                                        )),
+                                )
+                            })
+                            .when(!hidden_links.is_empty(), |details| {
+                                details
+                                    .child(
+                                        div()
+                                            .pt_1()
+                                            .text_size(px(12.))
+                                            .font_semibold()
+                                            .text_color(palette.text_muted)
+                                            .child("Ссылки"),
+                                    )
+                                    .children(hidden_links.into_iter().map(|(index, link)| {
+                                        render_link_row::<H>(&item.id, index, link, cx)
+                                    }))
+                            }),
+                    )
+                })
         })
 }
 
@@ -535,7 +661,12 @@ fn ask_in_topic<H: Host>(host: &mut H, topic_id: &str, window: &mut Window, cx: 
 /// A «Где посмотреть» link: a topic link opens the topic here, a vault link
 /// opens in Okilum, a T3 thread opens in the reading column (switching to its
 /// project when needed), anything else in the browser.
-fn open_item_link<H: Host>(host: &mut H, url: &str, window: &mut Window, cx: &mut Context<H>) {
+pub(super) fn open_item_link<H: Host>(
+    host: &mut H,
+    url: &str,
+    window: &mut Window,
+    cx: &mut Context<H>,
+) {
     match view::parse_topic_link(url) {
         Some(Ok(topic)) => return open_t3_dashboard_topic(host, topic, window, cx),
         Some(Err(message)) => {

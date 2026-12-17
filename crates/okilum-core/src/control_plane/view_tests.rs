@@ -254,3 +254,137 @@ fn ask_draft_tags_the_topic_and_quotes_the_last_five_open_items() {
     assert_eq!(quoted.len(), ASK_CONTEXT_ITEMS);
     assert!(quoted[0].contains("Question 3") && quoted[4].contains("Question 7"));
 }
+
+#[test]
+fn actionable_waiting_filters_status_notices_and_non_actionable_items() {
+    let lines = [
+        // Blocking decision with reply target -> actionable.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B1", "rev": 1,
+            "at": "2026-12-17T09:00:00Z", "project": "homelab",
+            "topic": {"id": "homelab/t-restart", "title": "Restart service"},
+            "kind": "decision", "status": "open", "blocking": true,
+            "title": "Restart service or stop stuck thread",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-1"},
+        }),
+        // Status notice -> filtered out of actionable AND in_progress.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B2", "rev": 1,
+            "at": "2026-12-17T09:05:00Z", "project": "okilum",
+            "topic": {"id": "okilum/t-notice", "title": "Assistant notice"},
+            "kind": "question", "status": "open", "blocking": false,
+            "title": "Ответ Ассистенту: okilum/issue-166, решение Олега записано.",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-2"},
+        }),
+        // Non-blocking question with reply target -> actionable.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B3", "rev": 1,
+            "at": "2026-12-17T09:10:00Z", "project": "toroid",
+            "topic": {"id": "toroid/issue-1", "title": "Publish scope"},
+            "kind": "question", "status": "open", "blocking": false,
+            "title": "OVERSEER: blocked-oleg Choose what to publish",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-3"},
+        }),
+        // Non-blocking question with no reply target and no options -> in_progress, not actionable.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B4", "rev": 1,
+            "at": "2026-12-17T09:15:00Z", "project": "ceramics",
+            "topic": {"id": "ceramics/t-note", "title": "Kiln check"},
+            "kind": "question", "status": "open", "blocking": false,
+            "title": "Follow up on kiln temperature",
+            "reply": {"kind": "none"},
+        }),
+        // Non-blocking open incident (unclosed commitment after session end) -> in_progress, not actionable.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B5", "rev": 1,
+            "at": "2026-12-17T09:20:00Z", "project": "ok-player",
+            "topic": {"id": "ok-player/t-proof", "title": "PR merge"},
+            "kind": "incident", "status": "open", "blocking": false,
+            "title": "PROOF не выполнен к сроку: pr-merged demo/repo#12",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-5"},
+        }),
+        // Overseer -> Assistant notice -> filtered out everywhere.
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000B6", "rev": 1,
+            "at": "2026-12-17T09:25:00Z", "project": "grove",
+            "topic": {"id": "grove/t-sync", "title": "Sync"},
+            "kind": "question", "status": "open", "blocking": false,
+            "title": "Overseer → Ассистент: направление записано.",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-6"},
+        }),
+    ]
+    .into_iter()
+    .map(|line| line.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let fold = fold_logs([("ops/items/2026-12.jsonl", lines.as_bytes())]);
+    let actionable: Vec<_> = actionable_waiting_topics(&fold)
+        .into_iter()
+        .map(|row| row.topic.id.as_str())
+        .collect();
+    assert_eq!(actionable, ["homelab/t-restart", "toroid/issue-1"]);
+
+    let in_progress: Vec<_> = in_progress_topics(&fold)
+        .into_iter()
+        .map(|row| row.topic.id.as_str())
+        .collect();
+    assert_eq!(in_progress, ["ok-player/t-proof", "ceramics/t-note"]);
+
+    assert_eq!(
+        clean_display_title("OVERSEER: blocked-oleg Choose what to publish"),
+        "Choose what to publish"
+    );
+    assert!(is_bounce_link(
+        "okilum://control-plane?v=1&topic=homelab%2Ft-restart"
+    ));
+    assert!(is_bounce_link("t3-thread://v2/env-1/thread-1"));
+    assert!(!is_bounce_link("https://example.com/pr/1"));
+}
+
+#[test]
+fn superseded_revision_never_appears_in_active_sections() {
+    let log = [
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000S1", "rev": 1,
+            "at": "2026-12-04T10:00:00Z", "project": "homelab",
+            "topic": {"id": "homelab/t-old-1", "title": "Old blocking item"},
+            "kind": "decision", "status": "open", "blocking": true,
+            "title": "Dismissed item from 04.12",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-s1"},
+        }),
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000S1", "rev": 2,
+            "at": "2026-12-17T10:00:00Z", "project": "homelab",
+            "topic": {"id": "homelab/t-old-1", "title": "Old blocking item"},
+            "kind": "decision", "status": "superseded", "blocking": true,
+            "title": "Dismissed item from 04.12",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-s1"},
+        }),
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000S2", "rev": 1,
+            "at": "2026-12-14T10:00:00Z", "project": "ok-player",
+            "topic": {"id": "ok-player/t-old-2", "title": "Old incident"},
+            "kind": "incident", "status": "open", "blocking": false,
+            "title": "Dismissed item from 14.12",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-s2"},
+        }),
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000S2", "rev": 2,
+            "at": "2026-12-17T10:05:00Z", "project": "ok-player",
+            "topic": {"id": "ok-player/t-old-2", "title": "Old incident"},
+            "kind": "incident", "status": "superseded", "blocking": false,
+            "title": "Dismissed item from 14.12",
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-s2"},
+        }),
+    ]
+    .into_iter()
+    .map(|line| line.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let fold = fold_logs([("ops/items/2026-12.jsonl", log.as_bytes())]);
+    assert!(waiting_topics(&fold).is_empty());
+    assert!(actionable_waiting_topics(&fold).is_empty());
+    assert!(in_progress_topics(&fold).is_empty());
+}

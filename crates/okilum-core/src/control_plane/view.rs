@@ -7,7 +7,7 @@ use std::path::Path;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 
-use super::{Fold, FoldedItem, Kind, Rollup, RollupProject, Status, TopicFold};
+use super::{Fold, FoldedItem, Item, Kind, Reply, Rollup, RollupProject, Status, TopicFold};
 
 /// Host of `okilum://control-plane?v=1&topic=<topic id>` (the link the overseer
 /// writes into every item's `links` as «тема в Пульте»).
@@ -74,6 +74,72 @@ pub fn is_waiting(item: &FoldedItem) -> bool {
         && (item.item.blocking || !matches!(item.item.kind, Kind::Result))
 }
 
+/// Whether the item carries a concrete reply channel (a T3 thread or pending request).
+pub fn has_reply_target(item: &Item) -> bool {
+    match item.reply.as_ref() {
+        Some(Reply::T3Thread { env, thread_id }) => {
+            !env.trim().is_empty() && !thread_id.trim().is_empty()
+        }
+        Some(Reply::T3PendingRequest {
+            env,
+            thread_id,
+            request_id,
+            question_ids,
+        }) => {
+            !env.trim().is_empty()
+                && !thread_id.trim().is_empty()
+                && !request_id.trim().is_empty()
+                && !question_ids.is_empty()
+        }
+        Some(Reply::None) | None => false,
+    }
+}
+
+/// Non-actionable agent-to-assistant status confirmations (e.g. «Ответ Ассистенту:
+/// ... решение Олега записано.») that must not clutter «Нужно от меня».
+pub fn is_status_notice(item: &Item) -> bool {
+    let lower = item.title.trim().to_lowercase();
+    lower.starts_with("ответ ассистенту:")
+        || lower.starts_with("overseer → ассистент:")
+        || lower.starts_with("overseer -> ассистент:")
+        || lower.starts_with("ассистенту:")
+        || lower.contains("решение олега записано")
+        || (!item.blocking
+            && (lower.contains("ответ записан") || lower.contains("состояние записано")))
+}
+
+/// Concrete item that actually requires Oleg's action or decision in «Нужно от меня».
+pub fn is_actionable_for_user(item: &FoldedItem) -> bool {
+    if !is_waiting(item) || is_status_notice(&item.item) {
+        return false;
+    }
+    if item.item.blocking {
+        return true;
+    }
+    matches!(item.item.kind, Kind::Question | Kind::Decision)
+        && (has_reply_target(&item.item) || !item.item.options.is_empty())
+}
+
+/// Strips noisy machine routing prefixes from an item title for card display.
+pub fn clean_display_title(title: &str) -> &str {
+    let trimmed = title.trim();
+    for prefix in ["OVERSEER: blocked-oleg ", "OVERSEER: "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
+/// Whether `url` is an internal bounce link (`okilum://control-plane` or `t3-thread://`)
+/// that should stay collapsed inside «Подробности» by default.
+pub fn is_bounce_link(url: &str) -> bool {
+    parse_topic_link(url).is_some() || url.starts_with("t3-thread://")
+}
+
 pub fn parse_at(at: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(at).ok()
 }
@@ -89,9 +155,23 @@ pub struct WaitingTopic<'a> {
 }
 
 pub fn waiting_topics(fold: &Fold) -> Vec<WaitingTopic<'_>> {
+    waiting_topics_matching(fold, is_waiting)
+}
+
+/// Actionable topic rows for Grove's «Нужно от меня» card: only concrete items
+/// that require Oleg's action or decision, excluding status notices and
+/// non-actionable open items.
+pub fn actionable_waiting_topics(fold: &Fold) -> Vec<WaitingTopic<'_>> {
+    waiting_topics_matching(fold, is_actionable_for_user)
+}
+
+fn waiting_topics_matching<'a>(
+    fold: &'a Fold,
+    predicate: impl Fn(&FoldedItem) -> bool,
+) -> Vec<WaitingTopic<'a>> {
     let mut rows: Vec<_> = topics(fold)
         .filter_map(|topic| {
-            let waiting: Vec<_> = topic.items.iter().filter(|item| is_waiting(item)).collect();
+            let waiting: Vec<_> = topic.items.iter().filter(|item| predicate(item)).collect();
             let latest = *waiting.last()?;
             let oldest = waiting.first().and_then(|item| parse_at(&item.item.at));
             Some((
@@ -112,6 +192,46 @@ pub fn waiting_topics(fold: &Fold) -> Vec<WaitingTopic<'_>> {
             .then_with(|| a.topic.id.cmp(&b.topic.id))
     });
     rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// An open non-blocking / in-progress topic that stays visible in «В работе»
+/// even after its T3 session has ended, until resolved or closed.
+pub struct InProgressTopic<'a> {
+    pub topic: &'a TopicFold,
+    pub open: usize,
+    pub latest: &'a FoldedItem,
+}
+
+pub fn in_progress_topics(fold: &Fold) -> Vec<InProgressTopic<'_>> {
+    let mut rows: Vec<_> = topics(fold)
+        .filter_map(|topic| {
+            if topic.items.iter().any(is_actionable_for_user) {
+                return None;
+            }
+            let open: Vec<_> = topic
+                .items
+                .iter()
+                .filter(|item| {
+                    item.item.status == Status::Open
+                        && overview_visible(item)
+                        && !matches!(item.item.kind, Kind::Result)
+                        && !is_status_notice(&item.item)
+                })
+                .collect();
+            let latest = *open.last()?;
+            Some(InProgressTopic {
+                topic,
+                open: open.len(),
+                latest,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        parse_at(&b.latest.item.at)
+            .cmp(&parse_at(&a.latest.item.at))
+            .then_with(|| a.topic.id.cmp(&b.topic.id))
+    });
+    rows
 }
 
 /// A topic row of «Done today»: results written on `today` (local date of

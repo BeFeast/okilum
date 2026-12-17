@@ -121,9 +121,16 @@ pub(super) struct Dashboard {
     pub(super) topic: Option<String>,
     /// The last «Спросить в теме» notice and the topic it belongs to (#3580).
     topic_notice: Option<(String, String)>,
+    /// Keys of items whose «Подробности» block is expanded (#3991).
+    pub(super) expanded_details: BTreeSet<String>,
 }
 
 impl Dashboard {
+    pub(super) fn toggle_details(&mut self, key: &str) {
+        if !self.expanded_details.remove(key) {
+            self.expanded_details.insert(key.to_owned());
+        }
+    }
     pub(super) fn update_local_identity(&self, identity: &okilum_t3::ServerIdentity, cx: &mut App) {
         for chat in [&self.chat, &self.reply, &self.manager]
             .into_iter()
@@ -1538,7 +1545,7 @@ fn empty<H: Host>(title: &'static str, detail: &'static str, cx: &mut Context<H>
         )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
     Neutral,
     Warning,
