@@ -70,10 +70,11 @@ pub(super) fn topic_row<H: Host>(
         }))
 }
 
-/// «Waiting for you» rows: one per topic with open questions, decisions,
-/// incidents or blocking items; blocking topics first.
+/// «Waiting for you» rows: one per topic with an item that needs Oleg (the
+/// same rule as Grove's «Нужно от меня», [`view::is_actionable_for_user`]);
+/// blocking topics first.
 pub(super) fn waiting_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyElement> {
-    view::waiting_topics(fold)
+    view::actionable_waiting_topics(fold)
         .into_iter()
         .enumerate()
         .map(|(index, row)| {

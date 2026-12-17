@@ -12,6 +12,13 @@
 # - The right Manager pane binds the template's Manager even though that
 #   thread lives in another T3 project: no «No manager thread» (#3993 on
 #   idunn 0.1.8586).
+# - Selecting `Mac` or `Bugs & Ideas` shows that entry's bound session in the
+#   right pane, read only (no «Write to manager»); `Manager` brings the
+#   Manager back (#3993 on idunn 0.1.8589).
+# - «Waiting for you» leaves out a non-blocking `question` without options
+#   that asks nothing (ACKTOKEN) and keeps one that asks (ASKTOKEN?); «Done
+#   today» keeps the topic result (#3993 on idunn 0.1.8589). The collapsed
+#   settled sessions are checked in t3-pult-parity.
 note: '# Workspace entry'
 open: null
 appearance: light
@@ -53,6 +60,12 @@ generate:
             linux:
               title: Linux beta and merge queue
               owner_thread: "thread:synthetic-manager"
+  - path: state/dev/ok-player/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9P1","rev":1,"at":"{now}","project":"ok-player","topic":{"id":"ok-player/t-linux","title":"Linux GTK"},"kind":"question","status":"open","blocking":false,"title":"Accepted ACKTOKEN the Linux GTK parity order","body_md":"Working on it, will report the result.","options":[],"reply":{"kind":"t3_thread","env":"local","thread_id":"thread:synthetic-manager"}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9P2","rev":1,"at":"{now}","project":"ok-player","topic":{"id":"ok-player/t-beta","title":"Linux Beta"},"kind":"question","status":"open","blocking":false,"title":"Ship ASKTOKEN beta today?","options":[],"reply":{"kind":"t3_thread","env":"local","thread_id":"thread:synthetic-manager"}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9P3","rev":1,"at":"{now}","project":"ok-player","topic":{"id":"ok-player/t-beta","title":"Linux Beta"},"kind":"result","status":"open","blocking":false,"title":"RESULTTOKEN Linux beta published"}
   - path: state/dev/launch/ops/queue/state.json
     kind: text
     text: |
@@ -80,9 +93,10 @@ steps:
     restart: session
     wait: 3
     text: OK Player
-    text_absent: [Create manager thread, No manager thread]
+    text_absent: [Create manager thread, No manager thread, ACKTOKEN]
   - id: open-ok-player
-    click_word: Player
+    # The ПРОЕКТЫ row: «OK Player» also heads its items in «Нужно от меня».
+    click_word: {word: Player, region: [688, 530, 657, 60]}
     wait: 4
     region: [0, 38, 800, 700]
     text_order: [Bugs, Mac, Linux, Fix resume crash, Enter]
@@ -92,6 +106,11 @@ steps:
     region: [800, 38, 566, 710]
     text: Display name that must not matter
     text_absent: [No manager thread, Create manager thread, Manager thread missing]
+  - id: waiting-and-done-cards
+    wait: 1
+    region: [0, 38, 800, 700]
+    text: [ASKTOKEN, RESULTTOKEN]
+    text_absent: [ACKTOKEN, Research one, Research three]
   - id: execution-expands-to-result
     click: [402, 310]
     wait: 1
@@ -103,8 +122,24 @@ steps:
     wait: 1
     region: [0, 38, 800, 700]
     text: Mac owner
+  - id: mac-pane-shows-owner-session
+    wait: 2
+    region: [800, 38, 566, 710]
+    text: Owner after rotation
+    text_absent: [Display name that must not matter, Write to manager]
   - id: bugs-routes-to-intake
     click_word: Ideas
     wait: 1
     region: [0, 38, 800, 700]
     text: save to Bugs
+  - id: bugs-pane-shows-intake-session
+    wait: 2
+    region: [800, 38, 566, 710]
+    text: Shared intake
+    text_absent: [Display name that must not matter, Owner after rotation, Write to manager]
+  - id: manager-tab-restores-manager-pane
+    click_word: {word: Manager, region: [0, 38, 800, 700]}
+    wait: 2
+    region: [800, 38, 566, 710]
+    text: Display name that must not matter
+    text_absent: [Shared intake, Owner after rotation]

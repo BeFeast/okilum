@@ -139,6 +139,53 @@ fn typed_url_is_saved_as_a_raw_idea_and_survives_a_restart(cx: &mut TestAppConte
     });
 }
 
+/// #3990 on idunn: typing «Isolated …» right after clicking the field saved
+/// «solated …». The field, the note and the listed card must keep the exact
+/// text, starting with the shifted capital typed first after the click.
+#[gpui::test]
+fn first_shifted_key_after_click_focus_is_kept_through_save_and_restart(cx: &mut TestAppContext) {
+    const TEXT: &str = "Isolated E2E verify 8589 https://example.org/pult-8589";
+    let vault = vault();
+    let (card, _, visual) = open_card(cx, vault.path());
+    let field = visual
+        .debug_bounds("ideas-input")
+        .expect("the ideas field is rendered");
+    visual.simulate_click(field.center(), Modifiers::none());
+    visual.run_until_parked();
+    // The first key is a real Shift chord, as a keyboard sends it.
+    visual.simulate_keystrokes("shift-i");
+    visual.simulate_input(&TEXT[1..]);
+    visual.run_until_parked();
+    card.read_with(visual, |card, cx| {
+        assert_eq!(card.input.as_ref().unwrap().read(cx).value().as_str(), TEXT);
+    });
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+
+    let created: Vec<_> = notes(vault.path())
+        .into_iter()
+        .filter(|name| name.contains("-isolated-e2e-verify-8589"))
+        .collect();
+    assert_eq!(created.len(), 1, "{:?}", notes(vault.path()));
+    let source = std::fs::read_to_string(vault.path().join(FOLDER).join(&created[0])).unwrap();
+    assert!(
+        source.ends_with(&format!("# {TEXT}\n\n{TEXT}\n")),
+        "{source}"
+    );
+    assert_eq!(stages(&card, visual)[0], (TEXT.to_owned(), Stage::Captured));
+    let root = vault.path().to_path_buf();
+    let again = visual.update(|_, cx| {
+        let open: Opener = Rc::new(|_, _, _| {});
+        cx.new(|cx| IdeasCard::new(root, open, cx))
+    });
+    visual.run_until_parked();
+    assert_eq!(
+        stages(&again, visual)[0],
+        (TEXT.to_owned(), Stage::Captured)
+    );
+}
+
 #[gpui::test]
 fn same_title_twice_creates_two_notes_and_blank_text_writes_nothing(cx: &mut TestAppContext) {
     let vault = vault();

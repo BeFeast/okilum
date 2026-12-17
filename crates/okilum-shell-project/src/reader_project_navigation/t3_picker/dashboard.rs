@@ -28,7 +28,20 @@ use chat::Chat;
 pub(super) use chat::ManagerDrafts;
 pub(super) use replies::topic::TopicReplies;
 
-const DONE_PREVIEW: usize = 4;
+/// «Done today»: how many settled one-off T3 sessions are listed and the label
+/// of the toggle that shows or hides them. They start collapsed (#3993): topic
+/// results stay on top and the raw sessions open behind one toggle.
+fn done_sessions(count: usize, expanded: bool) -> (usize, Option<String>) {
+    if count == 0 {
+        return (0, None);
+    }
+    let noun = if count == 1 { "session" } else { "sessions" };
+    if expanded {
+        (count, Some(format!("Hide {count} {noun} ▾")))
+    } else {
+        (0, Some(format!("{count} {noun} finished today ▸")))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RulesReread {
@@ -100,6 +113,11 @@ pub(super) struct Dashboard {
     inbox_question_notice: Option<&'static str>,
     manager: Option<Entity<Chat>>,
     manager_observation: Option<Subscription>,
+    /// The read-only conversation of the template entry selected instead of
+    /// `Manager` (`Bugs & Ideas`, a direction owner; #3993), shown in the
+    /// right pane in place of the Manager. The Manager chat stays the target
+    /// of rules re-reads and topic replies.
+    role_pane: Option<(Entity<Chat>, Subscription)>,
     manager_failure: Option<&'static str>,
     manager_choice: bool,
     manager_binding_busy: bool,
@@ -143,7 +161,8 @@ impl Dashboard {
         }
     }
     pub(super) fn update_local_identity(&self, identity: &okilum_t3::ServerIdentity, cx: &mut App) {
-        for chat in [&self.chat, &self.reply, &self.manager]
+        let role_pane = self.role_pane.as_ref().map(|(chat, _)| chat.clone());
+        for chat in [&self.chat, &self.reply, &self.manager, &role_pane]
             .into_iter()
             .flatten()
         {
@@ -523,6 +542,9 @@ pub fn sync_t3_dashboard_vault<H: Host>(
 
 pub fn render_t3_dashboard_manager<H: Host>(host: &H, cx: &mut Context<H>) -> Option<AnyElement> {
     let directory = &host.navigation().t3;
+    if let Some((chat, _)) = &directory.dashboard.role_pane {
+        return Some(chat.clone().into_any_element());
+    }
     if let Some(chat) = &directory.dashboard.manager {
         return Some(chat.clone().into_any_element());
     }
@@ -974,8 +996,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     done.sort_by_key(|thread| std::cmp::Reverse(thread.settled_at.as_deref().and_then(parse_date)));
 
     let expanded = directory.dashboard.expanded;
-    let remaining = done.len().saturating_sub(DONE_PREVIEW);
-    let visible = if expanded { done.len() } else { DONE_PREVIEW };
+    let (visible, done_toggle) = done_sessions(done.len(), expanded);
     let fold = topic::fold(host);
     let topic_done_empty =
         fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
@@ -1125,12 +1146,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
         cx,
     )
     .children(topic_done)
-    .children(
-        done.iter()
-            .take(visible)
-            .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
-    )
-    .when(remaining > 0, |card| {
+    .when_some(done_toggle, |card, label| {
         card.child(
             div()
                 .id("t3-done-more")
@@ -1138,11 +1154,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .text_color(palette.text_muted)
                 .cursor_pointer()
                 .hover(|row| row.text_color(palette.text))
-                .child(if expanded {
-                    "Show less".to_string()
-                } else {
-                    format!("{remaining} more finished today ▸")
-                })
+                .child(label)
                 .on_click(cx.listener(|this: &mut H, _, _, cx| {
                     let dashboard = &mut this.navigation_mut().t3.dashboard;
                     dashboard.expanded = !dashboard.expanded;
@@ -1150,6 +1162,11 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 })),
         )
     })
+    .children(
+        done.iter()
+            .take(visible)
+            .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
+    )
     .when(done_empty, |card| {
         card.child(empty(
             "Nothing finished today yet.",
@@ -2449,7 +2466,7 @@ fn running_threads<'a>(threads: &[&'a Thread], manager: Option<&str>) -> Vec<(&'
 #[cfg(test)]
 mod tests {
     use super::super::manager::find_named_manager;
-    use super::{buckets, catalog, ManagerMatch, PathBuf, Project, T3Entry, Thread};
+    use super::{buckets, catalog, done_sessions, ManagerMatch, PathBuf, Project, T3Entry, Thread};
 
     fn entry(name: &str) -> T3Entry {
         T3Entry {
@@ -2527,6 +2544,26 @@ mod tests {
             updated_at: Some(updated.into()),
             ..thread(id, id, false)
         }
+    }
+
+    /// #3993: settled one-off sessions start collapsed behind one toggle, so a
+    /// day of `/root/…_measure` sessions does not crowd out topic results.
+    #[test]
+    fn done_today_sessions_start_collapsed_behind_one_toggle() {
+        assert_eq!(done_sessions(0, false), (0, None));
+        assert_eq!(done_sessions(0, true), (0, None));
+        assert_eq!(
+            done_sessions(63, false),
+            (0, Some("63 sessions finished today ▸".to_owned()))
+        );
+        assert_eq!(
+            done_sessions(1, false),
+            (0, Some("1 session finished today ▸".to_owned()))
+        );
+        assert_eq!(
+            done_sessions(63, true),
+            (63, Some("Hide 63 sessions ▾".to_owned()))
+        );
     }
 
     #[test]

@@ -283,6 +283,7 @@ fn actionable_waiting_filters_status_notices_and_non_actionable_items() {
             "topic": {"id": "toroid/issue-1", "title": "Publish scope"},
             "kind": "question", "status": "open", "blocking": false,
             "title": "OVERSEER: blocked-oleg Choose what to publish",
+            "body_md": "Publish the docs only, or the docs and the demo?",
             "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-3"},
         }),
         // Non-blocking question with no reply target and no options -> in_progress, not actionable.
@@ -340,6 +341,92 @@ fn actionable_waiting_filters_status_notices_and_non_actionable_items() {
     ));
     assert!(is_bounce_link("t3-thread://v2/env-1/thread-1"));
     assert!(!is_bounce_link("https://example.com/pr/1"));
+}
+
+/// #3993: an open, non-blocking `question` with no options whose title and body
+/// ask nothing (a manager's acknowledgement) is not «Waiting for you»; one that
+/// asks (`?`), offers options or blocks still is.
+#[test]
+fn declarative_non_blocking_question_without_options_is_not_actionable() {
+    let item = |id: &str, topic: &str, blocking: bool, title: &str, body: &str, options| {
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": id, "rev": 1,
+            "at": "2026-12-17T10:00:00Z", "project": "ok-player",
+            "topic": {"id": topic, "title": topic},
+            "kind": "question", "status": "open", "blocking": blocking,
+            "title": title, "body_md": body, "options": options,
+            "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-q"},
+        })
+        .to_string()
+    };
+    let none = serde_json::json!([]);
+    let lines = [
+        item(
+            "01M90DWJ0000000000000000Q1",
+            "ok-player/ack",
+            false,
+            "Принял поручение по подтягиванию Linux GTK до паритета",
+            "Беру в работу, отчитаюсь результатом.",
+            none.clone(),
+        ),
+        item(
+            "01M90DWJ0000000000000000Q2",
+            "ok-player/asks-title",
+            false,
+            "Выпускать Linux beta сегодня?",
+            "",
+            none.clone(),
+        ),
+        item(
+            "01M90DWJ0000000000000000Q3",
+            "ok-player/asks-body",
+            false,
+            "Linux beta",
+            "Выпускать сегодня или ждать GTK?",
+            none.clone(),
+        ),
+        item(
+            "01M90DWJ0000000000000000Q4",
+            "ok-player/options",
+            false,
+            "Linux beta channel",
+            "",
+            serde_json::json!([{"key": "a", "label": "Beta"}, {"key": "b", "label": "Stable"}]),
+        ),
+        item(
+            "01M90DWJ0000000000000000Q5",
+            "ok-player/blocking",
+            true,
+            "Linux beta blocked on signing",
+            "",
+            none,
+        ),
+    ]
+    .join("\n");
+    let fold = fold_logs([(
+        "state/dev/ok-player/ops/items/2026-12.jsonl",
+        lines.as_bytes(),
+    )]);
+    let mut actionable: Vec<_> = actionable_waiting_topics(&fold)
+        .into_iter()
+        .map(|row| row.topic.id.as_str())
+        .collect();
+    actionable.sort_unstable();
+    assert_eq!(
+        actionable,
+        [
+            "ok-player/asks-body",
+            "ok-player/asks-title",
+            "ok-player/blocking",
+            "ok-player/options"
+        ]
+    );
+    let in_progress: Vec<_> = in_progress_topics(&fold)
+        .into_iter()
+        .map(|row| row.topic.id.as_str())
+        .collect();
+    assert_eq!(in_progress, ["ok-player/ack"]);
+    assert!(recent_topics(&fold).iter().any(|t| t.id == "ok-player/ack"));
 }
 
 #[test]

@@ -247,7 +247,13 @@ impl Render for IdeasCard {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&input).small()))
+                    .child(
+                        div()
+                            .debug_selector(|| "ideas-input".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&input).small()),
+                    )
                     .child(
                         Button::new("ideas-save")
                             .small()

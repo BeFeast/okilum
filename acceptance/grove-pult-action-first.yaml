@@ -44,6 +44,7 @@ generate:
     text: |
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AE","rev":1,"at":"2026-12-17T09:20:00Z","project":"okilum","topic":{"id":"okilum/t-channel","title":"Release Channel"},"kind":"decision","status":"open","blocking":false,"title":"Pick Release Channel","options":[{"key":"beta","label":"Beta"},{"key":"stable","label":"Stable"}],"reply":{"kind":"t3_thread","env":"local","thread_id":"t-channel"}}
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AF","rev":1,"at":"2026-12-17T09:25:00Z","project":"okilum","topic":{"id":"okilum/t-review","title":"Manager Review"},"kind":"incident","status":"open","blocking":false,"title":"PROOF не выполнен к сроку: thread-done okilum#3843-review","reply":{"kind":"t3_thread","env":"local","thread_id":"t-review-gone"}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AG","rev":1,"at":"2026-12-17T09:05:00Z","project":"okilum","topic":{"id":"okilum/t-linux","title":"Linux Parity"},"kind":"question","status":"open","blocking":false,"title":"Принял поручение ACK-TOKEN по Linux GTK, отчитаюсь результатом","body_md":"Беру в работу.","options":[],"reply":{"kind":"t3_thread","env":"local","thread_id":"t-linux"}}
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AC","rev":1,"at":"2026-12-17T09:10:00Z","project":"okilum","topic":{"id":"okilum/t-notice","title":"Assistant Notice"},"kind":"question","status":"open","blocking":false,"title":"Ответ Ассистенту: okilum/issue-166, решение Олега записано. NOTICE-TOKEN","reply":{"kind":"t3_thread","env":"local","thread_id":"t-notice"}}
   - path: state/dev/ceramics/ops/items/2026-12.jsonl
     kind: text
@@ -76,7 +77,9 @@ steps:
     restart: session
     region: [21, 205, 657, 280]
     text_order: [Restart T3 Service, Pick Release Channel]
-    text_absent: [NOTICE-TOKEN, DISMISSED-OLD-ITEM, t3-thread, HIDDEN-BODY-DETAIL]
+    # ACK-TOKEN: a non-blocking `question` without options that asks nothing
+    # (a manager's acknowledgement) is not something to answer (#3993).
+    text_absent: [NOTICE-TOKEN, DISMISSED-OLD-ITEM, t3-thread, HIDDEN-BODY-DETAIL, ACK-TOKEN]
   - id: pult-in-work
     region: [688, 205, 657, 280]
     text_order: [Backup Rotation, Live Worker, Codec Choice, Pick the AV1 codec, Kiln PR Check,

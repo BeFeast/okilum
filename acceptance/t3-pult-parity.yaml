@@ -188,11 +188,18 @@ steps:
   - id: running-card
     wait: 0.2
     region: [402, 180, 390, 290]
-    text_order: [Okilum manager, '3385', waiting for 1 child, PR 3392, checks failed, Codex, 3 threads finished today]
+    text_order: [Okilum manager, waiting for 1 child, '3385', PR 3392, checks failed, Codex, 3 threads finished today]
+  # Settled sessions start collapsed behind one toggle (#3993).
   - id: done-card
     wait: 0.2
     region: [15, 470, 390, 190]
-    text_order: [first-Sync collisions, merged, '3387', conflict copies, merged, '3384']
+    text: 3 sessions finished today
+    text_absent: [first-Sync collisions, conflict copies]
+  - id: done-card-expanded
+    click_word: {word: sessions, region: [15, 470, 390, 190]}
+    wait: 0.5
+    region: [15, 470, 390, 190]
+    text_order: [Hide, first-Sync collisions, merged, '3387', conflict copies, merged, '3384']
   - id: notes-card
     wait: 0.2
     region: [402, 470, 390, 190]

@@ -77,6 +77,10 @@ pub(super) fn sync<H: Host>(host: &mut H, changed: bool, cx: &mut Context<H>) {
     let key = directory
         .active_entry()
         .and_then(|entry| Some((entry.id.clone(), folder_of(entry, &root)?)));
+    if directory.dashboard.template.key != key {
+        // Another project: its pane starts on its Manager again.
+        directory.dashboard.role_pane = None;
+    }
     let template = &mut directory.dashboard.template;
     if template.key != key {
         let composer = template.composer.take();
@@ -239,6 +243,7 @@ pub(super) fn render<H: Host>(
                 let state = &mut host.navigation_mut().t3.dashboard.template;
                 state.view = view.clone();
                 state.notice = None;
+                sync_pane(host, cx);
                 cx.notify();
             }));
         if selected {
@@ -1088,6 +1093,113 @@ pub(in crate::reader_project_navigation::t3_picker) fn manager_binding<'a>(
     }
 }
 
+/// The thread the right pane shows for the selected template entry (#3993):
+/// the session bound to `Bugs & Ideas` or a direction, by stable ID only.
+/// `None` for the Manager view, a project without a template, or an entry
+/// whose session is the Manager's own (the Manager pane already shows it);
+/// `Some(Err)` names why a bound entry cannot be shown. Never creates, wakes
+/// or sends anything.
+pub(in crate::reader_project_navigation::t3_picker) fn pane_thread<'a>(
+    directory: &'a Directory,
+    entry: &T3Entry,
+) -> Option<Result<(String, &'a Thread), String>> {
+    let state = &directory.dashboard.template;
+    if state.key.as_ref().is_none_or(|(id, _)| *id != entry.id) {
+        return None;
+    }
+    let snapshot = state.snapshot()?;
+    let role = state.view.role();
+    if role == Role::Manager {
+        return None;
+    }
+    let label = snapshot.template.label(&role);
+    let binding = snapshot
+        .resolved
+        .iter()
+        .find(|resolved| resolved.role == role)
+        .map(|resolved| &resolved.binding);
+    let (thread_id, source) = match binding {
+        Some(Binding::Bound { thread_id, source }) => (thread_id, source),
+        Some(Binding::Conflict(error)) => {
+            return Some(Err(format!("{label} · расхождение привязки · {error}")))
+        }
+        _ => return Some(Err(format!("{label} · сессия не привязана"))),
+    };
+    let manager = snapshot
+        .resolved
+        .iter()
+        .find(|resolved| resolved.role == Role::Manager)
+        .and_then(|resolved| match &resolved.binding {
+            Binding::Bound { thread_id, .. } => Some(thread_id),
+            _ => None,
+        });
+    if manager == Some(thread_id) {
+        return None;
+    }
+    let project = match source {
+        tpl::Source::Manifest => snapshot
+            .template
+            .session(&role)
+            .and_then(|session| session.t3_project_id.as_deref()),
+        tpl::Source::Ledger => None,
+    };
+    Some(match directory.thread_for(entry, thread_id) {
+        Some(thread)
+            if project.is_none_or(|project| project == thread.project_id)
+                && thread.archived_at.is_none()
+                && thread.deleted_at.is_none() =>
+        {
+            Ok((label, thread))
+        }
+        _ => Err(format!("{label} · сессия {thread_id} не найдена в T3")),
+    })
+}
+
+/// Points the right pane at the selected entry's bound session, read only:
+/// the conversation is streamed, no composer is mounted, and nothing is
+/// created, woken or sent. Back on `Manager` the Manager pane returns.
+pub(super) fn sync_pane<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let target = {
+        let directory = &host.navigation().t3;
+        directory
+            .active_entry()
+            .and_then(|entry| pane_thread(directory, entry))
+            .map(|target| target.map(|(label, thread)| (label, thread.clone())))
+    };
+    let current = host
+        .navigation()
+        .t3
+        .dashboard
+        .role_pane
+        .as_ref()
+        .map(|(chat, _)| chat.read(cx).thread_id.clone());
+    match target {
+        Some(Ok((label, thread))) => {
+            if current.as_deref() == Some(thread.id.as_str()) {
+                return;
+            }
+            let weak = cx.entity().downgrade();
+            let chat = {
+                let directory = &host.navigation().t3;
+                cx.new(|cx| {
+                    let mut chat = new_chat(thread, directory, true, weak, cx);
+                    chat.set_header(label);
+                    chat
+                })
+            };
+            let observation = cx.observe(&chat, |_: &mut H, _, cx| cx.notify());
+            host.navigation_mut().t3.dashboard.role_pane = Some((chat, observation));
+            host.set_backlinks_panel_open(true);
+        }
+        Some(Err(error)) => {
+            let dashboard = &mut host.navigation_mut().t3.dashboard;
+            dashboard.role_pane = None;
+            dashboard.template.notice = Some(error);
+        }
+        None => host.navigation_mut().t3.dashboard.role_pane = None,
+    }
+}
+
 /// The template of the active entry is still being read: the Manager pane
 /// waits instead of reporting «No manager thread».
 pub(in crate::reader_project_navigation::t3_picker) fn loading(
@@ -1286,6 +1398,73 @@ mod tests {
                 ManagerMatch::Unavailable("thread:synthetic-manager")
             );
         });
+        assert!(!state.path().join("project-template").exists());
+        assert!(!vault.path().join(tpl::QUEUE_DIR).exists());
+    }
+
+    /// #3993 on idunn: selecting `Bugs & Ideas` left the Manager in the right
+    /// pane. The pane now shows the bound session of the selected entry, read
+    /// only, and returns to the Manager on `Manager`.
+    #[gpui::test]
+    async fn entry_tabs_show_the_bound_session_in_the_pane(cx: &mut gpui::TestAppContext) {
+        let vault = vault();
+        let state = tempfile::tempdir().unwrap();
+        let (view, cx) = setup(cx, vault.path(), state.path());
+        open(&view, "okp", cx);
+        let pane = |host: &TestHost, cx: &App| {
+            host.navigation
+                .t3
+                .dashboard
+                .role_pane
+                .as_ref()
+                .map(|(chat, _)| {
+                    let chat = chat.read(cx);
+                    assert!(!chat.has_composer(), "the entry pane is read only");
+                    chat.thread_id.clone()
+                })
+        };
+        let select = |target: View, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |host, cx| {
+                host.navigation.t3.dashboard.template.view = target;
+                sync_pane(host, cx);
+            });
+            cx.run_until_parked();
+        };
+        select(View::BugsIdeas, cx);
+        view.update(cx, |host, cx| {
+            assert_eq!(pane(host, cx).as_deref(), Some("mcp:launch:synthetic-bugs"));
+            assert_eq!(host.navigation.t3.dashboard.template.notice, None);
+        });
+        select(View::Direction("mac".into()), cx);
+        view.update(cx, |host, cx| {
+            assert_eq!(pane(host, cx).as_deref(), Some("mcp:rot:synthetic-mac"));
+        });
+        // Linux is owned by the Manager itself: the Manager pane shows it.
+        select(View::Direction("linux".into()), cx);
+        view.update(cx, |host, cx| assert_eq!(pane(host, cx), None));
+        select(View::BugsIdeas, cx);
+        select(View::Overview, cx);
+        view.update(cx, |host, cx| assert_eq!(pane(host, cx), None));
+        // A bound session missing from T3 is named, never replaced.
+        view.update(cx, |host, _| {
+            host.navigation
+                .t3
+                .threads
+                .remove("mcp:launch:synthetic-bugs");
+        });
+        select(View::BugsIdeas, cx);
+        view.update(cx, |host, cx| {
+            assert_eq!(pane(host, cx), None);
+            assert_eq!(
+                host.navigation.t3.dashboard.template.notice.as_deref(),
+                Some("Bugs & Ideas · сессия mcp:launch:synthetic-bugs не найдена в T3")
+            );
+        });
+        // Another project starts on its Manager again.
+        select(View::Direction("mac".into()), cx);
+        open(&view, "plain", cx);
+        view.update(cx, |host, cx| assert_eq!(pane(host, cx), None));
+        // Switching tabs created, sent and queued nothing.
         assert!(!state.path().join("project-template").exists());
         assert!(!vault.path().join(tpl::QUEUE_DIR).exists());
     }

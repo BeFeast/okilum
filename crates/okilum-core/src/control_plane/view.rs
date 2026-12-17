@@ -116,8 +116,24 @@ pub fn is_actionable_for_user(item: &FoldedItem) -> bool {
     if item.item.blocking {
         return true;
     }
-    matches!(item.item.kind, Kind::Question | Kind::Decision)
-        && (has_reply_target(&item.item) || !item.item.options.is_empty())
+    if !item.item.options.is_empty() {
+        return matches!(item.item.kind, Kind::Question | Kind::Decision);
+    }
+    match item.item.kind {
+        Kind::Decision => has_reply_target(&item.item),
+        // A non-blocking question without options is a question only when it
+        // asks one: a declarative acknowledgement or status update filed as
+        // `question` stays in «Topics» / «В работе», not in «Нужно решение».
+        Kind::Question => has_reply_target(&item.item) && asks_question(&item.item),
+        Kind::Result | Kind::Incident => false,
+    }
+}
+
+/// Whether the item's title or body contains a question mark.
+pub fn asks_question(item: &Item) -> bool {
+    [&item.title, &item.body_md]
+        .iter()
+        .any(|text| text.contains(['?', '？']))
 }
 
 /// Strips noisy machine routing prefixes from an item title for card display.

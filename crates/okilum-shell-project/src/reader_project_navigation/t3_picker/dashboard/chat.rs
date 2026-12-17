@@ -23,6 +23,9 @@ pub(super) struct Chat {
     project_id: String,
     title: String,
     manager: bool,
+    /// The pane header: «Manager», or the template entry a read-only pane
+    /// shows (`Bugs & Ideas`, a direction; #3993).
+    header: SharedString,
     feed: Entity<Feed>,
     on_back: OnBackFn,
     on_link_error: OnLinkErrorFn,
@@ -95,6 +98,7 @@ impl Chat {
             project_id: thread.project_id,
             title: thread.title,
             manager,
+            header: "Manager".into(),
             feed: cx.new(|cx| {
                 let mut feed = Feed::read_only(if manager { "Manager" } else { "Assistant" }, cx);
                 // Attachments of a linked machine's thread live in that
@@ -124,6 +128,11 @@ impl Chat {
         };
         chat.connect(cx);
         chat
+    }
+
+    /// Names the pane after the template entry it shows (read only, #3993).
+    pub(super) fn set_header(&mut self, header: impl Into<SharedString>) {
+        self.header = header.into();
     }
 
     pub(super) fn matches_manager(&self, thread: &Thread, directory: &Directory) -> bool {
@@ -648,7 +657,7 @@ impl Render for Chat {
                     .gap_2()
                     .flex_wrap()
                     .when(self.manager, |header| {
-                        header.child(div().font_semibold().child("Manager"))
+                        header.child(div().font_semibold().child(self.header.clone()))
                     })
                     .when(!self.manager, |header| {
                         header.child(

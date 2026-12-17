@@ -9,6 +9,9 @@
 # with a «→ okilum» outcome link; the notes are on disk with the Grove
 # frontmatter and are still listed after the restart.
 # Before #3990 the dashboard has no ideas card, so the first check fails.
+# #3990 on idunn 0.1.8589 saved «solated …» for a typed «Isolated …»: the
+# field, the note and the card after the restart must hold the exact text,
+# starting with the capital typed first after the click.
 # OCR is English-only: titles are Latin, badges are checked by colour.
 note: '# Workspace entry'
 open: null
@@ -125,6 +128,17 @@ steps:
     text_order: [Second raw thought, example.com/raw-idea, Voice prototype]
     vault_text_contains:
       'state/dev/intake/ideas/*-second-raw-thought.md': "# Second raw thought\n\nSecond raw thought\n"
+  - id: type-isolated
+    click: [165, 520]
+    type: Isolated E2E verify 8589 https://example.org/pult-8589
+    wait: 1
+    text: Isolated E2E verify 8589
+  - id: capture-isolated
+    keys: [Return]
+    wait: 2
+    text_order: [Isolated E2E verify 8589, Second raw thought, example.com/raw-idea]
+    vault_text_contains:
+      'state/dev/intake/ideas/*-isolated-e2e-verify-8589*.md': "# Isolated E2E verify 8589 https://example.org/pult-8589\n\nIsolated E2E verify 8589 https://example.org/pult-8589\n"
   - id: raw-badges-blue
     wait: 0.5
     pixels:
@@ -135,7 +149,7 @@ steps:
   - id: restart-keeps-ideas
     restart: session
     wait: 3
-    text_order: [Second raw thought, example.com/raw-idea, Voice prototype]
+    text_order: [Isolated E2E verify 8589, Second raw thought, example.com/raw-idea, Voice prototype]
   - id: raw-badges-after-restart
     wait: 0.5
     pixels:
