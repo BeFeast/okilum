@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 #[cfg(any(unix, windows))]
 use std::fs;
+use std::path::PathBuf;
 #[cfg(any(unix, windows))]
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ pub enum BlockIdError {
     NoEligibleBlock,
     ReadOnly,
     Conflict,
+    ConflictWithBackup(PathBuf),
     InvalidPath(String),
     InvalidUtf8,
     Io(String),
@@ -50,6 +52,13 @@ impl std::fmt::Display for BlockIdError {
                 write!(
                     f,
                     "The note changed on disk before the block ID could be written."
+                )
+            }
+            Self::ConflictWithBackup(path) => {
+                write!(
+                    f,
+                    "The note changed on disk before the block ID could be written. A recovery copy is at {}",
+                    path.display()
                 )
             }
             Self::InvalidPath(msg) => write!(f, "Invalid note path: {msg}"),
@@ -229,9 +238,219 @@ pub fn generate_id_with(
     }
 }
 
-fn is_paragraph_stop(line: &str) -> bool {
-    let t = line.trim_start();
-    line.trim().is_empty() || t.starts_with('#') || t.starts_with("```") || t.starts_with("~~~")
+fn block_comrak_options() -> comrak::Options<'static> {
+    let mut o = render::comrak_options();
+    // Frontmatter has already been split out by `split_body`, so a leading `---`
+    // in `body` is a thematic break or setext underline, never frontmatter.
+    o.extension.front_matter_delimiter = None;
+    o.extension.math_dollars = true;
+    o
+}
+
+/// Scan `$$` display math block line ranges (0-based inclusive) outside code
+/// blocks, matching `obsidian::rewrite_math`.
+fn display_math_blocks(
+    lines: &[LineInfo<'_>],
+    code_lines: &[bool],
+    prose_ranges: &[std::ops::Range<usize>],
+) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if code_lines.get(i).copied().unwrap_or(false) {
+            i += 1;
+            continue;
+        }
+        let text = lines[i].text;
+        let trimmed = text.trim_start();
+        let indent = text.len() - trimmed.len();
+        if !trimmed.starts_with("$$") {
+            i += 1;
+            continue;
+        }
+        let at = lines[i].start + indent;
+        if !prose_ranges.iter().any(|r| r.contains(&at)) {
+            i += 1;
+            continue;
+        }
+        let after = &trimmed[2..];
+        if let Some(end) = after.find("$$") {
+            if after[end + 2..].trim().is_empty() {
+                blocks.push((i, i));
+                i += 1;
+                continue;
+            }
+        } else {
+            let mut closed = None;
+            for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                if code_lines.get(j).copied().unwrap_or(false) {
+                    break;
+                }
+                let nt = next.text.trim_start();
+                if let Some(end) = nt.find("$$") {
+                    if nt[end + 2..].trim().is_empty() {
+                        closed = Some(j);
+                    }
+                    break;
+                }
+            }
+            if let Some(end) = closed {
+                blocks.push((i, end));
+                i = end + 1;
+                continue;
+            }
+            // Even an unclosed standalone `$$` fence should stop a preceding paragraph.
+            if after.trim().is_empty() {
+                blocks.push((i, i));
+            }
+        }
+        i += 1;
+    }
+    blocks
+}
+
+fn find_code_block_at<'a>(
+    node: &'a comrak::nodes::AstNode<'a>,
+    line_1: usize,
+) -> Option<&'a comrak::nodes::AstNode<'a>> {
+    for child in node.children() {
+        let pos = child.data.borrow().sourcepos;
+        if pos.start.line == 0 || line_1 < pos.start.line || line_1 > pos.end.line {
+            continue;
+        }
+        if matches!(
+            child.data.borrow().value,
+            comrak::nodes::NodeValue::CodeBlock(_)
+        ) {
+            return Some(child);
+        }
+        if let Some(found) = find_code_block_at(child, line_1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_comrak_block<'a>(
+    node: &'a comrak::nodes::AstNode<'a>,
+    line_1: usize,
+) -> Option<&'a comrak::nodes::AstNode<'a>> {
+    use comrak::nodes::NodeValue;
+    for child in node.children() {
+        let pos = child.data.borrow().sourcepos;
+        if pos.start.line == 0 || line_1 < pos.start.line || line_1 > pos.end.line {
+            continue;
+        }
+        match &child.data.borrow().value {
+            NodeValue::List(_) | NodeValue::Item(_) | NodeValue::FootnoteDefinition(_) => {
+                if let Some(inner) = find_comrak_block(child, line_1) {
+                    return Some(inner);
+                }
+                return Some(child);
+            }
+            NodeValue::BlockQuote | NodeValue::Alert(_) => {
+                if let Some(code) = find_code_block_at(child, line_1) {
+                    return Some(code);
+                }
+                return Some(child);
+            }
+            _ => return Some(child),
+        }
+    }
+    None
+}
+
+enum TargetBlock {
+    /// Trailing ` ^id` on `anchor`, checking standalone `^id` after `block_end`.
+    InlineTrailing { anchor: usize, block_end: usize },
+    /// Standalone `^id` on its own line after a blank line following `block_end`.
+    StandaloneAfter { block_end: usize },
+}
+
+fn classify_target_block(
+    body: &str,
+    lines: &[LineInfo<'_>],
+    code_lines: &[bool],
+    prose_ranges: &[std::ops::Range<usize>],
+    k: usize,
+) -> Result<TargetBlock, BlockIdError> {
+    use comrak::nodes::{NodeHeading, NodeValue};
+
+    let math_blocks = display_math_blocks(lines, code_lines, prose_ranges);
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, body, &block_comrak_options());
+    let line_1 = k + 1;
+
+    let Some(node) = find_comrak_block(root, line_1) else {
+        if let Some(&(_, m_end)) = math_blocks.iter().find(|&&(s, e)| k >= s && k <= e) {
+            return Ok(TargetBlock::StandaloneAfter { block_end: m_end });
+        }
+        return Err(BlockIdError::NoEligibleBlock);
+    };
+
+    let data = node.data.borrow();
+    let pos = data.sourcepos;
+    let start_idx = pos.start.line.saturating_sub(1).min(lines.len() - 1);
+    let end_idx = pos.end.line.saturating_sub(1).min(lines.len() - 1);
+
+    match &data.value {
+        NodeValue::CodeBlock(_) => Err(BlockIdError::InCodeBlock),
+        NodeValue::ThematicBreak => Err(BlockIdError::NoEligibleBlock),
+        NodeValue::Table(_)
+        | NodeValue::BlockQuote
+        | NodeValue::Alert(_)
+        | NodeValue::HtmlBlock(_) => Ok(TargetBlock::StandaloneAfter { block_end: end_idx }),
+        NodeValue::Heading(NodeHeading { setext: true, .. }) => {
+            // Attach to the last heading text line before the `---`/`===` underline
+            // so the setext underline remains valid CommonMark.
+            let anchor = end_idx.saturating_sub(1).max(start_idx);
+            Ok(TargetBlock::InlineTrailing {
+                anchor,
+                block_end: end_idx,
+            })
+        }
+        NodeValue::Heading(_) => Ok(TargetBlock::InlineTrailing {
+            anchor: end_idx,
+            block_end: end_idx,
+        }),
+        NodeValue::Paragraph => {
+            if let Some(&(_, m_end)) = math_blocks.iter().find(|&&(s, e)| k >= s && k <= e) {
+                return Ok(TargetBlock::StandaloneAfter { block_end: m_end });
+            }
+            let mut p_start = start_idx;
+            let mut p_end = end_idx;
+            for &(m_start, m_end) in &math_blocks {
+                if m_start > k && m_start <= p_end {
+                    p_end = p_end.min(m_start - 1);
+                }
+                if m_end < k && m_end >= p_start {
+                    p_start = p_start.max(m_end + 1);
+                }
+            }
+            let (scan_start, scan_end) = (p_start, p_end);
+            for (idx, scan_line) in lines.iter().enumerate().take(scan_end + 1).skip(scan_start) {
+                if matches!(
+                    line_block_id(scan_line, prose_ranges),
+                    Some(LineBlockId::Standalone(_))
+                ) {
+                    if idx > k {
+                        p_end = p_end.min(idx - 1);
+                    } else if idx < k {
+                        p_start = p_start.max(idx + 1);
+                    }
+                }
+            }
+            Ok(TargetBlock::InlineTrailing {
+                anchor: p_end,
+                block_end: p_end,
+            })
+        }
+        NodeValue::Item(_) | NodeValue::FootnoteDefinition(_) => Ok(TargetBlock::InlineTrailing {
+            anchor: k,
+            block_end: k,
+        }),
+        _ => Err(BlockIdError::NoEligibleBlock),
+    }
 }
 
 /// Plan a block link for the block containing `cursor_byte` in `source`.
@@ -281,42 +500,23 @@ pub fn plan_at_offset_with(
         }
     }
 
-    // Determine the anchor line where `^id` lives or should be appended.
-    let anchor = if line.text.trim_start().starts_with('#')
-        || obsidian::list_item_indent(line.text).is_some()
-    {
-        k
-    } else {
-        let mut end = k;
-        while end + 1 < lines.len() {
-            let next_idx = end + 1;
-            if code_lines.get(next_idx).copied().unwrap_or(false) {
-                break;
-            }
-            let next = &lines[next_idx];
-            if is_paragraph_stop(next.text) || obsidian::list_item_indent(next.text).is_some() {
-                break;
-            }
-            if matches!(
-                line_block_id(next, &prose_ranges),
-                Some(LineBlockId::Standalone(_))
-            ) {
-                break;
-            }
-            end = next_idx;
-        }
-        end
+    let target = classify_target_block(split.body, &lines, &code_lines, &prose_ranges, k)?;
+    let (check_trailing_line, block_end) = match target {
+        TargetBlock::InlineTrailing { anchor, block_end } => (anchor, block_end),
+        TargetBlock::StandaloneAfter { block_end } => (block_end, block_end),
     };
 
-    // 1. Check trailing `^id` on the anchor line itself.
-    if let Some(LineBlockId::Trailing(id)) = line_block_id(&lines[anchor], &prose_ranges) {
+    // 1. Check trailing `^id` on the anchor/end line itself.
+    if let Some(LineBlockId::Trailing(id)) =
+        line_block_id(&lines[check_trailing_line], &prose_ranges)
+    {
         return Ok(BlockIdPlan::Existing { id: id.to_owned() });
     }
 
     // 2. Check standalone `^id` line immediately following this block (with
     //    optional blank lines between the block and standalone `^id`, matching
     //    `agent_source::scan_blocks` and Obsidian).
-    let mut look = anchor + 1;
+    let mut look = block_end + 1;
     while look < lines.len() && lines[look].text.trim().is_empty() {
         look += 1;
     }
@@ -327,15 +527,40 @@ pub fn plan_at_offset_with(
     }
 
     // 3. No existing `^id`: generate a collision-free 6-char ID and plan a
-    //    byte-exact insertion right before the line ending of `anchor`.
+    //    byte-exact insertion preserving BOM, CRLF/LF, and unrelated bytes.
     let existing = collect_existing_ids(source);
     let id = generate_id_with(&existing, next_candidate);
-    let insert_byte = split.body_offset + lines[anchor].end_no_eol;
-    let needs_space = !lines[anchor].text.ends_with([' ', '\t']);
-    let insertion = if needs_space {
-        format!(" ^{id}")
-    } else {
-        format!("^{id}")
+    let (insert_byte, insertion) = match target {
+        TargetBlock::InlineTrailing { anchor, .. } => {
+            let insert_byte = split.body_offset + lines[anchor].end_no_eol;
+            let needs_space = !lines[anchor].text.ends_with([' ', '\t']);
+            let insertion = if needs_space {
+                format!(" ^{id}")
+            } else {
+                format!("^{id}")
+            };
+            (insert_byte, insertion)
+        }
+        TargetBlock::StandaloneAfter { block_end } => {
+            let eol = if source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let end_line = &lines[block_end];
+            let has_eol = end_line.end_with_eol > end_line.end_no_eol;
+            let insert_byte = split.body_offset + end_line.end_with_eol;
+            let insertion = if !has_eol {
+                format!("{eol}{eol}^{id}")
+            } else {
+                match lines.get(block_end + 1) {
+                    None => format!("{eol}^{id}{eol}"),
+                    Some(next) if next.text.trim().is_empty() => format!("{eol}^{id}{eol}"),
+                    Some(_) => format!("{eol}^{id}{eol}{eol}"),
+                }
+            };
+            (insert_byte, insertion)
+        }
     };
 
     let mut new_bytes = Vec::with_capacity(source.len() + insertion.len());
@@ -356,29 +581,48 @@ pub fn plan_at_offset_with(
 /// invoked from the command palette in Read mode with no selection or click).
 /// Prefers the first non-heading prose block; falls back to the first heading.
 pub fn plan_first_block(source: &str) -> Result<BlockIdPlan, BlockIdError> {
+    use comrak::nodes::NodeValue;
+
     let split = split_body(source);
     let lines = split_lines(split.body);
-    let code_lines = prose::code_block_lines(split.body);
+    if lines.is_empty() {
+        return Err(BlockIdError::NoEligibleBlock);
+    }
     let prose_ranges = prose::prose_spans(split.body);
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, split.body, &block_comrak_options());
 
     let mut first_heading: Option<usize> = None;
-    for (idx, line) in lines.iter().enumerate() {
-        if line.text.trim().is_empty() || code_lines.get(idx).copied().unwrap_or(false) {
+    for child in root.children() {
+        let pos = child.data.borrow().sourcepos;
+        if pos.start.line == 0 {
             continue;
         }
-        if matches!(
-            line_block_id(line, &prose_ranges),
-            Some(LineBlockId::Standalone(_))
-        ) {
-            continue;
-        }
-        if line.text.trim_start().starts_with('#') {
-            if first_heading.is_none() {
-                first_heading = Some(split.body_offset + line.start);
+        let start_idx = pos.start.line.saturating_sub(1).min(lines.len() - 1);
+        match &child.data.borrow().value {
+            NodeValue::CodeBlock(_) | NodeValue::ThematicBreak => continue,
+            NodeValue::Heading(_) => {
+                if first_heading.is_none() {
+                    first_heading = Some(split.body_offset + lines[start_idx].start);
+                }
             }
-            continue;
+            NodeValue::Paragraph => {
+                let end_idx = pos.end.line.saturating_sub(1).min(lines.len() - 1);
+                let first_non_standalone = (start_idx..=end_idx).find(|&idx| {
+                    !lines[idx].text.trim().is_empty()
+                        && !matches!(
+                            line_block_id(&lines[idx], &prose_ranges),
+                            Some(LineBlockId::Standalone(_))
+                        )
+                });
+                if let Some(idx) = first_non_standalone {
+                    return plan_at_offset(source, split.body_offset + lines[idx].start);
+                }
+            }
+            _ => {
+                return plan_at_offset(source, split.body_offset + lines[start_idx].start);
+            }
         }
-        return plan_at_offset(source, split.body_offset + line.start);
     }
 
     if let Some(offset) = first_heading {
@@ -409,6 +653,11 @@ pub fn find_selection_offset(source: &str, selected_markdown: &str) -> Option<us
 
 /// Map a Read-mode rendered offset (`shown_source`, `shown_offset`) back to a
 /// byte offset in the raw `source`.
+///
+/// When `shown_source` differs from the raw note body (for example because of
+/// expanded embeds or rewritten syntax), never silently map by raw line count
+/// alone: verify the line text matches, or locate a unique text match, or fail
+/// cleanly with `None`.
 pub fn map_shown_offset_to_source(
     source: &str,
     shown_source: &str,
@@ -424,10 +673,22 @@ pub fn map_shown_offset_to_source(
         .iter()
         .filter(|&&b| b == b'\n')
         .count();
+    let shown_lines = split_lines(shown_source);
     let body_lines = split_lines(split.body);
-    if let Some(line) = body_lines.get(line_idx) {
-        if !line.text.trim().is_empty() {
-            return Some(split.body_offset + line.start);
+
+    if let Some(shown_text) = shown_lines
+        .get(line_idx)
+        .map(|l| l.text.trim())
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(body_line) = body_lines.get(line_idx) {
+            if body_line.text.trim() == shown_text {
+                return Some(split.body_offset + body_line.start);
+            }
+        }
+        let mut matches = body_lines.iter().filter(|l| l.text.trim() == shown_text);
+        if let (Some(only), None) = (matches.next(), matches.next()) {
+            return Some(split.body_offset + only.start);
         }
     }
     fallback_text.and_then(|text| find_selection_offset(source, text))
@@ -534,8 +795,7 @@ fn atomic_replace(
         }
         okilum_safe_write::unix_files::Replacement::Conflict => Err(BlockIdError::Conflict),
         okilum_safe_write::unix_files::Replacement::ConflictWithBackup { preimage } => {
-            let _ = fs::remove_file(preimage);
-            Err(BlockIdError::Conflict)
+            Err(BlockIdError::ConflictWithBackup(preimage))
         }
     }
 }
@@ -558,12 +818,14 @@ fn atomic_replace(
             let _ = fs::remove_file(preimage);
             Ok(())
         }
-        okilum_safe_write::windows_files::Replacement::Conflict
-        | okilum_safe_write::windows_files::Replacement::ConflictWithBackup { .. }
-        | okilum_safe_write::windows_files::Replacement::ConflictAfterRestore { .. }
-        | okilum_safe_write::windows_files::Replacement::ForeignFileRecovered { .. } => {
-            Err(BlockIdError::Conflict)
+        okilum_safe_write::windows_files::Replacement::Conflict => Err(BlockIdError::Conflict),
+        okilum_safe_write::windows_files::Replacement::ConflictWithBackup { preimage }
+        | okilum_safe_write::windows_files::Replacement::ConflictAfterRestore {
+            recovery: preimage,
         }
+        | okilum_safe_write::windows_files::Replacement::ForeignFileRecovered {
+            recovery: preimage,
+        } => Err(BlockIdError::ConflictWithBackup(preimage)),
     }
 }
 
@@ -795,5 +1057,287 @@ mod tests {
         let stale_err = apply_plan_to_vault_file(dir.path(), rel, &plan).unwrap_err();
         assert_eq!(stale_err, BlockIdError::Conflict);
         assert_eq!(fs::read(dir.path().join(rel)).unwrap(), on_disk);
+    }
+
+    #[test]
+    fn setext_heading_attaches_id_to_heading_text_not_underline() {
+        let src = "Setext Title\n---\n\nBody paragraph.\n";
+        for needle in ["Setext Title", "---"] {
+            let offset = src.find(needle).unwrap();
+            let mut seq = ["set123"].into_iter();
+            let plan = plan_at_offset_with(src, offset, || seq.next().unwrap().to_owned()).unwrap();
+            let BlockIdPlan::Insert { id, new_bytes, .. } = plan else {
+                panic!("expected Insert for {needle}");
+            };
+            assert_eq!(id, "set123");
+            let updated = String::from_utf8(new_bytes).unwrap();
+            assert_eq!(updated, "Setext Title ^set123\n---\n\nBody paragraph.\n");
+
+            // Confirm comrak still parses it as a setext heading, not a paragraph.
+            let arena = comrak::Arena::new();
+            let root = comrak::parse_document(&arena, &updated, &render::comrak_options());
+            let first = root.first_child().unwrap();
+            assert!(
+                matches!(
+                    first.data.borrow().value,
+                    comrak::nodes::NodeValue::Heading(comrak::nodes::NodeHeading {
+                        setext: true,
+                        ..
+                    })
+                ),
+                "expected setext heading, got {:?}",
+                first.data.borrow().value
+            );
+
+            // Re-running on updated note reuses the existing ID.
+            assert_eq!(
+                plan_at_offset(&updated, updated.find(needle).unwrap()).unwrap(),
+                BlockIdPlan::Existing {
+                    id: "set123".to_owned()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn paragraph_stops_before_thematic_break_blockquote_table_math_and_html() {
+        let cases = [
+            (
+                "thematic ***",
+                "Para line.\n***\n",
+                "Para line. ^p00001\n***\n",
+            ),
+            (
+                "thematic ___",
+                "Para line.\n___\n",
+                "Para line. ^p00001\n___\n",
+            ),
+            (
+                "blockquote",
+                "Para line.\n> Quoted line\n",
+                "Para line. ^p00001\n> Quoted line\n",
+            ),
+            (
+                "gfm table",
+                "Para line.\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+                "Para line. ^p00001\n| a | b |\n| - | - |\n| 1 | 2 |\n",
+            ),
+            (
+                "display math",
+                "Para line.\n$$\na + b\n$$\n",
+                "Para line. ^p00001\n$$\na + b\n$$\n",
+            ),
+            (
+                "html block",
+                "Para line.\n<div>\nhello\n</div>\n",
+                "Para line. ^p00001\n<div>\nhello\n</div>\n",
+            ),
+        ];
+
+        for (label, src, expected) in cases {
+            let mut seq = ["p00001"].into_iter();
+            let plan = plan_at_offset_with(src, 0, || seq.next().unwrap().to_owned())
+                .unwrap_or_else(|e| panic!("{label}: unexpected error {e:?}"));
+            let BlockIdPlan::Insert { new_bytes, .. } = plan else {
+                panic!("{label}: expected Insert");
+            };
+            assert_eq!(
+                String::from_utf8(new_bytes).unwrap(),
+                expected,
+                "case {label}"
+            );
+        }
+
+        // Thematic break itself is refused.
+        let hr = "Para.\n\n***\n";
+        assert_eq!(
+            plan_at_offset(hr, hr.find("***").unwrap()),
+            Err(BlockIdError::NoEligibleBlock)
+        );
+    }
+
+    #[test]
+    fn table_blockquote_callout_math_and_html_use_standalone_block_id() {
+        let cases = [
+            (
+                "table",
+                "| a | b |\n| - | - |\n| 1 | 2 |\n",
+                "| 1 | 2 |",
+                "| a | b |\n| - | - |\n| 1 | 2 |\n\n^blk001\n",
+            ),
+            (
+                "blockquote",
+                "> Line one\n> Line two\n",
+                "Line one",
+                "> Line one\n> Line two\n\n^blk001\n",
+            ),
+            (
+                "callout",
+                "> [!note] Info\n> Details here\n",
+                "Details",
+                "> [!note] Info\n> Details here\n\n^blk001\n",
+            ),
+            (
+                "display math",
+                "$$\nx^2 + y^2\n$$\n",
+                "x^2",
+                "$$\nx^2 + y^2\n$$\n\n^blk001\n",
+            ),
+            (
+                "html block",
+                "<div>\nhello\n</div>\n",
+                "hello",
+                "<div>\nhello\n</div>\n\n^blk001\n",
+            ),
+            (
+                "blockquote before blank",
+                "> Quoted\n\nNext paragraph.\n",
+                "Quoted",
+                "> Quoted\n\n^blk001\n\nNext paragraph.\n",
+            ),
+            (
+                "math before non-blank",
+                "$$\nx + y\n$$\nNext paragraph.\n",
+                "x + y",
+                "$$\nx + y\n$$\n\n^blk001\n\nNext paragraph.\n",
+            ),
+            (
+                "table crlf",
+                "| a | b |\r\n| - | - |\r\n| 1 | 2 |\r\n\r\nAfter.\r\n",
+                "| 1 | 2 |",
+                "| a | b |\r\n| - | - |\r\n| 1 | 2 |\r\n\r\n^blk001\r\n\r\nAfter.\r\n",
+            ),
+        ];
+
+        for (label, src, needle, expected) in cases {
+            let offset = src.find(needle).unwrap();
+            let mut seq = ["blk001"].into_iter();
+            let plan = plan_at_offset_with(src, offset, || seq.next().unwrap().to_owned())
+                .unwrap_or_else(|e| panic!("{label}: unexpected error {e:?}"));
+            let BlockIdPlan::Insert { id, new_bytes, .. } = plan else {
+                panic!("{label}: expected Insert");
+            };
+            assert_eq!(id, "blk001", "case {label}");
+            let updated = String::from_utf8(new_bytes).unwrap();
+            assert_eq!(updated, expected, "case {label}");
+
+            // Re-running on updated note reuses the standalone ID.
+            assert_eq!(
+                plan_at_offset(&updated, updated.find(needle).unwrap()).unwrap(),
+                BlockIdPlan::Existing {
+                    id: "blk001".to_owned()
+                },
+                "reuse case {label}"
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn round_trip_r1_blocks_with_note_outline_and_read_fragment() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = "r1.md";
+        let initial = "\
+Setext Heading
+---
+
+Paragraph before hr.
+***
+
+| col1 | col2 |
+| --- | --- |
+| val1 | val2 |
+
+> [!note] Callout
+> Callout body
+
+$$
+e^{i\\pi} + 1 = 0
+$$
+
+<div>
+html content
+</div>
+";
+        fs::write(dir.path().join(rel), initial.as_bytes()).unwrap();
+
+        let targets = [
+            ("Setext Heading", true, "Setext Heading"),
+            ("Paragraph before hr.", true, "Paragraph before hr."),
+            (
+                "| val1 | val2 |",
+                false,
+                "| col1 | col2 |\n| --- | --- |\n| val1 | val2 |",
+            ),
+            ("Callout body", false, "> [!note] Callout\n> Callout body"),
+            ("e^{i\\pi}", false, "$$\ne^{i\\pi} + 1 = 0\n$$"),
+            ("html content", false, "<div>\nhtml content\n</div>"),
+        ];
+
+        let mut ids = Vec::new();
+        for (needle, _, _) in &targets {
+            let current = fs::read_to_string(dir.path().join(rel)).unwrap();
+            let offset = current.find(needle).unwrap();
+            let plan = plan_at_offset(&current, offset).unwrap();
+            let id = apply_plan_to_vault_file(dir.path(), rel, &plan).unwrap();
+            ids.push(id);
+        }
+
+        let vault = Vault::scan(dir.path()).unwrap();
+        let outline = note_outline(&vault, rel).unwrap();
+        assert_eq!(outline.blocks.len(), targets.len());
+
+        for ((_, trailing, expected_body), id) in targets.iter().zip(ids.iter()) {
+            let link = format_wikilink(rel, id);
+            let frag = read_fragment(&vault, &link, "").unwrap();
+            let expected_text = if *trailing {
+                format!("{expected_body} ^{id}")
+            } else {
+                (*expected_body).to_owned()
+            };
+            match frag {
+                FragmentResult::Resolved { text, .. } => {
+                    assert_eq!(text, expected_text, "link {link} resolved mismatch");
+                }
+                other => panic!("link {link}: expected Resolved, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn map_shown_offset_does_not_silently_map_to_wrong_block_when_lines_shift() {
+        let source = "# Title\n\n![[embed]]\n\nLocal target paragraph.\n\nOther paragraph.\n";
+        let shown =
+            "# Title\n\nEmbedded line 1.\nEmbedded line 2.\nEmbedded line 3.\n\nLocal target paragraph.\n\nOther paragraph.\n";
+
+        // Clicking inside an expanded embed line must NOT map to an unrelated
+        // body line at the same line index.
+        let embed_off = shown.find("Embedded line 2.").unwrap();
+        assert_eq!(
+            map_shown_offset_to_source(source, shown, embed_off, Some("Embedded line 2.")),
+            None
+        );
+
+        // Clicking on a shifted real body paragraph must map to THAT paragraph,
+        // not the wrong line at the shifted index.
+        let target_off = shown.find("Local target paragraph.").unwrap();
+        let mapped = map_shown_offset_to_source(source, shown, target_off, None).unwrap();
+        assert_eq!(mapped, source.find("Local target paragraph.").unwrap());
+    }
+
+    #[test]
+    fn conflict_with_backup_displays_recovery_path_and_plan_first_block_skips_hr() {
+        let err = BlockIdError::ConflictWithBackup(PathBuf::from("/vault/.recovery-copy.md"));
+        assert!(err.to_string().contains("/vault/.recovery-copy.md"));
+
+        let src = "Setext Heading\n---\n\n***\n\nFirst body para.\n";
+        let plan = plan_first_block(src).unwrap();
+        let BlockIdPlan::Insert { new_bytes, id, .. } = plan else {
+            panic!("expected Insert");
+        };
+        assert_eq!(
+            String::from_utf8(new_bytes).unwrap(),
+            format!("Setext Heading\n---\n\n***\n\nFirst body para. ^{id}\n")
+        );
     }
 }

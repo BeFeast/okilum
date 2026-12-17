@@ -113,7 +113,7 @@ impl Reader {
             return;
         };
 
-        let target_offset = if let Some(target) = read_target {
+        let plan = if let Some(target) = read_target {
             let mapped = self
                 .pane
                 .content
@@ -126,13 +126,17 @@ impl Reader {
                         shown_offset,
                         target.text.as_deref(),
                     )
+                })
+                .or_else(|| {
+                    target
+                        .text
+                        .as_deref()
+                        .and_then(|txt| block_id::find_selection_offset(&source, txt))
                 });
-            mapped.or_else(|| {
-                target
-                    .text
-                    .as_deref()
-                    .and_then(|txt| block_id::find_selection_offset(&source, txt))
-            })
+            match mapped {
+                Some(offset) => block_id::plan_at_offset(&source, offset),
+                None => Err(BlockIdError::NoEligibleBlock),
+            }
         } else {
             let selected = self
                 .pane
@@ -140,15 +144,13 @@ impl Reader {
                 .read(cx)
                 .selected_text_as(SelectionFormat::Source);
             if selected.is_empty() {
-                None
+                block_id::plan_first_block(&source)
             } else {
-                block_id::find_selection_offset(&source, &selected)
+                match block_id::find_selection_offset(&source, &selected) {
+                    Some(offset) => block_id::plan_at_offset(&source, offset),
+                    None => Err(BlockIdError::NoEligibleBlock),
+                }
             }
-        };
-
-        let plan = match target_offset {
-            Some(offset) => block_id::plan_at_offset(&source, offset),
-            None => block_id::plan_first_block(&source),
         };
         let plan = match plan {
             Ok(plan) => plan,
