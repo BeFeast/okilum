@@ -1,6 +1,8 @@
+diff --git a/crates/component/src/notification.rs b/crates/component/src/notification.rs
+index 9e5c6e2e..7a9f4194 100644
 --- a/crates/component/src/notification.rs
 +++ b/crates/component/src/notification.rs
-@@ -118,6 +118,7 @@
+@@ -125,6 +125,7 @@ pub struct Notification {
      placement: Option<Anchor>,
      delivery: Option<NotificationDelivery>,
      autohide: bool,
@@ -8,7 +10,7 @@
      action_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> Button>>,
      content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
      on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
-@@ -178,12 +179,19 @@
+@@ -185,6 +186,7 @@ impl Notification {
              placement: None,
              delivery: None,
              autohide: true,
@@ -16,19 +18,20 @@
              action_builder: None,
              content_builder: None,
              on_click: None,
-             on_close: None,
-             transition_status: ToastTransitionStatus::Starting,
+@@ -193,6 +195,12 @@ impl Notification {
          }
-+    }
-+
+     }
+ 
 +    /// Set the autohide lifetime. Hovering or focusing the stack pauses it.
 +    pub fn timeout(mut self, timeout: Duration) -> Self {
 +        self.timeout = timeout;
 +        self
-     }
- 
++    }
++
      /// Set the message of the notification, default is None.
-@@ -814,6 +822,7 @@
+     pub fn message(mut self, message: impl Into<SharedString>) -> Self {
+         self.message = Some(message.into());
+@@ -866,6 +874,7 @@ impl NotificationList {
  
          let id = notification.id.clone();
          let autohide = notification.autohide;
@@ -36,7 +39,7 @@
          let window_id = window.window_handle().window_id();
  
          let notification = cx.new(|_| notification);
-@@ -838,7 +847,7 @@
+@@ -900,7 +909,7 @@ impl NotificationList {
              id,
              notification,
              ToastOptions {

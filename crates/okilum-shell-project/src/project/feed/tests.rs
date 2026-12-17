@@ -61,7 +61,7 @@ fn counters(view: &Entity<ProjectView>, visual: &VisualTestContext) -> (usize, u
 fn actual_wheel_scrolling_keeps_older_messages_when_new_replies_arrive(cx: &mut TestAppContext) {
     let (view, visual, _temp) = fixture(cx, 100);
     let history = visual.debug_bounds("project-history").unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: history.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(1600.))),
         ..Default::default()
@@ -479,7 +479,17 @@ fn composer_tab_order_reaches_work_and_response_disclosures(cx: &mut TestAppCont
     fn press(visual: &mut VisualTestContext, key: &str) {
         // simulate_keystrokes sends only KeyDown; a native Button activates
         // on the matching KeyUp, so exercise the complete physical key press.
-        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        let keystroke = gpui::Keystroke::parse_with_os(
+            key,
+            if cfg!(target_os = "macos") {
+                gpui::OperatingSystem::Mac
+            } else if cfg!(windows) {
+                gpui::OperatingSystem::Windows
+            } else {
+                gpui::OperatingSystem::Linux
+            },
+        )
+        .unwrap();
         visual.simulate_event(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,

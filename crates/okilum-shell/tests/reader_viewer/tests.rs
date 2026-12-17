@@ -140,11 +140,12 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
     visual.run_until_parked();
     let area = visual.debug_bounds("canvas-scene").unwrap();
     let before = view.read_with(visual, |v, _| v.view.x);
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: area.center(),
         delta: ScrollDelta::Pixels(point(px(36.), px(24.))),
         modifiers: Modifiers::default(),
         touch_phase: TouchPhase::Moved,
+        source: Default::default(),
     });
     visual.run_until_parked();
     view.read_with(visual, |v, _| {
@@ -163,7 +164,7 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
         zoom
     });
     let before = view.read_with(visual, |v, _| v.view.scale);
-    visual.simulate_event(ScrollWheelEvent {
+    visual.simulate_event(ScrollEvent {
         position: area.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(64.))),
         modifiers: Modifiers {
@@ -172,6 +173,7 @@ fn local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_write
             ..Default::default()
         },
         touch_phase: TouchPhase::Moved,
+        source: Default::default(),
     });
     visual.run_until_parked();
     view.read_with(visual, |v, _| assert!(v.view.scale > before));
@@ -259,7 +261,7 @@ fn audio_file_preview_space_is_not_intercepted_by_quick_look(cx: &mut TestAppCon
         harness::install_ui_state(&dir.path().join("state"), cx);
         // Bind the macOS Quick Look shortcut explicitly so this test catches
         // the regression on Linux CI as well as macOS.
-        cx.bind_keys([KeyBinding::new(
+        cx.bind_keys([gpui::key_binding(
             "space",
             QuickLookFile,
             Some("ReaderFile && !Input"),

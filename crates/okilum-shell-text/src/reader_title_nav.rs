@@ -31,11 +31,11 @@ pub fn bind_menu_keys(cx: &mut App) {
     cx.bind_keys([
         // The open menu owns Ctrl+Tab, the key its footer names (#1517): without
         // these the Reader-wide recent switcher took it behind the menu.
-        KeyBinding::new("ctrl-tab", NavMenuCycleNext, Some(MENU_CONTEXT)),
-        KeyBinding::new("ctrl-shift-tab", NavMenuCyclePrevious, Some(MENU_CONTEXT)),
-        KeyBinding::new("down", NavMenuNext, Some(MENU_CONTEXT)),
-        KeyBinding::new("up", NavMenuPrevious, Some(MENU_CONTEXT)),
-        KeyBinding::new("enter", NavMenuOpen, Some(MENU_CONTEXT)),
+        gpui::key_binding("ctrl-tab", NavMenuCycleNext, Some(MENU_CONTEXT)),
+        gpui::key_binding("ctrl-shift-tab", NavMenuCyclePrevious, Some(MENU_CONTEXT)),
+        gpui::key_binding("down", NavMenuNext, Some(MENU_CONTEXT)),
+        gpui::key_binding("up", NavMenuPrevious, Some(MENU_CONTEXT)),
+        gpui::key_binding("enter", NavMenuOpen, Some(MENU_CONTEXT)),
     ]);
 }
 

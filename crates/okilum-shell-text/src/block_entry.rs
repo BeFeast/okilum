@@ -1,6 +1,6 @@
 //! Pure adjacency and caret-placement rules for opening/closing rendered Live
 //! Preview blocks from the keyboard (#1642, epic #3241).
-use gpui_component::input::projection::{SourceSnapshot, SourceStamp};
+use okilum_shell_editor::projection::{SourceSnapshot, SourceStamp};
 use std::ops::Range;
 
 /// A rendered block the keyboard returned to: Enter or F2 opens it while the

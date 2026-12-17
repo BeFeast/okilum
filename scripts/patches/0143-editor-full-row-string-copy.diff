@@ -1,11 +1,11 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+index 51474709..4f12a943 100644
 --- a/crates/base/src/input/base/element.rs
 +++ b/crates/base/src/input/base/element.rs
-@@ -42,6 +42,23 @@
-     Some(if offset < start { offset }
-         else if offset >= new.len() - tail { old.len() - (new.len() - offset) }
-         else { start })
-+}
-+
+@@ -42,6 +42,23 @@ use super::{
+ #[path = "diagnostic_tests.rs"]
+ mod diagnostic_tests;
+ 
 +#[cfg(test)]
 +#[path = "row_copy_tests.rs"]
 +mod row_copy_tests;
@@ -17,14 +17,16 @@
 +    #[cfg(test)]
 +    let _allocation_scope = row_copy_tests::observe(range.len(), whole_unwrapped);
 +    if whole_unwrapped && range.start == 0 && range.end == text.len() {
-+        SharedString::from(text)
++        SharedString::new(text)
 +    } else {
 +        text[range.clone()].to_string().into()
 +    }
- }
++}
++
+ const UNNECESSARY_DIAGNOSTIC_FADE_OUT: f32 = 0.5;
  
- fn diagnostic_highlight_style(
-@@ -1666,7 +1683,11 @@
+ /// Apply Unicode emoji font presentation before shaping an editor row.
+@@ -3475,7 +3492,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                      )
                  };
  
@@ -34,12 +36,15 @@
 +                    range,
 +                    !state.soft_wrap && line_item.wrapped_lines.len() == 1,
 +                );
-                 let aligned_runs = align_runs_to_char_boundaries(&sub_line, &line_runs);
-                 debug_assert!(aligned_runs.is_none(), "source runs must use UTF-8 byte boundaries of the shaped string");
-                 let line_runs = aligned_runs.unwrap_or(line_runs);
+                 let line_runs =
+                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+                 let line_runs = shape_input_runs(&sub_line, &line_runs);
+diff --git a/crates/base/src/input/base/row_copy_tests.rs b/crates/base/src/input/base/row_copy_tests.rs
+new file mode 100644
+index 00000000..d193faf7
 --- /dev/null
 +++ b/crates/base/src/input/base/row_copy_tests.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,250 @@
 +//! Actual allocation observations scoped to the production row conversion.
 +use super::*;
 +use std::alloc::{GlobalAlloc, Layout, System};
@@ -100,11 +105,16 @@
 +
 +pub(super) fn observe(source_bytes: usize, whole_unwrapped: bool) -> Scope {
 +    ACTIVE.with(|active| {
-+        assert!(active.replace(Some(Observation {
-+            source_bytes,
-+            whole_unwrapped,
-+            source_sized_allocations: 0,
-+        })).is_none(), "row allocation scopes must not nest");
++        assert!(
++            active
++                .replace(Some(Observation {
++                    source_bytes,
++                    whole_unwrapped,
++                    source_sized_allocations: 0,
++                }))
++                .is_none(),
++            "row allocation scopes must not nest"
++        );
 +    });
 +    Scope
 +}
@@ -130,18 +140,23 @@
 +    let measured = take();
 +    assert_eq!(actual.as_str(), text);
 +    assert_eq!(measured.len(), 1, "actual conversion scope must fire");
-+    assert_eq!(measured[0].source_sized_allocations, 1,
-+        "full row allocated an intermediate String before shared storage");
++    assert_eq!(
++        measured[0].source_sized_allocations, 1,
++        "full row allocated an intermediate String before shared storage"
++    );
 +
 +    // Fired whole-copy positive control: the old production expression really
-+    // allocates both an intermediate String and SmolStr/Arc shared storage.
++    // allocates both an intermediate String and shared storage.
 +    let copied: SharedString = {
 +        let _scope = observe(text.len(), true);
 +        std::hint::black_box(text.as_str().to_string()).into()
 +    };
 +    assert_eq!(copied, actual);
-+    assert_eq!(take()[0].source_sized_allocations, 2,
-+        "unfired whole-copy control or changed SharedString constructor contract");
++    assert_eq!(
++        take()[0].source_sized_allocations,
++        2,
++        "unfired whole-copy control or changed SharedString constructor contract"
++    );
 +}
 +
 +#[gpui::test]
@@ -154,44 +169,56 @@
 +            gpui::div().size_full().child(self.0.clone())
 +        }
 +    }
-+    let text = "abc 0123456789 ".repeat(160_000);
-+    let mut input = None;
++    // Below WINDOWED_LINE_MIN_BYTES (2048) so layout runs through the full-row
++    // shaping path rather than the windowed cell path.
++    let text = "abc 0123456789 ".repeat(100);
++    assert!(text.len() < WINDOWED_LINE_MIN_BYTES);
++    let text_for_init = text.clone();
 +    let handle = cx.update(|cx| {
 +        cx.set_global(crate::theme::Theme::default());
 +        crate::input::init(cx);
-+        cx.open_window(Default::default(), |window, cx| {
++        cx.open_window(Default::default(), move |window, cx| {
 +            let state = cx.new(|cx| {
 +                let mut state = EditorState::new(window, cx).language("text").soft_wrap(false);
-+                state.set_value(text.clone(), window, cx);
++                state.set_value(text_for_init.clone(), window, cx);
 +                state
 +            });
-+            input = Some(state.clone());
 +            cx.new(|_| Fixture(state))
-+        }).unwrap()
++        })
 +    });
-+    let input = input.unwrap();
++    let handle = cx.foreground_executor().block_test(handle).unwrap();
 +    let mut visual = VisualTestContext::from_window(handle.into(), cx);
++    let input = handle
++        .read_with(&visual, |fixture, _| fixture.0.clone())
++        .unwrap();
 +    take();
 +    visual.update(|window, cx| {
-+        input.update(cx, |state, cx| {
-+            state.source_shape_cache.borrow_mut().take();
-+            cx.notify();
-+        });
 +        window.draw(cx).clear(cx);
 +    });
-+    let measured: Vec<_> = take().into_iter()
-+        .filter(|sample| sample.source_bytes == text.len()).collect();
++    let measured: Vec<_> = take()
++        .into_iter()
++        .filter(|sample| sample.source_bytes == text.len())
++        .collect();
 +    assert!(!measured.is_empty(), "unfired actual layout_lines row conversion");
 +    for sample in measured {
 +        assert!(sample.whole_unwrapped, "exercise the actual full unwrapped row");
-+        assert_eq!(sample.source_sized_allocations, 1,
-+            "actual layout copied the complete row before shared storage");
++        assert_eq!(
++            sample.source_sized_allocations, 1,
++            "actual layout copied the complete row before shared storage"
++        );
 +    }
 +    input.read_with(&visual, |state, _| {
-+        let layout = state.last_layout.as_ref().expect("actual frame geometry installed");
++        let layout = state
++            .last_layout
++            .as_ref()
++            .expect("actual frame geometry installed");
 +        let line = &layout.lines[0].wrapped_lines[0];
-+        assert_eq!(line.text.as_str(), text, "shaper receives exact UTF-8 source bytes");
-+        assert_eq!(line.len(), text.len());
++        assert_eq!(
++            line.text.as_str(),
++            text,
++            "shaper receives exact UTF-8 source bytes"
++        );
++        assert_eq!(line.len, text.len());
 +    });
 +}
 +
@@ -202,24 +229,49 @@
 +    let text = "prefix שלום🙂 e\u{301} русский suffix";
 +    let at = text.find('ש').unwrap();
 +    // Full source, nonzero UTF-8 subrange, a wrapped full range, and small text.
-+    for (range, whole) in [(0..text.len(), true), (at..text.len() - 7, true),
-+        (0..text.len(), false), (at..at + "שלום".len(), false), (0..6, true)] {
++    for (range, whole) in [
++        (0..text.len(), true),
++        (at..text.len() - 7, true),
++        (0..text.len(), false),
++        (at..at + "שלום".len(), false),
++        (0..6, true),
++    ] {
 +        let actual = source_row_text(text, &range, whole);
 +        let original: SharedString = text[range.clone()].to_string().into();
 +        assert_eq!(actual, original);
 +        visual.update(|window, _| {
-+            let runs = [TextRun { len: actual.len(), font: gpui::font("test-font"),
-+                color: gpui::red(), background_color: Some(gpui::blue()),
-+                ..Default::default() }];
-+            let next = window.text_system().shape_line(actual.clone(), px(16.), &runs, None);
-+            let old = window.text_system().shape_line(original, px(16.), &runs, None);
++            let runs = [TextRun {
++                len: actual.len(),
++                font: gpui::font("test-font"),
++                color: gpui::red(),
++                background_color: Some(gpui::blue()),
++                ..Default::default()
++            }];
++            let next = window
++                .text_system()
++                .shape_line(actual.clone(), px(16.), &runs, None);
++            let old = window
++                .text_system()
++                .shape_line(original, px(16.), &runs, None);
 +            assert_eq!(next.width, old.width);
 +            assert_eq!(next.runs.len(), old.runs.len());
 +            for (next_run, old_run) in next.runs.iter().zip(&old.runs) {
 +                assert_eq!(next_run.glyphs.len(), old_run.glyphs.len());
 +                for (next_glyph, old_glyph) in next_run.glyphs.iter().zip(&old_run.glyphs) {
-+                    assert_eq!((next_glyph.id, next_glyph.index, next_glyph.position, next_glyph.is_emoji),
-+                        (old_glyph.id, old_glyph.index, old_glyph.position, old_glyph.is_emoji));
++                    assert_eq!(
++                        (
++                            next_glyph.id,
++                            next_glyph.index,
++                            next_glyph.position,
++                            next_glyph.is_emoji
++                        ),
++                        (
++                            old_glyph.id,
++                            old_glyph.index,
++                            old_glyph.position,
++                            old_glyph.is_emoji
++                        )
++                    );
 +                }
 +            }
 +            for index in actual.char_indices().map(|(ix, _)| ix).chain([actual.len()]) {
@@ -228,8 +280,10 @@
 +                assert_eq!(next.closest_index_for_x(x), old.closest_index_for_x(x));
 +                assert_eq!(next.index_for_x(x), old.index_for_x(x));
 +            }
-+            assert_eq!(next.runs.iter().map(|r| r.font_id).collect::<Vec<_>>(),
-+                old.runs.iter().map(|r| r.font_id).collect::<Vec<_>>());
++            assert_eq!(
++                next.runs.iter().map(|r| r.font_id).collect::<Vec<_>>(),
++                old.runs.iter().map(|r| r.font_id).collect::<Vec<_>>()
++            );
 +        });
 +    }
 +    take();

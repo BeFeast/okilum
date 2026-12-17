@@ -154,7 +154,7 @@ fn show_inner(
         })
         .detach();
     }
-    if let Ok(handle) = cx.open_window(options, move |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         let panel = cx.new(|cx| {
             let mut panel = Panel::new(vault, state, window, cx);
             panel.set_title(window);
@@ -169,9 +169,15 @@ fn show_inner(
             panel
         });
         cx.new(|cx| Root::new(panel, window, cx))
-    }) {
-        cx.global_mut::<Windows>().0.insert(key, handle);
-    }
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(handle) = open_task.await {
+            cx.update(|cx| {
+                cx.global_mut::<Windows>().0.insert(key, handle);
+            });
+        }
+    })
+    .detach();
 }
 
 struct WindowRoute {

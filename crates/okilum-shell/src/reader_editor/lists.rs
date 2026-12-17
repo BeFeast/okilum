@@ -22,7 +22,7 @@ pub(crate) use okilum_shell_editor::reader_editor::lists::{line_start, map_offse
 /// The revert of the last continuation, valid while the source and caret are
 /// exactly as that continuation left them.
 pub(super) struct PendingRevert {
-    stamp: gpui_component::input::projection::SourceStamp,
+    stamp: okilum_shell_editor::projection::SourceStamp,
     revert: Revert,
 }
 
@@ -33,7 +33,7 @@ impl Reader {
         let editing = self.pane.editing.as_ref()?;
         let input = editing.input.read(cx);
         (editing.markdown
-            && input.focus_handle(cx).is_focused(window)
+            && editing.is_editor_focused(window, cx)
             && input.is_editable()
             && !input.completion_active(cx))
         .then(|| editing.input.clone())

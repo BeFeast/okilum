@@ -437,7 +437,7 @@ mod tests {
     fn markdown_copy_shortcut_has_no_reader_or_toolkit_collision(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
         let keymap = reader_keymap(cx);
-        let expected = KeyBinding::new(
+        let expected = gpui::key_binding(
             reader_read_menu::COPY_MARKDOWN_KEY,
             reader_read_menu::CopyAsMarkdown,
             None,
@@ -470,7 +470,7 @@ mod tests {
                 reader_read_menu::CopyAsMarkdown::name_for_type()
             );
         }
-        let node_key = KeyBinding::new("ctrl-shift-c", reader_code_file::CopyNode, None);
+        let node_key = gpui::key_binding("ctrl-shift-c", reader_code_file::CopyNode, None);
         let node_bindings: Vec<_> = keymap
             .bindings()
             .filter(|binding| binding.keystrokes() == node_key.keystrokes())
@@ -525,7 +525,7 @@ mod tests {
             ),
             ("ctrl-alt-v", note_paste::PasteAsTitledLink::name_for_type()),
         ] {
-            let key = KeyBinding::new(chord, note_paste::PasteAsPlainText, None);
+            let key = gpui::key_binding(chord, note_paste::PasteAsPlainText, None);
             let bound: Vec<_> = keymap
                 .bindings()
                 .filter(|binding| binding.keystrokes() == key.keystrokes())
@@ -627,7 +627,8 @@ mod tests {
     #[test]
     fn altgr2813_windows_rule_refuses_every_altgr_and_language_switch_chord() {
         let refused = |windows: bool, source: &str| {
-            let stroke = gpui::Keystroke::parse(source).unwrap();
+            let stroke =
+                gpui::Keystroke::parse_with_os(source, okilum_shell_editor::host_os()).unwrap();
             altgr_conflict(windows, &stroke.modifiers, &stroke.key).is_some()
         };
         // Negative controls: an alphabetic-only Ctrl+Alt filter lets every
@@ -989,7 +990,11 @@ mod tests {
                     let last = keymap
                         .bindings()
                         .rfind(|binding| binding.action().partial_eq(payload))
-                        .map(|binding| Os::CURRENT.shortcut(&binding.keystrokes()[0].unparse()));
+                        .map(|binding| {
+                            Os::CURRENT.shortcut(
+                                &binding.keystrokes()[0].unparse(okilum_shell_editor::host_os()),
+                            )
+                        });
                     let first = formatted_keys(&keymap, payload, Os::CURRENT)
                         .into_iter()
                         .next();
@@ -1130,7 +1135,7 @@ mod tests {
         let keymap = reader_keymap(cx);
 
         let copy_expected =
-            KeyBinding::new(crate::COPY_AS_JIRA_KEY, reader_read_menu::CopyAsJira, None);
+            gpui::key_binding(crate::COPY_AS_JIRA_KEY, reader_read_menu::CopyAsJira, None);
         let copy_bindings: Vec<_> = keymap
             .bindings()
             .filter(|binding| binding.keystrokes() == copy_expected.keystrokes())
@@ -1160,7 +1165,7 @@ mod tests {
         }
 
         let paste_expected =
-            KeyBinding::new(crate::PASTE_FROM_JIRA_KEY, note_paste::PasteFromJira, None);
+            gpui::key_binding(crate::PASTE_FROM_JIRA_KEY, note_paste::PasteFromJira, None);
         let paste_bindings: Vec<_> = keymap
             .bindings()
             .filter(|binding| binding.keystrokes() == paste_expected.keystrokes())

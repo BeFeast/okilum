@@ -19,10 +19,10 @@ pub fn bind_keys(cx: &mut App) {
     // Input/editor-specific bindings retain their meaning, including Ctrl+J.
     let context = Some("Reader && !Input && !Editor && !SourceEditor && !Textarea");
     cx.bind_keys([
-        KeyBinding::new("secondary-j", OpenTerminal, context),
-        KeyBinding::new("ctrl-`", OpenTerminal, context),
+        gpui::key_binding("secondary-j", OpenTerminal, context),
+        gpui::key_binding("ctrl-`", OpenTerminal, context),
         // Next to Reveal (alt-cmd-r) and Copy vault path (alt-cmd-c).
-        KeyBinding::new(crate::OPEN_IN_TERMINAL_KEY, OpenInTerminal, Some("Reader")),
+        gpui::key_binding(crate::OPEN_IN_TERMINAL_KEY, OpenInTerminal, Some("Reader")),
     ]);
 }
 fn setting_path(project: &Path) -> anyhow::Result<PathBuf> {
@@ -338,7 +338,7 @@ impl Render for TerminalSettings {
     }
 }
 pub fn settings(project: PathBuf, cx: &mut App) {
-    let _ = cx.open_window(WindowOptions::default(), |window, cx| {
+    cx.open_window(WindowOptions::default(), |window, cx| {
         window.set_window_title("Project terminal settings");
         let input = cx.new(|cx| InputState::new(window, cx));
         if let Ok(Some(value)) = saved(&project) {
@@ -350,5 +350,6 @@ pub fn settings(project: PathBuf, cx: &mut App) {
             error: None,
         });
         cx.new(|cx| gpui_component::Root::new(view, window, cx))
-    });
+    })
+    .detach();
 }

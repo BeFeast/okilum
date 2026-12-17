@@ -1,21 +1,20 @@
 diff --git a/crates/base/src/text/state.rs b/crates/base/src/text/state.rs
-index 1b124b32..43d65546 100644
+index 6357f695..c16a513b 100644
 --- a/crates/base/src/text/state.rs
 +++ b/crates/base/src/text/state.rs
-@@ -34,6 +34,11 @@ const MAX_COALESCED_UPDATES_PER_PARSE: usize = 64;
+@@ -47,6 +47,10 @@ const MAX_COALESCED_UPDATES_PER_PARSE: usize = 64;
+ // Preserve exact first-layout height for small documents while bounding the
  // amount of source parsed synchronously on the UI thread.
  const MAX_SYNC_FULL_REPLACE_BYTES: usize = 4 * 1024;
- 
 +/// Documents with more top-level blocks measure only what is visible (#1003).
 +/// Measuring every block lays the whole document out in one UI-thread frame:
 +/// about 0.9 s for a 10,000-line note on a fast machine, 3 s on a slow one.
 +const MEASURE_ALL_MAX_BLOCKS: usize = 400;
-+
- pub(crate) fn init(cx: &mut App) {
-     cx.bind_keys(vec![
-         #[cfg(target_os = "macos")]
-@@ -93,6 +98,13 @@ struct SearchGeometry {
- pub struct TextViewState {
+ // Repaint a streamed fade at about 30 fps, not at the display refresh rate.
+ const STREAM_FADE_TICK: Duration = Duration::from_millis(33);
+ 
+@@ -123,6 +127,13 @@ pub struct TextViewState {
+     entity_id: EntityId,
      pub(super) focus_handle: FocusHandle,
      pub(super) list_state: ListState,
 +    /// The list measures only visible blocks; see [`MEASURE_ALL_MAX_BLOCKS`].
@@ -28,25 +27,17 @@ index 1b124b32..43d65546 100644
  
      /// The bounds of the text view
      bounds: Bounds<Pixels>,
-@@ -185,6 +197,7 @@ impl TextViewState {
-                         match parsed_update.result {
-                             Ok(content) => {
-                                 state.parsed_content = content;
-+                                state.prepare_list_for_document();
-                                 state.displayed_source_copy = state.pending_source_copy.clone();
-                                 state.refresh_search();
-                                 state.parsed_error = None;
-@@ -228,6 +241,9 @@ impl TextViewState {
+@@ -284,6 +295,9 @@ impl TextViewState {
              // as zero height until scrolled into view, which makes the
              // scrollbar jitter as more blocks get measured during scrolling.
              list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
 +            list_visible_only: false,
 +            list_hint: None,
 +            list_hinted_width: None,
-             text_view_style: TextViewStyle::default(),
+             text_view_style: Arc::default(),
              code_block_actions: None,
              code_block_language: None,
-@@ -701,6 +717,46 @@ impl TextViewState {
+@@ -806,6 +820,47 @@ impl TextViewState {
          self.parsed_content.document.selected_text(format, blocks)
      }
  
@@ -63,7 +54,8 @@ index 1b124b32..43d65546 100644
 +            let list = ListState::new(0, gpui::ListAlignment::Top, px(1000.));
 +            self.list_state = if visible_only { list } else { list.measure_all() };
 +        }
-+        self.list_hint = visible_only.then(|| estimated_block_height(document.source.len(), count));
++        self.list_hint =
++            visible_only.then(|| estimated_block_height(document.source.len(), count));
 +        if let Some(hint) = self.list_hint
 +            && self.list_state.item_count() != count
 +        {
@@ -93,17 +85,25 @@ index 1b124b32..43d65546 100644
      /// Force a full re-measure of the block list after the document has been
      /// replaced.
      ///
-@@ -751,6 +807,7 @@ impl TextViewState {
-                 Ok(content) => {
-                     self.prepared_revision = self.revision;
+@@ -883,6 +938,7 @@ impl TextViewState {
+                         Instant::now(),
+                     );
                      self.parsed_content = content;
 +                    self.prepare_list_for_document();
                      self.displayed_source_copy = self.pending_source_copy.clone();
                      self.refresh_search();
                      self.parsed_error = None;
-@@ -1044,6 +1101,11 @@ impl Render for TextViewState {
-                         .selection_adapter
-                         .update_layout_revision(state.selection_revision, state.is_selecting);
+@@ -956,6 +1012,7 @@ impl TextViewState {
+                     self.stream_fade.note_extend(content.document.source.len());
+                 }
+                 self.parsed_content = content;
++                self.prepare_list_for_document();
+                 self.displayed_source_copy = self.pending_source_copy.clone();
+                 self.refresh_search();
+                 self.parsed_error = None;
+@@ -1810,6 +1867,11 @@ impl Render for TextViewState {
+                         state.preserve_inline_selection = true;
+                     }
                      state.update_bounds(bounds, cx);
 +                    // This canvas prepaints after the list, which has just
 +                    // cleared unmeasured heights if its width changed.
@@ -113,7 +113,7 @@ index 1b124b32..43d65546 100644
                      state.apply_search_geometry(cx);
                      state.compatible_layout_update = false;
                  });
-@@ -1060,6 +1122,13 @@ impl Render for TextViewState {
+@@ -1836,6 +1898,13 @@ impl Render for TextViewState {
      }
  }
  
@@ -127,9 +127,9 @@ index 1b124b32..43d65546 100644
  #[derive(Clone, PartialEq, Default)]
  pub(crate) struct ParsedContent {
      pub(crate) document: ParsedDocument,
-@@ -1244,6 +1313,40 @@ mod tests {
-     use crate::text::MarkdownNode;
-     use gpui::TestAppContext;
+@@ -2852,6 +2921,46 @@ mod tests {
+         });
+     }
  
 +    #[gpui::test]
 +    fn large_documents_measure_visible_blocks_and_small_ones_measure_all(
@@ -145,7 +145,10 @@ index 1b124b32..43d65546 100644
 +        cx.run_until_parked();
 +        state.update(cx, |state, cx| {
 +            let blocks = state.parsed_content.document.blocks.len();
-+            assert!(blocks > MEASURE_ALL_MAX_BLOCKS, "positive control: {blocks} blocks");
++            assert!(
++                blocks > MEASURE_ALL_MAX_BLOCKS,
++                "positive control: {blocks} blocks"
++            );
 +            assert!(state.list_visible_only);
 +            assert_eq!(state.list_state.item_count(), blocks);
 +            // Unmeasured blocks still have height, so the end stays reachable.
@@ -154,7 +157,10 @@ index 1b124b32..43d65546 100644
 +        });
 +        cx.run_until_parked();
 +        state.update(cx, |state, _| {
-+            assert!(!state.list_visible_only, "a small note measures every block again");
++            assert!(
++                !state.list_visible_only,
++                "a small note measures every block again"
++            );
 +        });
 +    }
 +
@@ -166,14 +172,14 @@ index 1b124b32..43d65546 100644
 +    }
 +
      #[gpui::test]
-     fn exact_source_tracks_displayed_async_revision_and_discards_late_results(
+     fn scroll_to_prepared_position_waits_for_preparation_and_clamps_offset(
          cx: &mut TestAppContext,
 diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
-index e5f2c999..c91ab23b 100644
+index 0213b6cd..506ca5ad 100644
 --- a/crates/base/src/text/text_view.rs
 +++ b/crates/base/src/text/text_view.rs
-@@ -961,6 +961,62 @@ mod tests {
-         );
+@@ -2114,6 +2114,91 @@ mod tests {
+         assert!(!preserve, "bottom_padding-only change must not trigger reflow");
      }
  
 +    /// #1003: a large document measures only visible blocks. Its unmeasured
@@ -232,6 +238,35 @@ index e5f2c999..c91ab23b 100644
 +        assert!(resized > floor, "extent after a width change: {resized} <= {floor}");
 +    }
 +
-     struct StatelessMarkdownRoot {
-         renders: Arc<AtomicUsize>,
-     }
++    #[test]
++    fn large_document_shapes_only_visible_band_on_open() {
++        use crate::text::inline::test_fonts::{WideMonoTextSystem, record_shaped_lines};
++        let mut app = gpui::TestApp::with_text_system(Arc::new(WideMonoTextSystem));
++        app.update(crate::init);
++        let ((), shaped) = record_shaped_lines(|| {
++            let mut window = app.open_window(|_, cx| FullWidthTestRoot {
++                text_view: cx.new(|cx| TextViewState::markdown(&document_of(600, 1), cx)),
++            });
++            for _ in 0..3 {
++                app.run_until_parked();
++                window.draw();
++            }
++        });
++        let blocks: std::collections::HashSet<usize> = shaped
++            .iter()
++            .filter_map(|line| {
++                line.strip_prefix("Block ")
++                    .and_then(|rest| rest.split(':').next())
++                    .and_then(|n| n.parse::<usize>().ok())
++            })
++            .collect();
++        assert!(
++            !blocks.is_empty() && blocks.len() < 200,
++            "large document must shape only the visible band on open, not all 600 blocks: got {}",
++            blocks.len()
++        );
++    }
++
+     fn document_of(count: usize, words: usize) -> String {
+         (1..=count)
+             .map(|i| format!("Block {i}: {}", "lorem ipsum dolor ".repeat(words)))

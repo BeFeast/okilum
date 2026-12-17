@@ -122,13 +122,14 @@ fn main() {
             app_id: Some(APP_ID.into()),
             ..Default::default()
         };
-        let _ = cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             window.set_window_title(APP_NAME);
             window.on_next_frame(|window, _| {
                 log_first_frame(window);
             });
             cx.new(|cx| PdfAppView::new(initial_paths, window, cx))
-        });
+        })
+        .detach();
         cx.activate(true);
     });
 }

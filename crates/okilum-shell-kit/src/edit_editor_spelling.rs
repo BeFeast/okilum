@@ -9,14 +9,15 @@ use crate::{
     spellcheck_service::{NoteChecks, SettingsRevision},
 };
 use gpui::{px, App, Context, Entity, HighlightStyle, Subscription, Task, UnderlineStyle};
-use gpui_component::input::projection::{SourceMutation, SourceMutationReason, SourceStamp};
-use gpui_component::input::{EditorState, TextDecoration, TextDecorationCollection};
+use gpui_component::input::{EditorState, InputEvent, TextDecoration, TextDecorationCollection};
 use okilum_core::spellcheck::{
     self,
     languagetool::{CheckError, Checked},
     marks::{self, Marks},
     Action as Switch, Mode, Settings,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::{SourceMutationReason, SourceStamp};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -65,8 +66,10 @@ impl EditEditorSpelling {
         let host_settings = host.clone();
         let input_settings = input.clone();
         vec![
-            cx.subscribe(input, move |view, input, mutation: &SourceMutation, cx| {
-                access(view).edited(&input, mutation.reason, &host_edit, cx, access);
+            cx.subscribe(input, move |view, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    access(view).edited(&input, SourceMutationReason::Edit, &host_edit, cx, access);
+                }
             }),
             cx.observe_global::<SettingsRevision>(move |view, cx| {
                 access(view).settings_changed(&input_settings, &host_settings, cx, access);

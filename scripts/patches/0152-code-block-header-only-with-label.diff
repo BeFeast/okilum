@@ -1,6 +1,8 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 184e3b55..7f14d5ca 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -1452,14 +1452,26 @@
+@@ -2970,14 +2970,26 @@ impl CodeBlock {
              .clone()
              .filter(|_| self.copy_code.is_some());
          let mut display = self.clone();
@@ -26,17 +28,17 @@
 +        // Without a header the actions sit in the top-right corner; keep the
 +        // code clear of them instead of drawing text underneath.
 +        let corner_actions = !header && node_cx.code_block_actions.is_some();
-         let block = self.clone();
- 
-         div()
-@@ -1479,8 +1491,8 @@
-                     .w_full()
-                     .min_w_0()
-                     .p_3()
--                    // Reserve header space before lazy inference: no layout jump.
--                    .when(resolver.is_some(), |el| el.pt(px(36.)))
-+                    .when(header, |el| el.pt(px(36.)))
-+                    .when(corner_actions, |el| el.pr(px(40.)))
-                     .on_prepaint(move |bounds, window, cx| {
-                         let Some(resolver) = &resolver else {
-                             return;
+         let block_for_prepaint = self.clone();
+         // The language sits quietly in the top-right corner, where custom
+         // actions go instead when the caller provides them; the top padding
+@@ -3015,8 +3027,8 @@ impl CodeBlock {
+                 px(14.)
+             })
+             .pb(px(14.))
+-            // Reserve header space before lazy inference: no layout jump.
+-            .when(resolver.is_some(), |el| el.pt(px(36.)))
++            .when(header, |el| el.pt(px(36.)))
++            .when(corner_actions, |el| el.pr(px(40.)))
+             .on_prepaint(move |bounds, window, cx| {
+                 let Some(resolver) = &resolver else {
+                     return;

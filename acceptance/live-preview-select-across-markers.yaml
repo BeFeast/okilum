@@ -1,0 +1,39 @@
+# #3941: word selection across a concealed bold run takes its markers along,
+# and typing replaces the whole selection, markers included.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+note: |-
+  # Across
+
+  Papa quebec **romeo** sierra tango
+region: [300, 60, 900, 640]
+ready_text: Papa quebec romeo sierra tango
+steps:
+  - id: enter-edit
+    keys: [e]
+    mods: [ctrl, shift]
+    text: Across
+  - id: caret-in-quebec
+    click_word: quebec
+  - id: word-start
+    keys: [Left]
+    mods: [ctrl]
+  - id: select-three-words
+    keys: [Right, Right, Right]
+    mods: [ctrl, shift]
+  - id: replace
+    type: X
+    text: tango
+    text_absent: romeo
+  - id: save
+    keys: [s]
+    mods: [ctrl]
+    wait: 1.5
+    vault_text:
+      scenario.md: |-
+        # Across
+
+        Papa X tango

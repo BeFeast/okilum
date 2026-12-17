@@ -1,10 +1,10 @@
 use ::core::prelude::v1::test;
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use gpui_component::input::projection::SourceStamp;
 use gpui_component::input::{EditorState, Undo};
 use okilum_shell::reader_editor_spelling_fixture::{
     self as harness, spellcheck, Checked, Match, Settings, SpellingOffer, SpellingReader,
 };
+use okilum_shell_editor::projection::SourceStamp;
 use std::ops::Range;
 
 const NOTE: &str = "# Spelling\n\nIntro line.\n\nA speling here.\n";

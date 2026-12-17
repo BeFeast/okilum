@@ -100,10 +100,8 @@ pub mod windows_uninstall;
 pub mod windows_update_restart;
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[rustfmt::skip]
-#[path = "../../../vendor/gpui-component/crates/base/src/input/bidi_geometry.rs"]
-mod vendor_bidi_geometry;
+#[allow(unused_imports)]
+use okilum_shell_kit::bidi_geometry as vendor_bidi_geometry;
 
 #[cfg(test)]
 use okilum_shell_kit::test_support::init as test_init;

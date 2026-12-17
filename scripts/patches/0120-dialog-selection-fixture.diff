@@ -1,7 +1,8 @@
 diff --git a/crates/component/src/text/window_selection.rs b/crates/component/src/text/window_selection.rs
+index 05b15941..1ce59342 100644
 --- a/crates/component/src/text/window_selection.rs
 +++ b/crates/component/src/text/window_selection.rs
-@@ -2041,11 +2041,13 @@
+@@ -2218,11 +2218,13 @@ mod tests {
  
          // A drag entirely within the dialog's TextView must still select (the
          // scope filter must not break in-dialog selection — see #2501).

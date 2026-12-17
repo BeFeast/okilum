@@ -725,13 +725,11 @@ mod tests {
     impl gpui::Render for Empty {
         fn render(
             &mut self,
-            window: &mut gpui::Window,
-            cx: &mut gpui::Context<Self>,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
-            use gpui::{ParentElement, Styled};
-            gpui::div()
-                .size_full()
-                .children(Root::render_notification_layer(window, cx))
+            use gpui::Styled;
+            gpui::div().size_full()
         }
     }
 

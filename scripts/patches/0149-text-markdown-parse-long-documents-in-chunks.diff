@@ -1,13 +1,16 @@
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 2e9be724..133b3d62 100644
 --- a/crates/base/src/text/format/markdown.rs
 +++ b/crates/base/src/text/format/markdown.rs
-@@ -91,11 +91,251 @@ fn exact_code_content(source: &str, code: &mdast::Code) -> String {
- /// Parse Markdown into a tree of nodes.
- pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument, SharedString> {
-     let options = cx.markdown_extensions.parse_options();
--    markdown::to_mdast(&source, &options)
-+    to_mdast(source, &options)
-         .map(|n| ast_to_document(source, n, cx))
-         .map_err(|e| e.to_string().into())
+@@ -28,12 +28,256 @@ use crate::text::{
+ /// `None` when the parser panicked.
+ fn to_mdast(source: &str, options: &ParseOptions) -> Option<Result<Node, SharedString>> {
+     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-        markdown::to_mdast(source, options)
++        chunked_to_mdast(source, options)
+     }))
+     .ok()
+     .map(|result| result.map_err(|e| SharedString::from(e.to_string())))
  }
  
 +/// Source bytes per independently parsed chunk of a long document.
@@ -20,8 +23,12 @@
 +/// a long document is parsed as consecutive chunks, in parallel, whose trees
 +/// are joined with their positions shifted back into the whole source. The
 +/// result is the tree a single parse produces: see [`chunk_starts`] for why
-+/// each cut is safe.
-+fn to_mdast(source: &str, options: &markdown::ParseOptions) -> Result<Node, markdown::message::Message> {
++/// each cut is safe. A panic in a chunk's parser reaches [`to_mdast`] as one
++/// in a single parse would.
++fn chunked_to_mdast(
++    source: &str,
++    options: &ParseOptions,
++) -> Result<Node, markdown::message::Message> {
 +    let starts = chunk_starts(source, options);
 +    if starts.len() < 2 {
 +        return markdown::to_mdast(source, options);
@@ -44,7 +51,7 @@
 +    let single_tilde = options.gfm_strikethrough_single_tilde;
 +    let single_dollar = options.math_text_single_dollar;
 +    let parse = move |group: &[(usize, usize, &str)]| {
-+        let options = markdown::ParseOptions {
++        let options = ParseOptions {
 +            constructs: constructs.clone(),
 +            gfm_strikethrough_single_tilde: single_tilde,
 +            math_text_single_dollar: single_dollar,
@@ -55,7 +62,8 @@
 +            .iter()
 +            .map(|&(start, lines, chunk)| {
 +                let mut node = markdown::to_mdast(chunk, &options)?;
-+                shift_positions(&mut node, start, lines);
++                // Every chunk starts a line: only lines and offsets move.
++                shift_positions(&mut node, &Point::new(lines + 1, 1, start));
 +                Ok(node)
 +            })
 +            .collect::<Result<Vec<_>, markdown::message::Message>>()
@@ -63,7 +71,9 @@
 +    let groups: Vec<_> = std::thread::scope(|scope| {
 +        let mut groups = chunks.chunks(per_thread);
 +        let first = groups.next().unwrap_or_default();
-+        let handles: Vec<_> = groups.map(|group| scope.spawn(move || parse(group))).collect();
++        let handles: Vec<_> = groups
++            .map(|group| scope.spawn(move || parse(group)))
++            .collect();
 +        std::iter::once(parse(first))
 +            .chain(handles.into_iter().map(|handle| {
 +                handle
@@ -76,7 +86,12 @@
 +    let mut children = Vec::new();
 +    let mut first = None;
 +    let mut last = None;
-+    for node in groups.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
++    for node in groups
++        .into_iter()
++        .collect::<Result<Vec<_>, _>>()?
++        .into_iter()
++        .flatten()
++    {
 +        let Node::Root(root) = node else {
 +            unreachable!("to_mdast returns a root");
 +        };
@@ -88,7 +103,7 @@
 +    }
 +    Ok(Node::Root(mdast::Root {
 +        children,
-+        position: first.zip(last).map(|(start, end)| markdown::unist::Position { start, end }),
++        position: first.zip(last).map(|(start, end)| Position { start, end }),
 +    }))
 +}
 +
@@ -102,20 +117,6 @@
 +        .count()
 +}
 +
-+fn shift_positions(node: &mut Node, offset: usize, lines: usize) {
-+    if let Some(position) = node.position_mut() {
-+        for point in [&mut position.start, &mut position.end] {
-+            point.offset += offset;
-+            point.line += lines;
-+        }
-+    }
-+    if let Some(children) = node.children_mut() {
-+        for child in children {
-+            shift_positions(child, offset, lines);
-+        }
-+    }
-+}
-+
 +/// Byte offsets where a long document can be parsed independently; the first
 +/// is always 0. Fewer than two offsets means "parse it whole".
 +///
@@ -123,14 +124,15 @@
 +/// blank line. In CommonMark/GFM such a line ends every open container (a
 +/// list item needs indentation, a block quote needs `>`, and laziness only
 +/// continues a paragraph, which the blank line has closed) and every leaf
-+/// except a fenced code block or an HTML block of kinds 1-5. Fences are
-+/// tracked exactly from the start of the document; this is only sound when
-+/// every fence-like line is itself in column 0 (a fence inside a list item or
-+/// block quote could otherwise hide a top-level fence), so any other
-+/// fence-like line disables chunking. HTML blocks that can span blank lines,
-+/// document-wide definitions (link references and footnotes, `]:`) and
-+/// non-GFM constructs also disable it, so they keep the single-parse result.
-+fn chunk_starts(source: &str, options: &markdown::ParseOptions) -> Vec<usize> {
++/// except a fenced code block, a math block (`$$`) or an HTML block of kinds
++/// 1-5. Code and math fences are tracked exactly from the start of the
++/// document; this is only sound when every fence-like line is itself in
++/// column 0 (a fence inside a list item or block quote could otherwise hide a
++/// top-level fence), so any other fence-like line disables chunking. HTML
++/// blocks that can span blank lines, document-wide definitions (link
++/// references and footnotes, `]:`) and MDX or front matter also disable it,
++/// so they keep the single-parse result.
++fn chunk_starts(source: &str, options: &ParseOptions) -> Vec<usize> {
 +    let mut starts = vec![0];
 +    if source.len() < 2 * PARSE_CHUNK_BYTES {
 +        return starts;
@@ -142,7 +144,6 @@
 +        || constructs.mdx_jsx_flow
 +        || constructs.mdx_expression_flow
 +        || constructs.mdx_esm
-+        || constructs.math_flow
 +        || constructs.frontmatter
 +    {
 +        return starts;
@@ -158,6 +159,7 @@
 +        return starts;
 +    }
 +
++    let math = constructs.math_flow;
 +    let mut fence: Option<(u8, usize)> = None;
 +    let mut previous_blank = true;
 +    let mut line_start = 0;
@@ -170,8 +172,8 @@
 +        let line = &source[line_start..line_end];
 +        let blank = line.bytes().all(|b| b == b' ' || b == b'\t');
 +
-+        let marker = fence_marker(line);
-+        if marker.is_none() && fence_marker(strip_container_prefix(line)).is_some() {
++        let marker = fence_marker(line, math);
++        if marker.is_none() && fence_marker(strip_container_prefix(line), math).is_some() {
 +            // A fence that is indented or inside a container.
 +            return vec![0];
 +        }
@@ -182,7 +184,9 @@
 +                }
 +            }
 +            (None, Some((mch, mlen, info))) => {
-+                if mch == b'~' || !info.contains('`') {
++                // A backtick or dollar fence's info string cannot hold its
++                // own marker; such a line is not a fence.
++                if mch == b'~' || !info.contains(mch as char) {
 +                    fence = Some((mch, mlen));
 +                }
 +            }
@@ -210,15 +214,18 @@
 +    starts
 +}
 +
-+/// A run of three or more backticks or tildes starting in column 0: the fence
-+/// character, the run length and the rest of the line.
-+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
++/// A fence starting in column 0: three or more backticks or tildes, or, with
++/// `math`, two or more dollars. Returns the fence character, the run length
++/// and the rest of the line.
++fn fence_marker(line: &str, math: bool) -> Option<(u8, usize, &str)> {
 +    let ch = *line.as_bytes().first()?;
-+    if ch != b'`' && ch != b'~' {
-+        return None;
-+    }
++    let min = match ch {
++        b'`' | b'~' => 3,
++        b'$' if math => 2,
++        _ => return None,
++    };
 +    let len = line.bytes().take_while(|&b| b == ch).count();
-+    (len >= 3).then(|| (ch, len, &line[len..]))
++    (len >= min).then(|| (ch, len, &line[len..]))
 +}
 +
 +/// The line without leading whitespace and block quote or list markers.
@@ -250,20 +257,22 @@
 +        && matches!(line.as_bytes().get(hashes), None | Some(b' ') | Some(b'\t'))
 +}
 +
- fn parse_table_row(table: &mut Table, node: &mdast::TableRow, cx: &mut NodeContext) {
-     let mut row = TableRow::default();
-     node.children.iter().for_each(|c| {
-@@ -637,6 +877,90 @@ mod tests {
+ /// A tree that shows `source` as plain text, one paragraph keeping its line
+ /// breaks, for a source the parser can't handle.
+ fn plain_text_root(source: &str) -> Node {
+@@ -2111,6 +2355,138 @@ mod tests {
  
      use crate::text::{MarkdownExtensions, MarkdownNode, MarkdownPlugin};
  
 +    /// A long document mixing every construct a chunk boundary has to respect.
 +    fn long_document(line_ending: &str) -> String {
-+        let mut text = String::from("---\ntitle: Front\n---\n\n");
++        let mut text = String::from("Intro paragraph.\n\n");
 +        for i in 0..1200 {
 +            text.push_str(&format!("{} Section {i} *em*\n\n", "#".repeat(1 + i % 6)));
-+            text.push_str(&format!("Paragraph {i} with [[Link {i}]] and `code`.\n#hashtag {i}\n\n"));
-+            match i % 8 {
++            text.push_str(&format!(
++                "Paragraph {i} with [link](t{i}.md), $x_{i}$ and `code`.\n#hashtag {i}\n\n"
++            ));
++            match i % 9 {
 +                0 => text.push_str("```md\nfenced\n\n# not a heading\n\n```\n\n"),
 +                1 => text.push_str("~~~~\n\n# still code\n~~~\n\n## also code\n~~~~~\n\n"),
 +                2 => text.push_str("- item\n\n  continued\n- second\n  # nested heading\n\n"),
@@ -271,75 +280,121 @@
 +                4 => text.push_str("| a | b |\n| - | - |\n| 1 | 2 |\n\n"),
 +                5 => text.push_str("    indented code\n\n    # indented\n\n"),
 +                6 => text.push_str("Setext\n======\n\n<div>\nhtml\n</div>\n\n"),
++                7 => text.push_str("$$\nx^2\n\n# not a heading in math\n\n$$\n\n"),
 +                _ => text.push_str("![image](a.png)\n\n1. one\n2. two\n\n---\n\n"),
 +            }
 +        }
 +        text.replace('\n', line_ending)
 +    }
 +
++    /// The options the view parses with (math on), and plain GFM.
++    fn chunk_options() -> [ParseOptions; 2] {
++        [
++            MarkdownExtensions::default().parse_options(),
++            ParseOptions::gfm(),
++        ]
++    }
++
 +    #[test]
 +    fn chunked_parse_matches_a_single_parse() {
-+        let options = markdown::ParseOptions::gfm();
-+        for line_ending in ["\n", "\r\n", "\r"] {
-+            let text = long_document(line_ending);
-+            let starts = chunk_starts(&text, &options);
-+            assert!(starts.len() > 3, "positive control: {line_ending:?} is chunked");
-+            for &start in &starts[1..] {
-+                assert!(is_atx_heading(&text[start..]));
++        for options in chunk_options() {
++            for line_ending in ["\n", "\r\n", "\r"] {
++                let text = long_document(line_ending);
++                let starts = chunk_starts(&text, &options);
++                assert!(starts.len() > 3, "positive control: {line_ending:?} is chunked");
++                for &start in &starts[1..] {
++                    assert!(is_atx_heading(&text[start..]));
++                }
++                assert_eq!(
++                    chunked_to_mdast(&text, &options).unwrap(),
++                    markdown::to_mdast(&text, &options).unwrap(),
++                    "{line_ending:?}"
++                );
 +            }
-+            assert_eq!(
-+                to_mdast(&text, &options).unwrap(),
-+                markdown::to_mdast(&text, &options).unwrap(),
-+                "{line_ending:?}"
-+            );
 +        }
 +    }
 +
 +    #[test]
 +    fn chunked_parse_keeps_unclosed_fences_whole() {
-+        let options = markdown::ParseOptions::gfm();
-+        // An unclosed fence swallows every later heading: the document's own
-+        // three-backtick and tilde fences cannot close five backticks.
-+        let text = format!("`````\n{}", long_document("\n"));
-+        assert_eq!(chunk_starts(&text, &options), vec![0]);
-+        // A backtick info string with a backtick is not a fence, so the next
-+        // bare run opens one (closed by the next bare run) rather than closing it.
++        for options in chunk_options() {
++            // An unclosed fence swallows every later heading: the document's
++            // own three-backtick and tilde fences cannot close five backticks.
++            let text = format!("`````\n{}", long_document("\n"));
++            assert_eq!(chunk_starts(&text, &options), vec![0]);
++            // A backtick info string with a backtick is not a fence, so the
++            // next bare run opens one (closed by the next bare run) rather
++            // than closing it.
++            let text = format!(
++                "{}```a`b\n\n```\n\n# inside\n\n{}",
++                "Filler paragraph.\n\n".repeat(1500),
++                long_document("\n")
++            );
++            let starts = chunk_starts(&text, &options);
++            assert!(starts.len() > 3);
++            assert!(!starts.contains(&text.find("# inside").unwrap()));
++            // Positive control: outside a fence the same heading is a cut.
++            let control = text.replacen("```a`b\n\n```\n\n", "", 1);
++            assert!(chunk_starts(&control, &options).contains(&control.find("# inside").unwrap()));
++            assert_eq!(
++                chunked_to_mdast(&text, &options).unwrap(),
++                markdown::to_mdast(&text, &options).unwrap()
++            );
++        }
++    }
++
++    /// With math on, `$$` opens a block that a heading cannot end, like a
++    /// code fence; without math the same lines are prose.
++    #[test]
++    fn chunked_parse_keeps_math_blocks_whole() {
++        let math = MarkdownExtensions::default().parse_options();
 +        let text = format!(
-+            "{}```a`b\n\n```\n\n# inside\n\n{}",
++            "{}$$\n\n# inside math\n\n$$\n\n{}",
 +            "Filler paragraph.\n\n".repeat(1500),
 +            long_document("\n")
 +        );
-+        let starts = chunk_starts(&text, &options);
++        let inside = text.find("# inside math").unwrap();
++        let starts = chunk_starts(&text, &math);
 +        assert!(starts.len() > 3);
-+        assert!(!starts.contains(&text.find("# inside").unwrap()));
-+        // Positive control: outside a fence the same heading is a cut.
-+        let control = text.replacen("```a`b\n\n```\n\n", "", 1);
-+        assert!(chunk_starts(&control, &options).contains(&control.find("# inside").unwrap()));
++        assert!(!starts.contains(&inside));
 +        assert_eq!(
-+            to_mdast(&text, &options).unwrap(),
-+            markdown::to_mdast(&text, &options).unwrap()
++            chunked_to_mdast(&text, &math).unwrap(),
++            markdown::to_mdast(&text, &math).unwrap()
 +        );
++        // Positive control: without math the heading is a cut.
++        assert!(chunk_starts(&text, &ParseOptions::gfm()).contains(&inside));
++        // An unclosed `$$$` swallows every later `$$`.
++        let text = format!("$$$\n{}", long_document("\n"));
++        assert_eq!(chunk_starts(&text, &math), vec![0]);
 +    }
 +
 +    #[test]
 +    fn chunked_parse_declines_documents_it_cannot_cut_safely() {
-+        let options = markdown::ParseOptions::gfm();
-+        let text = long_document("\n");
-+        for extra in [
-+            "[ref]: https://example.com\n",
-+            "[^1]: footnote\n",
-+            "<!--\n\n# hidden\n\n-->\n",
-+            "<pre>\n\n# raw\n</pre>\n",
-+            "- list\n\n  ```\n\n# fenced?\n",
-+            "> ```\n",
-+        ] {
-+            let text = format!("{extra}\n{text}");
-+            assert_eq!(chunk_starts(&text, &options), vec![0], "{extra:?}");
++        for options in chunk_options() {
++            let text = long_document("\n");
++            for extra in [
++                "[ref]: https://example.com\n",
++                "[^1]: footnote\n",
++                "<!--\n\n# hidden\n\n-->\n",
++                "<pre>\n\n# raw\n</pre>\n",
++                "- list\n\n  ```\n\n# fenced?\n",
++                "> ```\n",
++            ] {
++                let text = format!("{extra}\n{text}");
++                assert_eq!(chunk_starts(&text, &options), vec![0], "{extra:?}");
++            }
++            assert_eq!(chunk_starts("# short\n\n# note\n", &options), vec![0]);
 +        }
-+        assert_eq!(chunk_starts("# short\n\n# note\n", &options), vec![0]);
-+        assert_eq!(chunk_starts(&text, &markdown::ParseOptions::mdx()), vec![0]);
++        assert_eq!(
++            chunk_starts(&long_document("\n"), &ParseOptions::mdx()),
++            vec![0]
++        );
++        // A math fence inside a container hides the top-level fences.
++        let math = MarkdownExtensions::default().parse_options();
++        let text = format!("> $$\n\n{}", long_document("\n"));
++        assert_eq!(chunk_starts(&text, &math), vec![0]);
++        let frontmatter = MarkdownExtensions::default().frontmatter().parse_options();
++        assert_eq!(chunk_starts(&long_document("\n"), &frontmatter), vec![0]);
 +    }
-+
 +
      #[test]
      fn inline_parser_retains_paragraph_marks_and_selection_text() {

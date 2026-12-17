@@ -134,23 +134,23 @@ const MARK_KEY: &str = "secondary-f2";
 
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-[", InvestigationBack, Some(CONTEXT))]);
+    cx.bind_keys([gpui::key_binding("cmd-[", InvestigationBack, Some(CONTEXT))]);
     #[cfg(not(target_os = "macos"))]
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "alt-left",
         InvestigationBack,
         Some(CONTEXT),
     )]);
     cx.bind_keys([
-        KeyBinding::new("up", SelectPreviousRecord, Some(CONTEXT)),
-        KeyBinding::new("down", SelectNextRecord, Some(CONTEXT)),
-        KeyBinding::new("shift-up", ExtendPreviousRecord, Some(CONTEXT)),
-        KeyBinding::new("shift-down", ExtendNextRecord, Some(CONTEXT)),
-        KeyBinding::new(COPY_KEY, CopyRawLine, Some(CONTEXT)),
-        KeyBinding::new(FILTER_KEY, FocusLogFilter, Some(CONTEXT)),
-        KeyBinding::new(MARK_KEY, ToggleMark, Some(CONTEXT)),
-        KeyBinding::new("f2", NextMark, Some(CONTEXT)),
-        KeyBinding::new("shift-f2", PreviousMark, Some(CONTEXT)),
+        gpui::key_binding("up", SelectPreviousRecord, Some(CONTEXT)),
+        gpui::key_binding("down", SelectNextRecord, Some(CONTEXT)),
+        gpui::key_binding("shift-up", ExtendPreviousRecord, Some(CONTEXT)),
+        gpui::key_binding("shift-down", ExtendNextRecord, Some(CONTEXT)),
+        gpui::key_binding(COPY_KEY, CopyRawLine, Some(CONTEXT)),
+        gpui::key_binding(FILTER_KEY, FocusLogFilter, Some(CONTEXT)),
+        gpui::key_binding(MARK_KEY, ToggleMark, Some(CONTEXT)),
+        gpui::key_binding("f2", NextMark, Some(CONTEXT)),
+        gpui::key_binding("shift-f2", PreviousMark, Some(CONTEXT)),
     ]);
 }
 
@@ -4530,7 +4530,7 @@ impl Render for LogView {
                 .size_full(),
             )
             .vertical_scrollbar(&self.scroll)
-            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
                 if this.follow.is_some() || this.stream_bottom.is_some() {
                     this.check_pin = true;
                     cx.notify();

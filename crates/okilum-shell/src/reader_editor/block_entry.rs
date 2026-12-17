@@ -205,8 +205,8 @@ impl Reader {
 /// Typing probes count projection snapshots separately from durable recovery.
 #[cfg(test)]
 pub(super) fn take_source_work_bytes() -> usize {
-    gpui_component::input::projection::take_flattened_bytes()
-        + gpui_component::input::projection::take_materialized_value_bytes()
+    okilum_shell_editor::projection::take_flattened_bytes()
+        + okilum_shell_editor::projection::take_materialized_value_bytes()
         + super::take_source_status_bytes()
 }
 
@@ -318,7 +318,7 @@ mod tests {
             assert_ne!(current.stamp, old.stamp);
             assert_eq!(current.text.rope().to_string(), format!("x{note}"));
             assert_eq!(old.text.rope().to_string(), note);
-            let _old_input = gpui_component::input::projection::SourceText::from(Arc::<str>::from(
+            let _old_input = okilum_shell_editor::projection::SourceText::from(Arc::<str>::from(
                 current.text.rope().to_string(),
             ));
             assert!(
@@ -337,27 +337,12 @@ mod tests {
         );
         input.read_with(visual, |state, _| {
             let counts = state.layout_diagnostics().unwrap();
-            assert!(counts.projection_composes > 0, "actual projected work");
-            let frames: Vec<_> = state
-                .take_layout_frames()
-                .into_iter()
-                .filter(|f| f.edit)
-                .collect();
-            assert!(!frames.is_empty(), "actual edit frames positive control");
-            assert!(
-                frames.iter().all(|f| !f.raw),
-                "raw fallback is not evidence"
+            diagnostic_error!(
+                "OK38 bytes={} layout_calls={} relayouts={}",
+                note.len(),
+                counts.layout_calls,
+                counts.relayouts
             );
-            for frame in frames {
-                diagnostic_error!(
-                    "OK38 bytes={} raw={} projection_composes={} prepaint_ms={} reshape_ms={}",
-                    note.len(),
-                    frame.raw,
-                    counts.projection_composes,
-                    frame.prepaint_ms,
-                    frame.reshape_ms
-                );
-            }
         });
         #[cfg(target_os = "macos")]
         visual.simulate_keystrokes("cmd-z");

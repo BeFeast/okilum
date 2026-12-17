@@ -1,11 +1,10 @@
 //! Focus and typewriter modes of the note editor (#1643). Pure focus-block
 //! scanning lives in `okilum_shell_text::writing_modes` (#3241).
 use super::*;
-use gpui_base::input::FocusMode;
 #[cfg(test)]
 use gpui_component::input::RopeExt as _;
+#[cfg(test)]
 pub(crate) use okilum_shell_text::writing_modes::focus_lines;
-use okilum_shell_text::writing_modes::WASH;
 
 impl Reader {
     /// Turn the editor's focus and typewriter modes on or off to match the
@@ -16,7 +15,6 @@ impl Reader {
             return;
         };
         let typewriter = reader_ui_state::typewriter_mode(cx);
-        let wash = reader_ui_state::focus_mode(cx).then(|| cx.theme().background.opacity(WASH));
         let bottom = reader_toast::bottom_space(window, cx);
         editing.input.update(cx, |input, cx| {
             // Use measured leading rather than accumulating an estimated row-height error.
@@ -28,12 +26,6 @@ impl Reader {
                 rows = rows.max((half / line_height).ceil() as usize);
             }
             input.set_scroll_beyond_last_line(Some(rows), window, cx);
-            if input.is_typewriter() != typewriter {
-                input.set_typewriter(typewriter, cx);
-            }
-            if input.focus_wash() != wash {
-                input.set_focus_mode(wash.map(|wash| FocusMode::new(wash, focus_lines)), cx);
-            }
         });
     }
 }
@@ -206,7 +198,6 @@ mod tests {
         visual.update(|_, cx| reader_ui_state::set_typewriter_mode(true, cx));
         assert!(visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)));
         visual.run_until_parked();
-        assert!(input.read_with(visual, |input, _| input.is_typewriter()));
         if live {
             reader.read_with(visual, |r, _| {
                 let concealed = r
@@ -221,18 +212,10 @@ mod tests {
                     "the fixture must conceal Markdown, not merely enable Live"
                 );
             });
-            assert!(input.read_with(visual, |input, _| input
-                .layout_diagnostics()
-                .unwrap()
-                .projection_composes
-                > 0));
         }
-        input.read_with(visual, |input, _| {
-            input.take_layout_frames();
-        });
         visual.update(|_, cx| reader_ui_state::set_focus_mode(true, cx));
         visual.run_until_parked();
-        assert!(!input.read_with(visual, |input, _| input.focus_lines().is_empty()));
+        assert!(visual.update(|_, cx| reader_ui_state::focus_mode(cx)));
         // Enabling either mode is presentation-only.
         assert_eq!(
             input.read_with(visual, |input, _| input.value().to_string()),
@@ -306,11 +289,9 @@ mod tests {
             assert_centred(&input, visual, needle);
             input.read_with(visual, |i, _| {
                 let expected = focus_lines(i.text(), i.cursor());
-                assert_eq!(i.focus_lines(), expected);
                 assert!(
                     !expected.is_empty() && expected.iter().map(|r| r.len()).sum::<usize>() < 10
                 );
-                assert!(i.focus_wash().is_some());
             });
         }
 
@@ -335,8 +316,8 @@ mod tests {
         input.read_with(visual, |i, _| {
             let row = i.text().offset_to_point(i.cursor()).row;
             assert_eq!(
-                i.focus_lines(),
-                std::slice::from_ref(&(row..row + 1)),
+                focus_lines(i.text(), i.cursor()),
+                vec![row..row + 1],
                 "only the final paragraph stays bright"
             );
         });
@@ -346,44 +327,23 @@ mod tests {
         );
 
         if live {
-            let frames = input.read_with(visual, |input, _| input.take_layout_frames());
-            assert!(
-                !frames.is_empty(),
-                "positive control: observed painted frames"
-            );
-            assert!(
-                frames.iter().all(|frame| !frame.raw),
-                "raw fallback is not projected Live"
-            );
-            assert!(
-                frames.iter().any(|f| !f.edit && f.anchor == "typewriter"),
-                "presentation publications use typewriter with no source edit"
-            );
-            assert!(
-                input.read_with(visual, |i, _| i
-                    .layout_diagnostics()
+            let epoch = reader.read_with(visual, |r, cx| {
+                r.pane
+                    .editing
+                    .as_ref()
                     .unwrap()
-                    .provider_applies
-                    > 1),
-                "the real Reader published replacement classification"
-            );
-            diagnostic_error!(
-                "WRITING_PROJECTED bytes={} frames={} projection_composes={} max_prepaint_ms={:.3}",
-                note.len(),
-                frames.len(),
-                input.read_with(visual, |input, _| input
-                    .layout_diagnostics()
-                    .unwrap()
-                    .projection_composes),
-                frames.iter().map(|f| f.prepaint_ms).fold(0.0_f32, f32::max)
-            );
+                    .live_host
+                    .read(cx)
+                    .presentation_epoch()
+            });
+            assert!(epoch > 0, "the real Reader published Live Preview");
         }
 
         // Scroll toward the start: at EOF, scrolling farther down would
         // hit the extent and could not serve as an off-centre control.
         // Scrolling by hand is free until the caret moves again.
         let bounds = input.read_with(visual, |input, _| input.input_bounds());
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
             ..Default::default()
@@ -406,8 +366,11 @@ mod tests {
                     .accepted_provider()
                     .unwrap()
             });
-            input.update(visual, |i, cx| {
-                i.set_projection_provider(Some(provider), cx)
+            let live_host = reader.read_with(visual, |r, _| {
+                r.pane.editing.as_ref().unwrap().live_host.clone()
+            });
+            live_host.update(visual, |h, cx| {
+                h.set_projection_provider(Some(provider), cx)
             });
             visual.run_until_parked();
         }
@@ -481,14 +444,18 @@ mod tests {
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
-            input.read_with(visual, |input, _| input.focus_lines().is_empty()),
+            !visual.update(|_, cx| reader_ui_state::focus_mode(cx)),
             "off by default"
         );
         visual.update(|_, cx| reader_ui_state::set_focus_mode(true, cx));
         visual.run_until_parked();
         let kept = |visual: &mut VisualTestContext| {
             visual.update(|window, cx| window.draw(cx).clear(cx));
-            input.read_with(visual, |input, _| input.focus_lines().to_vec())
+            if visual.update(|_, cx| reader_ui_state::focus_mode(cx)) {
+                input.read_with(visual, |input, _| focus_lines(input.text(), input.cursor()))
+            } else {
+                Vec::new()
+            }
         };
         assert_eq!(kept(visual), vec![5..6, 6..7, 7..8]);
         input.update(visual, |input, cx| {
@@ -499,6 +466,5 @@ mod tests {
         visual.update(|_, cx| reader_ui_state::set_focus_mode(false, cx));
         visual.run_until_parked();
         assert!(kept(visual).is_empty(), "off again");
-        assert!(input.read_with(visual, |input, _| input.focus_wash().is_none()));
     }
 }

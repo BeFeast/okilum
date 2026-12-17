@@ -2,8 +2,8 @@
 use crate::reader_move::{folder_label, move_error, valid_destination};
 use gpui::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Div, Entity,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, ScrollHandle,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use gpui_base::ElementExt as _;
 use gpui_component::{
@@ -30,10 +30,10 @@ gpui::actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("enter", FolderAccept, Some("MoveFolderPicker > Input")),
-        KeyBinding::new("down", FolderNext, Some("MoveFolderPicker > Input")),
-        KeyBinding::new("up", FolderPrevious, Some("MoveFolderPicker > Input")),
-        KeyBinding::new(
+        gpui::key_binding("enter", FolderAccept, Some("MoveFolderPicker > Input")),
+        gpui::key_binding("down", FolderNext, Some("MoveFolderPicker > Input")),
+        gpui::key_binding("up", FolderPrevious, Some("MoveFolderPicker > Input")),
+        gpui::key_binding(
             "escape",
             CloseFolderPicker,
             Some("MoveFolderPicker > Input"),

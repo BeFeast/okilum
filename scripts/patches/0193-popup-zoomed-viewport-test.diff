@@ -1,0 +1,49 @@
+--- a/crates/component/src/menu/popup_menu.rs
++++ b/crates/component/src/menu/popup_menu.rs
+@@ -2533,6 +2533,46 @@
+     }
+ 
+     #[gpui::test]
++    fn oversized_menu_scrolls_inside_zoomed_viewport(cx: &mut gpui::TestAppContext) {
++        use gpui::{WindowBounds, WindowOptions, size};
++
++        cx.update(crate::init);
++        let window = cx.update(|cx| {
++            cx.open_window(
++                WindowOptions {
++                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
++                        Point::default(),
++                        size(px(600.), px(360.)),
++                    ))),
++                    ..Default::default()
++                },
++                |window, cx| {
++                    window.set_ui_scale(1.5);
++                    cx.new(|cx| {
++                        let mut menu = PopupMenu::new(cx);
++                        for index in 0..15 {
++                            menu = menu.item(PopupMenuItem::new(format!("Action {index}")));
++                        }
++                        menu
++                    })
++                },
++            )
++        });
++        let window = cx.foreground_executor().block_test(window).unwrap();
++        let menu = window.entity(cx).unwrap();
++        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
++        visual.update(|window, cx| window.draw(cx).clear(cx));
++        let (scale, height) = visual.update(|window, _| (window.ui_scale(), window.viewport_size().height));
++        assert_eq!(scale, 1.5);
++        assert!(height <= px(250.), "360px window at 1.5x scale should have ~240px logical viewport, got {height:?}");
++        menu.read_with(&visual, |menu, _| {
++            assert!(menu.scrollable);
++            assert!(menu.scroll_handle.max_offset().y > px(0.), "oversized menu must scroll inside zoomed 1.5x viewport");
++            assert!(menu.bounds.size.height <= height, "menu height {:?} exceeded zoomed viewport height {:?}", menu.bounds.size.height, height);
++        });
++    }
++
++    #[gpui::test]
+     fn oversized_menu_clamps_to_viewport_height_and_scrolls(cx: &mut gpui::TestAppContext) {
+         use gpui::{WindowBounds, WindowOptions, size};
+ 

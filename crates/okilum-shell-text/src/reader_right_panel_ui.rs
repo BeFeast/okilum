@@ -367,7 +367,7 @@ pub fn render_backlinks<H: RightPanelHost>(host: &H, cx: &mut Context<H>) -> Any
         .min_h(px(96.))
         .overflow_hidden()
         // Scrolling wins over previews (#1101); the list scrolls itself.
-        .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, window, cx| {
+        .on_scroll(cx.listener(|this, _: &ScrollEvent, window, cx| {
             this.scrolled_backlinks(window, cx);
         }))
         .py_1()

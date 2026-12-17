@@ -631,16 +631,14 @@ fn formatted_rows(rows: usize) -> String {
     }
 }
 
-/// Lines the editor re-wrapped for source edits since the last call.
+/// Whole-document relayouts recorded since the editor started.
 fn rewrapped_lines(f: &Fixture, visual: &mut VisualTestContext) -> usize {
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    f.input.update(visual, |input, _| {
+    f.input.read_with(visual, |input, _| {
         input
-            .take_layout_frames()
-            .iter()
-            .filter(|frame| frame.edit)
-            .map(|frame| frame.reshaped_lines)
-            .sum()
+            .layout_diagnostics()
+            .map(|d| d.relayouts as usize)
+            .unwrap_or(0)
     })
 }
 

@@ -24,6 +24,17 @@ pub fn with_reading_density(mut style: TextViewStyle, cx: &App) -> TextViewStyle
 /// light and dark while the app runs (#37), and the highlight theme plus
 /// `is_dark` (code background, heading colours) have to follow it. Colours
 /// not set here are refined onto the themed defaults at layout time.
+pub(crate) fn with_heading_base_font_size(
+    style: gpui_base::TextViewStyle,
+    base: Pixels,
+) -> gpui_base::TextViewStyle {
+    style.with_heading(move |level| {
+        let mut s = StyleRefinement::default();
+        s.text.font_size = Some((base * source_presentation::heading_scale(level)).into());
+        s
+    })
+}
+
 pub fn reader_text_style(theme: &Theme) -> TextViewStyle {
     let tokens = brand::reader_palette_for_theme(theme);
     let mut style = TextViewStyle {
@@ -362,7 +373,7 @@ pub fn text_markdown_plugins(
                         .debug_selector(move || format!("reader-callout-body-{offset}"))
                         .child(node.render_part(
                             "body",
-                            |style| style.with_heading_base_font_size(px(font_size)),
+                            |style| with_heading_base_font_size(style, px(font_size)),
                             _window,
                             cx,
                         )),
@@ -427,7 +438,7 @@ pub fn text_markdown_plugins(
                 )
                 .child(div().px_3().py_2().child(node.render_part(
                     "body",
-                    |style| style.with_heading_base_font_size(px(font_size)),
+                    |style| with_heading_base_font_size(style, px(font_size)),
                     _window,
                     cx,
                 )))

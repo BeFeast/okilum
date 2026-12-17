@@ -47,7 +47,8 @@ impl MathPreview {
     fn target(&self, window: &Window, cx: &App) -> Option<(FormulaAt, Point<Pixels>)> {
         let reader = self.reader.upgrade()?;
         let input = self.input.read(cx);
-        if !input.focus_handle(cx).is_focused(window) {
+        let editing = reader.read(cx).pane.editing.as_ref()?;
+        if !editing.is_editor_focused(window, cx) {
             return None;
         }
         let formula = reader

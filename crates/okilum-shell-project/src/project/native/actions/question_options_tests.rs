@@ -92,7 +92,17 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn key(visual: &mut VisualTestContext, name: &str, held: bool) {
-    let keystroke = gpui::Keystroke::parse(name).unwrap();
+    let keystroke = gpui::Keystroke::parse_with_os(
+        name,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     send_key(visual, keystroke, held);
 }
 
@@ -134,7 +144,17 @@ fn focus_composer_control(view: &Entity<ProjectView>, visual: &mut VisualTestCon
 }
 
 fn logical_key(visual: &mut VisualTestContext, physical: &str, logical: &str) {
-    let mut keystroke = gpui::Keystroke::parse(physical).unwrap();
+    let mut keystroke = gpui::Keystroke::parse_with_os(
+        physical,
+        if cfg!(target_os = "macos") {
+            gpui::OperatingSystem::Mac
+        } else if cfg!(windows) {
+            gpui::OperatingSystem::Windows
+        } else {
+            gpui::OperatingSystem::Linux
+        },
+    )
+    .unwrap();
     keystroke.key_char = Some(logical.into());
     send_key(visual, keystroke, false);
 }
@@ -517,7 +537,7 @@ fn digits_keep_rendered_option_ordinals_and_only_the_first_nine_have_hints(
     key(visual, "9", false);
     assert!(answers(&view, visual).is_empty());
     let panel = visual.debug_bounds("project-native-actions").unwrap();
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: panel.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-3_000.))),
         ..Default::default()

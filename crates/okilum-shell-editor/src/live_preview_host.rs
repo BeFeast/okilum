@@ -1,0 +1,1782 @@
+//! Live Preview host editor over GPUI Kit 1.0.0's `gpui_base::text::editor_host` (#3939, #3957).
+//!
+//! Renders the canonical Markdown source through `editor_host` (`BlockNode` leaves,
+//! `collect_leaf_geometry`, `RenderContext::with_foreground_ranges`) while sharing
+//! the backing `EditorState` (`Rope` + `selected_range`) so file save, outline,
+//! find, spelling, recovery, and Edit↔Source mode switches stay exact.
+use crate::editor_ext::EditorSourceExt as _;
+use crate::projection::{
+    line_hang, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias, MarkerClick,
+    MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations, ProjectionProvider,
+    SourceByte, SourceClick, SourceProjection, WrapAffinity,
+};
+use gpui::{
+    div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
+    Context, Edges, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, UTF16Selection,
+    Window,
+};
+use gpui_base::actions::{
+    SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
+};
+use gpui_base::input::{
+    self, Backspace, Copy, Cut, Delete, EditorState, Enter, MoveDown, MoveEnd, MoveHome, MoveLeft,
+    MovePageDown, MovePageUp, MoveRight, MoveToEnd, MoveToEndOfLine, MoveToNextWord,
+    MoveToPreviousWord, MoveToStart, MoveToStartOfLine, MoveUp, Paste, Redo, RopeExt as _,
+    SelectAll, SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart,
+    SelectToStart, SelectToStartOfLine, Undo,
+};
+use gpui_base::text::editor_host::{
+    collect_leaf_geometry, BlockNode, Caret, CaretAffinity, FlowPosition, InlineNode, LeafGeometry,
+    Paragraph, RenderContext, TextMark,
+};
+use ropey::Rope;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+
+type Geometries = Rc<RefCell<HashMap<u64, LeafGeometry>>>;
+type TaskHitboxes = Rc<RefCell<Vec<(Bounds<Pixels>, Range<SourceByte>, MarkerKind)>>>;
+type ContextMenuHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+
+const LINE_HEIGHT_RATIO: f32 = 1.5;
+const VERTICAL_PADDING: Pixels = px(8.);
+
+#[derive(Clone)]
+struct OverlayMarker {
+    leaf_key: u64,
+    leaf_range: Range<usize>,
+    source_range: Range<SourceByte>,
+    kind: MarkerKind,
+    is_first_quote_line: bool,
+}
+
+#[derive(Clone)]
+struct LeafRangePaint {
+    leaf_key: u64,
+    leaf_range: Range<usize>,
+}
+
+struct ProjectedLeaf {
+    key: u64,
+    block: BlockNode,
+    /// `map.len() == leaf_text_len + 1`: source byte for each leaf byte offset.
+    map: Vec<usize>,
+    markers: Vec<(Range<usize>, Hsla)>,
+    scale: f32,
+    hang_bytes: usize,
+    hang_prefix: String,
+    overlay_markers: Vec<OverlayMarker>,
+    tag_ranges: Vec<Range<usize>>,
+    link_ranges: Vec<Range<usize>>,
+    spelling_ranges: Vec<Range<usize>>,
+    heading_rule: bool,
+}
+
+enum DisplayItem {
+    Leaf(Box<ProjectedLeaf>),
+    RenderedBlock {
+        key: u64,
+        source: Range<usize>,
+        element: AnyElement,
+    },
+}
+
+/// Host editor for Live Preview over `gpui_base::text::editor_host`.
+pub struct LivePreviewHost {
+    input: Entity<EditorState>,
+    provider: Option<Arc<dyn ProjectionProvider>>,
+    block_renderer: Option<BlockRenderer>,
+    block_press: BlockPressSlot,
+    context_menu: Option<ContextMenuHandler>,
+    presentation_epoch: u64,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    scroll_caret_into_view: Rc<Cell<bool>>,
+    geometry: Geometries,
+    task_hitboxes: TaskHitboxes,
+    leaf_maps: Vec<(u64, Vec<usize>)>,
+    /// Held projection state across a pointer down → drag → up gesture (#3939).
+    pointer_hold: Option<ActiveSource>,
+    dragging: bool,
+    caret_affinity: CaretAffinity,
+    caret_visible: bool,
+    caret_blink_epoch: usize,
+    _caret_blink_task: gpui::Task<()>,
+    marked_range: Option<Range<usize>>,
+    spelling_ranges: Vec<Range<usize>>,
+    spelling_color: Hsla,
+    font_family: Option<SharedString>,
+    font_size: Pixels,
+    margins: (Pixels, Pixels),
+    background_color: Hsla,
+    marker_color: Hsla,
+    selection_color: Hsla,
+    caret_color: Hsla,
+    _input_obs: Subscription,
+}
+
+impl EventEmitter<SourceClick> for LivePreviewHost {}
+impl EventEmitter<MarkerClick> for LivePreviewHost {}
+
+impl Focusable for LivePreviewHost {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl LivePreviewHost {
+    pub fn new(input: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+        let obs = cx.observe(&input, |_, _, cx| cx.notify());
+        Self {
+            input,
+            provider: None,
+            block_renderer: None,
+            block_press: BlockPressSlot::default(),
+            context_menu: None,
+            presentation_epoch: 0,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            scroll_caret_into_view: Rc::new(Cell::new(false)),
+            geometry: Geometries::default(),
+            task_hitboxes: TaskHitboxes::default(),
+            leaf_maps: Vec::new(),
+            pointer_hold: None,
+            dragging: false,
+            caret_affinity: CaretAffinity::Downstream,
+            caret_visible: true,
+            caret_blink_epoch: 0,
+            _caret_blink_task: gpui::Task::ready(()),
+            marked_range: None,
+            spelling_ranges: Vec::new(),
+            spelling_color: hsla(0., 0.85, 0.5, 1.0),
+            font_family: None,
+            font_size: px(15.),
+            margins: (px(0.), px(0.)),
+            background_color: hsla(0., 0., 1., 1.0),
+            marker_color: hsla(0., 0., 0.5, 0.55),
+            selection_color: hsla(0.6, 0.8, 0.5, 0.28),
+            caret_color: hsla(0., 0., 0.1, 1.0),
+            _input_obs: obs,
+        }
+    }
+
+    pub fn input(&self) -> &Entity<EditorState> {
+        &self.input
+    }
+
+    pub fn presentation_epoch(&self) -> u64 {
+        self.presentation_epoch
+    }
+
+    pub fn block_press_slot(&self) -> BlockPressSlot {
+        self.block_press.clone()
+    }
+
+    pub fn set_block_renderer(&mut self, renderer: Option<BlockRenderer>) {
+        self.block_renderer = renderer;
+    }
+
+    pub fn set_context_menu(&mut self, handler: Option<ContextMenuHandler>) {
+        self.context_menu = handler;
+    }
+
+    pub fn set_spelling_underlines(
+        &mut self,
+        ranges: Vec<Range<usize>>,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) {
+        self.spelling_ranges = ranges;
+        self.spelling_color = color;
+        cx.notify();
+    }
+
+    pub fn caret_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        let (_, head) = self.selection_endpoints(cx);
+        let (key, idx) = self.leaf_of(head)?;
+        let geom = self.geometry.borrow();
+        let leaf = geom.get(&key)?;
+        let origin = leaf.position_for_caret(Caret {
+            index: idx,
+            affinity: self.caret_affinity,
+        });
+        let height = leaf.caret_height().max(px(14.));
+        Some(Bounds::new(origin, size(px(2.), height)))
+    }
+
+    pub fn set_projection_provider(
+        &mut self,
+        provider: Option<Arc<dyn ProjectionProvider>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider = provider;
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_appearance(
+        &mut self,
+        font_family: Option<SharedString>,
+        font_size: Pixels,
+        margins: (Pixels, Pixels),
+        background_color: Hsla,
+        marker_color: Hsla,
+        selection_color: Hsla,
+        caret_color: Hsla,
+    ) {
+        self.font_family = font_family;
+        self.font_size = font_size;
+        self.margins = margins;
+        self.background_color = background_color;
+        self.marker_color = marker_color;
+        self.selection_color = selection_color;
+        self.caret_color = caret_color;
+    }
+
+    fn selection_endpoints(&self, cx: &App) -> (usize, usize) {
+        let state = self.input.read(cx);
+        let range = state.selected_range();
+        if state.is_selection_reversed() {
+            (range.end, range.start)
+        } else {
+            (range.start, range.end)
+        }
+    }
+
+    fn reset_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_blink_epoch = self.caret_blink_epoch.wrapping_add(1);
+        let epoch = self.caret_blink_epoch;
+        self._caret_blink_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.caret_blink_epoch == epoch {
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                    this.schedule_caret_blink(epoch, cx);
+                }
+            });
+        });
+    }
+
+    fn schedule_caret_blink(&mut self, epoch: usize, cx: &mut Context<Self>) {
+        self._caret_blink_task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.caret_blink_epoch == epoch {
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                    this.schedule_caret_blink(epoch, cx);
+                }
+            });
+        });
+    }
+
+    fn set_selection_endpoints(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        let reversed = head < anchor;
+        let range = anchor.min(head)..anchor.max(head);
+        self.input.update(cx, |state, cx| {
+            state.set_selected_range_with_direction(range, reversed, cx);
+        });
+        self.scroll_caret_into_view.set(true);
+        self.reset_caret_blink(cx);
+        cx.notify();
+    }
+
+    fn current_active(&self, cx: &App) -> ActiveSource {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let composition = self
+            .marked_range
+            .as_ref()
+            .map(|r| SourceByte(r.start)..SourceByte(r.end));
+        ActiveSource {
+            anchor: SourceByte(anchor),
+            head: SourceByte(head),
+            composition,
+            replacement: None,
+            affinity: match self.caret_affinity {
+                CaretAffinity::Upstream => WrapAffinity::End,
+                CaretAffinity::Downstream => WrapAffinity::Start,
+            },
+        }
+    }
+
+    fn apply_edit(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        group_typing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |state, cx| {
+            state.replace_text_grouped(range, replacement, group_typing, window, cx);
+        });
+        self.scroll_caret_into_view.set(true);
+        cx.notify();
+    }
+
+    fn source_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let geometry = self.geometry.borrow();
+        let (key, leaf) = geometry.iter().min_by(|a, b| {
+            let dist = |g: &LeafGeometry| {
+                let bounds = g.bounds();
+                if at.y < bounds.top() {
+                    bounds.top() - at.y
+                } else if at.y > bounds.bottom() {
+                    at.y - bounds.bottom()
+                } else {
+                    px(0.)
+                }
+            };
+            dist(a.1)
+                .partial_cmp(&dist(b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let index = leaf.index_for_position(at);
+        let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
+        map.get(index).or_else(|| map.last()).copied()
+    }
+
+    fn leaf_of(&self, source: usize) -> Option<(u64, usize)> {
+        for (key, map) in &self.leaf_maps {
+            if let (Some(&first), Some(&last)) = (map.first(), map.last()) {
+                if first <= source && source <= last {
+                    let pos = map
+                        .iter()
+                        .position(|&s| s >= source)
+                        .unwrap_or(map.len().saturating_sub(1));
+                    return Some((*key, pos));
+                }
+            }
+        }
+        None
+    }
+
+    fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let rope = self.input.read(cx).text().clone();
+        let next = if !select && anchor != head {
+            if forward {
+                anchor.max(head)
+            } else {
+                anchor.min(head)
+            }
+        } else if forward {
+            next_grapheme(&rope, head)
+        } else {
+            prev_grapheme(&rope, head)
+        };
+        let new_anchor = if select { anchor } else { next };
+        self.set_selection_endpoints(new_anchor, next, cx);
+    }
+
+    fn move_word(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let text = self.input.read(cx).value().to_string();
+        let next = if forward {
+            next_word_boundary(&text, head)
+        } else {
+            prev_word_boundary(&text, head)
+        };
+        let new_anchor = if select { anchor } else { next };
+        self.set_selection_endpoints(new_anchor, next, cx);
+    }
+
+    fn move_line_edge(&mut self, to_end: bool, select: bool, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let rope = self.input.read(cx).text().clone();
+        let row = rope.offset_to_point(head).row;
+        let next = if to_end {
+            rope.line_end_offset(row)
+        } else {
+            rope.line_start_offset(row)
+        };
+        let new_anchor = if select { anchor } else { next };
+        self.set_selection_endpoints(new_anchor, next, cx);
+    }
+
+    fn move_document_edge(&mut self, to_end: bool, select: bool, cx: &mut Context<Self>) {
+        let (anchor, _) = self.selection_endpoints(cx);
+        let next = if to_end {
+            self.input.read(cx).text().len()
+        } else {
+            0
+        };
+        let new_anchor = if select { anchor } else { next };
+        self.set_selection_endpoints(new_anchor, next, cx);
+    }
+
+    fn move_by_rows(&mut self, delta_rows: isize, select: bool, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let rope = self.input.read(cx).text().clone();
+        let pt = rope.offset_to_point(head);
+        let max_row = rope.lines_len().saturating_sub(1);
+        let target_row = (pt.row as isize + delta_rows).clamp(0, max_row as isize) as usize;
+        let start = rope.line_start_offset(target_row);
+        let end = rope.line_end_offset(target_row);
+        let col = head.saturating_sub(rope.line_start_offset(pt.row));
+        let mut offset = (start + col).min(end);
+        while offset > start && !rope.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let new_anchor = if select { anchor } else { offset };
+        self.set_selection_endpoints(new_anchor, offset, cx);
+    }
+
+    fn move_page(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        let viewport_h = f32::from(self.scroll.bounds().size.height).max(200.);
+        let row_h = (f32::from(self.font_size) * LINE_HEIGHT_RATIO).max(16.);
+        let page_rows = ((viewport_h / row_h).floor() as isize).max(1);
+        self.move_by_rows(if down { page_rows } else { -page_rows }, select, cx);
+    }
+
+    fn move_vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let next = self.leaf_of(head).and_then(|(key, idx)| {
+            let geom = self.geometry.borrow();
+            let leaf = geom.get(&key)?;
+            let pt = leaf.position_for_caret(Caret {
+                index: idx,
+                affinity: self.caret_affinity,
+            });
+            let bounds = leaf.bounds();
+            let lh = leaf.line_height().max(px(16.));
+            // If soft-wrapped within the same leaf, step to the next/prev visual row inside it.
+            let within_leaf = if down {
+                pt.y + lh + px(2.) < bounds.bottom()
+            } else {
+                pt.y - lh >= bounds.top() - px(1.)
+            };
+            if within_leaf {
+                let target_y = if down {
+                    pt.y + lh + px(2.)
+                } else {
+                    pt.y - lh * 0.5
+                };
+                let index = leaf.index_for_position(point(pt.x, target_y));
+                let (_, map) = self.leaf_maps.iter().find(|(k, _)| *k == key)?;
+                return map.get(index).or_else(|| map.last()).copied();
+            }
+            // Otherwise step to the adjacent projected leaf so tall headings never skip blank lines.
+            let pos = self.leaf_maps.iter().position(|(k, _)| *k == key)?;
+            let next_pos = if down { pos + 1 } else { pos.checked_sub(1)? };
+            let (next_key, next_map) = self.leaf_maps.get(next_pos)?;
+            if let Some(next_leaf) = geom.get(next_key) {
+                let nb = next_leaf.bounds();
+                let target_y = if down {
+                    nb.top() + px(2.)
+                } else {
+                    (nb.bottom() - px(2.)).max(nb.top())
+                };
+                let index = next_leaf.index_for_position(point(pt.x, target_y));
+                return next_map.get(index).or_else(|| next_map.last()).copied();
+            }
+            next_map.first().copied()
+        });
+        if let Some(next) = next {
+            let new_anchor = if select { anchor } else { next };
+            self.set_selection_endpoints(new_anchor, next, cx);
+        } else {
+            self.move_by_rows(if down { 1 } else { -1 }, select, cx);
+        }
+    }
+
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let (anchor, head) = self.selection_endpoints(cx);
+        let range = anchor.min(head)..anchor.max(head);
+        if range.is_empty() {
+            return;
+        }
+        let exact = self.input.read(cx).text().slice(range).to_string();
+        cx.write_to_clipboard(ClipboardItem::new_string(exact));
+    }
+}
+
+fn next_grapheme(rope: &Rope, offset: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let len = rope.len();
+    if offset >= len {
+        return len;
+    }
+    let end = (offset + 64).min(len);
+    let mut slice_end = end;
+    while slice_end < len && !rope.is_char_boundary(slice_end) {
+        slice_end += 1;
+    }
+    let chunk = rope.slice(offset..slice_end).to_string();
+    if let Some(g) = chunk.graphemes(true).next() {
+        offset + g.len()
+    } else {
+        len
+    }
+}
+
+fn prev_grapheme(rope: &Rope, offset: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    if offset == 0 {
+        return 0;
+    }
+    let mut slice_start = offset.saturating_sub(64);
+    while slice_start > 0 && !rope.is_char_boundary(slice_start) {
+        slice_start -= 1;
+    }
+    let chunk = rope.slice(slice_start..offset).to_string();
+    if let Some((idx, _)) = chunk.grapheme_indices(true).next_back() {
+        slice_start + idx
+    } else {
+        0
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn next_word_boundary(text: &str, offset: usize) -> usize {
+    let mut idx = offset.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    let mut chars = text[idx..].char_indices().peekable();
+    while let Some(&(_, c)) = chars.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        chars.next();
+    }
+    while let Some(&(rel, c)) = chars.peek() {
+        if !is_word_char(c) {
+            return idx + rel;
+        }
+        chars.next();
+    }
+    text.len()
+}
+
+fn prev_word_boundary(text: &str, offset: usize) -> usize {
+    let mut idx = offset.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    let mut chars = text[..idx].char_indices().rev().peekable();
+    while let Some(&(_, c)) = chars.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        chars.next();
+    }
+    let mut boundary = 0;
+    while let Some(&(pos, c)) = chars.peek() {
+        if !is_word_char(c) {
+            return boundary;
+        }
+        boundary = pos;
+        chars.next();
+    }
+    boundary
+}
+
+fn clip_to_line(range: &Range<usize>, line_start: usize, line_end: usize) -> Option<Range<usize>> {
+    let s = range.start.max(line_start);
+    let e = range.end.min(line_end);
+    (s < e).then(|| (s - line_start)..(e - line_start))
+}
+
+fn opaque_over(bg: Hsla, fg: Hsla) -> Hsla {
+    if fg.a >= 0.999 {
+        fg
+    } else {
+        bg.blend(fg)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_display_items(
+    source_text: &str,
+    projection: Option<&dyn SourceProjection>,
+    block_renderer: Option<&BlockRenderer>,
+    text_width: Pixels,
+    background_color: Hsla,
+    spelling_ranges: &[Range<usize>],
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<DisplayItem> {
+    if let Some(proj) = projection {
+        let display = proj.text();
+        let styles = proj.styles();
+        let scales = proj.line_scales();
+        let proj_markers = proj.markers();
+        let blocks: &[ProjectionBlock] = if block_renderer.is_some() {
+            proj.blocks()
+        } else {
+            &[]
+        };
+        let decorations = proj.decorations();
+
+        // Pre-map projection markers to projected byte ranges.
+        let mut formatting_marks: Vec<(Range<usize>, Hsla)> = Vec::new();
+        let mut overlay_defs: Vec<(Range<usize>, Range<SourceByte>, MarkerKind)> = Vec::new();
+        for m in proj_markers {
+            let Some(p_start) = proj.to_projected(m.range.start, ConcealBias::Left) else {
+                continue;
+            };
+            let Some(p_end) = proj.to_projected(m.range.end, ConcealBias::Right) else {
+                continue;
+            };
+            if p_start.0 >= p_end.0 {
+                continue;
+            }
+            match &m.kind {
+                MarkerKind::FormattingMark { color } => {
+                    formatting_marks.push((p_start.0..p_end.0, *color));
+                }
+                MarkerKind::Task { .. }
+                | MarkerKind::Quote { .. }
+                | MarkerKind::Bullet { .. }
+                | MarkerKind::Rule => {
+                    if !proj.marker_scope_is_raw(&m.scope) {
+                        overlay_defs.push((p_start.0..p_end.0, m.range.clone(), m.kind.clone()));
+                    }
+                }
+                MarkerKind::CodeBlock => {}
+            }
+        }
+
+        // Pre-map spelling source ranges to projected byte ranges.
+        let mut projected_spelling: Vec<Range<usize>> = Vec::new();
+        for sr in spelling_ranges {
+            if let (Some(ps), Some(pe)) = (
+                proj.to_projected(SourceByte(sr.start), ConcealBias::Left),
+                proj.to_projected(SourceByte(sr.end), ConcealBias::Right),
+            ) {
+                if ps.0 < pe.0 {
+                    projected_spelling.push(ps.0..pe.0);
+                }
+            }
+        }
+
+        let mut items = Vec::new();
+        let mut line_start = 0usize;
+        let mut block_idx = 0usize;
+        let mut prev_was_quote = false;
+
+        for (ix, line) in display.split('\n').enumerate() {
+            let line_end = line_start + line.len();
+
+            while block_idx < blocks.len() && blocks[block_idx].lines.end <= ix {
+                block_idx += 1;
+            }
+            if let Some(block) = blocks.get(block_idx) {
+                if block.lines.contains(&ix) {
+                    if ix == block.lines.start {
+                        if let Some(renderer) = block_renderer {
+                            let src_start = block.source.start.0.min(source_text.len());
+                            let src_end = block.source.end.0.min(source_text.len());
+                            let block_src = if src_start <= src_end
+                                && source_text.is_char_boundary(src_start)
+                                && source_text.is_char_boundary(src_end)
+                            {
+                                &source_text[src_start..src_end]
+                            } else {
+                                ""
+                            };
+                            let element = renderer(block, block_src, text_width, window, cx);
+                            items.push(DisplayItem::RenderedBlock {
+                                key: block.key,
+                                source: src_start..src_end,
+                                element,
+                            });
+                        }
+                    }
+                    prev_was_quote = false;
+                    line_start = line_end + 1;
+                    continue;
+                }
+            }
+
+            let mut map = Vec::with_capacity(line.len() + 1);
+            for b in 0..=line.len() {
+                let src = proj
+                    .to_source(ProjectedByte(line_start + b), ConcealBias::Left)
+                    .map(|s| s.0)
+                    .unwrap_or_else(|| (line_start + b).min(source_text.len()));
+                map.push(src);
+            }
+
+            let mut paragraph = Paragraph::default();
+            let mut markers = Vec::new();
+            let mut pos = 0usize;
+            for style in styles {
+                let s_start = style.range.start.0.max(line_start);
+                let s_end = style.range.end.0.min(line_end);
+                if s_start >= s_end {
+                    continue;
+                }
+                let rel_start = s_start - line_start;
+                let rel_end = s_end - line_start;
+                if rel_start > pos {
+                    paragraph.push(InlineNode::new(line[pos..rel_start].to_owned()));
+                }
+                if rel_end > rel_start {
+                    let run = line[rel_start..rel_end].to_owned();
+                    let run_len = run.len();
+                    let mut mark = TextMark::default();
+                    if style.bold {
+                        mark = mark.bold();
+                    }
+                    if style.italic {
+                        mark = mark.italic();
+                    }
+                    if style.strikethrough {
+                        mark = mark.strikethrough();
+                    }
+                    if style.font_family.is_some() {
+                        mark = mark.code();
+                    }
+                    if let Some(color) = style.color {
+                        markers.push((rel_start..rel_end, opaque_over(background_color, color)));
+                    }
+                    paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
+                    pos = rel_end;
+                }
+            }
+            if pos < line.len() {
+                paragraph.push(InlineNode::new(line[pos..].to_owned()));
+            }
+            if line.is_empty() {
+                paragraph.push(InlineNode::new(String::new()));
+            }
+
+            // Apply FormattingMark colors after style colors so syntax marks win.
+            for (range, color) in &formatting_marks {
+                if let Some(rel) = clip_to_line(range, line_start, line_end) {
+                    markers.push((rel, opaque_over(background_color, *color)));
+                }
+            }
+
+            let key = ix as u64 + 1;
+            let mut line_overlays = Vec::new();
+            let mut has_quote = false;
+            for (range, src_range, kind) in &overlay_defs {
+                if let Some(rel) = clip_to_line(range, line_start, line_end) {
+                    let is_quote = matches!(kind, MarkerKind::Quote { .. });
+                    if is_quote {
+                        has_quote = true;
+                    }
+                    // Hide raw marker glyphs behind painted widget/ornament using opaque background.
+                    markers.push((rel.clone(), background_color));
+                    line_overlays.push(OverlayMarker {
+                        leaf_key: key,
+                        leaf_range: rel,
+                        source_range: src_range.clone(),
+                        kind: kind.clone(),
+                        is_first_quote_line: is_quote && !prev_was_quote,
+                    });
+                }
+            }
+            prev_was_quote = has_quote;
+
+            let mut tag_ranges = Vec::new();
+            let mut link_ranges = Vec::new();
+            let mut heading_rule = false;
+            if let Some(deco) = decorations {
+                for r in &deco.tags {
+                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
+                        tag_ranges.push(rel);
+                    }
+                }
+                for r in &deco.links {
+                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
+                        link_ranges.push(rel);
+                    }
+                }
+                if let Some(task_box) = deco.slots.task_box {
+                    for r in &deco.checked_tasks {
+                        if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
+                        {
+                            markers.push((rel, task_box.checked_text));
+                        }
+                    }
+                }
+                heading_rule = deco.heading_rule_lines.binary_search(&ix).is_ok();
+            }
+
+            let mut line_spelling = Vec::new();
+            for r in &projected_spelling {
+                if let Some(rel) = clip_to_line(r, line_start, line_end) {
+                    line_spelling.push(rel);
+                }
+            }
+
+            let scale = line_scale(scales, ix);
+            let hang_bytes = line_hang(scales, ix).min(line.len());
+            let hang_prefix = if hang_bytes > 0 && line.is_char_boundary(hang_bytes) {
+                line[..hang_bytes].to_owned()
+            } else {
+                String::new()
+            };
+
+            items.push(DisplayItem::Leaf(Box::new(ProjectedLeaf {
+                key,
+                block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
+                map,
+                markers,
+                scale,
+                hang_bytes,
+                hang_prefix,
+                overlay_markers: line_overlays,
+                tag_ranges,
+                link_ranges,
+                spelling_ranges: line_spelling,
+                heading_rule,
+            })));
+            line_start = line_end + 1;
+        }
+        return items;
+    }
+
+    // Fallback: exact source lines (1:1 byte map) when no projection is active yet.
+    let mut items = Vec::new();
+    let mut line_start = 0usize;
+    for (ix, line) in source_text.split('\n').enumerate() {
+        let line_end = line_start + line.len();
+        let map: Vec<usize> = (line_start..=line_end).collect();
+        let key = ix as u64 + 1;
+        let mut paragraph = Paragraph::default();
+        paragraph.push(InlineNode::new(line.to_owned()));
+        let mut line_spelling = Vec::new();
+        for r in spelling_ranges {
+            if let Some(rel) = clip_to_line(r, line_start, line_end) {
+                line_spelling.push(rel);
+            }
+        }
+        items.push(DisplayItem::Leaf(Box::new(ProjectedLeaf {
+            key,
+            block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
+            map,
+            markers: Vec::new(),
+            scale: 1.,
+            hang_bytes: 0,
+            hang_prefix: String::new(),
+            overlay_markers: Vec::new(),
+            tag_ranges: Vec::new(),
+            link_ranges: Vec::new(),
+            spelling_ranges: line_spelling,
+            heading_rule: false,
+        })));
+        line_start = line_end + 1;
+    }
+    items
+}
+
+impl EntityInputHandler for LivePreviewHost {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let rope = self.input.read(cx).text().clone();
+        let start = rope.offset_utf16_to_offset(range_utf16.start);
+        let end = rope.offset_utf16_to_offset(range_utf16.end);
+        *adjusted_range =
+            Some(rope.offset_to_offset_utf16(start)..rope.offset_to_offset_utf16(end));
+        Some(rope.slice(start..end).to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let state = self.input.read(cx);
+        let range = state.selected_range();
+        let rope = state.text();
+        Some(UTF16Selection {
+            range: rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end),
+            reversed: state.is_selection_reversed(),
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>> {
+        let range = self.marked_range.as_ref()?;
+        let rope = self.input.read(cx).text();
+        Some(rope.offset_to_offset_utf16(range.start)..rope.offset_to_offset_utf16(range.end))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = match range_utf16 {
+            Some(r) => {
+                let rope = self.input.read(cx).text();
+                rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
+            }
+            None => self
+                .marked_range
+                .take()
+                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+        };
+        self.marked_range = None;
+        let is_single_typing = new_text.chars().count() == 1;
+        self.apply_edit(range, new_text, is_single_typing, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = match range_utf16 {
+            Some(r) => {
+                let rope = self.input.read(cx).text();
+                rope.offset_utf16_to_offset(r.start)..rope.offset_utf16_to_offset(r.end)
+            }
+            None => self
+                .marked_range
+                .clone()
+                .unwrap_or_else(|| self.input.read(cx).selected_range()),
+        };
+        let mark_start = range.start;
+        self.apply_edit(range, new_text, false, window, cx);
+        let mark_end = mark_start + new_text.len();
+        self.marked_range = if new_text.is_empty() {
+            None
+        } else {
+            Some(mark_start..mark_end)
+        };
+        if let Some(sel) = new_selected_range_utf16 {
+            let rope = self.input.read(cx).text().clone();
+            let base = rope.offset_to_offset_utf16(mark_start);
+            let s = rope.offset_utf16_to_offset(base + sel.start);
+            let e = rope.offset_utf16_to_offset(base + sel.end);
+            self.set_selection_endpoints(s, e, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let source = self
+            .input
+            .read(cx)
+            .text()
+            .offset_utf16_to_offset(range_utf16.start);
+        let (key, index) = self.leaf_of(source)?;
+        let geom = self.geometry.borrow();
+        let leaf = geom.get(&key)?;
+        Some(Bounds::new(
+            leaf.position_for_index(index),
+            size(px(2.), leaf.line_height()),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let source = self.source_at(point)?;
+        Some(self.input.read(cx).text().offset_to_offset_utf16(source))
+    }
+}
+
+struct HostCanvas {
+    entity: Entity<LivePreviewHost>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    scroll_caret_into_view: Rc<Cell<bool>>,
+    child: AnyElement,
+    decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
+    geometry: Geometries,
+    task_hitboxes: TaskHitboxes,
+    caret: Option<(u64, Caret)>,
+    caret_color: Hsla,
+    marker_color: Hsla,
+    overlay_markers: Vec<OverlayMarker>,
+    tag_paints: Vec<LeafRangePaint>,
+    link_paints: Vec<LeafRangePaint>,
+    spelling_paints: Vec<LeafRangePaint>,
+    spelling_color: Hsla,
+    heading_rule_keys: Vec<u64>,
+    theme_decorations: Option<ProjectionDecorations>,
+}
+
+fn paint_checkmark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let w = bounds.size.width;
+    let h = bounds.size.height;
+    let mut path = PathBuilder::stroke(px(2.));
+    path.move_to(point(bounds.left() + w * 0.22, bounds.top() + h * 0.52));
+    path.line_to(point(bounds.left() + w * 0.42, bounds.top() + h * 0.72));
+    path.line_to(point(bounds.left() + w * 0.78, bounds.top() + h * 0.30));
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
+}
+
+impl Element for HostCanvas {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
+            self.child.prepaint(window, cx);
+        });
+        if self.scroll_caret_into_view.replace(false) {
+            if let Some((key, caret)) = self.caret {
+                if let Some(leaf) = collected.get(&key) {
+                    let origin = leaf.position_for_caret(caret);
+                    let height = leaf.caret_height().max(px(16.));
+                    let viewport = self.scroll.bounds();
+                    if viewport.size.height > px(0.) {
+                        let margin = px(8.);
+                        let delta_y = if origin.y + height > viewport.bottom() - margin {
+                            (viewport.bottom() - margin) - (origin.y + height)
+                        } else if origin.y < viewport.top() + margin {
+                            (viewport.top() + margin) - origin.y
+                        } else {
+                            px(0.)
+                        };
+                        if delta_y != px(0.) {
+                            let offset = self.scroll.offset();
+                            let max_y = self.scroll.max_offset().y.max(px(0.));
+                            let new_y = (offset.y + delta_y).min(px(0.)).max(-max_y);
+                            if (new_y - offset.y).abs() > px(0.5) {
+                                self.scroll.set_offset(point(offset.x, new_y));
+                                window.refresh();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *self.geometry.borrow_mut() = collected;
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            &self.focus,
+            ElementInputHandler::new(bounds, self.entity.clone()),
+            cx,
+        );
+
+        let down_entity = self.entity.clone();
+        let hitboxes_for_click = self.task_hitboxes.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&event.position) {
+                return;
+            }
+            if event.button == MouseButton::Right {
+                let handler = down_entity.update(cx, |this, cx| {
+                    this.focus.focus(window, cx);
+                    if let Some(at) = this.source_at(event.position) {
+                        let sel = this.input.read(cx).selected_range();
+                        if sel.is_empty() || at < sel.start || at > sel.end {
+                            this.set_selection_endpoints(at, at, cx);
+                        }
+                    }
+                    this.context_menu.clone()
+                });
+                if let Some(handler) = handler {
+                    handler(event.position, window, cx);
+                }
+                return;
+            }
+            if event.button != MouseButton::Left {
+                return;
+            }
+            // Plain click on a painted task checkbox emits MarkerClick without moving the caret.
+            if event.click_count == 1
+                && !event.modifiers.shift
+                && !event.modifiers.control
+                && !event.modifiers.platform
+                && !event.modifiers.alt
+            {
+                let hit = hitboxes_for_click
+                    .borrow()
+                    .iter()
+                    .find(|(rect, _, _)| rect.contains(&event.position))
+                    .cloned();
+                if let Some((_, range, kind)) = hit {
+                    down_entity.update(cx, |this, cx| {
+                        let stamp = this.input.read(cx).source_stamp();
+                        cx.emit(MarkerClick { stamp, range, kind });
+                    });
+                    return;
+                }
+            }
+            down_entity.update(cx, |this, cx| {
+                this.focus.focus(window, cx);
+                let block_press_offset = this.block_press.lock().ok().and_then(|mut slot| {
+                    let press = (*slot)?;
+                    if press.position == event.position {
+                        *slot = None;
+                        Some(press.offset.0)
+                    } else {
+                        None
+                    }
+                });
+                if this.pointer_hold.is_none() {
+                    this.pointer_hold = Some(this.current_active(cx));
+                }
+                this.dragging = true;
+                if let Some(at) = block_press_offset.or_else(|| this.source_at(event.position)) {
+                    let stamp = this.input.read(cx).source_stamp();
+                    cx.emit(SourceClick {
+                        stamp,
+                        offset: SourceByte(at),
+                        event: event.clone(),
+                    });
+                    let anchor = if event.modifiers.shift {
+                        this.selection_endpoints(cx).0
+                    } else {
+                        at
+                    };
+                    this.set_selection_endpoints(anchor, at, cx);
+                }
+            });
+        });
+
+        let move_entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != gpui::DispatchPhase::Capture
+                || event.pressed_button != Some(MouseButton::Left)
+            {
+                return;
+            }
+            move_entity.update(cx, |this, cx| {
+                if this.dragging {
+                    if let Some(at) = this.source_at(event.position) {
+                        let anchor = this.selection_endpoints(cx).0;
+                        this.set_selection_endpoints(anchor, at, cx);
+                    }
+                }
+            });
+        });
+
+        let up_entity = self.entity.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase != gpui::DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            up_entity.update(cx, |this, cx| {
+                if this.dragging || this.pointer_hold.is_some() {
+                    this.dragging = false;
+                    this.pointer_hold = None;
+                    cx.notify();
+                }
+            });
+        });
+
+        // Paint background decorations (tag pills, link bands) behind text.
+        {
+            let geom = self.geometry.borrow();
+            if let Some(deco) = &self.theme_decorations {
+                if let Some(tag) = &deco.slots.tag {
+                    for paint in &self.tag_paints {
+                        if let Some(leaf) = geom.get(&paint.leaf_key) {
+                            let start_pt = leaf.position_for_index(paint.leaf_range.start);
+                            let end_pt = leaf.position_for_index(paint.leaf_range.end);
+                            tag.paint(start_pt.x, end_pt.x, start_pt.y, leaf.line_height(), window);
+                        }
+                    }
+                }
+                if let Some(link_marker) = &deco.slots.link_marker {
+                    for paint in &self.link_paints {
+                        if let Some(leaf) = geom.get(&paint.leaf_key) {
+                            let start_pt = leaf.position_for_index(paint.leaf_range.start);
+                            let end_pt = leaf.position_for_index(paint.leaf_range.end);
+                            link_marker.paint(
+                                start_pt.x,
+                                end_pt.x,
+                                start_pt.y,
+                                leaf.line_height(),
+                                window,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.child.paint(window, cx);
+
+        // Paint foreground overlays: task checkboxes, quote bars/ornaments, bullets, rules,
+        // heading rules, and spelling underlines.
+        {
+            let geom = self.geometry.borrow();
+            let slots = self.theme_decorations.as_ref().map(|d| &d.slots);
+            let mut hitboxes = self.task_hitboxes.borrow_mut();
+            hitboxes.clear();
+
+            for overlay in &self.overlay_markers {
+                let Some(leaf) = geom.get(&overlay.leaf_key) else {
+                    continue;
+                };
+                let start_pt = leaf.position_for_index(overlay.leaf_range.start);
+                let end_pt = leaf.position_for_index(overlay.leaf_range.end);
+                let lh = leaf.line_height().max(px(16.));
+                let span_bounds = Bounds::from_corners(
+                    point(start_pt.x, start_pt.y),
+                    point(end_pt.x.max(start_pt.x + px(14.)), start_pt.y + lh),
+                );
+                match overlay.kind {
+                    MarkerKind::Task { checked } => {
+                        let task_box = slots.and_then(|s| s.task_box);
+                        let box_size = task_box.map(|t| t.size).unwrap_or(px(15.)).min(lh);
+                        let bx = span_bounds.left()
+                            + ((span_bounds.size.width - box_size) / 2.).max(px(2.));
+                        let by = span_bounds.top() + (lh - box_size) / 2.;
+                        let rect = Bounds::new(point(bx, by), size(box_size, box_size));
+                        if let Some(tb) = task_box {
+                            let half = box_size / 2.;
+                            window.paint_quad(quad(
+                                rect,
+                                tb.radius.min(half),
+                                if checked {
+                                    tb.checked_fill
+                                } else {
+                                    gpui::transparent_black()
+                                },
+                                Edges::all(if checked {
+                                    px(0.)
+                                } else {
+                                    tb.border_width.min(half)
+                                }),
+                                tb.border,
+                                BorderStyle::default(),
+                            ));
+                            if checked {
+                                let check_color = hsla(0., 0., 0.08, 1.0);
+                                paint_checkmark(rect, check_color, window);
+                            }
+                        } else {
+                            let fill_color = if checked {
+                                self.caret_color
+                            } else {
+                                gpui::transparent_black()
+                            };
+                            window.paint_quad(quad(
+                                rect,
+                                px(3.),
+                                fill_color,
+                                Edges::all(if checked { px(0.) } else { px(1.5) }),
+                                self.marker_color,
+                                BorderStyle::default(),
+                            ));
+                            if checked {
+                                paint_checkmark(rect, hsla(0., 0., 1., 1.), window);
+                            }
+                        }
+                        hitboxes.push((rect, overlay.source_range.clone(), overlay.kind.clone()));
+                    }
+                    MarkerKind::Quote { depth } => {
+                        let quote_deco = slots.and_then(|s| s.blockquote);
+                        let bar_color = quote_deco
+                            .and_then(|q| q.border)
+                            .unwrap_or(self.marker_color);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(span_bounds.left(), span_bounds.top()),
+                                size(px(3.), lh),
+                            ),
+                            bar_color,
+                        ));
+                        if overlay.is_first_quote_line && depth == 1 {
+                            if let Some(lead_mark) = quote_deco.and_then(|q| q.lead_mark) {
+                                let mark_bounds = Bounds::new(
+                                    point(span_bounds.left() + px(4.), span_bounds.top()),
+                                    size((span_bounds.size.width - px(4.)).max(px(10.)), lh),
+                                );
+                                lead_mark.paint(mark_bounds, window);
+                            }
+                        }
+                    }
+                    MarkerKind::Bullet { .. } => {
+                        let color = slots
+                            .and_then(|s| s.list_marker)
+                            .unwrap_or(self.marker_color);
+                        let dot_size = px(5.);
+                        let cx = span_bounds.left() + (span_bounds.size.width - dot_size) / 2.;
+                        let cy = span_bounds.top() + (lh - dot_size) / 2.;
+                        window.paint_quad(quad(
+                            Bounds::new(point(cx, cy), size(dot_size, dot_size)),
+                            dot_size / 2.,
+                            color,
+                            Edges::all(px(0.)),
+                            gpui::transparent_black(),
+                            BorderStyle::default(),
+                        ));
+                    }
+                    MarkerKind::Rule => {
+                        let lb = leaf.bounds();
+                        if let Some(hr) = slots.and_then(|s| s.horizontal_rule) {
+                            hr.paint(point(lb.left(), lb.top() + lh / 2.), lb.size.width, window);
+                        } else {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(lb.left(), lb.top() + lh / 2.),
+                                    size(lb.size.width, px(1.)),
+                                ),
+                                self.marker_color,
+                            ));
+                        }
+                    }
+                    MarkerKind::FormattingMark { .. } | MarkerKind::CodeBlock => {}
+                }
+            }
+
+            if let Some(rule) = slots.and_then(|s| s.heading_rule) {
+                for &key in &self.heading_rule_keys {
+                    if let Some(leaf) = geom.get(&key) {
+                        let lb = leaf.bounds();
+                        rule.paint(point(lb.left(), lb.bottom()), lb.size.width, window);
+                    }
+                }
+            }
+
+            for sp in &self.spelling_paints {
+                if let Some(leaf) = geom.get(&sp.leaf_key) {
+                    let start_pt = leaf.position_for_index(sp.leaf_range.start);
+                    let end_pt = leaf.position_for_index(sp.leaf_range.end);
+                    let width = (end_pt.x - start_pt.x).max(px(4.));
+                    let y = start_pt.y + leaf.line_height() - px(2.5);
+                    window.paint_quad(fill(
+                        Bounds::new(point(start_pt.x, y), size(width, px(2.))),
+                        self.spelling_color,
+                    ));
+                }
+            }
+        }
+
+        if self.focus.is_focused(window) {
+            if let Some((key, caret)) = self.caret {
+                if let Some(leaf) = self.geometry.borrow().get(&key) {
+                    let origin = leaf.position_for_caret(caret);
+                    let height = leaf.caret_height().max(px(14.));
+                    window.paint_quad(fill(
+                        Bounds::new(origin, size(px(1.), height)),
+                        self.caret_color,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Render for LivePreviewHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.input.read(cx).source_snapshot();
+        let active = self
+            .pointer_hold
+            .clone()
+            .unwrap_or_else(|| self.current_active(cx));
+        let projection = self
+            .provider
+            .as_ref()
+            .and_then(|p| p.compose(&snapshot, &active));
+
+        let (left_margin, right_margin) = self.margins;
+        let text_width =
+            (self.scroll.bounds().size.width - left_margin - right_margin).max(px(200.));
+        let theme_decorations = projection.as_deref().and_then(|p| p.decorations()).cloned();
+
+        let items = build_display_items(
+            &snapshot.text,
+            projection.as_deref(),
+            self.block_renderer.as_ref(),
+            text_width,
+            self.background_color,
+            &self.spelling_ranges,
+            window,
+            cx,
+        );
+
+        let mut base_rcx = RenderContext::from_app(cx).with_body_font_size(self.font_size);
+        let (anchor, head) = self.selection_endpoints(cx);
+        let selection = anchor.min(head)..anchor.max(head);
+        let mut decorations = HashMap::new();
+        let mut overlay_markers = Vec::new();
+        let mut tag_paints = Vec::new();
+        let mut link_paints = Vec::new();
+        let mut spelling_paints = Vec::new();
+        let mut heading_rule_keys = Vec::new();
+        self.leaf_maps.clear();
+
+        for item in &items {
+            if let DisplayItem::Leaf(leaf) = item {
+                if !leaf.markers.is_empty() {
+                    base_rcx = base_rcx.with_foreground_ranges(leaf.key, leaf.markers.clone());
+                }
+                if !selection.is_empty() {
+                    let start = leaf.map.iter().position(|&s| s >= selection.start);
+                    let end = leaf.map.iter().rposition(|&s| s <= selection.end);
+                    if let (Some(start), Some(end)) = (start, end) {
+                        if start < end {
+                            decorations.insert(leaf.key, vec![(start..end, self.selection_color)]);
+                        }
+                    }
+                }
+                overlay_markers.extend(leaf.overlay_markers.iter().cloned());
+                for r in &leaf.tag_ranges {
+                    tag_paints.push(LeafRangePaint {
+                        leaf_key: leaf.key,
+                        leaf_range: r.clone(),
+                    });
+                }
+                for r in &leaf.link_ranges {
+                    link_paints.push(LeafRangePaint {
+                        leaf_key: leaf.key,
+                        leaf_range: r.clone(),
+                    });
+                }
+                for r in &leaf.spelling_ranges {
+                    spelling_paints.push(LeafRangePaint {
+                        leaf_key: leaf.key,
+                        leaf_range: r.clone(),
+                    });
+                }
+                if leaf.heading_rule {
+                    heading_rule_keys.push(leaf.key);
+                }
+                self.leaf_maps.push((leaf.key, leaf.map.clone()));
+            }
+        }
+
+        let caret = if self.caret_visible {
+            self.leaf_of(head).map(|(key, idx)| {
+                (
+                    key,
+                    Caret {
+                        index: idx,
+                        affinity: self.caret_affinity,
+                    },
+                )
+            })
+        } else {
+            None
+        };
+
+        let base_line_height = self.font_size * LINE_HEIGHT_RATIO;
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pt(VERTICAL_PADDING)
+            .pb(VERTICAL_PADDING);
+
+        for item in items {
+            match item {
+                DisplayItem::Leaf(leaf) => {
+                    let scaled_size = self.font_size * leaf.scale;
+                    let scaled_lh = base_line_height * leaf.scale;
+                    let leaf_rcx = if (leaf.scale - 1.).abs() > 0.01 {
+                        base_rcx.clone().with_body_font_size(scaled_size)
+                    } else {
+                        base_rcx.clone()
+                    };
+                    let single = [&leaf.block];
+                    let pos = FlowPosition::at(&single, 0, true);
+                    let rendered = leaf.block.render_with_id(
+                        ElementId::Integer(leaf.key),
+                        pos,
+                        &leaf_rcx,
+                        window,
+                        cx,
+                    );
+                    let mut row = div()
+                        .w_full()
+                        .min_h(scaled_lh)
+                        .text_size(scaled_size)
+                        .line_height(scaled_lh);
+                    if leaf.hang_bytes > 0 && !leaf.hang_prefix.is_empty() {
+                        // Shift hanging heading markers (# ) into the left margin so heading text
+                        // stays aligned with body text.
+                        let hang_w = scaled_size * (leaf.hang_prefix.chars().count() as f32 * 0.56);
+                        row = row.ml(-hang_w);
+                    }
+                    content = content.child(row.child(rendered));
+                }
+                DisplayItem::RenderedBlock {
+                    key,
+                    source,
+                    element,
+                } => {
+                    let host_entity = cx.entity();
+                    let block_start = source.start;
+                    let block_press = self.block_press.clone();
+                    content = content.child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("lp-block-{key}-{block_start}").into(),
+                            ))
+                            .w_full()
+                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                                let target = block_press
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut slot| {
+                                        let press = (*slot)?;
+                                        if press.position == event.position {
+                                            *slot = None;
+                                            Some(press.offset.0)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(block_start);
+                                host_entity.update(cx, |this, cx| {
+                                    this.focus.focus(window, cx);
+                                    let stamp = this.input.read(cx).source_stamp();
+                                    cx.emit(SourceClick {
+                                        stamp,
+                                        offset: SourceByte(target),
+                                        event: event.clone(),
+                                    });
+                                    this.set_selection_endpoints(target, target, cx);
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(element),
+                    );
+                }
+            }
+        }
+
+        let canvas = HostCanvas {
+            entity: cx.entity(),
+            focus: self.focus.clone(),
+            scroll: self.scroll.clone(),
+            scroll_caret_into_view: self.scroll_caret_into_view.clone(),
+            child: content.into_any_element(),
+            decorations,
+            geometry: self.geometry.clone(),
+            task_hitboxes: self.task_hitboxes.clone(),
+            caret,
+            caret_color: self.caret_color,
+            marker_color: self.marker_color,
+            overlay_markers,
+            tag_paints,
+            link_paints,
+            spelling_paints,
+            spelling_color: self.spelling_color,
+            heading_rule_keys,
+            theme_decorations,
+        };
+
+        let mut root = div()
+            .id("live-preview-editor-host")
+            .key_context("Input")
+            .track_focus(&self.focus)
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pl(left_margin)
+            .pr(right_margin)
+            .text_size(self.font_size)
+            .line_height(base_line_height)
+            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(cx)))
+            .on_action(cx.listener(|this, _: &Cut, window, cx| {
+                this.copy_selection(cx);
+                let sel = this.input.read(cx).selected_range();
+                if !sel.is_empty() {
+                    this.apply_edit(sel, "", false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Paste, window, cx| {
+                this.input
+                    .update(cx, |state, cx| state.trigger_paste(window, cx));
+                this.scroll_caret_into_view.set(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                this.input
+                    .update(cx, |state, cx| state.trigger_undo(window, cx));
+                this.scroll_caret_into_view.set(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| {
+                this.input
+                    .update(cx, |state, cx| state.trigger_redo(window, cx));
+                this.scroll_caret_into_view.set(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                let len = this.input.read(cx).text().len();
+                this.set_selection_endpoints(0, len, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Backspace, window, cx| {
+                let sel = this.input.read(cx).selected_range();
+                let range = if !sel.is_empty() {
+                    sel
+                } else {
+                    let prev = prev_grapheme(this.input.read(cx).text(), sel.start);
+                    prev..sel.start
+                };
+                if !range.is_empty() {
+                    this.apply_edit(range, "", false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                let sel = this.input.read(cx).selected_range();
+                let range = if !sel.is_empty() {
+                    sel
+                } else {
+                    let next = next_grapheme(this.input.read(cx).text(), sel.end);
+                    sel.end..next
+                };
+                if !range.is_empty() {
+                    this.apply_edit(range, "", false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Enter, window, cx| {
+                let sel = this.input.read(cx).selected_range();
+                let text = this.input.read(cx).value().to_string();
+                let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+                this.apply_edit(sel, nl, false, window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &MoveLeft, _, cx| this.move_horizontal(false, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveRight, _, cx| this.move_horizontal(true, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectLeft, _, cx| this.move_horizontal(false, true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SelectRight, _, cx| this.move_horizontal(true, true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.move_vertical(false, false, cx)))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.move_vertical(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_vertical(false, true, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectDown, _, cx| this.move_vertical(true, true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MovePageUp, _, cx| this.move_page(false, false, cx)))
+            .on_action(cx.listener(|this, _: &MovePageDown, _, cx| this.move_page(true, false, cx)))
+            .on_action(cx.listener(|this, _: &SelectPageUp, _, cx| this.move_page(false, true, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectPageDown, _, cx| this.move_page(true, true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveToPreviousWord, _, cx| this.move_word(false, false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveToNextWord, _, cx| this.move_word(true, false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectToPreviousWordStart, _, cx| {
+                this.move_word(false, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SelectToNextWordEnd, _, cx| this.move_word(true, true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveHome, _, cx| this.move_line_edge(false, false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MoveEnd, _, cx| this.move_line_edge(true, false, cx)))
+            .on_action(cx.listener(|this, _: &MoveToStartOfLine, _, cx| {
+                this.move_line_edge(false, false, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &MoveToEndOfLine, _, cx| {
+                    this.move_line_edge(true, false, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SelectToStartOfLine, _, cx| {
+                this.move_line_edge(false, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SelectToEndOfLine, _, cx| {
+                    this.move_line_edge(true, true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveToStart, _, cx| {
+                    this.move_document_edge(false, false, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &MoveToEnd, _, cx| this.move_document_edge(true, false, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectToStart, _, cx| {
+                this.move_document_edge(false, true, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SelectToEnd, _, cx| this.move_document_edge(true, true, cx)),
+            )
+            .child(canvas);
+
+        if let Some(font) = &self.font_family {
+            root = root.font_family(font.clone());
+        }
+        let _ = input::InputEvent::Change;
+        root
+    }
+}

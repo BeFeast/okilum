@@ -1,7 +1,8 @@
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 15a085d1..cc2d6269 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -233,7 +233,28 @@
+@@ -665,7 +665,28 @@ impl BlockNode {
                  text.push_str(&Self::children_text(children, kind));
              }
              BlockNode::Blockquote { children, .. } => {
@@ -31,9 +32,9 @@ diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
  
                  if !block_text.is_empty() {
                      if matches!(kind, BlockTextKind::SelectedSource) {
-@@ -3911,11 +3932,32 @@
-             "first paragraph\nsecond paragraph\n\n"
-         );
+@@ -7892,11 +7913,32 @@ mod tests {
+         };
+         assert!(!quote.text().contains("!!"));
          assert!(!quote.selected_text(SelectionFormat::Plain).contains("!!"));
 +        let source = quote.selected_text(SelectionFormat::Source);
 +        assert_eq!(source, "> first paragraph\n>\n> second paragraph\n");

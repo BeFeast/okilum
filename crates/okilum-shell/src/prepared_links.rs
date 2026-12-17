@@ -41,7 +41,7 @@ enum LinkSource {
     Displayed(Arc<str>, Arc<str>),
     Editing(
         okilum_core::source_projection::revision::Text,
-        gpui_component::input::projection::SourceStamp,
+        okilum_shell_editor::projection::SourceStamp,
     ),
 }
 

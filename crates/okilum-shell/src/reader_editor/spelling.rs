@@ -12,7 +12,6 @@
 //! A result is used only for the text it was computed for: any edit while a
 //! check runs cancels it, and its marks are dropped when the note changed.
 use super::*;
-use gpui_component::input::projection::{SourceMutation, SourceMutationReason};
 use gpui_component::input::{TextDecoration, TextDecorationCollection};
 use gpui_component::native_menu::NativeMenu;
 use okilum_core::spellcheck::{
@@ -21,6 +20,7 @@ use okilum_core::spellcheck::{
     marks::{self, Marks},
     Action as Switch, Mode, Settings,
 };
+use okilum_shell_editor::projection::SourceMutationReason;
 use okilum_shell_kit::spellcheck_service::{NoteChecks, SettingsRevision};
 use std::ops::Range;
 
@@ -100,7 +100,7 @@ pub(super) fn ensure_keys(cx: &mut App) {
         return;
     }
     cx.set_global(Bound);
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         "alt-enter",
         ShowSpellingCorrections,
         Some("ReaderSource > Input"),
@@ -111,9 +111,14 @@ pub(super) fn ensure_keys(cx: &mut App) {
 pub(super) fn watch(input: &Entity<EditorState>, cx: &mut Context<Reader>) -> Vec<Subscription> {
     ensure_keys(cx);
     vec![
-        cx.subscribe(input, |this, input, mutation: &SourceMutation, cx| {
-            this.spelling_edited(&input, mutation.reason, cx)
-        }),
+        cx.subscribe(
+            input,
+            |this, input, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    this.spelling_edited(&input, SourceMutationReason::Edit, cx);
+                }
+            },
+        ),
         cx.observe_global::<SettingsRevision>(|this, cx| this.spelling_settings_changed(cx)),
     ]
 }
@@ -360,7 +365,12 @@ impl Reader {
         } else {
             Vec::new()
         };
+        let live_host = editing.live_host.clone();
+        let host_ranges = ranges.clone();
         if ranges.is_empty() && editing.spelling.decorations.is_none() {
+            live_host.update(cx, |host, cx| {
+                host.set_spelling_underlines(Vec::new(), danger, cx);
+            });
             return;
         }
         let style = HighlightStyle {
@@ -387,6 +397,9 @@ impl Reader {
                 .collect(),
             cx,
         );
+        live_host.update(cx, |host, cx| {
+            host.set_spelling_underlines(host_ranges, danger, cx);
+        });
     }
 
     pub(crate) fn apply_spelling_correction(
@@ -461,10 +474,18 @@ impl Reader {
         };
         let state = editing.input.read(cx);
         let caret = state.cursor();
-        let position = state
-            .range_to_bounds(&(caret..caret))
-            .map(|bounds| bounds.bottom_left())
-            .unwrap_or_else(|| window.mouse_position());
+        let position = if editing.live_preview.enabled {
+            editing
+                .live_host
+                .read(cx)
+                .caret_bounds(cx)
+                .map(|bounds| bounds.bottom_left())
+        } else {
+            state
+                .range_to_bounds(&(caret..caret))
+                .map(|bounds| bounds.bottom_left())
+        }
+        .unwrap_or_else(|| window.mouse_position());
         let menu = menu(
             NativeMenu::new(),
             &editing.spelling.shared,

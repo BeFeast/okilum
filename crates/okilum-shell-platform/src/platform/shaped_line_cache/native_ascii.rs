@@ -56,14 +56,22 @@ impl NativeAscii {
         let mut copy = copy_layout(layout);
         let mut widths = Vec::with_capacity(boundaries.len());
         widths.push(0.);
+        let mut run_glyphs: Vec<Vec<_>> = copy
+            .runs
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+            .collect();
         let width = replay(
             &advances,
             &boundaries,
             0,
             (0., 0.),
-            copy.runs.iter_mut().flat_map(|r| &mut r.glyphs),
+            run_glyphs.iter_mut().flat_map(|g| g.iter_mut()),
             &mut widths,
         );
+        for (run, glyphs) in copy.runs.iter_mut().zip(run_glyphs) {
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+        }
         copy.width = gpui::px(width);
         // This admission check covers font-specific kerning, offsets, glyph
         // ordering, native word boundaries and the platform's accumulation.
@@ -157,37 +165,48 @@ impl NativeAscii {
             // The replay starts before the unchanged suffix. Only this prefix
             // already has final indices; shift each suffix index when replay
             // first visits it, avoiding a separate whole-suffix memory pass.
-            let at = run.glyphs[..suffix.first].partition_point(|g| g.index < start);
-            let glyphs = run.glyphs[at..].iter_mut().enumerate().map(|(ix, glyph)| {
+            let mut vec = std::mem::take(&mut run.glyphs).into_vec();
+            let at = vec[..suffix.first].partition_point(|g| g.index < start);
+            let glyphs = vec[at..].iter_mut().enumerate().map(|(ix, glyph)| {
                 suffix.reindex(at + ix, glyph);
                 glyph
             });
-            replay(
+            let result = replay(
                 &middle.advances,
                 &self.boundaries,
                 from,
                 (edit.pen, width),
                 glyphs,
                 &mut self.widths,
-            )
+            );
+            run.glyphs = gpui::ShapedGlyphs::from_vec(vec);
+            result
         } else {
-            let glyphs = layout
+            let mut run_glyphs: Vec<Vec<_>> = layout
                 .runs
                 .iter_mut()
-                .flat_map(|r| &mut r.glyphs)
+                .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+                .collect();
+            let glyphs = run_glyphs
+                .iter_mut()
+                .flat_map(|g| g.iter_mut())
                 .enumerate()
                 .map(|(ix, glyph)| {
                     suffix.reindex(ix, glyph);
                     glyph
                 });
-            replay(
+            let result = replay(
                 &middle.advances,
                 &self.boundaries,
                 from,
                 (edit.pen, width),
                 glyphs.skip_while(|g| g.index < start),
                 &mut self.widths,
-            )
+            );
+            for (run, glyphs) in layout.runs.iter_mut().zip(run_glyphs) {
+                run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+            }
+            result
         };
         layout.width = gpui::px(width);
         self.advances = middle.advances.clone();
@@ -214,14 +233,22 @@ impl NativeAscii {
         assert_eq!(&*self.boundaries, full.as_slice(), "spliced word ends");
         let mut copy = copy_layout(layout);
         let mut widths = vec![0.];
+        let mut run_glyphs: Vec<Vec<_>> = copy
+            .runs
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.glyphs).into_vec())
+            .collect();
         let width = replay(
             &self.advances,
             &full,
             0,
             (0., 0.),
-            copy.runs.iter_mut().flat_map(|r| &mut r.glyphs),
+            run_glyphs.iter_mut().flat_map(|g| g.iter_mut()),
             &mut widths,
         );
+        for (run, glyphs) in copy.runs.iter_mut().zip(run_glyphs) {
+            run.glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
+        }
         copy.width = gpui::px(width);
         assert!(exact_geometry(&copy, layout), "partial replay geometry");
         assert_eq!(&*self.widths, widths.as_slice(), "running word widths");

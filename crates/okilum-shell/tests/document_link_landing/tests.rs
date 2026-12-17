@@ -274,7 +274,7 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
         });
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(x, document.top() + px(120.)),
             delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
             ..Default::default()
@@ -329,7 +329,7 @@ fn wheel_scrolls_both_document_margins_without_double_scrolling_text(
                 };
                 assert!(visual.debug_bounds(selector).unwrap().contains(&position));
             }
-            visual.simulate_event(ScrollWheelEvent {
+            visual.simulate_event(ScrollEvent {
                 position,
                 delta: ScrollDelta::Pixels(point(px(0.), px(-80.))),
                 ..Default::default()
@@ -647,7 +647,7 @@ fn wide_table_persistent_cues_follow_scroll_and_expand(cx: &mut gpui::TestAppCon
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     for delta in [-100., -10000.] {
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: point(track.center().x, track.top() - px(15.)),
             delta: ScrollDelta::Pixels(point(px(delta), px(0.))),
             ..Default::default()

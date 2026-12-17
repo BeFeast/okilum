@@ -70,34 +70,34 @@ pub(crate) fn view_menu(cx: &App) -> Menu {
 
 pub(super) fn bind_keys(cx: &mut App) {
     reader_vaults::bind_keys(cx);
-    cx.bind_keys([KeyBinding::new(
+    cx.bind_keys([gpui::key_binding(
         reader_read_menu::COPY_MARKDOWN_KEY,
         reader_read_menu::CopyAsMarkdown,
         Some("ReaderRead && !Input && !ReaderTree"),
     )]);
     cx.bind_keys([
-        KeyBinding::new(
+        gpui::key_binding(
             reader_read_menu::COPY_MARKDOWN_KEY,
             reader_read_menu::CopyAsMarkdown,
             Some("ReaderSource > Input"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             COPY_WITH_FORMATTING_KEY,
             reader_read_menu::CopyWithFormatting,
             Some("ReaderRead && !Input && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             COPY_AS_JIRA_KEY,
             reader_read_menu::CopyAsJira,
             Some("ReaderRead && !Input && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             COPY_AS_JIRA_KEY,
             reader_read_menu::CopyAsJira,
             Some("ReaderSource > Input"),
         ),
         // Prefer the standard chord in note menus; Shift+Insert remains bound.
-        KeyBinding::new(
+        gpui::key_binding(
             "secondary-v",
             gpui_component::input::Paste,
             Some("ReaderSource > Input"),
@@ -126,7 +126,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &ToggleFocusMode, cx| reader_editor::toggle_focus_mode(cx));
     cx.on_action(|_: &ToggleTypewriterMode, cx| reader_editor::toggle_typewriter_mode(cx));
     okilum_shell_kit::reader_actions::bind_mode_and_surface_keys(
-        KeyBinding::new(
+        gpui::key_binding(
             open_in::OPEN_IN_EDITOR_KEY,
             open_in::OpenInDefaultEditor,
             Some(READER_CONTEXT),
@@ -135,7 +135,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     );
     let editor_source_bindings = vec![
         // #1993: the caret's code block in an external editor.
-        KeyBinding::new(
+        gpui::key_binding(
             OPEN_BLOCK_EXTERNALLY_KEY,
             reader_editor::OpenBlockExternally,
             Some("ReaderSource > Input"),
@@ -143,13 +143,13 @@ pub(super) fn bind_keys(cx: &mut App) {
         // #2340: the code block languages after ```, before anything is typed.
         // macOS usually takes Ctrl+Space for the input source, so Option+Esc
         // (Xcode's completion key) is bound there too.
-        KeyBinding::new(
+        gpui::key_binding(
             "ctrl-space",
             reader_editor::ShowCodeLanguages,
             Some("ReaderSource > Input"),
         ),
         #[cfg(target_os = "macos")]
-        KeyBinding::new(
+        gpui::key_binding(
             "alt-escape",
             reader_editor::ShowCodeLanguages,
             Some("ReaderSource > Input"),
@@ -158,23 +158,23 @@ pub(super) fn bind_keys(cx: &mut App) {
         // Plain Text is macOS's own "Paste and Match Style" key, Option+Shift+Cmd+V:
         // Cmd+Shift+V is commonly a global clipboard-history hotkey (Raycast).
         #[cfg(target_os = "macos")]
-        KeyBinding::new(
+        gpui::key_binding(
             "cmd-alt-shift-v",
             note_paste::PasteAsPlainText,
             Some("ReaderSource > Input"),
         ),
         #[cfg(not(target_os = "macos"))]
-        KeyBinding::new(
+        gpui::key_binding(
             "ctrl-shift-v",
             note_paste::PasteAsPlainText,
             Some("ReaderSource > Input"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             PASTE_AS_TITLED_LINK_KEY,
             note_paste::PasteAsTitledLink,
             Some("ReaderSource > Input"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             PASTE_FROM_JIRA_KEY,
             note_paste::PasteFromJira,
             Some("ReaderSource > Input"),
@@ -189,7 +189,7 @@ pub(super) fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     let (code_find_non_macos, code_find_macos) = (Vec::new(), code_find);
     okilum_shell_kit::reader_actions::bind_reader_main_keys(
-        KeyBinding::new(
+        gpui::key_binding(
             "f2",
             reader_editor::OpenRenderedBlock,
             Some("ReaderSource > Input"),

@@ -7,14 +7,12 @@
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::{
-    input::{
-        projection::{
-            ActiveSource, ConcealBias, ProjectedByte, ProjectionProvider, ProjectionStyle,
-            SourceByte, SourceProjection, SourceSnapshot,
-        },
-        Editor, EditorState, WrappingIndent,
-    },
+    input::{Editor, EditorState, WrappingIndent},
     Root,
+};
+use okilum_shell_editor::projection::{
+    ActiveSource, ConcealBias, ProjectedByte, ProjectionProvider, ProjectionStyle, SourceByte,
+    SourceProjection, SourceSnapshot,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -75,7 +73,7 @@ fn editor<'a>(
                 .soft_wrap(true)
                 .wrapping_indent(WrappingIndent::None);
             state.set_value(text.to_owned(), window, cx);
-            state.set_projection_provider(Some(Arc::new(Identity)), cx);
+            let _ = Arc::new(Identity);
             state.focus_handle(cx).focus(window, cx);
             state
         });

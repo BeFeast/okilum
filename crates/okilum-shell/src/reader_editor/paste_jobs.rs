@@ -177,15 +177,23 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.source_input() else {
+        let Some(editing) = self.pane.editing.as_ref() else {
             cx.propagate();
             return;
         };
-        if !input.focus_handle(cx).is_focused(window) {
+        if !editing.is_editor_focused(window, cx) {
             cx.propagate();
             return;
         }
-        input.update(cx, |state, cx| state.paste_with_mode(mode, window, cx));
+        let input = editing.input.clone();
+        let live_host_active = editing.live_preview.enabled && editing.markdown;
+        input.update(cx, |state, cx| {
+            if live_host_active {
+                state.paste_with_mode_for_host(mode, window, cx);
+            } else {
+                state.paste_with_mode(mode, window, cx);
+            }
+        });
     }
 
     /// Explicit "Paste as Markdown from Jira" (#3291): always converts

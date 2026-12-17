@@ -89,7 +89,7 @@ fn code2809_provisional_scroll_selection_find_and_choice_keep_raw(cx: &mut TestA
             let input = code.read_with(visual, |code, _| code.input().unwrap());
             if gesture == "scroll" {
                 let body = visual.debug_bounds("reader-code-file").unwrap();
-                visual.simulate_event(ScrollWheelEvent {
+                visual.simulate_event(ScrollEvent {
                     position: point(body.center().x, body.bottom() - px(80.)),
                     delta: ScrollDelta::Pixels(if source.contains('\n') {
                         point(px(0.), px(-160.))

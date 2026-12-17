@@ -13,9 +13,9 @@ gpui::actions!(keymap_fixture, [First, Second]);
 fn setup(cx: &mut App, path: &Path) {
     okilum_shell_kit::test_support::init(cx);
     cx.bind_keys([
-        KeyBinding::new("f8", First, None),
-        KeyBinding::new("f9", First, Some("ReaderRead && !Input && !ReaderTree")),
-        KeyBinding::new("f10", First, Some("ReaderSource > Input")),
+        gpui::key_binding("f8", First, None),
+        gpui::key_binding("f9", First, Some("ReaderRead && !Input && !ReaderTree")),
+        gpui::key_binding("f10", First, Some("ReaderSource > Input")),
     ]);
     install_at(Some(path.to_owned()), HOOKS, cx);
 }
@@ -38,7 +38,8 @@ fn bytes(entries: Vec<Override>) -> Vec<u8> {
 }
 
 fn actions(key: &str, context: &[&str], cx: &App) -> Vec<String> {
-    let key = gpui::Keystroke::parse(key).unwrap();
+    let key =
+        gpui::Keystroke::parse_with_os(key, okilum_shell_editor::editor_ext::host_os()).unwrap();
     let contexts: Vec<_> = context
         .iter()
         .map(|v| gpui::KeyContext::parse(v).unwrap())
@@ -291,7 +292,7 @@ fn prepared_install_applies_overrides_immediately_and_builds_rows_lazily(cx: &mu
     .unwrap();
     let prepared = Prepared::load(Some(path));
     cx.update(|cx| {
-        cx.bind_keys([KeyBinding::new("f8", First, None)]);
+        cx.bind_keys([gpui::key_binding("f8", First, None)]);
         install_prepared(prepared, false, HOOKS, cx);
         assert_eq!(actions("f8", &[], cx), vec![Second::name_for_type()]);
         assert!(

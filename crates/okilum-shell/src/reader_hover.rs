@@ -817,7 +817,7 @@ mod tests {
         let away = point(px(300.), px(300.));
 
         let wheel = |visual: &mut gpui::VisualTestContext| {
-            visual.simulate_event(gpui::ScrollWheelEvent {
+            visual.simulate_event(gpui::ScrollEvent {
                 position: place.center(),
                 delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-24.))),
                 ..Default::default()

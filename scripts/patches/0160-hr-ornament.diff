@@ -226,36 +226,36 @@ index ebc05b4d..d4262c09 100644
      fn empty_decorations_are_the_default() {
          assert!(TextDecorations::default().is_empty());
 diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
-index 51595287..348b08bf 100644
+index 21847c2e..eb520c40 100644
 --- a/crates/base/src/text/node.rs
 +++ b/crates/base/src/text/node.rs
-@@ -3116,6 +3116,29 @@ impl BlockNode {
-                     // Theme slot: edge -> middle -> edge, two two-stop halves.
-                     // The rule keeps the default rule's 2 px box; the halves
-                     // are centred in it, so no block height changes.
-+                    // With an ornament (#3252) the rule paints itself in one
-+                    // canvas: halves stopping at the gap and the glyph centred
-+                    // on the line, overflowing the 2 px box without layout.
-+                    Some(rule) if rule.ornament.is_some() => div()
-+                        .id("horizontal-rule")
-+                        .h(px(2.))
-+                        .child(
-+                            canvas(
-+                                |_, _, _| {},
-+                                move |bounds, _, window, _| {
-+                                    rule.paint(
-+                                        gpui::point(
-+                                            bounds.left(),
-+                                            bounds.center().y - rule.thickness / 2.,
-+                                        ),
-+                                        bounds.size.width,
-+                                        window,
-+                                    )
-+                                },
+@@ -5675,6 +5675,29 @@ impl BlockNode {
+                     .when(!options.is_last, |this| this.pb(space))
+                     .child(match node_cx.style.decorations().horizontal_rule {
+                         // Theme slot: edge -> middle -> edge, two two-stop halves.
++                        // With an ornament (#3252) the rule paints itself in one
++                        // canvas: halves stopping at the gap and the glyph centred
++                        // on the line, overflowing the 2 px box without layout.
++                        Some(rule) if rule.ornament.is_some() => div()
++                            .id("horizontal-rule")
++                            .h(px(2.))
++                            .child(
++                                canvas(
++                                    |_, _, _| {},
++                                    move |bounds, _, window, _| {
++                                        rule.paint(
++                                            gpui::point(
++                                                bounds.left(),
++                                                bounds.center().y - rule.thickness / 2.,
++                                            ),
++                                            bounds.size.width,
++                                            window,
++                                        )
++                                    },
++                                )
++                                .size_full(),
 +                            )
-+                            .size_full(),
-+                        )
-+                        .into_any_element(),
-                     Some(rule) => {
-                         let [left, right] = rule.halves();
-                         h_flex()
++                            .into_any_element(),
+                         Some(rule) => {
+                             let [left, right] = rule.halves();
+                             h_flex()

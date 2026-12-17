@@ -393,7 +393,7 @@ impl Reader {
 pub(super) struct SourceFacts(Rc<std::cell::RefCell<SourceSnapshot>>);
 #[derive(Default)]
 struct SourceSnapshot {
-    stamp: Option<gpui_component::input::projection::SourceStamp>,
+    stamp: Option<okilum_shell_editor::projection::SourceStamp>,
     ranges: Vec<okilum_core::render::image_reference::ImageReference>,
     selected: Option<Target>,
     root: PathBuf,
@@ -413,7 +413,7 @@ impl SourceFacts {
     pub(super) fn refresh_snapshot(
         &self,
         reader: &Reader,
-        source: &gpui_component::input::projection::SourceSnapshot,
+        source: &okilum_shell_editor::projection::SourceSnapshot,
         cursor: usize,
         markdown: bool,
     ) {

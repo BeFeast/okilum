@@ -1,7 +1,6 @@
 //! Agent edit queue UI: queue selections, panel, batch send, mock proposals (#3970).
 
 use super::*;
-use gpui_component::input::projection::{SourceMutation, SourceMutationReason};
 use gpui_component::input::{EditorState, InputEvent, InputState};
 use gpui_component::text::SelectionFormat;
 use gpui_component::{
@@ -34,12 +33,12 @@ pub(super) struct Prompt {
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(
+        gpui::key_binding(
             QUEUE_AGENT_EDIT_KEY,
             QueueAgentEdit,
             Some("Reader && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             QUEUE_AGENT_EDIT_KEY,
             QueueAgentEdit,
             Some("ReaderSource > Input"),
@@ -51,35 +50,31 @@ pub(super) fn watch_editor(
     input: &Entity<EditorState>,
     cx: &mut Context<Reader>,
 ) -> Vec<Subscription> {
-    vec![
-        cx.subscribe(input, |this, input, mutation: &SourceMutation, cx| {
-            if mutation.reason != SourceMutationReason::Edit
-                && mutation.reason != SourceMutationReason::Silent
-            {
-                return;
-            }
-            if this.pane.agent_edit_queue.items.is_empty() {
-                return;
-            }
-            let Some(editing) = this.pane.editing.as_ref() else {
-                return;
-            };
-            if editing.input().entity_id() != input.entity_id() {
-                return;
-            }
-            let new_text = editing.input().read(cx).value().to_string();
-            let old_text = this.pane.agent_edit_queue.last_text().to_owned();
-            if old_text.is_empty() {
-                this.pane.agent_edit_queue.snapshot_text(&new_text);
-                cx.notify();
-            } else if old_text != new_text {
-                this.pane
-                    .agent_edit_queue
-                    .remap_for_text_change(&old_text, &new_text);
-                cx.notify();
-            }
-        }),
-    ]
+    vec![cx.subscribe(input, |this, input, event: &InputEvent, cx| {
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        if this.pane.agent_edit_queue.items.is_empty() {
+            return;
+        }
+        let Some(editing) = this.pane.editing.as_ref() else {
+            return;
+        };
+        if editing.input().entity_id() != input.entity_id() {
+            return;
+        }
+        let new_text = editing.input().read(cx).value().to_string();
+        let old_text = this.pane.agent_edit_queue.last_text().to_owned();
+        if old_text.is_empty() {
+            this.pane.agent_edit_queue.snapshot_text(&new_text);
+            cx.notify();
+        } else if old_text != new_text {
+            this.pane
+                .agent_edit_queue
+                .remap_for_text_change(&old_text, &new_text);
+            cx.notify();
+        }
+    })]
 }
 
 impl Reader {

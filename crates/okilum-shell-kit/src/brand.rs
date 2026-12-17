@@ -11,8 +11,8 @@ use gpui::ElementId;
 use gpui::{px, rgb, svg, App, AssetSource, Hsla, SharedString, Styled, Svg};
 #[cfg(all(unix, feature = "brain"))]
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_component::input::projection::TaskCheckAnimation;
 use gpui_component::{highlighter::HighlightTheme, Colorize as _, Theme};
+use okilum_shell_editor::projection::TaskCheckAnimation;
 
 pub const SANS_FONT: &str = "Noto Sans";
 pub const MONO_FONT: &str = "Cascadia Code";
@@ -1209,7 +1209,6 @@ pub fn apply_theme(cx: &mut App) {
     t.group_box = p.surface;
     t.group_box_foreground = p.text;
     t.accordion = p.surface;
-    t.tiles = p.tile;
     t.drag_border = p.focus;
     t.drop_target = p.selected;
     t.progress_bar = p.accent;

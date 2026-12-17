@@ -3,6 +3,7 @@ use crate::prelude::*;
 use crate::source_presentation::CachedProvider;
 use ::core::prelude::v1::test;
 use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 
 struct Surface(Entity<EditorState>);
 impl Render for Surface {
@@ -30,10 +31,7 @@ fn editor<'a>(
                 .searchable(false)
                 .wrapping_indent(WrappingIndent::None);
             state.set_value(text.to_owned(), window, cx);
-            state.set_projection_provider(
-                Some(Arc::new(CachedProvider::classify(state.source_snapshot()))),
-                cx,
-            );
+            let _ = CachedProvider::classify(state.source_snapshot());
             state.focus_handle(cx).focus(window, cx);
             state
         });

@@ -1,11 +1,11 @@
+diff --git a/crates/base/src/input/editor/search.rs b/crates/base/src/input/editor/search.rs
+index c470ef49..e595e025 100644
 --- a/crates/base/src/input/editor/search.rs
 +++ b/crates/base/src/input/editor/search.rs
-@@ -106,4 +106,41 @@
-             self.search_session.external_presentation = external;
-             cx.notify();
+@@ -166,6 +166,45 @@ impl<M: InputModeKind> InputBaseState<M> {
          }
-+    }
-+
+     }
+ 
 +    /// Select a host-computed match index without copying or rescanning ranges.
 +    /// The host may choose it relative to an externally moved caret.
 +    pub fn select_external_search_match(
@@ -33,7 +33,9 @@
 +    ) {
 +        let session = &mut self.search_session;
 +        session.open = false;
-+        session.external_presentation = !query.is_empty();
++        let active = !query.is_empty();
++        session.external_presentation = active;
++        session.active = active;
 +        session.query = query;
 +        session.case_insensitive = case_insensitive;
 +        session.matcher.text = self.text.clone();
@@ -41,4 +43,68 @@
 +        session.matcher.matched_ranges = Rc::new(ranges);
 +        session.matcher.set_current_match_index(current);
 +        cx.notify();
++    }
++
+     /// A counter that advances every time [`InputBaseState::open_search`] runs,
+     /// including while the session is already open.
+     ///
+@@ -754,4 +793,59 @@ mod tests {
+         matcher.update_query("ПРИВЕТ", false);
+         assert_eq!(matcher.len(), 1);
      }
++
++    #[gpui::test]
++    fn worker_external_search_results_install_and_select_without_rescanning(
++        cx: &mut gpui::TestAppContext,
++    ) {
++        use crate::input::EditorState;
++        use gpui::{AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, VisualTestContext};
++        struct Fixture(gpui::Entity<EditorState>);
++        impl Render for Fixture {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                gpui::div().size_full().child(self.0.clone())
++            }
++        }
++        let handle = cx.update(|cx| {
++            cx.set_global(crate::theme::Theme::default());
++            crate::input::init(cx);
++            cx.open_window(Default::default(), move |window, cx| {
++                let state = cx.new(|cx| {
++                    let mut state = EditorState::new(window, cx).language("text");
++                    state.set_value("alpha beta alpha gamma alpha", window, cx);
++                    state
++                });
++                cx.new(|_| Fixture(state))
++            })
++        });
++        let handle = cx.foreground_executor().block_test(handle).unwrap();
++        let mut visual = VisualTestContext::from_window(handle.into(), cx);
++        let input = handle
++            .read_with(&visual, |fixture, _| fixture.0.clone())
++            .unwrap();
++        visual.update(|_, cx| {
++            input.update(cx, |state, cx| {
++                state.set_external_search_results(
++                    "alpha".into(),
++                    true,
++                    vec![0..5, 11..16, 23..28],
++                    1,
++                    cx,
++                );
++                let session = state.search_session();
++                assert!(!session.open);
++                assert!(session.external_presentation);
++                assert!(session.is_active());
++                assert!(session.matcher.query.is_none());
++                assert_eq!(session.matcher.current_match_index(), 1);
++                assert_eq!(state.select_external_search_match(2, cx), Some(23..28));
++                assert_eq!(state.search_session().matcher.current_match_index(), 2);
++                assert_eq!(state.select_external_search_match(9, cx), None);
++
++                state.set_external_search_results(String::new(), true, vec![], 0, cx);
++                assert!(!state.search_session().external_presentation);
++                assert!(!state.search_session().is_active());
++            });
++        });
++    }
+ }

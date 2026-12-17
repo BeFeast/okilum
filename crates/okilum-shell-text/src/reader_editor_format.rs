@@ -1,7 +1,7 @@
 //! Formatting actions, keybindings, Format menu, and typed-text autoformat hook
 //! extracted from `reader_editor/format.rs` (epic #3241). Action names remain
 //! `okilum::*` so user keymaps and the action inventory golden list are unchanged.
-use gpui::{App, KeyBinding, Menu, MenuItem};
+use gpui::{App, Menu, MenuItem};
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
 use okilum_shell_editor::reader_editor::format::pairs::{self, Pairing};
 use okilum_shell_kit::actions::{FormatCode, RepairCode, ValidateCode};
@@ -34,28 +34,28 @@ const KEYS: &str = "ReaderSource > Input";
 pub fn bind_keys(cx: &mut App) {
     let keys = Some(KEYS);
     cx.bind_keys([
-        KeyBinding::new("secondary-b", ToggleBold, keys),
-        KeyBinding::new("secondary-i", ToggleItalic, keys),
+        gpui::key_binding("secondary-b", ToggleBold, keys),
+        gpui::key_binding("secondary-i", ToggleItalic, keys),
         // Letters keep shift on macOS too, so one string fits.
-        KeyBinding::new("secondary-shift-x", ToggleStrikethrough, keys),
+        gpui::key_binding("secondary-shift-x", ToggleStrikethrough, keys),
         // Control on every OS: macOS reserves Shift+Command+Q for logout.
-        KeyBinding::new("ctrl-shift-q", ToggleQuote, keys),
+        gpui::key_binding("ctrl-shift-q", ToggleQuote, keys),
         // Cmd+E is Edit / Read (#916): inline code is Cmd+` (Oleg, 24.10).
         // macOS may keep Cmd+` for "Move focus to next window"; Ctrl+`
         // (Typora's key) works there too. The Cmd binding comes later, so
         // it is the one menus and the shortcut sheet show.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("ctrl-`", ToggleInlineCode, keys),
-        KeyBinding::new("secondary-`", ToggleInlineCode, keys),
-        KeyBinding::new("secondary-1", Heading1, keys),
-        KeyBinding::new("secondary-2", Heading2, keys),
-        KeyBinding::new("secondary-3", Heading3, keys),
-        KeyBinding::new("secondary-4", Heading4, keys),
-        KeyBinding::new("secondary-5", Heading5, keys),
-        KeyBinding::new("secondary-6", Heading6, keys),
+        gpui::key_binding("ctrl-`", ToggleInlineCode, keys),
+        gpui::key_binding("secondary-`", ToggleInlineCode, keys),
+        gpui::key_binding("secondary-1", Heading1, keys),
+        gpui::key_binding("secondary-2", Heading2, keys),
+        gpui::key_binding("secondary-3", Heading3, keys),
+        gpui::key_binding("secondary-4", Heading4, keys),
+        gpui::key_binding("secondary-5", Heading5, keys),
+        gpui::key_binding("secondary-6", Heading6, keys),
         // Cmd/Ctrl+0 resets the text zoom, as in browsers (#1652). Windows
         // takes Ctrl+Shift+T (text): Ctrl+Alt is AltGr there.
-        KeyBinding::new(PARAGRAPH_KEY, Paragraph, keys),
+        gpui::key_binding(PARAGRAPH_KEY, Paragraph, keys),
     ]);
 }
 

@@ -56,4 +56,4 @@ okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui_wgpu = { package = "gpui-pre-wgpu", version = "0.3.3" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }

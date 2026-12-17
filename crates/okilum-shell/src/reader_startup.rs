@@ -377,9 +377,10 @@ fn restore_session_windows(
             };
             let is_front = front.is_none();
             let handle = if is_front {
-                match cx.update(|cx| {
+                let open_task = cx.update(|cx| {
                     reader_open::open_reader_window(open_opts.clone(), None, None, front, cx)
-                }) {
+                });
+                match open_task.await {
                     Ok(handle) => {
                         #[cfg(any(test, debug_assertions))]
                         okilum_shell_kit::reader_startup_saved_target::test_record_front_window_opened();
@@ -407,7 +408,9 @@ fn restore_session_windows(
                         continue;
                     }
                 };
-                match cx.update(|cx| reader_open::open_reader_window(opts, None, None, front, cx)) {
+                let open_task =
+                    cx.update(|cx| reader_open::open_reader_window(opts, None, None, front, cx));
+                match open_task.await {
                     Ok(handle) => handle,
                     Err(error) => {
                         diagnostic_error!("Cannot reopen {}: {error:#}", root.display());
@@ -541,7 +544,7 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
     let (mut options, frame_key) =
         super::window_state::prepare(reader_open::window_options(cx), "entry", cx);
     options.window_min_size = Some(entry_min_size());
-    match cx.open_window(options, |window, cx| {
+    let open_task = cx.open_window(options, move |window, cx| {
         super::sync_appearance(window, cx);
         window.set_window_title("Okilum");
         window
@@ -554,25 +557,27 @@ fn show_entry(roots: Vec<PathBuf>, state: EntryState, cx: &mut App) {
         let root = cx.new(|cx| Root::new(entry, window, cx));
         super::window_state::track(&root, frame_key, window, cx);
         root
-    }) {
+    });
+    cx.spawn(async move |cx| match open_task.await {
         Ok(window) => {
-            // Updating a typed WindowHandle<Root> also borrows Root. Notifications
-            // update Root themselves, so use the window-only handle here.
-            let window = AnyWindowHandle::from(window);
-            super::window_state::reveal(window, cx);
-            cx.global_mut::<Startup>().entry = Some(window);
-            if super::reader_untitled::archive::changed(cx) {
-                if let Some(entry) = entry_entity(cx) {
-                    entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+            cx.update(|cx| {
+                let window = AnyWindowHandle::from(window);
+                super::window_state::reveal(window, cx);
+                cx.global_mut::<Startup>().entry = Some(window);
+                if super::reader_untitled::archive::changed(cx) {
+                    if let Some(entry) = entry_entity(cx) {
+                        entry.update(cx, |entry, cx| entry.refresh_drafts(None, cx));
+                    }
                 }
-            }
-            #[cfg(target_os = "linux")]
-            let _ = window.update(cx, |_, window, cx| {
-                super::reader_sync_conflicts::show_startup_notice(window, cx);
+                #[cfg(target_os = "linux")]
+                let _ = window.update(cx, |_, window, cx| {
+                    super::reader_sync_conflicts::show_startup_notice(window, cx);
+                });
             });
         }
         Err(error) => diagnostic_error!("Cannot open Reader entry: {error:#}"),
-    }
+    })
+    .detach();
 }
 
 /// The open start screen entity, when the start screen is showing.

@@ -164,7 +164,7 @@ fn code2809_header_mouse_and_view_keys_keep_live_reader_focus(cx: &mut TestAppCo
             "Tree has a mounted non-Input keyboard target"
         );
         assert_eq!(code.availability(View::Tree), Availability::Available);
-        cx.bind_keys([KeyBinding::new("f9", FindInNote, Some("ReaderCode"))]);
+        cx.bind_keys([gpui::key_binding("f9", FindInNote, Some("ReaderCode"))]);
     });
     visual.simulate_keystrokes("f9");
     settle(visual);

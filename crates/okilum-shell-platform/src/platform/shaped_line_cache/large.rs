@@ -186,7 +186,7 @@ impl LargeLine {
                 glyphs,
             }];
         }
-        let glyphs = &mut layout.runs[0].glyphs;
+        let mut glyphs = std::mem::take(&mut layout.runs[0].glyphs).into_vec();
         let from = glyphs.partition_point(|g| g.index < left);
         let to = glyphs.partition_point(|g| g.index < right);
         let inserted: Vec<_> = middle_layout
@@ -204,6 +204,7 @@ impl LargeLine {
             glyphs.reserve_exact(grow + GLYPH_SLACK);
         }
         glyphs.splice(from..to, inserted).for_each(drop);
+        layout.runs[0].glyphs = gpui::ShapedGlyphs::from_vec(glyphs);
         layout.len = text.len();
         Arc::make_mut(self.native.as_mut()?).apply_edit(
             edit,

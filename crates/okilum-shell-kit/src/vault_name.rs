@@ -545,10 +545,12 @@ mod tests {
         impl Render for Blank {
             // Like the Reader and Settings: the dialog layer is drawn, so the
             // field gets its input handler.
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                div()
-                    .size_full()
-                    .children(gpui_component::Root::render_dialog_layer(window, cx))
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full()
             }
         }
         cx.update(crate::test_init);

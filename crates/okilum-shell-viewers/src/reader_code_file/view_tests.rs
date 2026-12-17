@@ -16,7 +16,7 @@ pub(super) fn fixture<'a>(
     cx.update(|cx| {
         crate::test_init(cx);
         bind_keys(cx);
-        cx.bind_keys([KeyBinding::new(
+        cx.bind_keys([gpui::key_binding(
             "escape",
             Dismiss,
             Some("ViewerFind > Input"),
@@ -677,8 +677,8 @@ fn code2809_catalogued_copy_selection_and_error_actions_dispatch_from_custom_key
     let (preview, visual, temp) = fixture(cx, "broken.json", source);
     preview.update_in(visual, |code, window, cx| {
         cx.bind_keys([
-            KeyBinding::new("f7", GoToError, Some("ReaderCode")),
-            KeyBinding::new("f8", CopySelection, Some("ReaderCode")),
+            gpui::key_binding("f7", GoToError, Some("ReaderCode")),
+            gpui::key_binding("f8", CopySelection, Some("ReaderCode")),
         ]);
         assert_eq!(code.input().unwrap().read(cx).cursor(), 0);
         let chrome = code.chrome(preview.clone(), cx);

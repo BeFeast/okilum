@@ -2,10 +2,10 @@
 //! or Reader/Brain scheduler calls this constructor. It does not implement the
 //! legacy retained-remap/raw-tail or note-link navigation activation contracts.
 use super::*;
-use gpui_component::input::projection::WrapAffinity;
 use okilum_core::source_classifier::presentation::{
     Affinity, Context, NativeActive, Publication, PublicationId, View,
 };
+use okilum_shell_editor::projection::WrapAffinity;
 
 #[cfg(test)]
 thread_local! {

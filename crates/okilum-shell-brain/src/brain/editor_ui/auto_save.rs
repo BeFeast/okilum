@@ -134,7 +134,7 @@ impl BrainView {
         original: &Value,
         adopt_from: Option<&str>,
         input_epoch: u64,
-        native_source: Option<gpui_component::input::projection::SourceStamp>,
+        native_source: Option<okilum_shell_editor::projection::SourceStamp>,
         inventory_error: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,

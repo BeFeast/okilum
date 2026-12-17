@@ -1,8 +1,8 @@
 diff --git a/crates/component/src/title_bar.rs b/crates/component/src/title_bar.rs
-index 4f7c3711..0ea74bb7 100644
+index 94958ce5..1eca1294 100644
 --- a/crates/component/src/title_bar.rs
 +++ b/crates/component/src/title_bar.rs
-@@ -253,16 +253,27 @@ fn draw_client_window_controls(decorations: Decorations) -> bool {
+@@ -361,6 +361,14 @@ fn draw_client_window_controls(decorations: Decorations) -> bool {
      matches!(decorations, Decorations::Client { .. })
  }
  
@@ -16,14 +16,10 @@ index 4f7c3711..0ea74bb7 100644
 +
  #[derive(IntoElement)]
  struct WindowControls {
-     on_close_window: Option<Rc<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>>,
- }
- 
- impl RenderOnce for WindowControls {
--    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+     id: &'static str,
+@@ -376,6 +384,9 @@ impl RenderOnce for WindowControls {
          if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
-             return div().id("window-controls");
+             return div().id(self.id).test_support();
          }
 +        let _forced = cx
 +            .try_global::<ForceClientWindowControls>()
@@ -31,12 +27,12 @@ index 4f7c3711..0ea74bb7 100644
  
          // Under server-side decorations the window manager already renders
          // its own title bar, complete with min/max/close; drawing ours as
-@@ -274,7 +285,7 @@ impl RenderOnce for WindowControls {
+@@ -387,7 +398,7 @@ impl RenderOnce for WindowControls {
          // decorated, mirroring the `is_client_decorated` gating of the
          // title bar's window-menu overlay.
          #[cfg(target_os = "linux")]
 -        if !draw_client_window_controls(window.window_decorations()) {
 +        if !_forced && !draw_client_window_controls(window.window_decorations()) {
-             return div().id("window-controls");
+             return div().id(self.id).test_support();
          }
  

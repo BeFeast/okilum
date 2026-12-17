@@ -21,8 +21,8 @@
 //! language (#2340); the same key reopens a list Escape closed.
 use super::ime_guard::Trigger;
 use super::*;
-use gpui_component::input::projection::SourceStamp;
 use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, RopeExt as _};
+use okilum_shell_editor::projection::SourceStamp;
 use okilum_shell_editor::reader_editor::inline_complete as providers;
 #[cfg(test)]
 use okilum_shell_text::inline_completion::MAX_ROWS;
@@ -71,7 +71,7 @@ thread_local! {
 #[derive(Default)]
 pub(super) struct State {
     seen: Option<(
-        gpui_component::input::projection::SourceStamp,
+        okilum_shell_editor::projection::SourceStamp,
         Range<usize>,
         bool,
     )>,

@@ -1,7 +1,7 @@
 //! A local chooser; the existing backend preview proves the chosen destination.
 use super::source_input::LinkSelection;
 use super::*;
-use gpui_component::input::projection::SourceStamp;
+use okilum_shell_editor::projection::SourceStamp;
 
 #[derive(Clone, PartialEq)]
 struct Owner {

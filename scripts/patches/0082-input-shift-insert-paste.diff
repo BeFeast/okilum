@@ -1,7 +1,8 @@
 diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index d56df9a7..acfb5028 100644
 --- a/crates/base/src/input/base/state.rs
 +++ b/crates/base/src/input/base/state.rs
-@@ -256,6 +256,10 @@
+@@ -313,6 +313,10 @@ pub(crate) fn init(cx: &mut App) {
          KeyBinding::new("cmd-v", Paste, Some(CONTEXT)),
          #[cfg(not(target_os = "macos"))]
          KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)),
@@ -12,3 +13,33 @@ diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/st
          #[cfg(target_os = "macos")]
          KeyBinding::new("ctrl-a", MoveHome, Some(CONTEXT)),
          #[cfg(target_os = "macos")]
+@@ -16466,6 +16470,29 @@ mod tests {
+             });
+         });
+     }
++
++    #[cfg(not(target_os = "macos"))]
++    #[gpui::test]
++    fn shift_insert_pastes_on_non_macos(cx: &mut TestAppContext) {
++        cx.update(crate::init);
++        let view = InputView::new(cx);
++        let mut v = VisualTestContext::from_window(view.window_handle.into(), cx);
++        v.update(|window, cx| {
++            cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
++            view.input.update(cx, |state, cx| {
++                state.set_value("ab", window, cx);
++                state.set_selected_range(1..1, cx);
++                window.activate_window();
++                state.focus(window, cx);
++            });
++        });
++        v.run_until_parked();
++        v.simulate_keystrokes("shift-insert");
++        v.run_until_parked();
++        v.update(|_, cx| {
++            assert_eq!(view.input.read(cx).value().as_ref(), "apastedb");
++        });
++    }
+ }
+ 
+ /// Methods that only a single-line input offers.

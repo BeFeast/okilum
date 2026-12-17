@@ -520,7 +520,12 @@ pub enum Destination {
 
 impl Destination {
     pub fn of_click(modifiers: gpui::Modifiers) -> Self {
-        match (modifiers.secondary(), modifiers.shift) {
+        let secondary = if cfg!(target_os = "macos") {
+            modifiers.platform
+        } else {
+            modifiers.control
+        };
+        match (secondary, modifiers.shift) {
             (true, true) => Self::NewWindow,
             (true, false) => Self::Beside,
             _ => Self::Here,

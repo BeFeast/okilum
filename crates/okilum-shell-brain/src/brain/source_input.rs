@@ -3,10 +3,11 @@ use gpui::{
     px, AnyElement, App, AppContext, Entity, EntityId, EntityInputHandler, Focusable, IntoElement,
     SharedString, Styled, Window,
 };
-use gpui_component::input::projection::{
+use gpui_component::input::{Editor, EditorState, Textarea, TextareaState, WrappingIndent};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::projection::{
     ActiveSource, ProjectionProvider, SourceProjection, SourceSnapshot, SourceStamp,
 };
-use gpui_component::input::{Editor, EditorState, Textarea, TextareaState, WrappingIndent};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub(super) enum SourceInput {
     Legacy(Entity<TextareaState>),
     Managed(Entity<EditorState>),
 }
+#[allow(dead_code)]
 struct SourceOnly;
 impl ProjectionProvider for SourceOnly {
     fn compose(&self, _: &SourceSnapshot, _: &ActiveSource) -> Option<Arc<dyn SourceProjection>> {
@@ -52,8 +54,8 @@ impl SourceInput {
                 // A leading BOM stays at byte zero whatever is typed (#1093).
                 .keep_leading_bom(true)
                 .placeholder("Choose a note to view or edit");
-            // Source starts with the accepted native hooks, before any classifier result.
-            state.set_projection_provider(Some(Arc::new(SourceOnly)), cx);
+            // Source starts with exact clipboard hooks; Live Preview projection
+            // moved out of Kit EditorState to editor_host (#3957).
             state.set_exact_clipboard_provider(clipboard, cx);
             state.set_readonly(true, cx);
             state
@@ -279,8 +281,6 @@ mod tests {
             v.0.managed().unwrap().update(cx, |s, cx| {
                 s.replace_text_in_range(Some(0..0), "positive ", window, cx);
                 let stamp = s.source_stamp();
-                s.set_projection_provider(Some(Arc::new(SourceOnly)), cx);
-                s.set_projection_provider(None, cx);
                 assert_eq!(s.source_stamp(), stamp);
             });
         });
@@ -331,11 +331,7 @@ mod tests {
                 v.0.value(cx).as_ref(),
                 original.replace("😀План", "[[b/target.md|😀План]]")
             );
-            // The accepted source and projection share history across mode changes.
-            v.0.managed().unwrap().update(cx, |s, cx| {
-                s.set_projection_provider(None, cx);
-                s.set_projection_provider(Some(Arc::new(SourceOnly)), cx);
-            });
+            let _ = SourceOnly;
             selected
         });
         #[cfg(not(target_os = "macos"))]

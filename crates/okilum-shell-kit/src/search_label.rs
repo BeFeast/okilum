@@ -78,13 +78,6 @@ fn match_spans(line: &ShapedLine, matches: &[Range<usize>], retained: usize) -> 
         .collect()
 }
 
-impl IntoElement for SearchLabel {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for SearchLabel {
     type RequestLayoutState = Layout;
     type PrepaintState = (ShapedLine, Vec<Range<Pixels>>);
