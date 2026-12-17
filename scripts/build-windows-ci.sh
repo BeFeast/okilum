@@ -39,20 +39,7 @@ python3 scripts/third-party-notices.py --stage "$output"
 python3 scripts/pdfium-setup.py win-x64 "$output" "$output/licenses/PDFium"
 cp docs/windows-diagnostic.md "$output/README.md"
 cargo metadata --locked --format-version 1 > "$output/metadata.json"
-python3 - "$output" <<'PY'
-from pathlib import Path
-import json, shutil, sys
-output = Path(sys.argv[1])
-packages = json.loads((output / 'metadata.json').read_text())['packages']
-package = next(p for p in packages if p['name'] == 'gpui-pre-windows')
-assert package['version'] == '0.3.3', 'Recheck the runtime HLSL packaging on GPUI upgrades'
-source = Path(package['manifest_path']).parent
-shaders = output / 'gpui-shaders' / 'src'
-shaders.mkdir(parents=True, exist_ok=True)
-for name in ('shaders.hlsl', 'color_text_raster.hlsl', 'alpha_correction.hlsl'):
-    shutil.copyfile(source / 'src' / name, shaders / name)
-shutil.copyfile(source / 'LICENSE-APACHE', shaders.parent / 'LICENSE-APACHE')
-PY
+python3 scripts/ci/stage-windows-shaders.py "$output"
 # Built again after signing on the signer runner (#1104), so it is one script.
 python3 scripts/windows/portable-zip.py "$output" "$OKILUM_RELEASE_VERSION"
 
