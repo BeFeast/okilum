@@ -1,6 +1,19 @@
-use super::*;
+//! Feedback window tests mounted on a Reader, moved from
+//! `okilum-shell/src/reader_feedback/ui_tests.rs` with unchanged names and
+//! assertions (#3977, epic #3241).
 use ::core::prelude::v1::test;
+use gpui::*;
 use gpui_component::WindowExt;
+use okilum_shell::reader_feedback_fixture::{self as harness, show, show_mode};
+use okilum_shell_feedback::{
+    identity,
+    model::{placeholder, report_text, video_hint, Receipt, Report},
+};
+use okilum_shell_platform::reader_feedback::{
+    backing_scale, Drafts, FeedbackView, ImageInput, SendFeedback, SendState, TEST_DRAFT_ROOT,
+};
+use okilum_shell_platform::{own_window_capture, reader_owned_windows};
+use std::sync::Arc;
 
 #[gpui::test]
 fn feedback2749_description_precedes_name_and_keeps_initial_focus(cx: &mut TestAppContext) {
@@ -217,32 +230,21 @@ fn with_reader(cx: &mut TestAppContext, check: impl FnOnce(&mut VisualTestContex
     )
     .unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        cx.set_global(reader_diagnostics::LaunchTrace(
-            reader_diagnostics::Trace::new(Some(state), None),
-        ));
-        version_info::install(cx);
-        bind_keys(cx);
+        harness::init(state, cx);
         cx.set_reduce_motion(true);
     });
     let vault = dir.path().join("vault");
     std::fs::create_dir(&vault).unwrap();
     std::fs::write(vault.join("start.md"), "# Feedback\nA normal note.\n").unwrap();
     let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault),
-                    note: Some("start.md".into()),
-                    session_directory: Some(dir.path().join("state")),
-                    index_dir: Some(dir.path().join("index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        Root::new(reader, window, cx)
+        harness::root(
+            vault,
+            "start.md",
+            dir.path().join("state"),
+            dir.path().join("index"),
+            window,
+            cx,
+        )
     });
     visual.simulate_resize(size(px(1200.), px(900.)));
     visual.run_until_parked();
@@ -712,10 +714,8 @@ fn feedback_keeps_the_main_window_interactive_and_metadata_belongs_to_its_source
         reader.run_until_parked();
         reader.update(|window, cx| {
             assert!(!window.has_active_dialog(cx));
-            let root = window.root::<Root>().flatten().unwrap();
-            let entity = root.read(cx).view().clone().downcast::<Reader>().unwrap();
             assert!(
-                entity.read(cx).pane.find_open,
+                harness::find_open(window, cx),
                 "main-window Find received its shortcut"
             );
         });
@@ -965,7 +965,7 @@ fn feedback_field_starts_empty_and_typing_is_the_whole_value(cx: &mut TestAppCon
             assert_eq!(view.text.read(cx).value(), "", "no prefilled text (#1597)");
             assert_eq!(
                 view.text.read(cx).presentation().placeholder().as_ref(),
-                placeholder(sprint::enabled())
+                placeholder(harness::sprint_enabled())
             );
         });
         feedback.simulate_input("ываы");
@@ -1129,18 +1129,12 @@ fn insert_clipboard_shortcuts_work_in_feedback_and_source_editor(cx: &mut TestAp
         reader.run_until_parked();
         reader.update(|window, cx| {
             window.activate_window();
-            let root = window.root::<Root>().flatten().unwrap();
-            let entity = root.read(cx).view().clone().downcast::<Reader>().unwrap();
-            entity.update(cx, |reader, cx| reader.toggle_source(window, cx));
+            harness::toggle_source(window, cx);
         });
         reader.run_until_parked();
         for (copy, paste) in [("ctrl-c", "ctrl-v"), ("ctrl-insert", "shift-insert")] {
             reader.update(|window, cx| {
-                let root = window.root::<Root>().flatten().unwrap();
-                let entity = root.read(cx).view().clone().downcast::<Reader>().unwrap();
-                entity
-                    .read(cx)
-                    .source_input()
+                harness::source_input(window, cx)
                     .unwrap()
                     .update(cx, |input, cx| {
                         input.set_exact_clipboard_provider(
@@ -1167,12 +1161,8 @@ fn insert_clipboard_shortcuts_work_in_feedback_and_source_editor(cx: &mut TestAp
             reader.simulate_keystrokes(paste);
             reader.run_until_parked();
             reader.update(|window, cx| {
-                let root = window.root::<Root>().flatten().unwrap();
-                let entity = root.read(cx).view().clone().downcast::<Reader>().unwrap();
                 assert_eq!(
-                    entity
-                        .read(cx)
-                        .source_input()
+                    harness::source_input(window, cx)
                         .unwrap()
                         .read(cx)
                         .value()
@@ -1346,11 +1336,7 @@ fn feedback1502_capture_targets_only_the_owner_window(cx: &mut TestAppContext) {
             assert!(view.images.is_empty() && !view.attaching);
             assert_eq!(
                 view.image_error.as_deref(),
-                Some(
-                    crate::own_window_capture::Failure::NotOwn
-                        .to_string()
-                        .as_str()
-                )
+                Some(own_window_capture::Failure::NotOwn.to_string().as_str())
             );
         });
     });

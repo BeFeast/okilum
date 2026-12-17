@@ -1,10 +1,12 @@
-//! Reader glue and Reader-hosted tests for HAR viewer (#2836, #3238).
+//! Reader glue for the HAR viewer (#2836, #3238). Its Reader-hosted tests
+//! run from `tests/reader_har.rs` (#3977, epic #3241).
 use super::*;
 pub(crate) use okilum_shell_viewers::reader_har::bind_keys;
 pub(crate) use okilum_shell_viewers::reader_har::*;
 
-#[cfg(test)]
-mod tests;
+/// Entry points for the HAR viewer integration harness (#3977, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 impl Reader {
     /// Switches the open HAR file between its request list and the JSON

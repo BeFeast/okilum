@@ -295,7 +295,7 @@ use okilum_shell_kit::{
     brand, count_label, reader_history, reader_projects_help, reader_recent_vaults, reader_sidebar,
 };
 // Former app modules, now in okilum-shell-platform (#3234).
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use okilum_shell_platform::own_window_capture;
 #[cfg(windows)]
 use okilum_shell_platform::{markdown_handler, url_protocol};
@@ -1854,3 +1854,9 @@ pub mod document_link_landing_fixture;
 /// `tests/reader_file_outline.rs` (#3976, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
+/// Fixture entry points of `tests/reader_feedback.rs` (#3977, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_feedback::fixture as reader_feedback_fixture;
+/// Fixture entry points of `tests/reader_har.rs` (#3977, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_har::fixture as reader_har_fixture;

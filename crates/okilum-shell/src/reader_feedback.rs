@@ -3,21 +3,18 @@
 //!
 //! The Feedback window and form live in `okilum_shell_platform::reader_feedback`
 //! (epic #3241). This module wires app-level build/diagnostic/sprint hooks and
-//! keeps the `Reader`-mounted integration tests.
+//! keeps the `Reader`-mounted recovery tests; the Feedback window tests run
+//! from `tests/reader_feedback.rs` (#3977, epic #3241).
 use super::*;
 pub(crate) mod sprint;
 
 #[cfg(test)]
-use okilum_shell_feedback::{
-    identity,
-    model::{self, placeholder, report_text, video_hint, Receipt, Report},
-};
+use okilum_shell_feedback::model::{self, Receipt, Report};
+pub(crate) use okilum_shell_platform::reader_feedback::{button, SendFeedback, SendSprintReport};
 #[cfg(test)]
 use okilum_shell_platform::reader_feedback::{
-    backing_scale, Drafts, FeedbackView, ImageInput, SendHold, SendState, TEST_DRAFT_ROOT,
-    TEST_SEND_HOLD,
+    Drafts, FeedbackView, SendHold, SendState, TEST_DRAFT_ROOT, TEST_SEND_HOLD,
 };
-pub(crate) use okilum_shell_platform::reader_feedback::{button, SendFeedback, SendSprintReport};
 
 fn hooks() -> okilum_shell_platform::reader_feedback::FeedbackUiHooks {
     okilum_shell_platform::reader_feedback::FeedbackUiHooks {
@@ -42,21 +39,9 @@ pub(crate) fn install(cx: &mut App) {
     okilum_shell_platform::reader_feedback::install(hooks(), cx);
 }
 
-#[cfg(test)]
-fn show(window: &mut Window, cx: &mut App) {
-    okilum_shell_platform::reader_feedback::install_hooks(hooks());
-    okilum_shell_platform::reader_feedback::show(window, cx);
-}
-
-#[cfg(test)]
-fn show_mode(window: &mut Window, cx: &mut App, send_immediately: bool) {
-    okilum_shell_platform::reader_feedback::install_hooks(hooks());
-    okilum_shell_platform::reader_feedback::show_mode(window, cx, send_immediately);
-}
-
-#[cfg(test)]
-#[path = "reader_feedback/ui_tests.rs"]
-mod ui_tests;
+/// Entry points for the Feedback window integration harness (#3977, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 #[cfg(test)]
 mod recovery_mounted_tests {

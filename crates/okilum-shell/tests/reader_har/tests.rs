@@ -1,7 +1,16 @@
-// Reader-hosted acceptance for the HAR viewer (#2836). Fixtures are synthetic.
-use super::*;
+//! Reader-hosted acceptance for the HAR viewer (#2836), moved from
+//! `okilum-shell/src/reader_har/tests.rs` with unchanged names and assertions
+//! (#3977, epic #3241). Fixtures are synthetic.
 use ::core::prelude::v1::test;
-use reader_viewer_chrome::tests::{fixture_with_files, measured_bounds};
+use gpui::*;
+use okilum_shell::reader_har_fixture::{
+    self as harness, fixture_with_files, measured_bounds, HarReader,
+};
+use okilum_shell_kit::reader_actions::{BACKLINKS_KEY, MAXIMIZE_NOTE_KEY};
+use okilum_shell_kit::reader_layout;
+use okilum_shell_viewers::reader_har::*;
+use okilum_shell_viewers::{reader_code_file, reader_delimited};
+use std::rc::Rc;
 
 const SECRET: &str = "tok-2836-do-not-log";
 
@@ -86,12 +95,10 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
     files: &[(&str, &str)],
     name: &str,
-) -> (Entity<Reader>, &'a mut VisualTestContext, tempfile::TempDir) {
+) -> (HarReader, &'a mut VisualTestContext, tempfile::TempDir) {
     cx.executor().allow_parking();
     let (reader, visual, temp) = fixture_with_files(cx, "note.md", files);
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file(name, window, cx)
-    });
+    reader.preview_file(visual, name);
     draw(visual);
     (reader, visual, temp)
 }
@@ -104,17 +111,8 @@ fn draw(visual: &mut VisualTestContext) {
     visual.run_until_parked();
 }
 
-fn har(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Entity<HarView> {
-    reader.read_with(visual, |reader, _| {
-        reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .har
-            .clone()
-            .expect("HAR view")
-    })
+fn har(reader: &HarReader, visual: &mut VisualTestContext) -> Entity<HarView> {
+    reader.har(visual).expect("HAR view")
 }
 
 fn rows(har: &Entity<HarView>, visual: &mut VisualTestContext) -> Vec<usize> {
@@ -125,11 +123,9 @@ fn rows(har: &Entity<HarView>, visual: &mut VisualTestContext) -> Vec<usize> {
     })
 }
 
-fn status_text(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> String {
-    reader.read_with(visual, |reader, cx| {
-        let status = reader.viewer_chrome(cx).status.unwrap();
-        format!("{} {}", status.label, status.text)
-    })
+fn status_text(reader: &HarReader, visual: &mut VisualTestContext) -> String {
+    let status = reader.viewer_chrome(visual).status.unwrap();
+    format!("{} {}", status.label, status.text)
 }
 
 #[gpui::test]
@@ -142,20 +138,18 @@ fn har2836_opens_as_a_request_list_with_a_summary(cx: &mut TestAppContext) {
     let status = status_text(&reader, visual);
     assert!(status.contains("3 requests"), "{status}");
     assert!(status.contains("2 errors"), "{status}");
-    let views: Vec<_> = reader.read_with(visual, |reader, cx| {
-        reader
-            .viewer_chrome(cx)
-            .views
-            .iter()
-            .map(|v| (v.action.id, v.active))
-            .collect()
-    });
+    let views: Vec<_> = reader
+        .viewer_chrome(visual)
+        .views
+        .iter()
+        .map(|v| (v.action.id, v.active))
+        .collect();
     assert_eq!(
         views,
         [("har-view-requests", true), ("har-view-source", false)]
     );
     // Read-only: no Edit slot and no editor authority over the capture.
-    reader.read_with(visual, |reader, _| assert!(reader.pane.editing.is_none()));
+    assert!(!reader.editing(visual));
     assert!(!reader_delimited::editable("capture.har"));
     assert!(reader_code_file::eligible("capture.har"));
 }
@@ -164,44 +158,20 @@ fn har2836_opens_as_a_request_list_with_a_summary(cx: &mut TestAppContext) {
 fn har2836_find_filters_on_a_worker_without_header_renders_or_side_panel_notifications(
     cx: &mut TestAppContext,
 ) {
-    struct Observer {
-        _subscriptions: Vec<Subscription>,
-    }
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let text = sample();
     let (reader, visual, _temp) = open(cx, &[("capture.har", &text)], "capture.har");
     let har = har(&reader, visual);
-    reader.update_in(visual, |reader, window, cx| reader.open_find(window, cx));
+    reader.open_find(visual);
     visual.run_until_parked();
     visual.simulate_keystrokes("home");
     draw(visual);
-    let renders = || reader_viewer_chrome::header_renders(reader.entity_id());
+    let renders = || harness::header_renders(reader.entity_id());
     let initial = renders();
     assert!(initial > 0, "positive control: header slots were rendered");
-    let panels = reader.read_with(visual, |reader, _| reader.side_panels.clone());
     let notifications = Rc::new(std::cell::Cell::new([0; 2]));
-    let _observer = visual.update(|_, cx| {
-        cx.new(|cx: &mut Context<Observer>| Observer {
-            _subscriptions: panels
-                .iter()
-                .enumerate()
-                .filter_map(|(i, panel)| Some((i, panel.clone()?)))
-                .map(|(i, panel)| {
-                    let notifications = notifications.clone();
-                    cx.observe(&panel, move |_, _, _| {
-                        let mut counts = notifications.get();
-                        counts[i] += 1;
-                        notifications.set(counts);
-                    })
-                })
-                .collect(),
-        })
-    });
-    visual.update(|_, cx| {
-        for panel in panels.iter().flatten() {
-            panel.update(cx, |_, cx| cx.notify());
-        }
-    });
+    let _observer = reader.observe_side_panels(visual, notifications.clone());
+    reader.notify_side_panels(visual);
     draw(visual);
     assert!(
         notifications.get().iter().any(|count| *count > 0),
@@ -224,12 +194,10 @@ fn har2836_find_filters_on_a_worker_without_header_renders_or_side_panel_notific
         );
     }
     assert_eq!(rows(&har, visual), [1]);
-    reader.read_with(visual, |reader, cx| {
-        assert_eq!(
-            reader.viewer_chrome(cx).find.unwrap().count.as_deref(),
-            Some("1 of 3")
-        );
-    });
+    assert_eq!(
+        reader.viewer_chrome(visual).find.unwrap().count.as_deref(),
+        Some("1 of 3")
+    );
     // The projection is a worker result: the rows change only after it runs.
     har.update_in(visual, |har, window, cx| {
         har.filter
@@ -251,7 +219,7 @@ fn har2836_arriving_batches_render_no_header_slots(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = open(cx, &[("capture.har", &text)], "capture.har");
     let har = har(&reader, visual);
     draw(visual);
-    let initial = reader_viewer_chrome::header_renders(reader.entity_id());
+    let initial = harness::header_renders(reader.entity_id());
     assert!(initial > 0);
     let before = status_text(&reader, visual);
     for batch in 0..3 {
@@ -270,7 +238,7 @@ fn har2836_arriving_batches_render_no_header_slots(cx: &mut TestAppContext) {
         });
         draw(visual);
         assert_eq!(
-            reader_viewer_chrome::header_renders(reader.entity_id()),
+            harness::header_renders(reader.entity_id()),
             initial,
             "progress renders zero header slots"
         );
@@ -369,33 +337,16 @@ fn har2836_switching_files_cancels_indexing_and_releases_the_view(cx: &mut TestA
     cx.executor().allow_parking();
     let (reader, visual, _temp) = fixture_with_files(cx, "note.md", &[("big.har", &big)]);
     // Control: left alone, the same file indexes completely.
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("big.har", window, cx)
-    });
+    reader.preview_file(visual, "big.har");
     draw(visual);
     let complete = har(&reader, visual);
     assert_eq!(complete.read_with(visual, |har, _| har.rows.len()), 3000);
     assert!(!complete.read_with(visual, |har, _| har.cancel.load(Ordering::Relaxed)));
     drop(complete);
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("note.md", window, cx)
-    });
+    reader.preview_file(visual, "note.md");
     draw(visual);
     // Switch away before the worker has read anything.
-    let (cancel, weak) = reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("big.har", window, cx);
-        let har = reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .har
-            .as_ref()
-            .unwrap();
-        let state = (har.read(cx).cancel.clone(), har.downgrade());
-        reader.preview_file("data.json", window, cx);
-        state
-    });
+    let (cancel, weak) = reader.preview_har_then(visual, "big.har", "data.json");
     draw(visual);
     assert!(weak.upgrade().is_none(), "the old view is released");
     assert!(
@@ -414,16 +365,14 @@ fn har2836_source_is_the_json_viewer_and_requests_come_back(cx: &mut TestAppCont
     let source = measured_bounds(visual, "har-view-source").expect("Source view");
     visual.simulate_click(source.center(), Modifiers::default());
     draw(visual);
-    let ids: Vec<_> = reader.read_with(visual, |reader, cx| {
-        assert!(reader.pane.file_preview.as_ref().unwrap().code.is_some());
-        assert!(!reader.code_file_editable(cx), "Source is read-only");
-        reader
-            .viewer_chrome(cx)
-            .views
-            .iter()
-            .map(|v| (v.action.id, v.active))
-            .collect()
-    });
+    assert!(reader.has_code(visual));
+    assert!(!reader.code_file_editable(visual), "Source is read-only");
+    let ids: Vec<_> = reader
+        .viewer_chrome(visual)
+        .views
+        .iter()
+        .map(|v| (v.action.id, v.active))
+        .collect();
     assert_eq!(ids[0], ("har-view-requests", false));
     assert!(
         ids.iter()
@@ -434,9 +383,7 @@ fn har2836_source_is_the_json_viewer_and_requests_come_back(cx: &mut TestAppCont
     let requests = measured_bounds(visual, "har-view-requests").expect("Requests view");
     visual.simulate_click(requests.center(), Modifiers::default());
     draw(visual);
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.file_preview.as_ref().unwrap().code.is_none())
-    });
+    assert!(!reader.has_code(visual));
     assert_eq!(
         har(&reader, visual).entity_id(),
         view,
@@ -468,9 +415,7 @@ fn har2836_damaged_and_foreign_files_explain_and_offer_source(cx: &mut TestAppCo
         ("broken.har", "damaged and no complete request"),
         ("foreign.har", "not a HAR file"),
     ] {
-        reader.update_in(visual, |reader, window, cx| {
-            reader.preview_file(name, window, cx)
-        });
+        reader.preview_file(visual, name);
         draw(visual);
         let message = har(&reader, visual).read_with(visual, |har, _| har.message());
         assert!(
@@ -482,9 +427,7 @@ fn har2836_damaged_and_foreign_files_explain_and_offer_source(cx: &mut TestAppCo
     let button = measured_bounds(visual, "har-show-source").expect("Show source");
     visual.simulate_click(button.center(), Modifiers::default());
     draw(visual);
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.file_preview.as_ref().unwrap().code.is_some())
-    });
+    assert!(reader.has_code(visual));
 }
 
 #[gpui::test]
@@ -571,7 +514,7 @@ fn har2836_sorting_cycles_and_arrow_keys_select(cx: &mut TestAppContext) {
 #[test]
 fn har2836_viewer_sources_never_log_content() {
     for (name, source) in [
-        ("reader_har.rs", include_str!("../reader_har.rs")),
+        ("reader_har.rs", include_str!("../../src/reader_har.rs")),
         (
             "details.rs",
             include_str!("../../../okilum-shell-viewers/src/reader_har/details.rs"),
@@ -594,7 +537,7 @@ fn har2836_viewer_sources_never_log_content() {
         }
     }
     // Control: the check sees a real logging call elsewhere.
-    assert!(include_str!("../reader_files.rs").contains("diagnostic_error!"));
+    assert!(include_str!("../../src/reader_files.rs").contains("diagnostic_error!"));
     let _ = SECRET;
 }
 
@@ -992,10 +935,8 @@ fn part2_capture() -> String {
     capture(entries)
 }
 
-fn invoke(reader: &Entity<Reader>, visual: &mut VisualTestContext, id: &str) {
-    reader.update_in(visual, |reader, window, cx| {
-        reader.invoke_viewer_action(id, window, cx)
-    });
+fn invoke(reader: &HarReader, visual: &mut VisualTestContext, id: &str) {
+    reader.invoke_viewer_action(visual, id);
     draw(visual);
 }
 
@@ -1004,15 +945,13 @@ fn part2_header_filters_narrow_the_list_and_show_their_choice(cx: &mut TestAppCo
     let text = part2_capture();
     let (reader, visual, _temp) = open(cx, &[("p2.har", &text)], "p2.har");
     let har = har(&reader, visual);
-    let labels = |reader: &Entity<Reader>, visual: &mut VisualTestContext| {
-        reader.read_with(visual, |reader, cx| {
-            reader
-                .viewer_chrome(cx)
-                .actions
-                .iter()
-                .map(|a| a.label.to_string())
-                .collect::<Vec<_>>()
-        })
+    let labels = |reader: &HarReader, visual: &mut VisualTestContext| {
+        reader
+            .viewer_chrome(visual)
+            .actions
+            .iter()
+            .map(|a| a.label.to_string())
+            .collect::<Vec<_>>()
     };
     assert_eq!(labels(&reader, visual), ["Status", "Method", "Type"]);
     har.update(visual, |har, cx| {
@@ -1050,13 +989,11 @@ fn part2_header_copy_menu_copies_url_curl_and_response(cx: &mut TestAppContext) 
     let (reader, visual, _temp) = open(cx, &[("p2.har", &text)], "p2.har");
     let har = har(&reader, visual);
     // Disabled until a request is selected.
-    let enabled = reader.read_with(visual, |reader, cx| {
-        reader
-            .viewer_chrome(cx)
-            .copy_actions
-            .iter()
-            .any(|a| a.enabled)
-    });
+    let enabled = reader
+        .viewer_chrome(visual)
+        .copy_actions
+        .iter()
+        .any(|a| a.enabled);
     assert!(!enabled);
     har.update(visual, |har, cx| har.select(1, cx));
     draw(visual);
@@ -1077,14 +1014,12 @@ fn part2_header_copy_menu_copies_url_curl_and_response(cx: &mut TestAppContext) 
     let powershell = clipboard_text(visual).unwrap();
     assert!(powershell.starts_with("Invoke-WebRequest -UseBasicParsing -Uri 'https://api.example.test/v1/login' -Method 'POST'"));
     // No cmd.exe variant anywhere: header Copy menu and the row menu.
-    let ids: Vec<&str> = reader.read_with(visual, |reader, cx| {
-        reader
-            .viewer_chrome(cx)
-            .copy_actions
-            .iter()
-            .map(|a| a.id)
-            .collect()
-    });
+    let ids: Vec<&str> = reader
+        .viewer_chrome(visual)
+        .copy_actions
+        .iter()
+        .map(|a| a.id)
+        .collect();
     assert!(!ids.iter().any(|id| id.contains("cmd")), "{ids:?}");
     assert!(RequestCopy::all()
         .iter()
@@ -1212,10 +1147,7 @@ fn issue2932_right_panel_shows_the_capture_overview(cx: &mut TestAppContext) {
     let text = sample();
     let (reader, visual, _temp) = open(cx, &[("capture.har", &text)], "capture.har");
     visual.simulate_resize(size(px(1440.), px(900.)));
-    reader.update(visual, |reader, cx| {
-        reader.panels.open(reader_layout::Panel::Backlinks);
-        cx.notify();
-    });
+    reader.open_panel(visual, reader_layout::Panel::Backlinks);
     draw(visual);
     let har = har(&reader, visual);
     assert!(
@@ -1306,15 +1238,11 @@ fn issue2932_right_panel_shows_the_capture_overview(cx: &mut TestAppContext) {
 
     // Source keeps the Overview; a row there goes back to the requests.
     click(visual, "har-view-source");
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.file_preview.as_ref().unwrap().code.is_some())
-    });
+    assert!(reader.has_code(visual));
     assert!(measured_bounds(visual, "har-overview-heading").is_some());
     assert!(measured_bounds(visual, "file-contents-heading").is_none());
     click(visual, "har-overview-status-4xx");
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.file_preview.as_ref().unwrap().code.is_none())
-    });
+    assert!(!reader.has_code(visual));
     assert_eq!(rows(&har, visual), [1]);
     assert!(measured_bounds(visual, "har-list").is_some());
 }
@@ -1328,11 +1256,8 @@ fn issue2957_maximize_and_panel_hide_keep_har_list_focus(cx: &mut TestAppContext
     let (reader, visual, _temp) = open(cx, &[("capture.har", &text)], "capture.har");
     let har = har(&reader, visual);
     visual.simulate_resize(size(px(1440.), px(900.)));
-    reader.update(visual, |r, cx| {
-        r.panels.open(reader_layout::Panel::Notes);
-        r.panels.open(reader_layout::Panel::Backlinks);
-        cx.notify();
-    });
+    reader.open_panel(visual, reader_layout::Panel::Notes);
+    reader.open_panel(visual, reader_layout::Panel::Backlinks);
     draw(visual);
     assert_eq!(
         rows(&har, visual),
@@ -1350,10 +1275,9 @@ fn issue2957_maximize_and_panel_hide_keep_har_list_focus(cx: &mut TestAppContext
         list_focused(visual),
         "positive control: the click focused the list"
     );
-    let maximized =
-        |visual: &mut VisualTestContext| reader.read_with(visual, |r, _| r.panels.maximized());
+    let maximized = |visual: &mut VisualTestContext| reader.maximized(visual);
 
-    visual.simulate_keystrokes(crate::MAXIMIZE_NOTE_KEY);
+    visual.simulate_keystrokes(MAXIMIZE_NOTE_KEY);
     draw(visual);
     assert!(maximized(visual), "first press maximizes");
     assert!(
@@ -1367,18 +1291,13 @@ fn issue2957_maximize_and_panel_hide_keep_har_list_focus(cx: &mut TestAppContext
         Some(1),
         "arrow keys step requests right after Maximize"
     );
-    visual.simulate_keystrokes(crate::MAXIMIZE_NOTE_KEY);
+    visual.simulate_keystrokes(MAXIMIZE_NOTE_KEY);
     draw(visual);
     assert!(!maximized(visual), "second press restores");
     assert!(list_focused(visual));
 
     let backlinks = |visual: &mut VisualTestContext| {
-        reader.read_with(visual, |r, _| {
-            r.panels.visible(
-                reader_layout::Panel::Backlinks,
-                f32::from(r.body_bounds.size.width),
-            )
-        })
+        reader.panel_visible(visual, reader_layout::Panel::Backlinks)
     };
     assert!(backlinks(visual));
     visual.simulate_keystrokes(BACKLINKS_KEY);

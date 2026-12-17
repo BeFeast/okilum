@@ -9,6 +9,10 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 QA = Path("qa/feedback-identity-2683")
 BASE = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
+# The Feedback window tests run from the reader-test-support integration target (#3977);
+# the Reader-mounted recovery tests stay in the app's unit tests (BASE).
+HARNESS = ["cargo", "test", "--locked", "-p", "okilum-shell", "--features", "reader-test-support",
+           "--test", "reader_feedback"]
 # The Feedback payload model lives below the app crate (epic #3241).
 MODEL = ["cargo", "test", "--locked", "-p", "okilum-shell-feedback", "--lib"]
 REGRESSION = "model::tests::feedback2683_identity_uses_private_parts_and_is_omitted_when_name_is_empty"
@@ -44,12 +48,13 @@ def fast_reporting_controls():
         for label, test, mutated, assertion in cases:
             path.write_bytes(mutated)
             negative = run("fast-report-" + label, FAST_REPORTING + test,
-                           "--", "--exact", "--nocapture", "--test-threads=1")
+                           "--", "--exact", "--nocapture", "--test-threads=1", base=HARNESS)
             assert negative.returncode != 0 and "running 1 test" in negative.stdout
             assert "0 passed; 1 failed" in negative.stdout and assertion in negative.stdout, label
     finally:
         path.write_bytes(original)
-    restored = run("fast-report-restored", FAST_REPORTING, "--", "--nocapture", "--test-threads=1")
+    restored = run("fast-report-restored", FAST_REPORTING, "--", "--nocapture", "--test-threads=1",
+                   base=HARNESS)
     assert restored.returncode == 0 and "3 passed; 0 failed" in restored.stdout
 
 
@@ -57,12 +62,14 @@ def main():
     QA.mkdir(parents=True, exist_ok=True)
     model = run("model-inventory", "model::", "--", "--list", base=MODEL)
     assert model.returncode == 0 and f"{REGRESSION}: test" in model.stdout.splitlines()
-    listed = run("inventory", "reader_feedback::", "--", "--list")
+    listed = run("inventory", "reader_feedback::", "--", "--list", base=HARNESS)
     assert listed.returncode == 0
     assert "reader_feedback::ui_tests::feedback2683_mounted_reporter_persists_privately_and_clears_without_changing_install: test" in listed.stdout.splitlines()
     assert sum(line.startswith(FAST_REPORTING) and line.endswith(": test") for line in listed.stdout.splitlines()) == 3
-    complete = run("complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1")
+    complete = run("complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1", base=HARNESS)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
+    recovery = run("recovery-complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1")
+    assert recovery.returncode == 0 and "0 failed" in recovery.stdout
     complete = run("model-complete", "--", "--nocapture", "--test-threads=1", base=MODEL)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
     path = Path("crates/oklabs-feedback-client/src/transport.rs")
