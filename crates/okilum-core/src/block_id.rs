@@ -810,9 +810,17 @@ fn atomic_replace(
     let dir = okilum_safe_write::windows_files::Directory::open(parent_path)
         .map_err(|err| BlockIdError::Io(format!("open parent directory: {err}")))?;
     let name_os = OsStr::new(name);
-    match dir
-        .replace(name_os, expected_bytes, new_bytes)
-        .map_err(|err| BlockIdError::Io(format!("replace {name}: {err}")))?
+    // `Directory::replace` is test-support only; release builds use the
+    // production prepare/commit pair it delegates to.
+    let Some(plan) = dir
+        .prepare_replace(name_os, expected_bytes, new_bytes)
+        .map_err(|err| BlockIdError::Io(format!("prepare replace {name}: {err}")))?
+    else {
+        return Err(BlockIdError::Conflict);
+    };
+    match plan
+        .commit()
+        .map_err(|err| BlockIdError::Io(format!("commit replace {name}: {err}")))?
     {
         okilum_safe_write::windows_files::Replacement::Saved { preimage } => {
             let _ = fs::remove_file(preimage);
