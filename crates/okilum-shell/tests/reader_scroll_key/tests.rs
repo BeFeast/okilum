@@ -1,11 +1,13 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::*;
+use okilum_shell::document_link_landing_fixture::{self as harness, Launch};
+use okilum_shell_kit::reader_layout;
 
 #[gpui::test]
 fn document_keys_scroll_after_click_and_compact_sidebar_selection(cx: &mut TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
+        harness::bind_keys(cx);
     });
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
@@ -18,28 +20,19 @@ fn document_keys_scroll_after_click_and_compact_sidebar_selection(cx: &mut TestA
             .collect::<String>(),
     )
     .unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let r = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Long.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(r.clone());
-        Root::new(r, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root.clone()),
+            note: Some("Long.md".into()),
+            index_dir: Some(temp.path().join("index")),
+            session_directory: Some(temp.path().join("state")),
+            ..Launch::default()
+        },
+    );
     let position = |visual: &mut gpui::VisualTestContext| {
-        reader.read_with(visual, |r, cx| {
-            let top = r.pane.content.read(cx).list_state().logical_scroll_top();
+        reader.read_with(visual, |r| {
+            let top = r.list_state().logical_scroll_top();
             (top.item_ix, f32::from(top.offset_in_item))
         })
     };
@@ -47,43 +40,37 @@ fn document_keys_scroll_after_click_and_compact_sidebar_selection(cx: &mut TestA
         visual.simulate_resize(size(px(width), px(800.)));
         visual.run_until_parked();
         if width < 1000. {
-            reader.update_in(visual, |r, window, cx| {
-                r.open_note("Start.md", None, window, cx)
-            });
+            reader.update(visual, |r| r.open_note("Start.md", None));
             visual.run_until_parked();
-            reader.update_in(visual, |r, window, cx| {
-                r.reveal_in_tree("Long.md", window, cx);
+            reader.update(visual, |r| {
+                r.reveal_in_tree("Long.md");
                 let row = r
-                    .tree
+                    .tree()
                     .rows
                     .iter()
                     .find(|row| row.path == "Long.md")
                     .unwrap()
                     .clone();
-                r.activate_tree_row(&row, window, cx);
+                r.activate_tree_row(&row);
             });
             visual.run_until_parked();
-            reader.update_in(visual, |r, window, cx| {
-                assert!(!r.panels.visible(reader_layout::Panel::Notes, width));
-                assert!(r.pane.content.read(cx).focus_handle().is_focused(window));
+            reader.update(visual, |r| {
+                assert!(!r.panels().visible(reader_layout::Panel::Notes, width));
+                assert!(r.content_focused());
             });
         } else {
-            let bounds = reader.read_with(visual, |r, cx| r.pane.content.read(cx).bounds());
+            let content = reader.read_with(visual, |r| r.content());
+            let bounds = content.read_with(visual, |c, _| c.bounds());
             visual.simulate_click(bounds.center(), Modifiers::default());
             visual.run_until_parked();
         }
         let before = position(visual);
         // The action itself must reject another focus owner, even when
         // dispatched directly instead of through its narrow key context.
-        reader.update_in(visual, |r, window, cx| {
-            r.tree_focus.focus(window, cx);
-            r.scroll_reader_key(1., true, window, cx);
-            r.pane
-                .content
-                .read(cx)
-                .focus_handle()
-                .clone()
-                .focus(window, cx);
+        reader.update(visual, |r| {
+            r.focus_tree();
+            r.scroll_reader_key(1., true);
+            r.focus_content();
         });
         visual.run_until_parked();
         assert_eq!(

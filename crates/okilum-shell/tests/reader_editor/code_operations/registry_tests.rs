@@ -1,7 +1,56 @@
-use super::tests::{open_file, Fixture};
-use super::*;
 use ::core::prelude::v1::test;
-use gpui_component::input::{Redo, Undo};
+use gpui::*;
+use gpui_component::input::{EditorState, Redo, Undo};
+use okilum_shell::reader_editor_code_operations_fixture::{self as fixture, CodeOpsReader, Launch};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use std::rc::Rc;
+use std::time::Duration;
+
+struct Fixture {
+    reader: CodeOpsReader,
+    input: Entity<EditorState>,
+    directory: tempfile::TempDir,
+}
+
+fn open_file<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+    name: &str,
+) -> (Fixture, &'a mut VisualTestContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join(name);
+    std::fs::write(&file, text).unwrap();
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install_ui_state(&directory.path().join("state"), cx);
+    });
+    let (reader, visual) = CodeOpsReader::open(
+        Launch {
+            vault: Some(root),
+            note: Some(name.into()),
+            index_dir: Some(directory.path().join("index")),
+            session_directory: Some(directory.path().join("session")),
+            panel_settings_override: Some(directory.path().join("panels.json")),
+            ..Launch::default()
+        },
+        cx,
+    );
+    visual.simulate_resize(size(px(1100.), px(800.)));
+    visual.run_until_parked();
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    let input = visual.update(|_, cx| reader.source_input(cx).expect("source editor"));
+    (
+        Fixture {
+            reader,
+            input,
+            directory,
+        },
+        visual,
+    )
+}
 
 #[gpui::test]
 fn edit2804_read_releases_editor_before_focus_lookup_and_preserves_history(
@@ -45,9 +94,7 @@ fn edit2804_read_releases_editor_before_focus_lookup_and_preserves_history(
     let old_id = input.entity_id();
     let weak = input.downgrade();
     drop(input);
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| reader.toggle_source(window, cx));
     for _ in 0..3 {
         visual.run_until_parked();
         visual.update(|window, cx| {
@@ -56,9 +103,9 @@ fn edit2804_read_releases_editor_before_focus_lookup_and_preserves_history(
         });
     }
     visual.run_until_parked();
-    reader.read_with(visual, |reader, _| {
-        assert!(reader.pane.editing.is_none());
-        assert!(reader.retained_edit.is_some());
+    visual.update(|_, cx| {
+        assert!(!reader.editing_is_some(cx));
+        assert!(reader.retained_edit_is_some(cx));
     });
     // Do not call focused_input(): the getter used to hide the owning cache
     // by clearing it. Normal unmount/effect cleanup must release the entity.
@@ -75,14 +122,12 @@ fn edit2804_read_releases_editor_before_focus_lookup_and_preserves_history(
     let path = directory.path().join("vault/registry.html");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), prepared);
 
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    visual.update(|window, cx| reader.toggle_source(window, cx));
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(200));
     visual.run_until_parked();
-    let next = reader.read_with(visual, |reader, cx| {
-        let input = reader.pane.editing.as_ref().unwrap().input.clone();
+    let next = visual.update(|_, cx| {
+        let input = reader.source_input(cx).unwrap();
         assert_ne!(input.entity_id(), old_id);
         assert_ne!(input.read(cx).source_stamp().document, stamp.document);
         assert_eq!(input.read(cx).value().as_ref(), prepared);

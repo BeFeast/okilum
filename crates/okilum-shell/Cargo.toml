@@ -306,6 +306,67 @@ required-features = ["reader-test-support"]
 name = "app_footprint"
 path = "tests/app_footprint.rs"
 required-features = ["reader-test-support"]
+
+# Remaining non-updater standalone test suites (#4004, epic #3241).
+[[test]]
+name = "reader_files_terminal"
+path = "tests/reader_files_terminal.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_gutter"
+path = "tests/reader_editor_gutter.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_code_operations_registry"
+path = "tests/reader_editor_code_operations_registry.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_obsidian_reader"
+path = "tests/reader_obsidian_reader.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_scroll_key"
+path = "tests/reader_scroll_key.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "issue2825_stack"
+path = "tests/issue2825_stack.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "issue2821"
+path = "tests/issue2821.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "action_inventory"
+path = "tests/action_inventory.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "brain_reader"
+path = "tests/brain_reader.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "agent_publication"
+path = "tests/agent_publication.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "test_state_isolation"
+path = "tests/test_state_isolation.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_markdown_conformance"
+path = "tests/reader_markdown_conformance.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

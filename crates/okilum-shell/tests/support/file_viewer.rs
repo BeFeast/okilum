@@ -82,6 +82,7 @@ pub(crate) fn fixture_with_files<'a>(
     (reader, visual, temp)
 }
 
+#[allow(dead_code)]
 pub(crate) fn measured_bounds(
     visual: &mut VisualTestContext,
     selector: &'static str,

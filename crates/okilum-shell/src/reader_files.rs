@@ -143,7 +143,7 @@ pub(crate) fn menu(
 
 /// The file actions of the menu for `rel`; every click acts on `rel`, the item
 /// the menu was opened on, not on the open note.
-fn row_items(root: &Path, rel: &str, scope: LinkScope) -> Vec<PopupMenuItem> {
+pub(crate) fn row_items(root: &Path, rel: &str, scope: LinkScope) -> Vec<PopupMenuItem> {
     let actions = [
         (Os::CURRENT.reveal(), FileAction::Reveal),
         (TERMINAL_LABEL, FileAction::Terminal),
@@ -972,14 +972,13 @@ mod tests {
         assert_eq!(shown(visual), pretty);
         assert!(shown(visual).starts_with("{\n  \"key\": \"ABC-1\",\n  \"fields\": {"));
         // Raw shows the original line.
-        let raw_button = reader_viewer_chrome::tests::measured_bounds(visual, "code-view-raw")
-            .expect("Raw button");
+        let raw_button =
+            reader_viewer_chrome::measured_bounds(visual, "code-view-raw").expect("Raw button");
         visual.simulate_click(raw_button.center(), Modifiers::default());
         visual.run_until_parked();
         assert_eq!(shown(visual), raw);
-        let pretty_button =
-            reader_viewer_chrome::tests::measured_bounds(visual, "code-view-formatted")
-                .expect("Pretty button");
+        let pretty_button = reader_viewer_chrome::measured_bounds(visual, "code-view-formatted")
+            .expect("Pretty button");
         visual.simulate_click(pretty_button.center(), Modifiers::default());
         visual.run_until_parked();
         assert_eq!(shown(visual), pretty);
@@ -1411,9 +1410,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(open)).unwrap(), open_text);
         assert_eq!(std::fs::read_to_string(root.join(row)).unwrap(), row_text);
     }
-
-    #[path = "terminal_tests.rs"]
-    mod terminal_tests;
 
     struct Fixture(PathBuf);
     impl Fixture {

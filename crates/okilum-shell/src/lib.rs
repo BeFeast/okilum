@@ -23,8 +23,6 @@ mod app_footprint;
 mod appimage_acceptance;
 #[cfg(all(unix, feature = "brain"))]
 use okilum_shell_brain::brain;
-#[cfg(all(test, unix, feature = "brain"))]
-mod brain_reader_tests;
 mod build_info;
 // The build script's change-history parser (#3698), compiled here for its tests.
 #[cfg(test)]
@@ -109,15 +107,11 @@ mod reader_manager_links;
 mod reader_manager_panel;
 use okilum_shell_project::reader_t3_settings;
 mod reader_markdown;
-#[cfg(test)]
-mod reader_markdown_conformance_tests;
 #[cfg(any(unix, windows))]
 mod reader_move;
 #[cfg(any(unix, windows))]
 mod reader_move_picker;
 mod reader_navigation;
-#[cfg(test)]
-mod reader_obsidian_reader_tests;
 mod reader_open;
 mod reader_open_drafts;
 mod reader_open_windows;
@@ -177,8 +171,6 @@ mod reader_document_decorations;
 mod reader_features;
 mod reader_file_access_notice;
 #[cfg(test)]
-mod test_state_isolation_tests;
-#[cfg(test)]
 use reader_features::test_init;
 mod reader_batch;
 #[cfg(any(unix, windows))]
@@ -233,8 +225,6 @@ mod window_state;
 mod workspace;
 
 use reader_actions::*;
-#[cfg(test)]
-use reader_agent_document::agent_publication_is_current;
 use reader_markdown::{
     markdown_plugins, note_outline, reader_plugins, reader_plugins_at, reader_text_style,
     MarkdownImage, MarkdownScope,
@@ -874,9 +864,6 @@ fn display_title_bytes(head: &[u8]) -> Option<String> {
 }
 
 use okilum_shell_kit::reader_chrome::toolbar_text_width;
-
-#[cfg(test)]
-mod agent_publication_tests;
 
 /// Decoration collection holding the language marks of one source editor.
 struct AgentLanguageMarks {
@@ -1789,9 +1776,6 @@ pub fn run() {
     });
 }
 
-#[cfg(test)]
-mod reader_scroll_key_tests;
-
 /// Explicit acceptance scope before state, threads or services are opened. A
 /// Reader profile alone never redirects the production Sync connection.
 #[cfg(target_os = "macos")]
@@ -1810,15 +1794,6 @@ fn initialize_native_sync_qa() -> anyhow::Result<()> {
         &account_state_directory()?,
     )?)
 }
-
-#[cfg(test)]
-mod issue2821_tests;
-
-#[cfg(test)]
-mod issue2825_stack_tests;
-
-#[cfg(test)]
-mod action_inventory_tests;
 
 /// Fixture entry points of `tests/reader_log.rs` (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -1950,3 +1925,28 @@ pub use reader_settings::fixture as reader_settings_fixture;
 /// Fixture entry points of `tests/reader_tree_follow.rs` (#4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_follow::fixture as reader_tree_follow_fixture;
+/// Publication identity check for `tests/agent_publication.rs` (#4004, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub fn agent_publication_is_current<T>(
+    captured: &Arc<T>,
+    current: &Arc<T>,
+    captured_generation: u64,
+    current_generation: u64,
+) -> bool {
+    reader_agent_document::agent_publication_is_current(
+        captured,
+        current,
+        captured_generation,
+        current_generation,
+    )
+}
+/// Desktop Reader Markdown plugins for `tests/reader_markdown_conformance.rs` (#4004, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub fn reader_markdown_plugins(
+    view: TextView,
+    link_handler: okilum_shell_text::markdown_style::MarkdownLinkHandler,
+    image_resolver: okilum_shell_text::markdown_style::MarkdownImageResolver,
+    sel_format: SelectionFormat,
+) -> TextView {
+    reader_markdown::markdown_plugins(view, link_handler, image_resolver, sel_format)
+}

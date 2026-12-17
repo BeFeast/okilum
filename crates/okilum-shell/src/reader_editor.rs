@@ -571,6 +571,12 @@ impl Editing {
                 && self.live_host.focus_handle(cx).is_focused(window))
     }
 
+    /// Live Preview accepted a worker publication (`tests/reader_editor_gutter.rs`, #4004).
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    pub(crate) fn live_preview_accepted(&self) -> bool {
+        self.live_preview.accepted.is_some()
+    }
+
     pub(super) fn selected_markdown(&self, window: &Window, cx: &App) -> Option<String> {
         (self.markdown && self.is_editor_focused(window, cx))
             .then(|| self.input.read(cx).selected_text().to_string())

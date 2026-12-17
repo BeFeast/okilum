@@ -8,6 +8,7 @@ use gpui::*;
 use gpui_component::h_flex;
 use gpui_component::input::InputState;
 use okilum_shell::reader_file_viewer_fixture as harness;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_viewers::reader_find_field::editor::EditorTarget;
 use okilum_shell_viewers::reader_find_field::{render, Presentation, Target};
 use std::time::Duration;

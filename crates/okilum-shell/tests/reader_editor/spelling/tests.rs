@@ -4,6 +4,7 @@ use gpui_component::input::{EditorState, Undo};
 use okilum_shell::reader_editor_spelling_fixture::{
     self as harness, spellcheck, Checked, Match, Settings, SpellingOffer, SpellingReader,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_editor::projection::SourceStamp;
 use std::ops::Range;
 

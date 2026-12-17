@@ -256,6 +256,10 @@ impl CodeOpsReader {
         self.entity.read(cx).pane.editing.is_some()
     }
 
+    pub fn retained_edit_is_some(&self, cx: &App) -> bool {
+        self.entity.read(cx).retained_edit.is_some()
+    }
+
     pub fn file_chrome(&self, cx: &App) -> Option<FileChromeHandle> {
         self.entity
             .read(cx)

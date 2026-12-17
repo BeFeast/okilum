@@ -990,6 +990,69 @@ fn preview_editor(
     editor
 }
 
+// Each Button chain gets its own short-lived frame; none of them stays
+// reserved while the rest of a nested Reader draw runs (#2825).
+#[inline(never)]
+fn code_operation_button(
+    id: &'static str,
+    label: &'static str,
+    ghost: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Button::new(id)
+        .small()
+        .when(ghost, |button| button.ghost())
+        .label(label)
+        .disabled(disabled)
+        .debug_selector(move || id.into())
+        .on_click(on_click)
+        .into_any_element()
+}
+
+#[inline(never)]
+fn code_operation_controls(buttons: [AnyElement; 4], cancel: Option<AnyElement>) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .flex_wrap()
+        .children(buttons)
+        .children(cancel)
+        .into_any_element()
+}
+
+#[inline(never)]
+fn code_operations_column(
+    controls: AnyElement,
+    status: String,
+    preview: Option<[AnyElement; 3]>,
+) -> AnyElement {
+    v_flex()
+        .px_4()
+        .py_2()
+        .gap_1()
+        .child(controls)
+        .child(
+            div()
+                .text_sm()
+                .debug_selector(|| "source-code-validation".into())
+                .child(status),
+        )
+        .children(preview.into_iter().flatten())
+        .into_any_element()
+}
+
+#[inline(never)]
+fn repair_actions(apply: AnyElement, cancel: AnyElement) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .child(apply)
+        .child(cancel)
+        .into_any_element()
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1757,70 +1820,4 @@ mod tests {
             );
         }
     }
-}
-
-#[cfg(all(feature = "reader-test-support", not(test)))]
-pub mod fixture;
-
-#[cfg(test)]
-mod registry_tests;
-
-// Each Button chain gets its own short-lived frame; none of them stays
-// reserved while the rest of a nested Reader draw runs (#2825).
-#[inline(never)]
-fn code_operation_button(
-    id: &'static str,
-    label: &'static str,
-    ghost: bool,
-    disabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    Button::new(id)
-        .small()
-        .when(ghost, |button| button.ghost())
-        .label(label)
-        .disabled(disabled)
-        .debug_selector(move || id.into())
-        .on_click(on_click)
-        .into_any_element()
-}
-
-#[inline(never)]
-fn code_operation_controls(buttons: [AnyElement; 4], cancel: Option<AnyElement>) -> AnyElement {
-    h_flex()
-        .gap_2()
-        .flex_wrap()
-        .children(buttons)
-        .children(cancel)
-        .into_any_element()
-}
-
-#[inline(never)]
-fn code_operations_column(
-    controls: AnyElement,
-    status: String,
-    preview: Option<[AnyElement; 3]>,
-) -> AnyElement {
-    v_flex()
-        .px_4()
-        .py_2()
-        .gap_1()
-        .child(controls)
-        .child(
-            div()
-                .text_sm()
-                .debug_selector(|| "source-code-validation".into())
-                .child(status),
-        )
-        .children(preview.into_iter().flatten())
-        .into_any_element()
-}
-
-#[inline(never)]
-fn repair_actions(apply: AnyElement, cancel: AnyElement) -> AnyElement {
-    h_flex()
-        .gap_2()
-        .child(apply)
-        .child(cancel)
-        .into_any_element()
 }

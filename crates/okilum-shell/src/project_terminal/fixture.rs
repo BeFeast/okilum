@@ -5,9 +5,43 @@ use crate::*;
 use gpui::{TestAppContext, VisualTestContext};
 
 pub use okilum_shell_project::project_terminal::{
-    command, excluded, folder_launch, initial_for_project, open_project, process, setting_file,
-    Launches, OpenTerminal,
+    command, excluded, folder_for, folder_launch, initial_for_project, open_project, process,
+    setting_file, Launches, OpenInTerminal, OpenTerminal,
 };
+pub use okilum_shell_viewers::reader_files::{FileAction, LinkScope, TERMINAL_LABEL};
+
+pub const OPEN_IN_TERMINAL_KEY: &str = crate::OPEN_IN_TERMINAL_KEY;
+
+pub fn row_items(
+    root: &Path,
+    rel: &str,
+    scope: LinkScope,
+) -> Vec<gpui_component::menu::PopupMenuItem> {
+    crate::reader_files::row_items(root, rel, scope)
+}
+
+pub fn run_file_action(
+    action: FileAction,
+    root: &Path,
+    rel: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    crate::reader_files::run(action, root, rel, window, cx);
+}
+
+pub fn open_in_terminal_shortcut_count(keymap: &gpui::Keymap) -> usize {
+    let rows = reader_shortcuts::rows(keymap, platform::labels::Os::CURRENT);
+    rows.iter()
+        .find(|row| row.label == TERMINAL_LABEL)
+        .expect("Open in terminal is in the shortcut catalog")
+        .keys
+        .len()
+}
+
+pub fn has_open_in_terminal_shortcuts(cx: &App) -> bool {
+    !reader_shortcuts::all_shortcuts(&OpenInTerminal, cx).is_empty()
+}
 
 pub fn test_init_and_bind_keys(cx: &mut App) {
     assert!(
@@ -114,6 +148,12 @@ impl ProjectTerminalReader {
         (has_open, has_settings)
     }
 
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |this, cx| {
+            window.focus(&this.focus_handle, cx);
+        });
+    }
+
     pub fn open_palette_terminal_item(&self, window: &mut Window, cx: &mut App) {
         self.entity.update(cx, |this, cx| {
             let ix = this
@@ -121,6 +161,17 @@ impl ProjectTerminalReader {
                 .iter()
                 .position(|(_, item)| matches!(item, quick_open::PaletteItem::OpenTerminal))
                 .unwrap();
+            this.open_palette_item(ix, window, cx);
+        });
+    }
+
+    pub fn open_palette_open_in_terminal(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |this, cx| {
+            let ix = this
+                .palette_items()
+                .iter()
+                .position(|(_, item)| matches!(item, quick_open::PaletteItem::OpenInTerminal))
+                .expect("palette lists Open in terminal");
             this.open_palette_item(ix, window, cx);
         });
     }

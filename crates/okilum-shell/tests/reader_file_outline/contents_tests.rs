@@ -6,6 +6,7 @@ use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::input::EditorState;
 use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_kit::reader_layout;
 use okilum_shell_text::reader_right_panel_ui::OUTLINE_ROW_HEIGHT;
 use okilum_shell_text::source_presentation;

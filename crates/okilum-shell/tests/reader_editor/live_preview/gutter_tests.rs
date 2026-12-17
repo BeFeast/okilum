@@ -1,12 +1,43 @@
 //! #1641: Reader-hosted Live Preview large-note caret reveal regression.
 //! Standalone editor geometry and quote-bar tests live in
 //! `okilum_shell_text::gutter_tests` (#3241).
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::*;
+use gpui_component::input::EditorState;
+use okilum_shell::document_link_landing_fixture::{self as harness, DocReader, Launch};
 
 fn frame(visual: &mut VisualTestContext) {
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn fixture<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (DocReader, &'a mut VisualTestContext, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("note.md"), text).unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::bind_keys(cx);
+    });
+    let (reader, visual) = harness::open(
+        cx,
+        Launch {
+            vault: Some(root),
+            note: Some("note.md".into()),
+            index_dir: Some(dir.path().join("index")),
+            session_directory: Some(dir.path().join("state")),
+            panel_settings_override: Some(dir.path().join("panels.json")),
+            ..Launch::default()
+        },
+    );
+    visual.run_until_parked();
+    reader.update(visual, |r| r.toggle_source());
+    visual.run_until_parked();
+    (reader, visual, dir)
 }
 
 fn positions(input: &EditorState, range: std::ops::Range<usize>) -> Vec<Point<Pixels>> {
@@ -64,15 +95,15 @@ fn gutter_large_live_preview_caret_reveal_moves_text_at_most_one_pixel(cx: &mut 
         text.len() > 64 * 1024,
         "large publication path positive control"
     );
-    let (reader, visual, _directory) = super::tests::fixture(cx, &text);
+    let (reader, visual, _directory) = fixture(cx, &text);
     visual.simulate_resize(size(px(1100.), px(2400.)));
-    reader.update_in(visual, |r, window, cx| r.toggle_live_preview(window, cx));
+    reader.update(visual, |r| r.toggle_live_preview());
     frame(visual);
-    let input = reader.read_with(visual, |r, cx| {
-        let e = r.pane.editing.as_ref().unwrap();
-        assert!(e.live_preview.accepted.is_some(), "actual worker adopted");
-        assert_eq!(e.input.read(cx).value().as_ref(), text);
-        e.input.clone()
+    let input = reader.read_with(visual, |r| {
+        assert!(r.live_preview_accepted(), "actual worker adopted");
+        let input = r.editing_input().unwrap();
+        assert_eq!(input.read(r.cx()).value().as_ref(), text);
+        input
     });
     let mut line_start = 0;
     let starts = head
@@ -92,8 +123,10 @@ fn gutter_large_live_preview_caret_reveal_moves_text_at_most_one_pixel(cx: &mut 
         let hidden_width = input.read_with(visual, |i, _| {
             i.range_to_bounds(&(marker..marker + 2)).unwrap().size.width
         });
-        assert!(hidden_width < px(1.),
-            "positive control: Live Preview conceals inline syntax on item {start}: {hidden_width:?}");
+        assert!(
+            hidden_width < px(1.),
+            "positive control: Live Preview conceals inline syntax on item {start}: {hidden_width:?}"
+        );
         // Enter and leave the marker, body, and the inline raw reveal scope.
         for caret in [start - 1, start, start + words.find("bold").unwrap(), 0] {
             input.update(visual, |i, cx| i.set_selected_range(caret..caret, cx));
@@ -119,7 +152,7 @@ fn gutter_large_live_preview_caret_reveal_moves_text_at_most_one_pixel(cx: &mut 
             });
         }
     }
-    diagnostic_error!(
+    eprintln!(
         "GUTTER_LARGE_NOTE bytes={} max_text_shift_px={max_shift}",
         text.len()
     );

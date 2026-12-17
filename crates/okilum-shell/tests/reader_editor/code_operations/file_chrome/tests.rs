@@ -8,6 +8,7 @@ use okilum_shell::reader_editor_code_operations_fixture::{
     self as harness, status_text, Action, CachedPanels, CodeOpsReader, FileChromeHandle, Launch,
     AUTOSAVE_PAUSE, FORMAT_CODE_KEY, REPAIR_CODE_KEY, VALIDATE_CODE_KEY,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_kit::{brand, reader_ui_state};
 use okilum_shell_viewers::reader_code_file::View;
 use std::io::Write as _;

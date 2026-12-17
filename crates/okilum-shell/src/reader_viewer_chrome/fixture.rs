@@ -28,6 +28,11 @@ pub fn set_json_code_view_formatted(cx: &mut App) {
     crate::reader_ui_state::set_code_view("json", crate::reader_code_file::View::Formatted, cx);
 }
 
+/// Whether `OpenIntent::validate` accepts `path` with no explicit vault root.
+pub fn validate_open_intent(path: &Path) -> bool {
+    crate::reader_open::OpenIntent::validate(path, None, None).is_ok()
+}
+
 pub fn measured_bounds(
     visual: &mut VisualTestContext,
     selector: &'static str,
@@ -90,6 +95,8 @@ impl Drop for CachedPanels {
 pub struct Launch {
     pub vault: Option<PathBuf>,
     pub note: Option<String>,
+    pub open_path: Option<PathBuf>,
+    pub single_file: bool,
     pub index_dir: Option<PathBuf>,
     pub session_directory: Option<PathBuf>,
     pub panel_settings_override: Option<PathBuf>,
@@ -114,6 +121,8 @@ impl Launch {
         Opts {
             vault: self.vault,
             note: self.note,
+            open_path: self.open_path,
+            single_file: self.single_file,
             index_dir: self.index_dir,
             session_directory,
             panel_settings_override: self.panel_settings_override,
@@ -251,6 +260,12 @@ macro_rules! read_accessors {
             pub fn selected_file(&self) -> &str {
                 self.reader.selected_file()
             }
+            pub fn single_file(&self) -> bool {
+                self.reader.single_file
+            }
+            pub fn code_view_input(&self) -> Option<Entity<EditorState>> {
+                self.reader.code_view_input(&*self.cx)
+            }
             pub fn vault_root(&self) -> &Path {
                 &self.reader.vault_root
             }
@@ -375,6 +390,9 @@ impl ReaderMut<'_, '_> {
     }
     pub fn toggle_source(&mut self) {
         self.reader.toggle_source(self.window, self.cx);
+    }
+    pub fn record_usable_document(&mut self) {
+        self.reader.record_usable_document(self.cx);
     }
     /// Replaces the Source editor's text.
     pub fn set_editing_value(&mut self, text: &str) {

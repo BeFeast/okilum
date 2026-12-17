@@ -385,7 +385,7 @@ fn pane773_modified_click_on_a_note_link_opens_it_beside(cx: &mut gpui::TestAppC
         .link_url_for_target(visual, "B")
         .expect("positive control: the link is prepared");
     assert_eq!(
-        Destination::of_click(gpui::Modifiers::secondary_key()),
+        Destination::of_click(visual.update(|_, cx| gpui::Modifiers::secondary_key(cx))),
         Destination::Beside
     );
     reader.handle_link_to(visual, &url, Destination::Beside);

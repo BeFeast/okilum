@@ -54,7 +54,7 @@ def main():
         ("okilum-core", "--test=at_vault", "windows_issue2821_"),
         ("okilum-t3", "--lib", "projects::create::at_index_tests::"),
         ("okilum-shell-text", "--lib", "issue2821_tests::"),
-        ("okilum-shell", "--lib", "issue2821_tests::"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "issue2821"], "issue2821_tests::"),
         ("okilum-sync-controller", "--lib", "direct::shared_ignores::at_template_tests::"),
         ("okilum-sync-supervisor", "--lib", "args::tests::"),
         ("okilum-sync-supervisor", "--lib", "serve::unix::tests::"),

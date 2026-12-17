@@ -4,6 +4,7 @@ use crate::file_viewer::{fixture_with_files, measured_bounds};
 use ::core::prelude::v1::test;
 use gpui::*;
 use okilum_shell::reader_file_viewer_fixture::FileReader;
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_viewers::reader_code_file::{CodePreview, View};
 
 fn held<'a>(

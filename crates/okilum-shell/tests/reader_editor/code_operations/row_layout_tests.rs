@@ -7,6 +7,7 @@ use gpui_component::input::{EditorState, Redo, Undo};
 use okilum_shell::reader_editor_code_operations_fixture::{
     self as harness, CachedPanels, CodeOpsReader, Launch,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use std::io::Write as _;
 use std::ops::Range;
 use std::rc::Rc;

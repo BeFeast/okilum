@@ -12,8 +12,10 @@
 mod file_viewer;
 
 mod reader_code_file {
+    mod find_review_tests;
     mod find_tests;
     mod loading_tests;
+    mod native_tests;
     mod review_tests;
     mod schema_tests;
     mod support;

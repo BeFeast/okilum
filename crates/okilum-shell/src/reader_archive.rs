@@ -9,10 +9,49 @@ pub(crate) use okilum_shell_viewers::reader_archive::*;
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    use reader_viewer_chrome::measured_bounds;
+
+    fn fixture<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+    ) -> (Entity<Reader>, &'a mut VisualTestContext, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("vault");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "# Note\n\nBody\n").unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+            reader_ui_state::install(&temp.path().join("state"), cx);
+        });
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root),
+                        note: Some(name.into()),
+                        index_dir: Some(temp.path().join("index")),
+                        session_directory: Some(temp.path().join("session")),
+                        panel_settings_override: Some(temp.path().join("panels.json")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        visual.simulate_resize(gpui::size(px(1100.), px(800.)));
+        visual.run_until_parked();
+        let reader = reader.unwrap();
+        reader.read_with(visual, |r, _| assert_eq!(r.selected_file(), name));
+        (reader, visual, temp)
+    }
 
     #[gpui::test]
     fn code2809_zip_entry_has_one_measured_compact_bar_and_view_menu(cx: &mut TestAppContext) {
-        use reader_viewer_chrome::tests::{fixture, measured_bounds};
         cx.executor().allow_parking();
         let (reader, visual, temp) = fixture(cx, "note.md");
         let mut zip = zip::ZipWriter::new(
@@ -124,7 +163,6 @@ mod tests {
     }
 
     fn entry_click_copy(cx: &mut TestAppContext, name: &str) {
-        use reader_viewer_chrome::tests::{fixture, measured_bounds};
         cx.executor().allow_parking();
         let (reader, visual, temp) = fixture(cx, "note.md");
         let mut zip = zip::ZipWriter::new(
@@ -214,7 +252,6 @@ mod tests {
     fn entry_compact_bar_fits_460_pixels_and_partial_status_stays_inside_the_pane(
         cx: &mut TestAppContext,
     ) {
-        use reader_viewer_chrome::tests::{fixture, measured_bounds};
         let (reader, visual, temp) = fixture(cx, "note.md");
         let mut zip = zip::ZipWriter::new(
             std::fs::File::create(temp.path().join("vault/release-0.9.4.zip")).unwrap(),
@@ -514,7 +551,7 @@ mod tests {
     #[gpui::test]
     fn tar_gz_archive_lists_entries_and_previews_entry(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "note.md");
+        let (reader, visual, temp) = fixture(cx, "note.md");
         let tar_gz_path = temp.path().join("vault/release.tar.gz");
         {
             let file = std::fs::File::create(&tar_gz_path).unwrap();
@@ -568,7 +605,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "note.md");
+        let (reader, visual, temp) = fixture(cx, "note.md");
         let mut zip = zip::ZipWriter::new(
             std::fs::File::create(temp.path().join("vault/archive.zip")).unwrap(),
         );

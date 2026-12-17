@@ -2,8 +2,9 @@
 //! read/edit draws of a debug build must fit there (#2825). Each draw runs in
 //! a child test process whose libtest thread gets exactly that stack, so an
 //! overflow fails this test instead of aborting the whole suite.
-use super::*;
+use crate::file_viewer::fixture_with_files;
 use ::core::prelude::v1::test;
+use gpui::*;
 use std::{process::Command, time::Duration};
 
 const CHILD: &str = "OKILUM_STACK2825_CHILD";
@@ -17,29 +18,28 @@ fn draw(visual: &mut VisualTestContext) {
 
 fn read_then_edit(cx: &mut TestAppContext, name: &str) {
     cx.executor().allow_parking();
-    let (reader, visual, _temp) =
-        crate::reader_viewer_chrome::tests::fixture_with_files(cx, name, &[]);
+    let (reader, visual, _temp) = fixture_with_files(cx, name, &[]);
     visual.simulate_resize(size(px(1100.), px(800.)));
     draw(visual);
     assert_eq!(
-        reader.read_with(visual, |r, _| r.selected_file().to_owned()),
+        reader.read_with(visual, |r| r.selected_file().to_owned()),
         name
     );
-    assert!(reader.read_with(visual, |r, _| r.pane.editing.is_none()));
-    diagnostic_println!("STACK2825_CHILD file={name} mode=read");
-    reader.update_in(visual, |r, window, cx| {
-        window.activate_window();
-        r.toggle_source(window, cx);
+    assert!(reader.read_with(visual, |r| r.editing_input().is_none()));
+    println!("STACK2825_CHILD file={name} mode=read");
+    reader.update(visual, |r| {
+        r.window().activate_window();
+        r.toggle_source();
     });
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(130));
     draw(visual);
     assert!(
-        reader.read_with(visual, |r, _| r.pane.editing.is_some()),
+        reader.read_with(visual, |r| r.editing_input().is_some()),
         "{name} entered Edit"
     );
     draw(visual);
-    diagnostic_println!("STACK2825_CHILD file={name} mode=edit");
+    println!("STACK2825_CHILD file={name} mode=edit");
 }
 
 #[gpui::test]

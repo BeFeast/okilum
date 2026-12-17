@@ -6,6 +6,7 @@ use gpui::{
 use okilum_shell::reader_tree_preview_fixture::{
     self as harness, Launch, Preview, QuickLookReader,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_viewers::reader_files::checked_path;
 use okilum_shell_viewers::reader_quick_look::test_support::{
     decoder, image_notice, inject, permits, relative_path, selected_path, DecodeResult, Decoder,

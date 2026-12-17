@@ -7,7 +7,7 @@
 //! that expose what those tests assert.
 use super::*;
 use gpui_component::input::EditorState;
-use okilum_core::document_links::prepared::LinkIdentity;
+pub use okilum_core::document_links::prepared::LinkIdentity;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::properties::Property;
 
@@ -257,6 +257,36 @@ macro_rules! read_accessors {
             pub fn link_notice_shown(&self) -> bool {
                 self.reader.link_notice.is_some()
             }
+            pub fn link_notice(&self) -> Option<&str> {
+                self.reader.link_notice.as_deref()
+            }
+            pub fn live_preview_accepted(&self) -> bool {
+                self.reader
+                    .pane
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.live_preview_accepted())
+            }
+            pub fn vault_index_path(&self) -> Option<String> {
+                self.reader.vault_index_path()
+            }
+            pub fn backlink_title(&self, rel: &str) -> String {
+                self.reader.backlink_title(rel).0
+            }
+            pub fn recent_nav_entry_paths(&self, now: u64) -> Vec<String> {
+                self.reader
+                    .nav_entries(reader_title_nav::Menu::Recent, now)
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect()
+            }
+            pub fn pinned_nav_entry_paths(&self, now: u64) -> Vec<String> {
+                self.reader
+                    .nav_entries(reader_title_nav::Menu::Pinned, now)
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect()
+            }
             pub fn vault(&self) -> &Arc<Vault> {
                 &self.reader.vault
             }
@@ -450,6 +480,16 @@ impl ReaderMut<'_, '_> {
     }
     pub fn set_live_preview(&mut self, enabled: bool) {
         self.reader.set_live_preview(enabled, self.window, self.cx);
+    }
+    pub fn toggle_live_preview(&mut self) {
+        self.reader.toggle_live_preview(self.window, self.cx);
+    }
+    pub fn scroll_reader_key(&mut self, delta: f32, page: bool) {
+        self.reader
+            .scroll_reader_key(delta, page, self.window, self.cx);
+    }
+    pub fn insert_backlink_title(&mut self, rel: String, title: String) {
+        Arc::make_mut(&mut self.reader.backlink_titles).insert(rel, title);
     }
     /// Back (`-1`) or Forward (`1`) through the note history.
     pub fn history_move(&mut self, delta: isize) {

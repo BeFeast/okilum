@@ -66,7 +66,7 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     std::env::var("OKILUM_DATA_VIEW_NATIVE_CONTROL").is_ok_and(|value| value == name)
 }
 ''')
-    suite('data_view_2669_', 3)
+    suite('data_view_2669_', 2, base=CODE_FILE)
     suite('data_view_2669_', 5, base=VIEWERS)
     suite('code2771_', 1, base=VIEWERS)
     suite('data_table_2735_', 2)
@@ -123,9 +123,9 @@ for filter_, marker in [
     ('data_view_2669_', 'DATA_VIEW_2669_RESTORED_NATIVE_SUITE_PASS'),
     ('code2810_', 'CODE2810_RESTORED_NATIVE_SUITE_PASS'),
 ]:
-    suite(filter_)
+    if filter_ != 'data_view_2669_':
+        suite(filter_)
     if filter_ in ('code2810_', 'data_view_2669_'):
         suite(filter_, base=VIEWERS)
-    if filter_ == 'code2810_':
         suite(filter_, base=CODE_FILE)
     print(marker, flush=True)

@@ -5,6 +5,7 @@ use okilum_core::code_operations as model;
 use okilum_shell::reader_editor_code_operations_fixture::{
     self as harness, indent_unit, preview_excerpt, Action, CodeOpsReader, Launch, PREVIEW_BYTES,
 };
+use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 

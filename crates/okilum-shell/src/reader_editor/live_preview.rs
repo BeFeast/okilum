@@ -57,7 +57,7 @@ pub(super) struct LivePreview {
     queued: Option<Job>,
     // An interrupted request requires honest cold work after resume/refusal.
     needs_compute: bool,
-    accepted: Option<Arc<CachedProvider>>,
+    pub(super) accepted: Option<Arc<CachedProvider>>,
     /// The rendered block Esc returned to (#1642).
     pub(super) block_focus: Option<super::block_entry::BlockFocus>,
     /// The block F2 or Enter opened, and where the caret was (#1642).
@@ -4447,7 +4447,3 @@ mod tests {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "gutter_tests.rs"]
-mod gutter_tests;
