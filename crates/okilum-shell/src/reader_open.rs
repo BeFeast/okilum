@@ -546,7 +546,7 @@ pub(crate) fn cache_path_for(root: &Path, opts: &super::Opts) -> Result<PathBuf>
     if let Some(path) = &opts.index_dir {
         return Ok(path.clone());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     if let Some(base) = &opts.cache_base_override {
         return Ok(OpenIntent {
             root: root.to_owned(),

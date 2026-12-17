@@ -11,12 +11,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/table-toolbar-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib',
-        '--features', 'data-view-native-harness']
+# table2812_ runs from the reader-test-support integration target
+# tests/reader_delimited.rs (#3983).
+TARGET = 'reader_delimited'
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--test', TARGET,
+        '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:
     BASE.append('--release')
 if '--linux-sprint' in sys.argv:
-    BASE[BASE.index('data-view-native-harness')] = 'linux-sprint,data-view-native-harness'
+    BASE[BASE.index('data-view-native-harness,reader-test-support')] = 'linux-sprint,data-view-native-harness,reader-test-support'
 if '--shell-no-opt' in sys.argv:
     BASE.extend(['--config', 'profile.release.package.okilum-shell.opt-level=0'])
 ENV = {k:v for k,v in os.environ.items() if k != 'OKILUM_TABLE2812_CONTROL'}
@@ -76,10 +79,11 @@ CONTROLS = [
  ('window-sized-compact', 'narrow_header_and_measured_compact_pane_keep_controls_inside'),
 ]
 try:
-    # The app's tests are in the lib crate since the shell split (#3241).
+    # The tests link the app's lib built without cfg(test) (#3983), so this
+    # control is not cfg(test) either.
     edit('lib.rs', 'mod diagnostic_io;', '''mod diagnostic_io;
 
-#[cfg(test)]
+#[allow(dead_code)]
 fn table2812_control(name: &str) -> bool {
     std::env::var("OKILUM_TABLE2812_CONTROL").is_ok_and(|v|v==name)
 }''', crate='okilum-shell')
@@ -139,7 +143,7 @@ pub mod hooks;''')
     result = run('compile', BASE + ['--no-run', '--message-format=json-render-diagnostics'])
     assert result.returncode == 0, 'compiled controls must build'
     rows = [json.loads(s) for s in result.stdout.splitlines() if s.startswith('{')]
-    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name'] == 'okilum_shell')
+    binary = next(x['executable'] for x in rows if x.get('reason')=='compiler-artifact' and x.get('executable') and x.get('profile',{}).get('test') and x['target']['name'] == TARGET)
     result = run('positive', [binary, 'table2812_', '--nocapture', '--test-threads=1'])
     assert result.returncode == 0 and re.search(r'test result: ok\. (1[7-9]|[2-9]\d) passed; 0 failed', result.stdout)
     for control, suffix in CONTROLS:

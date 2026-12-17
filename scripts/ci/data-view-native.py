@@ -7,6 +7,12 @@ import subprocess
 CONTROL = 'OKILUM_DATA_VIEW_NATIVE_CONTROL'
 SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--features', 'data-view-native-harness']
 VIEWERS = ['cargo', 'test', '--locked', '-p', 'okilum-shell-viewers', '--lib', '--features', 'data-view-native-harness']
+# Reader tests that run from reader-test-support integration targets (#3241).
+def harness(target):
+    return ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--test', target,
+            '--features', 'data-view-native-harness,reader-test-support']
+DELIMITED = harness('reader_delimited')
+VIEWER_CHROME = harness('reader_viewer_chrome')
 STRUCTURED_TREE_FILTERS = ('data2813_', 'xml2813_', 'toml2813_', 'yaml2813_', 'verdicts2813_', 'corpus2813_')
 
 
@@ -63,12 +69,12 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     for regression in ('code2810_', *STRUCTURED_TREE_FILTERS):
         suite(regression, base=VIEWERS)
     # Keep the existing selection/edit/recovery/image coverage unchanged.
+    suite('table2812_', base=DELIMITED)
+    suite('reader_viewer_chrome::', base=VIEWER_CHROME)
     for regression in [
-        'table2812_',
         'file2811_',
         'edit2803_',
         'code2810_',
-        'reader_viewer_chrome::',
         'reader_shortcuts::tests::markdown_copy_shortcut_has_no_reader_or_toolkit_collision',
         'reader_shortcuts::tests::listed_actions_are_bound_and_unique',
         'reader_shortcuts::tests::every_bound_reader_action_is_listed',

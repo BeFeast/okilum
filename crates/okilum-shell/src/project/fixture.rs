@@ -4,8 +4,8 @@
 use crate::{reader_features, reader_layout, reader_project_navigation, Opts, Reader};
 use gpui::{App, AppContext, Context, Entity, EntityId, TestAppContext, VisualTestContext, Window};
 use gpui_component::Root;
-use okilum_shell_project::project::ProjectView;
 use okilum_shell_kit::projects_picker::ProjectsPicker;
+use okilum_shell_project::project::ProjectView;
 use std::path::{Path, PathBuf};
 
 /// Installs the app's test globals, as the Project unit tests did.

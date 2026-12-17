@@ -1,8 +1,17 @@
-use super::*;
+//! Shared table toolbar GPUI Reader tests (#2812), moved from
+//! `okilum-shell/src/reader_delimited/toolbar_tests.rs` with unchanged names
+//! and assertions (#3983, epic #3241). `scripts/ci/table-toolbar.py` selects
+//! them by their `table2812_` prefix.
+use crate::file_viewer::{fixture_with_files, measured_bounds};
 use ::core::prelude::v1::test;
-use gpui_component::{ThemeMode, WindowExt as _};
-use reader_code_file::{Availability, CodePreview, View};
-use reader_viewer_chrome::tests::{fixture_with_files, measured_bounds};
+use gpui::*;
+use gpui_component::{v_flex, Root, ThemeMode, WindowExt as _};
+use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader};
+use okilum_shell_kit::{brand, reader_ui_state};
+use okilum_shell_viewers::reader_code_file::{self, Availability, CodePreview, View};
+use okilum_shell_viewers::reader_delimited::{controls, Cell, TablePreview};
+use std::rc::Rc;
+use std::time::Duration;
 
 fn settle(v: &mut VisualTestContext) {
     // Drain the focus-chain registration scheduled by painting the sibling
@@ -15,15 +24,10 @@ fn settle(v: &mut VisualTestContext) {
     v.run_until_parked();
 }
 
-fn code(reader: &Entity<Reader>, v: &VisualTestContext) -> Entity<CodePreview> {
-    reader.read_with(v, |r, _| {
-        r.pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .code
-            .clone()
-            .expect("CSV uses CodePreview")
+fn code(reader: &FileReader, v: &VisualTestContext) -> Entity<CodePreview> {
+    reader.read_with(v, |r| {
+        assert!(r.preview_path().is_some());
+        r.code().expect("CSV uses CodePreview")
     })
 }
 fn table(code: &Entity<CodePreview>, v: &VisualTestContext) -> Entity<TablePreview> {
@@ -53,16 +57,11 @@ fn table2812_csv_is_lazy_table_then_readonly_raw_and_real_edit(cx: &mut TestAppC
         measured_bounds(v, "code-view-table").is_some(),
         "Table segment"
     );
-    reader.update_in(v, |r, w, cx| r.toggle_source(w, cx));
+    reader.update(v, |r| r.toggle_source());
     settle(v);
-    reader.read_with(v, |r, cx| {
-        let input = r
-            .pane
-            .editing
-            .as_ref()
-            .expect("CSV Edit opens source")
-            .test_input()
-            .read(cx);
+    reader.read_with(v, |r| {
+        let input = r.editing_input().expect("CSV Edit opens source");
+        let input = input.read(r.cx());
         assert_eq!(input.value().as_ref(), source);
         assert!(input.is_editable());
     });
@@ -72,7 +71,7 @@ fn table2812_csv_is_lazy_table_then_readonly_raw_and_real_edit(cx: &mut TestAppC
             "Edit from Table does not eagerly load the read-only Raw buffer"
         )
     });
-    reader.update_in(v, |r, w, cx| r.toggle_source(w, cx));
+    reader.update(v, |r| r.toggle_source());
     settle(v);
     let c = code(&reader, v);
     // Keyboard round trip from a focused grid: leaving Table must not strand
@@ -264,7 +263,7 @@ fn table2812_sort_header_toggle_status_and_copy_toast(cx: &mut TestAppContext) {
     let path = t.read_with(v, |p, _| p.path.clone());
     v.update(|_, cx| {
         reader_ui_state::flush(cx);
-        reader_ui_state::install(&temp.path().join("state"), cx);
+        harness::install_ui_state(&temp.path().join("state"), cx);
         assert!(!reader_ui_state::delimited_header(&path, cx));
     });
     assert_eq!(
@@ -303,7 +302,7 @@ fn table2812_malformed_badge_reveals_filtered_row_and_failed_table_opens_raw(
     });
     let lookahead = format!("name,value\n{}bad\nlast,2\n", "good,1\n".repeat(1000));
     std::fs::write(temp.path().join("vault/lookahead.csv"), lookahead).unwrap();
-    r.update_in(v, |r, w, cx| r.preview_file("lookahead.csv", w, cx));
+    r.update(v, |r| r.preview_file("lookahead.csv"));
     settle(v);
     let c = code(&r, v);
     let t = table(&c, v);
@@ -332,7 +331,7 @@ fn table2812_malformed_badge_reveals_filtered_row_and_failed_table_opens_raw(
         [0xff, 0xfe, b',', b'1'],
     )
     .unwrap();
-    r.update_in(v, |r, w, cx| r.preview_file("not-utf8.csv", w, cx));
+    r.update(v, |r| r.preview_file("not-utf8.csv"));
     settle(v);
     let c = code(&r, v);
     c.read_with(v,|p,cx|{
@@ -376,7 +375,7 @@ fn table2812_json_has_four_views_and_no_header_toggle(cx: &mut TestAppContext) {
 #[gpui::test]
 fn table2812_find_debounces_and_notifies_no_header_or_side_panels(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let _cached = reader_side_panel::tests::CachedPanels::on();
+    let _cached = harness::CachedPanels::on();
     let (r, v, _temp) = fixture_with_files(
         cx,
         "guard.csv",
@@ -385,7 +384,7 @@ fn table2812_find_debounces_and_notifies_no_header_or_side_panels(cx: &mut TestA
     settle(v);
     let c = code(&r, v);
     let t = table(&c, v);
-    r.update_in(v, |r, w, cx| r.open_find(w, cx));
+    r.update(v, |r| r.open_find());
     settle(v);
     v.simulate_keystrokes("home");
     settle(v);
@@ -395,31 +394,17 @@ fn table2812_find_debounces_and_notifies_no_header_or_side_panels(cx: &mut TestA
             "Find is focused before measuring typing"
         )
     });
-    struct Watch {
-        _subscriptions: Vec<Subscription>,
-    }
     let counts = Rc::new(std::cell::Cell::new([0usize; 2]));
-    let panels = r.read_with(v, |r, _| r.side_panels.clone());
-    let _watch = v.update(|_, cx| {
-        cx.new(|cx: &mut Context<Watch>| Watch {
-            _subscriptions: panels
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let counts = counts.clone();
-                    cx.observe(&p.unwrap(), move |_, _, _| {
-                        let mut n = counts.get();
-                        n[i] += 1;
-                        counts.set(n);
-                    })
-                })
-                .collect(),
-        })
+    let _watch = r.observe_side_panels(v, {
+        let counts = counts.clone();
+        move |i| {
+            let mut n = counts.get();
+            n[i] += 1;
+            counts.set(n);
+        }
     });
-    let cached = r.read_with(v, |r, _| {
-        r.viewer_header.borrow().as_ref().unwrap().entity_id()
-    });
-    let before = reader_viewer_chrome::header_renders(r.entity_id());
+    let cached = r.read_with(v, |r| r.viewer_header().unwrap());
+    let before = harness::header_renders(r.entity_id());
     let projections = t.read_with(v, |p, _| p.projections);
     for ch in "needle".chars() {
         v.simulate_input(&ch.to_string());
@@ -435,17 +420,12 @@ fn table2812_find_debounces_and_notifies_no_header_or_side_panels(cx: &mut TestA
         );
     });
     assert_eq!(
-        r.read_with(v, |r, _| r
-            .viewer_header
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .entity_id()),
+        r.read_with(v, |r| r.viewer_header().unwrap()),
         cached,
         "Find does not change HeaderKey"
     );
     assert_eq!(
-        reader_viewer_chrome::header_renders(r.entity_id()),
+        harness::header_renders(r.entity_id()),
         before,
         "Find typing renders zero header slots"
     );
@@ -556,7 +536,7 @@ fn table2812_csv_tsv_memory_is_separate_from_json_array(cx: &mut TestAppContext)
     c.update_in(v, |p, w, cx| p.set_view(View::Raw, w, cx));
     settle(v);
     for name in ["two.csv", "one.tsv", "array.json"] {
-        r.update_in(v, |r, w, cx| r.preview_file(name, w, cx));
+        r.update(v, |r| r.preview_file(name));
         settle(v);
         let c = code(&r, v);
         c.read_with(v, |p, cx| {
@@ -622,7 +602,7 @@ fn table2812_raw_cap_does_not_eagerly_read_a_large_csv(cx: &mut TestAppContext) 
         .unwrap()
         .set_len(reader_code_file::MAX_BYTES + 1)
         .unwrap();
-    r.update_in(v, |r, w, cx| r.preview_file("large.csv", w, cx));
+    r.update(v, |r| r.preview_file("large.csv"));
     settle(v);
     let c = code(&r, v);
     c.read_with(v, |p, _| {
@@ -660,7 +640,7 @@ fn table2812_remembered_raw_yields_to_table_when_raw_is_over_its_budget(cx: &mut
         &temp.path().join("vault/large.csv"),
         reader_code_file::MAX_BYTES + 1,
     );
-    r.update_in(v, |r, w, cx| r.preview_file("large.csv", w, cx));
+    r.update(v, |r| r.preview_file("large.csv"));
     settle(v);
     let c = code(&r, v);
     c.read_with(v, |p, _| {
@@ -700,15 +680,11 @@ fn table2812_five_mib_csv_still_opens_the_source_editor(cx: &mut TestAppContext)
         measured_bounds(v, "code-readonly").is_none(),
         "no size lock by the name"
     );
-    r.update_in(v, |r, w, cx| r.toggle_source(w, cx));
+    r.update(v, |r| r.toggle_source());
     settle(v);
-    r.read_with(v, |r, cx| {
-        let editing = r
-            .pane
-            .editing
-            .as_ref()
-            .expect("Edit opens the source editor");
-        assert_eq!(editing.test_input().read(cx).value().len(), source.len());
+    r.read_with(v, |r| {
+        let editing = r.editing_input().expect("Edit opens the source editor");
+        assert_eq!(editing.read(r.cx()).value().len(), source.len());
     });
 }
 
@@ -728,7 +704,7 @@ fn table2812_read_only_lock_stays_by_the_name_in_table(cx: &mut TestAppContext) 
         assert!(!p.editable(), "positive: a read-only reason applies");
     });
     // As after a real failed Edit admission, the Reader redraws its header.
-    r.update(v, |_, cx| cx.notify());
+    r.update(v, |r| r.notify());
     v.run_until_parked();
     assert!(
         measured_bounds(v, "code-readonly").is_some(),
@@ -774,7 +750,7 @@ fn table2812_find_scan_stops_when_table_is_hidden_or_closed(cx: &mut TestAppCont
     });
     drop(t);
     drop(c);
-    r.update_in(v, |r, w, cx| r.preview_file("next.csv", w, cx));
+    r.update(v, |r| r.preview_file("next.csv"));
     settle(v);
     assert!(
         flag.load(std::sync::atomic::Ordering::Relaxed),
@@ -880,14 +856,14 @@ fn table2812_edit_stops_table_find_and_read_runs_it_once(cx: &mut TestAppContext
             p.refilter(cx);
             (p.projection_cancel.clone(), before)
         });
-        r.update_in(v, |r, w, cx| r.toggle_source(w, cx));
+        r.update(v, |r| r.toggle_source());
         assert!(
             flag.load(std::sync::atomic::Ordering::Relaxed),
             "{name}: Edit stops the table scan"
         );
         settle(v);
         assert!(
-            r.read_with(v, |r, _| r.pane.editing.is_some()),
+            r.read_with(v, |r| r.editing_input().is_some()),
             "{name}: editing"
         );
         t.read_with(v, |p, _| {
@@ -897,7 +873,7 @@ fn table2812_edit_stops_table_find_and_read_runs_it_once(cx: &mut TestAppContext
                 "{name}: no scan behind the editor"
             )
         });
-        r.update_in(v, |r, w, cx| r.toggle_source(w, cx));
+        r.update(v, |r| r.toggle_source());
         settle(v);
         let shown = table(&code(&r, v), v);
         shown.read_with(v, |p, _| {

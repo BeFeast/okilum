@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 163776,
+      "max_lines": 161592,
       "measured": {
-        "lines": 162776,
-        "commit": "Move reader_reminder, reader_pane, and reader_title_nav tests into integration harnesses (Fixes #3980, Refs #3241)",
+        "lines": 160592,
+        "commit": "Move reader_delimited toolbar, reader_find_field, Snooze and Project workspace tests into integration harnesses (Fixes #3983, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 165388,
-        "reason": "The 14 tests of src/reader_reminder/selected_tests.rs (999 lines), the 23 of src/reader_pane/tests.rs (953 lines), and the 15 of src/reader_title_nav/tests.rs (854 lines) run from tests/reader_reminder.rs, tests/reader_pane.rs, and tests/reader_title_nav.rs against the reader-test-support library through reader_reminder::fixture, reader_pane::fixture, and reader_title_nav::fixture. On 12a6546d9 okilum-shell had 164,388 lines; this commit has 162,776 (-1,612), leaving 1,000 lines of headroom."
+        "lowered_from": 163776,
+        "reason": "The 17 tests of src/reader_delimited/toolbar_tests.rs (953 lines), the 8 of src/reader_find_field/tests.rs (597 lines), the 5 of src/reader_tasks_snooze_tests.rs (587 lines), and the 4 of src/reader_project_navigation/workspace_tests.rs (510 lines) run from tests/reader_delimited.rs, tests/reader_find_field.rs, tests/reader_tasks.rs, and tests/reader_project_navigation.rs against the reader-test-support library through reader_viewer_chrome::fixture, reader_tasks::fixture, and reader_project_navigation::fixture. On 38cb76a8c okilum-shell had 162,776 lines; this commit has 160,592 (-2,184), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

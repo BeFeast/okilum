@@ -236,6 +236,9 @@ macro_rules! read_accessors {
             pub fn pdf(&self) -> Option<Entity<reader_pdf::PdfViewer>> {
                 self.reader.pane.file_preview.as_ref()?.pdf.clone()
             }
+            pub fn archive(&self) -> Option<Entity<reader_archive::ArchivePreview>> {
+                self.reader.pane.file_preview.as_ref()?.archive.clone()
+            }
             /// The Source editor, when one is open.
             pub fn editing_input(&self) -> Option<Entity<EditorState>> {
                 Some(self.reader.pane.editing.as_ref()?.input().clone())

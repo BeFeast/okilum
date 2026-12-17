@@ -1,12 +1,13 @@
 //! Viewer chrome GPUI Reader tests (header slots, overflow, Copy, Open with,
 //! Find and PDF zoom), moved from `okilum-shell/src/reader_viewer_chrome/tests.rs`
 //! with unchanged names and assertions (#3976, epic #3241).
+use crate::file_viewer::{fixture, fixture_with_files, measured_bounds};
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::menu::PopupMenuItem;
 use gpui_component::WindowExt as _;
 use okilum_core::Vault;
-use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};
+use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader};
 use okilum_shell_kit::actions::{CopyFileContent, PdfZoomIn};
 use okilum_shell_kit::reader_actions::OpenFileDefault;
 use okilum_shell_kit::{reader_layout, reader_ui_state};
@@ -17,96 +18,6 @@ use okilum_shell_viewers::reader_files;
 use okilum_shell_viewers::reader_viewer_chrome::{Disposition, ViewerAction};
 use std::rc::Rc;
 use std::time::Duration;
-
-pub(crate) fn fixture<'a>(
-    cx: &'a mut TestAppContext,
-    name: &str,
-) -> (FileReader, &'a mut VisualTestContext, tempfile::TempDir) {
-    fixture_with_files(cx, name, &[])
-}
-
-pub(crate) fn fixture_with_files<'a>(
-    cx: &'a mut TestAppContext,
-    name: &str,
-    files: &[(&str, &str)],
-) -> (FileReader, &'a mut VisualTestContext, tempfile::TempDir) {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("vault");
-    std::fs::create_dir_all(root.join("Folder/A long parent folder name")).unwrap();
-    for (name, value) in [
-        ("data.json", "{\"a\":1,\"a\":2e2}\r\n"),
-        ("data.csv", "name,value\r\none,1\r\n"),
-        ("source.rs", "fn main() {}\n"),
-        ("text.txt", "hello שלום\r\n"),
-        ("Folder/text.txt", "nested text\n"),
-        ("Folder/A long parent folder name/file.txt", "nested text\n"),
-        ("gateway.log", "2026-11-10T12:00:00Z INFO ready\n"),
-        (
-            "columns.log",
-            "{\"ts\":\"2026-11-10T12:00:00Z\",\"level\":\"warn\",\"msg\":\"ready\",\"status\":502}\n",
-        ),
-        ("note.md", "# Note\n\nBody\n"),
-        ("view.okilog", r#"{"version":1,"name":"Header geometry","vault_root":true,"glob":"columns.log"}"#),
-        (
-            "Folder/A very long attachment name that must keep a usable title.txt",
-            "text\n",
-        ),
-        ("scene.canvas", "{\"nodes\":[],\"edges\":[]}"),
-        (
-            "drawing.excalidraw",
-            r##"{"type":"excalidraw","version":2,"elements":[{"id":"tall","type":"rectangle","x":0,"y":0,"width":600,"height":4000,"strokeColor":"#000000","backgroundColor":"#0969e8","fillStyle":"solid","seed":42,"roughness":0}],"appState":{},"files":{}}"##,
-        ),
-    ] {
-        std::fs::write(root.join(name), value).unwrap();
-    }
-    for (name, text) in files {
-        std::fs::write(root.join(name), text).unwrap();
-    }
-    std::fs::write(root.join("image.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"4000\"><rect width=\"600\" height=\"4000\" fill=\"blue\"/></svg>").unwrap();
-    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
-        .save(root.join("image.png"))
-        .unwrap();
-    // The production PDF fixture is already covered by the PDF tests and the
-    // native Reader fixture; a minimal page is enough for header action tests.
-    std::fs::write(
-        root.join("document.pdf"),
-        okilum_shell_platform::pdf_engine::fixture::pdf(&[(200., 4000., [1., 1., 1.])]),
-    )
-    .unwrap();
-    cx.update(|cx| {
-        harness::test_init(cx);
-        harness::install_ui_state(&temp.path().join("state"), cx);
-    });
-    let (reader, visual) = harness::open(
-        cx,
-        Launch {
-            vault: Some(root),
-            note: Some(name.into()),
-            index_dir: Some(temp.path().join("index")),
-            session_directory: Some(temp.path().join("session")),
-            panel_settings_override: Some(temp.path().join("panels.json")),
-            ..Launch::default()
-        },
-    );
-    visual.simulate_resize(size(px(1100.), px(800.)));
-    visual.run_until_parked();
-    reader.read_with(visual, |r| assert_eq!(r.selected_file(), name));
-    (reader, visual, temp)
-}
-
-pub(crate) fn measured_bounds(
-    visual: &mut VisualTestContext,
-    selector: &'static str,
-) -> Option<Bounds<Pixels>> {
-    // GPUI replays cached paint/hitboxes but clears its test-only debug_bounds
-    // map without replaying it. Measure a real fresh frame; all visibility,
-    // size and click assertions remain unchanged.
-    visual.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-    visual.debug_bounds(selector)
-}
 
 fn clipboard(visual: &mut VisualTestContext) -> Option<String> {
     visual.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))

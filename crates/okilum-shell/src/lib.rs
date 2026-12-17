@@ -536,7 +536,7 @@ struct Opts {
     cache_lease: Option<Arc<reader_cache::Lease>>,
     /// Explicit search index override. Direct opens default to application cache.
     index_dir: Option<PathBuf>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     cache_base_override: Option<PathBuf>,
     use_html: bool,
     note: Option<String>,
@@ -1865,16 +1865,23 @@ pub use reader_har::fixture as reader_har_fixture;
 /// Fixture entry points of `tests/reader_pane.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_pane::fixture as reader_pane_fixture;
+/// Fixture entry points of `tests/reader_project_navigation.rs` (#3983, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_project_navigation::fixture as reader_project_navigation_fixture;
 /// Fixture entry points of `tests/reader_reminder.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_reminder::fixture as reader_reminder_fixture;
 /// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_tasks.rs` (#3983, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub use reader_tasks::fixture as reader_tasks_fixture;
 /// Fixture entry points of `tests/reader_title_nav.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_title_nav::fixture as reader_title_nav_fixture;
-/// Fixture entry points of `tests/reader_viewer_chrome.rs` and
-/// `tests/reader_file_outline.rs` (#3976, epic #3241).
+/// Fixture entry points of `tests/reader_viewer_chrome.rs`,
+/// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs` and
+/// `tests/reader_find_field.rs` (#3983, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;

@@ -8,6 +8,9 @@
 //! the shell test inventory.
 //!
 //! Run: `cargo test -p okilum-shell --features reader-test-support --test reader_viewer_chrome`.
+#[path = "support/file_viewer.rs"]
+mod file_viewer;
+
 mod reader_viewer_chrome {
     mod tests;
 }

@@ -1,12 +1,21 @@
-use super::editor::EditorTarget;
-use super::*;
+//! Find field GPUI Reader tests (header field, external editor target,
+//! archive and drawing headers), moved from
+//! `okilum-shell/src/reader_find_field/tests.rs` with unchanged names and
+//! assertions (#3983, epic #3241).
+use crate::file_viewer::{fixture, measured_bounds};
 use ::core::prelude::v1::test;
-use reader_viewer_chrome::tests::measured_bounds;
+use gpui::*;
+use gpui_component::h_flex;
+use gpui_component::input::InputState;
+use okilum_shell::reader_file_viewer_fixture as harness;
+use okilum_shell_viewers::reader_find_field::editor::EditorTarget;
+use okilum_shell_viewers::reader_find_field::{render, Presentation, Target};
+use std::time::Duration;
 
 #[gpui::test]
 fn canvas_state_badge_is_visible_next_to_the_title_at_both_widths(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_reader, visual, _temp) = reader_viewer_chrome::tests::fixture(cx, "scene.canvas");
+    let (_reader, visual, _temp) = fixture(cx, "scene.canvas");
     for width in [1440., 700.] {
         visual.simulate_resize(size(px(width), px(800.)));
         visual.run_until_parked();
@@ -53,7 +62,7 @@ fn header_field_renders_200_128_and_icon_but_large_files_keep_a_field(cx: &mut T
             ))
         }
     }
-    cx.update(crate::test_init);
+    cx.update(harness::test_init);
     let (field, visual) = cx.add_window_view(|window, cx| Field {
         target: Target {
             input: cx.new(|cx| InputState::new(window, cx).placeholder("Find in entries")),
@@ -124,16 +133,12 @@ fn header_field_renders_200_128_and_icon_but_large_files_keep_a_field(cx: &mut T
 fn external_editor_target_counts_steps_unfolds_and_clears_without_source_edits(
     cx: &mut TestAppContext,
 ) {
-    let (reader, visual, _temp) = reader_viewer_chrome::tests::fixture(cx, "source.rs");
-    reader.update_in(visual, |reader, window, cx| {
-        reader.toggle_source(window, cx)
-    });
+    let (reader, visual, _temp) = fixture(cx, "source.rs");
+    reader.update(visual, |reader| reader.toggle_source());
     visual.run_until_parked();
     visual.executor().advance_clock(Duration::from_millis(70));
     visual.run_until_parked();
-    let input = reader.read_with(visual, |reader, _| {
-        reader.pane.editing.as_ref().unwrap().input().clone()
-    });
+    let input = reader.read_with(visual, |reader| reader.editing_input().unwrap());
     input.update_in(visual, |input, window, cx| {
         input.set_value(
             "fn first() {\n    target();\n    target();\n}\nfn second() {\n    TARGET();\n}\n",
@@ -247,16 +252,14 @@ fn external_editor_target_counts_steps_unfolds_and_clears_without_source_edits(
 fn archive_header_find_expands_left_without_moving_other_controls_or_content(
     cx: &mut TestAppContext,
 ) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "note.md");
+    let (reader, visual, temp) = fixture(cx, "note.md");
     let path = temp.path().join("vault/archive.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
     zip.start_file("package.json", zip::write::SimpleFileOptions::default())
         .unwrap();
     std::io::Write::write_all(&mut zip, b"{\"name\":\"test\"}").unwrap();
     zip.finish().unwrap();
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("archive.zip", window, cx)
-    });
+    reader.update(visual, |reader| reader.preview_file("archive.zip"));
     visual.run_until_parked();
     let ids = [
         "viewer-copy",
@@ -286,7 +289,7 @@ fn archive_header_find_expands_left_without_moving_other_controls_or_content(
         let bounds = measured_bounds(visual, id).expect("required ZIP Find control");
         assert!(bounds.size.width >= px(28.) && bounds.size.height >= px(28.));
     }
-    let target = reader.read_with(visual, |reader, cx| reader.viewer_chrome(cx).find.unwrap());
+    let target = reader.read_with(visual, |reader| reader.viewer_chrome().find.unwrap());
     visual.update(|window, cx| assert!(target.input.read(cx).focus_handle(cx).is_focused(window)));
     visual.update(|window, cx| target.set_query("package", window, cx));
     visual.run_until_parked();
@@ -298,7 +301,7 @@ fn archive_header_find_expands_left_without_moving_other_controls_or_content(
             .read_with(visual, |input, _| input.value().to_string()),
         "package"
     );
-    reader.update_in(visual, |reader, window, cx| reader.open_find(window, cx));
+    reader.update(visual, |reader| reader.open_find());
     visual.run_until_parked();
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
@@ -310,18 +313,16 @@ fn archive_header_find_expands_left_without_moving_other_controls_or_content(
 
 #[gpui::test]
 fn archive_extract_enablement_and_entry_focus_follow_the_hosted_pane(cx: &mut TestAppContext) {
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "note.md");
+    let (reader, visual, temp) = fixture(cx, "note.md");
     let mut zip =
         zip::ZipWriter::new(std::fs::File::create(temp.path().join("vault/archive.zip")).unwrap());
     zip.start_file("package.json", zip::write::SimpleFileOptions::default())
         .unwrap();
     std::io::Write::write_all(&mut zip, b"{\"name\":\"test\"}").unwrap();
     zip.finish().unwrap();
-    reader.update_in(visual, |reader, window, cx| {
-        reader.preview_file("archive.zip", window, cx)
-    });
+    reader.update(visual, |reader| reader.preview_file("archive.zip"));
     visual.run_until_parked();
-    let actions = reader.read_with(visual, |reader, cx| reader.viewer_chrome(cx).actions);
+    let actions = reader.read_with(visual, |reader| reader.viewer_chrome().actions);
     assert!(
         !actions
             .iter()
@@ -337,7 +338,7 @@ fn archive_extract_enablement_and_entry_focus_follow_the_hosted_pane(cx: &mut Te
     let mark = measured_bounds(visual, "archive-mark-0").unwrap();
     visual.simulate_click(mark.center(), Modifiers::default());
     visual.run_until_parked();
-    let actions = reader.read_with(visual, |reader, cx| reader.viewer_chrome(cx).actions);
+    let actions = reader.read_with(visual, |reader| reader.viewer_chrome().actions);
     let selected = actions
         .iter()
         .find(|a| a.id == "archive-extract-selected")
@@ -355,22 +356,16 @@ fn archive_extract_enablement_and_entry_focus_follow_the_hosted_pane(cx: &mut Te
         "ctrl-f"
     });
     visual.run_until_parked();
-    let target = reader.read_with(visual, |reader, cx| reader.viewer_chrome(cx).find.unwrap());
+    let target = reader.read_with(visual, |reader| reader.viewer_chrome().find.unwrap());
     visual.update(|window, cx| {
         assert!(
             !target.input.read(cx).focus_handle(cx).is_focused(window),
             "entry Find must not focus the archive filter"
         )
     });
-    let archive = reader.read_with(visual, |reader, _| {
-        reader
-            .pane
-            .file_preview
-            .as_ref()
-            .unwrap()
-            .archive
-            .clone()
-            .unwrap()
+    let archive = reader.read_with(visual, |reader| {
+        assert!(reader.preview_path().is_some());
+        reader.archive().unwrap()
     });
     let search_before = archive
         .read_with(visual, |archive, cx| archive.code_entry_search_snapshot(cx))
@@ -414,7 +409,7 @@ fn archive_extract_enablement_and_entry_focus_follow_the_hosted_pane(cx: &mut Te
 #[gpui::test]
 fn standalone_image_copy_menu_copies_png_pixels_without_changing_the_file(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "image.png");
+    let (_reader, visual, temp) = fixture(cx, "image.png");
     let path = temp.path().join("vault/image.png");
     let before = std::fs::read(&path).unwrap();
     visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
@@ -444,14 +439,14 @@ fn standalone_image_copy_menu_copies_png_pixels_without_changing_the_file(cx: &m
 fn file_drawing_actions_use_the_loaded_drawing_without_an_inline_toolbar(cx: &mut TestAppContext) {
     use gpui_component::WindowExt as _;
     cx.executor().allow_parking();
-    let (reader, visual, temp) = reader_viewer_chrome::tests::fixture(cx, "drawing.excalidraw");
+    let (reader, visual, temp) = fixture(cx, "drawing.excalidraw");
     let before = std::fs::read(temp.path().join("vault/drawing.excalidraw")).unwrap();
     let started = std::time::Instant::now();
     loop {
         visual.run_until_parked();
-        if reader.read_with(visual, |reader, cx| {
+        if reader.read_with(visual, |reader| {
             reader
-                .viewer_chrome(cx)
+                .viewer_chrome()
                 .actions
                 .iter()
                 .any(|action| action.id == "drawing-expand")
@@ -488,7 +483,7 @@ fn file_drawing_actions_use_the_loaded_drawing_without_an_inline_toolbar(cx: &mu
             Some("Drawing loaded successfully")
         )
     });
-    let chrome = reader.read_with(visual, |reader, cx| reader.viewer_chrome(cx));
+    let chrome = reader.read_with(visual, |reader| reader.viewer_chrome());
     let scene = chrome
         .copy_actions
         .iter()
@@ -562,13 +557,13 @@ fn file_drawing_actions_use_the_loaded_drawing_without_an_inline_toolbar(cx: &mu
 fn drawing_details_remains_actionable_from_overflow(cx: &mut TestAppContext) {
     use gpui_component::{menu::PopupMenuItem, WindowExt as _};
     cx.executor().allow_parking();
-    let (reader, visual, _temp) = reader_viewer_chrome::tests::fixture(cx, "drawing.excalidraw");
+    let (reader, visual, _temp) = fixture(cx, "drawing.excalidraw");
     let started = std::time::Instant::now();
     let info = loop {
         visual.run_until_parked();
-        let info = reader.read_with(visual, |reader, cx| {
+        let info = reader.read_with(visual, |reader| {
             reader
-                .viewer_chrome(cx)
+                .viewer_chrome()
                 .actions
                 .into_iter()
                 .find(|a| a.id == "drawing-diagnostic-details")

@@ -127,6 +127,11 @@ cargo_args=("${base_cargo_args[@]}")
 # #2520: the shell gateway must execute on macOS without a WKWebView;
 # include existing navigation, read-only summaries, session and Board regressions.
 run_tests okilum-shell --lib reader_project_navigation::
+# Project workspace Reader tests run from the reader-test-support target (#3983).
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_project_navigation reader_project_navigation::
+cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-t3 --lib session::
 run_tests okilum-t3 --lib board::
 

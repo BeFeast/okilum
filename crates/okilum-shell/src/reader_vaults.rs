@@ -262,7 +262,7 @@ fn open(reader: &WeakEntity<Reader>, root: &Path, cx: &mut App) {
     let opts = Opts {
         vault: Some(root.to_path_buf()),
         session_directory: state.session_directory.clone(),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         cache_base_override: state
             .session_directory
             .as_ref()

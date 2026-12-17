@@ -64,6 +64,11 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
+          # Project workspace Reader tests run from the reader-test-support target (#3983).
+          harness=(-p okilum-shell --features reader-test-support --test reader_project_navigation)
+          cargo test --locked "${harness[@]}" reader_project_navigation:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
+          cargo test --locked "${harness[@]}" reader_project_navigation:: -- --nocapture --test-threads=1
       - uses: actions/upload-artifact@v4
         if: always()
         with:

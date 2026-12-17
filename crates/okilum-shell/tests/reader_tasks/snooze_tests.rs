@@ -1,20 +1,16 @@
 //! Focused offline acceptance for arbitrary Snooze. Product writes still use
 //! the real calendar event, indexed occurrence, FileEditor and receipt Undo.
-use super::*;
-use crate::reader_task_actions::test_hooks::{Harness, Hooks};
+//! Moved from `okilum-shell/src/reader_tasks_snooze_tests.rs` with unchanged
+//! names and assertions (#3983, epic #3241).
 use ::core::prelude::v1::test;
-use gpui::{Global, TestAppContext, VisualTestContext};
+use gpui::*;
 use gpui_component::calendar::CalendarState;
-
-#[derive(Default)]
-struct Calendars(Vec<WeakEntity<CalendarState>>);
-impl Global for Calendars {}
-pub(super) fn record_calendar(cx: &mut App, calendar: &Entity<CalendarState>) {
-    if cx.try_global::<Calendars>().is_none() {
-        cx.set_global(Calendars::default());
-    }
-    cx.global_mut::<Calendars>().0.push(calendar.downgrade());
-}
+use okilum_shell::reader_tasks_fixture::{
+    self as harness, today, Calendars, Harness, Hooks, Task, TasksReader, TasksRef,
+};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 const DASHBOARD: &str = "---\nview: tasks\n---\n## Focus\n```tasks\nnot done\nsort by path\n```\n";
 fn due() -> time::Date {
     today() + time::Duration::days(40)
@@ -37,38 +33,19 @@ fn changed() -> String {
 fn mount<'a>(
     cx: &'a mut TestAppContext,
     temp: &tempfile::TempDir,
-) -> (Entity<Reader>, &'a mut VisualTestContext) {
+) -> (TasksReader, &'a mut VisualTestContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        harness::test_init(cx);
         cx.set_global(Harness::default());
     });
     let root = temp.path().join("vault");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("Dashboard.md"), DASHBOARD).unwrap();
     std::fs::write(root.join("Work.md"), source()).unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("Dashboard.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = TasksReader::open(cx, &root, "Dashboard.md", temp.path());
     visual.simulate_resize(size(px(1400.), px(960.)));
-    (reader.unwrap(), visual)
+    (reader, visual)
 }
 fn completed(cx: &App, root: &Path, count: usize) -> bool {
     cx.global::<Harness>()
@@ -76,7 +53,7 @@ fn completed(cx: &App, root: &Path, count: usize) -> bool {
         .get(root)
         .is_some_and(|results| results.len() >= count)
 }
-fn open_snooze(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Entity<CalendarState> {
+fn open_snooze(reader: &TasksReader, visual: &mut VisualTestContext) -> Entity<CalendarState> {
     visual.run_until_parked();
     let button = visual
         .debug_bounds("task-date-5-1")
@@ -99,7 +76,7 @@ fn open_snooze(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Entit
             .unwrap()
     });
     reader.read_with(visual, |reader, _| {
-        assert_eq!(reader.pane.current_rel, "Dashboard.md")
+        assert_eq!(reader.current_rel(), "Dashboard.md")
     });
     calendar
 }
@@ -117,10 +94,9 @@ fn choose(calendar: &Entity<CalendarState>, date: time::Date, visual: &mut Visua
         "selecting a day dismisses the complete date dropdown before further actions"
     );
 }
-fn result_task(reader: &Reader) -> Option<Task> {
+fn result_task(reader: &TasksRef) -> Option<Task> {
     reader
-        .tasks_index
-        .as_ref()?
+        .tasks_index()?
         .note_tasks("Work.md")
         .into_iter()
         .find(|task| task.scheduled == Some(snoozed()))
@@ -174,22 +150,19 @@ async fn snooze_calendar_exact_occurrence_preserves_due_and_undo_then_reopen_fil
     let temp = tempfile::tempdir().unwrap();
     let (reader, visual) = mount(cx, &temp);
     let root = temp.path().join("vault");
-    visual
-        .condition(&reader, |reader, _| {
+    reader
+        .condition(visual, |reader, _| {
             reader
-                .tasks_index
-                .as_ref()
+                .tasks_index()
                 .is_some_and(|i| i.note_tasks("Work.md").len() == 2)
-                && reader.pane.current_rel == "Dashboard.md"
+                && reader.current_rel() == "Dashboard.md"
         })
         .await;
-    reader.update_in(visual, |reader, _, _| {
-        reader.watcher.take();
-    });
+    reader.drop_watcher(visual);
     let calendar = open_snooze(&reader, visual);
     choose(&calendar, snoozed(), visual);
-    visual
-        .condition(&reader, |reader, cx| {
+    reader
+        .condition(visual, |reader, cx| {
             completed(cx, &root, 1) && result_task(reader).is_some()
         })
         .await;
@@ -201,11 +174,9 @@ async fn snooze_calendar_exact_occurrence_preserves_due_and_undo_then_reopen_fil
         let task = result_task(reader).unwrap();
         assert_eq!(task.line, 3);
         assert_eq!(task.due, Some(due()));
-        assert!(
-            reader.tasks_index.as_ref().unwrap().note_tasks("Work.md")[0]
-                .scheduled
-                .is_none()
-        );
+        assert!(reader.tasks_index().unwrap().note_tasks("Work.md")[0]
+            .scheduled
+            .is_none());
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("task-scheduled-5-1").is_some());
@@ -217,9 +188,9 @@ async fn snooze_calendar_exact_occurrence_preserves_due_and_undo_then_reopen_fil
         "existing Upcoming remains due-based and keeps the scheduled badge"
     );
     click_undo(visual);
-    visual
-        .condition(&reader, |reader, _| {
-            reader.tasks_index.as_ref().is_some_and(|i| {
+    reader
+        .condition(visual, |reader, _| {
+            reader.tasks_index().is_some_and(|i| {
                 i.note_tasks("Work.md")
                     .iter()
                     .all(|task| task.scheduled.is_none())
@@ -232,21 +203,17 @@ async fn snooze_calendar_exact_occurrence_preserves_due_and_undo_then_reopen_fil
     );
     let calendar = open_snooze(&reader, visual);
     choose(&calendar, snoozed(), visual);
-    visual
-        .condition(&reader, |reader, cx| {
+    reader
+        .condition(visual, |reader, cx| {
             completed(cx, &root, 2) && result_task(reader).is_some()
         })
         .await;
-    reader.update_in(visual, |reader, window, cx| {
-        reader.open_note("Work.md", None, window, cx)
-    });
+    reader.update(visual, |reader| reader.open_note("Work.md"));
     visual.run_until_parked();
-    reader.update_in(visual, |reader, window, cx| {
-        reader.open_note("Dashboard.md", None, window, cx)
-    });
-    visual
-        .condition(&reader, |reader, _| {
-            reader.pane.current_rel == "Dashboard.md" && result_task(reader).is_some()
+    reader.update(visual, |reader| reader.open_note("Dashboard.md"));
+    reader
+        .condition(visual, |reader, _| {
+            reader.current_rel() == "Dashboard.md" && result_task(reader).is_some()
         })
         .await;
     visual.run_until_parked();
@@ -271,32 +238,26 @@ async fn snooze_calendar_stale_menu_navigation_root_and_index_refuse_without_ret
         let temp = tempfile::tempdir().unwrap();
         let (reader, visual) = mount(cx, &temp);
         let root = temp.path().join("vault");
-        visual
-            .condition(&reader, |reader, _| {
+        reader
+            .condition(visual, |reader, _| {
                 reader
-                    .tasks_index
-                    .as_ref()
+                    .tasks_index()
                     .is_some_and(|index| index.note_tasks("Work.md").len() == 2)
-                    && reader.pane.current_rel == "Dashboard.md"
+                    && reader.current_rel() == "Dashboard.md"
             })
             .await;
-        reader.update_in(visual, |reader, _, _| {
-            reader.watcher.take();
-        });
+        reader.drop_watcher(visual);
         let calendar = open_snooze(&reader, visual);
-        let old = reader.read_with(visual, |reader, _| {
-            (
-                reader.vault_root.clone(),
-                reader.tasks_index.clone().unwrap(),
-            )
+        let old = reader.update(visual, |reader| {
+            (reader.vault_root(), reader.tasks_index().unwrap())
         });
-        reader.update_in(visual, |reader, _, cx| {
+        reader.update(visual, |reader| {
             match scope {
-                "navigation" => reader.pane.navigation.generation += 1,
-                "root" => reader.vault_root = temp.path().join("other-vault"),
-                _ => reader.tasks_index = Some(Arc::new((*old.1).clone())),
+                "navigation" => reader.bump_navigation(),
+                "root" => reader.set_vault_root(temp.path().join("other-vault")),
+                _ => reader.set_tasks_index(Some(Arc::new((*old.1).clone()))),
             }
-            cx.notify();
+            reader.notify();
         });
         choose(&calendar, snoozed(), visual);
         visual.run_until_parked();
@@ -305,18 +266,18 @@ async fn snooze_calendar_stale_menu_navigation_root_and_index_refuse_without_ret
             source()
         );
         assert!(visual.debug_bounds("reader-error-toast").is_some());
-        reader.update_in(visual, |reader, _, cx| {
-            reader.vault_root = old.0;
-            reader.tasks_index = Some(old.1);
-            reader.pane.navigation.generation += 1;
-            cx.notify();
+        reader.update(visual, |reader| {
+            reader.set_vault_root(old.0);
+            reader.set_tasks_index(Some(old.1));
+            reader.bump_navigation();
+            reader.notify();
         });
         visual.simulate_keystrokes("escape escape");
         visual.run_until_parked();
         let fresh = open_snooze(&reader, visual);
         choose(&fresh, snoozed(), visual);
-        visual
-            .condition(&reader, |reader, cx| {
+        reader
+            .condition(visual, |reader, cx| {
                 completed(cx, &root, 1) && result_task(reader).is_some()
             })
             .await;
@@ -335,18 +296,15 @@ async fn snooze_calendar_storage_failure_keeps_canonical_source_and_fresh_retry(
     let temp = tempfile::tempdir().unwrap();
     let (reader, visual) = mount(cx, &temp);
     let root = temp.path().join("vault");
-    visual
-        .condition(&reader, |reader, _| {
+    reader
+        .condition(visual, |reader, _| {
             reader
-                .tasks_index
-                .as_ref()
+                .tasks_index()
                 .is_some_and(|index| index.note_tasks("Work.md").len() == 2)
-                && reader.pane.current_rel == "Dashboard.md"
+                && reader.current_rel() == "Dashboard.md"
         })
         .await;
-    reader.update_in(visual, |reader, _, _| {
-        reader.watcher.take();
-    });
+    reader.drop_watcher(visual);
     // Fail ONLY FileEditor's recovery directory. Keeping the Reader's state
     // directory intact avoids unrelated sidebar persistence errors.
     let poison = temp.path().join("state/editor-drafts");
@@ -358,8 +316,8 @@ async fn snooze_calendar_storage_failure_keeps_canonical_source_and_fresh_retry(
     std::fs::write(&poison, b"blocked recovery storage").unwrap();
     let calendar = open_snooze(&reader, visual);
     choose(&calendar, snoozed(), visual);
-    visual
-        .condition(&reader, |_, cx| completed(cx, &root, 1))
+    reader
+        .condition(visual, |_, cx| completed(cx, &root, 1))
         .await;
     visual.run_until_parked();
     assert!(visual.debug_bounds("reader-error-toast").is_some());
@@ -371,8 +329,8 @@ async fn snooze_calendar_storage_failure_keeps_canonical_source_and_fresh_retry(
     std::fs::remove_file(&poison).unwrap();
     let fresh = open_snooze(&reader, visual);
     choose(&fresh, snoozed(), visual);
-    visual
-        .condition(&reader, |reader, cx| {
+    reader
+        .condition(visual, |reader, cx| {
             completed(cx, &root, 2) && result_task(reader).is_some()
         })
         .await;
@@ -388,18 +346,15 @@ async fn snooze_calendar_held_worker_and_completion_reject_rebound_reader(cx: &m
         let temp = tempfile::tempdir().unwrap();
         let (reader, visual) = mount(cx, &temp);
         let root = temp.path().join("vault");
-        visual
-            .condition(&reader, |reader, _| {
+        reader
+            .condition(visual, |reader, _| {
                 reader
-                    .tasks_index
-                    .as_ref()
+                    .tasks_index()
                     .is_some_and(|index| index.note_tasks("Work.md").len() == 2)
-                    && reader.pane.current_rel == "Dashboard.md"
+                    && reader.current_rel() == "Dashboard.md"
             })
             .await;
-        reader.update_in(visual, |reader, _, _| {
-            reader.watcher.take();
-        });
+        reader.drop_watcher(visual);
         let (release, held) = async_channel::bounded(1);
         let (entered, actual_boundary) = async_channel::bounded(1);
         visual.update(|_, cx| {
@@ -432,21 +387,20 @@ async fn snooze_calendar_held_worker_and_completion_reject_rebound_reader(cx: &m
                 source()
             );
         }
-        reader.update_in(visual, |reader, _, cx| {
-            reader.vault_root = temp.path().join("replacement");
-            reader.pane.navigation.generation += 1;
-            reader.tasks_index = Some(Arc::default());
-            cx.notify();
+        reader.update(visual, |reader| {
+            reader.set_vault_root(temp.path().join("replacement"));
+            reader.bump_navigation();
+            reader.set_tasks_index(Some(Arc::default()));
+            reader.notify();
         });
         visual.run_until_parked();
         release.try_send(()).unwrap();
-        visual
-            .condition(&reader, |_, cx| completed(cx, &root, 1))
+        reader
+            .condition(visual, |_, cx| completed(cx, &root, 1))
             .await;
         reader.read_with(visual, |reader, cx| {
             assert!(reader
-                .tasks_index
-                .as_ref()
+                .tasks_index()
                 .unwrap()
                 .note_tasks("Work.md")
                 .is_empty());
@@ -465,25 +419,20 @@ async fn snooze_calendar_held_worker_and_completion_reject_rebound_reader(cx: &m
                 changed()
             }
         );
-        reader.update_in(visual, |reader, window, cx| {
-            reader.vault_root = root.clone();
-            reader.pane.navigation.generation += 1;
-            reader.start_incremental(
-                okilum_core::Changes {
-                    changed: ["Work.md".into()].into_iter().collect(),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
+        reader.update(visual, |reader| {
+            reader.set_vault_root(root.clone());
+            reader.bump_navigation();
+            reader.start_incremental(okilum_core::Changes {
+                changed: ["Work.md".into()].into_iter().collect(),
+                ..Default::default()
+            });
         });
-        visual
-            .condition(&reader, |reader, _| {
+        reader
+            .condition(visual, |reader, _| {
                 reader
-                    .tasks_index
-                    .as_ref()
+                    .tasks_index()
                     .is_some_and(|index| index.note_tasks("Work.md").len() == 2)
-                    && !reader.incremental_active
+                    && !reader.incremental_active()
             })
             .await;
         visual.simulate_keystrokes("escape escape");
@@ -491,12 +440,11 @@ async fn snooze_calendar_held_worker_and_completion_reject_rebound_reader(cx: &m
         let fresh = open_snooze(&reader, visual);
         let next = snoozed() + time::Duration::days(3);
         choose(&fresh, next, visual);
-        visual
-            .condition(&reader, |reader, cx| {
+        reader
+            .condition(visual, |reader, cx| {
                 completed(cx, &root, 2)
                     && reader
-                        .tasks_index
-                        .as_ref()
+                        .tasks_index()
                         .unwrap()
                         .note_tasks("Work.md")
                         .iter()
@@ -523,22 +471,19 @@ async fn snooze_calendar_undo_refuses_intervening_source_and_preserves_recovery(
         let temp = tempfile::tempdir().unwrap();
         let (reader, visual) = mount(cx, &temp);
         let root = temp.path().join("vault");
-        visual
-            .condition(&reader, |reader, _| {
+        reader
+            .condition(visual, |reader, _| {
                 reader
-                    .tasks_index
-                    .as_ref()
+                    .tasks_index()
                     .is_some_and(|index| index.note_tasks("Work.md").len() == 2)
-                    && reader.pane.current_rel == "Dashboard.md"
+                    && reader.current_rel() == "Dashboard.md"
             })
             .await;
-        reader.update_in(visual, |reader, _, _| {
-            reader.watcher.take();
-        });
+        reader.drop_watcher(visual);
         let calendar = open_snooze(&reader, visual);
         choose(&calendar, snoozed(), visual);
-        visual
-            .condition(&reader, |reader, cx| {
+        reader
+            .condition(visual, |reader, cx| {
                 completed(cx, &root, 1) && result_task(reader).is_some()
             })
             .await;
@@ -554,8 +499,8 @@ async fn snooze_calendar_undo_refuses_intervening_source_and_preserves_recovery(
             std::fs::write(root.join("Work.md"), &external).unwrap();
         }
         click_undo(visual);
-        visual
-            .condition(&reader, |_, cx| {
+        reader
+            .condition(visual, |_, cx| {
                 cx.global::<Harness>()
                     .undo_results
                     .get(&root)

@@ -3,7 +3,7 @@
 //! with Reader snapshots.
 use super::*;
 #[cfg(test)]
-use okilum_core::tasks::{Query, Task};
+use okilum_core::tasks::Query;
 use okilum_shell_text::reader_tasks::{following_tasks, preceding_heading};
 pub(super) use okilum_shell_text::reader_tasks::{from_snapshot, today};
 use okilum_shell_text::reader_tasks_ui::UnsupportedQuery;
@@ -144,7 +144,7 @@ impl RenderOnce for TaskCounts {
         okilum_shell_text::reader_tasks_ui::task_counts(
             index,
             &self.query,
-            cfg!(not(test)),
+            cfg!(not(any(test, feature = "reader-test-support"))),
             window,
             cx,
         )
@@ -190,7 +190,7 @@ impl RenderOnce for TasksList {
                 has_heading: self.has_heading,
                 query: self.query,
                 offset: self.offset,
-                watch_calendar: cfg!(not(test)),
+                watch_calendar: cfg!(not(any(test, feature = "reader-test-support"))),
                 on_open: std::rc::Rc::new(move |target, window, cx| {
                     let _ = open_reader.update(cx, |this, cx| {
                         if this.vault_root == open_root {
@@ -272,14 +272,14 @@ fn snooze_calendar(
     let (menu, _calendar) = okilum_shell_text::reader_tasks_ui::snooze_calendar(
         menu, initial, date_menu, on_select, window, cx,
     );
-    #[cfg(all(test, unix))]
-    snooze_tests::record_calendar(cx, &_calendar);
+    #[cfg(all(feature = "reader-test-support", not(test), unix))]
+    fixture::record_calendar(cx, &_calendar);
     menu
 }
 
-#[cfg(all(test, unix))]
-#[path = "reader_tasks_snooze_tests.rs"]
-mod snooze_tests;
+/// Entry points for the Snooze calendar integration harness (#3983, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub mod fixture;
 
 impl Reader {
     /// Let block landing finish, then reveal the exact matching text geometry.

@@ -9046,7 +9046,7 @@ impl Reader {
                     .loading
                     .as_ref()
                     .and_then(|load| load.opts.diagnostics.clone()),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 cache_base_override: self
                     .loading
                     .as_ref()

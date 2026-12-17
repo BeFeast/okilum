@@ -110,6 +110,28 @@ name = "reader_title_nav"
 path = "tests/reader_title_nav.rs"
 required-features = ["reader-test-support"]
 
+# Table toolbar, Find field, Snooze calendar and Project workspace Reader
+# tests (#3983, epic #3241).
+[[test]]
+name = "reader_delimited"
+path = "tests/reader_delimited.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_find_field"
+path = "tests/reader_find_field.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_tasks"
+path = "tests/reader_tasks.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_project_navigation"
+path = "tests/reader_project_navigation.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

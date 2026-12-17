@@ -1,5 +1,6 @@
-//! Reader-coupled workspace/tree glue and integration tests for
-//! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241).
+//! Reader-coupled workspace/tree glue for
+//! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241). Its
+//! Reader workspace tests run from `tests/reader_project_navigation.rs` (#3983).
 use super::*;
 use gpui_component::menu::PopupMenu;
 use okilum_shell_project::reader_project_navigation::{
@@ -20,8 +21,9 @@ use okilum_shell_project::reader_project_navigation::{
 #[cfg(test)]
 use okilum_t3::projects::icon::{Counterpart, ProjectIcon};
 
-#[cfg(test)]
-mod workspace_tests;
+/// Entry points for the Project workspace integration harness (#3983, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 /// Reader normalizes vault roots; macOS's /var alias must not change fixture identity.
 #[cfg(test)]
@@ -73,7 +75,7 @@ impl Host for Reader {
         let opts = Opts {
             vault: Some(root),
             session_directory: self.session_directory.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             cache_base_override: self
                 .session_directory
                 .as_ref()
