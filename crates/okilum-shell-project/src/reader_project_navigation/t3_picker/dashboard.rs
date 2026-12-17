@@ -114,6 +114,10 @@ pub(super) struct Dashboard {
     vault_load: Option<Task<()>>,
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
+    /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;
+    /// `None` until read, an error text when unreadable (#3991).
+    launch_queue: Option<Result<Vec<okilum_core::project_template::QueueStateItem>, String>>,
+    launch_queue_load: Option<Task<()>>,
     ai_news: ai_news::State,
     life_today: life_today::State,
     life_today_clock: Option<Task<()>>,
@@ -450,6 +454,28 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         dashboard.vault_blocks = Blocks::default();
         dashboard.rollup_load.take();
         dashboard.rollup = None;
+        dashboard.launch_queue_load.take();
+        dashboard.launch_queue = None;
+    }
+    if sources.as_ref().is_some_and(Sources::is_vault_root)
+        && (scope_changed
+            || changes.is_some_and(okilum_core::project_template::queue_state_changed))
+    {
+        let queue_root = root.clone();
+        dashboard.launch_queue_load = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    okilum_core::project_template::WorkQueue::in_vault(&queue_root)
+                        .state_items()
+                        .map_err(|error| format!("{error:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.navigation_mut().t3.dashboard.launch_queue = Some(outcome);
+                cx.notify();
+            });
+        }));
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
         && (scope_changed || changes.is_some_and(okilum_core::control_plane::rollup_changed))

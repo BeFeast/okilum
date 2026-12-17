@@ -914,6 +914,24 @@ pub const REQUEST_SCHEMA: &str = "launch-queue-request/v1";
 pub const STATE_SCHEMA: &str = "launch-queue-state/v1";
 /// The guard Launch requires on every request: only a button writes it.
 pub const TRIGGER: &str = "explicit_button";
+/// Vault-relative path of Launch's queue state.
+pub const STATE_PATH: &str = "state/dev/launch/ops/queue/state.json";
+
+/// Whether a vault change may have touched Launch's queue state.
+pub fn queue_state_changed(changes: &crate::Changes) -> bool {
+    changes.rescan
+        || changes
+            .changed
+            .iter()
+            .chain(&changes.removed)
+            .any(|path| path == STATE_PATH)
+        || changes.directories.iter().any(|path| {
+            path == STATE_PATH
+                || STATE_PATH
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1079,16 +1097,30 @@ impl WorkQueue {
         Ok(())
     }
 
+    /// Every item of Launch's `state.json`, of all projects, in key order;
+    /// empty when Launch has not written one. Read only.
+    pub fn state_items(&self) -> Result<Vec<QueueStateItem>> {
+        let items = match read_record::<QueueState>(&self.dir.join("state.json"))? {
+            Some(state) if state.schema == STATE_SCHEMA => state.items,
+            Some(state) => bail!("unsupported Launch queue schema {:?}", state.schema),
+            None => BTreeMap::new(),
+        };
+        Ok(items
+            .into_iter()
+            .map(|(key, mut item)| {
+                if item.operation_id.is_empty() {
+                    item.operation_id = key;
+                }
+                item
+            })
+            .collect())
+    }
+
     /// This project's queue: every local request (shown `queued` until
     /// Launch reports it) merged with `state.json`, deduplicated by
     /// `operation_id`.
     pub fn entries(&self, template: &Template) -> Result<Vec<QueueEntry>> {
-        let state = match read_record::<QueueState>(&self.dir.join("state.json")) {
-            Ok(Some(state)) if state.schema == STATE_SCHEMA => state.items,
-            Ok(Some(state)) => bail!("unsupported Launch queue schema {:?}", state.schema),
-            Ok(None) => BTreeMap::new(),
-            Err(error) => return Err(error),
-        };
+        let state = self.state_items()?;
         let mut entries: BTreeMap<String, QueueEntry> = BTreeMap::new();
         for request in read_records::<QueueRequest>(&self.requests())? {
             if request.project != template.slug || request.schema != REQUEST_SCHEMA {
@@ -1112,12 +1144,9 @@ impl WorkQueue {
                 },
             );
         }
-        for (key, mut item) in state {
+        for item in state {
             if item.project != template.slug {
                 continue;
-            }
-            if item.operation_id.is_empty() {
-                item.operation_id = key;
             }
             let entry = entries
                 .entry(item.operation_id.clone())

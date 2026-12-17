@@ -860,3 +860,44 @@ fn mapping_entry_reads_the_slug_only() {
     );
     assert_eq!(mapping_entry(vault.path(), "hedroom").unwrap(), None);
 }
+
+#[test]
+fn grove3991_state_items_read_every_project_and_fill_keys() {
+    let vault = launch_vault();
+    let queue = WorkQueue::in_vault(vault.path());
+    assert!(queue.state_items().unwrap().is_empty(), "no state.json yet");
+    fs::create_dir_all(vault.path().join(QUEUE_DIR)).unwrap();
+    let state = serde_json::json!({
+        "schema": "launch-queue-state/v1",
+        "items": {
+            "a": {"project": "ok-player", "status": "running", "thread_id": "t-a"},
+            "b": {"operation_id": "b", "project": "hedroom", "status": "completed_no_result", "next_step": "Pick a codec"}
+        }
+    });
+    fs::write(
+        vault.path().join(STATE_PATH),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let items = queue.state_items().unwrap();
+    let ids: Vec<_> = items
+        .iter()
+        .map(|i| (i.operation_id.as_str(), i.project.as_str()))
+        .collect();
+    assert_eq!(ids, vec![("a", "ok-player"), ("b", "hedroom")]);
+    assert_eq!(items[1].next_step.as_deref(), Some("Pick a codec"));
+
+    let mut changes = crate::Changes::default();
+    assert!(!queue_state_changed(&changes));
+    changes.directories.insert("stat".into());
+    assert!(!queue_state_changed(&changes), "a name prefix is no parent");
+    changes.directories.insert("state/dev/launch".into());
+    assert!(queue_state_changed(&changes));
+    let mut changes = crate::Changes::default();
+    changes.changed.insert(STATE_PATH.into());
+    assert!(queue_state_changed(&changes));
+    // The watcher reports the state file as a directory hint, like the rollup.
+    let mut changes = crate::Changes::default();
+    changes.directories.insert(STATE_PATH.into());
+    assert!(queue_state_changed(&changes));
+}

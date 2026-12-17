@@ -5,6 +5,15 @@
 # - «В работе» shows 1 short line per active commission and retains unclosed
 #   tasks (unsettled ended threads and open non-blocking fold items) even when
 #   no T3 session is running for them.
+# - «В работе» lines are human: overseer proof syntax (`pr-merged repo#77`,
+#   `thread-done okilum#3843-review`) stays in the topic, never in the line.
+# - Launch's queue (`launch-queue-state/v1`) feeds «В работе»: queued and
+#   finished-without-result items show (the latter with its next step, in
+#   place of its ended thread); a running item whose thread is live is not
+#   shown twice; a queue change re-reads the state.
+# - «Нужно от меня» buttons name their outcome («Принять решение», «Выбрать
+#   вариант»); the rig OCR is English-only, so the screenshot is inspected
+#   for them and unit tests pin the labels.
 note: '# Workspace entry'
 open: null
 appearance: light
@@ -33,11 +42,20 @@ generate:
   - path: state/dev/okilum/ops/items/2026-12.jsonl
     kind: text
     text: |
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AE","rev":1,"at":"2026-12-17T09:20:00Z","project":"okilum","topic":{"id":"okilum/t-channel","title":"Release Channel"},"kind":"decision","status":"open","blocking":false,"title":"Pick Release Channel","options":[{"key":"beta","label":"Beta"},{"key":"stable","label":"Stable"}],"reply":{"kind":"t3_thread","env":"local","thread_id":"t-channel"}}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AF","rev":1,"at":"2026-12-17T09:25:00Z","project":"okilum","topic":{"id":"okilum/t-review","title":"Manager Review"},"kind":"incident","status":"open","blocking":false,"title":"PROOF не выполнен к сроку: thread-done okilum#3843-review","reply":{"kind":"t3_thread","env":"local","thread_id":"t-review-gone"}}
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AC","rev":1,"at":"2026-12-17T09:10:00Z","project":"okilum","topic":{"id":"okilum/t-notice","title":"Assistant Notice"},"kind":"question","status":"open","blocking":false,"title":"Ответ Ассистенту: okilum/issue-166, решение Олега записано. NOTICE-TOKEN","reply":{"kind":"t3_thread","env":"local","thread_id":"t-notice"}}
   - path: state/dev/ceramics/ops/items/2026-12.jsonl
     kind: text
     text: |
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9AD","rev":1,"at":"2026-12-17T09:15:00Z","project":"ceramics","topic":{"id":"ceramics/t-kiln","title":"Kiln PR Check"},"kind":"incident","status":"open","blocking":false,"title":"PROOF не выполнен к сроку: pr-merged ceramics/repo#77","reply":{"kind":"t3_thread","env":"local","thread_id":"t-gone"}}
+  - path: state/dev/launch/ops/queue/state.json
+    kind: text
+    text: |
+      {"schema":"launch-queue-state/v1","updated_at":"2026-12-17T10:00:00Z","items":{
+        "q-dup":{"operation_id":"q-dup","project":"ceramics","action":"to_work","status":"running","thread_id":"live-worker","title":"QUEUE-DUP-TITLE"},
+        "q-none":{"operation_id":"q-none","project":"ceramics","action":"to_work","status":"completed_no_result","thread_id":"ended-task","title":"Codec Choice","next_step":"Pick the AV1 codec","result_present":false},
+        "q-wait":{"operation_id":"q-wait","project":"homelab","action":"to_work","status":"queued","title":"Backup Rotation"}}}
   - path: '@views/out/control-plane.json'
     kind: text
     text: |
@@ -52,15 +70,36 @@ t3_projects:
     - {id: live-worker, projectId: ceramics, title: Live Worker, status: running, updatedAt: '{now}'}
     - {id: ended-task, projectId: ceramics, title: Ended Task, status: completed, updatedAt: '{now}'}
 steps:
+  # The two cards sit side by side; each column is read on its own so OCR
+  # does not interleave their lines.
   - id: pult-action-first
     restart: session
-    text_order: [Restart T3 Service, Live Worker, Ended Task, Kiln PR Check]
+    region: [21, 205, 657, 280]
+    text_order: [Restart T3 Service, Pick Release Channel]
     text_absent: [NOTICE-TOKEN, DISMISSED-OLD-ITEM, t3-thread, HIDDEN-BODY-DETAIL]
+  - id: pult-in-work
+    region: [688, 205, 657, 280]
+    text_order: [Backup Rotation, Live Worker, Codec Choice, Pick the AV1 codec, Kiln PR Check,
+                 Manager Review]
+    text_absent: [QUEUE-DUP-TITLE, Ended Task, pr-merge, thread-done, repo#77, '3843', PROOF]
   - id: resolve-last-actionable
     vault_replace:
       path: state/dev/homelab/ops/items/2026-12.jsonl
       before: '"status":"open","blocking":true,"title":"Restart T3 Service"'
       after: '"status":"resolved","blocking":true,"title":"Restart T3 Service"'
     wait: 2
+    region: [21, 205, 657, 280]
+    text: [Pick Release Channel]
     text_absent: [Restart T3 Service]
-    text_order: [Live Worker, Ended Task, Kiln PR Check]
+  - id: in-work-after-resolve
+    region: [688, 205, 657, 280]
+    text_order: [Live Worker, Codec Choice, Kiln PR Check]
+  - id: queue-item-finishes
+    vault_replace:
+      path: state/dev/launch/ops/queue/state.json
+      before: '"status":"queued","title":"Backup Rotation"'
+      after: '"status":"completed","result_present":true,"result_summary":"done","title":"Backup Rotation"'
+    wait: 2
+    region: [688, 205, 657, 280]
+    text_absent: [Backup Rotation, QUEUE-DUP-TITLE, Ended Task]
+    text_order: [Live Worker, Codec Choice, Pick the AV1 codec]

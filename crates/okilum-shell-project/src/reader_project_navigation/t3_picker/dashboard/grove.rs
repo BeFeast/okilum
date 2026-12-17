@@ -1,7 +1,8 @@
 //! The vault-root dashboard joins the active T3 snapshots with the item fold.
 //! Projects counts and priority come exclusively from the overseer's rollup.
 use super::*;
-use okilum_core::control_plane::{Fold, Item, Reply, Rollup, RollupOutcome, RollupProject};
+use okilum_core::control_plane::{Fold, Item, Kind, Reply, Rollup, RollupOutcome, RollupProject};
+use okilum_core::project_template::QueueStateItem;
 
 const CARD_NEEDS_ME: &str = "Нужно от меня";
 const EMPTY_NEEDS_ME: &str = "От тебя ничего не нужно";
@@ -38,63 +39,245 @@ fn primary_pr_number(thread: &Thread) -> Option<u64> {
 
 fn work_line_for_thread(thread: &Thread, session_ended: bool) -> WorkLineSpec {
     let pr = primary_pr_number(thread);
+    let task = human_title(&thread.title).unwrap_or_else(|| thread.title.clone());
     if session_ended {
-        let deliverable = pr
-            .map(|n| format!("PR #{n}"))
-            .unwrap_or_else(|| "закрыть".to_owned());
+        let next = pr
+            .map(|n| format!("проверить PR #{n} и закрыть"))
+            .unwrap_or_else(|| "проверить и закрыть".to_owned());
         return WorkLineSpec {
             status: "открыта",
             tone: Tone::Warning,
-            task: thread.title.clone(),
-            summary: format!("сессия завершена · {deliverable}"),
+            task,
+            summary: format!("сессия завершена · {next}"),
         };
     }
     let eff = thread.effective_status();
     let (status, tone, next_step) = match eff {
-        "waiting" => ("ждёт", Tone::Warning, "агенты"),
-        "queued" | "preparing" | "starting" => ("очередь", Tone::Neutral, "запуск"),
-        _ => ("идёт", Tone::Success, "агент"),
+        "waiting" => ("ждёт", Tone::Warning, "ждёт агентов"),
+        "queued" | "preparing" | "starting" => ("в очереди", Tone::Neutral, "ждёт запуска"),
+        _ => ("в работе", Tone::Success, "агент работает"),
     };
-    let deliverable = pr
-        .map(|n| format!("PR #{n}"))
-        .unwrap_or_else(|| "тред".to_owned());
+    let summary = match pr {
+        Some(n) => format!("{next_step} · PR #{n}"),
+        None => next_step.to_owned(),
+    };
     WorkLineSpec {
         status,
         tone,
-        task: thread.title.clone(),
-        summary: format!("{next_step} · {deliverable}"),
+        task,
+        summary,
+    }
+}
+
+const OVERDUE_PROOF_PREFIX: &str = "PROOF не выполнен к сроку:";
+const SEPARATORS: [&str; 6] = ["·", "|", "-", "—", ":", "→"];
+
+/// Overseer proof syntax (`pr-merged repo#7`, `thread-done okilum#38-review`,
+/// `PROOF:`) is for machines: the «В работе» line drops it, the topic view
+/// keeps the raw item.
+fn is_proof_token(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | '(' | ')' | '[' | ']' | '`' | '"' | '\'' | '.'
+        )
+    });
+    let lower = token.to_lowercase();
+    if lower.starts_with("pr-merge")
+        || lower.starts_with("thread-done")
+        || lower.starts_with("proof:")
+        || lower == "proof"
+    {
+        return true;
+    }
+    token.split_once('#').is_some_and(|(repo, rest)| {
+        !repo.is_empty()
+            && repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// The visible text of a title without proof tokens and the separators they
+/// leave dangling; `None` when nothing human is left.
+fn human_title(text: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for token in view::clean_display_title(text)
+        .split_whitespace()
+        .filter(|token| !is_proof_token(token))
+    {
+        let separator = SEPARATORS.contains(&token);
+        if separator && out.last().is_none_or(|last| SEPARATORS.contains(last)) {
+            continue;
+        }
+        out.push(token);
+    }
+    while out.last().is_some_and(|last| SEPARATORS.contains(last)) {
+        out.pop();
+    }
+    let text = out.join(" ");
+    let text = text.trim_end_matches([':', ',', ';']).trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// What an overdue proof waits for, in words.
+fn proof_next_step(deliverable: &str) -> &'static str {
+    let lower = deliverable.to_lowercase();
+    if lower.contains("pr-merge") {
+        "PR не слит · проверить результат"
+    } else if lower.contains("thread-done") {
+        "ждёт подтверждения результата"
+    } else {
+        "проверить результат"
     }
 }
 
 fn work_line_for_item(topic_title: &str, item: &Item) -> WorkLineSpec {
     let raw = item.title.trim();
-    if let Some(deliverable) = raw.strip_prefix("PROOF не выполнен к сроку:") {
+    if let Some(deliverable) = raw.strip_prefix(OVERDUE_PROOF_PREFIX) {
         let deliverable = deliverable.trim();
-        let task = if topic_title.contains('/') || topic_title.is_empty() {
-            deliverable.to_owned()
-        } else {
-            topic_title.to_owned()
-        };
+        // A topic without a title falls back to its slug id.
+        let task = human_title(topic_title)
+            .filter(|_| !topic_title.contains('/'))
+            .or_else(|| human_title(deliverable))
+            .unwrap_or_else(|| "Задача без названия".to_owned());
         return WorkLineSpec {
             status: "просрочено",
             tone: Tone::Danger,
             task,
-            summary: format!("агент · {deliverable}"),
+            summary: proof_next_step(deliverable).to_owned(),
         };
     }
+    let task = human_title(raw)
+        .or_else(|| human_title(topic_title))
+        .unwrap_or_else(|| "Задача без названия".to_owned());
     if raw.starts_with("Thread стоит") {
         return WorkLineSpec {
             status: "стоит",
             tone: Tone::Warning,
-            task: view::clean_display_title(raw).to_owned(),
-            summary: "проверить · закрыть".to_owned(),
+            task,
+            summary: "проверить и закрыть".to_owned(),
         };
     }
     WorkLineSpec {
         status: "в работе",
         tone: Tone::Neutral,
-        task: view::clean_display_title(raw).to_owned(),
-        summary: "агент · открыта".to_owned(),
+        task,
+        summary: "агент работает".to_owned(),
+    }
+}
+
+/// A Launch queue item that finished without a result: it keeps its row
+/// after the session ends, with its next step.
+fn queue_no_result(item: &QueueStateItem) -> bool {
+    item.status == "completed_no_result" || (item.status == "completed" && !item.result_present)
+}
+
+fn queue_thread_id(item: &QueueStateItem) -> Option<&str> {
+    item.thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+/// The «В работе» line of a Launch queue item, if it is still in work.
+fn work_line_for_queue(item: &QueueStateItem, thread_title: Option<&str>) -> Option<WorkLineSpec> {
+    let human = |text: Option<&str>| text.and_then(human_title);
+    let (status, tone, summary) = match item.status.as_str() {
+        "queued" | "waiting_resources" => (
+            "в очереди",
+            Tone::Neutral,
+            human(item.wait_reason.as_deref()).unwrap_or_else(|| "ждёт запуска".to_owned()),
+        ),
+        "starting" => (
+            "запускается",
+            Tone::Neutral,
+            "сессия запускается".to_owned(),
+        ),
+        "running" => ("в работе", Tone::Success, "агент работает".to_owned()),
+        _ if queue_no_result(item) => (
+            "нет результата",
+            Tone::Warning,
+            human(item.next_step.as_deref())
+                .map(|step| format!("дальше: {step}"))
+                .unwrap_or_else(|| "решить, что дальше".to_owned()),
+        ),
+        _ => return None,
+    };
+    let task = human(item.title.as_deref())
+        .or_else(|| human(thread_title))
+        .unwrap_or_else(|| "Задача из очереди".to_owned());
+    Some(WorkLineSpec {
+        status,
+        tone,
+        task,
+        summary,
+    })
+}
+
+/// Threads whose row a finished-without-result queue item replaces.
+fn queue_claimed_threads(items: &[QueueStateItem]) -> BTreeSet<&str> {
+    items
+        .iter()
+        .filter(|item| queue_no_result(item))
+        .filter_map(queue_thread_id)
+        .collect()
+}
+
+/// The queue items «В работе» shows: an active one whose live thread already
+/// has a row is left out, so nothing appears twice.
+fn queue_work_lines<'a>(
+    items: &'a [QueueStateItem],
+    shown_threads: &BTreeSet<&str>,
+    thread_titles: &BTreeMap<&str, String>,
+) -> Vec<(&'a QueueStateItem, WorkLineSpec)> {
+    items
+        .iter()
+        .filter(|item| {
+            queue_no_result(item)
+                || !queue_thread_id(item).is_some_and(|id| shown_threads.contains(id))
+        })
+        .filter_map(|item| {
+            let title = queue_thread_id(item)
+                .and_then(|id| thread_titles.get(id))
+                .map(String::as_str);
+            work_line_for_queue(item, title).map(|spec| (item, spec))
+        })
+        .collect()
+}
+
+/// The primary action of a «Нужно от меня» topic: what clicking it does, and
+/// an optional muted hint.
+fn topic_action(item: &Item, can_answer: bool) -> (&'static str, Option<String>) {
+    match item.options.len() {
+        0 => {}
+        1 => return ("Подтвердить", None),
+        n => return ("Выбрать вариант", Some(format!("{n} {}", variants_word(n)))),
+    }
+    let label = match item.kind {
+        Kind::Decision => "Принять решение",
+        Kind::Incident => "Открыть разбор",
+        Kind::Question if can_answer => "Открыть и ответить",
+        Kind::Result => "Открыть итог",
+        Kind::Question => "Открыть вопрос",
+    };
+    (label, None)
+}
+
+fn variants_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, rem) if rem != 11 => "вариант",
+        (2..=4, rem) if !(12..=14).contains(&rem) => "варианта",
+        _ => "вариантов",
+    }
+}
+
+fn thread_action_label(failed: bool) -> &'static str {
+    if failed {
+        "Открыть разбор"
+    } else {
+        "Открыть и ответить"
     }
 }
 
@@ -351,6 +534,12 @@ pub(super) fn cards<H: Host>(
         }
     }
 
+    let queue_items: &[QueueStateItem] = match directory.dashboard.launch_queue.as_ref() {
+        Some(Ok(items)) => items,
+        _ => &[],
+    };
+    let claimed = queue_claimed_threads(queue_items);
+    let mut thread_titles: BTreeMap<&str, String> = BTreeMap::new();
     let mut seen_work_threads: BTreeSet<&str> = BTreeSet::new();
     for (id, threads) in directory.dashboard_threads() {
         let Some(&entry) = by_id.get(id) else {
@@ -382,6 +571,10 @@ pub(super) fn cards<H: Host>(
                 actionable_thread_row::<H>(thread, true, other.clone(), cx).into_any_element()
             }));
         for (thread, _) in buckets.running {
+            if claimed.contains(thread.id.as_str()) {
+                thread_titles.insert(thread.id.as_str(), thread.title.clone());
+                continue;
+            }
             seen_work_threads.insert(thread.id.as_str());
             let spec = work_line_for_thread(thread, false);
             group.running.push(
@@ -393,6 +586,10 @@ pub(super) fn cards<H: Host>(
             .into_iter()
             .filter(|thread| Some(thread.id.as_str()) != manager)
         {
+            if claimed.contains(thread.id.as_str()) {
+                thread_titles.insert(thread.id.as_str(), thread.title.clone());
+                continue;
+            }
             seen_work_threads.insert(thread.id.as_str());
             let spec = work_line_for_thread(thread, true);
             group.running.push(
@@ -419,6 +616,32 @@ pub(super) fn cards<H: Host>(
                 }),
         );
     }
+
+    // Launch's queue (read only): queued, starting, running and finished
+    // without a result, which stays until someone decides its next step.
+    for (item, spec) in queue_work_lines(queue_items, &seen_work_threads, &thread_titles) {
+        let entry = by_rollup
+            .get(item.project.as_str())
+            .and_then(|(_, entry)| *entry)
+            .or_else(|| by_slug.get(item.project.as_str()).copied());
+        let target = match (queue_thread_id(item), entry) {
+            (Some(thread), Some(entry)) => Some(WorkTarget::Thread {
+                project: (entry.id != root_entry.id).then(|| entry.id.clone()),
+                thread: thread.to_owned(),
+            }),
+            (_, Some(entry)) => Some(WorkTarget::Project(ProjectTarget::T3(entry.id.clone()))),
+            (_, None) => rollup
+                .and_then(|rollup| rollup.projects.get(&item.project))
+                .and_then(|project| project_target(&item.project, project, None, fold))
+                .map(WorkTarget::Project),
+        };
+        groups
+            .entry(group_key(&item.project))
+            .or_default()
+            .running
+            .push(work_queue_row::<H>(&item.operation_id, spec, target, cx).into_any_element());
+    }
+    seen_work_threads.extend(queue_items.iter().filter_map(queue_thread_id));
 
     if let Some(fold) = fold {
         for row in view::in_progress_topics(fold) {
@@ -533,11 +756,7 @@ fn actionable_topic_row<H: Host>(
         .map(str::trim)
         .filter(|t| !t.is_empty() && *t != title)
         .map(str::to_owned);
-    let primary_label = if replies::topic::can_answer(row.latest) {
-        "Ответить"
-    } else {
-        "Открыть"
-    };
+    let (primary_label, action_hint) = topic_action(item, replies::topic::can_answer(row.latest));
     let open_topic = topic_id.clone();
     let toggle_key = detail_key.clone();
     let body_excerpt =
@@ -583,6 +802,14 @@ fn actionable_topic_row<H: Host>(
                             cx.notify();
                         })),
                 )
+                .when_some(action_hint, |row, hint| {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(hint),
+                    )
+                })
                 .child(
                     Button::new(SharedString::from(format!(
                         "grove-details-{}",
@@ -678,11 +905,7 @@ fn actionable_thread_row<H: Host>(
     } else {
         pill("нужно", Tone::Warning, cx)
     };
-    let button_label = if failed {
-        "Открыть"
-    } else {
-        "Ответить"
-    };
+    let button_label = thread_action_label(failed);
     h_flex()
         .w_full()
         .min_w_0()
@@ -752,6 +975,52 @@ fn work_thread_row<H: Host>(
                 open_dashboard_thread(this, &thread_id, cx);
             }
         }))
+}
+
+/// What a Launch queue row opens: its T3 thread, else its project.
+enum WorkTarget {
+    Thread {
+        /// The T3 project to enter; `None` for the root dashboard's own.
+        project: Option<String>,
+        thread: String,
+    },
+    Project(ProjectTarget),
+}
+
+fn work_queue_row<H: Host>(
+    operation_id: &str,
+    spec: WorkLineSpec,
+    target: Option<WorkTarget>,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    div()
+        .id(SharedString::from(format!(
+            "grove-work-queue-{operation_id}"
+        )))
+        .w_full()
+        .child(work_line_inner::<H>(spec, cx))
+        .when_some(target, |row, target| {
+            row.cursor_pointer()
+                .hover(move |row| row.text_color(palette.link))
+                .on_click(
+                    cx.listener(move |this: &mut H, _, window, cx| match &target {
+                        WorkTarget::Thread {
+                            project: Some(project),
+                            thread,
+                        } => {
+                            super::super::enter_t3_project_thread(this, project, thread, window, cx)
+                        }
+                        WorkTarget::Thread {
+                            project: None,
+                            thread,
+                        } => open_dashboard_thread(this, thread, cx),
+                        WorkTarget::Project(target) => {
+                            open_project_target(this, target, window, cx)
+                        }
+                    }),
+                )
+        })
 }
 
 fn work_topic_row<H: Host>(
@@ -1067,10 +1336,9 @@ mod tests {
             ..Default::default()
         };
         let live_spec = work_line_for_thread(&running, false);
-        assert_eq!(live_spec.status, "идёт");
+        assert_eq!(live_spec.status, "в работе");
         assert_eq!(live_spec.task, "Build dashboard");
-        assert!(live_spec.summary.contains("агент"));
-        assert!(live_spec.summary.contains("тред"));
+        assert_eq!(live_spec.summary, "агент работает");
 
         let ended = Thread {
             id: "t-ended".into(),
@@ -1102,7 +1370,180 @@ mod tests {
         let item_spec = work_line_for_item("Release check", &overdue_item);
         assert_eq!(item_spec.status, "просрочено");
         assert_eq!(item_spec.task, "Release check");
-        assert!(item_spec.summary.contains("pr-merged demo/repo#42"));
+        assert_eq!(item_spec.summary, "PR не слит · проверить результат");
         assert_eq!(item_thread_id(&overdue_item), Some("t-gone"));
+    }
+
+    fn item(value: serde_json::Value) -> Item {
+        let mut base = serde_json::json!({
+            "schema": "control-plane-items/v1",
+            "id": "01M90DWJ0000000000000000P2",
+            "rev": 1,
+            "at": "2026-12-17T10:00:00Z",
+            "project": "okilum",
+            "topic": {"id": "okilum/t-x"},
+            "kind": "question",
+            "status": "open",
+            "blocking": false,
+            "title": "x"
+        });
+        base.as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn visible(spec: &WorkLineSpec) -> String {
+        format!("{} | {} · {}", spec.status, spec.task, spec.summary)
+    }
+
+    #[test]
+    fn grove3991_in_progress_lines_hide_overseer_proof_syntax() {
+        // The two lines seen on idunn 0.1.8585.
+        let ok_player = item(serde_json::json!({
+            "title": "PROOF не выполнен к сроку: pr-merged ok-player/app#41",
+        }));
+        let spec = work_line_for_item("OK Player: macOS version", &ok_player);
+        assert_eq!(spec.status, "просрочено");
+        assert_eq!(spec.task, "OK Player: macOS version");
+        assert_eq!(spec.summary, "PR не слит · проверить результат");
+
+        let manager = item(serde_json::json!({
+            "title": "PROOF не выполнен к сроку: thread-done okilum#3843-review",
+        }));
+        let spec = work_line_for_item("Okilum manager (с 09.12)", &manager);
+        assert_eq!(spec.task, "Okilum manager (с 09.12)");
+        assert_eq!(spec.summary, "ждёт подтверждения результата");
+
+        // A slug-only topic and a bare proof leave a readable task.
+        let spec = work_line_for_item("okilum/t-x", &manager);
+        assert_eq!(spec.task, "Задача без названия");
+
+        // Proof tokens inside ordinary titles and thread titles go too.
+        let running = item(serde_json::json!({
+            "title": "Release notes · PROOF: pr-merged okilum#12 · thread-done okilum#3843-review",
+        }));
+        assert_eq!(work_line_for_item("", &running).task, "Release notes");
+        let thread = Thread {
+            id: "t".into(),
+            title: "Ship build thread-done okilum#3843-review".into(),
+            status: "running".into(),
+            ..Default::default()
+        };
+        assert_eq!(work_line_for_thread(&thread, false).task, "Ship build");
+
+        for spec in [
+            work_line_for_item("OK Player: macOS version", &ok_player),
+            work_line_for_item("Okilum manager (с 09.12)", &manager),
+            work_line_for_item("", &running),
+            work_line_for_thread(&thread, true),
+        ] {
+            let line = visible(&spec);
+            for raw in [
+                "pr-merge",
+                "thread-done",
+                "PROOF",
+                "#3843",
+                "#41",
+                "агент · ",
+            ] {
+                assert!(!line.contains(raw), "{raw:?} in {line:?}");
+            }
+        }
+        // `PR #12` stays: it is not a repo-qualified proof token.
+        assert_eq!(
+            human_title("Review PR #12").as_deref(),
+            Some("Review PR #12")
+        );
+    }
+
+    fn queue_item(value: serde_json::Value) -> QueueStateItem {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn grove3991_launch_queue_lines_dedupe_against_live_threads() {
+        let items = vec![
+            queue_item(serde_json::json!({
+                "operation_id": "op-live", "project": "ceramics", "status": "running",
+                "thread_id": "t-live", "title": "Duplicate of a live thread"
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-run", "project": "ceramics", "status": "running",
+                "thread_id": "t-elsewhere", "title": "Glaze test"
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-none", "project": "ceramics",
+                "status": "completed_no_result", "thread_id": "t-ended",
+                "next_step": "Выбрать кодек", "result_present": false
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-q", "project": "ceramics", "status": "queued", "title": "Kiln log"
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-s", "project": "ceramics", "status": "starting", "title": "Boot"
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-done", "project": "ceramics", "status": "completed",
+                "result_present": true, "result_summary": "PR #3 merged", "title": "Done"
+            })),
+            queue_item(serde_json::json!({
+                "operation_id": "op-stop", "project": "ceramics", "status": "stopped", "title": "Stopped"
+            })),
+        ];
+        let claimed = queue_claimed_threads(&items);
+        assert_eq!(claimed, BTreeSet::from(["t-ended"]));
+        let shown = BTreeSet::from(["t-live"]);
+        let titles = BTreeMap::from([("t-ended", "Codec decision".to_owned())]);
+        let lines: Vec<_> = queue_work_lines(&items, &shown, &titles)
+            .into_iter()
+            .map(|(item, spec)| (item.operation_id.as_str(), visible(&spec)))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    "op-run",
+                    "в работе | Glaze test · агент работает".to_owned()
+                ),
+                (
+                    "op-none",
+                    "нет результата | Codec decision · дальше: Выбрать кодек".to_owned()
+                ),
+                ("op-q", "в очереди | Kiln log · ждёт запуска".to_owned()),
+                ("op-s", "запускается | Boot · сессия запускается".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn grove3991_needs_me_buttons_name_their_outcome() {
+        let two = item(serde_json::json!({
+            "kind": "decision",
+            "options": [{"key": "a", "label": "A"}, {"key": "b", "label": "B"}]
+        }));
+        assert_eq!(
+            topic_action(&two, true),
+            ("Выбрать вариант", Some("2 варианта".to_owned()))
+        );
+        let five = item(serde_json::json!({
+            "options": (0..5).map(|i| serde_json::json!({"key": i.to_string(), "label": "x"})).collect::<Vec<_>>()
+        }));
+        assert_eq!(topic_action(&five, true).1.as_deref(), Some("5 вариантов"));
+        let one = item(serde_json::json!({"options": [{"key": "ok", "label": "OK"}]}));
+        assert_eq!(topic_action(&one, true).0, "Подтвердить");
+        let decision = item(serde_json::json!({"kind": "decision"}));
+        assert_eq!(topic_action(&decision, true).0, "Принять решение");
+        let question = item(serde_json::json!({"kind": "question"}));
+        assert_eq!(topic_action(&question, true).0, "Открыть и ответить");
+        let incident = item(serde_json::json!({"kind": "incident"}));
+        assert_eq!(topic_action(&incident, false).0, "Открыть разбор");
+        assert_eq!(thread_action_label(false), "Открыть и ответить");
+        assert_eq!(thread_action_label(true), "Открыть разбор");
+        for item in [&two, &five, &one, &decision, &question, &incident] {
+            for can_answer in [true, false] {
+                assert_ne!(topic_action(item, can_answer).0, "Ответить");
+            }
+        }
     }
 }
