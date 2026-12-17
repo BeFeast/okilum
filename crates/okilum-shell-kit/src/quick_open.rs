@@ -102,6 +102,7 @@ pub enum PaletteItem {
     CopyWithFormatting,
     CopyAsJira,
     CopyForAgent,
+    CopyLinkToBlock,
     AgentQueueEdit,
     PasteFromJira,
     OpenTerminal,
@@ -176,6 +177,7 @@ pub fn palette_key(
         PaletteItem::CopyWithFormatting => "copy-with-formatting".into(),
         PaletteItem::CopyAsJira => "copy-as-jira".into(),
         PaletteItem::CopyForAgent => "copy-for-agent".into(),
+        PaletteItem::CopyLinkToBlock => "copy-link-to-block".into(),
         PaletteItem::AgentQueueEdit => "agent-queue-edit".into(),
         PaletteItem::PasteFromJira => "paste-from-jira".into(),
         PaletteItem::SwitchWindowMode => "switch-window-mode".into(),
@@ -236,6 +238,11 @@ pub fn assemble_items(
             && "copy for agent".contains(&query)
         {
             items.push((PaletteSection::Files, PaletteItem::CopyForAgent));
+        }
+        if (commands.read_copy_available || commands.markdown_editing)
+            && "copy link to block".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::CopyLinkToBlock));
         }
         if (commands.read_copy_available || commands.markdown_editing)
             && "agent: queue edit".contains(&query)

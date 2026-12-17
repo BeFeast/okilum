@@ -285,6 +285,12 @@ pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> Nati
                         disabled,
                         Box::new(crate::reader_agent_context::CopyForAgent),
                     )
+                } else if command == Command::CopyLinkToLine && markdown {
+                    menu.menu_with_disabled(
+                        "Copy link to block",
+                        false,
+                        Box::new(crate::reader_block_link::CopyLinkToBlock),
+                    )
                 } else {
                     menu
                 }

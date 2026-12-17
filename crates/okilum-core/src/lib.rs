@@ -24,6 +24,7 @@ pub mod ai_digest;
 pub mod ai_news;
 pub mod analyzer;
 pub mod archive;
+pub mod block_id;
 pub mod callout;
 pub mod canvas;
 pub mod capture;
