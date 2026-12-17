@@ -579,7 +579,11 @@ impl FeedbackView {
         let send_cancel = Arc::new(std::sync::Mutex::new(None::<model::CancelSignal>));
         let cancellation = send_cancel.clone();
         let limits_path = feedback_limits_path();
-        let (limits, limits_error) = match limits_path.as_ref().map(|p| model::Limits::load(p)).transpose() {
+        let (limits, limits_error) = match limits_path
+            .as_ref()
+            .map(|p| model::Limits::load(p))
+            .transpose()
+        {
             Ok(limits) => (limits.unwrap_or_default(), None),
             Err(error) => (
                 model::Limits::default(),
@@ -696,6 +700,17 @@ impl FeedbackView {
         }
     }
 
+    fn description_height(&self, cx: &App) -> Pixels {
+        let text = self.text.read(cx);
+        let line_height = text
+            .line_height()
+            .unwrap_or_else(|| (cx.theme().mono_font_size * 1.5).round());
+        let rows = text.value().split('\n').count().clamp(3, 8);
+        // Editor renders through Input (Size::Medium): input_py top/bottom + 1px borders.
+        let chrome = gpui_component::Size::Medium.input_py() * 2. + px(2.);
+        line_height * rows as f32 + chrome
+    }
+
     fn wire_spelling(&mut self, cx: &mut Context<Self>) {
         if !self._spelling_subs.is_empty() {
             return;
@@ -792,7 +807,9 @@ impl FeedbackView {
                 true
             }
             Err(error) => {
-                self.persistence_error = Some(format!("Couldn't save Feedback draft: {error}. Sending is stopped; copy the report before closing."));
+                self.persistence_error = Some(format!(
+                    "Couldn't save Feedback draft: {error}. Sending is stopped; copy the report before closing."
+                ));
                 false
             }
         }
@@ -818,7 +835,9 @@ impl FeedbackView {
                 self.restore_draft(index, window, cx);
             }
             Err(error) => {
-                self.persistence_error = Some(format!("Couldn't reopen the saved revision: {error}. The current draft was kept as a separate copy."));
+                self.persistence_error = Some(format!(
+                    "Couldn't reopen the saved revision: {error}. The current draft was kept as a separate copy."
+                ));
                 cx.notify();
             }
         }
@@ -1802,7 +1821,7 @@ impl Render for FeedbackView {
                     .child(
                         Editor::new(&self.text)
                             .disabled(busy)
-                            .h(px(88.))
+                            .h(self.description_height(cx))
                             .flex_shrink_0(),
                     ),
             )

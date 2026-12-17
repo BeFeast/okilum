@@ -295,8 +295,8 @@ mod tests {
         };
         visual.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
         right_click(visual);
-        // Background: Select all, Copy entire document as Markdown.
-        visual.simulate_keystrokes("down down enter");
+        // Background: Copy for agent, Select all, Copy entire document as Markdown.
+        visual.simulate_keystrokes("down down down enter");
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert_eq!(
@@ -309,7 +309,7 @@ mod tests {
         });
 
         right_click(visual);
-        visual.simulate_keystrokes("down enter");
+        visual.simulate_keystrokes("down down enter");
         visual.run_until_parked();
         let selected = reader.read_with(visual, |reader, cx| {
             reader.pane.content.read(cx).selected_text()
@@ -319,8 +319,8 @@ mod tests {
             "positive control: Select all selected the document"
         );
         right_click(visual);
-        // Selection: Copy, Copy as Markdown.
-        visual.simulate_keystrokes("down down enter");
+        // Selection: Copy for agent, Copy, Copy as Markdown.
+        visual.simulate_keystrokes("down down down enter");
         visual.run_until_parked();
         visual.update(|_, cx| {
             assert_eq!(

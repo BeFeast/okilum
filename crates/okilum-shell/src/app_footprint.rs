@@ -371,7 +371,9 @@ fn draft_spellings(state: &Path) -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 pub(crate) fn uninstall_data(assume_yes: bool) -> i32 {
     if crate::linux_sprint::enabled() {
-        diagnostic_error!("Remove Linux Sprint through its dedicated installer; ordinary Okilum cleanup is disabled.");
+        diagnostic_error!(
+            "Remove Linux Sprint through its dedicated installer; ordinary Okilum cleanup is disabled."
+        );
         return 2;
     }
     use std::io::{BufRead, Write};
@@ -2129,6 +2131,9 @@ mod tests {
         ("crates/okilum-shell-brain/src/workspace_profile.rs", 2),
         // Moved from okilum-shell by #3241 slice 28 (#3874).
         ("crates/okilum-shell-brain/src/workspace.rs", 1),
+        // Agent write proposals and settings use the shared durable state root
+        // (#3964), covered by `roots()` via `reader_history::state_directory()`.
+        ("crates/okilum-core/src/agent_write.rs", 3),
     ];
 
     /// Production code only: drop each `#[cfg(test)] mod … { … }` block, which
