@@ -7,7 +7,7 @@ use gpui_component::native_menu::NativeMenu;
 use gpui_component::{notification::Notification, WindowExt};
 #[cfg(any(unix, windows))]
 use okilum_core::reminder_append::write::{self, Receipt};
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 use okilum_core::reminder_task;
 use okilum_core::{reminder_context, reminder_dates};
 
@@ -15,8 +15,8 @@ gpui::actions!(reader_reminder, [CopyLinkToLine]);
 
 #[cfg(any(unix, windows))]
 mod confirm;
-#[cfg(all(test, unix))]
-mod selected_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 #[cfg(any(unix, windows))]
 mod selection;
 
@@ -74,7 +74,7 @@ pub(super) fn menu_at(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     /// How many times the real builder ran: a right-click test must prove the
     /// callback was reached, or "no panic" would prove nothing.
@@ -130,7 +130,7 @@ impl MenuFacts {
             .map(|source| (source.source.stamp, source.cursor))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn date(&self) -> Option<time::Date> {
         self.0.get().date
     }
@@ -216,10 +216,10 @@ impl MenuFacts {
 pub(super) fn editor_menu(menu: NativeMenu, facts: &MenuFacts, cx: &App) -> NativeMenu {
     facts.prepare(cx);
     use gpui_base::input::{Copy, Cut, GoToDefinition, Paste, SelectAll, ToggleCodeActions};
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     MENU_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    #[cfg(all(test, unix))]
-    selected_tests::record_editor_request(facts.3.borrow().clone());
+    #[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+    fixture::record_editor_request(facts.3.borrow().clone());
     let Facts {
         capabilities,
         date,
@@ -368,7 +368,7 @@ impl Reader {
 
     /// Existing explicit caller compatibility; menu routes retain their own
     /// request at menu construction instead of recapturing the current note.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn add_reminder(
         &mut self,
         selection: String,
@@ -498,7 +498,7 @@ impl Reader {
             drop(subscription);
             drop(release);
             let _ = this.update_in_own_window(cx, |reader, window, cx| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 {
                     if cx.try_global::<selection::test_hooks::Harness>().is_none() {
                         cx.set_global(selection::test_hooks::Harness::default());

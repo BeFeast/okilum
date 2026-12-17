@@ -146,7 +146,7 @@ impl Switcher {
         self.gallery_open || self.visible
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn gallery_selection(&self, cx: &App) -> Option<String> {
         self.gallery
             .as_ref()?
@@ -156,7 +156,7 @@ impl Switcher {
             .map(str::to_owned)
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn gallery_paths(&self) -> Vec<&str> {
         self.gallery.as_ref().map_or_else(Vec::new, |session| {
             session

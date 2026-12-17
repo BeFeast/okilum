@@ -194,7 +194,7 @@ impl Request {
         cx: &mut Context<Reader>,
     ) -> bool {
         let current = self.current(reader, cx);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         {
             if cx.try_global::<test_hooks::Harness>().is_none() {
                 cx.set_global(test_hooks::Harness::default());
@@ -276,7 +276,7 @@ impl Request {
             }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn apply(&self, reader: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
         if !self.preflight(reader, window, cx) {
             return;
@@ -347,7 +347,7 @@ impl Request {
         };
         let release_flag = valid.clone();
         let release = cx.on_release(move |_, _| release_flag.store(false, Ordering::Release));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hooks = test_hooks::take(cx, &self.owner.root);
         cx.spawn_in(window, async move |this, cx| {
             let owner = request.owner.clone();
@@ -356,7 +356,7 @@ impl Request {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     test_hooks::wait(&hooks, true).await;
                     anyhow::ensure!(
                         allowed.load(Ordering::Acquire),
@@ -374,7 +374,7 @@ impl Request {
                         Err(error) => return Err(error.into()),
                     }
                     let result = write::add(&owner.root, &job_drafts, &owner.destination, &line);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     test_hooks::wait(&hooks, false).await;
                     result
                 })
@@ -384,7 +384,7 @@ impl Request {
             drop(release);
             let _ = this.update_in_own_window(cx, |reader, window, cx| {
                 let current = valid.load(Ordering::Acquire) && request.current(reader, cx);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 test_hooks::complete(cx, &request.owner.root, result.is_ok(), current);
                 if !current {
                     cx.notify();
@@ -418,17 +418,17 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(super) mod test_hooks {
     use super::*;
     #[derive(Default)]
-    pub(crate) struct Hooks {
+    pub struct Hooks {
         pub before: Option<async_channel::Receiver<()>>,
         pub after: Option<async_channel::Receiver<()>>,
         pub entered: Option<async_channel::Sender<()>>,
     }
     #[derive(Default)]
-    pub(crate) struct Harness {
+    pub struct Harness {
         pub queued: std::collections::HashMap<PathBuf, Hooks>,
         pub completed: std::collections::HashMap<PathBuf, Vec<(bool, bool)>>,
         pub undone: Vec<bool>,

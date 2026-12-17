@@ -1862,9 +1862,18 @@ pub use reader_feedback::fixture as reader_feedback_fixture;
 /// Fixture entry points of `tests/reader_har.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_har::fixture as reader_har_fixture;
+/// Fixture entry points of `tests/reader_pane.rs` (#3980, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_pane::fixture as reader_pane_fixture;
+/// Fixture entry points of `tests/reader_reminder.rs` (#3980, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_reminder::fixture as reader_reminder_fixture;
 /// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_title_nav.rs` (#3980, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_title_nav::fixture as reader_title_nav_fixture;
 /// Fixture entry points of `tests/reader_viewer_chrome.rs` and
 /// `tests/reader_file_outline.rs` (#3976, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]

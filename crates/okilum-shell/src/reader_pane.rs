@@ -21,18 +21,18 @@ pub(super) use restore::SplitRestore;
 /// only while both still match, so a late result can never land in a pane
 /// that was replaced, closed or reused for another note.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Ticket {
+pub struct Ticket {
     pane: PaneId,
     generation: u64,
 }
 
 impl Ticket {
-    pub(super) fn pane(&self) -> PaneId {
+    pub fn pane(&self) -> PaneId {
         self.pane
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     /// Test-only: panes whose completions arrived after the pane was closed
     /// and were dropped at the routing boundary, before any ticket check.
@@ -146,10 +146,10 @@ pub(super) struct Surface {
     pub _find_sub: Option<Subscription>,
 
     /// Test-only: holds the next document preparation before it publishes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub preparation_hold: Option<async_channel::Receiver<()>>,
     /// Test-only: completions this surface observed and refused as stale.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub refused: Vec<Ticket>,
 }
 
@@ -216,9 +216,9 @@ impl Surface {
             deleted_note: None,
             deleted_note_leaving: None,
             _find_sub: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             preparation_hold: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             refused: Vec::new(),
         }
     }
@@ -264,7 +264,7 @@ impl Surface {
 
     fn holds(&mut self, ticket: Ticket, generation: u64) -> bool {
         let current = ticket.pane == self.id && ticket.generation == generation;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !current {
             self.refused.push(ticket);
         }
@@ -273,7 +273,7 @@ impl Surface {
 
     /// Test-only: this surface is closed and a fresh one takes its place with
     /// the same generations, so only the pane identity tells them apart.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn reopen_as_new_pane(&mut self) {
         self.id = PaneId::next();
     }
@@ -309,7 +309,7 @@ impl Reader {
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !self.is_active_pane(pane) && self.surface_mut(pane).is_none() {
             DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow_mut().push(pane));
         }
@@ -327,7 +327,7 @@ impl Reader {
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         if !self.is_active_pane(pane) && self.surface_mut(pane).is_none() {
             DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow_mut().push(pane));
         }
@@ -370,12 +370,12 @@ impl Reader {
 }
 
 /// Shown when Edit is refused because another pane of this window edits the file.
-pub(super) const EDITED_ELSEWHERE: &str =
+pub const EDITED_ELSEWHERE: &str =
     "This note is being edited in the other pane. Its saved text is shown here.";
 
 /// Why a pane could not be closed, unsplit or have its document replaced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PaneExit {
+pub enum PaneExit {
     /// No pane with this id in the window.
     Missing,
     /// Closing or unsplitting would leave the window without a document.
@@ -509,7 +509,7 @@ use okilum_shell_text::reader_split_ui::{
 
 /// Where a modified click on a resolved local note opens it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Destination {
+pub enum Destination {
     /// The pane the link is in: an ordinary click.
     Here,
     /// The other pane, creating it when the window has one: Cmd/Ctrl+click.
@@ -519,7 +519,7 @@ pub(super) enum Destination {
 }
 
 impl Destination {
-    pub(super) fn of_click(modifiers: gpui::Modifiers) -> Self {
+    pub fn of_click(modifiers: gpui::Modifiers) -> Self {
         match (modifiers.secondary(), modifiers.shift) {
             (true, true) => Self::NewWindow,
             (true, false) => Self::Beside,
@@ -815,5 +815,5 @@ impl Reader {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

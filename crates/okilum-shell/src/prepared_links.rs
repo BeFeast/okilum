@@ -158,7 +158,7 @@ impl Reader {
             self.pane.navigation.preparation_generation.wrapping_add(1);
         let generation = self.pane.navigation.preparation_generation;
         let ticket = self.pane.preparation_ticket();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.pane.preparation_hold.take();
         let request = DocumentRequest {
             rel: rel.to_owned(),
@@ -358,7 +358,7 @@ impl Reader {
                 }
                 document
             });
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             if let Some(hold) = hold {
                 let _ = hold.recv().await;
             }

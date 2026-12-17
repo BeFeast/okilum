@@ -1,8 +1,6 @@
 //! Toolbar path (#3669, #3720): vault, project, then Pinned; Everywhere sits
 //! at the right edge, before Feedback.
 use super::*;
-#[cfg(test)]
-pub(super) use okilum_shell_kit::quick_open::contexts;
 use okilum_shell_kit::quick_open::disambiguate;
 pub(super) use okilum_shell_kit::quick_open::{in_folder, location, NavEntry as Entry};
 #[allow(unused_imports)]
@@ -372,5 +370,5 @@ impl TitleNavHost for Reader {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;

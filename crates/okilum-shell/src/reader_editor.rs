@@ -556,7 +556,7 @@ impl Editing {
             .then(|| self.input.read(cx).selected_text().to_string())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn menu_facts(&self) -> &reader_reminder::MenuFacts {
         &self.menu_facts
     }

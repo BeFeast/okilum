@@ -94,6 +94,22 @@ name = "project"
 path = "tests/project.rs"
 required-features = ["reader-test-support"]
 
+# Reader reminder, split pane and title-bar navigation tests (#3980, epic #3241).
+[[test]]
+name = "reader_reminder"
+path = "tests/reader_reminder.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_pane"
+path = "tests/reader_pane.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_title_nav"
+path = "tests/reader_title_nav.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

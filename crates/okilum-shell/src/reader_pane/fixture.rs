@@ -1,0 +1,520 @@
+//! Fixture entry points for the split-pane integration harness
+//! (`tests/reader_pane.rs`, #3980, epic #3241). Compiled only into the
+//! `reader-test-support` library; `Reader` stays private to the app and is
+//! reached through the accessors below.
+use super::*;
+use gpui::{TestAppContext, VisualTestContext};
+use okilum_shell_kit::reader_ui_state::{Layout, SplitLayout};
+
+pub use super::{Destination, PaneExit, Ticket, EDITED_ELSEWHERE};
+pub use reader_panes::PaneId;
+
+pub fn dropped_for_closed_pane() -> Vec<PaneId> {
+    DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow().clone())
+}
+
+pub fn install_and_record_ui_state(directory: &Path, root: &Path, layout: Layout, cx: &mut App) {
+    reader_ui_state::install(directory, cx);
+    reader_ui_state::record(root, layout, true, cx);
+    reader_ui_state::flush(cx);
+    reader_ui_state::install(directory, cx);
+}
+
+pub struct PaneReader {
+    entity: Entity<Reader>,
+}
+
+impl PaneReader {
+    pub fn open(
+        cx: &mut TestAppContext,
+        vault: PathBuf,
+        note: Option<String>,
+        session_directory: PathBuf,
+        index_dir: PathBuf,
+        with_keys: bool,
+    ) -> (Self, &mut VisualTestContext) {
+        assert!(
+            okilum_write_authority::test_isolation::active(),
+            "the harness runs only inside write-authority test isolation"
+        );
+        cx.update(|cx| {
+            crate::reader_features::test_init(cx);
+            if with_keys {
+                bind_keys(cx);
+            }
+        });
+        DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow_mut().clear());
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut reader = Reader::new(
+                    Opts {
+                        vault: Some(vault),
+                        note,
+                        session_directory: Some(session_directory),
+                        index_dir: Some(index_dir),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                // The app's unit tests start with both side panels closed (#321,
+                // `cfg!(not(test))` in `Reader::new`); this library is built
+                // without cfg(test), so apply the same default here.
+                reader.panels = reader_layout::Panels::default();
+                reader
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (
+            Self {
+                entity: reader.unwrap(),
+            },
+            visual,
+        )
+    }
+
+    pub fn current_rel(&self, visual: &mut VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.pane.current_rel.clone())
+    }
+
+    pub fn note_source(&self, visual: &mut VisualTestContext) -> String {
+        self.entity
+            .read_with(visual, |r, _| r.pane.note_source.clone())
+    }
+
+    pub fn vault_root(&self, visual: &mut VisualTestContext) -> PathBuf {
+        self.entity.read_with(visual, |r, _| r.vault_root.clone())
+    }
+
+    pub fn pane_id(&self, visual: &mut VisualTestContext) -> PaneId {
+        self.entity.read_with(visual, |r, _| r.pane.id())
+    }
+
+    pub fn refused(&self, visual: &mut VisualTestContext) -> Vec<Ticket> {
+        self.entity.read_with(visual, |r, _| r.pane.refused.clone())
+    }
+
+    pub fn preparation_ticket(&self, visual: &mut VisualTestContext) -> Ticket {
+        self.entity
+            .read_with(visual, |r, _| r.pane.preparation_ticket())
+    }
+
+    pub fn navigation_ticket(&self, visual: &mut VisualTestContext) -> Ticket {
+        self.entity
+            .read_with(visual, |r, _| r.pane.navigation_ticket())
+    }
+
+    pub fn holds_navigation(&self, visual: &mut VisualTestContext, ticket: Ticket) -> bool {
+        self.entity
+            .update(visual, |r, _| r.pane.holds_navigation(ticket))
+    }
+
+    pub fn bump_navigation_generation(&self, visual: &mut VisualTestContext) {
+        self.entity.update(visual, |r, _| {
+            r.pane.navigation.generation = r.pane.navigation.generation.wrapping_add(1);
+        });
+    }
+
+    pub fn reopen_as_new_pane_checking_generations(
+        &self,
+        visual: &mut VisualTestContext,
+    ) -> Ticket {
+        self.entity.update(visual, |r, _| {
+            let generations = (
+                r.pane.navigation.generation,
+                r.pane.navigation.preparation_generation,
+            );
+            r.pane.reopen_as_new_pane();
+            assert_eq!(
+                generations,
+                (
+                    r.pane.navigation.generation,
+                    r.pane.navigation.preparation_generation
+                ),
+                "same generations: only the pane identity differs",
+            );
+            r.pane.preparation_ticket()
+        })
+    }
+
+    pub fn reopen_as_new_pane(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update(visual, |r, _| r.pane.reopen_as_new_pane());
+    }
+
+    pub fn open_note(&self, visual: &mut VisualTestContext, rel: &str) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.open_note(rel, None, window, cx));
+    }
+
+    pub fn open_beside(&self, visual: &mut VisualTestContext, rel: &str) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.open_beside(rel, None, window, cx));
+    }
+
+    pub fn open_note_held(
+        &self,
+        visual: &mut VisualTestContext,
+        rel: &str,
+        hold: async_channel::Receiver<()>,
+    ) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.pane.preparation_hold = Some(hold);
+            r.open_note(rel, None, window, cx);
+        });
+    }
+
+    pub fn open_beside_held_and_focus_other(
+        &self,
+        visual: &mut VisualTestContext,
+        rel: &str,
+        hold: async_channel::Receiver<()>,
+    ) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.open_beside("", None, window, cx);
+            r.pane.preparation_hold = Some(hold);
+            r.open_note(rel, None, window, cx);
+            r.focus_other_pane(window, cx);
+        });
+    }
+
+    pub fn focus_other_pane(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.focus_other_pane(window, cx));
+    }
+
+    pub fn toggle_split(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.toggle_split(window, cx));
+    }
+
+    pub fn toggle_source(&self, visual: &mut VisualTestContext) {
+        self.entity
+            .update_in(visual, |r, window, cx| r.toggle_source(window, cx));
+    }
+
+    pub fn start_editing(&self, visual: &mut VisualTestContext, typed: &str) {
+        self.entity.update_in(visual, |r, window, cx| {
+            window.activate_window();
+            r.toggle_source(window, cx);
+            let input = r
+                .pane
+                .editing
+                .as_ref()
+                .expect("Edit opened")
+                .input()
+                .clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(Some(0..0), typed, window, cx)
+            });
+        });
+    }
+
+    pub fn resolve_source_and_insert(
+        &self,
+        visual: &mut VisualTestContext,
+        use_disk: bool,
+        text: &str,
+    ) {
+        self.entity.update_in(visual, |r, window, cx| {
+            r.resolve_source(use_disk, window, cx);
+            let input = r.pane.editing.as_ref().unwrap().input().clone();
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(Some(0..0), text, window, cx)
+            });
+        });
+    }
+
+    pub fn leave_source(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.update(visual, |r, cx| r.leave_source(cx))
+    }
+
+    pub fn editing_value(&self, visual: &mut VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, cx| {
+            r.pane
+                .editing
+                .as_ref()
+                .map(|editing| editing.input().read(cx).value().to_string())
+        })
+    }
+
+    pub fn other_editing_value(&self, visual: &mut VisualTestContext) -> Option<String> {
+        self.entity.read_with(visual, |r, cx| {
+            r.split
+                .as_ref()?
+                .other
+                .editing
+                .as_ref()
+                .map(|editing| editing.input().read(cx).value().to_string())
+        })
+    }
+
+    pub fn editor_owner(&self, visual: &mut VisualTestContext, path: &Path) -> Option<PaneId> {
+        self.entity.read_with(visual, |r, _| r.editor_owner(path))
+    }
+
+    pub fn claim_editor(
+        &self,
+        visual: &mut VisualTestContext,
+        pane: PaneId,
+        path: &Path,
+    ) -> Result<(), PaneId> {
+        self.entity
+            .read_with(visual, |r, _| r.claim_editor(pane, path))
+    }
+
+    pub fn close_pane(&self, visual: &mut VisualTestContext, pane: PaneId) -> Result<(), PaneExit> {
+        self.entity
+            .update_in(visual, |r, window, cx| r.close_pane(pane, window, cx))
+    }
+
+    pub fn unsplit(&self, visual: &mut VisualTestContext) -> Result<(), PaneExit> {
+        self.entity
+            .update_in(visual, |r, window, cx| r.unsplit(window, cx))
+    }
+
+    pub fn guard_pane_exit(
+        &self,
+        visual: &mut VisualTestContext,
+        pane: PaneId,
+    ) -> Result<(), PaneExit> {
+        self.entity
+            .update(visual, |r, cx| r.guard_pane_exit(pane, cx))
+    }
+
+    pub fn prepare_window_close(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .update_in(visual, |r, window, cx| r.prepare_window_close(window, cx))
+    }
+
+    pub fn save_for_close_each_pane(
+        &self,
+        visual: &mut VisualTestContext,
+    ) -> Vec<(PaneId, String, bool)> {
+        self.entity.update(visual, |r, cx| {
+            r.for_each_pane(cx, |r, cx| {
+                (
+                    r.pane.id(),
+                    r.pane.current_rel.clone(),
+                    r.save_source_for_close(cx),
+                )
+            })
+        })
+    }
+
+    pub fn has_split(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, _| r.split.is_some())
+    }
+
+    pub fn other_rel(&self, visual: &mut VisualTestContext) -> String {
+        self.entity.read_with(visual, |r, _| {
+            r.split
+                .as_ref()
+                .map(|split| split.other.current_rel.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn split_active_left(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.split.as_ref().unwrap().active_left)
+    }
+
+    pub fn split_left_ratio(&self, visual: &mut VisualTestContext) -> f32 {
+        self.entity
+            .read_with(visual, |r, _| r.split.as_ref().unwrap().left_ratio)
+    }
+
+    pub fn history(&self, visual: &mut VisualTestContext) -> Vec<String> {
+        self.entity
+            .read_with(visual, |r, _| r.pane.navigation.history.clone())
+    }
+
+    pub fn other_history(&self, visual: &mut VisualTestContext) -> Vec<String> {
+        self.entity.read_with(visual, |r, _| {
+            r.split.as_ref().unwrap().other.navigation.history.clone()
+        })
+    }
+
+    pub fn other_deferred_empty(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, _| {
+            r.split.as_ref().unwrap().other.deferred.is_empty()
+        })
+    }
+
+    pub fn link_notice(&self, visual: &mut VisualTestContext) -> Option<String> {
+        self.entity
+            .read_with(visual, |r, _| r.link_notice.as_deref().map(str::to_owned))
+    }
+
+    pub fn link_url_for_target(
+        &self,
+        visual: &mut VisualTestContext,
+        target: &str,
+    ) -> Option<String> {
+        self.entity.read_with(visual, |r, _| {
+            r.pane
+                .link_identities
+                .iter()
+                .find(|link| link.target == target)
+                .map(|link| link.url.clone())
+        })
+    }
+
+    pub fn handle_link_to(
+        &self,
+        visual: &mut VisualTestContext,
+        url: &str,
+        destination: Destination,
+    ) {
+        let weak = self.entity.downgrade();
+        visual.update(|window, cx| {
+            reader_link_navigation::handle_link_to(&weak, url, destination, window, cx)
+        });
+    }
+
+    pub fn handle_link(&self, visual: &mut VisualTestContext, url: &str) {
+        let weak = self.entity.downgrade();
+        visual.update(|window, cx| reader_link_navigation::handle_link(&weak, url, window, cx));
+    }
+
+    pub fn scroll_and_mark_landing(
+        &self,
+        visual: &mut VisualTestContext,
+        start: ListOffset,
+        marker: ListOffset,
+        reopen: bool,
+    ) {
+        self.entity.update(visual, |r, cx| {
+            r.scroll_to_position(start, cx);
+            r.pane.navigation.pending_landing = Some(marker);
+            if reopen {
+                r.pane.reopen_as_new_pane();
+            } else {
+                r.pane.navigation.generation = r.pane.navigation.generation.wrapping_add(1);
+            }
+        });
+    }
+
+    pub fn take_pending_landing_item(&self, visual: &mut VisualTestContext) -> Option<usize> {
+        self.entity.update(visual, |r, _| {
+            r.pane.navigation.pending_landing.take().map(|p| p.item_ix)
+        })
+    }
+
+    pub fn exercise_completion_routing(&self, visual: &mut VisualTestContext) {
+        self.entity.update_in(visual, |r, window, cx| {
+            let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&str>::new()));
+            let log = |label: &'static str| {
+                let ran = ran.clone();
+                move |_: &mut Reader, _: &mut Window, _: &mut Context<Reader>| {
+                    ran.borrow_mut().push(label)
+                }
+            };
+            r.run_for_pane(r.pane.id(), window, cx, log("active"));
+            assert_eq!(*ran.borrow(), ["active"], "the active pane runs it now");
+            let closed = reader_panes::PaneId::next();
+            r.run_for_pane(closed, window, cx, log("closed"));
+            let ran_cx = ran.clone();
+            r.run_for_pane_without_window(closed, cx, move |_, _| {
+                ran_cx.borrow_mut().push("closed")
+            });
+            assert_eq!(
+                *ran.borrow(),
+                ["active"],
+                "a closed pane takes its results with it"
+            );
+            assert_eq!(
+                DROPPED_FOR_CLOSED_PANE.with(|dropped| dropped.borrow().clone()),
+                vec![closed, closed],
+                "both closed-pane completions were seen at the boundary"
+            );
+            assert!(
+                r.pane.deferred.is_empty(),
+                "nothing is kept for the active pane"
+            );
+
+            // Work kept while the pane was inactive replays in order on
+            // activation and still checks its own ticket.
+            let stale = r.pane.navigation_ticket();
+            r.pane.navigation.generation = r.pane.navigation.generation.wrapping_add(1);
+            let fresh = r.pane.navigation_ticket();
+            for (ticket, label) in [(stale, "stale"), (fresh, "fresh")] {
+                let ran = ran.clone();
+                r.pane.deferred.push(Box::new(move |this, _, _| {
+                    if this.pane.holds_navigation(ticket) {
+                        ran.borrow_mut().push(label);
+                    }
+                }));
+            }
+            r.resume_active_pane(window, cx);
+            assert_eq!(
+                *ran.borrow(),
+                ["active", "fresh"],
+                "a stale replay changes nothing"
+            );
+            assert!(r.pane.deferred.is_empty());
+            assert_eq!(r.pane.refused, vec![stale]);
+        });
+    }
+
+    pub fn outline_len(&self, visual: &mut VisualTestContext) -> usize {
+        self.entity.read_with(visual, |r, _| r.pane.outline.len())
+    }
+
+    pub fn outline_list_count(&self, visual: &mut VisualTestContext) -> usize {
+        self.entity
+            .read_with(visual, |r, _| r.outline_list.item_count())
+    }
+
+    pub fn set_live_preview(&self, visual: &mut VisualTestContext, enabled: bool) {
+        self.entity
+            .update(visual, |r, _| r.ui_state.live_preview = enabled);
+    }
+
+    pub fn live_preview(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.ui_state.live_preview)
+    }
+
+    pub fn split_restore_pending(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.ui_state.split_restore.is_some())
+    }
+
+    pub fn scroll_top_item(&self, visual: &mut VisualTestContext) -> usize {
+        self.entity.read_with(visual, |r, cx| {
+            r.pane
+                .content
+                .read(cx)
+                .list_state()
+                .logical_scroll_top()
+                .item_ix
+        })
+    }
+
+    pub fn other_scroll_top_item(&self, visual: &mut VisualTestContext) -> usize {
+        self.entity.read_with(visual, |r, cx| {
+            r.split
+                .as_ref()
+                .unwrap()
+                .other
+                .content
+                .read(cx)
+                .list_state()
+                .logical_scroll_top()
+                .item_ix
+        })
+    }
+
+    pub fn recorded_split(&self, visual: &mut VisualTestContext) -> Option<SplitLayout> {
+        self.entity.read_with(visual, |r, cx| r.recorded_split(cx))
+    }
+
+    pub fn document_ready(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity.read_with(visual, |r, _| r.document_ready())
+    }
+}

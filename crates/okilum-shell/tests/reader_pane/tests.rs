@@ -1,0 +1,714 @@
+//! Stage 2 of #773: late document work stays bound to its pane and generation.
+//! One pane is visible; replacing its note and closing it (a fresh surface in
+//! its place) are the two ways a completion becomes stale.
+use ::core::prelude::v1::test;
+use gpui::{px, size, ListOffset, Modifiers};
+use okilum_shell::reader_pane_fixture::{
+    dropped_for_closed_pane, install_and_record_ui_state, Destination, PaneExit, PaneId,
+    PaneReader, EDITED_ELSEWHERE,
+};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn settle(visual: &mut gpui::VisualTestContext) {
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+}
+
+fn fixture(
+    cx: &mut gpui::TestAppContext,
+) -> (PaneReader, &mut gpui::VisualTestContext, tempfile::TempDir) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("notes");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["A", "B", "C"] {
+        std::fs::write(
+            root.join(format!("{name}.md")),
+            format!("# {name}\n\nBody {name}.\n"),
+        )
+        .unwrap();
+    }
+    let (reader, visual) = PaneReader::open(
+        cx,
+        root,
+        Some("A.md".into()),
+        fixture.path().join("state"),
+        fixture.path().join("index"),
+        true,
+    );
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "positive control: fixture opened"
+    );
+    assert!(reader.refused(visual).is_empty());
+    (reader, visual, fixture)
+}
+
+/// Starts opening `rel` and holds its preparation before it may publish.
+fn open_held(
+    reader: &PaneReader,
+    visual: &mut gpui::VisualTestContext,
+    rel: &str,
+) -> async_channel::Sender<()> {
+    let (release, hold) = async_channel::bounded(1);
+    reader.open_note_held(visual, rel, hold);
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "held preparation has not published"
+    );
+    release
+}
+
+#[gpui::test]
+fn pane773_held_preparation_publishes_when_still_current(cx: &mut gpui::TestAppContext) {
+    // Positive control for the hold itself: nothing replaced, so it lands.
+    let (reader, visual, _dir) = fixture(cx);
+    let release = open_held(&reader, visual, "B.md");
+    release.try_send(()).unwrap();
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "B.md");
+    assert!(
+        reader.refused(visual).is_empty(),
+        "a current completion is not refused"
+    );
+}
+
+#[gpui::test]
+fn pane773_late_preparation_after_replace_is_dropped(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let release = open_held(&reader, visual, "B.md");
+    let stale = reader.preparation_ticket(visual);
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "C.md", "replacement published");
+    assert!(reader.refused(visual).is_empty(), "B has not completed yet");
+    release.try_send(()).unwrap();
+    settle(visual);
+    assert_eq!(
+        reader.refused(visual),
+        vec![stale],
+        "the late B completion was observed"
+    );
+    assert_eq!(reader.current_rel(visual), "C.md", "and dropped");
+    assert!(reader.note_source(visual).contains("Body C."));
+}
+
+#[gpui::test]
+fn pane773_late_preparation_after_close_is_dropped(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let release = open_held(&reader, visual, "B.md");
+    let stale = reader.preparation_ticket(visual);
+    let current = reader.reopen_as_new_pane_checking_generations(visual);
+    assert_ne!(current, stale);
+    release.try_send(()).unwrap();
+    settle(visual);
+    // The completion fired and was dropped at the routing boundary for
+    // the closed pane, so no ticket check of the new pane ever saw it.
+    assert_eq!(
+        dropped_for_closed_pane(),
+        vec![stale.pane()],
+        "the late completion was observed and dropped for its closed pane"
+    );
+    assert!(
+        reader.refused(visual).is_empty(),
+        "the new pane never checked it"
+    );
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "and never published into the new pane"
+    );
+    assert!(reader.note_source(visual).contains("Body A."));
+}
+
+#[gpui::test]
+fn pane773_navigation_ticket_needs_pane_and_generation(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let ticket = reader.navigation_ticket(visual);
+    assert!(reader.holds_navigation(visual, ticket), "positive control");
+    reader.bump_navigation_generation(visual);
+    assert!(!reader.holds_navigation(visual, ticket), "newer navigation");
+    let current = reader.navigation_ticket(visual);
+    reader.reopen_as_new_pane(visual);
+    assert!(!reader.holds_navigation(visual, current), "another pane");
+    assert_eq!(reader.refused(visual), vec![ticket, current]);
+}
+
+#[gpui::test]
+fn pane773_landing_for_another_pane_leaves_this_one_alone(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let start = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.),
+    };
+    let marker = ListOffset {
+        item_ix: 1,
+        offset_in_item: px(0.),
+    };
+    for reopen in [false, true] {
+        reader.scroll_and_mark_landing(visual, start, marker, reopen);
+        visual.executor().advance_clock(Duration::from_millis(120));
+        visual.run_until_parked();
+        let pending = reader.take_pending_landing_item(visual);
+        if reopen {
+            assert_eq!(
+                pending,
+                Some(marker.item_ix),
+                "a landing for another pane leaves this one alone"
+            );
+        } else {
+            assert!(
+                pending.is_none(),
+                "positive control: a stale landing in the same pane is cleared"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn pane773_completions_run_for_their_own_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.exercise_completion_routing(visual);
+}
+
+#[gpui::test]
+fn pane773_quit_protection_visits_every_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = reader.vault_root(visual).join("A.md");
+    reader.start_editing(visual, "unsaved ");
+    visual.run_until_parked();
+    let pane = reader.pane_id(visual);
+    let visited: Vec<_> = reader
+        .save_for_close_each_pane(visual)
+        .into_iter()
+        .map(|(id, _, saved)| (id, saved))
+        .collect();
+    assert_eq!(
+        visited,
+        vec![(pane, true)],
+        "each pane once, with its own result"
+    );
+    visual.run_until_parked();
+    assert!(
+        std::fs::read_to_string(&a).unwrap().starts_with("unsaved "),
+        "the pane's edit is saved through the per-pane quit path"
+    );
+}
+
+// Stage 3: one editing owner per file, and pane exits through the existing
+// save/protect/conflict lifecycle. One pane is visible; the hooks are driven
+// directly.
+
+fn note_path(reader: &PaneReader, visual: &mut gpui::VisualTestContext, rel: &str) -> PathBuf {
+    reader.vault_root(visual).join(rel)
+}
+
+fn start_editing(reader: &PaneReader, visual: &mut gpui::VisualTestContext, typed: &str) {
+    reader.start_editing(visual, typed);
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn pane773_one_editing_owner_per_file(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let b = note_path(&reader, visual, "B.md");
+    let other = PaneId::next();
+    assert_eq!(
+        reader.editor_owner(visual, &a),
+        None,
+        "Read mode owns nothing"
+    );
+    assert_eq!(
+        reader.claim_editor(visual, other, &a),
+        Ok(()),
+        "positive control: free file"
+    );
+    start_editing(&reader, visual, "mine ");
+    let pane = reader.pane_id(visual);
+    assert_eq!(reader.editor_owner(visual, &a), Some(pane));
+    assert_eq!(
+        reader.claim_editor(visual, pane, &a),
+        Ok(()),
+        "the owner may keep editing"
+    );
+    assert_eq!(
+        reader.claim_editor(visual, other, &a),
+        Err(pane),
+        "another pane is refused"
+    );
+    assert_eq!(
+        reader.claim_editor(visual, other, &b),
+        Ok(()),
+        "a different file is free"
+    );
+    assert!(reader.leave_source(visual));
+    visual.run_until_parked();
+    assert_eq!(
+        reader.editor_owner(visual, &a),
+        None,
+        "leaving the editor releases ownership"
+    );
+    assert_eq!(reader.claim_editor(visual, other, &a), Ok(()));
+}
+
+#[gpui::test]
+fn pane773_last_pane_close_and_unsplit_keep_editor_and_draft(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    let saved = std::fs::read_to_string(&a).unwrap();
+    start_editing(&reader, visual, "draft ");
+    let pane = reader.pane_id(visual);
+    assert_eq!(
+        reader.close_pane(visual, PaneId::next()),
+        Err(PaneExit::Missing)
+    );
+    assert_eq!(reader.close_pane(visual, pane), Err(PaneExit::LastPane));
+    assert_eq!(reader.unsplit(visual), Err(PaneExit::LastPane));
+    assert!(reader
+        .editing_value(visual)
+        .expect("editor kept")
+        .starts_with("draft "));
+    assert_eq!(reader.editor_owner(visual, &a), Some(pane));
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        saved,
+        "a refused close saves nothing"
+    );
+}
+
+#[gpui::test]
+fn pane773_pane_exit_saves_or_refuses_through_the_lifecycle(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    // Conflict: the file changed on disk under a dirty editor. The guard
+    // refuses and keeps the pane, the editor and the draft.
+    start_editing(&reader, visual, "mine ");
+    std::fs::write(&a, "external\n").unwrap();
+    let pane = reader.pane_id(visual);
+    assert_eq!(
+        reader.guard_pane_exit(visual, PaneId::next()),
+        Err(PaneExit::Missing)
+    );
+    assert_eq!(reader.guard_pane_exit(visual, pane), Err(PaneExit::Refused));
+    assert!(reader
+        .editing_value(visual)
+        .expect("editor kept on refusal")
+        .starts_with("mine "));
+    visual.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+    // Resolved to the disk version and edited again: the guard saves and
+    // releases the editor.
+    reader.resolve_source_and_insert(visual, true, "saved-");
+    visual.run_until_parked();
+    let pane = reader.pane_id(visual);
+    assert_eq!(reader.guard_pane_exit(visual, pane), Ok(()));
+    assert!(reader.editing_value(visual).is_none());
+    assert_eq!(reader.editor_owner(visual, &a), None);
+    visual.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "saved-external\n");
+}
+
+// Stage 4: the second pane. `Reader::pane` is always the active surface;
+// `Reader::split` holds the inactive one beside it.
+
+#[gpui::test]
+fn pane773_split_opens_beside_and_focus_keeps_each_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    assert!(
+        visual.debug_bounds("reader-inactive-pane").is_none(),
+        "one pane at first"
+    );
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "the new pane is active and shows B"
+    );
+    assert_eq!(reader.other_rel(visual), "A.md", "the first pane keeps A");
+    assert!(!reader.split_active_left(visual), "B opened on the right");
+    assert_eq!(reader.history(visual), ["B.md"]);
+    assert!(
+        visual.debug_bounds("reader-inactive-pane").is_some(),
+        "both panes drawn"
+    );
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "focus brings A back as it was"
+    );
+    assert_eq!(reader.history(visual), ["A.md"], "A's history is its own");
+    assert_eq!(reader.other_rel(visual), "C.md");
+    assert_eq!(
+        reader.other_history(visual),
+        ["B.md", "C.md"],
+        "and the other pane keeps its own"
+    );
+}
+
+#[gpui::test]
+fn pane773_click_on_the_inactive_pane_only_focuses_it(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    let layer = visual
+        .debug_bounds("reader-inactive-pane-focus")
+        .expect("the inactive pane's focus layer is drawn");
+    visual.simulate_click(layer.center(), Modifiers::default());
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "the clicked pane is active"
+    );
+    assert_eq!(reader.other_rel(visual), "B.md", "and nothing else changed");
+}
+
+#[gpui::test]
+fn pane773_modified_click_on_a_note_link_opens_it_beside(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, dir) = fixture(cx);
+    std::fs::write(dir.path().join("notes/C.md"), "# C\n\nSee [[B]].\n").unwrap();
+    reader.open_note(visual, "C.md");
+    settle(visual);
+    let url = reader
+        .link_url_for_target(visual, "B")
+        .expect("positive control: the link is prepared");
+    assert_eq!(
+        Destination::of_click(gpui::Modifiers::secondary_key()),
+        Destination::Beside
+    );
+    reader.handle_link_to(visual, &url, Destination::Beside);
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "the link opened in the new pane"
+    );
+    assert_eq!(
+        reader.other_rel(visual),
+        "C.md",
+        "the pane the link was in keeps its note"
+    );
+    // An ordinary click still navigates in place.
+    reader.handle_link(visual, &url);
+    settle(visual);
+    assert_eq!(reader.other_rel(visual), "C.md");
+}
+
+#[gpui::test]
+fn pane773_same_note_can_be_edited_in_one_pane_only(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.toggle_split(visual);
+    settle(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    assert_eq!(
+        reader.other_rel(visual),
+        "A.md",
+        "the split shows A in both panes"
+    );
+    reader.focus_other_pane(visual);
+    settle(visual);
+    start_editing(&reader, visual, "mine ");
+    reader.focus_other_pane(visual);
+    reader.toggle_source(visual);
+    assert!(
+        reader.editing_value(visual).is_none(),
+        "the second pane is refused"
+    );
+    assert_eq!(
+        reader.link_notice(visual).as_deref(),
+        Some(EDITED_ELSEWHERE)
+    );
+    assert!(
+        reader.other_editing_value(visual).is_some(),
+        "the owner keeps its editor"
+    );
+}
+
+#[gpui::test]
+fn pane773_unsplit_runs_the_inactive_panes_guard(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "mine ");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    std::fs::write(&a, "external\n").unwrap();
+    assert_eq!(
+        reader.unsplit(visual),
+        Err(PaneExit::Refused),
+        "A's edit conflicts"
+    );
+    assert!(reader.has_split(visual), "the layout stays split");
+    assert!(reader
+        .other_editing_value(visual)
+        .expect("A keeps its editor")
+        .starts_with("mine "));
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "the active pane is untouched"
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+}
+
+#[gpui::test]
+fn pane773_unsplit_keeps_the_active_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    let b = reader.pane_id(visual);
+    assert_eq!(reader.unsplit(visual), Ok(()));
+    assert!(!reader.has_split(visual));
+    assert_eq!(reader.pane_id(visual), b, "the active pane stays");
+    assert_eq!(reader.current_rel(visual), "B.md");
+    settle(visual);
+    assert!(visual.debug_bounds("reader-inactive-pane").is_none());
+}
+
+#[gpui::test]
+fn pane773_quit_protection_saves_the_inactive_pane_too(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "unsaved ");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    let results = reader.save_for_close_each_pane(visual);
+    assert_eq!(results.len(), 2, "both panes are visited");
+    assert!(results.iter().all(|(_, _, saved)| *saved));
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "order restored after the visit"
+    );
+    settle(visual);
+    assert!(std::fs::read_to_string(&a).unwrap().starts_with("unsaved "));
+}
+
+#[gpui::test]
+fn pane773_a_pane_loading_in_the_background_publishes_on_activation(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let (release, hold) = async_channel::bounded(1);
+    reader.open_beside_held_and_focus_other(visual, "B.md", hold);
+    settle(visual);
+    release.try_send(()).unwrap();
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "A.md",
+        "the active pane was never touched"
+    );
+    assert_eq!(
+        reader.other_rel(visual),
+        "",
+        "B waits while its pane is inactive"
+    );
+    assert!(
+        !reader.other_deferred_empty(visual),
+        "positive control: the result was kept"
+    );
+    reader.focus_other_pane(visual);
+    settle(visual);
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "B publishes when its pane is active"
+    );
+    assert_eq!(reader.other_rel(visual), "A.md");
+}
+
+#[gpui::test]
+fn pane773_window_close_refuses_while_the_inactive_pane_cannot_save(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    let a = note_path(&reader, visual, "A.md");
+    start_editing(&reader, visual, "mine ");
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    // A, now inactive, conflicts with the disk; B (active) is clean.
+    std::fs::write(&a, "external\n").unwrap();
+    assert!(
+        !reader.prepare_window_close(visual),
+        "the window stays open while the inactive pane's edit is unsaved"
+    );
+    assert!(reader
+        .other_editing_value(visual)
+        .expect("A keeps its editor")
+        .starts_with("mine "));
+    assert_eq!(
+        reader.current_rel(visual),
+        "B.md",
+        "pane order restored after the visit"
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+}
+
+#[gpui::test]
+fn pane773_window_close_saves_both_clean_panes(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _dir) = fixture(cx);
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    assert!(
+        reader.prepare_window_close(visual),
+        "positive control: nothing to refuse"
+    );
+}
+
+#[gpui::test]
+fn pane773_unsplit_leaves_no_window_state_from_the_closed_pane(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, dir) = fixture(cx);
+    std::fs::write(
+        dir.path().join("notes/B.md"),
+        "# B\n\n## One\n\nText.\n\n## Two\n\nText.\n\n## Three\n\nText.\n",
+    )
+    .unwrap();
+    reader.open_beside(visual, "B.md");
+    settle(visual);
+    start_editing(&reader, visual, "edit ");
+    assert!(
+        reader.outline_len(visual) > 1,
+        "positive control: B has several headings"
+    );
+    reader.focus_other_pane(visual);
+    assert_eq!(reader.current_rel(visual), "A.md");
+    reader.set_live_preview(visual, true);
+    assert_eq!(reader.unsplit(visual), Ok(()), "B's clean edit leaves");
+    assert!(!reader.has_split(visual));
+    assert_eq!(
+        reader.outline_list_count(visual),
+        reader.outline_len(visual),
+        "«On this page» rows are A's, not the closed pane's"
+    );
+    assert!(
+        reader.live_preview(visual),
+        "the closed pane's editor did not change it"
+    );
+}
+
+/// #3522: a vault saved with a split reopens with both notes, the saved active
+/// side and divider; a missing second note leaves the first one alone.
+fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile::TempDir {
+    use okilum_shell_kit::reader_ui_state::{Layout, Position, SplitLayout, Visit};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    let long = |name: &str| {
+        (0..40)
+            .map(|i| format!("## {name} {i}\n\n{name} paragraph {i}.\n\n"))
+            .collect::<String>()
+    };
+    std::fs::write(root.join("Meadow.md"), long("Meadow")).unwrap();
+    if keep_second {
+        std::fs::write(root.join("Cedar.md"), long("Cedar")).unwrap();
+    }
+    let directory = fixture.path().join("state");
+    let saved = Layout {
+        note: "Meadow.md".into(),
+        position: Position {
+            item: 6,
+            offset: 0.,
+        },
+        history: vec![Visit {
+            note: "Meadow.md".into(),
+            position: Position {
+                item: 6,
+                offset: 0.,
+            },
+        }],
+        split: Some(SplitLayout {
+            note: "Cedar.md".into(),
+            history: vec![Visit {
+                note: "Cedar.md".into(),
+                position: Position {
+                    item: 11,
+                    offset: 0.,
+                },
+            }],
+            position: Position {
+                item: 11,
+                offset: 0.,
+            },
+            active_left: false,
+            left_ratio: 0.25,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cx.update(|cx| install_and_record_ui_state(&directory, &root, saved, cx));
+    let (reader, visual) = PaneReader::open(
+        cx,
+        root,
+        None,
+        directory,
+        fixture.path().join("index"),
+        false,
+    );
+    for _ in 0..20 {
+        visual.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        settle(visual);
+    }
+    assert_eq!(
+        reader.current_rel(visual),
+        "Meadow.md",
+        "the active note is restored"
+    );
+    assert!(
+        !reader.split_restore_pending(visual),
+        "the restore finished"
+    );
+    if keep_second {
+        assert!(reader.has_split(visual), "the split is restored");
+        assert_eq!(reader.other_rel(visual), "Cedar.md");
+        assert!(
+            !reader.split_active_left(visual),
+            "the active pane stays on the right"
+        );
+        assert_eq!(reader.split_left_ratio(visual), 0.25);
+        assert_eq!(
+            reader.other_scroll_top_item(visual),
+            11,
+            "the other pane lands at its saved section"
+        );
+        assert_eq!(
+            reader.scroll_top_item(visual),
+            6,
+            "the active pane keeps its own section"
+        );
+        let recorded = reader.recorded_split(visual).unwrap();
+        assert_eq!(recorded.note, "Cedar.md");
+        assert!(!recorded.active_left);
+        assert_eq!(recorded.position.item, 11);
+    } else {
+        assert!(
+            !reader.has_split(visual),
+            "a missing second note restores one pane"
+        );
+        assert!(
+            reader.document_ready(visual),
+            "the remaining note is usable"
+        );
+    }
+    fixture
+}
+
+#[gpui::test]
+fn split3522_relaunch_restores_both_panes(cx: &mut gpui::TestAppContext) {
+    let _fixture = restored_split(cx, true);
+}
+
+#[gpui::test]
+fn split3522_missing_second_note_restores_one_pane(cx: &mut gpui::TestAppContext) {
+    let _fixture = restored_split(cx, false);
+}

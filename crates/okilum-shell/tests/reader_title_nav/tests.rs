@@ -1,6 +1,11 @@
-use super::*;
 use ::core::prelude::v1::test;
-use gpui::{size, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{point, px, size, Modifiers, TestAppContext, VisualTestContext};
+use okilum_shell::reader_title_nav_fixture::{
+    contexts, disambiguate, in_folder, location, reader_sidebar, switcher_face, Entry, Menu, Scope,
+    TitleNavReader,
+};
+use std::path::Path;
+use std::time::Duration;
 
 #[test]
 fn the_switcher_names_projects_or_the_active_project() {
@@ -168,33 +173,8 @@ fn open_reader<'a>(
     cx: &'a mut TestAppContext,
     fixture: &Path,
     vault: &Path,
-) -> (Entity<Reader>, &'a mut VisualTestContext) {
-    cx.update(|cx| {
-        cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.to_owned()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(fixture.join("index")),
-                    session_directory: Some(fixture.join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    visual.simulate_resize(size(px(1400.), px(900.)));
-    visual.run_until_parked();
-    (reader.unwrap(), visual)
+) -> (TitleNavReader, &'a mut VisualTestContext) {
+    TitleNavReader::open(cx, fixture, vault)
 }
 
 fn write_project(vault: &Path, folder: &str) {
@@ -218,13 +198,6 @@ fn click(visual: &mut VisualTestContext, selector: &'static str) {
     visual.run_until_parked();
 }
 
-fn paths(view: &Reader, menu: Menu) -> Vec<String> {
-    view.nav_entries(menu, reader_sidebar::now())
-        .into_iter()
-        .map(|e| e.path)
-        .collect()
-}
-
 #[gpui::test]
 fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut TestAppContext) {
     let fixture = tempfile::tempdir().unwrap();
@@ -242,20 +215,20 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
     let now = reader_sidebar::now();
-    reader.update(visual, |view, cx| {
-        view.sidebar.recent = vec![
+    reader.set_recent_and_pinned(
+        visual,
+        vec![
             ("Dev/Areas/App/design/rules.md".into(), now - 60),
             ("Other/far.md".into(), now - 120),
             ("@Private/hidden.md".into(), now - 150),
             ("Dev/Areas/App/plan.md".into(), now - 3_600),
-        ];
-        view.sidebar.pinned = vec![
+        ],
+        vec![
             "Other/far.md".into(),
             "Dev/Areas/App".into(),
             "@Private/hidden.md".into(),
-        ];
-        cx.notify();
-    });
+        ],
+    );
     visual.run_until_parked();
 
     // #3669/#3720: panel toggle, vault, Projects, Pinned, search, then
@@ -290,24 +263,27 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     assert!(visual.debug_bounds("sidebar-vault-title").is_none());
 
     // The vault: everything but hidden notes (#635), no scope switch.
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.nav_scope(), None);
-        assert_eq!(
-            paths(view, Menu::Recent),
-            [
-                "Dev/Areas/App/design/rules.md",
-                "Other/far.md",
-                "Dev/Areas/App/plan.md"
-            ]
-        );
-        assert_eq!(paths(view, Menu::Pinned), ["Other/far.md", "Dev/Areas/App"]);
-        let pinned = view.nav_entries(Menu::Pinned, now);
-        assert!(pinned[1].folder && !pinned[0].folder);
-        assert_eq!(
-            view.nav_entries(Menu::Recent, now)[0].age.as_deref(),
-            Some("1m")
-        );
-    });
+    assert_eq!(reader.nav_scope(visual), None);
+    assert_eq!(
+        reader.nav_paths(visual, Menu::Recent),
+        [
+            "Dev/Areas/App/design/rules.md",
+            "Other/far.md",
+            "Dev/Areas/App/plan.md"
+        ]
+    );
+    assert_eq!(
+        reader.nav_paths(visual, Menu::Pinned),
+        ["Other/far.md", "Dev/Areas/App"]
+    );
+    let pinned = reader.nav_entries(visual, Menu::Pinned, now);
+    assert!(pinned[1].folder && !pinned[0].folder);
+    assert_eq!(
+        reader.nav_entries(visual, Menu::Recent, now)[0]
+            .age
+            .as_deref(),
+        Some("1m")
+    );
     click(visual, "title-recent");
     assert!(visual.debug_bounds("recent-gallery-overlay").is_some());
     assert!(visual.debug_bounds("recent-gallery-card-2").is_some());
@@ -330,7 +306,7 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     assert!(visual.debug_bounds("recent-gallery-overlay").is_none());
-    reader.read_with(visual, |view, _| assert_eq!(view.title_nav.menu, None));
+    assert_eq!(reader.title_nav_menu(visual), None);
 
     // ⌘K from an open menu replaces it, so Escape then closes the palette
     // instead of a menu drawn over it.
@@ -338,33 +314,25 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     visual.simulate_keystrokes("ctrl-k");
     visual.run_until_parked();
     assert!(visual.debug_bounds("recent-gallery-overlay").is_none());
-    reader.read_with(visual, |view, _| {
-        assert!(view.quick_open.open);
-        assert_eq!(view.title_nav.menu, None);
-    });
+    assert!(reader.quick_open_open(visual));
+    assert_eq!(reader.title_nav_menu(visual), None);
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| assert!(!view.quick_open.open));
+    assert!(!reader.quick_open_open(visual));
 
     // A project: its notes by default.
     let project = okilum_t3::projects::Project::read(&vault.join("Dev/Areas/App")).unwrap();
-    visual.update(|window, cx| {
-        reader.update(cx, |view, cx| {
-            view.enter_vault_project(project.clone(), window, cx)
-        })
-    });
+    reader.enter_vault_project(visual, project.clone());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.nav_scope(), Some(Scope::Project));
-        assert_eq!(
-            paths(view, Menu::Recent),
-            ["Dev/Areas/App/design/rules.md", "Dev/Areas/App/plan.md"]
-        );
-        let entries = view.nav_entries(Menu::Recent, now);
-        assert_eq!(entries[0].location.as_deref(), Some("design"));
-        assert_eq!(entries[1].location, None);
-        assert_eq!(paths(view, Menu::Pinned), ["Dev/Areas/App"]);
-    });
+    assert_eq!(reader.nav_scope(visual), Some(Scope::Project));
+    assert_eq!(
+        reader.nav_paths(visual, Menu::Recent),
+        ["Dev/Areas/App/design/rules.md", "Dev/Areas/App/plan.md"]
+    );
+    let entries = reader.nav_entries(visual, Menu::Recent, now);
+    assert_eq!(entries[0].location.as_deref(), Some("design"));
+    assert_eq!(entries[1].location, None);
+    assert_eq!(reader.nav_paths(visual, Menu::Pinned), ["Dev/Areas/App"]);
     click(visual, "title-pinned");
     assert!(visual.debug_bounds("title-nav-pinned").is_some());
     assert!(visual.debug_bounds("title-nav-entry-0").is_some());
@@ -378,9 +346,7 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     assert!(visual
         .debug_bounds("recent-gallery-scope-project")
         .is_none());
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.nav_scope(), Some(Scope::Project))
-    });
+    assert_eq!(reader.nav_scope(visual), Some(Scope::Project));
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
     // Pinned retains and persists its project/vault scope control.
@@ -388,10 +354,8 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     click(visual, "title-nav-scope-vault");
     assert!(visual.debug_bounds("title-nav-pinned").is_some());
     assert!(visual.debug_bounds("title-nav-entry-1").is_some());
-    let saved = reader.read_with(visual, |view, _| {
-        assert_eq!(view.nav_scope(), Some(Scope::Vault));
-        view.sidebar_path.clone().unwrap()
-    });
+    assert_eq!(reader.nav_scope(visual), Some(Scope::Vault));
+    let saved = reader.sidebar_path(visual).unwrap();
     visual.run_until_parked();
     assert!(reader_sidebar::State::load(&saved)
         .nav_all_vault
@@ -403,30 +367,26 @@ fn everywhere_stays_global_while_pinned_remembers_the_project_scope(cx: &mut Tes
     // never opens a note, and Enter closes the overlay after navigation.
     visual.simulate_keystrokes("right enter");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, "Other/far.md");
-        assert!(!view.recent_switcher.open());
-        assert_eq!(view.title_nav.menu, None);
-    });
+    assert_eq!(reader.current_rel(visual), "Other/far.md");
+    assert!(!reader.recent_switcher_open(visual));
+    assert_eq!(reader.title_nav_menu(visual), None);
 
     // Leaving drops the scope; re-entering remembers All vault.
-    visual.update(|window, cx| reader.update(cx, |view, cx| view.leave_vault_project(window, cx)));
+    reader.leave_vault_project(visual);
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| assert_eq!(view.nav_scope(), None));
-    visual.update(|window, cx| {
-        reader.update(cx, |view, cx| view.enter_vault_project(project, window, cx))
-    });
+    assert_eq!(reader.nav_scope(visual), None);
+    reader.enter_vault_project(visual, project);
     visual.run_until_parked();
-    reader.update(visual, |view, cx| {
-        assert_eq!(view.nav_scope(), Some(Scope::Vault));
-        view.set_nav_scope(Scope::Project, cx);
-        assert_eq!(view.nav_scope(), Some(Scope::Project));
-        assert!(view.sidebar.nav_all_vault.is_empty());
-        // Show hidden files brings hidden notes back, as in the tree.
-        view.set_nav_scope(Scope::Vault, cx);
-        view.toggle_hidden_files(cx);
-        assert!(paths(view, Menu::Recent).contains(&"@Private/hidden.md".to_owned()));
-    });
+    assert_eq!(reader.nav_scope(visual), Some(Scope::Vault));
+    reader.set_nav_scope(visual, Scope::Project);
+    assert_eq!(reader.nav_scope(visual), Some(Scope::Project));
+    assert!(reader.nav_all_vault_empty(visual));
+    // Show hidden files brings hidden notes back, as in the tree.
+    reader.set_nav_scope(visual, Scope::Vault);
+    reader.toggle_hidden_files(visual);
+    assert!(reader
+        .nav_paths(visual, Menu::Recent)
+        .contains(&"@Private/hidden.md".to_owned()));
 }
 
 #[gpui::test]
@@ -442,40 +402,32 @@ fn recent_gallery_shows_cards_beyond_the_old_list_cap_and_narrow_windows_keep_gl
         std::fs::write(vault.join(format!("n{i}.md")), format!("# N{i}\n")).unwrap();
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
-    reader.update(visual, |view, cx| {
-        let now = reader_sidebar::now();
-        view.sidebar.recent = (0..total)
+    let now = reader_sidebar::now();
+    reader.set_recent(
+        visual,
+        (0..total)
             .map(|i| (format!("n{i}.md"), now - i as u64))
-            .collect();
-        cx.notify();
-    });
+            .collect(),
+    );
     visual.run_until_parked();
     let wide = visual.debug_bounds("title-recent").unwrap();
     click(visual, "title-recent");
     // #2329 replaces the trimmed list/Show all footer with at most 40 cards.
     // Prove both the inventory bound and an actual card beyond the old list cap.
-    reader.read_with(visual, |view, _| {
-        let expected = (0..40).map(|i| format!("n{i}.md")).collect::<Vec<_>>();
-        assert_eq!(view.recent_switcher.gallery_paths(), expected);
-    });
+    let expected = (0..40).map(|i| format!("n{i}.md")).collect::<Vec<_>>();
+    assert_eq!(reader.gallery_paths(visual), expected);
     assert!(visual.debug_bounds("title-nav-show-all").is_none());
     visual.simulate_input("n39.md");
     visual.run_until_parked();
-    reader.read_with(visual, |view, cx| {
-        assert_eq!(
-            view.pane.current_rel, "note.md",
-            "search alone is not navigation"
-        );
-        assert_eq!(
-            view.recent_switcher.gallery_selection(cx).as_deref(),
-            Some("n39.md")
-        );
-    });
+    assert_eq!(
+        reader.current_rel(visual),
+        "note.md",
+        "search alone is not navigation"
+    );
+    assert_eq!(reader.gallery_selection(visual).as_deref(), Some("n39.md"));
     click(visual, "recent-gallery-card-39");
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, "n39.md");
-        assert!(!view.recent_switcher.open());
-    });
+    assert_eq!(reader.current_rel(visual), "n39.md");
+    assert!(!reader.recent_switcher_open(visual));
     click(visual, "title-recent");
     assert!(visual.debug_bounds("recent-gallery-overlay").is_some());
     // An outside press closes the menu.
@@ -506,30 +458,15 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     }
     std::fs::write(vault.join("note.md"), "# Retained note\n").unwrap();
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
-    reader.update(visual, |view, cx| {
-        view.fixture_t3_projects(
-            &[("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")],
-            cx,
-        );
-    });
-    let tree_before = reader.read_with(visual, |view, _| {
-        view.tree
-            .rows
-            .iter()
-            .map(|r| r.path.clone())
-            .collect::<Vec<_>>()
-    });
+    reader.fixture_t3_projects(
+        visual,
+        &[("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")],
+    );
+    let tree_before = reader.tree_row_paths(visual);
 
     // #1519: outside a project the switcher says «Projects», never the
     // vault's name (that lives in the sidebar header).
-    let label = |visual: &mut VisualTestContext| {
-        reader.read_with(visual, |view, _| {
-            switcher_face(view.project_navigation.active.as_ref())
-                .0
-                .to_string()
-        })
-    };
-    assert_eq!(label(visual), "Projects");
+    assert_eq!(reader.switcher_label(visual), "Projects");
     click(visual, "title-switcher");
     visual.update(|window, cx| window.draw(cx).clear(cx));
     let switcher = visual.debug_bounds("title-switcher").unwrap();
@@ -547,22 +484,20 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     // A second press on the switcher closes it.
     click(visual, "title-switcher");
     assert!(visual.debug_bounds("projects-picker").is_none());
-    reader.read_with(visual, |view, _| assert!(!view.title_nav.switcher_open));
+    assert!(!reader.switcher_open(visual));
 
     // Choose a project: it enters through the existing pipeline.
     click(visual, "title-switcher");
     click(visual, "project-choice-1");
-    reader.read_with(visual, |view, _| {
-        assert_eq!(
-            view.project_navigation.active.as_ref().unwrap().folder,
-            vault.join("Dev/Areas/App")
-        );
-        assert!(!view.title_nav.switcher_open);
-        assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
-        assert!(view.viewing_t3_dashboard());
-        assert_eq!(view.tree.scope(), "");
-        assert!(view.tree.rows.iter().map(|r| &r.path).eq(&tree_before));
-    });
+    assert_eq!(
+        reader.active_project_folder(visual).unwrap(),
+        vault.join("Dev/Areas/App")
+    );
+    assert!(!reader.switcher_open(visual));
+    assert_eq!(reader.recent_t3_projects(visual), ["App"]);
+    assert!(reader.viewing_t3_dashboard(visual));
+    assert_eq!(reader.tree_scope(visual), "");
+    assert_eq!(reader.tree_row_paths(visual), tree_before);
     // As in `click`: cached views do not replay debug selectors.
     visual.update(|window, _| window.refresh());
     visual.run_until_parked();
@@ -570,69 +505,56 @@ fn the_switcher_opens_the_shared_picker_enters_and_leaves(cx: &mut TestAppContex
     assert!(visual.debug_bounds("reader-files").is_none());
     assert!(visual.debug_bounds("title-vault").is_some());
     assert!(visual.debug_bounds("sidebar-tree-body").is_none());
-    assert_eq!(label(visual), "App", "inside a project: its name");
+    assert_eq!(
+        reader.switcher_label(visual),
+        "App",
+        "inside a project: its name"
+    );
 
     // Switch straight to another project from the same menu.
     click(visual, "title-switcher");
-    let switcher_picker = reader.read_with(visual, |view, _| {
-        view.project_navigation.switcher.clone().unwrap()
-    });
     // The 01.12 popover lists each project once: no Recent group repeats it.
-    switcher_picker.read_with(visual, |picker, _| {
-        let groups = picker.model().groups();
-        assert!(groups.iter().all(|group| group.label != "Recent"));
-        assert!(groups
-            .iter()
-            .flat_map(|group| &group.rows)
-            .any(|row| row.project.name == "App"));
-    });
+    let (group_labels, project_names) = reader.switcher_group_labels_and_project_names(visual);
+    assert!(group_labels.iter().all(|label| label != "Recent"));
+    assert!(project_names.iter().any(|name| name == "App"));
     visual.simulate_input("studio");
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(
-            view.project_navigation.active.as_ref().unwrap().folder,
-            vault.join("Music/Areas/Studio")
-        );
-        assert_eq!(view.sidebar.recent_t3_projects, ["Studio", "App"]);
-        assert!(view.viewing_t3_dashboard());
-        assert!(view.tree.rows.iter().map(|r| &r.path).eq(&tree_before));
-    });
+    assert_eq!(
+        reader.active_project_folder(visual).unwrap(),
+        vault.join("Music/Areas/Studio")
+    );
+    assert_eq!(reader.recent_t3_projects(visual), ["Studio", "App"]);
+    assert!(reader.viewing_t3_dashboard(visual));
+    assert_eq!(reader.tree_row_paths(visual), tree_before);
 
     // Leave project sits at the foot of the same menu.
     click(visual, "title-switcher");
     click(visual, "projects-picker-leave");
-    assert_eq!(label(visual), "Projects", "left the project");
-    reader.read_with(visual, |view, _| {
-        assert!(view.project_navigation.active.is_none());
-        assert!(!view.title_nav.switcher_open);
-        assert_eq!(
-            view.tree
-                .rows
-                .iter()
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>(),
-            tree_before
-        );
-    });
+    assert_eq!(
+        reader.switcher_label(visual),
+        "Projects",
+        "left the project"
+    );
+    assert!(reader.active_project_folder(visual).is_none());
+    assert!(!reader.switcher_open(visual));
+    assert_eq!(reader.tree_row_paths(visual), tree_before);
     assert!(visual.debug_bounds("projects-picker").is_none());
     // Esc closes the switcher too.
     click(visual, "title-switcher");
     assert!(visual.debug_bounds("projects-picker").is_some());
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| assert!(!view.title_nav.switcher_open));
+    assert!(!reader.switcher_open(visual));
     // ⌘K from the open switcher replaces it with the palette.
     click(visual, "title-switcher");
     visual.simulate_keystrokes("ctrl-k");
     visual.run_until_parked();
     assert!(visual.debug_bounds("projects-picker").is_none());
-    reader.read_with(visual, |view, _| {
-        assert!(view.quick_open.open && !view.title_nav.switcher_open);
-    });
+    assert!(reader.quick_open_open(visual) && !reader.switcher_open(visual));
     visual.simulate_keystrokes("escape");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| assert!(!view.quick_open.open));
+    assert!(!reader.quick_open_open(visual));
 }
 
 /// #2329: Recent uses a search-focused gallery. Control release/Tab must not
@@ -647,27 +569,26 @@ fn recent_gallery_arrows_wrap_without_starting_the_ctrl_tab_switcher(cx: &mut Te
         std::fs::write(vault.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
-    reader.update(visual, |view, cx| {
-        let now = reader_sidebar::now();
-        view.sidebar.recent = vec![
+    let now = reader_sidebar::now();
+    reader.set_recent(
+        visual,
+        vec![
             ("a.md".into(), now - 60),
             ("b.md".into(), now - 120),
             ("c.md".into(), now - 180),
-        ];
-        cx.notify();
-    });
+        ],
+    );
     visual.run_until_parked();
     click(visual, "title-recent");
     assert!(visual.debug_bounds("recent-gallery-overlay").is_some());
     let selected = |visual: &mut VisualTestContext| {
-        reader.read_with(visual, |view, cx| {
-            assert_eq!(view.title_nav.menu, None);
-            assert_eq!(
-                view.pane.current_rel, "note.md",
-                "highlight is not navigation"
-            );
-            view.recent_switcher.gallery_selection(cx).unwrap()
-        })
+        assert_eq!(reader.title_nav_menu(visual), None);
+        assert_eq!(
+            reader.current_rel(visual),
+            "note.md",
+            "highlight is not navigation"
+        );
+        reader.gallery_selection(visual).unwrap()
     };
     assert_eq!(selected(visual), "a.md");
     visual.simulate_keystrokes("ctrl-tab");
@@ -687,31 +608,22 @@ fn recent_gallery_arrows_wrap_without_starting_the_ctrl_tab_switcher(cx: &mut Te
     }
     visual.simulate_keystrokes("left left enter");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(view.pane.current_rel, "b.md");
-        assert!(!view.recent_switcher.open());
-    });
+    assert_eq!(reader.current_rel(visual), "b.md");
+    assert!(!reader.recent_switcher_open(visual));
     assert!(visual.debug_bounds("recent-gallery-overlay").is_none());
     click(visual, "title-recent");
     visual.simulate_keystrokes("right escape");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert!(!view.recent_switcher.open());
-        assert_eq!(view.pane.current_rel, "b.md");
-    });
+    assert!(!reader.recent_switcher_open(visual));
+    assert_eq!(reader.current_rel(visual), "b.md");
 
     // Closed menu: ⌃Tab is the recent switcher, as before.
-    reader.update_in(visual, |view, window, cx| {
-        view.focus_handle.focus(window, cx);
-        window.activate_window();
-    });
+    reader.focus_window(visual);
     visual.run_until_parked();
     visual.simulate_keystrokes("ctrl-tab");
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert!(view.recent_switcher.open());
-        assert_eq!(view.title_nav.menu, None);
-    });
+    assert!(reader.recent_switcher_open(visual));
+    assert_eq!(reader.title_nav_menu(visual), None);
     visual.simulate_keystrokes("ctrl-escape");
     visual.run_until_parked();
     assert!(visual.debug_bounds("recent-switcher").is_none());
@@ -735,40 +647,7 @@ fn issue2847_underscore_notes_remain_in_recent_pinned_and_inbox(cx: &mut TestApp
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
     let now = reader_sidebar::now();
-    reader.update(visual, |view, _| {
-        assert!(!view.sidebar.show_hidden);
-        view.sidebar.recent = paths.iter().map(|p| ((*p).into(), now)).collect();
-        view.sidebar.pinned = paths.iter().map(|p| (*p).into()).collect();
-        let inbox = reader_sidebar::compute_inbox(
-            &view.vault,
-            &mut std::collections::BTreeMap::new(),
-            true,
-            now,
-            |_| Some(now),
-        );
-        for path in paths {
-            let visible = !path.starts_with('@');
-            for menu in [Menu::Recent, Menu::Pinned] {
-                assert_eq!(
-                    view.nav_entries(menu, now)
-                        .iter()
-                        .any(|row| row.path == path),
-                    visible,
-                    "navigation {path}"
-                );
-            }
-            assert_eq!(
-                inbox
-                    .iter()
-                    .any(|item| item.path == path && !view.tree.hidden_by_preference(path)),
-                visible,
-                "inbox {path}"
-            );
-        }
-        assert_eq!(view.tree.index_of("Legacy"), reader_tree::FolderIndex::None);
-        assert!(view.tree.folders().contains(&"_Assets/Templates".into()));
-        assert!(!view.tree.folders().contains(&"@Private".into()));
-    });
+    reader.assert_underscore_notes_visibility(visual, &paths, now);
 }
 
 #[gpui::test]
@@ -783,31 +662,31 @@ fn forty_older_vault_rows_do_not_hide_a_newer_archive_shortcut(cx: &mut TestAppC
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
     let (now, archive) = (reader_sidebar::now(), fixture.path().join("archive"));
-    reader.update(visual, |view, _| {
-        view.sidebar.recent = (0..40)
-            .map(|n| (format!("{n}.md"), now - 3_600 - n))
-            .collect();
-        view.sidebar.recent.push(("note.md".into(), 0));
-        view.sidebar.archive_shortcuts = Some(reader_sidebar::cutover::ArchiveShortcuts {
+    let mut recent: Vec<_> = (0..40)
+        .map(|n| (format!("{n}.md"), now - 3_600 - n))
+        .collect();
+    recent.push(("note.md".into(), 0));
+    reader.set_recent(visual, recent);
+    reader.set_archive_shortcuts(
+        visual,
+        reader_sidebar::cutover::ArchiveShortcuts {
             root: archive.clone(),
             vault_id: "archive".into(),
             recent: vec![("moved.md".into(), now - 60)],
             pinned: Vec::new(),
-        });
-    });
-    reader.read_with(visual, |view, _| {
-        let entries = view.recent_gallery_entries();
-        assert_eq!(entries.len(), 40, "{entries:?}");
-        assert_eq!(entries[0].path, archive.join("moved.md").to_string_lossy());
-        assert_eq!(
-            (entries[1].path.as_str(), entries[39].path.as_str()),
-            ("0.md", "38.md")
-        );
-        // A placeholder time 0 is unknown, as in outside rows.
-        let rows = view.nav_entries(Menu::Recent, now);
-        let note = rows.iter().find(|row| row.path == "note.md").unwrap();
-        assert_eq!((note.at, note.age.as_deref()), (None, None));
-    });
+        },
+    );
+    let entries = reader.recent_gallery_entries(visual);
+    assert_eq!(entries.len(), 40, "{entries:?}");
+    assert_eq!(entries[0].path, archive.join("moved.md").to_string_lossy());
+    assert_eq!(
+        (entries[1].path.as_str(), entries[39].path.as_str()),
+        ("0.md", "38.md")
+    );
+    // A placeholder time 0 is unknown, as in outside rows.
+    let rows = reader.nav_entries(visual, Menu::Recent, now);
+    let note = rows.iter().find(|row| row.path == "note.md").unwrap();
+    assert_eq!((note.at, note.age.as_deref()), (None, None));
 }
 
 #[gpui::test]
@@ -825,7 +704,7 @@ fn a_newer_standalone_open_lifts_its_current_vault_row(cx: &mut TestAppContext) 
         std::fs::write(dir.join(file), "# Title\n").unwrap();
     }
     let (reader, visual) = open_reader(cx, fixture.path(), &vault);
-    let root = reader.read_with(visual, |view, _| view.vault_root.clone());
+    let root = reader.vault_root(visual);
     let record = |root: &Path, path: &str, at: u64, single_file: bool| serde_json::json!({"root": root, "path": path, "at": at, "single_file": single_file});
     let history = serde_json::json!({"schema": 1, "recent_documents": [
         record(&root.join("sub"), "note.md", 300, true),
@@ -834,21 +713,17 @@ fn a_newer_standalone_open_lifts_its_current_vault_row(cx: &mut TestAppContext) 
     ]});
     let state = fixture.path().join("state/update-session.json");
     std::fs::write(state, history.to_string()).unwrap();
-    reader.update_in(visual, |view, window, cx| {
-        view.sidebar.recent = vec![("sub/note.md".into(), 100)];
-        view.toggle_recent_gallery(window, cx);
-    });
+    reader.set_recent(visual, vec![("sub/note.md".into(), 100)]);
+    reader.toggle_recent_gallery(visual);
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        let entries = view.recent_gallery_entries();
-        let rows: Vec<_> = entries
-            .iter()
-            .map(|row| (row.path.as_str(), row.at))
-            .collect();
-        let far = other.join("far.md").to_string_lossy().into_owned();
-        assert_eq!(
-            rows,
-            [("sub/note.md", Some(300)), (far.as_str(), Some(200))]
-        );
-    });
+    let entries = reader.recent_gallery_entries(visual);
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|row| (row.path.as_str(), row.at))
+        .collect();
+    let far = other.join("far.md").to_string_lossy().into_owned();
+    assert_eq!(
+        rows,
+        [("sub/note.md", Some(300)), (far.as_str(), Some(200))]
+    );
 }
