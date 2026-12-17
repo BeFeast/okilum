@@ -33,12 +33,12 @@ pub(super) struct Prompt {
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(
+        gpui::key_binding(
             QUEUE_AGENT_EDIT_KEY,
             QueueAgentEdit,
             Some("Reader && !ReaderTree"),
         ),
-        KeyBinding::new(
+        gpui::key_binding(
             QUEUE_AGENT_EDIT_KEY,
             QueueAgentEdit,
             Some("ReaderSource > Input"),
