@@ -118,6 +118,11 @@ done
 # and okilum-shell (Reader-integration, including links), with the same non-empty control.
 run_tests okilum-shell-project --lib 'project::' "${manager_skip[@]}"
 run_tests okilum-shell --lib 'project::'
+# Project Reader integration tests run from the reader-test-support target (#3981).
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=project 'project::'
+cargo_args=("${base_cargo_args[@]}")
 
 # #2520: the shell gateway must execute on macOS without a WKWebView;
 # include existing navigation, read-only summaries, session and Board regressions.
@@ -128,7 +133,11 @@ run_tests okilum-t3 --lib board::
 # #2442: release-profile dependency fixtures and Sync macro imports must also run.
 run_tests okilum-shell-logs --lib reader_log::remote::
 run_tests okilum-shell-sync --lib reader_settings_sync::
-run_tests okilum-shell --lib reader_settings_sync::
+# Sync settings Reader integration tests run from the reader-test-support target (#3981).
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_settings_sync reader_settings_sync::
+cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-sync-controller --test=first_computer ""
 run_tests okilum-sync-controller --lib direct::lan::tests::
 run_tests okilum-core --lib capture::attachments::tests::receipt_lookup_bounds_and_exact_ledger_binding_fail_closed --exact

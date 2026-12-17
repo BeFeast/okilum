@@ -39,7 +39,7 @@ pub(crate) fn open_rename(root: PathBuf, window: &mut Window, cx: &mut App) {
     names::open_rename(root, name_changed, window, cx);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn set(root: &Path, name: &str, cx: &mut App) {
     if let Err(message) = names::try_set(root, name, name_changed, cx) {
         diagnostic_error!("{message}");

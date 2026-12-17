@@ -1850,13 +1850,22 @@ pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
 /// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
-/// Fixture entry points of `tests/reader_viewer_chrome.rs` and
-/// `tests/reader_file_outline.rs` (#3976, epic #3241).
+/// Fixture entry points of `tests/project.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
-pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
+pub use project::fixture as project_fixture;
+/// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
 /// Fixture entry points of `tests/reader_feedback.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_feedback::fixture as reader_feedback_fixture;
 /// Fixture entry points of `tests/reader_har.rs` (#3977, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_har::fixture as reader_har_fixture;
+/// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), unix))]
+pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_viewer_chrome.rs` and
+/// `tests/reader_file_outline.rs` (#3976, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;

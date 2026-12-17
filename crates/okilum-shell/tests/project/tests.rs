@@ -1,13 +1,21 @@
-use super::*;
 use ::core::prelude::v1::test;
+use gpui::{px, size, AppContext, Modifiers, TestAppContext, VisualTestContext};
+#[cfg(windows)]
+use gpui_component::Root;
+use okilum_shell::project_fixture::{self as app, ProjectReader};
+#[cfg(windows)]
+use okilum_shell_project::project::ProjectView;
+use okilum_shell_project::project::{fixture, ProjectSection};
 use okilum_t3::chat::Conversation;
+use std::sync::Arc;
+use std::time::Duration;
 
 // Deliberately outside cfg(native_manager): the old Windows MCP fallback must
 // fail this regression instead of silently excluding its entire test module.
 #[cfg(windows)]
 #[gpui::test]
 fn windows_manager_1788_uses_native_constructor(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(app::test_init);
     let files = fixture::canonical_tempdir();
     cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| {
@@ -59,8 +67,8 @@ fn projects_help_opens_offline_from_the_projects_section_with_and_without_projec
 ) {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        bind_keys(cx);
+        app::test_init(cx);
+        app::bind_keys(cx);
     });
     for with_project in [false, true] {
         let fixture = fixture::canonical_tempdir();
@@ -75,41 +83,24 @@ fn projects_help_opens_offline_from_the_projects_section_with_and_without_projec
             .unwrap();
         }
         let before = vault_files(&vault);
-        let mut reader = None;
-        let (_, visual) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| {
-                Reader::new(
-                    Opts {
-                        vault: Some(vault.clone()),
-                        note: Some("note.md".into()),
-                        index_dir: Some(fixture.path().join("index")),
-                        session_directory: Some(fixture.path().join("state")),
-                        ..Opts::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-            reader = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        let reader = reader.unwrap();
+        let (reader, visual) = ProjectReader::open(
+            vault.clone(),
+            "note.md",
+            fixture.path().join("index"),
+            fixture.path().join("state"),
+            None,
+            cx,
+        );
         visual.simulate_resize(size(px(1400.), px(900.)));
         visual.run_until_parked();
-        visual.update(|window, cx| {
-            reader.update(cx, |view, cx| {
-                view.show_app_section(reader_project_navigation::Section::Projects, window, cx)
-            })
-        });
+        reader.show_projects_section(visual);
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        reader.read_with(visual, |view, _| {
-            assert_eq!(
-                view.project_navigation.discovery.projects.len(),
-                usize::from(with_project),
-                "positive control: the fixture is what the section shows"
-            );
-        });
+        assert_eq!(
+            reader.discovery_project_count(visual),
+            usize::from(with_project),
+            "positive control: the fixture is what the section shows"
+        );
         assert!(visual.debug_bounds("projects-help-content").is_none());
         let section = visual
             .debug_bounds("app-section")
@@ -143,8 +134,8 @@ fn projects_help_opens_offline_from_the_projects_section_with_and_without_projec
 fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut TestAppContext) {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        bind_keys(cx);
+        app::test_init(cx);
+        app::bind_keys(cx);
     });
     let fixture = fixture::canonical_tempdir();
     let vault = fixture.path().join("vault");
@@ -165,52 +156,33 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
         std::fs::write(vault.join(folder).join("note.md"), "# Project note\n").unwrap();
     }
     std::fs::write(vault.join("note.md"), "# Retained note\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "note.md",
+        fixture.path().join("index"),
+        fixture.path().join("state"),
+        None,
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(900.)));
     visual.run_until_parked();
     let show = |visual: &mut gpui::VisualTestContext| {
-        visual.update(|window, cx| {
-            reader.update(cx, |view, cx| {
-                view.show_app_section(reader_project_navigation::Section::Projects, window, cx)
-            })
-        });
+        reader.show_projects_section(visual);
         visual.run_until_parked();
         visual.update(|window, cx| window.draw(cx).clear(cx));
     };
-    reader.update(visual, |view, cx| {
-        view.fixture_t3_projects(&[("App", "Dev/Areas/App")], cx)
-    });
+    reader.fixture_t3_projects(&[("App", "Dev/Areas/App")], visual);
     show(visual);
-    reader.read_with(visual, |view, _| {
-        let discovery = &view.project_navigation.discovery;
-        let names: Vec<_> = discovery.projects.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["App", "grisaille"], "intake is skipped quietly");
-        assert_eq!(
-            discovery.projects[1].manager,
-            okilum_t3::projects::Manager::Thread(grisaille_id.into()),
-            "a plain T3 UUID is a valid manager id"
-        );
-        assert_eq!(discovery.errors.len(), 1, "{:?}", discovery.errors);
-        assert!(discovery.errors[0].0.ends_with("Music/Areas/Broken"));
-    });
+    let names = reader.discovery_project_names(visual);
+    assert_eq!(names, ["App", "grisaille"], "intake is skipped quietly");
+    assert_eq!(
+        reader.discovery_project_manager(1, visual),
+        okilum_t3::projects::Manager::Thread(grisaille_id.into()),
+        "a plain T3 UUID is a valid manager id"
+    );
+    let errors = reader.discovery_errors(visual);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].0.ends_with("Music/Areas/Broken"));
     let section = visual
         .debug_bounds("app-section")
         .expect("section rendered");
@@ -221,9 +193,7 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
     assert!(visual.debug_bounds("project-choice-1").is_some());
     assert!(visual.debug_bounds("project-choice-2").is_none());
     assert!(visual.debug_bounds("project-problem-4").is_none());
-    let entity = reader.read_with(visual, |view, _| {
-        view.project_navigation.picker.clone().unwrap()
-    });
+    let entity = reader.picker(visual);
     entity.read_with(visual, |picker, _| {
         let groups = picker.model().groups();
         assert_eq!(groups[0].label, "Brain");
@@ -234,13 +204,11 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
     let app = visual.debug_bounds("project-choice-1").unwrap();
     visual.simulate_click(app.center(), gpui::Modifiers::none());
     visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert_eq!(
-            view.project_navigation.active.as_ref().unwrap().folder,
-            vault.join("Dev/Areas/App")
-        );
-        assert_eq!(view.sidebar.recent_t3_projects, ["App"]);
-    });
+    assert_eq!(
+        reader.active_project_folder(visual).unwrap(),
+        vault.join("Dev/Areas/App")
+    );
+    assert_eq!(reader.recent_t3_projects(visual), ["App"]);
     show(visual);
     // The 01.12 popover lists each project once: no Recent group repeats it.
     entity.read_with(visual, |picker, _| {
@@ -258,8 +226,8 @@ fn projects_section_lists_t3_rows_and_leaves_vault_only_manifests_out(cx: &mut T
 #[gpui::test]
 fn projects_switch_without_narrowing_the_tree_or_writing_the_vault(cx: &mut TestAppContext) {
     cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
+        app::test_init(cx);
+        app::bind_keys(cx);
     });
     let fixture = fixture::canonical_tempdir();
     let vault = fixture.path().join("vault");
@@ -283,85 +251,40 @@ fn projects_switch_without_narrowing_the_tree_or_writing_the_vault(cx: &mut Test
         std::fs::write(path, source).unwrap();
     }
     let vault_before = vault_files(&vault);
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(fixture.path().join("index")),
-                    session_directory: Some(fixture.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    let reader = reader.unwrap();
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "note.md",
+        fixture.path().join("index"),
+        fixture.path().join("state"),
+        None,
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(900.)));
     visual.run_until_parked();
-    let before = reader.update(visual, |view, cx| {
-        view.sync_tree();
-        view.tree.set_subtree("Dev", true);
-        view.tree.cursor = Some("note.md".into());
-        cx.notify();
-        (
-            view.tree
-                .rows
-                .iter()
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>(),
-            view.panels.clone(),
-            view.pane.content.clone(),
-        )
-    });
+    let before = reader.prepare_tree_snapshot("Dev", "note.md", visual);
     let projects = [("App", "Dev/Areas/App"), ("Studio", "Music/Areas/Studio")];
-    reader.update(visual, |view, cx| view.fixture_t3_projects(&projects, cx));
+    reader.fixture_t3_projects(&projects, visual);
     for (id, folder) in projects {
-        reader.update_in(visual, |view, window, cx| {
-            view.enter_t3_project(id, window, cx)
-        });
+        reader.enter_t3_project(id, visual);
         visual.run_until_parked();
-        reader.read_with(visual, |view, _| {
-            assert_eq!(
-                view.project_navigation.active.as_ref().unwrap().folder,
-                vault.join(folder)
-            );
-            assert!(view.viewing_t3_dashboard());
-            assert_eq!(view.tree.scope(), "");
-            assert_eq!(
-                view.tree
-                    .rows
-                    .iter()
-                    .map(|row| row.path.clone())
-                    .collect::<Vec<_>>(),
-                before.0,
-            );
-            assert_eq!(view.pane.current_rel, "note.md");
-            assert!(view.pane.content == before.2);
-        });
-    }
-    visual.update(|window, cx| reader.update(cx, |view, cx| view.leave_vault_project(window, cx)));
-    visual.run_until_parked();
-    reader.read_with(visual, |view, _| {
-        assert!(view.project_navigation.active.is_none());
-        assert!(!view.project_open);
         assert_eq!(
-            view.tree
-                .rows
-                .iter()
-                .map(|r| r.path.clone())
-                .collect::<Vec<_>>(),
-            before.0
+            reader.active_project_folder(visual).unwrap(),
+            vault.join(folder)
         );
-        assert_eq!(view.tree.cursor.as_deref(), Some("note.md"));
-        assert_eq!(view.panels, before.1);
-        assert!(view.pane.content == before.2);
-    });
+        assert!(reader.viewing_t3_dashboard(visual));
+        assert_eq!(reader.tree_scope(visual), "");
+        assert_eq!(reader.tree_rows(visual), before.0);
+        assert_eq!(reader.current_rel(visual), "note.md");
+        assert_eq!(reader.content_entity_id(visual), before.2);
+    }
+    reader.leave_vault_project(visual);
+    visual.run_until_parked();
+    assert!(reader.active_project_folder(visual).is_none());
+    assert!(!reader.project_open(visual));
+    assert_eq!(reader.tree_rows(visual), before.0);
+    assert_eq!(reader.tree_cursor(visual).as_deref(), Some("note.md"));
+    assert_eq!(reader.panels_snapshot(visual), before.1);
+    assert_eq!(reader.content_entity_id(visual), before.2);
     assert_eq!(vault_files(&vault), vault_before);
     assert!(
         visual.debug_bounds("reader-project").is_none(),
@@ -371,7 +294,7 @@ fn projects_switch_without_narrowing_the_tree_or_writing_the_vault(cx: &mut Test
 
 #[gpui::test]
 fn rotation_deactivates_the_cached_manager_before_polling_its_replacement(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(app::test_init);
     let files = fixture::canonical_tempdir();
     let vault = files.path().join("vault");
     std::fs::create_dir_all(vault.join("ops")).unwrap();
@@ -410,43 +333,38 @@ fn rotation_deactivates_the_cached_manager_before_polling_its_replacement(cx: &m
             view.set_active(false, window, cx);
             view
         });
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("note.md".into()),
-                    index_dir: Some(files.path().join("index")),
-                    session_directory: Some(files.path().join("state")),
-                    ..Opts::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader.update(cx, |reader, _| {
-            reader.project_views.insert(
+        let (reader, root) = ProjectReader::build_with_cached_views(
+            vault.clone(),
+            "note.md",
+            files.path().join("index"),
+            files.path().join("state"),
+            vec![
                 (
-                    vault.clone(),
-                    serde_json::to_string(&Some(binding.clone())).unwrap(),
+                    (
+                        vault.clone(),
+                        serde_json::to_string(&Some(binding.clone())).unwrap(),
+                    ),
+                    old.clone(),
                 ),
-                old.clone(),
-            );
-            reader.project_views.insert(
                 (
-                    vault.clone(),
-                    serde_json::to_string(&Some(rotated.clone())).unwrap(),
+                    (
+                        vault.clone(),
+                        serde_json::to_string(&Some(rotated.clone())).unwrap(),
+                    ),
+                    new.clone(),
                 ),
-                new.clone(),
-            );
-        });
-        entities = Some((reader.clone(), old, new, binding, rotated));
-        Root::new(reader, window, cx)
+            ],
+            window,
+            cx,
+        );
+        entities = Some((reader, old, new, binding, rotated));
+        root
     });
     let (reader, old, new, binding, rotated) = entities.unwrap();
     visual.run_until_parked();
-    visual.update(|window, cx| reader.update(cx, |r, cx| r.toggle_project(window, cx)));
+    reader.toggle_project(visual);
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| assert!(r.project.as_ref().unwrap() == &old));
+    assert!(reader.active_project_view(visual).as_ref().unwrap() == &old);
     assert!(
         !old_gateway.reads.lock().unwrap().is_empty(),
         "old poll positive control"
@@ -456,13 +374,13 @@ fn rotation_deactivates_the_cached_manager_before_polling_its_replacement(cx: &m
         serde_yaml::to_string(&serde_json::json!({"kind": "code", "t3": rotated})).unwrap(),
     )
     .unwrap();
-    visual.update(|window, cx| reader.update(cx, |r, cx| r.toggle_project(window, cx)));
+    reader.toggle_project(visual);
     old.read_with(visual, |v, _| {
         assert!(!v.active, "close deactivates before replacement")
     });
-    visual.update(|window, cx| reader.update(cx, |r, cx| r.toggle_project(window, cx)));
+    reader.toggle_project(visual);
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| assert!(r.project.as_ref().unwrap() == &new));
+    assert!(reader.active_project_view(visual).as_ref().unwrap() == &new);
     let old_count = old_gateway.reads.lock().unwrap().len();
     let new_count = new_gateway.reads.lock().unwrap().len();
     visual.executor().advance_clock(Duration::from_secs(60));
@@ -482,20 +400,20 @@ fn rotation_deactivates_the_cached_manager_before_polling_its_replacement(cx: &m
         .unwrap()
         .iter()
         .all(|q| q.thread_id == "mcp:rotated-manager"));
-    visual.update(|window, cx| reader.update(cx, |r, cx| r.close_project(window, cx)));
+    reader.close_project(visual);
     std::fs::write(
         vault.join("ops/project.yaml"),
         serde_yaml::to_string(&serde_json::json!({"kind": "code", "t3": binding})).unwrap(),
     )
     .unwrap();
-    visual.update(|window, cx| reader.update(cx, |r, cx| r.toggle_project(window, cx)));
+    reader.toggle_project(visual);
     visual.run_until_parked();
     new.read_with(visual, |v, _| assert!(!v.active));
     old.read_with(visual, |v, cx| {
         assert!(v.active);
         assert_eq!(v.compose.read(cx).value().as_ref(), "Old manager draft");
     });
-    reader.read_with(visual, |r, _| assert!(r.project.as_ref().unwrap() == &old));
+    assert!(reader.active_project_view(visual).as_ref().unwrap() == &old);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -504,36 +422,24 @@ fn mounted_manager_has_one_compact_header_with_status_menu_and_open(cx: &mut Tes
     use fixture::assert_one_row_header;
     use okilum_t3::ServerIdentity;
 
-    cx.update(crate::test_init);
+    cx.update(app::test_init);
     let temp = tempfile::tempdir().unwrap();
     let vault = temp.path().join("vault");
     std::fs::create_dir_all(vault.join("ops")).unwrap();
     std::fs::write(vault.join("ops/project.toml"), "kind = 'knowledge'\n").unwrap();
     std::fs::write(vault.join("home.md"), "# Home\n").unwrap();
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(vault.clone()),
-                    note: Some("home.md".into()),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    panel_settings_override: Some(temp.path().join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = ProjectReader::open(
+        vault.clone(),
+        "home.md",
+        temp.path().join("index"),
+        temp.path().join("state"),
+        Some(temp.path().join("panels.json")),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(800.)));
     visual.run_until_parked();
-    let reader = reader.unwrap();
-    reader.update_in(visual, |reader, window, cx| {
-        let project = cx.new(|cx| {
+    let project = visual.update(|window, cx| {
+        cx.new(|cx| {
             let mut project = fixture::view(
                 temp.path().join("fixture"),
                 Arc::new(fixture::Fake::default()),
@@ -546,24 +452,14 @@ fn mounted_manager_has_one_compact_header_with_status_menu_and_open(cx: &mut Tes
                 label: "Fixture".into(),
             });
             project
-        });
-        reader.project_navigation.active =
-            Some(okilum_t3::projects::Project::read(&vault).unwrap());
-        reader.project = Some(project);
-        reader.project_open = true;
-        reader.panels.close(reader_layout::Panel::Notes);
-        reader.panels.open(reader_layout::Panel::Backlinks);
-        reader.panel_widths.backlinks = 560.;
-        cx.notify();
+        })
     });
+    reader.mount_backlinks_project(&vault, project, 560., visual);
     // The real mounted panel must keep identity, section navigation, status
     // and actions in one header row at its top, from the reported width down
     // to the minimum panel width (#2748).
-    for width in [560., 320., reader_layout::PANEL_MIN_WIDTH] {
-        reader.update(visual, |reader, cx| {
-            reader.panel_widths.backlinks = width;
-            cx.notify();
-        });
+    for width in [560., 320., app::PANEL_MIN_WIDTH] {
+        reader.set_backlinks_width(width, visual);
         visual.run_until_parked();
         // A same-width parent notification can reuse the cached Manager scene.
         visual.update(|window, _| window.refresh());
@@ -597,8 +493,9 @@ fn mounted_manager_has_one_compact_header_with_status_menu_and_open(cx: &mut Tes
             ("project-section-label-Chat", ProjectSection::Manager),
         ] {
             choose_section_by_pointer(visual, selector);
-            reader.read_with(visual, |reader, cx| {
-                assert!(reader.project.as_ref().unwrap().read(cx).section == section);
+            let active = reader.active_project_view(visual).unwrap();
+            active.read_with(visual, |project, _| {
+                assert!(project.section == section);
             });
             assert!(
                 visual.debug_bounds("project-chat-header").is_some()

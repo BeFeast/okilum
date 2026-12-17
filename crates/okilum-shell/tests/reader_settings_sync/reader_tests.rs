@@ -1,12 +1,10 @@
-use crate::{
-    reader_features, reader_history, reader_open, reader_settings, reader_startup, Opts, Reader,
-};
 use ::core::prelude::v1::test;
 use gpui::{
     point, px, size, AppContext, ClickEvent, Focusable, Modifiers, TestAppContext,
     VisualTestContext,
 };
 use gpui_component::{Root, WindowExt};
+use okilum_shell::reader_settings_sync_fixture as app;
 use okilum_shell_sync::reader_settings_sync::{
     test_support::{
         assert_visible, background_sync, draw_sync_fixture, fixture, guided_worker,
@@ -19,19 +17,17 @@ use std::path::Path;
 use std::time::Duration;
 
 fn sync_fixture_init(cx: &mut gpui::App) {
-    crate::test_init(cx);
+    app::test_init(cx);
     cx.set_reduce_motion(true);
 }
 
 #[gpui::test]
 fn issue2049_external_service_links_never_open_sync(cx: &mut TestAppContext) {
-    cx.update(crate::test_init);
+    cx.update(app::test_init);
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
-        reader_features::install(directory.path(), cx);
-        cx.set_global(reader_history::TestSessionDirectory(
-            directory.path().to_owned(),
-        ));
+        app::install_features(directory.path(), cx);
+        app::set_session_directory(directory.path().to_owned(), cx);
     });
     for url in [
         "okilum://sync/approve?request=private",
@@ -39,14 +35,11 @@ fn issue2049_external_service_links_never_open_sync(cx: &mut TestAppContext) {
         "okilum://enroll/private",
     ] {
         assert!(direct::validate_pairing_input(url, "Computer").is_err());
-        cx.update(|cx| reader_open::dispatch_urls(vec![url.into()], cx));
+        cx.update(|cx| app::dispatch_urls(vec![url.into()], cx));
         cx.run_until_parked();
         cx.update(|cx| {
             assert!(!has_background_sync(cx), "URL must not mount Sync");
-            assert!(!reader_features::enabled(
-                reader_features::Feature::Sync,
-                cx
-            ));
+            assert!(!app::sync_enabled(cx));
         });
     }
     // Positive control: ordinary note navigation remains a recognized URL.
@@ -77,12 +70,12 @@ fn settings_2487_close_focused_field(cx: &mut TestAppContext, button: bool, invi
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         sync_fixture_init(cx);
-        reader_settings::install(cx);
-        crate::reader_ui_state::install(directory.path(), cx);
-        reader_features::install(directory.path(), cx);
+        app::install_settings(cx);
+        app::install_ui_state(directory.path(), cx);
+        app::install_features(directory.path(), cx);
     });
     let calls = guided_worker(cx, vec![snapshot(None)]);
-    cx.update(|cx| reader_settings::show(None, cx));
+    cx.update(app::show_settings);
     cx.run_until_parked();
     let handle = cx.update(|cx| cx.windows()[0]);
     let mut visual = VisualTestContext::from_window(handle, cx);
@@ -165,7 +158,7 @@ fn settings_2487_close_focused_field(cx: &mut TestAppContext, button: bool, invi
     assert!(!cx.read(|cx| cx.windows().contains(&handle)));
     assert_eq!(committed.lock().unwrap().as_deref(), Some("Desktop 2487"));
 
-    cx.update(|cx| reader_settings::show(None, cx));
+    cx.update(app::show_settings);
     cx.run_until_parked();
     let reopened = cx.update(|cx| cx.windows()[0]);
     visual = VisualTestContext::from_window(reopened, cx);
@@ -187,11 +180,10 @@ fn settings_2487_close_focused_field(cx: &mut TestAppContext, button: bool, invi
 fn issue2589_action_failure_is_logged_with_chain_and_visible_cause(cx: &mut TestAppContext) {
     cx.update(sync_fixture_init);
     let directory = tempfile::tempdir().unwrap();
-    let trace = crate::reader_diagnostics::Trace::new(Some(directory.path().to_owned()), None);
     cx.update(|cx| {
-        reader_features::install(directory.path(), cx);
-        reader_features::set_enabled(reader_features::Feature::Sync, true, cx);
-        cx.set_global(crate::reader_diagnostics::LaunchTrace(trace));
+        app::install_features(directory.path(), cx);
+        app::set_sync_enabled(true, cx);
+        app::install_launch_trace(directory.path().to_owned(), cx);
         install_error_worker(cx, || {
             anyhow::Error::new(std::io::Error::from_raw_os_error(13))
                 .context("cannot start LAN pairing listener")
@@ -242,23 +234,14 @@ fn guided_first_run_welcome_opens_pairing_and_enables_sync(cx: &mut TestAppConte
     std::fs::create_dir(&state).unwrap();
     cx.update(|cx| {
         sync_fixture_init(cx);
-        reader_open::install(cx);
-        reader_features::install(&state, cx);
-        cx.set_global(reader_history::TestSessionDirectory(state.clone()));
+        app::install_open(cx);
+        app::install_features(&state, cx);
+        app::set_session_directory(state.clone(), cx);
     });
     let calls = guided_worker(cx, vec![snapshot(None)]);
     cx.update(|cx| {
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Sync,
-            cx
-        ));
-        reader_startup::launch(
-            Opts {
-                session_directory: Some(state.clone()),
-                ..Default::default()
-            },
-            cx,
-        );
+        assert!(!app::sync_enabled(cx));
+        app::launch_startup(state.clone(), None, cx);
     });
     cx.run_until_parked();
     let entry = cx.update(|cx| {
@@ -273,12 +256,9 @@ fn guided_first_run_welcome_opens_pairing_and_enables_sync(cx: &mut TestAppConte
     visual.simulate_click(button.center(), Modifiers::default());
     visual.run_until_parked();
     let settings = visual.update(|_, cx| {
-        assert!(reader_features::enabled(reader_features::Feature::Sync, cx));
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Agents,
-            cx
-        ));
-        assert!(reader_open::readers(cx).is_empty(), "no dummy vault needed");
+        assert!(app::sync_enabled(cx));
+        assert!(!app::agents_enabled(cx));
+        assert!(app::readers_empty(cx), "no dummy vault needed");
         cx.windows()
             .into_iter()
             .find(|w| *w != entry)
@@ -332,9 +312,7 @@ fn guided_first_run_offer_incoming_confirmation_update_without_refresh_and_stay_
     // The real Settings window uses its minimum supported 700x440 viewport below.
     let owner = cx.add_window(|_, _| gpui::Empty);
     owner
-        .update(cx, |_, window, cx| {
-            reader_settings::show_sync_pairing(window, cx)
-        })
+        .update(cx, |_, window, cx| app::show_sync_pairing(window, cx))
         .unwrap();
     cx.run_until_parked();
     let settings = cx.update(|cx| {
@@ -414,9 +392,9 @@ fn guided_first_run_received_vault_opens_only_after_readiness_and_keeps_owner_al
     std::fs::write(vault.join("First.md"), "# Received note").unwrap();
     let vault = vault.canonicalize().unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_open::install(cx);
-        cx.set_global(reader_history::TestSessionDirectory(state.clone()));
+        app::test_init(cx);
+        app::install_open(cx);
+        app::set_session_directory(state.clone(), cx);
     });
     let mut receiving = snapshot(None);
     receiving.preparing = true;
@@ -441,16 +419,7 @@ fn guided_first_run_received_vault_opens_only_after_readiness_and_keeps_owner_al
     ready.preparing = false;
     ready.attached[0].folder_type = "sendreceive".into();
     let calls = guided_worker(cx, vec![snapshot(None), receiving, ready]);
-    cx.update(|cx| {
-        reader_startup::launch(
-            Opts {
-                session_directory: Some(state),
-                index_dir: Some(directory.path().join("index")),
-                ..Default::default()
-            },
-            cx,
-        )
-    });
+    cx.update(|cx| app::launch_startup(state, Some(directory.path().join("index")), cx));
     cx.run_until_parked();
     let entry = cx.update(|cx| cx.windows()[0]);
     let mut visual = VisualTestContext::from_window(entry, cx);
@@ -469,10 +438,7 @@ fn guided_first_run_received_vault_opens_only_after_readiness_and_keeps_owner_al
     });
     visual.run_until_parked();
     visual.update(|_, cx| {
-        assert!(
-            reader_open::readers(cx).is_empty(),
-            "receiveonly is not ready to open"
-        );
+        assert!(app::readers_empty(cx), "receiveonly is not ready to open");
         assert!(
             cx.windows().contains(&entry),
             "Settings alone never retires welcome"
@@ -482,31 +448,21 @@ fn guided_first_run_received_vault_opens_only_after_readiness_and_keeps_owner_al
     visual.run_until_parked();
     cx.update(|cx| {
         assert!(
-            reader_open::reader_of(&vault, cx).is_some(),
+            app::reader_window_of(&vault, cx).is_some(),
             "ready vault opened automatically"
         );
         assert!(
             !cx.windows().contains(&entry),
             "only the real reader replaces welcome"
         );
-        assert_eq!(
-            super::super::vault_name::shown(&vault, cx),
-            "Received notes"
-        );
-        assert!(reader_startup::recent_label(&vault, cx).starts_with("Received notes — "));
+        assert_eq!(app::vault_name_shown(&vault, cx), "Received notes");
+        assert!(app::recent_label(&vault, cx).starts_with("Received notes — "));
         assert!(
             !vault.join(".okilum").exists(),
             "display names never modify received files"
         );
     });
-    let handle = cx.update(|cx| {
-        reader_open::reader_of(&vault, cx)
-            .unwrap()
-            .upgrade()
-            .unwrap()
-            .read(cx)
-            .reader_window
-    });
+    let handle = cx.update(|cx| app::reader_window_of(&vault, cx).unwrap());
     assert!(gpui::VisualTestContext::from_window(handle, cx)
         .window_title()
         .unwrap()
@@ -521,20 +477,15 @@ fn sync_2419_sidebar_is_visible_while_off_and_first_click_enables_only_sync(
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         sync_fixture_init(cx);
-        reader_features::install(directory.path(), cx);
+        app::install_features(directory.path(), cx);
     });
     let calls = guided_worker(cx, vec![snapshot(None)]);
-    cx.update(|cx| reader_settings::show(None, cx));
+    cx.update(app::show_settings);
     cx.run_until_parked();
     let settings = cx.update(|cx| cx.windows()[0]);
     let mut visual = VisualTestContext::from_window(settings, cx);
     visual.run_until_parked();
-    visual.update(|_, cx| {
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Sync,
-            cx
-        ))
-    });
+    visual.update(|_, cx| assert!(!app::sync_enabled(cx)));
     assert!(
         calls.lock().unwrap().is_empty(),
         "visibility alone grants no network access"
@@ -546,20 +497,11 @@ fn sync_2419_sidebar_is_visible_while_off_and_first_click_enables_only_sync(
     visual.run_until_parked();
     assert_visible(&mut visual, "sync-add-computer");
     visual.update(|_, cx| {
-        assert!(reader_features::enabled(reader_features::Feature::Sync, cx));
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Agents,
-            cx
-        ));
-        assert!(!reader_features::enabled(
-            reader_features::Feature::SecondBrain,
-            cx
-        ));
-        reader_features::install(directory.path(), cx);
-        assert!(
-            reader_features::enabled(reader_features::Feature::Sync, cx),
-            "choice persisted"
-        );
+        assert!(app::sync_enabled(cx));
+        assert!(!app::agents_enabled(cx));
+        assert!(!app::second_brain_enabled(cx));
+        app::install_features(directory.path(), cx);
+        assert!(app::sync_enabled(cx), "choice persisted");
     });
     assert_eq!(*calls.lock().unwrap(), vec!["enter"]);
 }
@@ -569,27 +511,18 @@ fn sync_2419_share_menu_opens_sync_with_module_off(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         sync_fixture_init(cx);
-        reader_features::install(directory.path(), cx);
+        app::install_features(directory.path(), cx);
     });
     let calls = guided_worker(cx, vec![snapshot(None)]);
-    let (root, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| Reader::new(Opts::default(), window, cx));
-        Root::new(reader, window, cx)
-    });
-    let reader = root.read_with(visual, |root, _| {
-        root.view().clone().downcast::<Reader>().unwrap()
-    });
+    let (_root, visual) = cx.add_window_view(app::open_reader_root);
     visual.update(|window, cx| {
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Sync,
-            cx
-        ));
+        assert!(!app::sync_enabled(cx));
         let gpui_component::menu::PopupMenuItem::Item {
             label,
             handler: Some(handler),
             disabled,
             ..
-        } = reader_settings::share_sync_menu_item(reader.downgrade())
+        } = app::share_sync_menu_item(window, cx)
         else {
             panic!("ordinary actionable menu entry required")
         };
@@ -599,7 +532,7 @@ fn sync_2419_share_menu_opens_sync_with_module_off(cx: &mut TestAppContext) {
     });
     visual.run_until_parked();
     let settings = visual.update(|window, cx| {
-        assert!(reader_features::enabled(reader_features::Feature::Sync, cx));
+        assert!(app::sync_enabled(cx));
         cx.windows()
             .into_iter()
             .find(|w| *w != window.window_handle())
@@ -615,12 +548,12 @@ fn sync_2419_share_menu_opens_sync_with_module_off(cx: &mut TestAppContext) {
 fn sync_2419_first_use_keeps_sync_off_when_preferences_cannot_be_saved(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_features::install(directory.path(), cx);
+        app::test_init(cx);
+        app::install_features(directory.path(), cx);
     });
     std::fs::create_dir(directory.path().join("features.json")).unwrap();
     let calls = guided_worker(cx, vec![snapshot(None)]);
-    cx.update(|cx| reader_settings::show(None, cx));
+    cx.update(app::show_settings);
     cx.run_until_parked();
     let settings = cx.update(|cx| cx.windows()[0]);
     let mut visual = VisualTestContext::from_window(settings, cx);
@@ -629,11 +562,8 @@ fn sync_2419_first_use_keeps_sync_off_when_preferences_cannot_be_saved(cx: &mut 
     visual.simulate_click(entry.center(), Modifiers::default());
     visual.run_until_parked();
     visual.update(|_, cx| {
-        assert!(!reader_features::enabled(
-            reader_features::Feature::Sync,
-            cx
-        ));
-        assert!(reader_features::error(cx).is_some());
+        assert!(!app::sync_enabled(cx));
+        assert!(app::features_error(cx).is_some());
     });
     assert!(
         visual.debug_bounds("settings-feature-sync").is_some(),
@@ -650,11 +580,11 @@ fn issue2045_retention_reduction_requires_explicit_confirmation(cx: &mut TestApp
     let directory = tempfile::tempdir().unwrap();
     cx.update(|cx| {
         cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        super::super::bind_keys(cx);
-        reader_settings::install(cx);
-        crate::reader_ui_state::install(directory.path(), cx);
-        reader_features::install(directory.path(), cx);
+        app::test_init(cx);
+        app::bind_keys(cx);
+        app::install_settings(cx);
+        app::install_ui_state(directory.path(), cx);
+        app::install_features(directory.path(), cx);
     });
     let state = |days| {
         let mut state = snapshot(None);
@@ -665,7 +595,7 @@ fn issue2045_retention_reduction_requires_explicit_confirmation(cx: &mut TestApp
         state
     };
     let calls = guided_worker(cx, vec![state(365), state(7), state(90)]);
-    cx.update(|cx| reader_settings::show(None, cx));
+    cx.update(app::show_settings);
     cx.run_until_parked();
     let handle = cx.update(|cx| cx.windows()[0]);
     let mut visual = VisualTestContext::from_window(handle, cx);
@@ -763,6 +693,7 @@ fn issue2045_retention_reduction_requires_explicit_confirmation(cx: &mut TestApp
 mod labels_tests {
     use ::core::prelude::v1::test;
     use gpui::TestAppContext;
+    use okilum_shell::reader_settings_sync_fixture as app;
 
     #[gpui::test]
     fn sync_labels_catalog_fallback_keeps_explicit_name_and_reset(cx: &mut TestAppContext) {
@@ -770,14 +701,14 @@ mod labels_tests {
         let vault = root.path().join("local-replica");
         std::fs::create_dir(&vault).unwrap();
         cx.update(|cx| {
-            crate::vault_name::remember_sync(vec![(vault.clone(), "Catalog notes".into())], cx);
-            assert_eq!(crate::vault_name::shown(&vault, cx), "Catalog notes");
+            app::vault_name_remember_sync(vec![(vault.clone(), "Catalog notes".into())], cx);
+            assert_eq!(app::vault_name_shown(&vault, cx), "Catalog notes");
             assert!(!vault.join(".okilum").exists());
-            crate::vault_name::set(&vault, "My notes", cx);
-            crate::vault_name::remember_sync(vec![(vault.clone(), "Catalog notes".into())], cx);
-            assert_eq!(crate::vault_name::shown(&vault, cx), "My notes");
-            crate::vault_name::set(&vault, "", cx);
-            assert_eq!(crate::vault_name::shown(&vault, cx), "local-replica");
+            app::vault_name_set(&vault, "My notes", cx);
+            app::vault_name_remember_sync(vec![(vault.clone(), "Catalog notes".into())], cx);
+            assert_eq!(app::vault_name_shown(&vault, cx), "My notes");
+            app::vault_name_set(&vault, "", cx);
+            assert_eq!(app::vault_name_shown(&vault, cx), "local-replica");
         });
     }
 }

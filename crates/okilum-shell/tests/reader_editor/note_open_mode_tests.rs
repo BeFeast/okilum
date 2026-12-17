@@ -1,13 +1,21 @@
 //! #2817: Settings → Editor → Open notes in (Read or Edit), through the real
 //! Reader open pipeline.
-use super::*;
 use ::core::prelude::v1::test;
-use reader_ui_state::NoteOpenMode;
+use gpui::{px, size, App, EntityInputHandler, Focusable, Task, TestAppContext, VisualTestContext};
+use okilum_shell::reader_editor_note_open_mode_fixture::{
+    self as app, NoteOpenMode, NoteOpenModeReader,
+};
+use std::path::Path;
+use std::sync::Arc;
 
 fn fixture(
     mode: Option<NoteOpenMode>,
     cx: &mut TestAppContext,
-) -> (Entity<Reader>, &mut VisualTestContext, tempfile::TempDir) {
+) -> (
+    NoteOpenModeReader,
+    &mut VisualTestContext,
+    tempfile::TempDir,
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir(&root).unwrap();
@@ -25,15 +33,7 @@ fn fixture(
     std::fs::write(root.join("damaged.md"), b"# Damaged\n\n\xff\xfe broken\n").unwrap();
     let state = temp.path().join("state");
     std::fs::create_dir(&state).unwrap();
-    cx.update(|cx| {
-        crate::test_init(cx);
-        bind_keys(cx);
-        reader_ui_state::install(&state, cx);
-        if let Some(mode) = mode {
-            reader_ui_state::set_note_open_mode(mode, cx);
-            reader_ui_state::flush(cx);
-        }
-    });
+    cx.update(|cx| app::init(&state, mode, cx));
     let (reader, visual) = window(&temp, Some("first.md"), cx);
     (reader, visual, temp)
 }
@@ -44,64 +44,50 @@ fn window<'a>(
     temp: &tempfile::TempDir,
     note: Option<&str>,
     cx: &'a mut TestAppContext,
-) -> (Entity<Reader>, &'a mut VisualTestContext) {
-    let root = temp.path().join("vault");
-    let state = temp.path().join("state");
-    let mut reader = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: note.map(Into::into),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(state.clone()),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        reader = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    visual.run_until_parked();
-    (reader.unwrap(), visual)
+) -> (NoteOpenModeReader, &'a mut VisualTestContext) {
+    NoteOpenModeReader::open(
+        temp.path().join("vault"),
+        note,
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    )
 }
 
 fn drafts(temp: &tempfile::TempDir) -> std::path::PathBuf {
     temp.path().join("state/editor-drafts")
 }
 
-fn open(reader: &Entity<Reader>, visual: &mut VisualTestContext, rel: &str) {
-    reader.update_in(visual, |r, window, cx| r.open_note(rel, None, window, cx));
-    visual.run_until_parked();
+fn open(reader: &NoteOpenModeReader, visual: &mut VisualTestContext, rel: &str) {
+    reader.open_note(rel, visual);
 }
 
 /// `true`: the editor holds exactly this file; `false`: Read.
-fn assert_open(reader: &Entity<Reader>, visual: &mut VisualTestContext, rel: &str, edit: bool) {
-    reader.read_with(visual, |r, cx| {
-        assert_eq!(r.selected_file(), rel, "positive control: the chosen file");
-        match &r.pane.editing {
-            Some(editing) if edit => {
-                assert_eq!(editing.store.path(), r.vault_root.join(rel));
-                assert_eq!(
-                    editing.input.read(cx).value().as_ref(),
-                    std::fs::read_to_string(editing.store.path()).unwrap()
-                );
-            }
-            Some(_) => panic!("{rel} must open in Read"),
-            None if edit => panic!("{rel} must open in Edit"),
-            None => {}
+fn assert_open(reader: &NoteOpenModeReader, visual: &mut VisualTestContext, rel: &str, edit: bool) {
+    assert_eq!(
+        reader.selected_file(visual),
+        rel,
+        "positive control: the chosen file"
+    );
+    match reader.editing_snapshot(visual) {
+        Some(editing) if edit => {
+            assert_eq!(editing.path, reader.vault_root(visual).join(rel));
+            assert_eq!(
+                editing.value,
+                std::fs::read_to_string(&editing.path).unwrap()
+            );
         }
-    });
+        Some(_) => panic!("{rel} must open in Read"),
+        None if edit => panic!("{rel} must open in Edit"),
+        None => {}
+    }
 }
 
 #[gpui::test]
 fn default_is_read_and_unchanged(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(None, cx);
     visual.update(|_, cx| {
-        assert_eq!(reader_ui_state::note_open_mode(cx), NoteOpenMode::Read);
+        assert_eq!(app::note_open_mode(cx), NoteOpenMode::Read);
     });
     assert_open(&reader, visual, "first.md", false);
     open(&reader, visual, "second.md");
@@ -109,7 +95,7 @@ fn default_is_read_and_unchanged(cx: &mut TestAppContext) {
     open(&reader, visual, "plain.txt");
     assert_open(&reader, visual, "plain.txt", false);
     // Today's per-window choice still carries: explicit Edit, then notes.
-    reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx));
+    reader.toggle_source(visual);
     open(&reader, visual, "third.md");
     assert_open(&reader, visual, "third.md", true);
 }
@@ -131,12 +117,10 @@ fn edit_setting_opens_notes_in_edit_and_files_in_read(cx: &mut TestAppContext) {
     assert_open(&reader, visual, "second.md", true);
     for file in ["plain.txt", "table.csv", "tool.py"] {
         open(&reader, visual, file);
-        reader.read_with(visual, |r, _| {
-            assert!(
-                r.pane.file_preview.is_some(),
-                "positive control: {file} is a file view"
-            )
-        });
+        assert!(
+            reader.has_file_preview(visual),
+            "positive control: {file} is a file view"
+        );
         assert_open(&reader, visual, file, false);
     }
     open(&reader, visual, "third.md");
@@ -146,27 +130,21 @@ fn edit_setting_opens_notes_in_edit_and_files_in_read(cx: &mut TestAppContext) {
 #[gpui::test]
 fn edit_setting_keeps_live_preview_choice(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(Some(NoteOpenMode::Edit), cx);
-    reader.update_in(visual, |r, window, cx| {
-        assert!(r.pane.editing.is_some());
-        r.set_live_preview(true, window, cx);
-    });
+    assert!(reader.editing_snapshot(visual).is_some());
+    reader.set_live_preview(true, visual);
     open(&reader, visual, "second.md");
-    reader.read_with(visual, |r, _| assert!(r.source_live_preview()));
-    reader.update_in(visual, |r, window, cx| {
-        r.set_live_preview(false, window, cx)
-    });
+    assert!(reader.source_live_preview(visual));
+    reader.set_live_preview(false, visual);
     open(&reader, visual, "third.md");
-    reader.read_with(visual, |r, _| {
-        assert!(r.pane.editing.is_some());
-        assert!(!r.source_live_preview(), "Source is kept too");
-    });
+    assert!(reader.editing_snapshot(visual).is_some());
+    assert!(!reader.source_live_preview(visual), "Source is kept too");
 }
 
 #[gpui::test]
 fn explicit_read_wins_on_that_note_until_another_note_opens(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(Some(NoteOpenMode::Edit), cx);
     assert_open(&reader, visual, "first.md", true);
-    reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx)); // Read.
+    reader.toggle_source(visual); // Read.
     visual.run_until_parked();
     // The rebuilt Reader view of this note is not reopened by the default.
     assert_open(&reader, visual, "first.md", false);
@@ -183,13 +161,13 @@ fn explicit_read_wins_on_that_note_until_another_note_opens(cx: &mut TestAppCont
 fn changed_setting_applies_to_the_next_note(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(None, cx);
     assert_open(&reader, visual, "first.md", false);
-    visual.update(|_, cx| reader_ui_state::set_note_open_mode(NoteOpenMode::Edit, cx));
+    visual.update(|_, cx| app::set_note_open_mode(NoteOpenMode::Edit, cx));
     visual.run_until_parked();
     assert_open(&reader, visual, "first.md", false);
     open(&reader, visual, "second.md");
     assert_open(&reader, visual, "second.md", true);
     // Switching back to Read: the next note opens in Read again.
-    visual.update(|_, cx| reader_ui_state::set_note_open_mode(NoteOpenMode::Read, cx));
+    visual.update(|_, cx| app::set_note_open_mode(NoteOpenMode::Read, cx));
     open(&reader, visual, "third.md");
     assert_open(&reader, visual, "third.md", false);
 }
@@ -198,23 +176,22 @@ fn changed_setting_applies_to_the_next_note(cx: &mut TestAppContext) {
 fn note_that_cannot_be_edited_stays_in_read_without_notice(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = fixture(Some(NoteOpenMode::Edit), cx);
     open(&reader, visual, "damaged.md");
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.pane.current_rel, "damaged.md");
-        assert!(
-            r.pane.editing.is_none(),
-            "an uneditable note stays readable"
-        );
-        assert!(r.link_notice.is_none(), "the default asked for nothing");
-    });
+    assert_eq!(reader.current_rel(visual), "damaged.md");
+    assert!(
+        reader.editing_snapshot(visual).is_none(),
+        "an uneditable note stays readable"
+    );
+    assert!(
+        reader.link_notice(visual).is_none(),
+        "the default asked for nothing"
+    );
     // Positive control: an explicit Edit of the same note reports why.
-    reader.update_in(visual, |r, window, cx| r.toggle_source(window, cx));
-    reader.read_with(visual, |r, _| {
-        assert!(r.pane.editing.is_none());
-        assert!(
-            r.link_notice.is_some(),
-            "explicit Edit explains the refusal"
-        );
-    });
+    reader.toggle_source(visual);
+    assert!(reader.editing_snapshot(visual).is_none());
+    assert!(
+        reader.link_notice(visual).is_some(),
+        "explicit Edit explains the refusal"
+    );
     // The default still applies to the next editable note.
     open(&reader, visual, "second.md");
     assert_open(&reader, visual, "second.md", true);
@@ -222,17 +199,15 @@ fn note_that_cannot_be_edited_stays_in_read_without_notice(cx: &mut TestAppConte
 
 fn assert_new_note_is_editable(mode: NoteOpenMode, cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(mode), cx);
-    reader.update_in(visual, |r, window, cx| r.new_note(None, window, cx));
+    reader.new_note(visual);
     visual.run_until_parked();
     visual.simulate_input("Created");
     visual.simulate_keystrokes("enter");
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert!(
-            r.source_live_preview(),
-            "{mode:?}: a new note opens in Live Preview"
-        );
-    });
+    assert!(
+        reader.source_live_preview(visual),
+        "{mode:?}: a new note opens in Live Preview"
+    );
     assert_open(&reader, visual, "Created.md", true);
     assert_eq!(
         std::fs::read_to_string(temp.path().join("vault/Created.md")).unwrap(),
@@ -256,17 +231,13 @@ fn automatic_edit_owns_nothing_until_the_first_edit(cx: &mut TestAppContext) {
     let path = temp.path().join("vault/first.md");
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        let editing = r
-            .pane
-            .editing
-            .as_ref()
-            .expect("positive control: Edit by default");
-        assert!(!editing.store.owns_lock(), "opening is not editing");
-        assert!(!editing.store.dirty() && !editing.store.has_pending_revision());
-        assert!(!editing.save_pending && editing.autosaving.is_none());
-        assert!(editing.recovery_pending.is_none());
-    });
+    let editing = reader
+        .editing_snapshot(visual)
+        .expect("positive control: Edit by default");
+    assert!(!editing.owns_lock, "opening is not editing");
+    assert!(!editing.dirty && !editing.has_pending_revision);
+    assert!(!editing.save_pending && !editing.autosaving);
+    assert!(!editing.recovery_pending);
     // Another window (or process) can still edit the note.
     let other = okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).unwrap();
     drop(other);
@@ -285,10 +256,8 @@ fn automatic_edit_owns_nothing_until_the_first_edit(cx: &mut TestAppContext) {
     // Typing takes ownership.
     visual.simulate_input("x");
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        let editing = r.pane.editing.as_ref().unwrap();
-        assert!(editing.store.owns_lock(), "the first edit takes the note");
-    });
+    let editing = reader.editing_snapshot(visual).unwrap();
+    assert!(editing.owns_lock, "the first edit takes the note");
     assert!(okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).is_err());
 }
 
@@ -296,16 +265,14 @@ fn automatic_edit_owns_nothing_until_the_first_edit(cx: &mut TestAppContext) {
 fn first_edit_after_another_window_took_the_note_returns_to_read(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
     let path = temp.path().join("vault/first.md");
-    reader.read_with(visual, |r, _| assert!(r.pane.editing.is_some()));
+    assert!(reader.editing_snapshot(visual).is_some());
     let other = okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).unwrap();
     visual.simulate_input("lost");
     visual.run_until_parked();
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.pane.current_rel, "first.md");
-        assert!(r.pane.editing.is_none(), "back to Read");
-        let notice = r.link_notice.as_ref().expect("the reason is shown");
-        assert!(notice.to_string().contains("being edited"), "{notice}");
-    });
+    assert_eq!(reader.current_rel(visual), "first.md");
+    assert!(reader.editing_snapshot(visual).is_none(), "back to Read");
+    let notice = reader.link_notice(visual).expect("the reason is shown");
+    assert!(notice.contains("being edited"), "{notice}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "# First\n\nOne.\n");
     drop(other);
 }
@@ -316,15 +283,12 @@ fn note_another_window_edits_opens_in_read_with_notice(cx: &mut TestAppContext) 
     let path = temp.path().join("vault/second.md");
     let other = okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).unwrap();
     open(&reader, visual, "second.md");
-    reader.read_with(visual, |r, _| {
-        assert_eq!(r.pane.current_rel, "second.md");
-        assert!(r.pane.editing.is_none());
-        let notice = r
-            .link_notice
-            .as_ref()
-            .expect("being edited elsewhere is shown");
-        assert!(notice.to_string().contains("being edited"), "{notice}");
-    });
+    assert_eq!(reader.current_rel(visual), "second.md");
+    assert!(reader.editing_snapshot(visual).is_none());
+    let notice = reader
+        .link_notice(visual)
+        .expect("being edited elsewhere is shown");
+    assert!(notice.contains("being edited"), "{notice}");
     drop(other);
     open(&reader, visual, "second.md");
     assert_open(&reader, visual, "second.md", true);
@@ -334,14 +298,11 @@ fn note_another_window_edits_opens_in_read_with_notice(cx: &mut TestAppContext) 
 fn automatic_edit_is_not_saved_as_the_session_mode(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
     assert_open(&reader, visual, "first.md", true);
-    let root = reader.read_with(visual, |r, _| r.vault_root.clone());
+    let root = reader.vault_root(visual);
     visual.update(|_, cx| {
-        let (layout, _) = reader_ui_state::layout(&root, cx).unwrap();
-        assert_eq!(layout.note, "first.md");
-        assert!(
-            !layout.source,
-            "an automatic Edit is not a choice to restore"
-        );
+        let (note, source) = app::saved_layout(&root, cx);
+        assert_eq!(note, "first.md");
+        assert!(!source, "an automatic Edit is not a choice to restore");
     });
     // Relaunch: the saved note opens by the setting, and a code, data or
     // text file opened next stays in Read.
@@ -362,13 +323,11 @@ fn read_only_note_opens_in_read_quietly(cx: &mut TestAppContext) {
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
     let writable = rustix::fs::access(&folder, rustix::fs::Access::WRITE_OK).is_ok();
     open(&reader, visual, "second.md");
-    let state = reader.read_with(visual, |r, _| {
-        (
-            r.pane.current_rel.clone(),
-            r.pane.editing.is_some(),
-            r.link_notice.is_some(),
-        )
-    });
+    let state = (
+        reader.current_rel(visual),
+        reader.editing_snapshot(visual).is_some(),
+        reader.link_notice(visual).is_some(),
+    );
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     if writable {
         return; // Running as a user that ignores permissions.
@@ -392,21 +351,16 @@ enum Before {
 
 /// Insert `text` at the start and run `before` in the same update, so the
 /// capture path runs before the SourceMutation subscriber (#2817 review).
-fn type_then(reader: &Entity<Reader>, visual: &mut VisualTestContext, text: &str, before: Before) {
-    reader.update_in(visual, |r, window, cx| {
-        let input = r.pane.editing.as_ref().unwrap().input.clone();
-        input.update(cx, |input, cx| {
-            input.replace_text_in_range(Some(0..0), text, window, cx)
-        });
-        match before {
-            Before::Blur => {
-                r.tree_focus.focus(window, cx);
-                r.save_source_in_background(window, cx);
-            }
-            Before::WatcherRefresh => r.refresh_source_in_background(window, cx),
-        }
-    });
-    visual.run_until_parked();
+fn type_then(
+    reader: &NoteOpenModeReader,
+    visual: &mut VisualTestContext,
+    text: &str,
+    before: Before,
+) {
+    match before {
+        Before::Blur => reader.type_then_blur(text, visual),
+        Before::WatcherRefresh => reader.type_then_watcher_refresh(text, visual),
+    }
 }
 
 fn settle(visual: &mut VisualTestContext) {
@@ -417,28 +371,24 @@ fn settle(visual: &mut VisualTestContext) {
 }
 
 fn assert_refused(
-    reader: &Entity<Reader>,
+    reader: &NoteOpenModeReader,
     visual: &mut VisualTestContext,
     path: &Path,
     typed: &str,
 ) {
-    reader.read_with(visual, |r, cx| {
-        assert_eq!(r.pane.current_rel, "first.md");
-        assert!(
-            r.pane.editing.is_none(),
-            "the refused editor returns to Read: {:?}",
-            r.pane
-                .editing
-                .as_ref()
-                .map(|e| (e.store.owns_lock(), e.input.read(cx).value().to_string()))
-        );
-        let notice = r.link_notice.as_ref().expect("the reason is shown");
-        assert!(notice.to_string().contains("being edited"), "{notice}");
-        assert!(
-            !r.pane.note_source.contains(typed),
-            "the refused keystroke is not shown"
-        );
-    });
+    assert_eq!(reader.current_rel(visual), "first.md");
+    let editing = reader.editing_snapshot(visual);
+    assert!(
+        editing.is_none(),
+        "the refused editor returns to Read: {:?}",
+        editing.map(|e| (e.owns_lock, e.value))
+    );
+    let notice = reader.link_notice(visual).expect("the reason is shown");
+    assert!(notice.contains("being edited"), "{notice}");
+    assert!(
+        !reader.note_source_contains(typed, visual),
+        "the refused keystroke is not shown"
+    );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "# First\n\nOne.\n");
 }
 
@@ -448,20 +398,15 @@ fn first_edit_captured_by_blur_or_refresh_first_takes_ownership(cx: &mut TestApp
         let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
         let path = temp.path().join("vault/first.md");
         type_then(&reader, visual, "mine ", before);
-        reader.read_with(visual, |r, _| {
-            let editing = r.pane.editing.as_ref().expect("{before:?}: still editing");
-            assert!(
-                editing.store.owns_lock(),
-                "{before:?}: captured only once owned"
-            );
-            assert!(
-                !editing.save_failed,
-                "{before:?}: recovery accepted the edit"
-            );
-        });
-        reader.update_in(visual, |r, window, cx| {
-            r.save_source_in_background(window, cx)
-        });
+        let editing = reader
+            .editing_snapshot(visual)
+            .expect("{before:?}: still editing");
+        assert!(editing.owns_lock, "{before:?}: captured only once owned");
+        assert!(
+            !editing.save_failed,
+            "{before:?}: recovery accepted the edit"
+        );
+        reader.save_source_in_background(visual);
         settle(visual);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -483,27 +428,19 @@ fn first_edit_captured_by_blur_or_refresh_first_is_refused_when_taken(cx: &mut T
     }
 }
 
-fn ime_commit(reader: &Entity<Reader>, visual: &mut VisualTestContext) {
-    let input = reader.read_with(visual, |r, _| {
-        r.pane.editing.as_ref().unwrap().input.clone()
-    });
-    reader.update_in(visual, |_, window, cx| {
-        input.focus_handle(cx).focus(window, cx)
+fn ime_commit(reader: &NoteOpenModeReader, visual: &mut VisualTestContext) {
+    let input = reader.editing_input(visual).unwrap();
+    visual.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+    visual.run_until_parked();
+    input.update_in(visual, |i, window, cx| {
+        i.replace_and_mark_text_in_range(Some(0..0), "か", Some(1..1), window, cx)
     });
     visual.run_until_parked();
-    reader.update_in(visual, |_, window, cx| {
-        input.update(cx, |i, cx| {
-            i.replace_and_mark_text_in_range(Some(0..0), "か", Some(1..1), window, cx)
-        });
-    });
-    visual.run_until_parked();
-    reader.update_in(visual, |_, window, cx| {
-        input.update(cx, |i, cx| {
-            let marked = i.marked_text_range(window, cx);
-            if marked.is_some() {
-                i.replace_text_in_range(marked, "漢", window, cx)
-            }
-        });
+    input.update_in(visual, |i, window, cx| {
+        let marked = i.marked_text_range(window, cx);
+        if marked.is_some() {
+            i.replace_text_in_range(marked, "漢", window, cx)
+        }
     });
     visual.run_until_parked();
 }
@@ -527,10 +464,8 @@ impl gpui_component::input::clipboard::ExactClipboardProvider for Clipboard {
     }
 }
 
-fn paste(reader: &Entity<Reader>, visual: &mut VisualTestContext) {
-    let input = reader.read_with(visual, |r, _| {
-        r.pane.editing.as_ref().unwrap().input.clone()
-    });
+fn paste(reader: &NoteOpenModeReader, visual: &mut VisualTestContext) {
+    let input = reader.editing_input(visual).unwrap();
     input.update_in(visual, |input, window, cx| {
         input.set_exact_clipboard_provider(Some(Arc::new(Clipboard("pasted "))), cx);
         input.set_selected_range(0..0, cx);
@@ -546,15 +481,11 @@ fn ime_commit_or_paste_as_first_input_takes_ownership(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
     let path = temp.path().join("vault/first.md");
     ime_commit(&reader, visual);
-    reader.read_with(visual, |r, _| {
-        assert!(
-            r.pane.editing.as_ref().unwrap().store.owns_lock(),
-            "IME composition owns"
-        );
-    });
-    reader.update_in(visual, |r, window, cx| {
-        r.save_source_in_background(window, cx)
-    });
+    assert!(
+        reader.editing_snapshot(visual).unwrap().owns_lock,
+        "IME composition owns"
+    );
+    reader.save_source_in_background(visual);
     settle(visual);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -564,18 +495,14 @@ fn ime_commit_or_paste_as_first_input_takes_ownership(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
     let path = temp.path().join("vault/first.md");
     paste(&reader, visual);
-    reader.read_with(visual, |r, cx| {
-        let editing = r.pane.editing.as_ref().unwrap();
-        assert!(
-            editing.input.read(cx).value().contains("pasted"),
-            "positive control: the paste reached the editor: {:?}",
-            editing.input.read(cx).value()
-        );
-        assert!(editing.store.owns_lock(), "paste owns");
-    });
-    reader.update_in(visual, |r, window, cx| {
-        r.save_source_in_background(window, cx)
-    });
+    let editing = reader.editing_snapshot(visual).unwrap();
+    assert!(
+        editing.value.contains("pasted"),
+        "positive control: the paste reached the editor: {:?}",
+        editing.value
+    );
+    assert!(editing.owns_lock, "paste owns");
+    reader.save_source_in_background(visual);
     settle(visual);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -612,32 +539,15 @@ fn refused_first_edit_keeps_the_place_in_read(cx: &mut TestAppContext) {
     .unwrap();
     let path = temp.path().join("vault/long.md");
     open(&reader, visual, "long.md");
-    reader.update_in(visual, |r, _, cx| {
-        let input = r
-            .pane
-            .editing
-            .as_ref()
-            .expect("Edit by default")
-            .input
-            .clone();
+    let input = reader.editing_input(visual).expect("Edit by default");
+    input.update(visual, |input, cx| {
         // Caret and view far down: typing keeps the caret in view.
-        let at = input.read(cx).value().find("Paragraph 150.").unwrap();
-        input.update(cx, |input, cx| {
-            input.set_selected_range(at..at, cx);
-            input.scroll_line_to_top(300, cx);
-        });
+        let at = input.value().find("Paragraph 150.").unwrap();
+        input.set_selected_range(at..at, cx);
+        input.scroll_line_to_top(300, cx);
     });
     visual.run_until_parked();
-    let top = reader.read_with(visual, |r, cx| {
-        r.pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .input
-            .read(cx)
-            .top_visible_line()
-            .unwrap()
-    });
+    let top = input.read_with(visual, |input, _| input.top_visible_line().unwrap());
     assert!(
         top > 200,
         "positive control: the editor scrolled to line {top}"
@@ -645,47 +555,27 @@ fn refused_first_edit_keeps_the_place_in_read(cx: &mut TestAppContext) {
     let other = okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).unwrap();
     visual.simulate_input("x");
     visual.run_until_parked();
-    reader.read_with(visual, |r, cx| {
-        assert!(r.pane.editing.is_none());
-        let block = r
-            .pane
-            .navigation
-            .pending_landing
-            .unwrap_or_else(|| r.pane.content.read(cx).list_state().logical_scroll_top())
-            .item_ix;
-        assert!(
-            block > 80,
-            "Read opens near the editor's place, block {block}"
-        );
-        assert!(r
-            .link_notice
-            .as_ref()
-            .unwrap()
-            .to_string()
-            .contains("being edited"));
-    });
+    assert!(reader.editing_snapshot(visual).is_none());
+    let block = reader.read_scroll_block(visual);
+    assert!(
+        block > 80,
+        "Read opens near the editor's place, block {block}"
+    );
+    assert!(reader.link_notice(visual).unwrap().contains("being edited"));
     assert!(!std::fs::read_to_string(&path).unwrap().contains('x'));
     drop(other);
 }
 
-fn assert_untouched(reader: &Entity<Reader>, visual: &mut VisualTestContext, why: &str) {
-    reader.read_with(visual, |r, _| {
-        let editing = r.pane.editing.as_ref().expect("still in Edit");
-        assert!(!editing.store.owns_lock(), "{why}: no ownership");
-        assert!(!editing.store.dirty(), "{why}: not dirty");
-        assert!(
-            !editing.store.has_pending_revision(),
-            "{why}: no pending revision"
-        );
-        assert!(
-            editing.recovery_pending.is_none(),
-            "{why}: no recovery scheduled"
-        );
-        assert!(
-            editing.autosaving.is_none() && !editing.save_pending,
-            "{why}: no autosave scheduled"
-        );
-    });
+fn assert_untouched(reader: &NoteOpenModeReader, visual: &mut VisualTestContext, why: &str) {
+    let editing = reader.editing_snapshot(visual).expect("still in Edit");
+    assert!(!editing.owns_lock, "{why}: no ownership");
+    assert!(!editing.dirty, "{why}: not dirty");
+    assert!(!editing.has_pending_revision, "{why}: no pending revision");
+    assert!(!editing.recovery_pending, "{why}: no recovery scheduled");
+    assert!(
+        !editing.autosaving && !editing.save_pending,
+        "{why}: no autosave scheduled"
+    );
 }
 
 #[gpui::test]
@@ -695,19 +585,11 @@ fn watcher_adoption_of_equal_text_keeps_an_untouched_editor_clean(cx: &mut TestA
     assert_untouched(&reader, visual, "positive control after open");
     // The watcher's clean adoption replaces the native buffer with the same
     // bytes in a new revision.
-    reader.update_in(visual, |r, window, cx| {
-        let text = std::fs::read_to_string(&path).unwrap();
-        r.pane
-            .editing
-            .as_mut()
-            .unwrap()
-            .replace_clean_source(text, window, cx);
-    });
+    let text = std::fs::read_to_string(&path).unwrap();
+    reader.replace_clean_source(text, visual);
     visual.run_until_parked();
     assert_untouched(&reader, visual, "after an equal-text watcher adoption");
-    reader.update_in(visual, |r, window, cx| {
-        r.save_source_in_background(window, cx)
-    });
+    reader.save_source_in_background(visual);
     settle(visual);
     assert_untouched(&reader, visual, "after blur");
 }
@@ -717,33 +599,16 @@ fn equal_text_input_takes_nothing(cx: &mut TestAppContext) {
     let (reader, visual, temp) = fixture(Some(NoteOpenMode::Edit), cx);
     let path = temp.path().join("vault/first.md");
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let input = reader.read_with(visual, |r, _| {
-        r.pane.editing.as_ref().unwrap().input.clone()
-    });
     // Input events that leave the text equal: a character replaced by
     // itself, and an empty insertion (as an Undo with nothing to undo).
     for (range, text) in [(2..3, "F"), (0..0, "")] {
-        reader.update_in(visual, |r, window, cx| {
-            input.update(cx, |i, cx| {
-                i.replace_text_in_range(Some(range), text, window, cx)
-            });
-            r.save_source_in_background(window, cx);
-        });
+        reader.replace_text_and_save(range, text, visual);
         visual.run_until_parked();
-        reader.read_with(visual, |r, cx| {
-            assert_eq!(
-                r.pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .read(cx)
-                    .value()
-                    .as_ref(),
-                "# First\n\nOne.\n",
-                "positive control: the input event left the text equal"
-            );
-        });
+        assert_eq!(
+            reader.editing_snapshot(visual).unwrap().value,
+            "# First\n\nOne.\n",
+            "positive control: the input event left the text equal"
+        );
         assert_untouched(&reader, visual, "equal-text input");
     }
     assert!(okilum_core::file_editor::FileEditor::open(&path, &drafts(&temp)).is_ok());

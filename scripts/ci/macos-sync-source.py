@@ -89,13 +89,14 @@ def main():
         ("okilum-sync-controller", "--lib", "sidecar::supervisor::lease::tests::"),
         ("okilum-sync-controller", "--lib", "sidecar::store::tests::launch_authority::"),
         ("okilum-shell-sync", "--lib", "reader_settings_sync::health::tests::"),
-        ("okilum-shell-sync", "--lib", "reader_settings_sync::tests::"),
-        ("okilum-shell", "--lib", "reader_settings_sync::tests::"),
-        ("okilum-shell-sync", "--lib", "reader_settings_sync::first_sync::tests::"),
+        ("okilum-shell-sync", ["--lib"], "reader_settings_sync::tests::"),
+        ("okilum-shell", ["--features", "reader-test-support", "--test", "reader_settings_sync"], "reader_settings_sync::tests::"),
+        ("okilum-shell-sync", ["--lib"], "reader_settings_sync::first_sync::tests::"),
         # #2708: compile AppKit bindings and execute normal/zoom/fullscreen controls.
         ("okilum-shell-kit", "--lib", "window_state::"),
     ):
-        command = ["cargo", "test", "--locked", "-p", package, target, selected]
+        target_args = [target] if isinstance(target, str) else list(target)
+        command = ["cargo", "test", "--locked", "-p", package, *target_args, selected]
         listed = subprocess.run([*command, "--", "--list"], text=True, capture_output=True, check=True)
         print(listed.stdout, flush=True)
         if not re.search(r": test$", listed.stdout, re.M):

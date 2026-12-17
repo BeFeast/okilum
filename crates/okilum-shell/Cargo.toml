@@ -78,6 +78,22 @@ name = "reader_feedback"
 path = "tests/reader_feedback.rs"
 required-features = ["reader-test-support"]
 
+# Sync settings, note open mode, and Project Reader tests (#3981, epic #3241).
+[[test]]
+name = "reader_settings_sync"
+path = "tests/reader_settings_sync.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_note_open_mode"
+path = "tests/reader_editor_note_open_mode.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "project"
+path = "tests/project.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

@@ -101,16 +101,19 @@ jobs:
             cargo test --locked -p okilum-core "$filter" -- --nocapture --test-threads=1
           done
           filters=(reader_project_create::tests:: reader_service_storage::tests:: service2772_ issue2755_ issue2770_ window_chrome_settings_about_ about_keeps_each_reader_owner_and_reuses_only_its_own_window owned_settings_center_reuse_escape_and_close_with_owner)
-          # reader_settings_sync::tests is cfg(all(test, unix)); keep its
-          # focused-field commit controls mandatory on Mac, never empty on Windows.
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            filters+=(settings_2487_)
-          fi
           for filter in "${filters[@]}"; do
             cargo test --locked -p okilum-shell --lib "$filter" -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
+          # reader_settings_sync::tests is Unix-only and runs from the
+          # reader-test-support integration target (#3981); keep its
+          # focused-field commit controls mandatory on Mac, never empty on Windows.
+          if [[ "$RUNNER_OS" = macOS ]]; then
+            cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings_sync settings_2487_ -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+            grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
+            cargo test --locked -p okilum-shell --features reader-test-support --test reader_settings_sync settings_2487_ -- --nocapture --test-threads=1
+          fi
           cargo test --locked -p okilum-shell-viewers --lib code2771_ -- --list | tee "$RUNNER_TEMP/code-viewer-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/code-viewer-tests.txt"
           cargo test --locked -p okilum-shell-viewers --lib code2771_ -- --nocapture --test-threads=1

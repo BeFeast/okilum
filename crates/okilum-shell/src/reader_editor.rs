@@ -15,8 +15,9 @@ mod link_complete;
 mod lists;
 mod live_preview;
 pub(crate) mod math_preview;
-#[cfg(test)]
-mod note_open_mode_tests;
+/// Entry points for the note open mode integration harness (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod note_open_mode_fixture;
 mod open_note_sync;
 mod paste_jobs;
 mod paste_upload;

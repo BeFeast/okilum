@@ -417,7 +417,7 @@ impl Reader {
         t3_picker::resume_t3_picker_after_pairing(self, cx);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) fn fixture_t3_projects(
         &mut self,
         projects: &[(&str, &str)],

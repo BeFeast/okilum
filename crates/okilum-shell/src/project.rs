@@ -51,8 +51,9 @@ pub(crate) fn bind_reader_resources(
     view.bind_resources(root, source, observer, cx);
 }
 
-#[cfg(test)]
-mod tests;
+/// Entry points for the Project integration harness (#3981, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 
 impl Reader {
     pub(super) fn refresh_project_resources(
@@ -74,7 +75,7 @@ impl Reader {
         self.project = None;
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn toggle_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_open {
             self.close_project(window, cx);
