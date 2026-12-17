@@ -55,6 +55,7 @@ mod reader_agent_proposals;
 mod reader_app_menu;
 #[cfg(any(unix, windows))]
 mod reader_block_link;
+mod reader_note_share;
 mod reader_spellcheck;
 use okilum_shell_viewers::{
     reader_audio, reader_canvas, reader_drawing, reader_html, reader_image, reader_media,

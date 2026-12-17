@@ -50,6 +50,7 @@ pub mod markdown_handler;
 #[cfg(test)]
 mod network_write_qa;
 pub mod note_paste;
+pub mod note_share;
 pub mod note_upload;
 pub mod open_in;
 // #1502: Windows own-window capture; its pixel checks also run in tests elsewhere.

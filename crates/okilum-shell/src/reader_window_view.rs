@@ -1229,6 +1229,11 @@ impl Reader {
                     this.copy_link_to_block(None, window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &reader_note_share::ShareNote, window, cx| {
+                    this.share_note(window, cx)
+                }),
+            )
             .on_action(cx.listener(
                 |this, _: &reader_agent_edit_queue::QueueAgentEdit, window, cx| {
                     this.begin_queue_agent_edit(window, cx)

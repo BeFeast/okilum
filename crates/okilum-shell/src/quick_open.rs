@@ -798,6 +798,10 @@ impl Reader {
                 self.close_quick_open(window, cx);
                 self.copy_link_to_block(None, window, cx);
             }
+            PaletteItem::ShareNote => {
+                self.close_quick_open(window, cx);
+                self.share_note(window, cx);
+            }
             PaletteItem::AgentQueueEdit => {
                 self.close_quick_open(window, cx);
                 self.begin_queue_agent_edit(window, cx);
@@ -1056,6 +1060,7 @@ impl Reader {
                 ),
                 PaletteItem::CopyForAgent
                 | PaletteItem::CopyLinkToBlock
+                | PaletteItem::ShareNote
                 | PaletteItem::AgentQueueEdit => None,
                 PaletteItem::PasteFromJira => Some(
                     reader_shortcuts::all_shortcuts(&note_paste::PasteFromJira, cx)
@@ -2238,6 +2243,7 @@ canaryhidden [[Target]]",
                     PaletteItem::CopyAsJira => "Copy as Jira".into(),
                     PaletteItem::CopyForAgent => "Copy for agent".into(),
                     PaletteItem::CopyLinkToBlock => "Copy link to block".into(),
+                    PaletteItem::ShareNote => "Share note".into(),
                     PaletteItem::AgentQueueEdit => "Agent: Queue edit…".into(),
                     PaletteItem::PasteFromJira => "Paste as Markdown from Jira".into(),
                     PaletteItem::SwitchWindowMode => v.window_mode_label().into(),

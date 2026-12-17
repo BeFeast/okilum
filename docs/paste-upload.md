@@ -67,6 +67,7 @@ default.
 - Stored in the OS credential store (Keychain, Credential Manager, Secret
   Service) under its own key, never in the vault, the settings file or logs.
   Entered and removed in Settings → Editor; the field is never prefilled.
+- Also used by **Share note** (`note-share.md`).
 - Read lazily: on the first upload, the first pomoi image shown, or when
   Editor settings open. Launch never touches the credential store for it.
 

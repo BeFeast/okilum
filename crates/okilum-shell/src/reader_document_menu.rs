@@ -568,6 +568,16 @@ impl Reader {
                                 .update(cx, |this, cx| this.copy_document_link(window, cx));
                         },
                     ));
+                    // #3997: publish through pomoi and copy the link.
+                    let share_reader = reader.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(reader_note_share::SHARE_LABEL)
+                            .action(Box::new(reader_note_share::ShareNote))
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    share_reader.update(cx, |this, cx| this.share_note(window, cx));
+                            }),
+                    );
                 } else {
                     for (label, action) in [
                         ("Copy vault path", reader_files::FileAction::Relative),

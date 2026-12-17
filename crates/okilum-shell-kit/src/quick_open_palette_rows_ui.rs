@@ -101,6 +101,13 @@ pub fn build_palette_children(
                     true,
                     command_trailing(&items[*ix].1),
                 ),
+                PaletteItem::ShareNote => render_command_row(
+                    section_row(*ix),
+                    Some("palette-share-note"),
+                    "Share note",
+                    true,
+                    command_trailing(&items[*ix].1),
+                ),
                 PaletteItem::AgentQueueEdit => render_command_row(
                     section_row(*ix),
                     Some("palette-agent-queue-edit"),

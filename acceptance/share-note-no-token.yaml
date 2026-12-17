@@ -1,0 +1,33 @@
+# Issue #3997: «Share note» is in the command palette; without a saved pomoi.co
+# token it reports how to add one and sends nothing (the rig has no credential
+# store, so no token can be read).
+generate:
+  - path: Notes/trip.md
+    kind: text
+    text: |
+      # Trip
+
+      Pack the tent and the stove.
+open: Notes/trip.md
+appearance: light
+preferences:
+  note_open_mode: read
+region: [0, 0, 1366, 768]
+ready_text: Pack the tent
+steps:
+  - id: palette-share-note
+    keys: [k]
+    mods: [ctrl]
+    wait: 0.6
+  - id: type-share-note
+    type: Share note
+    wait: 0.6
+    region: [300, 80, 760, 500]
+    text: Share note
+    absent: No matching files
+  - id: run-share-note
+    keys: [Return]
+    wait: 1.5
+    text:
+      - Sharing needs a pomoi.co token
+      - Pack the tent

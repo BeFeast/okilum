@@ -103,6 +103,7 @@ pub enum PaletteItem {
     CopyAsJira,
     CopyForAgent,
     CopyLinkToBlock,
+    ShareNote,
     AgentQueueEdit,
     PasteFromJira,
     OpenTerminal,
@@ -193,6 +194,7 @@ pub fn palette_key(
         PaletteItem::CopyAsJira => "copy-as-jira".into(),
         PaletteItem::CopyForAgent => "copy-for-agent".into(),
         PaletteItem::CopyLinkToBlock => "copy-link-to-block".into(),
+        PaletteItem::ShareNote => "share-note".into(),
         PaletteItem::AgentQueueEdit => "agent-queue-edit".into(),
         PaletteItem::PasteFromJira => "paste-from-jira".into(),
         PaletteItem::SwitchWindowMode => "switch-window-mode".into(),
@@ -259,6 +261,13 @@ pub fn assemble_items(
             && "copy link to block".contains(&query)
         {
             items.push((PaletteSection::Files, PaletteItem::CopyLinkToBlock));
+        }
+        // #3997: matches "share", "share note" and "pomoi".
+        if (commands.read_copy_available || commands.markdown_editing)
+            && !commands.single_file
+            && "share note pomoi".contains(&query)
+        {
+            items.push((PaletteSection::Files, PaletteItem::ShareNote));
         }
         if (commands.read_copy_available || commands.markdown_editing)
             && "agent: queue edit".contains(&query)
@@ -1185,6 +1194,36 @@ mod tests {
                 Line::Item(3),
             ]
         );
+    }
+
+    /// #3997: «Share note» shows for an open Markdown note, never for a
+    /// single file, and matches "share" and "pomoi".
+    #[test]
+    fn share_note_shows_for_a_vault_note() {
+        let sections = Sections::default();
+        let commands = |read_copy_available: bool, single_file: bool| PaletteCommandContext {
+            read_copy_available,
+            use_html: false,
+            markdown_editing: false,
+            read_only: false,
+            single_file,
+            has_selected_file: true,
+            window_mode_label: "",
+            has_active_project: false,
+            clear_recent_available: false,
+            vault_dashboard: false,
+        };
+        let shared = |query: &str, read: bool, single: bool| {
+            assemble_items(false, true, query, &sections, &[], &commands(read, single))
+                .iter()
+                .any(|(_, item)| matches!(item, PaletteItem::ShareNote))
+        };
+        assert!(shared("share", true, false));
+        assert!(shared("Share note", true, false));
+        assert!(shared("pomoi", true, false));
+        assert!(!shared("share", false, false), "no note open");
+        assert!(!shared("share", true, true), "single file");
+        assert!(!shared("rename", true, false));
     }
 
     #[test]

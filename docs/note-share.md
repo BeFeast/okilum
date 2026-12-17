@@ -1,0 +1,66 @@
+# Share note (#3997)
+
+**Share note** publishes the open Markdown note through pomoi.co and puts
+the link on the clipboard.
+
+## Where
+
+- Document actions (⋯ in the note header) → **Share note**.
+- Command palette: type `share`, `Share note` or `pomoi`.
+- Action `reader_note_share::ShareNote`, which can be bound to a key.
+
+Vault notes only: a single-file view or a note linked from outside the vault
+shows "Share note is only available for vault notes."
+
+## What is sent
+
+- The note's Markdown exactly as shown: the editor buffer while editing
+  (unsaved text included), the saved file otherwise. No attachments or
+  linked notes.
+- One `POST https://pomoi.co/` multipart upload, field `file`, file name
+  = the note's own name, `Content-Type: text/markdown; charset=utf-8`,
+  `Authorization: Bearer <token>`.
+- Header `expire: 30d` and no `private` header: the upload is **public**.
+  Anyone with the link can read the note for 30 days. Unlike pasted
+  files (`private: true`, `expire: never`, see `paste-upload.md`), a share
+  is meant for other people, who have no pomoi sign-in.
+- The answer is pomoi's JSON. `url` must be a pomoi file URL
+  (`https://pomoi.co/f/…`); the copied link is `short` when it is a plain
+  `https://` URL, otherwise `url`.
+- Notes over 16 MiB are refused before sending. Timeout 60 s.
+
+## Token
+
+The same token as pasted-file uploads: Settings → Editor → **pomoi.co
+token**, stored in the OS credential store, never in the vault, the
+settings file or logs. Without one the command says so and makes no
+network request.
+
+## Guarantees
+
+- Nothing runs until the user picks the command; one share at a time.
+- Sharing never writes to the vault: the note, its folder and its
+  metadata stay as they were, also when the upload fails.
+- Success: the link goes to the clipboard and a notice shows it and says
+  that anyone with it can read the note for 30 days.
+- Failure (no token, refused token, HTTP error, network, timeout, an
+  answer Okilum cannot read): an error notice ending "Nothing was
+  changed.", and the clipboard keeps what it had.
+- Logs record only success or the kind of failure, never the link, the
+  note path or the token.
+
+## Tests
+
+- `okilum-shell-platform/src/note_share_tests.rs`: a loopback HTTP server
+  checks the request (bearer, `expire`, no `private`, multipart file),
+  the copied link, HTTP errors, a refused connection, a timeout, no token
+  (no request at all) and an unchanged vault; GPUI tests check the
+  clipboard.
+- `acceptance/share-note-no-token.yaml`: palette → Share note on the rig
+  (no credential store) shows the token message.
+
+## Follow-ups
+
+- A choice of visibility and expiry (private link, 7 days, never).
+- Rendered HTML through html.me.uk instead of the raw Markdown file.
+- Revoking a share from Okilum.
