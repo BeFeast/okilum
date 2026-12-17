@@ -22,6 +22,7 @@ pub mod channel;
 pub mod desktop;
 mod doh;
 pub mod installation;
+pub mod unpacked;
 #[macro_use]
 pub mod recovery;
 pub mod xdg;
@@ -245,6 +246,8 @@ pub(crate) fn update_lock_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn update_lock(path: &Path) -> Result<File> {
+    #[cfg(test)]
+    let _integration_serial = crate::recovery::shell_test_lock();
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -847,6 +850,13 @@ impl Staged {
             )?;
             write_private_atomic(&dir.join("previous-build"), build.to_string().as_bytes())?;
         }
+        write_private_atomic(
+            &dir.join("expected-build"),
+            self.release.build.to_string().as_bytes(),
+        )?;
+        if let Ok(Some(active)) = unpacked::read_active_build(&self.target.path) {
+            unpacked::record_previous_unpacked_build(dir, active)?;
+        }
         File::open(dir)?.sync_all()?;
         File::open(self.target.path.parent().unwrap())?.sync_all()?;
         let log = OpenOptions::new()
@@ -857,7 +867,7 @@ impl Staged {
         let mut note = log.try_clone()?;
         // Keep the flock across shutdown until the helper has finished.
         use std::os::fd::AsRawFd;
-        let mut command = helper_command(APPLY);
+        let mut command = helper_command(apply_script());
         command
             .arg(std::process::id().to_string())
             .arg(&self.target.path)
@@ -1203,7 +1213,7 @@ fn cgroup_of(pid: &str) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-const APPLY: &str = concat!(
+const APPLY_PREFIX: &str = concat!(
     r#"
 set -eu
 pid=$1; target=$2; stage=$3; digest=$4; original=$5; shift 5
@@ -1216,7 +1226,9 @@ state="$parent/.$target_name.apply-state"
 lock="$parent/.$target_name.update-lock"
 "#,
     posix_recovery_helpers!(),
-    r#"
+);
+
+const APPLY_SUFFIX: &str = r#"
 write_state() {
     (
         umask 077
@@ -1249,12 +1261,13 @@ restore_previous_copy() {
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
     sync -- "$target" "$parent" || return 1
     restore_previous_build_record_sh "$stage" "$target"
+    restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
 relaunch_previous() {
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
-    OKILUM_APPIMAGE_ROLLED_BACK="$stage" "$target" --appimage-extract-and-run "$@" </dev/null 9>&- &
+    OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@" </dev/null 9>&- &
 }
 commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"
@@ -1266,6 +1279,7 @@ commit_transaction() {
             rm -f -- "$state"
         fi
     fi
+    prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
     echo 'Startup confirmed; transaction committed and update lock released'
 }
@@ -1308,6 +1322,24 @@ write_state applying 0 0
 mv -f -- "$stage/new.AppImage" "$target"
 trap - EXIT HUP INT TERM
 sync -- "$target" "$(dirname -- "$target")"
+if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
+    if looks_like_type2_appimage_sh "$target"; then
+        expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
+        case $expected_build in
+            *[!0-9]*|'')
+                echo 'Invalid expected build for unpacked activation'
+                restore_previous_copy || exit 1
+                exit 1
+                ;;
+        esac
+        if ! unpack_target_into_stage_sh "$stage" "$target" ||
+            ! activate_unpacked_build_sh "$expected_build" "$stage"; then
+            echo 'Unpacked activation failed; restoring previous AppImage'
+            restore_previous_copy || exit 1
+            exit 1
+        fi
+    fi
+fi
 echo 'Applied; previous.AppImage is the manual rollback copy'
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
@@ -1322,7 +1354,7 @@ helper_start=${helper_info#* }
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
-    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" exec "$target" --appimage-extract-and-run "$@"
+    OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
 ) 9>&- &
 child=$!
 child_info=$(proc_stat_info "$child")
@@ -1375,8 +1407,19 @@ echo "Updated application exited before startup confirmation ($child_status); re
 restore_previous_copy || exit 1
 relaunch_previous "$@"
 
-"#
-);
+"#;
+
+pub(crate) fn apply_script() -> &'static str {
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        format!(
+            "{}{}{}",
+            APPLY_PREFIX,
+            unpacked::SHELL_HELPERS,
+            APPLY_SUFFIX
+        )
+    })
+}
 
 /// Acknowledge a replacement only after the new GUI has a window. This receipt
 /// never supplies trust/feeds; it can only confirm this executable's identity.
@@ -2037,8 +2080,9 @@ mod tests {
             let stage = stage_directory(&target).unwrap();
             fs::hard_link(&target, stage.path().join("previous.AppImage")).unwrap();
             let ready = "trap 'exit 1' HUP INT TERM\n";
-            assert!(APPLY.contains(ready));
-            let mut body = APPLY.replace(
+            let script = apply_script();
+            assert!(script.contains(ready));
+            let mut body = script.replace(
                 ready,
                 "trap 'exit 1' HUP INT TERM\nprintf ready > \"$stage/ready\"\n",
             );
@@ -2134,7 +2178,7 @@ sync() {
             .env("SYNC_CALLS", stage.join("sync-calls"))
             .args([
                 "-c",
-                &format!("{FILE_SYNC_ONLY}\n{APPLY}"),
+                &format!("{FILE_SYNC_ONLY}\n{}", apply_script()),
                 "test",
                 "2147483647",
             ])
@@ -2439,7 +2483,7 @@ trace_stage shell-start
 
 "#,
         );
-        let mut body = APPLY.to_string();
+        let mut body = apply_script().to_string();
         for (before, after) in [
             (
                 "n=0\nwhile kill",
@@ -2470,8 +2514,8 @@ trace_stage shell-start
                 "trace_stage post-rename-message\necho 'Applied;",
             ),
             (
-                "OKILUM_APPIMAGE_UPDATE_RECEIPT=",
-                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=",
+                "OKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
+                "trace_stage child-spawn\nOKILUM_APPIMAGE_UPDATE_RECEIPT=\"$stage\" runtime_exec",
             ),
             (
                 "if test -f \"$stage/started\"; then",
@@ -2630,12 +2674,13 @@ trace_stage shell-start
             seen.contains(&format!("{leaked} -> {mount_name}")),
             "control must see the inherited mount handle: {seen}"
         );
+        close_fd(leaked);
 
         let lockpath = dir.path().join("lock");
         let lock = File::create(&lockpath).unwrap();
         let log_path = dir.path().join("apply.log");
         let log = File::create(&log_path).unwrap();
-        let mut command = helper_command(&format!("{FILE_SYNC_ONLY}\n{APPLY}"));
+        let mut command = helper_command(&format!("{FILE_SYNC_ONLY}\n{}", apply_script()));
         command
             .env("SYNC_CALLS", stage.join("sync-calls"))
             .arg("2147483647")
@@ -2647,7 +2692,6 @@ trace_stage shell-start
             .stderr(log);
         let (mut helper, _) = start_helper(command, lock.as_raw_fd(), false).unwrap();
         let status = helper.wait().unwrap();
-        close_fd(leaked);
         let log = fs::read_to_string(&log_path).unwrap();
         assert!(status.success(), "{status}: {log}");
         assert!(log.contains("transaction committed"), "{log}");
@@ -2788,7 +2832,7 @@ trace_stage shell-start
             let lock = File::create(dir.join("lock")).unwrap();
             let log = File::create(stage.join("apply.log")).unwrap();
             let own = cgroup_of("self").unwrap().unwrap_or_default();
-            let mut command = helper_command(APPLY);
+            let mut command = helper_command(apply_script());
             command
                 .arg(std::process::id().to_string())
                 .arg(&target)

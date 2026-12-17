@@ -15,7 +15,7 @@ static VERIFIED_RUNNING: Mutex<Option<(PathBuf, u64, u64, u64)>> = Mutex::new(No
 pub fn paths(home: &Path) -> Result<(PathBuf, PathBuf)> {
     ensure!(home.is_absolute(), "Installation home must be absolute");
     Ok((
-        crate::xdg::data_home(home).join("okilum/Okilum.AppImage"),
+        crate::xdg::data_home_for_install(home).join("okilum/Okilum.AppImage"),
         home.join(".local/bin/okilum"),
     ))
 }
@@ -566,6 +566,19 @@ pub(crate) fn install_with_desktop_changed(
         fs::remove_file(&legacy)?;
         // An absent/empty legacy directory may go; foreign files always survive.
         let _ = fs::remove_dir(legacy.parent().unwrap());
+    }
+    if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage"))
+        && owned(&image).is_ok()
+        && crate::unpacked::looks_like_type2_appimage(&image)
+    {
+        let publish_build = committed_build(&image).unwrap_or(build);
+        let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
+        crate::unpacked::publish_from_appimage(&image, publish_build)?;
+        let mut retain = vec![publish_build];
+        if let Some(previous) = previous_active.filter(|active| *active != publish_build) {
+            retain.push(previous);
+        }
+        let _ = crate::unpacked::prune_versions(&image, &retain);
     }
     Ok((image, desktop_changed))
 }
@@ -1577,7 +1590,7 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&system_path)))
                 .unwrap();
         let lock = crate::update_lock(&image).unwrap();
-        let mut helper = crate::helper_command(crate::APPLY);
+        let mut helper = crate::helper_command(crate::apply_script());
         helper
             .env("PATH", test_path)
             .env("REAL_SYNC", real_sync)

@@ -853,6 +853,131 @@ def fsync_dir(path):
         os.close(fd)
 
 
+def looks_like_type2_appimage(path):
+    with path.open('rb') as handle:
+        header = handle.read(11)
+    return len(header) == 11 and header.startswith(b'\x7fELF') and header[8:11] == b'AI\x02'
+
+
+def promote_squashfs_extract(root):
+    nested = root / 'squashfs-root'
+    if not nested.is_dir():
+        return True
+    runtime = nested / 'usr' / 'bin' / 'okilum'
+    if not runtime.is_file() or not os.access(runtime, os.X_OK):
+        return False
+    promote = root / '.squashfs-promote'
+    if promote.exists():
+        shutil.rmtree(promote)
+    nested.rename(promote)
+    for child in promote.iterdir():
+        child.rename(root / child.name)
+    promote.rmdir()
+    return True
+
+
+def clear_unpacked_active(image):
+    path = image.parent / '.unpacked-active'
+    with contextlib.suppress(FileNotFoundError):
+        st = os.lstat(path)
+        if stat_module.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            path.unlink()
+            fsync_dir(image.parent)
+
+
+def prune_unpacked_builds(image, stage=None):
+    root = image.parent / 'unpacked'
+    if not root.is_dir():
+        return
+    retain = set()
+    active = read_active_unpacked_build(image)
+    if active is not None:
+        retain.add(active)
+    if stage is not None:
+        record = stage / 'previous-unpacked-build'
+        if record.is_file():
+            text = record.read_text(encoding='utf-8').strip()
+            if text.isdigit():
+                retain.add(int(text))
+    for entry in root.iterdir():
+        if not entry.is_dir() or not entry.name.isdigit():
+            continue
+        if int(entry.name) not in retain:
+            shutil.rmtree(entry)
+    fsync_dir(root)
+    fsync_dir(image.parent)
+
+
+def read_active_unpacked_build(image):
+    path = image.parent / '.unpacked-active'
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat_module.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o777 != 0o600:
+        raise Refused('unsafe unpacked active record')
+    text = path.read_text(encoding='utf-8').strip()
+    return int(text) if text.isdigit() else None
+
+
+def activate_unpacked_from_stage(image, build, stage):
+    """Mirror APPLY's activate_unpacked_build_sh for beta-deliver."""
+    src = stage / 'unpacked-next'
+    runtime = src / 'usr' / 'bin' / 'okilum'
+    if not runtime.is_file() or not os.access(runtime, os.X_OK):
+        return False
+    dest = image.parent / 'unpacked' / str(build)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        retiring = dest.with_name(f'{dest.name}.retiring.{os.getpid()}')
+        dest.rename(retiring)
+        try:
+            src.rename(dest)
+        except OSError:
+            retiring.rename(dest)
+            return False
+        shutil.rmtree(retiring, ignore_errors=True)
+    else:
+        src.rename(dest)
+    fsync_dir(dest)
+    atomic_write(image.parent / '.unpacked-active', f'{build}\n')
+    return True
+
+
+def unpack_image_into_stage(image, stage):
+    next_dir = stage / 'unpacked-next'
+    if next_dir.exists():
+        shutil.rmtree(next_dir)
+    next_dir.mkdir()
+    try:
+        subprocess.run([str(image), '--appimage-extract'], cwd=next_dir, check=True,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        shutil.rmtree(next_dir, ignore_errors=True)
+        return False
+    if not promote_squashfs_extract(next_dir):
+        shutil.rmtree(next_dir, ignore_errors=True)
+        return False
+    return (next_dir / 'usr' / 'bin' / 'okilum').is_file()
+
+
+def restore_previous_unpacked_active(image, stage):
+    path = stage / 'previous-unpacked-build'
+    if not path.is_file():
+        clear_unpacked_active(image)
+        return True
+    text = path.read_text(encoding='utf-8').strip()
+    if not text.isdigit():
+        clear_unpacked_active(image)
+        return False
+    runtime = image.parent / 'unpacked' / text / 'usr' / 'bin' / 'okilum'
+    if not runtime.is_file() or not os.access(runtime, os.X_OK):
+        clear_unpacked_active(image)
+        return False
+    atomic_write(image.parent / '.unpacked-active', f'{text}\n')
+    return True
+
+
 def apply(settings, release, payload):
     """Replace the managed AppImage with the APPLY transaction of lib.rs.
     Returns (stage, previous build or None)."""
@@ -883,6 +1008,10 @@ def apply(settings, release, payload):
     write_build(image, release['build'], new)
     os.link(image, stage / 'previous.AppImage')
     atomic_write(stage / 'expected.json', json.dumps(release, separators=(',', ':')))
+    atomic_write(stage / 'expected-build', str(release['build']))
+    previous_unpacked = read_active_unpacked_build(image)
+    if previous_unpacked is not None:
+        atomic_write(stage / 'previous-unpacked-build', str(previous_unpacked))
     with open(stage / 'apply.log', 'a') as log:
         if not os.path.samefile(image, stage / 'previous.AppImage') or sha256(stage / 'previous.AppImage') != original:
             os.unlink(stage / 'previous.AppImage')
@@ -892,6 +1021,14 @@ def apply(settings, release, payload):
             raise Refused('staged payload changed')
         os.replace(new, image)
         fsync_dir(image.parent)
+        if looks_like_type2_appimage(image):
+            if not unpack_image_into_stage(image, stage) or not activate_unpacked_from_stage(
+                    image, release['build'], stage):
+                os.replace(stage / 'previous.AppImage', image)
+                fsync_dir(image.parent)
+                restore_previous_unpacked_active(image, stage)
+                raise Refused('unpacked activation failed; restored previous AppImage')
+            prune_unpacked_builds(image, stage)
         log.write(f'Applied build {release["build"]} by okilum-beta-deliver; previous.AppImage is the manual rollback copy\n')
     return stage, previous_build
 
@@ -903,6 +1040,7 @@ def roll_back(settings, release, stage, previous_build):
         return False
     os.replace(stage / 'previous.AppImage', image)
     fsync_dir(image.parent)
+    restore_previous_unpacked_active(image, stage)
     if previous_build is not None:
         write_build(image, previous_build, image)
     with open(stage / 'apply.log', 'a') as log:
@@ -1087,6 +1225,7 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
             installed = now()
             if not windows:
                 atomic_write(stage / 'completed', 'committed\n')
+                prune_unpacked_builds(settings.image, stage)
                 log_line(settings, f'installed {summary} · installed {clock(installed)} · Okilum was not open, not started')
                 forget_older(settings, build)
                 return f'installed {build}'
@@ -1097,6 +1236,7 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
                 unit, outcome = str(error), 'exited'
             if outcome == 'started':
                 atomic_write(stage / 'completed', 'committed\n')
+                prune_unpacked_builds(settings.image, stage)
                 log_line(settings, f'installed {summary} · installed {clock(installed)} · running {clock(now())}'
                          f' (start confirmed by the app, unit {unit})')
                 forget_older(settings, build)

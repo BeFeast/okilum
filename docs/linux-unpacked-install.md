@@ -1,0 +1,77 @@
+# Linux unpacked install layout (#3910, Refs #3563)
+
+Owner decision 15.12: keep the compressed AppImage as the download and stored
+artifact (~115 MiB), unpack once per install or update into the user profile
+(~318 MiB per version on disk), and launch the unpacked `usr/bin/okilum` without
+a per-launch FUSE mount.
+
+## Paths (under `XDG_DATA_HOME/okilum`, default `~/.local/share/okilum`)
+
+| Path | Role |
+|------|------|
+| `Okilum.AppImage` | Managed compressed artifact; SHA-256 identity for updater transactions unchanged |
+| `.appimage-owner`, `.appimage-build`, `.appimage-build-incoming` | Existing install/update records |
+| `.unpacked-active` | Mode `0600`, one decimal build number; selects the runtime tree |
+| `unpacked/<build>/` | Extracted AppDir payload (`usr/bin/okilum`, bundled libs) |
+| `.okilum-update-*` stages | Unchanged; may hold `previous-unpacked-build` during apply |
+
+Launchers (`~/.local/bin/okilum`, `okilum-launch`, `.desktop`) keep targeting the
+managed AppImage path for lock and apply-state names; the managed shell launcher
+execs `unpacked/<active>/usr/bin/okilum` with `APPDIR` and `LD_LIBRARY_PATH`
+when `.unpacked-active` matches a verified tree.
+
+## State machine
+
+1. **Fresh / legacy AppImage-only install** — `installation::install` publishes
+   `Okilum.AppImage` as today, then unpacks into a temp dir beside `unpacked/`,
+   verifies `usr/bin/okilum`, renames to `unpacked/<build>/`, writes
+   `.unpacked-active`.
+2. **Ordinary launch** — `okilum-launch` fast path calls `runtime_exec` (unpacked
+   binary). If `.unpacked-active` is missing or the tree is incomplete, fall back
+   to `APPIMAGE_EXTRACT_AND_RUN` on the AppImage (external downloads only).
+3. **In-app update APPLY** — after the existing `mv new.AppImage → target`,
+   unpack `target` into `stage/unpacked-next/`, verify, rename to
+   `unpacked/<new_build>/`, atomically write `.unpacked-active`, then start the
+   probe with the unpacked binary (no `--appimage-extract-and-run`).
+4. **Startup confirmation / commit** — unchanged; on commit, prune older
+   `unpacked/<build>/` trees except the active build and the stage’s
+   `previous-unpacked-build` when still referenced.
+5. **Failed or interrupted update** — if unpack fails after AppImage rename,
+   restore `previous.AppImage` and `.unpacked-active` from stage receipts;
+   probe failure paths restore the previous AppImage and reactivate the previous
+   unpacked build when `previous-unpacked-build` is present.
+6. **Rollback (`--restore-previous-update`)** — restoring `previous.AppImage`
+   also restores `.unpacked-active` from stage metadata when available.
+
+## Failure cases
+
+| Case | Expected outcome |
+|------|------------------|
+| Unpack subprocess non-zero / bad archive | AppImage not committed or prior bytes + prior unpacked left runnable |
+| Disk full during unpack | Same; staged temp dir removed |
+| Kill mid-unpack after AppImage rename | Next launch sees mismatch or missing tree; recovery restores previous AppImage + unpacked |
+| Partial tree (no executable) | Verify fails before `.unpacked-active` update |
+| Downgrade / foreign command | Unchanged refusal from `installation.rs` |
+| `noexec` home | Unchanged EACCES guard before publish |
+
+## Delivery
+
+Both `crates/okilum-appimage` (install, APPLY, recovery launcher) and
+`scripts/dev/okilum-beta-deliver.py` call the same unpack-and-activate steps after
+atomic AppImage replace.
+
+## Desktop MIME cache self-healing (#3909 review, folded into #3910)
+
+`enter_managed` (after #3909) already skips synchronous `refresh_caches` when
+`install_if_changed` reports no desktop/icon/legacy delta and runs it on a
+background thread on the ordinary continue path. That is not self-healing: a
+refresh lost once— for example a second instance rewrites the entry and exits
+before the first instance’s background thread finishes, because
+`enter_managed_appimage` runs before the instance lock— is never retried.
+
+On every managed launch, `enter_managed` also schedules `refresh_caches_async`
+when `desktop_mime_cache_stale` is true: `mimeinfo.cache` in the applications
+directory is missing or older than `okilum-appimage.desktop` (one `stat` pair).
+Install/update still refresh synchronously on the re-exec handoff path when
+desktop bytes changed; stale MIME cache alone uses the async path so startup
+stays off the hot path.

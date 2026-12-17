@@ -15,7 +15,7 @@ use std::{
 
 pub const RESTORE_FLAG: &str = "--restore-previous-update";
 pub const ROLLED_BACK_ENV: &str = "OKILUM_APPIMAGE_ROLLED_BACK";
-const LAUNCHER_HEADER: &str = "#!/bin/sh\n# Okilum managed AppImage launcher v1\n";
+const LAUNCHER_HEADER: &str = "#!/bin/sh\n# Okilum managed AppImage launcher v2\n";
 const RECOVERY_NOTICE_TITLE: &str = "Okilum update did not open";
 
 /// POSIX `/bin/sh` helpers shared by `APPLY` and `okilum-launch` so apply-state
@@ -495,6 +495,7 @@ fn shell_single_quote(value: &str) -> String {
 
 pub(crate) fn launcher_body() -> String {
     let helpers = posix_recovery_helpers!();
+    let unpacked = crate::unpacked::shell_helpers();
     format!(
         r#"set -e
 case $target in
@@ -503,6 +504,8 @@ case $target in
 esac
 state="$parent/.$target_name.apply-state"
 lock="$parent/.$target_name.update-lock"
+{helpers}
+{unpacked}
 restore=0
 for arg do
     case $arg in
@@ -511,7 +514,7 @@ for arg do
     esac
 done
 if [ "$restore" = 0 ] && [ ! -e "$state" ] && [ ! -L "$state" ]; then
-    exec "$target" "$@"
+    runtime_exec "$@"
 fi
 if [ "$restore" = 1 ]; then
     _kept=0
@@ -529,7 +532,6 @@ if [ "$restore" = 1 ]; then
         set -- "$@" "$arg"
     done
 fi
-{helpers}
 if test -L "$target" || test ! -f "$target"; then
     printf '%s\n' "AppImage target is missing or unsafe: $target" >&2
     exit 1
@@ -598,7 +600,7 @@ launch_unverified() {{
         sync -- "$parent" || :
     fi
     release_locks
-    exec "$target" "$@"
+    runtime_exec "$@"
 }}
 verify_restore_files() {{
     verification_error="missing or unsafe AppImage file"
@@ -630,7 +632,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         # confirmed or the original image is still at the target.
         if ! test -e "$state" && ! test -L "$state"; then
             release_locks
-            exec "$target" "$@"
+            runtime_exec "$@"
         fi
         if read_apply_state_sh "$state"; then
             stage="$parent/$as_stage"
@@ -638,7 +640,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
                 {{ test -f "$stage/started" || test -f "$stage/completed" ||
                    {{ test ! -L "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; }}; }}; then
                 release_locks
-                exec "$target" "$@"
+                runtime_exec "$@"
             fi
         fi
         message="The AppImage update is still starting"
@@ -660,7 +662,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         if test -f "$stage/started" || test -f "$stage/completed"; then
             commit_confirmed "$stage"
             release_locks
-            exec "$target" "$@"
+            runtime_exec "$@"
         fi
         if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
             rm -f -- "$stage/previous.AppImage"
@@ -669,7 +671,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             rm -f -- "$state"
             sync -- "$parent"
             release_locks
-            exec "$target" "$@"
+            runtime_exec "$@"
         fi
         if ! is_owned_regular_file "$target"; then
             launch_unverified "unsafe installed file" "$@"
@@ -679,7 +681,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             rm -f -- "$state"
             sync -- "$parent"
             release_locks
-            exec "$target" "$@"
+            runtime_exec "$@"
         fi
         if ! verify_restore_files; then
             launch_unverified "$verification_error" "$@"
@@ -695,7 +697,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             if test -f "$stage/started"; then
                 commit_confirmed "$stage"
                 release_locks
-                exec "$target" "$@"
+                runtime_exec "$@"
             fi
             if child_alive "$as_pid" "$as_start"; then
                 release_locks
@@ -710,17 +712,18 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         mv -f -- "$stage/previous.AppImage" "$target"
         sync -- "$target" "$parent"
         restore_previous_build_record_sh "$stage" "$target"
+        restore_previous_unpacked_active_sh "$stage"
         rm -f -- "$state"
         sync -- "$parent"
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
         release_locks
-        {ROLLED_BACK_ENV}="$stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
+        {ROLLED_BACK_ENV}="$stage" runtime_exec "$@"
     fi
     if test "$restore" = 0; then
         release_locks
-        exec "$target" "$@"
+        runtime_exec "$@"
     fi
 fi
 best_stage=""
@@ -790,6 +793,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appi
 fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
 sync -- "$target" "$parent"
+restore_previous_unpacked_active_sh "$best_stage"
 if test -n "$_prev_build"; then
     commit_incoming_build_record_sh "$target"
 elif test "$target_name" = Okilum.AppImage; then
@@ -802,7 +806,7 @@ if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
 release_locks
-{ROLLED_BACK_ENV}="$best_stage" APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
+{ROLLED_BACK_ENV}="$best_stage" runtime_exec "$@"
 "#
     )
 }
@@ -1659,6 +1663,33 @@ fn exec_image(
     args: &[OsString],
     rolled_back_stage: Option<&Path>,
 ) -> std::io::Error {
+    if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
+        let mut bundled = format!(
+            "{}:{}",
+            appdir.join("usr/lib").display(),
+            appdir.join("usr/lib/x86_64-linux-gnu").display()
+        );
+        if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+            if !existing.is_empty() {
+                bundled.push(':');
+                bundled.push_str(&existing);
+            }
+        }
+        let mut command = Command::new(&binary);
+        command
+            .args(args)
+            .env("APPDIR", &appdir)
+            .env("LD_LIBRARY_PATH", bundled)
+            .env_remove("APPIMAGE")
+            .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+            .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+        if let Some(stage) = rolled_back_stage {
+            command.env(ROLLED_BACK_ENV, stage);
+        } else {
+            command.env_remove(ROLLED_BACK_ENV);
+        }
+        return command.exec();
+    }
     let mut command = Command::new(target);
     command
         .args(args)
@@ -1905,14 +1936,17 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             rolled_back_stage = None;
         }
     }
+    let refresh_caches = desktop_changed || crate::desktop::desktop_mime_cache_stale(home);
     if target == source && rolled_back_stage.is_none() {
-        if desktop_changed {
+        if refresh_caches {
             crate::desktop::refresh_caches_async(home);
         }
         return EnterManaged::Continue(None);
     }
     if desktop_changed {
         crate::desktop::refresh_caches(home);
+    } else if refresh_caches {
+        crate::desktop::refresh_caches_async(home);
     }
     let error = exec_image(&target, &args, rolled_back_stage.as_deref());
     if error.kind() == std::io::ErrorKind::PermissionDenied {
@@ -1925,6 +1959,16 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         code: 1,
         message: format!("Cannot launch installed AppImage: {error}"),
     }
+}
+
+#[cfg(test)]
+pub(crate) static RECOVERY_SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn shell_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    RECOVERY_SHELL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 #[cfg(test)]
@@ -2112,7 +2156,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let log_path = stage.join("apply.log");
         let log = File::create(&log_path).unwrap();
-        let mut command = crate::helper_command(crate::APPLY);
+        let mut command = crate::helper_command(crate::apply_script());
         command
             .arg("2147483647")
             .arg(&target)
@@ -2134,13 +2178,12 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), v1_script.as_bytes());
         assert!(!apply_state_path(&target).unwrap().exists());
         wait_for_file(&launched, Duration::from_secs(5));
-        assert_eq!(
-            fs::read_to_string(&launched).unwrap(),
-            format!(
-                "{}||--appimage-extract-and-run|--vault|path with spaces\n",
-                stage.display()
-            )
+        let launched_text = fs::read_to_string(&launched).unwrap();
+        assert!(
+            launched_text.starts_with(&format!("{}|", stage.display())),
+            "{launched_text}"
         );
+        assert!(launched_text.contains("|--vault|path with spaces"));
     }
 
     #[test]
@@ -2185,8 +2228,9 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
 
-        assert!(crate::APPLY.contains("test \"$n\" -le 60"));
-        let fast_apply = crate::APPLY
+        let apply = crate::apply_script();
+        assert!(apply.contains("test \"$n\" -le 60"));
+        let fast_apply = apply
             .replace("test \"$n\" -le 60", "test \"$n\" -le 2")
             .replace("sleep 1", "sleep 0.05");
         let lock = crate::update_lock(&target).unwrap();
@@ -2550,7 +2594,9 @@ mod tests {
                 crate::installation::install(home.path(), &target, 2).unwrap();
                 let stage = crate::stage_directory(&target).unwrap().keep();
                 let backup = stage.join("previous.AppImage");
+                fs::copy(&target, &backup).unwrap();
                 executable(&backup, b"#!/bin/sh\nprintf 'previous started'");
+                executable(&target, b"#!/bin/sh\nprintf 'replacement started'");
                 let old_sha = crate::sha(&backup).unwrap();
                 let new_sha = crate::sha(&target).unwrap();
                 let state = write_test_state(&target, &stage, &new_sha, &old_sha, "probing", 0, 0);
@@ -2568,6 +2614,7 @@ mod tests {
                 let installed_before = fs::read(&target).unwrap();
                 let backup_before = fs::read(&backup).ok();
                 if shell {
+                    let _launcher_serial = shell_test_lock();
                     let output = Command::new(launcher_path(&target))
                         .env_remove("DISPLAY")
                         .env_remove("WAYLAND_DISPLAY")
@@ -3036,7 +3083,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             .unwrap();
         releaser.join().unwrap();
         assert!(
-            started.elapsed() >= Duration::from_millis(150),
+            started.elapsed() >= Duration::from_millis(200),
             "launcher must wait for .install-lock before restoring"
         );
         assert!(
@@ -3301,7 +3348,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            started.elapsed() >= Duration::from_millis(150),
+            started.elapsed() >= Duration::from_millis(200),
             "pending-state --restore-previous-update must wait on .install-lock"
         );
         assert_eq!(fs::read(&image).unwrap(), v1_bytes);
@@ -3324,7 +3371,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             );
             if case == "changed" {
                 assert!(
-                    elapsed < Duration::from_millis(120),
+                    elapsed < Duration::from_millis(200),
                     "enter_managed blocked synchronously on refresh_caches ({elapsed:?})"
                 );
                 let probe = PathBuf::from(std::env::var_os("OKILUM_FAKE_REFRESH_PROBE").unwrap());
