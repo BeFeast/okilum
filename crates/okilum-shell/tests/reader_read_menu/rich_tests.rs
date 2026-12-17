@@ -1,16 +1,25 @@
-use super::*;
 use ::core::prelude::v1::test;
-use platform::rich_clipboard::{self, Payload};
-use std::{cell::RefCell, rc::Rc};
+use gpui::{
+    point, px, size, ClipboardItem, Focusable as _, Modifiers, MouseButton, Pixels, Point,
+    TestAppContext, VisualTestContext,
+};
+use gpui_component::text::SelectionFormat;
+use okilum_shell::reader_read_menu_fixture::{
+    self as harness, ReadMenuReader, BODY_FONT_SIZE, COPY_WITH_FORMATTING_KEY,
+};
+use okilum_shell_platform::platform::rich_clipboard::{self, Payload};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 const NOTE: &str = "# Title\r\n\r\nA **café 雪** and *italic* with [Example](https://example.test).\r\n\r\n```rs\r\n    let a = \"<&>\";\r\n```\r\n\r\nAfter.\r\n\r\n- First\r\n- Second\r\n";
+
 struct Fixture<'a> {
-    reader: Entity<Reader>,
+    reader: ReadMenuReader,
     visual: &'a mut VisualTestContext,
     seen: Rc<RefCell<Vec<Payload>>>,
     root: PathBuf,
     _dir: tempfile::TempDir,
 }
+
 fn open(cx: &mut TestAppContext) -> Fixture<'_> {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("vault");
@@ -19,7 +28,7 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     cx.update(|cx| {
         gpui_component::init(cx);
-        bind_keys(cx);
+        harness::bind_keys(cx);
         cx.set_reduce_motion(true);
         let capture = seen.clone();
         rich_clipboard::test_sink(
@@ -30,45 +39,33 @@ fn open(cx: &mut TestAppContext) -> Fixture<'_> {
             cx,
         );
     });
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    note: Some("note.md".into()),
-                    session_directory: Some(dir.path().join("state")),
-                    index_dir: Some(dir.path().join("index")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(reader.clone());
-        Root::new(reader, window, cx)
-    });
+    let (reader, visual) = ReadMenuReader::open(
+        root.clone(),
+        "note.md",
+        dir.path().join("state"),
+        dir.path().join("index"),
+        cx,
+    );
     visual.simulate_resize(size(px(1400.), px(960.)));
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
     Fixture {
-        reader: entity.unwrap(),
+        reader,
         visual,
         seen,
         root,
         _dir: dir,
     }
 }
+
 impl Fixture<'_> {
     fn seed_clipboard(&mut self) {
         self.visual
             .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into())));
     }
     fn focus_text(&mut self) {
-        self.reader.update_in(self.visual, |r, window, cx| {
-            let focus = r.pane.content.read(cx).focus_handle().clone();
-            focus.focus(window, cx);
-        });
+        self.visual
+            .update(|window, cx| self.reader.focus_text(window, cx));
     }
     fn palette_copy(&mut self, formatted: bool) {
         self.focus_text();
@@ -93,7 +90,7 @@ impl Fixture<'_> {
         } else {
             "palette-copy-markdown"
         });
-        assert!(!self.reader.read_with(self.visual, |r, _| r.quick_open.open));
+        assert!(!self.visual.update(|_, cx| self.reader.quick_open_open(cx)));
     }
     fn background(&mut self) -> Point<Pixels> {
         let bounds = self
@@ -122,35 +119,22 @@ impl Fixture<'_> {
     fn select_all(&mut self) -> String {
         // Keyboard and palette copy can retain selection. Start each independent
         // menu scenario on the background, which offers Select all.
-        self.reader.update(self.visual, |r, cx| {
-            r.pane
-                .content
-                .update(cx, |content, cx| content.clear_selection(cx));
-        });
+        self.visual.update(|_, cx| self.reader.clear_selection(cx));
         self.visual.run_until_parked();
         let at = self.background();
         self.right_click(at);
         self.pick("read-menu-Select all");
-        self.reader.read_with(self.visual, |r, cx| {
-            r.pane
-                .content
-                .read(cx)
-                .selected_text_as(SelectionFormat::Plain)
-        })
+        self.visual
+            .update(|_, cx| self.reader.selected_text_as(SelectionFormat::Plain, cx))
     }
     fn clipboard(&mut self) -> String {
         self.visual
             .update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
     }
     fn link(&mut self) -> Point<Pixels> {
-        let paragraph = self.reader.read_with(self.visual, |r, cx| {
-            r.pane
-                .content
-                .read(cx)
-                .list_state()
-                .bounds_for_item(1)
-                .unwrap()
-        });
+        let paragraph = self
+            .visual
+            .update(|_, cx| self.reader.content_item_bounds(1, cx).unwrap());
         let y = paragraph.top() + px(BODY_FONT_SIZE * 0.8);
         (0..140)
             .map(|i| point(paragraph.left() + px(i as f32 * 6.), y))
@@ -158,11 +142,8 @@ impl Fixture<'_> {
                 self.visual
                     .simulate_mouse_move(*at, None, Modifiers::default());
                 self.visual.run_until_parked();
-                self.reader.read_with(self.visual, |r, _| {
-                    r.pointer_link
-                        .as_ref()
-                        .is_some_and(|(url, _)| url.contains("example.test"))
-                })
+                self.visual
+                    .update(|_, cx| self.reader.pointer_link_contains("example.test", cx))
             })
             .expect("positive control: rendered link hit detected")
     }
@@ -173,14 +154,9 @@ fn markdown_copy_uses_a_partial_rendered_selection_instead_of_the_document(
     cx: &mut TestAppContext,
 ) {
     let mut f = open(cx);
-    let paragraph = f.reader.read_with(f.visual, |r, cx| {
-        r.pane
-            .content
-            .read(cx)
-            .list_state()
-            .bounds_for_item(1)
-            .unwrap()
-    });
+    let paragraph = f
+        .visual
+        .update(|_, cx| f.reader.content_item_bounds(1, cx).unwrap());
     let start = point(
         paragraph.left() + px(2.),
         paragraph.top() + px(BODY_FONT_SIZE * 0.8),
@@ -196,11 +172,10 @@ fn markdown_copy_uses_a_partial_rendered_selection_instead_of_the_document(
         f.visual.run_until_parked();
     };
     select(&mut f);
-    let (plain, markdown) = f.reader.read_with(f.visual, |r, cx| {
-        let content = r.pane.content.read(cx);
+    let (plain, markdown) = f.visual.update(|_, cx| {
         (
-            content.selected_text_as(SelectionFormat::Plain),
-            content.selected_text_as(SelectionFormat::Source),
+            f.reader.selected_text_as(SelectionFormat::Plain, cx),
+            f.reader.selected_text_as(SelectionFormat::Source, cx),
         )
     });
     assert!(
@@ -279,16 +254,10 @@ fn markdown_shortcut_and_palette_match_menu_and_plain_copy_stays_plain(cx: &mut 
 fn source_and_live_markdown_shortcuts_copy_the_exact_selected_source(cx: &mut TestAppContext) {
     let mut f = open(cx);
     for live in [false, true] {
-        f.reader.update_in(f.visual, |reader, window, cx| {
-            if reader.pane.editing.is_none() {
-                reader.toggle_source(window, cx);
-            }
-            reader.set_live_preview(live, window, cx);
-        });
+        f.visual
+            .update(|window, cx| f.reader.enter_source_with_live_preview(live, window, cx));
         f.visual.run_until_parked();
-        let input = f.reader.read_with(f.visual, |reader, _| {
-            reader.pane.editing.as_ref().unwrap().input().clone()
-        });
+        let input = f.visual.update(|_, cx| f.reader.editing_input(cx).unwrap());
         input.update(f.visual, |input, cx| {
             input.set_selected_range(0..NOTE.len(), cx)
         });
@@ -319,9 +288,8 @@ fn source_and_live_markdown_shortcuts_copy_the_exact_selected_source(cx: &mut Te
             NOTE.as_bytes()
         );
         f.seed_clipboard();
-        f.reader.update_in(f.visual, |reader, window, cx| {
-            reader.focus_handle.focus(window, cx);
-            reader.copy_read_markdown(window, cx);
+        f.visual.update(|window, cx| {
+            f.reader.focus_reader_and_copy_read_markdown(window, cx);
         });
         assert_eq!(
             f.clipboard(),
@@ -337,8 +305,7 @@ fn read_rich_text_shortcut_reaches_the_real_multiformat_boundary(cx: &mut TestAp
     let plain = f.select_all();
     f.focus_text();
     f.seed_clipboard();
-    f.visual
-        .simulate_keystrokes(crate::COPY_WITH_FORMATTING_KEY);
+    f.visual.simulate_keystrokes(COPY_WITH_FORMATTING_KEY);
     f.visual.run_until_parked();
     assert_eq!(f.clipboard(), plain);
     let seen = f.seen.borrow();
@@ -363,23 +330,18 @@ fn markdown_shortcut_and_palette_without_selection_match_document_menu(cx: &mut 
     f.seed_clipboard();
     f.palette_copy(false);
     assert_eq!(f.clipboard(), markdown);
-    assert!(f.reader.read_with(f.visual, |r, cx| r
-        .pane
-        .content
-        .read(cx)
-        .selected_text()
-        .is_empty()));
+    assert!(f
+        .visual
+        .update(|_, cx| f.reader.selected_text(cx).is_empty()));
 
     // History can be open beside the current Read document without a version
     // preview. Its keyboard context must retain the Read copy shortcut.
-    f.reader
-        .update_in(f.visual, |r, window, cx| r.open_timeline(window, cx));
+    f.visual
+        .update(|window, cx| f.reader.open_timeline(window, cx));
     f.visual.run_until_parked();
-    f.reader.read_with(f.visual, |r, _| {
-        assert!(r
-            .active_timeline()
-            .is_some_and(|timeline| timeline.selected.is_none()));
-        assert!(r.read_copy_available());
+    f.visual.update(|_, cx| {
+        assert!(f.reader.active_timeline_has_no_selection(cx));
+        assert!(f.reader.read_copy_available(cx));
     });
     assert!(
         f.visual.debug_bounds("reader-column").is_some(),
@@ -391,6 +353,7 @@ fn markdown_shortcut_and_palette_without_selection_match_document_menu(cx: &mut 
     f.visual.run_until_parked();
     assert_eq!(f.clipboard(), markdown);
 }
+
 #[gpui::test]
 fn rich_read_menu_publishes_html_and_plain_without_changing_other_copy_formats(
     cx: &mut TestAppContext,
@@ -401,11 +364,8 @@ fn rich_read_menu_publishes_html_and_plain_without_changing_other_copy_formats(
     let at = f.background();
     f.right_click(at);
     assert_eq!(
-        f.reader.read_with(f.visual, |r, cx| r
-            .pane
-            .content
-            .read(cx)
-            .selected_text_as(SelectionFormat::Plain)),
+        f.visual
+            .update(|_, cx| f.reader.selected_text_as(SelectionFormat::Plain, cx)),
         plain,
         "menu snapshot leaves the selection intact"
     );
@@ -444,6 +404,7 @@ fn rich_read_menu_publishes_html_and_plain_without_changing_other_copy_formats(
         NOTE.as_bytes()
     );
 }
+
 #[gpui::test]
 fn rich_link_group_uses_captured_selection_after_the_displayed_revision_changes(
     cx: &mut TestAppContext,
@@ -453,7 +414,7 @@ fn rich_link_group_uses_captured_selection_after_the_displayed_revision_changes(
     let link = f.link();
     f.right_click(link);
     assert!(
-        f.reader.read_with(f.visual, |r, _| r.file_menu.is_some()),
+        f.visual.update(|_, cx| f.reader.file_menu_is_some(cx)),
         "one link popup owns the press"
     );
     let rich = f
@@ -462,14 +423,12 @@ fn rich_link_group_uses_captured_selection_after_the_displayed_revision_changes(
         .expect("rich selection action joins link group");
     // A later accepted render cannot replace the clipboard payload already
     // captured for this menu. The source file itself remains read-only.
-    f.reader.update(f.visual, |r, cx| {
-        r.pane.content.update(cx, |content, cx| {
-            content.set_text_with_source(
-                "Later **revision**",
-                Some("Later **revision**".into()),
-                cx,
-            );
-        })
+    f.visual.update(|_, cx| {
+        f.reader.set_content_text_with_source(
+            "Later **revision**",
+            Some("Later **revision**".into()),
+            cx,
+        );
     });
     f.visual.run_until_parked();
     f.visual.simulate_click(rich.center(), Modifiers::default());

@@ -3,6 +3,7 @@
 import os
 import pathlib
 import subprocess
+import sys
 
 CONTROL = 'OKILUM_DATA_VIEW_NATIVE_CONTROL'
 SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--features', 'data-view-native-harness']
@@ -13,6 +14,7 @@ def harness(target):
             '--features', 'data-view-native-harness,reader-test-support']
 DELIMITED = harness('reader_delimited')
 VIEWER_CHROME = harness('reader_viewer_chrome')
+ROW_LAYOUT = harness('reader_editor_row_layout')
 STRUCTURED_TREE_FILTERS = ('data2813_', 'xml2813_', 'toml2813_', 'yaml2813_', 'verdicts2813_', 'corpus2813_')
 
 
@@ -71,6 +73,8 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     # Keep the existing selection/edit/recovery/image coverage unchanged.
     suite('table2812_', base=DELIMITED)
     suite('reader_viewer_chrome::', base=VIEWER_CHROME)
+    if sys.platform == 'linux':
+        suite('edit2803_', base=ROW_LAYOUT)
     for regression in [
         'file2811_',
         'edit2803_',

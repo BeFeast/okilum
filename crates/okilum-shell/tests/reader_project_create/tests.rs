@@ -1,11 +1,15 @@
-use super::*;
 use ::core::prelude::v1::test;
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
+use okilum_shell::reader_project_create_fixture::{self as harness, ProjectCreateReader};
+use okilum_shell_project::reader_project_create::verified_local_owner_choices;
 use okilum_t3::projects::{
+    create::Draft,
     icon::{Avatar, IconColor, ProjectIcon},
-    Kind,
+    local_binding::Binding,
+    Kind, Project,
 };
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 type GatewayResult<T> = std::result::Result<T, okilum_t3::GatewayError>;
 
@@ -118,9 +122,9 @@ mod local_binding_tests {
     include!("local_binding_tests.rs");
 }
 
-fn connect(reader: &mut Reader, t3: &Arc<FakeT3>) {
+fn connect(reader: &ProjectCreateReader, t3: &Arc<FakeT3>, cx: &mut gpui::App) {
     let gateway: Arc<dyn okilum_t3::ManagerGateway> = t3.clone();
-    reader.project_navigation.t3_gateways = Gateways::from([("test".to_owned(), gateway)]);
+    reader.set_t3_gateway("test", gateway, cx);
 }
 
 /// A temporary vault: `HomeLab` (a folder), `Dev/Areas/app` (a project)
@@ -130,14 +134,10 @@ fn open(
 ) -> (
     tempfile::TempDir,
     PathBuf,
-    Entity<Reader>,
+    ProjectCreateReader,
     &mut VisualTestContext,
 ) {
-    cx.update(|cx| {
-        cx.set_reduce_motion(true);
-        crate::test_init(cx);
-        bind_keys(cx);
-    });
+    cx.update(harness::test_init);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
     std::fs::create_dir_all(root.join("HomeLab")).unwrap();
@@ -154,26 +154,15 @@ fn open(
     std::fs::create_dir_all(root.join("Dev/Areas/tool")).unwrap();
     std::fs::write(root.join("Dev/Areas/tool/@index.md"), "# Tool notes\n").unwrap();
     std::fs::write(root.join("start.md"), "# Start\n").unwrap();
-    let mut entity = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| {
-            Reader::new(
-                Opts {
-                    vault: Some(root.clone()),
-                    open_path: Some(root.join("start.md")),
-                    index_dir: Some(temp.path().join("index")),
-                    session_directory: Some(temp.path().join("state")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            )
-        });
-        entity = Some(view.clone());
-        Root::new(view, window, cx)
-    });
+    let (reader, visual) = ProjectCreateReader::open(
+        root.clone(),
+        root.join("start.md"),
+        temp.path().join("index"),
+        temp.path().join("state"),
+        cx,
+    );
     visual.run_until_parked();
-    (temp, root, entity.unwrap(), visual)
+    (temp, root, reader, visual)
 }
 
 fn click(visual: &mut VisualTestContext, selector: &'static str) {
@@ -196,25 +185,23 @@ fn drawn(visual: &mut VisualTestContext, selector: &'static str) -> bool {
 #[gpui::test]
 fn make_this_a_project_is_hidden_for_folders_that_are_projects(cx: &mut TestAppContext) {
     let (_temp, root, reader, visual) = open(cx);
-    reader.read_with(visual, |r, _| {
-        assert!(r.can_make_project("HomeLab"), "positive control");
-        assert!(r.can_make_project("Dev/Areas/tool"));
+    visual.update(|_, cx| {
+        assert!(reader.can_make_project("HomeLab", cx), "positive control");
+        assert!(reader.can_make_project("Dev/Areas/tool", cx));
         assert!(
-            !r.can_make_project("Dev/Areas/app"),
+            !reader.can_make_project("Dev/Areas/app", cx),
             "it has ops/project.yaml"
         );
         assert!(
-            r.can_make_project(""),
+            reader.can_make_project("", cx),
             "the vault root can be a local project"
         );
-        assert!(!r.can_make_project(".obsidian"));
+        assert!(!reader.can_make_project(".obsidian", cx));
     });
     // A project the Projects list knows, even before its manifest is seen.
-    reader.update(visual, |r, _| {
-        r.project_navigation
-            .discovery
-            .projects
-            .push(okilum_t3::projects::Project {
+    visual.update(|_, cx| {
+        reader.push_discovered_project(
+            okilum_t3::projects::Project {
                 folder: root.join("HomeLab"),
                 name: "HomeLab".into(),
                 kind: Kind::Knowledge,
@@ -222,9 +209,11 @@ fn make_this_a_project_is_hidden_for_folders_that_are_projects(cx: &mut TestAppC
                 manager_project: None,
                 manager: okilum_t3::projects::Manager::NotStarted,
                 appearance: Default::default(),
-            })
+            },
+            cx,
+        );
     });
-    reader.read_with(visual, |r, _| assert!(!r.can_make_project("HomeLab")));
+    visual.update(|_, cx| assert!(!reader.can_make_project("HomeLab", cx)));
 }
 
 /// The folder's menu → the dialog → Create project: project.toml and
@@ -234,9 +223,9 @@ fn make_this_a_project_is_hidden_for_folders_that_are_projects(cx: &mut TestAppC
 fn issue1859_make_this_a_project_writes_toml_and_lists_the_project(cx: &mut TestAppContext) {
     let (_temp, root, reader, visual) = open(cx);
     let t3 = Arc::new(FakeT3::default());
-    reader.update_in(visual, |r, window, cx| {
-        connect(r, &t3);
-        r.open_new_project_dialog(Some("HomeLab".into()), window, cx);
+    visual.update(|window, cx| {
+        connect(&reader, &t3, cx);
+        reader.open_new_project_dialog(Some("HomeLab".into()), window, cx);
     });
     visual.run_until_parked();
     assert!(drawn(visual, "new-project-dialog"));
@@ -256,12 +245,15 @@ fn issue1859_make_this_a_project_writes_toml_and_lists_the_project(cx: &mut Test
         std::fs::read_to_string(folder.join("@index.md")).unwrap(),
         "# HomeLab\n"
     );
-    reader.read_with(visual, |r, _| {
-        let projects = &r.project_navigation.discovery.projects;
+    visual.update(|_, cx| {
+        let projects = reader.discovered_projects(cx);
         assert!(projects
             .iter()
             .any(|p| p.folder == folder && p.name == "HomeLab"));
-        assert!(!r.can_make_project("HomeLab"), "the menu item is gone");
+        assert!(
+            !reader.can_make_project("HomeLab", cx),
+            "the menu item is gone"
+        );
     });
     assert!(t3.creates.lock().unwrap().is_empty());
     assert!(!drawn(visual, "reader-error-toast"));
@@ -272,10 +264,10 @@ fn issue1859_make_this_a_project_writes_toml_and_lists_the_project(cx: &mut Test
 #[gpui::test]
 fn new_project_starts_with_the_selected_folder_and_keeps_its_index(cx: &mut TestAppContext) {
     let (_temp, root, reader, visual) = open(cx);
-    reader.update_in(visual, |r, window, cx| {
-        r.tree.cursor = Some("Dev/Areas/tool".into());
-        assert_eq!(r.default_new_project_folder(), "Dev/Areas/tool");
-        r.open_new_project_dialog(None, window, cx);
+    visual.update(|window, cx| {
+        reader.set_tree_cursor(Some("Dev/Areas/tool".into()), cx);
+        assert_eq!(reader.default_new_project_folder(cx), "Dev/Areas/tool");
+        reader.open_new_project_dialog(None, window, cx);
     });
     visual.run_until_parked();
     assert!(
@@ -317,12 +309,10 @@ fn t3_creates_the_project_with_its_icon_and_the_manifest_binds_it(cx: &mut TestA
         name: "wrench".into(),
         color: IconColor::Orange,
     };
-    reader.update_in(visual, |r, window, cx| {
-        connect(r, &t3);
-        let vault = r.vault_root.clone();
-        let dialog = cx.new(|cx| NewProjectDialog::new(&vault, "Dev/Areas/tool", true, window, cx));
-        r.create_project(
-            dialog.downgrade(),
+    visual.update(|window, cx| {
+        connect(&reader, &t3, cx);
+        reader.create_project_with_dialog(
+            "Dev/Areas/tool",
             folder.clone(),
             code_draft(&folder, Some(icon.clone())),
             window,
@@ -350,15 +340,12 @@ fn t3_creates_the_project_with_its_icon_and_the_manifest_binds_it(cx: &mut TestA
         document["t3"]["executor_project_id"].as_str(),
         Some("new-1")
     );
-    reader.read_with(visual, |r, cx| {
-        let project = r
-            .project_navigation
-            .discovery
-            .projects
-            .iter()
+    visual.update(|_, cx| {
+        let projects = reader.discovered_projects(cx);
+        let project = projects
+            .into_iter()
             .find(|p| p.folder == folder)
-            .expect("listed")
-            .clone();
+            .expect("listed");
         assert_eq!(project.environment.as_deref(), Some("test"));
         assert_eq!(
             project.appearance.executor_project.as_deref(),
@@ -383,12 +370,10 @@ fn a_t3_failure_is_a_toast_and_the_manifest_stays(cx: &mut TestAppContext) {
         ..Default::default()
     });
     let folder = root.join("Dev/Areas/tool");
-    reader.update_in(visual, |r, window, cx| {
-        connect(r, &t3);
-        let vault = r.vault_root.clone();
-        let dialog = cx.new(|cx| NewProjectDialog::new(&vault, "Dev/Areas/tool", true, window, cx));
-        r.create_project(
-            dialog.downgrade(),
+    visual.update(|window, cx| {
+        connect(&reader, &t3, cx);
+        reader.create_project_with_dialog(
+            "Dev/Areas/tool",
             folder.clone(),
             code_draft(&folder, None),
             window,
@@ -406,11 +391,9 @@ fn a_t3_failure_is_a_toast_and_the_manifest_stays(cx: &mut TestAppContext) {
         drawn(visual, "reader-error-toast"),
         "the refusal is a toast"
     );
-    reader.read_with(visual, |r, _| {
-        assert!(r
-            .project_navigation
-            .discovery
-            .projects
+    visual.update(|_, cx| {
+        assert!(reader
+            .discovered_projects(cx)
             .iter()
             .any(|p| p.folder == folder && p.environment.is_none()));
     });
@@ -422,13 +405,12 @@ fn root_code_project_starts_locally_and_does_not_call_a_saved_remote_gateway(
 ) {
     let (_temp, root, reader, visual) = open(cx);
     let t3 = Arc::new(FakeT3::default());
-    reader.update_in(visual, |r, window, cx| {
-        connect(r, &t3);
-        let dialog = cx.new(|cx| NewProjectDialog::new(&root, "", true, window, cx));
+    visual.update(|window, cx| {
+        connect(&reader, &t3, cx);
         let mut draft = Draft::for_folder(&root);
         draft.set_kind(Kind::Code);
         assert!(!draft.create_in_t3());
-        r.create_project(dialog.downgrade(), root.clone(), draft, window, cx);
+        reader.create_project_with_dialog("", root.clone(), draft, window, cx);
     });
     visual.run_until_parked();
     assert!(root.join(".okilum/project.toml").is_file());
@@ -440,15 +422,13 @@ fn root_code_project_starts_locally_and_does_not_call_a_saved_remote_gateway(
     let document =
         okilum_t3::area_files::parse(&manifest, okilum_t3::area_files::Format::Toml).unwrap();
     assert!(document.get("t3").is_none());
-    reader.read_with(visual, |r, _| {
-        assert!(r
-            .project_navigation
-            .discovery
-            .projects
+    visual.update(|_, cx| {
+        assert!(reader
+            .discovered_projects(cx)
             .iter()
             .any(|p| p.folder == root));
         assert!(
-            !r.can_make_project(""),
+            !reader.can_make_project("", cx),
             "positive control: successful creation removes the duplicate-create action"
         );
     });

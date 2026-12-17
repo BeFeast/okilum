@@ -1,13 +1,18 @@
-use super::*;
 use ::core::prelude::v1::test;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use okilum_core::agent_skills::{Freshness, Provider};
+use okilum_core::Vault;
+use okilum_shell::project_fixture::{self as harness, ProjectReader};
+use okilum_shell_project::project::agent_skills::{begin, display_current, finish};
+use okilum_shell_project::project::{ProjectSection, ProjectSkillOpen, ProjectView};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 fn init(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
-        crate::test_init(cx);
-        reader_features::enable_test_modules(cx);
+        harness::test_init(cx);
+        harness::enable_test_modules(cx);
     });
 }
 fn write_skill(root: &std::path::Path, name: &str) {
@@ -32,49 +37,15 @@ fn mount<'a>(
     cx: &'a mut TestAppContext,
     state: &std::path::Path,
 ) -> (
-    Entity<Reader>,
+    ProjectReader,
     Entity<ProjectView>,
     &'a mut VisualTestContext,
 ) {
     init(cx);
     let root = state.join("vault");
     write_skill(&root, "alpha");
-    let mut entities = None;
-    let (_, visual) = cx.add_window_view(|window, cx| {
-        let reader = cx.new(|cx| {
-            let mut reader = Reader::new(
-                Opts {
-                    defer_loading: true,
-                    session_directory: Some(state.join("state")),
-                    panel_settings_override: Some(state.join("panels.json")),
-                    ..Default::default()
-                },
-                window,
-                cx,
-            );
-            reader.vault_root = root.clone();
-            reader.vault = publication(&root, false);
-            reader
-        });
-        let project = cx.new(|cx| {
-            let mut view = ProjectView::empty(Some(state.join("state")), window, cx);
-            view.area = Some(root.join("p"));
-            crate::project::bind_reader_resources(
-                &mut view,
-                &reader,
-                root.clone(),
-                reader.read(cx).vault.clone(),
-                reader.read(cx).source_publication_epoch,
-                cx,
-            );
-            view.select_section(ProjectSection::Skills, cx);
-            view
-        });
-        entities = Some((reader, project.clone()));
-        Root::new(project, window, cx)
-    });
-    let (reader, project) = entities.unwrap();
-    (reader, project, visual)
+    let vault = publication(&root, false);
+    ProjectReader::mount_skills(state, root, vault, cx)
 }
 fn is_fresh(view: &ProjectView) -> bool {
     matches!(view.skills.freshness(), Freshness::Fresh)
@@ -172,20 +143,7 @@ async fn skills_1591_content_only_publication_refuses_completion_before_observer
     write_skill(&root, "bravo");
     // #2405 retains the inventory Arc across content-only saves. The source
     // publication epoch must still reject an old result before observers drain.
-    reader.update_in(visual, |reader, _, _| {
-        let next = publication(&root, false);
-        assert_eq!(
-            reader.vault.link_inventory_revision(),
-            next.link_inventory_revision()
-        );
-        let original = reader.vault.clone();
-        assert!(reader.vault.publish_semantics(&next));
-        reader.source_publication_epoch = reader.source_publication_epoch.wrapping_add(1);
-        assert!(
-            Arc::ptr_eq(&reader.vault, &original),
-            "content-only publication keeps inventory ownership"
-        );
-    });
+    reader.publish_content_only(publication(&root, false), visual);
     let obsolete_result = ticket.request.discover();
     project.update_in(visual, |view, _, cx| {
         assert!(
@@ -234,10 +192,7 @@ async fn skills_1591_empty_publication_invalidates_old_cards_and_explicit_reload
     });
     let root = state.path().join("vault");
     std::fs::remove_dir_all(root.join("p/.agents/skills")).unwrap();
-    reader.update_in(visual, |reader, _, cx| {
-        reader.vault = publication(&root, true);
-        cx.notify();
-    });
+    reader.publish_vault(publication(&root, true), false, visual);
     project.update_in(visual, |view, _, cx| {
         assert!(!finish(view, &ticket, Ok(old_result), cx));
     });
@@ -278,26 +233,12 @@ async fn skills_1591_hide_project_switch_and_same_owner_rebind_reject_held_reloa
         project.update_in(visual, |view, _, cx| {
             match action {
                 "hide" => view.select_section(ProjectSection::Manager, cx),
-                "rebind" => crate::project::bind_reader_resources(
-                    view,
-                    &reader,
-                    root.clone(),
-                    reader.read(cx).vault.clone(),
-                    reader.read(cx).source_publication_epoch,
-                    cx,
-                ),
+                "rebind" => reader.bind_reader_resources(view, root.clone(), cx),
                 _ => {
                     std::fs::create_dir_all(root.join("other")).unwrap();
                     view.area = Some(root.join("other"));
                     view.generation += 1;
-                    crate::project::bind_reader_resources(
-                        view,
-                        &reader,
-                        root.clone(),
-                        reader.read(cx).vault.clone(),
-                        reader.read(cx).source_publication_epoch,
-                        cx,
-                    );
+                    reader.bind_reader_resources(view, root.clone(), cx);
                     assert!(
                         view.skills.snapshot().is_none(),
                         "a new project cannot inherit lastgood rows"
@@ -340,14 +281,7 @@ async fn skills_1591_stale_open_refuses_rebind_and_fresh_reload_opens_exact_sour
     });
     let root = state.path().join("vault");
     project.update_in(visual, |view, _, cx| {
-        crate::project::bind_reader_resources(
-            view,
-            &reader,
-            root.clone(),
-            reader.read(cx).vault.clone(),
-            reader.read(cx).source_publication_epoch,
-            cx,
-        );
+        reader.bind_reader_resources(view, root.clone(), cx);
         cx.notify();
     });
     visual.run_until_parked();
@@ -387,15 +321,11 @@ fn write_claude_skill(root: &std::path::Path, folder: &str, name: &str, body: &s
 }
 
 fn publish_source_change(
-    reader: &Entity<Reader>,
+    reader: &ProjectReader,
     root: &std::path::Path,
     cx: &mut VisualTestContext,
 ) {
-    reader.update_in(cx, |reader, _, cx| {
-        reader.vault = publication(root, false);
-        reader.source_publication_epoch = reader.source_publication_epoch.wrapping_add(1);
-        cx.notify();
-    });
+    reader.publish_vault(publication(root, false), true, cx);
 }
 
 #[gpui::test]

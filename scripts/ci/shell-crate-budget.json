@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 159269,
+      "max_lines": 157204,
       "measured": {
-        "lines": 158269,
-        "commit": "Move file_chrome and large code operation Reader tests into integration harnesses (Fixes #3982, Refs #3241)",
+        "lines": 156204,
+        "commit": "Move row_layout_tests, reader_read_menu/rich_tests, agent_skills_tests, close_tests, and reader_project_create/tests into integration harnesses (Fixes #3985, Refs #3241)",
         "date": "2026-12-17",
-        "lowered_from": 161592,
-        "reason": "The 34 tests of src/reader_editor/code_operations/file_chrome/tests.rs (1,771 lines) plus its xml_large_tests.rs submodule (233 lines, 4 tests) and the 17 tests of src/reader_editor/code_operations/large_tests.rs (873 lines) run from tests/reader_editor_file_chrome.rs and tests/reader_editor_code_operations_large.rs against the reader-test-support library through reader_editor::code_operations::fixture (about 550 lines). On 5d27f6e53 okilum-shell had 160,592 lines; this commit has 158,269 (-2,323), leaving 1,000 lines of headroom."
+        "lowered_from": 159269,
+        "reason": "The 6 tests of src/reader_editor/code_operations/row_layout_tests.rs (536 lines), 7 of src/reader_read_menu/rich_tests.rs (489 lines), 6 of src/project/agent_skills_tests.rs (486 lines), 12 of src/reader_deleted_note/close_tests.rs (468 lines), and 10 of src/reader_project_create/tests.rs + local_binding_tests.rs (703 lines) run from tests/reader_editor_row_layout.rs, tests/reader_read_menu.rs, tests/project.rs, tests/reader_deleted_note.rs, and tests/reader_project_create.rs against the reader-test-support library through narrow fixtures. On 5d40d21ed okilum-shell had 158,269 lines; this commit has 156,204 (-2,065), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

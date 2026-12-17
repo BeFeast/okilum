@@ -143,6 +143,28 @@ name = "reader_editor_code_operations_large"
 path = "tests/reader_editor_code_operations_large.rs"
 required-features = ["reader-test-support"]
 
+# Editor row layout, Read menu rich copy, deleted-note close, and project
+# creation Reader tests (#3985, epic #3241).
+[[test]]
+name = "reader_editor_row_layout"
+path = "tests/reader_editor_row_layout.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_read_menu"
+path = "tests/reader_read_menu.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_deleted_note"
+path = "tests/reader_deleted_note.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_project_create"
+path = "tests/reader_project_create.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

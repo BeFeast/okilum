@@ -22,6 +22,11 @@ pub fn bind_keys(cx: &mut App) {
     crate::bind_keys(cx);
 }
 
+/// Enables test feature modules (Projects, etc.).
+pub fn enable_test_modules(cx: &mut App) {
+    reader_features::enable_test_modules(cx);
+}
+
 /// Minimum side-panel width used by the mounted Manager header test.
 pub const PANEL_MIN_WIDTH: f32 = reader_layout::PANEL_MIN_WIDTH;
 
@@ -290,6 +295,98 @@ impl ProjectReader {
     pub fn set_backlinks_width(&self, width: f32, visual: &mut VisualTestContext) {
         self.entity.update(visual, |reader, cx| {
             reader.panel_widths.backlinks = width;
+            cx.notify();
+        });
+    }
+
+    /// Mounts a deferred `Reader` and a `ProjectView` bound to `root/p` on the
+    /// Skills section for `project::agent_skills::tests` (#3985).
+    pub fn mount_skills<'a>(
+        state: &Path,
+        root: PathBuf,
+        vault: std::sync::Arc<okilum_core::Vault>,
+        cx: &'a mut TestAppContext,
+    ) -> (Self, Entity<ProjectView>, &'a mut VisualTestContext) {
+        let mut entities = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| {
+                let mut reader = Reader::new(
+                    Opts {
+                        defer_loading: true,
+                        session_directory: Some(state.join("state")),
+                        panel_settings_override: Some(state.join("panels.json")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                );
+                reader.vault_root = root.clone();
+                reader.vault = vault.clone();
+                reader
+            });
+            let project = cx.new(|cx| {
+                let mut view = ProjectView::empty(Some(state.join("state")), window, cx);
+                view.area = Some(root.join("p"));
+                crate::project::bind_reader_resources(
+                    &mut view,
+                    &reader,
+                    root.clone(),
+                    reader.read(cx).vault.clone(),
+                    reader.read(cx).source_publication_epoch,
+                    cx,
+                );
+                view.select_section(okilum_shell_project::project::ProjectSection::Skills, cx);
+                view
+            });
+            entities = Some((reader, project.clone()));
+            Root::new(project, window, cx)
+        });
+        let (reader, project) = entities.unwrap();
+        (Self { entity: reader }, project, visual)
+    }
+
+    pub fn bind_reader_resources(
+        &self,
+        view: &mut ProjectView,
+        root: PathBuf,
+        cx: &mut Context<ProjectView>,
+    ) {
+        let vault = self.entity.read(cx).vault.clone();
+        let epoch = self.entity.read(cx).source_publication_epoch;
+        crate::project::bind_reader_resources(view, &self.entity, root, vault, epoch, cx);
+    }
+
+    pub fn publish_content_only(
+        &self,
+        next: std::sync::Arc<okilum_core::Vault>,
+        visual: &mut VisualTestContext,
+    ) {
+        self.entity.update_in(visual, |reader, _, _| {
+            assert_eq!(
+                reader.vault.link_inventory_revision(),
+                next.link_inventory_revision()
+            );
+            let original = reader.vault.clone();
+            assert!(reader.vault.publish_semantics(&next));
+            reader.source_publication_epoch = reader.source_publication_epoch.wrapping_add(1);
+            assert!(
+                std::sync::Arc::ptr_eq(&reader.vault, &original),
+                "content-only publication keeps inventory ownership"
+            );
+        });
+    }
+
+    pub fn publish_vault(
+        &self,
+        next: std::sync::Arc<okilum_core::Vault>,
+        bump_epoch: bool,
+        visual: &mut VisualTestContext,
+    ) {
+        self.entity.update_in(visual, |reader, _, cx| {
+            reader.vault = next;
+            if bump_epoch {
+                reader.source_publication_epoch = reader.source_publication_epoch.wrapping_add(1);
+            }
             cx.notify();
         });
     }

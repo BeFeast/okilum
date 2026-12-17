@@ -13,8 +13,8 @@
 //! what it had and offers to reload the version on disk; it never silently
 //! replaces the only copy of the old contents. In the editor the existing
 //! conflict view already offers Reload / Keep my version for that case.
-#[cfg(test)]
-mod close_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 mod navigation;
 
 use super::*;

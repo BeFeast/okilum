@@ -1,6 +1,7 @@
 //! Fixture entry points for the code operations integration harnesses
-//! (`tests/reader_editor_file_chrome.rs` and
-//! `tests/reader_editor_code_operations_large.rs`, #3982, epic #3241).
+//! (`tests/reader_editor_file_chrome.rs`,
+//! `tests/reader_editor_code_operations_large.rs`, and
+//! `tests/reader_editor_row_layout.rs`, #3982, #3985, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` and
 //! `FileChrome` stay private to the app and are reached through borrowed views
 //! that expose what those tests assert.
@@ -549,5 +550,38 @@ impl CodeOpsReader {
             r.link_notice = notice.map(Into::into);
             cx.notify();
         });
+    }
+
+    pub fn leave_source(&self, cx: &mut App) -> bool {
+        self.entity.update(cx, |r, cx| r.leave_source(cx))
+    }
+
+    pub fn open_notes_and_backlinks_live_preview(&self, window: &mut Window, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.panels.open(reader_layout::Panel::Notes);
+            r.panels.open(reader_layout::Panel::Backlinks);
+            r.set_live_preview(true, window, cx);
+            cx.notify();
+        });
+    }
+
+    pub fn incremental_ready(&self, cx: &App) -> bool {
+        let r = self.entity.read(cx);
+        r.incremental_state.is_some() && !r.incremental_initializing
+    }
+
+    pub fn incremental_idle(&self, cx: &App) -> bool {
+        let r = self.entity.read(cx);
+        !r.incremental_active && r.incremental_state.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn header_render_calls(&self, cx: &App) -> usize {
+        self.entity
+            .read(cx)
+            .header_cache
+            .read(cx)
+            .render_calls
+            .get()
     }
 }

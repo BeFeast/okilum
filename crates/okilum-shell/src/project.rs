@@ -5,8 +5,6 @@ use super::*;
 pub(crate) use okilum_shell_project::project::*;
 
 pub(crate) mod agent_rules;
-#[cfg(test)]
-pub(crate) mod agent_skills;
 #[cfg(native_manager)]
 pub(crate) mod links;
 #[cfg(all(target_os = "linux", any(test, feature = "project-ui-harness")))]
@@ -15,7 +13,7 @@ pub(crate) mod performance;
 #[cfg(all(test, native_manager))]
 mod panel_tests;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) fn bind_reader_resources(
     view: &mut ProjectView,
     reader: &Entity<Reader>,

@@ -71,7 +71,7 @@ fn local_binding_1801_mounted_explicit_picker_saves_existing_owner_and_reconnect
     cx: &mut TestAppContext,
 ) {
     let (temp, root, reader, visual) = open(cx);
-    visual.update(|_, cx| reader_features::enable_test_modules(cx));
+    visual.update(|_, cx| harness::enable_test_modules(cx));
     let area = root.join("HomeLab");
     let project = unbound(&area);
     let t3 = gateway(&area);
@@ -98,7 +98,7 @@ fn local_binding_1801_mounted_explicit_picker_saves_existing_owner_and_reconnect
     let (choices, errors) =
         verified_local_owner_choices(&binding, env.clone(), t3.clone()).unwrap();
     let original = std::fs::read(area.join("ops/project.yaml")).unwrap();
-    reader.update_in(visual, |reader, window, cx| {
+    visual.update(|window, cx| {
         reader.show_new_project(project.clone(), cx);
         reader.show_local_owner_picker(project.clone(), binding, choices, errors, window, cx);
     });
@@ -123,13 +123,13 @@ fn local_binding_1801_mounted_explicit_picker_saves_existing_owner_and_reconnect
     assert_eq!(draft_store.load_with_metadata().unwrap(), before_draft);
     assert!(t3.creates.lock().unwrap().is_empty());
     let gateway: Arc<dyn ManagerGateway> = t3.clone();
-    reader.read_with(visual, |reader, _| {
+    visual.update(|_, cx| {
         assert!(Arc::ptr_eq(
-            &reader.project_navigation.t3_gateways[&env.alias],
+            &reader.t3_gateway(&env.alias, cx).unwrap(),
             &gateway
         ));
         assert!(
-            reader.project.is_none(),
+            reader.project_is_none(cx),
             "binding does not select or create a Manager conversation"
         );
     });
@@ -143,7 +143,7 @@ fn local_binding_1801_mounted_explicit_picker_saves_existing_owner_and_reconnect
     let bytes = std::fs::read(area.join("ops/project.yaml")).unwrap();
     let (choices, errors) =
         verified_local_owner_choices(&binding, env.clone(), t3.clone()).unwrap();
-    reader.update_in(visual, |reader, window, cx| {
+    visual.update(|window, cx| {
         reader.show_new_project(reconnect.clone(), cx);
         reader.show_local_owner_picker(reconnect, binding, choices, errors, window, cx);
     });
@@ -167,7 +167,7 @@ fn local_binding_1801_stale_missing_owner_keeps_draft_manifest_and_cached_connec
     cx: &mut TestAppContext,
 ) {
     let (_temp, root, reader, visual) = open(cx);
-    visual.update(|_, cx| reader_features::enable_test_modules(cx));
+    visual.update(|_, cx| harness::enable_test_modules(cx));
     let area = root.join("HomeLab");
     let project = unbound(&area);
     let t3 = gateway(&area);
@@ -177,12 +177,9 @@ fn local_binding_1801_stale_missing_owner_keeps_draft_manifest_and_cached_connec
     let (choices, errors) =
         verified_local_owner_choices(&binding, env.clone(), t3.clone()).unwrap();
     let original = std::fs::read(area.join("ops/project.yaml")).unwrap();
-    reader.update_in(visual, |reader, window, cx| {
+    visual.update(|window, cx| {
         reader.show_new_project(project.clone(), cx);
-        reader
-            .project_navigation
-            .t3_gateways
-            .insert(env.alias.clone(), old.clone());
+        reader.insert_t3_gateway(env.alias.clone(), old.clone(), cx);
         reader.show_local_owner_picker(project, binding, choices, errors, window, cx);
     });
     visual.run_until_parked();
@@ -194,12 +191,12 @@ fn local_binding_1801_stale_missing_owner_keeps_draft_manifest_and_cached_connec
         std::fs::read(area.join("ops/project.yaml")).unwrap(),
         original
     );
-    reader.read_with(visual, |reader, _| {
+    visual.update(|_, cx| {
         assert!(Arc::ptr_eq(
-            &reader.project_navigation.t3_gateways[&env.alias],
+            &reader.t3_gateway(&env.alias, cx).unwrap(),
             &old
         ));
-        assert!(reader.project.is_none());
+        assert!(reader.project_is_none(cx));
     });
     assert_eq!(
         t3.project_reads.load(Ordering::SeqCst),
@@ -214,35 +211,34 @@ fn local_binding_1801_held_project_identity_and_ordinary_create_preserve_local_a
     cx: &mut TestAppContext,
 ) {
     let (_temp, root, reader, visual) = open(cx);
-    visual.update(|_, cx| reader_features::enable_test_modules(cx));
+    visual.update(|_, cx| harness::enable_test_modules(cx));
     let area = root.join("HomeLab");
     let project = unbound(&area);
-    reader.update(visual, |reader, cx| {
+    visual.update(|_, cx| {
         reader.show_new_project(project.clone(), cx);
-        assert!(reader.local_binding_target_current(&project));
+        assert!(reader.local_binding_target_current(&project, cx));
         let mut replacement = project.clone();
         replacement.manager = okilum_t3::projects::Manager::Thread("mcp:replacement".into());
         reader.show_new_project(replacement, cx);
         assert!(
-            !reader.local_binding_target_current(&project),
+            !reader.local_binding_target_current(&project, cx),
             "held menu cannot retarget a replaced owner"
         );
     });
     let remote = Arc::new(FakeT3::default());
-    reader.update_in(visual, |reader, window, cx| {
-        connect(reader, &remote);
+    visual.update(|window, cx| {
+        connect(&reader, &remote, cx);
         let folder = root.join("Dev/Areas/tool");
-        let dialog = cx.new(|cx| NewProjectDialog::new(&root, "Dev/Areas/tool", true, window, cx));
         let mut draft = Draft::for_folder(&folder);
         draft.set_kind(Kind::Code);
-        reader.create_project(dialog.downgrade(), folder, draft, window, cx);
+        reader.create_project_with_dialog("Dev/Areas/tool", folder, draft, window, cx);
     });
     visual.run_until_parked();
     assert_eq!(remote.identity_reads.load(Ordering::SeqCst), 0);
     assert!(remote.creates.lock().unwrap().is_empty());
     assert!(!drawn(visual, "local-owner-picker"));
-    assert!(!Project::read(&root.join("Dev/Areas/tool"))
+    assert!(Project::read(&root.join("Dev/Areas/tool"))
         .unwrap()
         .manager_project
-        .is_some());
+        .is_none());
 }

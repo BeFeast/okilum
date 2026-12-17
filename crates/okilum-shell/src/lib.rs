@@ -1850,11 +1850,15 @@ pub use reader_tree_breadcrumbs::fixture as reader_tree_fixture;
 /// Fixture entry points of `tests/document_link_landing.rs` (#3972, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod document_link_landing_fixture;
-/// Fixture entry points of `tests/project.rs` (#3981, epic #3241).
+/// Fixture entry points of `tests/project.rs` (#3981, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use project::fixture as project_fixture;
-/// Fixture entry points of `tests/reader_editor_file_chrome.rs` and
-/// `tests/reader_editor_code_operations_large.rs` (#3982, epic #3241).
+/// Fixture entry points of `tests/reader_deleted_note.rs` (#3985, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_deleted_note::fixture as reader_deleted_note_fixture;
+/// Fixture entry points of `tests/reader_editor_file_chrome.rs`,
+/// `tests/reader_editor_code_operations_large.rs`, and
+/// `tests/reader_editor_row_layout.rs` (#3982, #3985, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::code_operations_fixture as reader_editor_code_operations_fixture;
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
@@ -1869,9 +1873,15 @@ pub use reader_har::fixture as reader_har_fixture;
 /// Fixture entry points of `tests/reader_pane.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_pane::fixture as reader_pane_fixture;
+/// Fixture entry points of `tests/reader_project_create.rs` (#3985, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_project_create::fixture as reader_project_create_fixture;
 /// Fixture entry points of `tests/reader_project_navigation.rs` (#3983, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_project_navigation::fixture as reader_project_navigation_fixture;
+/// Fixture entry points of `tests/reader_read_menu.rs` (#3985, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_read_menu::fixture as reader_read_menu_fixture;
 /// Fixture entry points of `tests/reader_reminder.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_reminder::fixture as reader_reminder_fixture;

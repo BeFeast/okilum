@@ -1,8 +1,74 @@
 //! Actual editor frames; deterministic source-work and geometry controls only.
-use super::*;
 use ::core::prelude::v1::test;
-use gpui::{px, Bounds, Pixels};
-use gpui_component::input::{Redo, Undo};
+use gpui::{
+    px, Bounds, Context, Entity, Pixels, SharedString, TestAppContext, VisualTestContext, Window,
+};
+use gpui_component::input::{EditorState, Redo, Undo};
+use okilum_shell::reader_editor_code_operations_fixture::{
+    self as harness, CachedPanels, CodeOpsReader, Launch,
+};
+use std::io::Write as _;
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+macro_rules! diagnostic_error {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+struct Fixture {
+    reader: CodeOpsReader,
+    input: Entity<EditorState>,
+    directory: tempfile::TempDir,
+}
+
+fn settle(visual: &mut VisualTestContext) {
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(101));
+    visual.run_until_parked();
+}
+
+fn open_file<'a>(
+    cx: &'a mut TestAppContext,
+    source: &str,
+    relative: &str,
+) -> (Fixture, &'a mut VisualTestContext) {
+    harness::set_edit_code_chrome_for_test(true);
+    cx.update(harness::test_init);
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(relative), source).unwrap();
+    let (reader, visual) = CodeOpsReader::open(
+        Launch {
+            vault: Some(root.clone()),
+            open_path: Some(root.join(relative)),
+            index_dir: Some(directory.path().join("index")),
+            session_directory: Some(directory.path().join("state")),
+            ..Launch::default()
+        },
+        cx,
+    );
+    visual.run_until_parked();
+    visual.update(|window, cx| reader.toggle_source(window, cx));
+    visual.run_until_parked();
+    let input = visual.update(|_, cx| reader.source_input(cx).unwrap());
+    let start = source.find('{').unwrap();
+    input.update(visual, |state, cx| {
+        state.set_selected_range(start..start, cx)
+    });
+    settle(visual);
+    (
+        Fixture {
+            reader,
+            input,
+            directory,
+        },
+        visual,
+    )
+}
 
 fn source() -> String {
     // Keep the proven two-long-rows + short-row scenario, including a complete
@@ -21,13 +87,13 @@ fn draw(v: &mut VisualTestContext) {
     });
 }
 
-fn prepare(f: &tests::Fixture, v: &mut VisualTestContext) {
+fn prepare(f: &Fixture, v: &mut VisualTestContext) {
     f.input.update_in(v, |i, w, cx| {
         i.set_soft_wrap(false, w, cx);
         i.enable_layout_diagnostics();
         i.focus(w, cx);
     });
-    tests::settle(v);
+    settle(v);
     draw(v);
     // The production syntax adapter debounces for 150 ms; establish its
     // published styles before comparing cold and reused geometry.
@@ -49,7 +115,7 @@ fn edit2803_paragraph_direction_does_not_copy_reused_long_note_rows(cx: &mut Tes
         "y".repeat(300 * 1024)
     );
     diagnostic_error!("PARAGRAPH_DIRECTION_STAGE phase=open-small-reader-note");
-    let (f, v) = tests::open_file(cx, seed, "directions.md");
+    let (f, v) = open_file(cx, seed, "directions.md");
     diagnostic_error!("PARAGRAPH_DIRECTION_STAGE phase=prepare-unwrapped-editor");
     prepare(&f, v);
     assert!(f.input.update_in(v, |i, w, cx| {
@@ -96,12 +162,15 @@ fn edit2803_paragraph_direction_does_not_copy_reused_long_note_rows(cx: &mut Tes
     v.run_until_parked();
     assert_eq!(f.input.read_with(v, |i, _| i.value().to_string()), expected);
     diagnostic_error!("PARAGRAPH_DIRECTION_STAGE phase=save-on-edit-exit");
-    f.reader.update(v, |r, cx| {
+    v.update(|_, cx| {
         // toggle_source uses this same guarded save/exit before starting a
         // separate Read preparation. Verify the required canonical-save
         // boundary directly; do not drain unrelated long-note Read rendering.
-        assert!(r.leave_source(cx), "the normal source-exit guard must save");
-        assert!(r.pane.editing.is_none(), "source exit must complete");
+        assert!(
+            f.reader.leave_source(cx),
+            "the normal source-exit guard must save"
+        );
+        assert!(!f.reader.editing_is_some(cx), "source exit must complete");
         assert_eq!(
             std::fs::read_to_string(f.directory.path().join("vault/directions.md")).unwrap(),
             expected
@@ -114,7 +183,7 @@ fn edit2803_paragraph_direction_does_not_copy_reused_long_note_rows(cx: &mut Tes
 #[gpui::test]
 fn edit2803_short_edit_reuses_unchanged_unicode_and_tab_rows(cx: &mut TestAppContext) {
     let original = source();
-    let (f, v) = tests::open_file(cx, &original, "rows.rs");
+    let (f, v) = open_file(cx, &original, "rows.rs");
     prepare(&f, v);
     let at = original.rfind("short").unwrap();
     f.input.update(v, |i, cx| i.set_selected_range(at..at, cx));
@@ -154,16 +223,14 @@ fn edit2803_short_edit_reuses_unchanged_unicode_and_tab_rows(cx: &mut TestAppCon
     assert_eq!(f.input.read_with(v, |i, _| i.value().to_string()), expected);
 
     // Use the real Edit -> Read -> Edit boundary, not a forced cache release.
-    f.reader.update_in(v, |r, w, cx| r.toggle_source(w, cx));
-    tests::settle(v);
-    f.reader.update_in(v, |r, w, cx| r.toggle_source(w, cx));
-    tests::settle(v);
-    let reopened = f.reader.read_with(v, |r, cx| {
-        r.pane
-            .editing
-            .as_ref()
+    v.update(|w, cx| f.reader.toggle_source(w, cx));
+    settle(v);
+    v.update(|w, cx| f.reader.toggle_source(w, cx));
+    settle(v);
+    let reopened = v.update(|_, cx| {
+        f.reader
+            .source_input(cx)
             .unwrap()
-            .input
             .read(cx)
             .value()
             .to_string()
@@ -176,7 +243,7 @@ fn edit2803_short_edit_reuses_unchanged_unicode_and_tab_rows(cx: &mut TestAppCon
 }
 
 fn geometry(
-    f: &tests::Fixture,
+    f: &Fixture,
     v: &mut VisualTestContext,
     at: usize,
 ) -> (Bounds<Pixels>, Pixels, Vec<Option<usize>>) {
@@ -237,7 +304,7 @@ impl gpui_component::input::InputHighlighter for Tint {
         Vec::new()
     }
 }
-fn tint(f: &tests::Fixture, v: &mut VisualTestContext, color: gpui::Hsla) {
+fn tint(f: &Fixture, v: &mut VisualTestContext, color: gpui::Hsla) {
     let seen = Rc::new(std::cell::Cell::new(0));
     let observed = seen.clone();
     f.input.update(v, |i, cx| {
@@ -259,7 +326,7 @@ fn tint(f: &tests::Fixture, v: &mut VisualTestContext, color: gpui::Hsla) {
 #[gpui::test]
 fn edit2803_reused_row_geometry_matches_cold_layout_and_styles_invalidate(cx: &mut TestAppContext) {
     let original = source();
-    let (f, v) = tests::open_file(cx, &original, "geometry.rs");
+    let (f, v) = open_file(cx, &original, "geometry.rs");
     prepare(&f, v);
     let ink: gpui::Hsla = gpui::rgb(0x2233aa).into();
     let alternate: gpui::Hsla = gpui::rgb(0xaa3322).into();
@@ -315,21 +382,16 @@ fn edit2803_reused_row_geometry_matches_cold_layout_and_styles_invalidate(cx: &m
 
 #[gpui::test]
 fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppContext) {
-    let _cached = crate::reader_side_panel::tests::CachedPanels::on();
+    let _cached = CachedPanels::on();
     let mut note = String::from(
         "# Save latency\n\nSmall note remains responsive.\n\n## Below caret\n\n```json\n{\"a\": 1}\n```\n\n",
     );
     for _ in 0..18 {
         note.push_str("A short paragraph keeps the document close to the reported size.\n\n");
     }
-    let (f, v) = tests::open_file(cx, &note, "note.md");
-    f.reader.update_in(v, |r, w, cx| {
-        r.panels.open(crate::reader_layout::Panel::Notes);
-        r.panels.open(crate::reader_layout::Panel::Backlinks);
-        r.set_live_preview(true, w, cx);
-        cx.notify();
-    });
-    tests::settle(v);
+    let (f, v) = open_file(cx, &note, "note.md");
+    v.update(|w, cx| f.reader.open_notes_and_backlinks_live_preview(w, cx));
+    settle(v);
     draw(v);
     let at = note.find('\n').unwrap();
     f.input.update(v, |i, cx| i.set_selected_range(at..at, cx));
@@ -340,9 +402,7 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
         v.run_until_parked();
         draw(v);
         v.run_until_parked();
-        if f.reader.read_with(v, |r, _| {
-            r.incremental_state.is_some() && !r.incremental_initializing
-        }) {
+        if v.update(|_, cx| f.reader.incremental_ready(cx)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -360,25 +420,9 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
     v.run_until_parked();
     draw(v);
 
-    let panels = f.reader.read_with(v, |r, _| r.side_panels.clone());
     let side_notifies = std::rc::Rc::new(std::cell::Cell::new([0usize; 2]));
-    let _subs: Vec<_> = panels
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, panel)| {
-            let panel = panel.as_ref()?;
-            let counts = side_notifies.clone();
-            Some(v.update(|_, cx| {
-                cx.observe(panel, move |_, _| {
-                    let mut c = counts.get();
-                    c[ix] += 1;
-                    counts.set(c);
-                })
-            }))
-        })
-        .collect();
-    let header = f.reader.read_with(v, |r, _| r.header_cache.clone());
-    let header_before = header.read_with(v, |h, _| h.render_calls.get());
+    let _observer = v.update(|_, cx| f.reader.observe_side_panels(side_notifies.clone(), cx));
+    let header_before = v.update(|_, cx| f.reader.header_render_calls(cx));
 
     let started = Instant::now();
     for ch in ["s", "a", "v", "e", "d"] {
@@ -387,7 +431,7 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
         draw(v);
     }
     let after_type_side = side_notifies.get();
-    let after_type_header = header.read_with(v, |h, _| h.render_calls.get());
+    let after_type_header = v.update(|_, cx| f.reader.header_render_calls(cx));
     // Wait past Live Preview classification, recovery write, and autosave pause.
     v.executor().advance_clock(Duration::from_millis(1100));
     for _ in 0..40 {
@@ -396,9 +440,7 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
         if std::fs::read_to_string(f.directory.path().join("vault/note.md"))
             .unwrap()
             .contains("\nsaved\n")
-            && f.reader.read_with(v, |r, _| {
-                !r.incremental_active && r.incremental_state.is_some()
-            })
+            && v.update(|_, cx| f.reader.incremental_idle(cx))
         {
             break;
         }
@@ -408,7 +450,7 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
     draw(v);
     let elapsed = started.elapsed();
 
-    let header_after = header.read_with(v, |h, _| h.render_calls.get());
+    let header_after = v.update(|_, cx| f.reader.header_render_calls(cx));
     let side = side_notifies.get();
     diagnostic_error!(
         "EDIT2803_SMALL_NOTE_TYPING_AND_SAVE typing_side={after_type_side:?} save_side={side:?} header_renders={}->{}->{} elapsed_ms={:.3}",
@@ -446,11 +488,11 @@ fn edit2803_small_note_typing_and_autosave_keep_chrome_cached(cx: &mut TestAppCo
 #[gpui::test]
 fn edit2803_popup_frames_reuse_editor_shapes_on_small_notes(cx: &mut TestAppContext) {
     let note = "# Small note\n\n```\n{\"a\": 1}\n```\n\nSome body text.\n".repeat(4);
-    let (f, v) = tests::open_file(cx, &note, "note.md");
+    let (f, v) = open_file(cx, &note, "note.md");
     f.input.update_in(v, |i, _, _| {
         i.enable_layout_diagnostics();
     });
-    tests::settle(v);
+    settle(v);
     draw(v);
     let before = f.input.read_with(v, |i, _| i.layout_diagnostics().unwrap());
     let started = Instant::now();
@@ -504,7 +546,7 @@ fn edit2803_4mib_single_line_json_avoids_full_row_materialization(cx: &mut TestA
     json.push_str("\"}]");
     assert_eq!(json.len(), 4_194_411);
 
-    let (f, v) = tests::open_file(cx, &json, "big.json");
+    let (f, v) = open_file(cx, &json, "big.json");
     f.input.update_in(v, |i, _, _| {
         i.enable_layout_diagnostics();
     });

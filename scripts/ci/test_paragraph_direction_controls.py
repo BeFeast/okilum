@@ -44,8 +44,10 @@ print('FAKE_COMPILER_PROGRESS',flush=True)
 if os.environ.get('FIXTURE_MODE')=='hang-compile':
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
     time.sleep(60)
-print(json.dumps({{'reason':'compiler-artifact','executable':str(root/'test-binary'),
-                  'profile':{{'test':True}},'target':{{'name':'okilum_shell'}}}}),flush=True)
+target = 'okilum_shell' if '--lib' in sys.argv else 'reader_editor_row_layout'
+binary = root/('lib-test-binary' if target == 'okilum_shell' else 'test-binary')
+print(json.dumps({{'reason':'compiler-artifact','executable':str(binary),
+                  'profile':{{'test':True}},'target':{{'name':target}}}}),flush=True)
 ''')
         cargo.chmod(0o755)
         binary = self.root / "test-binary"
@@ -61,18 +63,28 @@ if 'let text = self.text.slice_line' in text:
     if os.environ.get('FIXTURE_MODE')!='wrong-failure':
         print('paragraph direction copied long rows: 614400 source bytes for 2 queries')
     print('test result: FAILED. 0 passed; 1 failed'); sys.exit(101)
-print('running 3 tests')
-for name in [{TEST!r},
-    'vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics',
-    'vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character']:
-    print('test '+name+' ... checkpoint')
-    print('ok')
+print('running 1 test')
+print('test {TEST} ... checkpoint')
+print('ok')
 if os.environ.get('FIXTURE_MODE')=='ignored-candidate':
-    print('test result: ok. 2 passed; 0 failed; 1 ignored;')
+    print('test result: ok. 0 passed; 0 failed; 1 ignored;')
 else:
-    print('test result: ok. 3 passed; 0 failed; 0 ignored;')
+    print('test result: ok. 1 passed; 0 failed; 0 ignored;')
 ''')
         binary.chmod(0o755)
+        lib_binary = self.root / "lib-test-binary"
+        lib_binary.write_text(f'''#!{sys.executable}
+import os,pathlib
+root=pathlib.Path(os.environ['FIXTURE_ROOT'])
+assert pathlib.Path.cwd()==root/'crates/okilum-shell'
+print('running 2 tests')
+for name in [
+    'vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics',
+    'vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character']:
+    print('test '+name+' ... ok')
+print('test result: ok. 2 passed; 0 failed; 0 ignored;')
+''')
+        lib_binary.chmod(0o755)
         self.env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"],
                         FIXTURE_ROOT=str(self.root))
         self.command = [sys.executable, str(SCRIPT), "--evidence", str(self.evidence)]
@@ -92,9 +104,10 @@ else:
         self.assertIn("PARAGRAPH_DIRECTION_CANDIDATE_PASS", result.stdout)
         self.assertEqual(self.state.read_text(), CANDIDATE)
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertTrue(all("--no-run" in args for args in calls))
-        for phase in ("old-compile", "old-test", "candidate-compile", "candidate-test"):
+        for phase in ("old-compile", "old-test", "candidate-compile", "candidate-test",
+                      "candidate-lib-compile", "candidate-lib-test"):
             self.assertIn(f"PARAGRAPH_DIRECTION_PHASE_END phase={phase}", result.stdout)
             self.assertTrue((self.evidence / f"{phase}.log").is_file())
 

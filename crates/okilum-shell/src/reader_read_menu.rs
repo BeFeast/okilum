@@ -77,8 +77,8 @@ impl Reader {
 }
 
 pub(crate) use okilum_shell_viewers::reader_read_menu::commands;
-#[cfg(test)]
-mod rich_tests;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod fixture;
 use commands::{commands, Command};
 
 /// Copy payloads are captured when the menu opens. Navigation or an external

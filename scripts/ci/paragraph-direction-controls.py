@@ -11,7 +11,9 @@ import time
 
 TEST = ("reader_editor::code_operations::row_layout_tests::"
         "edit2803_paragraph_direction_does_not_copy_reused_long_note_rows")
-COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
+COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell",
+           "--features", "reader-test-support", "--test", "reader_editor_row_layout"]
+LIB_COMMAND = ["cargo", "test", "--locked", "-p", "okilum-shell", "--lib"]
 STATE = Path("vendor/gpui-component/crates/base/src/input/base/state.rs")
 SUPERVISOR = Path(__file__).with_name("test-group.py").resolve()
 
@@ -56,17 +58,17 @@ def run(evidence, label, limit, command, *, cwd=None):
     return subprocess.CompletedProcess(command, status, "".join(lines))
 
 
-def compile_binary(evidence, label):
+def compile_binary(evidence, label, command=COMMAND, target_name="reader_editor_row_layout"):
     # Match the existing shell-full compilation ceiling, independently of the
     # unchanged 3600 s outer control bound. Runtime never invokes Cargo.
     result = run(evidence, f"{label}-compile", 840,
-                 COMMAND + ["--no-run", "--message-format=json-render-diagnostics"])
+                 command + ["--no-run", "--message-format=json-render-diagnostics"])
     assert result.returncode == 0, f"{label} compilation failed, not a test verdict"
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     binaries = [row["executable"] for row in rows if row.get("reason") == "compiler-artifact"
                 and row.get("executable") and row.get("profile", {}).get("test")
-                and row.get("target", {}).get("name") == "okilum_shell"]
-    assert len(binaries) == 1, f"expected one shell test artifact: {binaries}"
+                and row.get("target", {}).get("name") == target_name]
+    assert len(binaries) == 1, f"expected one {target_name} test artifact: {binaries}"
     return str(Path(binaries[0]).resolve())
 
 
@@ -103,14 +105,21 @@ def controls(evidence):
         restore(evidence)
     binary = compile_binary(evidence, "candidate")
     result = run(evidence, "candidate-test", 120,
-                 [binary, "paragraph_direction", "--nocapture", "--test-threads=1"], cwd="crates/okilum-shell")
-    assert result.returncode == 0, "candidate direction controls failed"
-    for name in (TEST, "vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics",
-                 "vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character"):
-        assert f"test {name} ..." in result.stdout, f"missing positive control: {name}"
+                 [binary, TEST, "--exact", "--nocapture", "--test-threads=1"], cwd="crates/okilum-shell")
+    assert result.returncode == 0, "candidate row-layout direction control failed"
+    assert f"test {TEST} ..." in result.stdout, f"missing positive control: {TEST}"
     # --nocapture puts stage checkpoints between the harness's name and its
-    # final 'ok'. All three named controls must finish, with none ignored.
-    assert "test result: ok. 3 passed; 0 failed; 0 ignored;" in result.stdout, result.stdout
+    # final 'ok'. All named controls must finish, with none ignored.
+    assert "test result: ok. 1 passed; 0 failed; 0 ignored;" in result.stdout, result.stdout
+    lib_binary = compile_binary(evidence, "candidate-lib", LIB_COMMAND, "okilum_shell")
+    lib_result = run(evidence, "candidate-lib-test", 120,
+                     [lib_binary, "paragraph_direction", "--nocapture", "--test-threads=1"],
+                     cwd="crates/okilum-shell")
+    assert lib_result.returncode == 0, "candidate bidi-geometry direction controls failed"
+    for name in ("vendor_bidi_geometry::tests::paragraph_direction_iterator_preserves_first_strong_semantics",
+                 "vendor_bidi_geometry::tests::paragraph_direction_follows_the_first_strong_character"):
+        assert f"test {name} ..." in lib_result.stdout, f"missing positive control: {name}"
+    assert "test result: ok. 2 passed; 0 failed; 0 ignored;" in lib_result.stdout, lib_result.stdout
     assert STATE.read_bytes() == candidate_bytes, "control left the vendor tree changed"
     print("PARAGRAPH_DIRECTION_CANDIDATE_PASS", flush=True)
 

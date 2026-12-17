@@ -1,69 +1,45 @@
 //! Real native-close callback and application Quit regressions (#2651).
-use super::{
-    tests::{click, settle, vault, START},
-    *,
-};
 use ::core::prelude::v1::test;
+use gpui::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext};
+use gpui_component::WindowExt as _;
+use okilum_shell::reader_deleted_note_fixture::DeletedNoteReader;
+use std::path::{Path, PathBuf};
 
+const START: &str = "# Start\n\nonly copy of these words\n";
 const EDITED: &str = "# Start\r\n\r\nonly copy, edited café 雪\r\n";
+
+fn vault() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Start.md"), START).unwrap();
+    std::fs::write(root.join("Other.md"), "# Other\n\notherword\n").unwrap();
+    let root = root.canonicalize().unwrap();
+    (temp, root)
+}
+
+fn draw(visual: &mut VisualTestContext) {
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn click(visual: &mut VisualTestContext, selector: &'static str) {
+    draw(visual);
+    let bounds = visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is on screen"));
+    visual.simulate_click(bounds.center(), Modifiers::default());
+    visual.run_until_parked();
+}
 
 fn open(
     cx: &mut TestAppContext,
     root: &Path,
     state: &Path,
     mode: Option<bool>,
-) -> (Entity<Reader>, VisualTestContext, AnyWindowHandle) {
-    cx.update(|cx| {
-        crate::test_init(cx);
-        cx.set_reduce_motion(true);
-        cx.set_quit_mode(gpui::QuitMode::Explicit);
-        if !cx.has_global::<reader_open::Readers>() {
-            bind_keys(cx);
-            reader_open::install(cx);
-            #[cfg(all(unix, feature = "brain"))]
-            crate::brain::app_quit::install(cx);
-            #[cfg(not(all(unix, feature = "brain")))]
-            crate::reader_app_menu::install(cx);
-        }
-        reader_open::create_window(
-            Opts {
-                vault: Some(root.to_owned()),
-                note: Some("Start.md".into()),
-                session_directory: Some(state.to_owned()),
-                index_dir: Some(state.join("index")),
-                ..Default::default()
-            },
-            None,
-            None,
-            cx,
-        )
-        .unwrap();
-    });
-    cx.run_until_parked();
-    let reader = cx.update(|cx| {
-        reader_open::readers(cx)
-            .into_iter()
-            .find(|reader| reader.read(cx).vault_root == root)
-            .unwrap()
-    });
-    let handle = reader.read_with(cx, |r, _| r.reader_window);
-    let mut visual = VisualTestContext::from_window(handle, cx);
-    settle(&mut visual, &reader, "real window loaded", |r| {
-        r.document_ready() && r.pane.note_source.contains("only copy")
-    });
-    if let Some(live) = mode {
-        reader.update_in(&mut visual, |r, window, cx| {
-            r.toggle_source(window, cx);
-            r.set_live_preview(live, window, cx);
-            r.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .set_value(EDITED, window, cx);
-        });
-        visual.run_until_parked();
-    }
-    (reader, visual, handle)
+) -> (DeletedNoteReader, VisualTestContext, AnyWindowHandle) {
+    DeletedNoteReader::open(cx, root, state, mode.map(|live| (live, EDITED)))
 }
 
 fn assert_choices(visual: &mut VisualTestContext) {
@@ -106,9 +82,9 @@ fn close_choices(cx: &mut TestAppContext, mode: Option<bool>) {
     visual.run_until_parked();
     assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
     assert!(cx.update(|cx| cx.windows().contains(&handle)));
-    reader.read_with(cx, |r, cx| {
+    cx.update(|cx| {
         assert_eq!(
-            r.deleted_contents(cx).as_deref(),
+            reader.deleted_contents(cx).as_deref(),
             Some(if mode.is_some() { EDITED } else { START })
         );
     });
@@ -172,8 +148,8 @@ fn close_save_as_cancellation_and_collision_stay_open_then_exact_copy_closes(
         visual.simulate_new_path_selection(move |_| destination);
         visual.run_until_parked();
         assert!(cx.update(|cx| cx.windows().contains(&handle)));
-        reader.read_with(cx, |r, cx| {
-            assert_eq!(r.deleted_contents(cx).as_deref(), Some(EDITED))
+        cx.update(|cx| {
+            assert_eq!(reader.deleted_contents(cx).as_deref(), Some(EDITED));
         });
         assert!(!root.join("Start.md").exists());
         assert_eq!(
@@ -204,8 +180,8 @@ fn close_dont_save_refuses_a_failed_recovery_write(cx: &mut TestAppContext) {
     // The new close guard asks before the lifecycle save, so no journal need
     // exist yet. First persist a real recoverable snapshot, then obstruct its
     // next write; do not depend on the recovery debounce firing by chance.
-    reader.update_in(&mut visual, |r, _, cx| {
-        assert!(!r.save_source_for_close(cx));
+    visual.update(|_, cx| {
+        assert!(!reader.save_source_for_close(cx));
     });
     assert!(okilum_core::file_editor::FileEditor::has_unsaved_draft(
         &root.join("Start.md"),
@@ -227,19 +203,15 @@ fn close_dont_save_refuses_a_failed_recovery_write(cx: &mut TestAppContext) {
     let previous = std::fs::read(&journal).unwrap();
     std::fs::remove_file(&journal).unwrap();
     std::fs::create_dir(&journal).unwrap();
-    reader.update_in(&mut visual, |r, window, cx| {
-        r.pane
-            .editing
-            .as_ref()
-            .unwrap()
-            .set_value("newer unprotected contents", window, cx);
+    visual.update(|window, cx| {
+        reader.set_editing_value("newer unprotected contents", window, cx);
     });
     click(&mut visual, "deleted-note-dont-save");
     assert!(cx.update(|cx| cx.windows().contains(&handle)));
-    reader.read_with(cx, |r, cx| {
-        assert!(r.pane.editing.is_some());
+    cx.update(|cx| {
+        assert!(reader.editing_is_some(cx));
         assert_eq!(
-            r.deleted_contents(cx).as_deref(),
+            reader.deleted_contents(cx).as_deref(),
             Some("newer unprotected contents")
         );
     });
@@ -260,10 +232,10 @@ fn quit_choices(cx: &mut TestAppContext, mode: Option<bool>) {
     visual.run_until_parked();
     assert_choices(&mut visual);
     click(&mut visual, "deleted-note-cancel");
-    reader.read_with(cx, |r, cx| {
-        assert!(r.deleted_current().is_some());
+    cx.update(|cx| {
+        assert!(reader.deleted_current_is_some(cx));
         assert_eq!(
-            r.deleted_contents(cx).as_deref(),
+            reader.deleted_contents(cx).as_deref(),
             Some(if mode.is_some() { EDITED } else { START })
         );
     });
@@ -273,10 +245,10 @@ fn quit_choices(cx: &mut TestAppContext, mode: Option<bool>) {
     click(&mut visual, "deleted-note-dont-save");
     // TestPlatform::quit is a no-op; verify the real continuation crossed the
     // save guard without a fresh prompt or a canonical recreation.
-    reader.read_with(cx, |r, _| {
-        assert!(r.pane.editing.is_none());
-        assert!(r.pane.deleted_note.is_none());
-        assert!(!r.deleted_note_asking);
+    cx.update(|cx| {
+        assert!(!reader.editing_is_some(cx));
+        assert!(!reader.deleted_note_is_some(cx));
+        assert!(!reader.deleted_note_asking(cx));
     });
     assert!(!visual.update(|window, cx| window.has_active_dialog(cx)));
     assert!(!root.join("Start.md").exists());
@@ -328,9 +300,9 @@ fn quit_asks_each_window_and_cancelling_the_second_keeps_its_contents(cx: &mut T
             |cx| cx.windows().contains(&first_window) && cx.windows().contains(&second_window)
         )
     );
-    first.read_with(cx, |r, _| assert!(r.pane.editing.is_none()));
-    second.read_with(cx, |r, cx| {
-        assert_eq!(r.deleted_contents(cx).as_deref(), Some(EDITED))
+    cx.update(|cx| {
+        assert!(!first.editing_is_some(cx));
+        assert_eq!(second.deleted_contents(cx).as_deref(), Some(EDITED));
     });
     assert!(okilum_core::file_editor::FileEditor::has_unsaved_draft(
         &first_root.join("Start.md"),
@@ -347,20 +319,19 @@ fn split_with_deleted_inactive(
     cx: &mut TestAppContext,
     root: &Path,
     state: &Path,
-) -> (Entity<Reader>, VisualTestContext, AnyWindowHandle) {
+) -> (DeletedNoteReader, VisualTestContext, AnyWindowHandle) {
     let (reader, mut visual, handle) = open(cx, root, state, Some(false));
-    reader.update_in(&mut visual, |r, window, cx| {
-        r.open_beside("Other.md", None, window, cx)
-    });
-    settle(&mut visual, &reader, "Other opened beside", |r| {
-        r.pane.current_rel == "Other.md" && r.document_ready()
-    });
+    visual.update(|window, cx| reader.open_beside("Other.md", window, cx));
+    reader.settle_rel_ready(&mut visual, "Other.md", "Other opened beside");
     std::fs::remove_file(root.join("Start.md")).unwrap();
-    reader.read_with(cx, |r, _| {
-        let other = &r.split.as_ref().expect("split").other;
-        assert_eq!(other.current_rel, "Start.md", "Start is the inactive pane");
+    cx.update(|cx| {
+        assert_eq!(
+            reader.inactive_pane_current_rel(cx),
+            "Start.md",
+            "Start is the inactive pane"
+        );
         assert!(
-            other.editing.is_some(),
+            reader.inactive_pane_editing_is_some(cx),
             "positive control: Start keeps its editor"
         );
     });
@@ -378,21 +349,22 @@ fn close_asks_about_a_deleted_note_in_the_inactive_pane(cx: &mut TestAppContext)
     );
     visual.run_until_parked();
     assert_choices(&mut visual);
-    reader.read_with(cx, |r, _| {
+    cx.update(|cx| {
         assert_eq!(
-            r.pane.current_rel, "Start.md",
+            reader.current_rel(cx),
+            "Start.md",
             "the dialog's note is focused"
         );
-        assert!(r.split.is_some(), "the layout stays split");
+        assert!(reader.split_is_some(cx), "the layout stays split");
     });
     click(&mut visual, "deleted-note-cancel");
     assert!(
         cx.update(|cx| cx.windows().contains(&handle)),
         "Cancel keeps the window"
     );
-    reader.read_with(cx, |r, cx| {
+    cx.update(|cx| {
         assert_eq!(
-            r.deleted_contents(cx).as_deref(),
+            reader.deleted_contents(cx).as_deref(),
             Some(EDITED),
             "contents kept"
         );
@@ -423,22 +395,16 @@ fn the_active_pane_does_not_clear_the_inactive_panes_deleted_note(cx: &mut TestA
     let (temp, root) = vault();
     let state = temp.path().join("state");
     let (reader, mut visual, _) = split_with_deleted_inactive(cx, &root, &state);
-    reader.update_in(&mut visual, |r, window, cx| {
+    visual.update(|window, cx| {
         // Each pane records its own deletion.
-        r.focus_other_pane(window, cx);
+        reader.focus_other_pane(window, cx);
+        assert!(reader.track_deleted_note(cx), "Start is gone");
+        assert!(reader.deleted_note_is_some(cx));
+        reader.focus_other_pane(window, cx);
+        assert_eq!(reader.current_rel(cx), "Other.md");
+        assert!(!reader.track_deleted_note(cx), "Other is on disk");
         assert!(
-            r.track_deleted_note(&Default::default(), cx),
-            "Start is gone"
-        );
-        assert!(r.pane.deleted_note.is_some());
-        r.focus_other_pane(window, cx);
-        assert_eq!(r.pane.current_rel, "Other.md");
-        assert!(
-            !r.track_deleted_note(&Default::default(), cx),
-            "Other is on disk"
-        );
-        assert!(
-            r.split.as_ref().unwrap().other.deleted_note.is_some(),
+            reader.inactive_pane_deleted_note_is_some(cx),
             "Start's record survives while Other is active"
         );
     });
@@ -452,17 +418,18 @@ fn quit_asks_about_a_deleted_note_in_the_inactive_pane(cx: &mut TestAppContext) 
     visual.simulate_keystrokes("secondary-q");
     visual.run_until_parked();
     assert_choices(&mut visual);
-    reader.read_with(cx, |r, _| {
+    cx.update(|cx| {
         assert_eq!(
-            r.pane.current_rel, "Start.md",
+            reader.current_rel(cx),
+            "Start.md",
             "the dialog's note is focused"
         );
     });
     click(&mut visual, "deleted-note-dont-save");
-    reader.read_with(cx, |r, _| {
-        assert!(r.pane.editing.is_none());
-        assert!(r.pane.deleted_note.is_none());
-        assert!(!r.deleted_note_asking);
+    cx.update(|cx| {
+        assert!(!reader.editing_is_some(cx));
+        assert!(!reader.deleted_note_is_some(cx));
+        assert!(!reader.deleted_note_asking(cx));
     });
     assert!(!root.join("Start.md").exists());
 }
