@@ -331,16 +331,16 @@ impl Reader {
             let generation = self.pane.navigation.generation;
             cx.spawn(async move |this, cx| {
                 let outline_source = source_for_outline.clone();
-                let outline = cx
-                    .background_executor()
-                    .spawn(async move {
-                        std::panic::catch_unwind(|| note_outline(&outline_source))
-                            .unwrap_or_else(|_| {
-                                diagnostic_error!("Note outline preparation panicked");
-                                Vec::new()
-                            })
-                    })
-                    .await;
+                let outline =
+                    cx.background_executor()
+                        .spawn(async move {
+                            std::panic::catch_unwind(|| note_outline(&outline_source))
+                                .unwrap_or_else(|_| {
+                                    diagnostic_error!("Note outline preparation panicked");
+                                    Vec::new()
+                                })
+                        })
+                        .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.pane.navigation.generation != generation
                         || this.pane.editing.is_some()
