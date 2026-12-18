@@ -206,6 +206,12 @@ macro_rules! read_accessors {
             pub fn editing_input(&self) -> Option<Entity<EditorState>> {
                 self.reader.pane.editing.as_ref().map(|e| e.input().clone())
             }
+            /// Window bounds of the painted editor: the Live Preview host in
+            /// Live Preview, where the native input is not laid out (#4007).
+            pub fn editing_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+                let cx = self.cx();
+                self.reader.pane.editing.as_ref().map(|e| e.input_bounds(cx))
+            }
             /// The open editor shows Live Preview.
             pub fn live_preview(&self) -> Option<bool> {
                 self.reader

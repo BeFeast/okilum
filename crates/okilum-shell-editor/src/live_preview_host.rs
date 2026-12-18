@@ -98,6 +98,10 @@ pub struct LivePreviewHost {
     block_renderer: Option<BlockRenderer>,
     block_press: BlockPressSlot,
     context_menu: Option<ContextMenuHandler>,
+    /// A right press waiting for its release, which opens the context menu,
+    /// as the native input does: handlers of the same press (focus on mouse
+    /// down) can no longer take focus back from the menu (#4007).
+    pending_context_menu: Option<Point<Pixels>>,
     presentation_epoch: u64,
     /// The last rendered source revision. A repaint of the same revision
     /// reuses it, so its flattened text is not copied from the rope again.
@@ -151,6 +155,7 @@ impl LivePreviewHost {
             block_renderer: None,
             block_press: BlockPressSlot::default(),
             context_menu: None,
+            pending_context_menu: None,
             presentation_epoch: 0,
             snapshot: None,
             // One focus target for both editors of the note: only the painted
@@ -1594,22 +1599,6 @@ impl Element for HostCanvas {
             if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&event.position) {
                 return;
             }
-            if event.button == MouseButton::Right {
-                let handler = down_entity.update(cx, |this, cx| {
-                    this.focus.focus(window, cx);
-                    if let Some(at) = this.source_at(event.position) {
-                        let sel = this.input.read(cx).selected_range();
-                        if sel.is_empty() || at < sel.start || at > sel.end {
-                            this.set_selection_endpoints(at, at, cx);
-                        }
-                    }
-                    this.context_menu.clone()
-                });
-                if let Some(handler) = handler {
-                    handler(event.position, window, cx);
-                }
-                return;
-            }
             if event.button != MouseButton::Left {
                 return;
             }
@@ -2152,6 +2141,35 @@ impl Render for LivePreviewHost {
             .id("live-preview-editor-host")
             .key_context("Input")
             .track_focus(&self.focus)
+            // The whole editor area, margins included, takes a right press,
+            // as the native input does; the menu opens on release (#4007).
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    if let Some(at) = this.source_at(event.position) {
+                        let sel = this.input.read(cx).selected_range();
+                        if sel.is_empty() || at < sel.start || at > sel.end {
+                            this.set_selection_endpoints(at, at, cx);
+                        }
+                    }
+                    if this.context_menu.is_some() {
+                        this.pending_context_menu = Some(event.position);
+                    }
+                }),
+            )
+            .on_mouse_up(MouseButton::Right, {
+                let host = cx.entity().downgrade();
+                move |_: &MouseUpEvent, window, cx| {
+                    let pending = host.update(cx, |this, _| {
+                        let position = this.pending_context_menu.take()?;
+                        Some((position, this.context_menu.clone()?))
+                    });
+                    if let Ok(Some((position, handler))) = pending {
+                        handler(position, window, cx);
+                    }
+                }
+            })
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)

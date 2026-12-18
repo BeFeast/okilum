@@ -346,10 +346,10 @@ mod tests {
         });
     }
 
-    struct ImageHarness(Arc<RenderImage>);
+    struct ImageHarness(Option<Arc<RenderImage>>);
     impl Render for ImageHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().child(img(self.0.clone()).size(px(20.)))
+            div().children(self.0.clone().map(|image| img(image).size(px(20.))))
         }
     }
 
@@ -359,8 +359,12 @@ mod tests {
         let image = diagram.image.clone();
         // Drawing needs an unborrowed root view; typed WindowHandle::update
         // already borrows it and would make draw re-enter that entity.
-        let a: gpui::AnyWindowHandle = cx.add_window(|_, _| ImageHarness(image.clone())).into();
-        let b: gpui::AnyWindowHandle = cx.add_window(|_, _| ImageHarness(image.clone())).into();
+        let a: gpui::AnyWindowHandle = cx
+            .add_window(|_, _| ImageHarness(Some(image.clone())))
+            .into();
+        let b: gpui::AnyWindowHandle = cx
+            .add_window(|_, _| ImageHarness(Some(image.clone())))
+            .into();
         cx.run_until_parked();
         for handle in [a, b] {
             handle
@@ -381,13 +385,34 @@ mod tests {
                 cache.entries.push((request(index), None));
             }
             evict(Some(window), cx);
-            assert!(!window.has_image_atlas_entry(&image));
+            // GPUI 0.3 keeps a tile that is still painted until it leaves the
+            // screen (`evict_when_inactive`), so a visible diagram never loses
+            // its texture mid-frame (#4007).
+            assert!(
+                window.has_image_atlas_entry(&image),
+                "control: a painted image stays until it is no longer drawn"
+            );
         })
         .unwrap();
-        b.update(cx, |_, window, _| {
-            assert!(!window.has_image_atlas_entry(&image));
-        })
-        .unwrap();
+        // Once neither window draws the evicted image, one frame releases it
+        // from the current window's atlas and from the other window's.
+        // Without the eviction the hidden tile stays resident as inactive.
+        for handle in [a, b] {
+            handle
+                .update(cx, |root, window, cx| {
+                    let harness = root.downcast::<ImageHarness>().unwrap();
+                    harness.update(cx, |harness, cx| {
+                        harness.0 = None;
+                        cx.notify();
+                    });
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                    assert!(!window.has_image_atlas_entry(&image));
+                })
+                .unwrap();
+        }
     }
 
     #[test]
