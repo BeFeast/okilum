@@ -95,6 +95,56 @@ patches landed since: 0190 and 0191, Read-mode spelling. The file-level result
 5. [#3941](https://git.oklabs.uk/BeFeast/okilum/issues/3941): rebase input/editor and switch dependencies. This is a one-way door, so it goes through a PR.
 6. [#3942](https://git.oklabs.uk/BeFeast/okilum/issues/3942): cross-platform verification and speed budget.
 
+## S6 verification (#3942)
+
+Done on 2026-12-17 against `main` after the #3965 merge (`7d23a3c1c`). Linux and
+CI are verified. M4 native checks (Metal, startup, UI zoom, external drops) and
+Windows desktop checks (DirectX, startup, UI zoom, drops) are still pending, so
+#1814 stays open.
+
+**Linux acceptance** (`scripts/verify` on okilum-dev): all 7 scenarios pass.
+They are `reader-basic`, `hr-ornament`, `ui-zoom-step` and the four
+`live-preview-*` scenarios, with 20 of 20 new-pair runs green. `acceptance/` has
+no external-drop scenario. Linux drops are covered by the Linux external drops
+CI job, which runs the five `external_drop_*` controls and the paste-router test.
+
+**Betas.** The Linux AppImage was built, smoke-tested and signed on
+`7d23a3c1c`, and macOS was notarized and released as `macos-stable-48028`.
+Three CI breaks on the new pair, or exposed by it, were fixed on `main`:
+
+- The cross-compiled Windows beta still looked up `gpui-pre-windows` 0.3.3 to
+  stage the HLSL shaders. `scripts/build-windows-ci.sh` now uses
+  `scripts/ci/stage-windows-shaders.py` (`gpui_renderer_d3d11` 0.3.0), as the
+  native path does. The Windows beta then went green (build 48063).
+- The Linux external-drop job tests `gpui_platform_linux` as a root crate,
+  which resolves gpui 0.3.0's optional Windows `windows-capture <1.5` against
+  the workspace lock's 1.5.0. The job now re-resolves only that package.
+- The Windows external-drop job checked out with CRLF, so the comrak patch
+  checksum failed. This was broken since 2026-12-01. The job now keeps LF, as
+  the other Windows jobs do.
+
+**Speed budget.** Measured on okilum-dev in one session, through the same
+`scripts/verify reader-basic` path. The old pin is `b771d9ff6`, the parent of
+the merge.
+
+| Metric | Old pin | New pair |
+|---|---|---|
+| One-line shell rebuild (incremental) | 36.5 s | 18.7–33.2 s (n=3) |
+| Reader acceptance, unchanged source, in slot | 9.7 s (median, n=10) | 9.4 s (median, n=4) |
+| First frame, first launch after a build | 0.915 s (median, n=3) | 0.924 s (median, n=7) |
+| First frame, warm binary | 0.56–0.59 s | 0.74–1.08 s (n=4, falling run by run) |
+
+Rebuild time, acceptance time and first frame after a build show no
+regression. The warm-launch gap is not settled. The pool shares slot targets
+with other lanes, so the old pin has only one same-session warm sample. A clean
+answer needs at least five warm launches per pin on one pinned slot. Slow first
+launches after a build (7–13 s) happen on both pins.
+
+Old-base branches cannot run `scripts/verify` on a slot that has already built
+the new pair. `vendor-setup.sh` from before #3965 does not reset the patched Kit
+tree before it checks out `928c3eb7`, so these branches must rebase. The full
+report, with run URLs and the M4/Windows checklist, is in the #3942 comment.
+
 ## Generated audit
 
 <!-- audit:begin -->

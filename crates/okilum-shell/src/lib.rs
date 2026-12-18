@@ -1899,12 +1899,18 @@ pub mod reader_split_fixture;
 /// Fixture entry points of `tests/reader_tasks.rs` (#3983, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_tasks::fixture as reader_tasks_fixture;
+/// Fixture entry points of `tests/reader_text_zoom.rs` (#4008, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_text_zoom::fixture as reader_text_zoom_fixture;
 /// Fixture entry points of `tests/reader_title_nav.rs` (#3980, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_title_nav::fixture as reader_title_nav_fixture;
 /// Fixture entry points of `tests/reader_tree_preview.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_tree_preview::fixture as reader_tree_preview_fixture;
+/// Fixture entry points of `tests/reader_untitled.rs` (#4008, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_untitled::fixture as reader_untitled_fixture;
 /// Fixture entry points of `tests/reader_viewer_chrome.rs`,
 /// `tests/reader_file_outline.rs` (#3976), `tests/reader_delimited.rs`,
 /// `tests/reader_find_field.rs` (#3983), `tests/reader_viewer.rs` (#3988),

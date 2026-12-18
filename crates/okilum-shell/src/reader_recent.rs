@@ -146,7 +146,7 @@ impl Switcher {
         self.gallery_open || self.visible
     }
 
-    #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(super) fn gallery_selection(&self, cx: &App) -> Option<String> {
         self.gallery
             .as_ref()?
