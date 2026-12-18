@@ -1,0 +1,32 @@
+diff --git a/crates/base/src/text/node.rs b/crates/base/src/text/node.rs
+index 82257367..483c6a6c 100644
+--- a/crates/base/src/text/node.rs
++++ b/crates/base/src/text/node.rs
+@@ -2632,9 +2632,25 @@ impl Table {
+                 .collect::<Vec<_>>()
+         };
+ 
++        let headers = self.children.first().map(row_text).unwrap_or_default();
++        // The parser leaves a short row's missing cells implicit (the grid
++        // places them). The snapshot is the table as shown: one empty string
++        // per missing cell, so every row has the header's column count.
++        let rows = self
++            .children
++            .iter()
++            .skip(1)
++            .map(|row| {
++                let mut cells = row_text(row);
++                if cells.len() < headers.len() {
++                    cells.resize(headers.len(), String::new());
++                }
++                cells
++            })
++            .collect();
+         TableData {
+-            headers: self.children.first().map(row_text).unwrap_or_default(),
+-            rows: self.children.iter().skip(1).map(row_text).collect(),
++            headers,
++            rows,
+             markdown: self.to_markdown(),
+             span: self.span.map(|span| span.start..span.end),
+             overflows: false,

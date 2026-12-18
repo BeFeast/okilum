@@ -117,6 +117,13 @@ impl ReadMenuReader {
         });
     }
 
+    /// Window bounds of the painted editor: the Live Preview host in Live
+    /// Preview, where the native input is not laid out (#4007).
+    pub fn editing_bounds(&self, cx: &App) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let editing = self.entity.read(cx).pane.editing.as_ref()?;
+        Some(editing.input_bounds(cx))
+    }
+
     pub fn editing_input(&self, cx: &App) -> Option<Entity<EditorState>> {
         self.entity
             .read(cx)

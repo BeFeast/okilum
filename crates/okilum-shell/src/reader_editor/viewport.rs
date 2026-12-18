@@ -39,7 +39,7 @@ impl Editing {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) fn input_bounds(&self, cx: &App) -> Bounds<Pixels> {
         if self.live_host_painted() {
             self.live_host.read(cx).input_bounds()

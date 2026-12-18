@@ -272,7 +272,10 @@ fn source_and_live_markdown_shortcuts_copy_the_exact_selected_source(cx: &mut Te
             "Markdown copy never writes rich text"
         );
         f.seed_clipboard();
-        let at = input.read_with(f.visual, |input, _| input.input_bounds().origin)
+        // The painted editor: in Live Preview the host, not the native input.
+        let at = f
+            .visual
+            .update(|_, cx| f.reader.editing_bounds(cx).unwrap().origin)
             + point(px(20.), px(12.));
         f.right_click(at);
         // Native-menu fallback starts unselected: Cut, Copy, Copy as Markdown.

@@ -72,8 +72,9 @@ fn format_selection_from_context_menu(cx: &mut TestAppContext, live: bool, quote
     let input = reader.read_with(visual, |reader| reader.editing_input().unwrap());
     input.update(visual, |input, cx| input.set_selected_range(0..6, cx));
     visual.run_until_parked();
-    let at =
-        input.read_with(visual, |input, _| input.input_bounds().origin) + point(px(20.), px(12.));
+    // The painted editor: in Live Preview the host, not the native input.
+    let at = reader.read_with(visual, |reader| reader.editing_bounds().unwrap().origin)
+        + point(px(20.), px(12.));
     visual.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
     visual.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
     visual.run_until_parked();
