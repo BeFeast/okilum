@@ -1768,7 +1768,8 @@ impl Reader {
             cx.new(|cx| math_preview::MathPreview::new(reader.clone(), input.clone(), cx));
         let block_cache = block_context::WorkerCache::default();
         let save_status = cx.new(|cx| status::SaveStatus::new(reader.clone(), &input, cx));
-        let table_grid = cx.new(|cx| tables::TableGrid::new(reader, input.clone(), window, cx));
+        let table_grid = cx
+            .new(|cx| tables::TableGrid::new(reader, input.clone(), live_host.clone(), window, cx));
         self.pane.editing = Some(Editing {
             operations: Default::default(),
             file_chrome: None,

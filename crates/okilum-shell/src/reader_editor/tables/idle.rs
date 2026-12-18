@@ -286,6 +286,7 @@ impl TableGrid {
                 cx,
             )
         }) {
+            self.advance_lineage(stamp, edited_range.clone(), replacement_len, cx);
             let state = self.input.read(cx);
             let after = state.source_stamp();
             if let Some(binding) = &mut self.binding {
@@ -873,10 +874,15 @@ mod tests {
                 Task::ready(Ok(Some("Привет😀".into())))
             }
         }
-        let (_reader, input, _grid, visual, _directory) = open(cx, false);
+        let (reader, input, _grid, visual, _directory) = open(cx, false);
+        // GPUI Kit 1.0: Live Preview's painted source editor, and so the
+        // target of a real Cmd/Ctrl+V, is the host over the native input.
+        let host = reader.read_with(visual, |reader, _| {
+            reader.pane.editing.as_ref().unwrap().live_host.clone()
+        });
         input.update_in(visual, |state, window, cx| {
             state.set_exact_clipboard_provider(Some(Arc::new(Exact)), cx);
-            state.focus_handle(cx).focus(window, cx);
+            host.focus_handle(cx).focus(window, cx);
             window.activate_window();
         });
         visual.run_until_parked();

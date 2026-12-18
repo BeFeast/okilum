@@ -213,8 +213,24 @@ impl Reader {
         }
     }
 
+    /// GPUI Kit 1.0 reports every source mutation as a plain `Change`. Tell
+    /// the grid that the next one replays history, so source Undo/Redo stays
+    /// a silent mutation that never arms the idle table formatter.
+    fn expect_source_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = &self.pane.editing {
+            editing
+                .table_grid
+                .update(cx, |grid, _| grid.expect_source_history());
+        }
+        // The next source render clears an expectation that no replay met.
+        cx.notify();
+    }
+
     pub(super) fn table_actions(&self, column: Div, cx: &mut Context<Self>) -> Div {
+        use gpui_component::input::{Redo, Undo};
         column
+            .capture_action(cx.listener(|this, _: &Undo, _, cx| this.expect_source_history(cx)))
+            .capture_action(cx.listener(|this, _: &Redo, _, cx| this.expect_source_history(cx)))
             .on_action(
                 cx.listener(|this, _: &TableEditGrid, window, cx| this.open_table_grid(window, cx)),
             )

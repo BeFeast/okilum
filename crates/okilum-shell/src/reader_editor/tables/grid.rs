@@ -7,6 +7,7 @@ mod idle;
 use crate::source_presentation::{CachedProvider, ProjectionColors};
 use gpui_component::input::{InputEvent, Redo, Textarea, TextareaState, Undo};
 use gpui_component::Sizable as _;
+use okilum_shell_editor::live_preview_host::LivePreviewHost;
 use okilum_shell_editor::projection::SourceStamp;
 use okilum_shell_text::table_grid::{GridProvider, HistoryDirection, SourceHistory};
 
@@ -20,6 +21,10 @@ struct Binding {
 pub(in crate::reader_editor) struct TableGrid {
     reader: WeakEntity<Reader>,
     input: Entity<EditorState>,
+    /// The owning Editing's Live Preview host, fixed for its lifetime. Kept
+    /// here so presentation sync, which runs inside `Reader::render`, never
+    /// reads the Reader entity that is being updated.
+    live_host: Entity<LivePreviewHost>,
     binding: Option<Binding>,
     cells: Vec<Vec<Entity<TextareaState>>>,
     subscriptions: Vec<Subscription>,
@@ -32,6 +37,11 @@ pub(in crate::reader_editor) struct TableGrid {
     pending_silent: Option<(SourceStamp, gpui_component::Rope)>,
     error: Option<&'static str>,
     provider: Option<Arc<CachedProvider>>,
+    /// The revision `provider` was classified from, advanced by every edit the
+    /// grid applies with its exact receipt. Kit 1.0 snapshots of the input
+    /// carry no edit ancestry, so only this lineage lets the classified
+    /// fallback remap a cell edit instead of dropping the grid's projection.
+    lineage: Option<SourceSnapshot>,
     base: Option<Arc<dyn ProjectionProvider>>,
     preparing: Option<Task<()>>,
     installed_epoch: Option<u64>,
@@ -41,6 +51,9 @@ pub(in crate::reader_editor) struct TableGrid {
     /// may reveal source instead of selecting a word in the new cell input.
     source_press: Option<(SourceStamp, Point<Pixels>, usize)>,
     source_history: SourceHistory,
+    /// Set while a source Undo/Redo runs and cleared by the next source
+    /// render: source `Change` events until then replay history (Silent).
+    history_replay: bool,
     #[cfg(test)]
     history_dispatches: usize,
 }
@@ -49,20 +62,30 @@ impl TableGrid {
     pub(in crate::reader_editor) fn new(
         reader: Entity<Reader>,
         input: Entity<EditorState>,
+        live_host: Entity<LivePreviewHost>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             reader: reader.downgrade(),
+            live_host,
             _input_watch: cx.observe(&input, |_, _, cx| cx.notify()),
             _source: cx.subscribe_in(
                 &input,
                 window,
                 |this, input, event: &gpui_component::input::InputEvent, window, cx| {
                     if matches!(event, gpui_component::input::InputEvent::Change) {
+                        use okilum_shell_editor::projection::SourceMutationReason;
+                        // Several replayed steps may deliver their events in
+                        // one flush; the flag lasts until the next render.
+                        let reason = if this.history_replay {
+                            SourceMutationReason::Silent
+                        } else {
+                            SourceMutationReason::Edit
+                        };
                         let mutation = SourceMutation {
                             stamp: input.read(cx).source_stamp(),
-                            reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+                            reason,
                         };
                         this.source_changed(mutation, window, cx);
                     }
@@ -79,6 +102,7 @@ impl TableGrid {
             subscriptions: Vec::new(),
             error: None,
             provider: None,
+            lineage: None,
             base: None,
             preparing: None,
             installed_epoch: None,
@@ -86,9 +110,14 @@ impl TableGrid {
             selected: (0, 0),
             source_press: None,
             source_history: SourceHistory::default(),
+            history_replay: false,
             #[cfg(test)]
             history_dispatches: 0,
         }
+    }
+
+    pub(in crate::reader_editor) fn expect_source_history(&mut self) {
+        self.history_replay = true;
     }
 
     /// Exact source APIs intentionally emit Silent mutations, just like Undo.
@@ -169,6 +198,7 @@ impl TableGrid {
         self.session = self.session.wrapping_add(1);
         let session = self.session;
         let source = self.input.read(cx).source_snapshot();
+        self.lineage = Some(source.clone());
         // Existing LivePreview publication remains untouched. The grid's lease
         // has its own immutable fallback, classified off the foreground thread.
         self.preparing = Some(cx.spawn(async move |this, cx| {
@@ -275,8 +305,8 @@ impl TableGrid {
         self.close(cx);
         self.input.update(cx, |state, cx| {
             state.set_selected_range_preserving_view(offset..offset, anchor, cx);
-            state.focus(window, cx);
         });
+        self.focus_source(window, cx);
         cx.stop_propagation();
     }
 
@@ -288,6 +318,8 @@ impl TableGrid {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any replay that changed the source was consumed before this frame.
+        self.history_replay = false;
         if self.binding.is_none() {
             return;
         }
@@ -296,26 +328,18 @@ impl TableGrid {
             return;
         }
         // A source key/click releases the grid lease and restores the normal
-        // reveal policy, including F2/double-click source editing.
-        if self.input.read(cx).focus_handle(cx).is_focused(window) {
+        // reveal policy, including F2/double-click source editing. Live
+        // Preview's focused source editor is its host, not the native input.
+        if self.input.read(cx).focus_handle(cx).is_focused(window)
+            || self.live_host.focus_handle(cx).is_focused(window)
+        {
             self.close(cx);
             return;
         }
         let Some(provider) = self.provider.clone() else {
             return;
         };
-        let live_host = self.reader.upgrade().and_then(|r| {
-            r.read(cx)
-                .pane
-                .editing
-                .as_ref()
-                .map(|e| e.live_host.clone())
-        });
-        let current_epoch = live_host
-            .as_ref()
-            .map(|h| h.read(cx).presentation_epoch())
-            .unwrap_or(0);
-        if self.installed_epoch == Some(current_epoch) {
+        if self.installed_epoch == Some(self.live_host.read(cx).presentation_epoch()) {
             return;
         }
         let palette = brand::palette(cx);
@@ -338,18 +362,17 @@ impl TableGrid {
         );
         self.base = Some(base.clone());
         let binding = self.binding.as_ref().unwrap();
-        let provider = Arc::new(GridProvider::new(
-            base,
-            self.input.read(cx).source_snapshot(),
-            binding.table.clone(),
-        ));
-        let _ = binding.table.start;
-        if let Some(host) = live_host {
-            host.update(cx, |host, cx| {
-                host.set_projection_provider(Some(provider), cx);
-            });
-            self.installed_epoch = Some(host.read(cx).presentation_epoch());
-        }
+        let current = self.input.read(cx).source_stamp();
+        let source = self
+            .lineage
+            .clone()
+            .filter(|lineage| lineage.stamp == current)
+            .unwrap_or_else(|| self.input.read(cx).source_snapshot());
+        let provider = Arc::new(GridProvider::new(base, source, binding.table.clone()));
+        self.live_host.update(cx, |host, cx| {
+            host.set_projection_provider(Some(provider), cx);
+        });
+        self.installed_epoch = Some(self.live_host.read(cx).presentation_epoch());
     }
 
     pub(in crate::reader_editor) fn close(&mut self, cx: &mut Context<Self>) {
@@ -360,24 +383,15 @@ impl TableGrid {
         self.source_press = None;
         self.preparing = None;
         self.session = self.session.wrapping_add(1);
-        let live_host = self.reader.upgrade().and_then(|r| {
-            r.read(cx)
-                .pane
-                .editing
-                .as_ref()
-                .map(|e| e.live_host.clone())
-        });
-        let owns_presentation = live_host
-            .as_ref()
-            .is_some_and(|h| self.installed_epoch == Some(h.read(cx).presentation_epoch()));
+        let owns_presentation =
+            self.installed_epoch == Some(self.live_host.read(cx).presentation_epoch());
         self.installed_epoch = None;
         // Restore the standard reveal policy before dropping the lease. A
         // newer LivePreview worker may replace this cached provider normally.
         self.provider = None;
-        if let (Some(provider), Some(host)) =
-            (self.base.take().filter(|_| owns_presentation), live_host)
-        {
-            host.update(cx, |host, cx| {
+        self.lineage = None;
+        if let Some(provider) = self.base.take().filter(|_| owns_presentation) {
+            self.live_host.update(cx, |host, cx| {
                 host.set_projection_provider(Some(provider), cx);
             });
         }
@@ -541,7 +555,7 @@ impl TableGrid {
             reader.apply_list_edit(
                 &input,
                 ListEdit {
-                    edits: vec![(range, change.source)],
+                    edits: vec![(range.clone(), change.source)],
                     selection,
                     revert: None,
                 },
@@ -550,6 +564,7 @@ impl TableGrid {
             )
         });
         if applied {
+            self.advance_lineage(before, range.clone(), replacement_len, cx);
             let state = self.input.read(cx);
             self.source_history
                 .record(before, state.source_stamp(), typing_cell);
@@ -568,6 +583,30 @@ impl TableGrid {
         }
         cx.notify();
         applied
+    }
+
+    /// Record one applied exact replacement of `range` (in the `before`
+    /// revision) by `inserted` bytes on the classified revision's lineage.
+    fn advance_lineage(
+        &mut self,
+        before: SourceStamp,
+        range: Range<usize>,
+        inserted: usize,
+        cx: &App,
+    ) {
+        let state = self.input.read(cx);
+        let rope = state.text().clone();
+        let stamp = state.source_stamp();
+        self.lineage = self.lineage.take().and_then(|lineage| {
+            (lineage.stamp == before
+                && range.start <= range.end
+                && range.end <= lineage.text.len()
+                && lineage.text.len() - range.len() + inserted == rope.len())
+            .then(|| SourceSnapshot {
+                stamp,
+                text: lineage.text.edited(rope, range, inserted),
+            })
+        });
     }
 
     fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -633,6 +672,12 @@ impl TableGrid {
         }
     }
 
+    /// The grid is only open in Live Preview, whose source editor is the
+    /// host; the native input is not painted there and cannot take keys.
+    fn focus_source(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_host.focus_handle(cx).focus(window, cx);
+    }
+
     fn source_mode(&mut self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .cells
@@ -663,8 +708,8 @@ impl TableGrid {
                 caret.map_or_else(|| range.clone(), |at| at..at)
             };
             state.set_selected_range_preserving_view(selection, range.start, cx);
-            state.focus(window, cx);
         });
+        self.focus_source(window, cx);
         cx.stop_propagation();
     }
 
@@ -690,18 +735,25 @@ impl TableGrid {
         let selected = self.selected;
         let before = self.input.read(cx).source_stamp();
         let steps = self.source_history.steps(direction, before);
-        let source_focus = self.input.focus_handle(cx);
         let mut applied = 0;
         for _ in 0..steps {
             let previous = self.input.read(cx).source_stamp();
-            match direction {
-                HistoryDirection::Undo => source_focus.dispatch_action(&Undo, window, cx),
-                HistoryDirection::Redo => source_focus.dispatch_action(&Redo, window, cx),
-            }
+            // Run the source editor's own history directly. Re-dispatching the
+            // action through the window would re-enter this grid from the
+            // Reader's source-history capture while it is being updated.
+            self.history_replay = true;
+            self.input.update(cx, |state, cx| match direction {
+                HistoryDirection::Undo => state.trigger_undo(window, cx),
+                HistoryDirection::Redo => state.trigger_redo(window, cx),
+            });
             if self.input.read(cx).source_stamp() == previous {
                 break;
             }
             applied += 1;
+        }
+        // Make sure a source render ends the replay window (see sync_presentation).
+        if let Some(reader) = self.reader.upgrade() {
+            reader.update(cx, |_, cx| cx.notify());
         }
         let stamp = self.input.read(cx).source_stamp();
         if applied == steps {

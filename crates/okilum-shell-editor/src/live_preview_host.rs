@@ -8,7 +8,7 @@ use crate::editor_ext::EditorSourceExt as _;
 use crate::projection::{
     line_hang, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias, MarkerClick,
     MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations, ProjectionProvider,
-    SourceByte, SourceClick, SourceProjection, WrapAffinity,
+    SourceByte, SourceClick, SourceProjection, SourceSnapshot, WrapAffinity,
 };
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
@@ -95,6 +95,9 @@ pub struct LivePreviewHost {
     block_press: BlockPressSlot,
     context_menu: Option<ContextMenuHandler>,
     presentation_epoch: u64,
+    /// The last rendered source revision. A repaint of the same revision
+    /// reuses it, so its flattened text is not copied from the rope again.
+    snapshot: Option<SourceSnapshot>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
@@ -140,6 +143,7 @@ impl LivePreviewHost {
             block_press: BlockPressSlot::default(),
             context_menu: None,
             presentation_epoch: 0,
+            snapshot: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
@@ -1436,7 +1440,16 @@ impl Element for HostCanvas {
 
 impl Render for LivePreviewHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.input.read(cx).source_snapshot();
+        let input = self.input.read(cx);
+        let stamp = input.source_stamp();
+        let snapshot = match &self.snapshot {
+            Some(snapshot) if snapshot.stamp == stamp => snapshot.clone(),
+            _ => {
+                let snapshot = input.source_snapshot();
+                self.snapshot = Some(snapshot.clone());
+                snapshot
+            }
+        };
         let active = self
             .pointer_hold
             .clone()

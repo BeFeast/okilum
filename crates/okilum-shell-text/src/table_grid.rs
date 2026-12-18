@@ -131,12 +131,14 @@ impl ProjectionProvider for GridProvider {
         source: &SourceSnapshot,
         active: &ActiveSource,
     ) -> Option<Arc<dyn SourceProjection>> {
-        let projection = self.base.compose(source, active)?;
-        if source.stamp != self.source.stamp
-            || source.text != self.source.text
-            || active.composition.is_some()
-            || active.replacement.is_some()
-        {
+        let current = source.stamp == self.source.stamp && source.text == self.source.text;
+        // The host's snapshot carries no edit receipt; the grid's own snapshot
+        // of the same revision does, so the base can remap the grid's exact
+        // edit instead of failing until a fresh classification arrives.
+        let projection = self
+            .base
+            .compose(if current { &self.source } else { source }, active)?;
+        if !current || active.composition.is_some() || active.replacement.is_some() {
             return Some(projection);
         }
         let from = projection
