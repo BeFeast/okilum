@@ -12,13 +12,14 @@ export OKILUM_RELEASE_VERSION="${OKILUM_RELEASE_VERSION:-0.1.0-windows-diagnosti
 export OKILUM_WINDOWS_ICON="$output/okilum.ico"
 python3 scripts/windows-icon.py crates/okilum-shell/assets/brand/app-icon-light.svg "$OKILUM_WINDOWS_ICON"
 scripts/vendor-setup.sh --verify
-# GPUI's build script is Linux-hosted, so offline fxc shaders cannot be generated.
-# This optimized profile selects its existing Windows runtime HLSL compiler.
+# GPUI writes empty shader placeholders when cross-building without real bytecode.
+export GPUI_SHADERS_DIR="${GPUI_SHADERS_DIR:?Set GPUI_SHADERS_DIR to the native fxc output}"
+GPUI_SHADERS_DIR=$(realpath "$GPUI_SHADERS_DIR")
+python3 scripts/ci/windows-shaders.py verify "$GPUI_SHADERS_DIR" \
+    vendor/gpui_renderer_d3d11-0.3.0/src/shaders.hlsl
 # Disable defaults in both shell and core: Windows never compiles managed writes.
 export RUSTFLAGS="-C target-feature=+crt-static"
 source scripts/ci/release-cache.sh
-export OKILUM_SCCACHE="${RUSTC_WRAPPER:-}"
-export RUSTC_WRAPPER="$PWD/scripts/windows-rustc.py"
 export RC_x86_64_pc_windows_msvc="$PWD/scripts/windows-rc.py"
 # cc-rs checks the literal target key before the underscored key cargo-xwin
 # overwrites. Only this Windows cross-build uses the per-file libwebp adapter.

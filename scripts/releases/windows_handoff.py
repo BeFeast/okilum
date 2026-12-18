@@ -66,8 +66,8 @@ HANDOFF = 'handoff.json'
 SOURCE_FILE = 'release-source.txt'
 MODES = ('pack', 'delta', 'payload')
 PREFIX = 'forgejo-windows-beta-src'
-# The hosted job's 45 min ceiling + 2 min, so GitHub's own deadline fires first.
-RUN_TIMEOUT = 47 * 60
+# The shader job's 5 min plus the cross-build's 45 min and 2 min of slack.
+RUN_TIMEOUT = 52 * 60
 # Status polls of the one hosted run; a random 30-60 s delay cost up to a
 # minute after the build finished (measured 14.11).
 POLL_SECONDS = 15
