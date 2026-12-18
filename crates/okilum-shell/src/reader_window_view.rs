@@ -568,6 +568,7 @@ impl Reader {
                                         .selection_format(self.sel_format)
                                         .style(style)
                                         .text_size(px(reader_ui_state::font_size(cx)))
+                                        .inline_code_style(reader_text_zoom::inline_code_style(cx))
                                         .pl(note_gutter(window))
                                         .pr(px(READER_SIDE_PADDING))
                                         .w_full()
@@ -672,6 +673,7 @@ impl Reader {
                 .selection_format(self.sel_format)
                 .style(style)
                 .text_size(px(reader_ui_state::font_size(cx)))
+                .inline_code_style(reader_text_zoom::inline_code_style(cx))
                 .px(px(24.))
                 .py(px(16.))
                 .size_full(),

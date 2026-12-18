@@ -207,6 +207,7 @@ pub(super) fn render(
         .style(style)
         .font_family(reader_fonts::note(cx))
         .text_size(px(reader_ui_state::font_size(cx)))
+        .inline_code_style(reader_text_zoom::inline_code_style(cx))
         .scrollable(true)
         .selectable(true)
         .selection_format(reader.sel_format)

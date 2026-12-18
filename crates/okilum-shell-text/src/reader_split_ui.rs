@@ -64,6 +64,7 @@ where
                     .selection_format(selection_format)
                     .style(style)
                     .text_size(px(reader_ui_state::font_size(cx)))
+                    .inline_code_style(crate::reader_text_zoom::inline_code_style(cx))
                     .pl(gutter)
                     .pr(px(READER_SIDE_PADDING))
                     .w_full()

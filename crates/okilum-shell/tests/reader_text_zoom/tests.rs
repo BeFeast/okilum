@@ -328,18 +328,20 @@ fn code_fonts_follow_document_zoom_in_read_and_live_preview(cx: &mut TestAppCont
             "Read code block font must equal themed base code font times zoom: {styles:?}, expected={expected:?}");
         diagnostic_error!("READ_CODE_STYLE zoom={zoom} expected={expected:?} styles={styles:?}");
     }
+    // The caret sits in the top-level fence: the Live Preview host draws a
+    // fence that holds the caret as its source rows, whose glyphs are what
+    // is measured, while a fence without it is one rendered block whose
+    // bounds are the block's (#4007). The callout stays concealed.
+    let fence_caret = source.find("\nWWWW\n").unwrap() + 3;
     reader.update(visual, |r| {
         r.open_live_preview();
         r.update_editor(|input, _, cx| {
-            input.set_selected_range(source.len()..source.len(), cx);
+            input.set_selected_range(fence_caret..fence_caret, cx);
         });
     });
     frame(visual);
     // Font measurements need the measured source rows in the viewport.
-    // Keep the caret at the end so the callout remains concealed.
-    reader.update(visual, |r| {
-        r.update_editor(|input, _, cx| input.scroll_line_to_top(0, cx));
-    });
+    reader.update(visual, |r| r.live_scroll_line_to_top(0));
     frame(visual);
     let lp_identity = reader.read_with(visual, |r| {
         let editor = r.editor().unwrap();
@@ -357,7 +359,7 @@ fn code_fonts_follow_document_zoom_in_read_and_live_preview(cx: &mut TestAppCont
         let editor = r.editor().unwrap();
         let input = editor.read(r.app());
         assert_eq!(
-            input.top_visible_line(),
+            r.live_top_visible_line(),
             Some(0),
             "measured LP rows must be visible"
         );
@@ -368,8 +370,8 @@ fn code_fonts_follow_document_zoom_in_read_and_live_preview(cx: &mut TestAppCont
         );
         assert_eq!(input.value().as_ref(), source);
         ranges.clone().map(|range| {
-            let bounds = input
-                .range_to_bounds(&range)
+            let bounds = r
+                .live_range_to_bounds(&range)
                 .expect("actual LP body/inline/fence layout positive control");
             assert!(
                 bounds.size.width > px(0.),
@@ -394,15 +396,12 @@ fn code_fonts_follow_document_zoom_in_read_and_live_preview(cx: &mut TestAppCont
             (
                 input.source_stamp(),
                 input.selected_range(),
-                input.top_visible_line(),
-                input.visible_row_range(),
-                input.scroll_offset(),
+                r.live_top_visible_line(),
+                r.live_viewport(),
             )
         });
         diagnostic_error!("LP_VIEWPORT_BEFORE zoom={zoom} state={before:?}");
-        reader.update(visual, |r| {
-            r.update_editor(|input, _, cx| input.scroll_line_to_top(0, cx));
-        });
+        reader.update(visual, |r| r.live_scroll_line_to_top(0));
         frame(visual);
         reader.read_with(visual, |r| {
             let editor = r.editor().unwrap();
