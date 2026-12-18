@@ -384,6 +384,17 @@ required-features = ["reader-test-support"]
 name = "reader_create"
 path = "tests/reader_create.rs"
 required-features = ["reader-test-support"]
+
+# Untitled draft and note text zoom Reader tests (#4008, epic #3241).
+[[test]]
+name = "reader_untitled"
+path = "tests/reader_untitled.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_text_zoom"
+path = "tests/reader_text_zoom.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

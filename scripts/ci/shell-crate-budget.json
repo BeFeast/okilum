@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 143728,
+      "max_lines": 141087,
       "measured": {
-        "lines": 142728,
-        "commit": "Move quick_open, prepared_links, and reader_create inline tests into integration harnesses (Fixes #4006, Refs #3241)",
-        "date": "2026-12-17",
-        "lowered_from": 147248,
-        "reason": "The inline #[cfg(test)] suites of src/quick_open.rs (13 tests, ~2,043 lines), src/prepared_links.rs (14 tests, ~1,178 lines), and src/reader_create.rs (18 tests, ~1,741 lines) now run from tests/quick_open.rs, tests/prepared_links.rs, and tests/reader_create.rs against the reader-test-support library through narrow fixtures (quick_open::fixture, prepared_links::fixture, reader_create::fixture). Rebased on #4004 (146,248 lines); this commit measures 142,728 (-3,520 net), leaving 1,000 lines of headroom."
+        "lines": 140087,
+        "commit": "Move reader_project_navigation, reader_text_zoom, and reader_untitled inline tests into integration harnesses (Fixes #4008, Refs #3241)",
+        "date": "2026-12-18",
+        "lowered_from": 143728,
+        "reason": "The inline #[cfg(test)] suites of src/reader_project_navigation.rs (8 tests, ~1,400 lines, plus the libc boundary shim, now under tests/), src/reader_text_zoom.rs (10 tests, ~1,050 lines), and src/reader_untitled.rs (12 tests, ~760 lines) now run from tests/reader_project_navigation.rs, tests/reader_text_zoom.rs, and tests/reader_untitled.rs against the reader-test-support library through narrow fixtures (reader_project_navigation::fixture, reader_text_zoom::fixture, reader_untitled::fixture). Rebased on #4006 (142,728 lines); this commit measures 140,087 (-2,641 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {
