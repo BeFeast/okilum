@@ -326,3 +326,173 @@ fn old_draft_revisions_remain_readable_and_sent_drafts_are_hidden() {
     let (pending, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
     assert!(pending.is_empty() && errors.is_empty());
 }
+
+#[test]
+fn multipart_checks_identity_fields_and_content_rules() {
+    let v4: uuid::Uuid = "71973b67-77e5-4fde-9097-9e7301c4bc04".parse().unwrap();
+    let name = "Ω".repeat(128);
+    let png = b"\x89PNG\r\n\x1a\nimage";
+    assert!(Report {
+        install_id: Some(v4),
+        reporter_name: Some(&name),
+        screenshot: Some(png),
+        ..report()
+    }
+    .multipart()
+    .is_ok());
+    // An empty reporter name is dropped rather than requiring an install id.
+    assert!(Report {
+        reporter_name: Some(""),
+        ..report()
+    }
+    .multipart()
+    .is_ok());
+    let too_long = format!("{name}Ω");
+    for (case, report) in [
+        (
+            "nil uuid",
+            Report {
+                install_id: Some(uuid::Uuid::nil()),
+                ..report()
+            },
+        ),
+        (
+            "uuid v7",
+            Report {
+                install_id: Some("017f22e2-79b0-7cc3-98c4-dc0c0c07398f".parse().unwrap()),
+                ..report()
+            },
+        ),
+        (
+            "v4 with a non-RFC 4122 variant",
+            Report {
+                install_id: Some("71973b67-77e5-4fde-c097-9e7301c4bc04".parse().unwrap()),
+                ..report()
+            },
+        ),
+        (
+            "reporter name over 128",
+            Report {
+                install_id: Some(v4),
+                reporter_name: Some(&too_long),
+                ..report()
+            },
+        ),
+        (
+            "reporter name with a line break",
+            Report {
+                install_id: Some(v4),
+                reporter_name: Some("a\nb"),
+                ..report()
+            },
+        ),
+        (
+            "reporter name without install id",
+            Report {
+                reporter_name: Some("tester"),
+                ..report()
+            },
+        ),
+        (
+            "identity inside meta",
+            Report {
+                meta: serde_json::json!({"Install_ID": v4.to_string()}),
+                ..report()
+            },
+        ),
+        (
+            "reporter name inside meta",
+            Report {
+                meta: serde_json::json!({"reporter_name": "tester"}),
+                ..report()
+            },
+        ),
+        (
+            "NUL in text",
+            Report {
+                text: "a\0b",
+                ..report()
+            },
+        ),
+        (
+            "non-PNG screenshot",
+            Report {
+                screenshot: Some(b"GIF89a"),
+                ..report()
+            },
+        ),
+    ] {
+        assert!(report.multipart().is_err(), "{case} must be rejected");
+    }
+}
+
+#[test]
+fn receipt_rejects_malformed_bodies() {
+    for body in [
+        "",
+        "not json",
+        r#"{"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/42"}"#,
+        r#"{"issue_number":42}"#,
+        r#"{"issue_number":0,"issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/0"}"#,
+        r#"{"issue_number":"42","issue_url":"https://git.oklabs.uk/BeFeast/ok-player/issues/42"}"#,
+        r#"{"issue_number":42,"issue_url":"http://git.oklabs.uk/BeFeast/ok-player/issues/42"}"#,
+    ] {
+        assert!(
+            Receipt::parse(body.as_bytes(), TARGET).is_err(),
+            "{body:?} must be rejected"
+        );
+    }
+}
+
+fn reply(status: &str, body: &str) -> AttemptFailure {
+    let (endpoint, worker) = mock(
+        Some(format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )),
+        || {},
+    );
+    let error =
+        runtime().block_on(async { report().send_to(&client(), &endpoint).await.unwrap_err() });
+    worker.join().unwrap();
+    *error.downcast_ref::<AttemptFailure>().unwrap()
+}
+
+#[test]
+fn delivery_state_follows_the_response() {
+    // 201 without a valid receipt: the server may have created the issue.
+    let failure = reply("201 Created", r#"{"issue_number":42}"#);
+    assert!(matches!(failure, AttemptFailure::Receipt));
+    assert_eq!(failure.delivery_state(), DeliveryState::Uncertain);
+    // A server rejection keeps the draft for an ordinary retry.
+    let failure = reply("503 Service Unavailable", r#"{"error":"down"}"#);
+    assert!(matches!(failure, AttemptFailure::Http { .. }));
+    assert_eq!(failure.delivery_state(), DeliveryState::Draft);
+    // 429 without Retry-After is still rate limited, without a deadline.
+    assert_eq!(
+        reply("429 Too Many Requests", "").delivery_state(),
+        DeliveryState::RateLimited(None)
+    );
+    // A refused connection never reached the server.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let error = runtime().block_on(async {
+        report()
+            .send_to(
+                &client(),
+                &format!("http://127.0.0.1:{port}/api/feedback/ok-player"),
+            )
+            .await
+            .unwrap_err()
+    });
+    assert_eq!(
+        error
+            .downcast_ref::<AttemptFailure>()
+            .unwrap()
+            .delivery_state(),
+        DeliveryState::Draft
+    );
+}
