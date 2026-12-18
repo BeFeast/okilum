@@ -40,7 +40,11 @@ pub struct Blocks {
 
 pub struct Questions {
     pub path: String,
+    /// Lines of `## Open` that still wait for an answer.
     pub items: Vec<String>,
+    /// Lines of `## Open` already marked answered or closed in place
+    /// (`**ANSWERED 16.12 …**`); the Пульт lists them behind «Earlier» (#3582).
+    pub earlier: Vec<String>,
 }
 
 pub struct NoteRow {
@@ -133,10 +137,11 @@ impl Sources {
             .and_then(stage_goal);
         let question_file = self.state.join(QUESTIONS_PATH);
         let questions = read_note(&root, &question_file).and_then(|source| {
-            let items = open_questions(&source);
-            (!items.is_empty()).then(|| Questions {
+            let (items, earlier) = open_questions(&source);
+            (!items.is_empty() || !earlier.is_empty()).then(|| Questions {
                 path: note_path(&question_file),
                 items,
+                earlier,
             })
         });
         let daily_path = self
@@ -340,29 +345,47 @@ fn first_sentence(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-fn open_questions(source: &str) -> Vec<String> {
+/// The list items of `## Open`: still open, and already answered in place.
+fn open_questions(source: &str) -> (Vec<String>, Vec<String>) {
     let Some(section) = heading_section(without_frontmatter(source), "Open") else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    prose_lines(&section)
-        .filter_map(|line| {
-            let text = line.strip_prefix("- ")?.trim();
-            if ["~~", "[x]", "[X]"]
-                .into_iter()
-                .any(|prefix| text.starts_with(prefix))
-            {
-                return None;
+    let mut open = Vec::new();
+    let mut earlier = Vec::new();
+    for line in prose_lines(&section) {
+        let Some(text) = line.strip_prefix("- ").map(str::trim) else {
+            continue;
+        };
+        if ["~~", "[x]", "[X]"]
+            .into_iter()
+            .any(|prefix| text.starts_with(prefix))
+        {
+            continue;
+        }
+        let text = text.strip_prefix("[ ] ").unwrap_or(text);
+        let settled = is_settled_question(text);
+        let text = match text.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
+            Some((tag, rest)) if !tag.starts_with('[') && !rest.starts_with(['(', '[']) => {
+                rest.trim_start()
             }
-            let text = text.strip_prefix("[ ] ").unwrap_or(text);
-            let text = match text.strip_prefix('[').and_then(|tag| tag.split_once(']')) {
-                Some((tag, rest)) if !tag.starts_with('[') && !rest.starts_with(['(', '[']) => {
-                    rest.trim_start()
-                }
-                _ => text,
-            };
-            prose_text(text)
-        })
-        .collect()
+            _ => text,
+        };
+        if let Some(text) = prose_text(text) {
+            if settled { &mut earlier } else { &mut open }.push(text);
+        }
+    }
+    (open, earlier)
+}
+
+/// A question the manager already settled in place: a bold marker such as
+/// `**ANSWERED 16.12 …**`, `**CLOSED WITHOUT NEW OLEG ASK …**` or
+/// `**Answered 04.12 …**`. Plain words («the 14 closed issues») do not count.
+fn is_settled_question(raw: &str) -> bool {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\*\*\s*(?:answered|closed|resolved|withdrawn|отвечено|закрыто|решено)\b")
+            .unwrap()
+    });
+    MARKER.is_match(raw)
 }
 
 fn beta_builds(source: &str) -> Vec<String> {
@@ -423,6 +446,21 @@ fn beta_builds(source: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn pult_3582_answered_questions_leave_the_open_list() {
+        let source = "# Q\n## Open\n\n\
+- [manager, #1] Merge PR? — Yes / No — **ANSWERED 16.12 07:43 (Oleg): yes.**\n\
+- [manager, #2] Review the 14 closed issues? — Yes / No\n\
+- [manager, #3] Ship? — **CLOSED WITHOUT NEW OLEG ASK (16.12):** class approval.\n\
+- [pump, #4] Approve layout? — **Answered 04.12: да.**\n\
+## Resolved\n- Archive only.\n";
+        let (open, earlier) = open_questions(source);
+        assert_eq!(open, ["Review the 14 closed issues? — Yes / No"]);
+        assert_eq!(earlier.len(), 3, "{earlier:?}");
+        assert!(earlier[0].starts_with("Merge PR?"));
+        assert!(earlier.iter().all(|line| !line.contains("Archive only")));
+    }
 
     #[test]
     fn rules_3488_load_the_project_stack_and_reload_on_any_agent_file() {

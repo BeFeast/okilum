@@ -956,6 +956,8 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
         .into_any_element()
 }
 
+const QUESTIONS_EARLIER_KEY: &str = "t3-questions-earlier";
+
 fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec<gpui::Div> {
     let directory = &host.navigation().t3;
     let blocks = &directory.dashboard.vault_blocks;
@@ -1009,7 +1011,10 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
         fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
     let topic_waiting = fold.map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
     let topic_done = fold.map_or_else(Vec::new, |fold| topic::done_rows::<H>(fold, cx));
-    let has_waiting = blocks.questions.is_some()
+    let has_waiting = blocks
+        .questions
+        .as_ref()
+        .is_some_and(|q| !q.items.is_empty())
         || !topic_waiting.is_empty()
         || !waiting.is_empty()
         || !failed.is_empty()
@@ -1057,7 +1062,33 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 "Open questions from ops/oleg-questions.md and T3 threads that ask for your input appear here.",
                 cx,
             ))
-        });
+        })
+        // Lines the manager already marked answered or closed stay out
+        // of the first screen (#3582), one click away.
+        .when_some(
+            blocks
+                .questions
+                .as_ref()
+                .filter(|questions| !questions.earlier.is_empty()),
+            |card, questions| {
+                let open = directory
+                    .dashboard
+                    .expanded_details
+                    .contains(QUESTIONS_EARLIER_KEY);
+                card.child(topic::earlier_toggle::<H>(
+                    QUESTIONS_EARLIER_KEY.to_owned(),
+                    questions.earlier.len(),
+                    ("answered question", "answered questions"),
+                    open,
+                    cx,
+                ))
+                .when(open, |card| {
+                    card.children(questions.earlier.iter().map(|title| {
+                        replies::answered_question_row::<H>(title, cx)
+                    }))
+                })
+            },
+        );
 
     let running_card = card("Running now", "project threads in T3", cx)
         .children(running.iter().map(|(thread, child)| {
@@ -1183,7 +1214,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     });
 
     let notes_card = if let Some(fold) = fold {
-        topic::topics_card::<H>(fold, cx)
+        topic::topics_card::<H>(fold, &directory.dashboard.expanded_details, cx)
     } else {
         recent_notes_card(host, entry, now, cx)
     };
