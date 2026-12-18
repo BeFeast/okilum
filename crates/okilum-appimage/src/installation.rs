@@ -657,6 +657,82 @@ pub(crate) fn lock_install_if_managed(image: &Path) -> Result<Option<fs::File>> 
     Ok(Some(lock))
 }
 
+/// Rewrite the owned `okilum-launch` beside a managed `Okilum.AppImage` when
+/// it differs from this build's script, under the install lock. Returns
+/// whether it was rewritten.
+///
+/// Only an ordinary start of the image itself reaches
+/// [`install`](install_with_desktop_changed). Unpacked installs made before
+/// #3910 F1 start through a launcher that unsets `APPIMAGE`, and update
+/// receipts skip that path, so their launcher would never be refreshed
+/// (#3910 F5). A missing or foreign launcher, or an unowned image, is left
+/// alone. The write is atomic: a shell still running the old script keeps
+/// its inode. A busy install lock skips the refresh instead of delaying
+/// startup; the next launch tries again.
+pub fn refresh_managed_launcher(image: &Path) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) || owned(image).is_err() {
+        return Ok(false);
+    }
+    let install_lock = open_install_lock(image)?;
+    match install_lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    refresh_managed_launcher_locked(image)
+}
+
+/// [`refresh_managed_launcher`] for a caller that holds the install lock.
+pub(crate) fn refresh_managed_launcher_locked(image: &Path) -> Result<bool> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
+        return Ok(false);
+    }
+    regular(image)?;
+    owned(image)?;
+    let launcher = crate::recovery::launcher_path(image);
+    // Missing, or foreign (a user's own wrapper): never ours to write.
+    if launcher.symlink_metadata().is_err()
+        || crate::recovery::validate_owned_launcher(&launcher).is_err()
+    {
+        return Ok(false);
+    }
+    let current = crate::recovery::launcher_script(image)?;
+    if fs::read(&launcher)? == current.as_bytes() {
+        return Ok(false);
+    }
+    crate::recovery::write_launcher(&launcher, image)?;
+    Ok(true)
+}
+
+/// The managed image an unpacked runtime belongs to: `exe` must be
+/// `<data>/unpacked/<build>/usr/bin/okilum` inside `appdir`, and
+/// `<data>/Okilum.AppImage` must be an owned managed image.
+pub fn managed_image_for_unpacked_runtime(appdir: &Path, exe: &Path) -> Option<PathBuf> {
+    if !appdir.is_absolute() || crate::unpacked::runtime_binary(appdir) != exe {
+        return None;
+    }
+    let build = appdir.file_name()?.to_str()?;
+    if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let unpacked = appdir.parent()?;
+    if unpacked.file_name() != Some(std::ffi::OsStr::new("unpacked")) {
+        return None;
+    }
+    let image = unpacked.parent()?.join("Okilum.AppImage");
+    (regular(&image).is_ok() && owned(&image).is_ok()).then_some(image)
+}
+
+/// Refresh the launcher of the managed install this unpacked runtime runs
+/// from (#3910 F5). The current process keeps its environment; the next
+/// launch through `okilum-launch` gets `APPIMAGE`. No re-exec, so no loop.
+pub fn refresh_launcher_for_unpacked_runtime(appdir: &Path, exe: &Path) -> Result<bool> {
+    match managed_image_for_unpacked_runtime(appdir, exe) {
+        Some(image) => refresh_managed_launcher(&image),
+        None => Ok(false),
+    }
+}
+
 /// `Ok(None)` when there is no managed image. On `Ok(Some)` the locks are held
 /// and the image is a regular owned file with no backup hard link.
 fn lock_owned(home: &Path) -> Result<Option<UninstallGuard>> {
