@@ -128,7 +128,7 @@ jobs:
           OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN: ${{ vars.OKILUM_WINDOWS_SIGN_TRANSITION_ISSUER_CHAIN }}
           SIGNED: ${{ steps.signing.outputs.on }}
           ARCHIVE: ${{ inputs.source != '' }}
-        timeout-minutes: 56
+        timeout-minutes: 61
         # Signed: the signer packs (payload only). A main beta is packed with a delta;
         # an explicit older commit is archived, not appended to the delta chain.
         run: |
@@ -137,7 +137,7 @@ jobs:
           test "$tooling" = "$GITHUB_SHA"
           python3 scripts/releases/windows_handoff.py run --source "$PRODUCT_SOURCE" --tooling "$tooling" \
             --build "$((5000 + GITHUB_RUN_NUMBER))" --signed "$SIGNED" --archive "$ARCHIVE" \
-            --directory target --receipt target/windows-handoff/windows-handoff.json --budget 3180
+            --directory target --receipt target/windows-handoff/windows-handoff.json --budget 3480
 
       - name: Hand the unsigned payload to the signer
         if: steps.signing.outputs.on == 'true'
