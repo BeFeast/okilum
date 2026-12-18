@@ -2659,26 +2659,36 @@ mod tests {
             state.set_selected_range(block.start..block.start, cx)
         });
         block_draw(visual);
+        // Read from the painted editor, the Live Preview host (#4007).
+        use crate::reader_editor::viewport::test_support as viewport;
         let position = |visual: &mut VisualTestContext| {
             assert!(
                 visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)),
                 "positive control: continuous centring is enabled"
             );
-            input.read_with(visual, |state, _| {
-                let position = state
-                    .range_to_bounds(&(reference..reference))
+            assert!(
+                reader.read_with(visual, |r, cx| r
+                    .pane
+                    .editing
+                    .as_ref()
                     .unwrap()
-                    .origin;
-                assert!(
-                    state.input_bounds().contains(&position),
-                    "positive control: the unchanged reference is visible"
-                );
-                assert!(
-                    state.scroll_offset().y < px(-200.),
-                    "the editor is scrolled"
-                );
-                position
-            })
+                    .live_host
+                    .read(cx)
+                    .is_typewriter()),
+                "positive control: the painted editor centres"
+            );
+            let position = viewport::range_to_bounds(&reader, visual, &(reference..reference))
+                .unwrap()
+                .origin;
+            assert!(
+                viewport::input_bounds(&reader, visual).contains(&position),
+                "positive control: the unchanged reference is visible"
+            );
+            assert!(
+                viewport::scroll_offset(&reader, visual).y < px(-200.),
+                "the editor is scrolled"
+            );
+            position
         };
         let before = position(visual);
         visual.simulate_keystrokes("escape");
@@ -2712,7 +2722,6 @@ mod tests {
         }
         // A real caret movement ends the presentation pause. The fixture is
         // far from either document edge, so centring must visibly move it.
-        use crate::reader_editor::viewport::test_support as viewport;
         let held_scroll = viewport::scroll_offset(&reader, visual);
         visual.simulate_keystrokes("right");
         block_draw(visual);

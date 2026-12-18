@@ -1273,7 +1273,12 @@ impl Reader {
 
             // Kit 1.0 `set_value` replaces the text without `InputEvent::Change`
             // (#4007). Live Preview still follows that revision: a provider of
-            // the previous text must not stay accepted for the new one.
+            // the previous text must not stay accepted for the new one, and a
+            // revision with none accepted yet is classified too. A save right
+            // after `set_value` binds the revision before the deferred Change
+            // below, while the first classification (of the old text) is still
+            // running and is then dropped as obsolete; nothing else would ask
+            // for the new one.
             let stamp = input.read(cx).source_stamp();
             // Kit 1.0 `set_value` replaces the text without
             // `InputEvent::Change` (#4007). A revision this editor has not
@@ -1299,7 +1304,7 @@ impl Reader {
                             .live_preview
                             .accepted
                             .as_ref()
-                            .is_some_and(|provider| provider.source().stamp != stamp)
+                            .is_none_or(|provider| provider.source().stamp != stamp)
                 })
             {
                 this.schedule_live_preview(cx);

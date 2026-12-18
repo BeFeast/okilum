@@ -1,10 +1,11 @@
 //! Focus and typewriter modes of the note editor (#1643). Pure focus-block
 //! scanning lives in `okilum_shell_text::writing_modes` (#3241).
 use super::*;
+use gpui_base::input::FocusMode;
 #[cfg(test)]
 use gpui_component::input::RopeExt as _;
-#[cfg(test)]
 pub(crate) use okilum_shell_text::writing_modes::focus_lines;
+use okilum_shell_text::writing_modes::WASH;
 
 impl Reader {
     /// Turn the editor's focus and typewriter modes on or off to match the
@@ -15,6 +16,7 @@ impl Reader {
             return;
         };
         let typewriter = reader_ui_state::typewriter_mode(cx);
+        let wash = reader_ui_state::focus_mode(cx).then(|| cx.theme().background.opacity(WASH));
         let bottom = reader_toast::bottom_space(window, cx);
         editing.input.update(cx, |input, cx| {
             // Use measured leading rather than accumulating an estimated row-height error.
@@ -26,6 +28,19 @@ impl Reader {
                 rows = rows.max((half / line_height).ceil() as usize);
             }
             input.set_scroll_beyond_last_line(Some(rows), window, cx);
+            if input.is_typewriter() != typewriter {
+                input.set_typewriter(typewriter, cx);
+            }
+            if input.focus_wash() != wash {
+                input.set_focus_mode(wash.map(|wash| FocusMode::new(wash, focus_lines)), cx);
+            }
+        });
+        // Live Preview paints the note in its host, which centres the caret
+        // itself (#4007).
+        editing.live_host.update(cx, |host, cx| {
+            if host.is_typewriter() != typewriter {
+                host.set_typewriter(typewriter, cx);
+            }
         });
     }
 }
@@ -125,19 +140,22 @@ mod tests {
     /// Draw one frame, as a slow machine would between a key and the next
     /// task, and say how far the caret's middle is from the view's middle,
     /// in rows; `None` when the caret is not in the view.
-    fn off_centre(input: &Entity<EditorState>, visual: &mut VisualTestContext) -> Option<f32> {
+    /// Read from the painted editor: the native input in Source, the Live
+    /// Preview host in Live Preview (#4007).
+    fn off_centre(reader: &Entity<Reader>, visual: &mut VisualTestContext) -> Option<f32> {
+        use crate::reader_editor::viewport::test_support as viewport;
         visual.update(|window, cx| window.draw(cx).clear(cx));
-        input.read_with(visual, |input, _| {
-            let cursor = input.cursor();
-            let caret = input.range_to_bounds(&(cursor..cursor))?;
-            let view = input.input_bounds();
-            let line = f32::from(input.cursor_layout()?.1);
-            Some((f32::from(caret.center().y) - f32::from(view.center().y)) / line)
-        })
+        let cursor = reader.read_with(visual, |r, cx| {
+            r.pane.editing.as_ref().unwrap().input.read(cx).cursor()
+        });
+        let caret = viewport::range_to_bounds(reader, visual, &(cursor..cursor))?;
+        let view = viewport::input_bounds(reader, visual);
+        let line = f32::from(viewport::cursor_layout(reader, visual)?.1);
+        Some((f32::from(caret.center().y) - f32::from(view.center().y)) / line)
     }
 
-    fn assert_centred(input: &Entity<EditorState>, visual: &mut VisualTestContext, what: &str) {
-        let off = off_centre(input, visual);
+    fn assert_centred(reader: &Entity<Reader>, visual: &mut VisualTestContext, what: &str) {
+        let off = off_centre(reader, visual);
         assert!(
             off.is_some_and(|off| off.abs() <= 0.6),
             "{what}: the caret is {off:?} rows from the middle of the view"
@@ -187,10 +205,10 @@ mod tests {
         input.update(visual, |input, cx| {
             input.set_selected_range(middle..middle, cx)
         });
-        off_centre(&input, visual);
+        off_centre(&reader, visual);
         visual.run_until_parked();
         // Positive control: without the mode the caret is not centred.
-        let before = off_centre(&input, visual);
+        let before = off_centre(&reader, visual);
         assert!(
             before.is_none_or(|off| off.abs() > 2.),
             "live={live}: control, the caret is {before:?} rows off without the mode"
@@ -198,6 +216,15 @@ mod tests {
         visual.update(|_, cx| reader_ui_state::set_typewriter_mode(true, cx));
         assert!(visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)));
         visual.run_until_parked();
+        // The painted editor runs the mode, not just the setting.
+        reader.read_with(visual, |r, cx| {
+            let editing = r.pane.editing.as_ref().unwrap();
+            if live {
+                assert!(editing.live_host.read(cx).is_typewriter());
+            } else {
+                assert!(editing.input.read(cx).is_typewriter());
+            }
+        });
         if live {
             reader.read_with(visual, |r, _| {
                 let concealed = r
@@ -221,15 +248,15 @@ mod tests {
             input.read_with(visual, |input, _| input.value().to_string()),
             note
         );
-        assert_centred(&input, visual, &format!("live={live}: turned on"));
+        assert_centred(&reader, visual, &format!("live={live}: turned on"));
 
         for (step, key) in ["x", "y", "z", "enter", "enter", "w"].iter().enumerate() {
             visual.update(|window, cx| {
                 window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
             });
-            assert_centred(&input, visual, &format!("live={live}: key {step} `{key}`"));
+            assert_centred(&reader, visual, &format!("live={live}: key {step} `{key}`"));
             visual.run_until_parked();
-            assert_centred(&input, visual, &format!("live={live}: key {step} settled"));
+            assert_centred(&reader, visual, &format!("live={live}: key {step} settled"));
         }
         assert_ne!(
             input.read_with(visual, |input, _| input.value().len()),
@@ -237,9 +264,13 @@ mod tests {
         );
         for step in 0..6 {
             visual.dispatch_action(gpui_component::input::Undo);
-            assert_centred(&input, visual, &format!("live={live}: Undo {step}"));
+            assert_centred(&reader, visual, &format!("live={live}: Undo {step}"));
             visual.run_until_parked();
-            assert_centred(&input, visual, &format!("live={live}: Undo {step} settled"));
+            assert_centred(
+                &reader,
+                visual,
+                &format!("live={live}: Undo {step} settled"),
+            );
         }
         assert_eq!(
             input.read_with(visual, |input, _| input.value().to_string()),
@@ -255,27 +286,27 @@ mod tests {
                 assert!(i.marked_text_range(window, cx).is_some());
             });
         });
-        assert_centred(&input, visual, "IME marked caret");
+        assert_centred(&reader, visual, "IME marked caret");
         reader.update_in(visual, |_, window, cx| {
             input.update(cx, |i, cx| i.unmark_text(window, cx));
         });
         visual.run_until_parked();
-        assert_centred(&input, visual, "IME committed");
+        assert_centred(&reader, visual, "IME committed");
         visual.dispatch_action(gpui_component::input::Undo);
         visual.run_until_parked();
-        assert_centred(&input, visual, "IME Undo");
+        assert_centred(&reader, visual, "IME Undo");
         assert_eq!(input.read_with(visual, |i, _| i.value().to_string()), note);
 
         // Rewrapping changes the caret's visual row without a selection
         // change. Typewriter must use the newly published row metrics.
         visual.simulate_resize(size(px(720.), px(640.)));
         visual.run_until_parked();
-        assert_centred(&input, visual, "rewrapped without moving the caret");
+        assert_centred(&reader, visual, "rewrapped without moving the caret");
 
         visual.simulate_resize(size(px(720.), px(700.)));
         visual.run_until_parked();
         assert_centred(
-            &input,
+            &reader,
             visual,
             "viewport height changed without moving the caret",
         );
@@ -286,9 +317,13 @@ mod tests {
             let at = note[middle..].find(needle).unwrap() + middle;
             input.update(visual, |i, cx| i.set_selected_range(at..at, cx));
             visual.run_until_parked();
-            assert_centred(&input, visual, needle);
+            assert_centred(&reader, visual, needle);
             input.read_with(visual, |i, _| {
                 let expected = focus_lines(i.text(), i.cursor());
+                if !live {
+                    assert_eq!(i.focus_lines(), expected, "the painted wash keeps {needle}");
+                    assert!(i.focus_wash().is_some());
+                }
                 assert!(
                     !expected.is_empty() && expected.iter().map(|r| r.len()).sum::<usize>() < 10
                 );
@@ -303,16 +338,16 @@ mod tests {
         visual.update(|window, cx| {
             window.dispatch_keystroke(gpui::Keystroke::parse("x").unwrap(), cx);
         });
-        assert_centred(&input, visual, "end of note typed");
+        assert_centred(&reader, visual, "end of note typed");
         visual.run_until_parked();
-        assert_centred(&input, visual, "end of note typed and published");
+        assert_centred(&reader, visual, "end of note typed and published");
         visual.dispatch_action(gpui_component::input::Undo);
-        assert_centred(&input, visual, "end of note Undo");
+        assert_centred(&reader, visual, "end of note Undo");
         visual.run_until_parked();
-        assert_centred(&input, visual, "end of note Undo and published");
+        assert_centred(&reader, visual, "end of note Undo and published");
         visual.simulate_resize(size(px(800.), px(700.)));
         visual.run_until_parked();
-        assert_centred(&input, visual, "end of note rewrapped");
+        assert_centred(&reader, visual, "end of note rewrapped");
         input.read_with(visual, |i, _| {
             let row = i.text().offset_to_point(i.cursor()).row;
             assert_eq!(
@@ -342,14 +377,14 @@ mod tests {
         // Scroll toward the start: at EOF, scrolling farther down would
         // hit the extent and could not serve as an off-centre control.
         // Scrolling by hand is free until the caret moves again.
-        let bounds = input.read_with(visual, |input, _| input.input_bounds());
+        let bounds = crate::reader_editor::viewport::test_support::input_bounds(&reader, visual);
         visual.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
             ..Default::default()
         });
         visual.run_until_parked();
-        let scrolled = off_centre(&input, visual);
+        let scrolled = off_centre(&reader, visual);
         assert!(
             scrolled.is_none_or(|off| off.abs() > 2.),
             "live={live}: the wheel scrolled, caret {scrolled:?} rows off"
@@ -376,7 +411,7 @@ mod tests {
         }
         visual.simulate_resize(size(px(760.), px(620.)));
         visual.run_until_parked();
-        let paused = off_centre(&input, visual);
+        let paused = off_centre(&reader, visual);
         assert!(
             paused.is_none_or(|off| off.abs() > 2.),
             "manual scroll survives publication/rewrap: {paused:?}"
@@ -384,7 +419,7 @@ mod tests {
         visual.update(|window, cx| {
             window.dispatch_keystroke(gpui::Keystroke::parse("left").unwrap(), cx);
         });
-        assert_centred(&input, visual, "caret navigation after manual scroll");
+        assert_centred(&reader, visual, "caret navigation after manual scroll");
         assert_eq!(
             input.read_with(visual, |i, _| i.value().to_string()),
             note,
@@ -394,7 +429,7 @@ mod tests {
             window.dispatch_keystroke(gpui::Keystroke::parse("v").unwrap(), cx);
         });
         assert_centred(
-            &input,
+            &reader,
             visual,
             &format!("live={live}: typed after a scroll"),
         );
@@ -424,7 +459,7 @@ mod tests {
             window.dispatch_keystroke(gpui::Keystroke::parse("x").unwrap(), cx);
         });
         visual.run_until_parked();
-        assert_centred(&input, visual, "the last line");
+        assert_centred(&reader, visual, "the last line");
     }
 
     /// Focus mode keeps the caret's block and its parent items, follows the

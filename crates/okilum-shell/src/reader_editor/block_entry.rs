@@ -44,6 +44,14 @@ impl Reader {
             .then_some(focus)
     }
 
+    /// Opening or closing a rendered block is presentation, not a caret
+    /// move: Live Preview typewriter keeps the view until the next real one.
+    fn hold_live_view(&self, cx: &mut Context<Self>) {
+        if let Some(editing) = &self.pane.editing {
+            editing.live_host.update(cx, |host, _| host.hold_view());
+        }
+    }
+
     /// Show `block`'s source with all of it selected, caret at its start, and
     /// remember where the caret was for Esc.
     fn open_rendered_block(&mut self, block: Range<usize>, caret: usize, cx: &mut Context<Self>) {
@@ -62,6 +70,7 @@ impl Reader {
         input.update(cx, |state, cx| {
             state.set_selected_range_preserving_view(block.end..block.start, block.start, cx)
         });
+        self.hold_live_view(cx);
         cx.notify();
     }
 
@@ -149,6 +158,7 @@ impl Reader {
             input.update(cx, |state, cx| {
                 state.set_selected_range_preserving_view(opened.caret..opened.caret, anchor, cx)
             });
+            self.hold_live_view(cx);
             cx.notify();
             return true;
         }
@@ -183,6 +193,7 @@ impl Reader {
         input.update(cx, |state, cx| {
             state.set_selected_range_preserving_view(caret..caret, anchor, cx)
         });
+        self.hold_live_view(cx);
         cx.notify();
         true
     }

@@ -1,0 +1,305 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -1205,6 +1205,13 @@
+     placeholders: Vec<AnyElement>,
+ }
+ 
++/// The scroll y that puts display row `row` at the middle of the viewport.
++/// Never below zero: near the start of a note the caret sits above the
++/// middle, as there is nothing to scroll. The layout clamps it to the end.
++fn typewriter_scroll_y_f64(row: usize, line_height: f64, viewport: f64) -> f64 {
++    (viewport / 2.0 - row as f64 * line_height - line_height / 2.0).min(0.0)
++}
++
+ /// Layout information for fold icons.
+ struct FoldIconLayout {
+     /// Hitbox for the line number area (used for hover detection)
+@@ -3310,6 +3317,83 @@
+         window.request_autoscroll(request.dilate(REVEAL_MARGIN));
+     }
+ 
++    /// Typewriter and focus modes, before the visible lines are chosen.
++    ///
++    /// Typewriter: a caret move or an edit (Undo too) puts the caret row at
++    /// the middle of the viewport, within the scrollable extent. It runs on
++    /// this frame's rows, so the frame that shows an edit already lays out the
++    /// lines around the centred caret; it replaces caret-follow for that
++    /// frame. A wheel or scrollbar scroll, or a scroll the app requested, pauses
++    /// it until the caret or the text changes. While paused, a resize keeps the
++    /// caret where the user left it in the view, instead of revealing it from
++    /// the old offset over rewrapped rows. Its cost is the caret's row lookup,
++    /// whatever the length of the text.
++    ///
++    /// Focus: the lines kept bright, found again only when the caret or the
++    /// text changed, so a caret blink or a scroll keeps the lines it has.
++    fn prepaint_writing_modes(
++        state: &mut InputBaseState<M>,
++        viewport: Size<Pixels>,
++        line_height: Pixels,
++    ) {
++        let selection = *state.active_selection();
++        let caret = state
++            .ime_marked_range
++            .as_ref()
++            .map_or(selection.cursor_offset(), |marked| marked.end);
++        if state.typewriter && state.is_multi_line() && !state.selecting {
++            let edited = state
++                .last_layout
++                .as_ref()
++                .is_none_or(|layout| layout.document_revision != state.document_revision);
++            let moved = state.last_selected_range != Some(selection);
++            let requested =
++                state.deferred_scroll_offset.is_some() || state.deferred_scroll_y_f64.is_some();
++            let scrolled = state
++                .typewriter_last_scroll
++                .is_some_and(|last| (last - state.effective_scroll_y_f64()).abs() > 0.5);
++            if edited || moved {
++                state.typewriter_paused = false;
++            } else if requested || scrolled {
++                state.typewriter_paused = true;
++            }
++            let resized = state.last_bounds.is_some_and(|old| old.size != viewport);
++            // How far below the middle the caret stays: none while following;
++            // where the user scrolled it while paused, kept inside the view.
++            let off_centre = if !state.typewriter_paused {
++                Some(0.0)
++            } else if resized && !requested {
++                state.prepaint_caret_geometry.map(|old| {
++                    let off = old.cursor_bounds().center().y - old.input_bounds().center().y;
++                    let room = (viewport.height.half() - line_height).max(px(0.));
++                    f64::from(f32::from(off.clamp(-room, room)))
++                })
++            } else {
++                None
++            };
++            if let Some(off_centre) = off_centre {
++                let row = state
++                    .display_map
++                    .offset_to_display_row(caret, state.cursor_line_end_affinity);
++                let target_y_f64 = typewriter_scroll_y_f64(
++                    row,
++                    f64::from(f32::from(line_height)),
++                    f64::from(f32::from(viewport.height)) + 2.0 * off_centre,
++                );
++                let x = state.scroll_handle.offset().x;
++                state.deferred_scroll_y_f64 = Some(target_y_f64);
++                state.deferred_scroll_offset = Some(point(x, px(target_y_f64 as f32)));
++            }
++        }
++        if let Some(mode) = state.focus_mode.clone() {
++            let key = (state.document_revision, caret);
++            if state.focus_key != Some(key) {
++                state.focus_lines = mode.lines(&state.text, caret);
++                state.focus_key = Some(key);
++            }
++        }
++    }
++
+     fn prepaint_tokens(
+         &self,
+         layout: &LastLayout,
+@@ -4406,6 +4490,9 @@
+                     state.deferred_scroll_offset = Some(point(x, px(target_y_f64 as f32)));
+                 }
+             }
++            if count > 0 && (state.typewriter || state.focus_mode.is_some()) {
++                Self::prepaint_writing_modes(state, bounds.size, line_height);
++            }
+         });
+         let (resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
+             self.resolve_vertical_scroll_f64(bounds.size, line_height, window, cx);
+@@ -5204,6 +5291,7 @@
+             state.update_scroll_offset_parts(cursor_scroll_offset.x, final_scroll_y_f64, cx);
+             state.deferred_scroll_offset = None;
+             state.deferred_scroll_y_f64 = None;
++            state.typewriter_last_scroll = Some(final_scroll_y_f64);
+ 
+             // Layout consumers need changed geometry, not another notification
+             // for every paint of an unchanged input.
+@@ -5642,6 +5730,45 @@
+                 },
+             );
+         }
++        // Focus mode: wash every visible line it does not keep, one quad per
++        // run of washed lines.
++        let wash = self.state.read(cx).focus_mode.as_ref().map(|mode| mode.wash());
++        if let Some(wash) = wash {
++            let state = self.state.read(cx);
++            let kept = |line: usize| state.focus_lines.iter().any(|range| range.contains(&line));
++            let mut runs: Vec<(Pixels, Pixels)> = Vec::new();
++            let mut run: Option<(Pixels, Pixels)> = None;
++            for (&line, (top, height)) in prepaint
++                .last_layout
++                .visible_buffer_lines
++                .iter()
++                .zip(prepaint.last_layout.row_extents())
++            {
++                let (top, bottom) = (origin.y + top, origin.y + top + height);
++                if kept(line) {
++                    runs.extend(run.take());
++                } else {
++                    run = Some((run.map_or(top, |(start, _)| start), bottom));
++                }
++            }
++            runs.extend(run);
++            window.with_content_mask(
++                Some(ContentMask {
++                    bounds: input_bounds,
++                }),
++                |window| {
++                    for (top, bottom) in runs {
++                        window.paint_quad(fill(
++                            Bounds::new(
++                                point(input_bounds.left(), top),
++                                size(input_bounds.size.width, bottom - top),
++                            ),
++                            wash,
++                        ));
++                    }
++                },
++            );
++        }
+         if let Some(hitbox) = prepaint.hover_definition_hitbox.as_ref()
+             && !window.modifiers().alt
+         {
+@@ -6150,6 +6277,16 @@
+     }
+ 
+     #[test]
++    fn typewriter_scroll_centres_the_caret_row_above_the_start() {
++        let y = |row: usize, viewport: f64| super::typewriter_scroll_y_f64(row, 20.0, viewport);
++        // Mid-note: the row's middle sits at the viewport's middle.
++        assert_eq!(y(500, 400.0), 200.0 - 10_000.0 - 10.0);
++        // Near the start there is nothing above to scroll to.
++        assert_eq!(y(5, 400.0), 0.0);
++        assert_eq!(y(0, 400.0), 0.0);
++    }
++
++    #[test]
+     fn line_number_column_stays_at_three_digits_then_grows_up_to_nine() {
+         assert_eq!(line_number_len(1), 3);
+         assert_eq!(line_number_len(9), 3);
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -519,6 +519,40 @@
+ /// Decides, from the typed character and the text, whether to autoformat.
+ pub type TypedTextHook = Rc<dyn Fn(&TypedText<'_>, &App) -> Option<TypedEdit>>;
+ 
++/// Which lines focus mode keeps bright: called with the text and the caret's
++/// byte offset when either changed, it returns buffer-line ranges. It must
++/// not do work that grows with the text.
++pub type FocusLines = Rc<dyn Fn(&Rope, usize) -> Vec<Range<usize>>>;
++
++/// Focus mode: every visible line but the ones [`FocusLines`] keeps is
++/// covered with `wash`, the surface colour at partial opacity, so a dimmed
++/// line reads as the text at reduced opacity on that surface.
++#[derive(Clone)]
++pub struct FocusMode {
++    lines: FocusLines,
++    wash: gpui::Hsla,
++}
++
++impl FocusMode {
++    pub fn new(
++        wash: gpui::Hsla,
++        lines: impl Fn(&Rope, usize) -> Vec<Range<usize>> + 'static,
++    ) -> Self {
++        Self {
++            lines: Rc::new(lines),
++            wash,
++        }
++    }
++
++    pub fn wash(&self) -> gpui::Hsla {
++        self.wash
++    }
++
++    pub(super) fn lines(&self, text: &Rope, cursor: usize) -> Vec<Range<usize>> {
++        (self.lines)(text, cursor)
++    }
++}
++
+ type LineAdornmentRenderer = dyn Fn(usize, Pixels, Pixels, &mut App) -> gpui::AnyElement;
+ 
+ pub(super) struct LineAdornments {
+@@ -694,6 +728,20 @@
+     pub(super) layout_scroll_y_f64: Option<f64>,
+     /// A buffer line to scroll to the top of the viewport at the next layout.
+     pub(super) pending_top_line: Option<usize>,
++    /// Typewriter mode: every caret move or edit scrolls the caret row to the
++    /// middle of the viewport.
++    pub(super) typewriter: bool,
++    /// A manual scroll suspends typewriter until the caret or text changes.
++    pub(super) typewriter_paused: bool,
++    /// The offset the last layout committed, to detect wheel and scrollbar
++    /// movement alike.
++    pub(super) typewriter_last_scroll: Option<f64>,
++    /// Focus mode: the lines it keeps bright, the rest washed.
++    pub(super) focus_mode: Option<FocusMode>,
++    /// The buffer lines focus mode kept bright in the last prepaint, with the
++    /// revision and caret they were found for.
++    pub(super) focus_lines: Vec<Range<usize>>,
++    pub(super) focus_key: Option<(u64, usize)>,
+     /// A buffer line and how far its first row starts above the viewport top,
+     /// resolved and clamped to the scroll range at the next layout.
+     pub(super) pending_top_anchor: Option<(usize, Pixels)>,
+@@ -1416,6 +1464,12 @@
+             deferred_scroll_offset: None,
+             layout_scroll_y_f64: None,
+             pending_top_line: None,
++            typewriter: false,
++            typewriter_paused: false,
++            typewriter_last_scroll: None,
++            focus_mode: None,
++            focus_lines: Vec::new(),
++            focus_key: None,
+             pending_top_anchor: None,
+             zoom_anchor: None,
+             placeholder: SharedString::default(),
+@@ -2381,6 +2435,44 @@
+         cx.notify();
+     }
+ 
++    /// Typewriter mode: from the next frame on, every caret move and every
++    /// edit (Undo too) puts the caret row at the middle of the viewport.
++    /// Scrolling by hand is free until the caret or the text changes again.
++    /// Room below the last line comes from
++    /// [`Self::set_scroll_beyond_last_line`].
++    pub fn set_typewriter(&mut self, on: bool, cx: &mut Context<Self>) {
++        if self.typewriter == on {
++            return;
++        }
++        self.typewriter = on;
++        self.typewriter_paused = false;
++        self.typewriter_last_scroll = None;
++        cx.notify();
++    }
++
++    pub fn is_typewriter(&self) -> bool {
++        self.typewriter
++    }
++
++    /// Focus mode: `None` turns it off.
++    pub fn set_focus_mode(&mut self, mode: Option<FocusMode>, cx: &mut Context<Self>) {
++        self.focus_lines.clear();
++        self.focus_key = None;
++        self.focus_mode = mode;
++        cx.notify();
++    }
++
++    /// The wash of the current focus mode; `None` when it is off.
++    pub fn focus_wash(&self) -> Option<gpui::Hsla> {
++        self.focus_mode.as_ref().map(FocusMode::wash)
++    }
++
++    /// The buffer lines focus mode kept bright in the last frame; empty when
++    /// it is off or before the first frame.
++    pub fn focus_lines(&self) -> &[Range<usize>] {
++        &self.focus_lines
++    }
++
+     /// Minimum number of lines the cursor is kept clear of the viewport's
+     /// top/bottom edge before auto-scroll engages. Mirrors VSCode's
+     /// `editor.cursorSurroundingLines` / Zed's `vertical_scroll_margin`.
