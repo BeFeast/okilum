@@ -6,6 +6,8 @@ Each crate is extracted from its exact crates.io archive (verified by sha256 and
 applied in order, the changed file set is checked, and the resulting tree must
 match the pinned tree_sha256 before replacing vendor/<crate>-0.3.0 atomically.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
