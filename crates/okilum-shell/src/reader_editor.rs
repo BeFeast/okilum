@@ -594,8 +594,12 @@ impl Editing {
 
     #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn set_value(&self, value: &str, window: &mut Window, cx: &mut Context<Reader>) {
-        self.input
-            .update(cx, |input, cx| input.set_value(value, window, cx));
+        self.input.update(cx, |input, cx| {
+            // GPUI Kit 1.0 suppresses events during `set_value`; recovery
+            // listens for `InputEvent::Change`.
+            input.set_value(value, window, cx);
+            cx.emit(gpui_component::input::InputEvent::Change);
+        });
     }
 
     // UI subscriptions stay on the foreground executor; only the locked file

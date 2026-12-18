@@ -169,7 +169,7 @@ index 814c8742..b6c64f86 100644
      /// change its own syntax context. Ordinary characters never query syntax.
      fn auto_close_target(&self, range: &Range<usize>, text: &str) -> Option<(usize, SharedString)> {
          if self.silent_replace_text
-+            || self.typed_hook_busy
++            || self.typed_text_hook.is_some() || self.typed_hook_busy
              || self.ime_marked_range.is_some()
              || !self.selections.is_single()
              || !self.active_selection().is_empty()

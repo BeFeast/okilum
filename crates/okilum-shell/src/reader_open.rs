@@ -1754,7 +1754,6 @@ pub(crate) fn open_reader_window(
     behind: Option<AnyWindowHandle>,
     cx: &mut App,
 ) -> Task<Result<AnyWindowHandle>> {
-    let _phase = super::reader_diagnostics::phase(cx, "native_window_open");
     let _key_phase = super::reader_diagnostics::phase(cx, "window_key_and_geometry");
     let key = super::window_state::reader_key(&opts);
     super::reader_ui_state::guard_window_root(&key, cx);
@@ -1800,6 +1799,7 @@ pub(crate) fn open_reader_window(
     // `open_window` creates the platform window and its renderer, then runs the
     // closure, then draws once. Each step reports its own phase, so the first
     // launch's cost (#1008) is attributed to one of them.
+    let native_trace = super::reader_diagnostics::trace(cx);
     let platform = super::reader_diagnostics::phase(cx, "window_platform_create");
     let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
@@ -1852,10 +1852,15 @@ pub(crate) fn open_reader_window(
         });
         let root = cx.new(|cx| Root::new(reader, window, cx));
         super::window_state::track_with_restore(&root, frame_key, !duplicate, window, cx);
-        let _first_draw = super::reader_diagnostics::phase(cx, "window_first_draw");
         root
     });
     cx.spawn(async move |cx| {
+        let _native = native_trace
+            .as_ref()
+            .map(|trace| trace.phase("native_window_open"));
+        let _first_draw = native_trace
+            .as_ref()
+            .map(|trace| trace.phase("window_first_draw"));
         let window = opened.await?;
         let handle: AnyWindowHandle = window.into();
         cx.update(|cx| {
@@ -4639,6 +4644,9 @@ mod entry_tests {
             super::super::reader_open_windows::install(state.clone(), cx);
             // Untrusted folder must prompt for consent first.
             open_outside_file_read_only(&agents, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
             assert!(
                 readers(cx).is_empty(),
                 "untrusted folder must wait for consent"
