@@ -940,7 +940,8 @@ def activate_unpacked_from_stage(image, build, stage):
     else:
         src.rename(dest)
     fsync_dir(dest)
-    atomic_write(image.parent / '.unpacked-active', f'{build}\n')
+    # The launcher and this script's reader accept only an owned 0600 record.
+    write_private_atomic(image.parent / '.unpacked-active', f'{build}\n')
     return True
 
 
@@ -974,7 +975,7 @@ def restore_previous_unpacked_active(image, stage):
     if not runtime.is_file() or not os.access(runtime, os.X_OK):
         clear_unpacked_active(image)
         return False
-    atomic_write(image.parent / '.unpacked-active', f'{text}\n')
+    write_private_atomic(image.parent / '.unpacked-active', f'{text}\n')
     return True
 
 
@@ -1011,7 +1012,8 @@ def apply(settings, release, payload):
     atomic_write(stage / 'expected-build', str(release['build']))
     previous_unpacked = read_active_unpacked_build(image)
     if previous_unpacked is not None:
-        atomic_write(stage / 'previous-unpacked-build', str(previous_unpacked))
+        # The launcher's recovery and prune trust only an owned 0600 record.
+        write_private_atomic(stage / 'previous-unpacked-build', str(previous_unpacked))
     with open(stage / 'apply.log', 'a') as log:
         if not os.path.samefile(image, stage / 'previous.AppImage') or sha256(stage / 'previous.AppImage') != original:
             os.unlink(stage / 'previous.AppImage')

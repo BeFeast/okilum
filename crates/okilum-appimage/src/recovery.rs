@@ -1663,6 +1663,15 @@ fn exec_image(
     args: &[OsString],
     rolled_back_stage: Option<&Path>,
 ) -> std::io::Error {
+    image_command(target, args, rolled_back_stage).exec()
+}
+
+/// The command [`exec_image`] replaces this process with. An unpacked runtime
+/// gets the environment the AppImage runtime would set, `APPIMAGE` included:
+/// the updater, startup recovery and managed-install handling key on it
+/// (#3910 F1). Recovery stays loop-free exactly as with the FUSE runtime,
+/// which also exported `APPIMAGE` to the relaunched build.
+fn image_command(target: &Path, args: &[OsString], rolled_back_stage: Option<&Path>) -> Command {
     if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
         let mut bundled = format!(
             "{}:{}",
@@ -1680,15 +1689,19 @@ fn exec_image(
             .args(args)
             .env("APPDIR", &appdir)
             .env("LD_LIBRARY_PATH", bundled)
-            .env_remove("APPIMAGE")
             .env_remove("APPIMAGE_EXTRACT_AND_RUN")
             .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT");
+        if target.is_absolute() {
+            command.env("APPIMAGE", target);
+        } else {
+            command.env_remove("APPIMAGE");
+        }
         if let Some(stage) = rolled_back_stage {
             command.env(ROLLED_BACK_ENV, stage);
         } else {
             command.env_remove(ROLLED_BACK_ENV);
         }
-        return command.exec();
+        return command;
     }
     let mut command = Command::new(target);
     command
@@ -1703,7 +1716,7 @@ fn exec_image(
     } else {
         command.env_remove(ROLLED_BACK_ENV);
     }
-    command.exec()
+    command
 }
 
 fn resolve_restore_target(path: PathBuf) -> PathBuf {
@@ -3459,6 +3472,221 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             "changed child failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Unpacked runtime fixture for `image` that records the environment the
+    /// launcher handed it (#3910 F1).
+    fn unpacked_env_probe(image: &Path, build: u64, receipt: &Path) -> PathBuf {
+        let tree = crate::unpacked::version_dir(image, build).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf 'APPIMAGE=%s\\nAPPDIR=%s\\nEXTRACT=%s\\nRECEIPT=%s\\nROLLED=%s\\nARGS=%s\\n' \
+             \"${{APPIMAGE-<unset>}}\" \"${{APPDIR-<unset>}}\" \"${{APPIMAGE_EXTRACT_AND_RUN-<unset>}}\" \
+             \"${{OKILUM_APPIMAGE_UPDATE_RECEIPT-<unset>}}\" \"${{{ROLLED_BACK_ENV}-<unset>}}\" \"$*\" > '{}'\n",
+            receipt.display()
+        );
+        executable(&crate::unpacked::runtime_binary(&tree), script.as_bytes());
+        crate::unpacked::write_active_record(image, build).unwrap();
+        tree
+    }
+
+    fn unpacked_env_expected(
+        image: &Path,
+        tree: &Path,
+        receipt: Option<&Path>,
+        rolled: Option<&Path>,
+        args: &str,
+    ) -> String {
+        let show = |path: Option<&Path>| path.map_or("<unset>".into(), |p| p.display().to_string());
+        format!(
+            "APPIMAGE={}\nAPPDIR={}\nEXTRACT=<unset>\nRECEIPT={}\nROLLED={}\nARGS={args}\n",
+            image.display(),
+            tree.display(),
+            show(receipt),
+            show(rolled),
+        )
+    }
+
+    #[test]
+    fn unpacked_launchers_export_managed_appimage_path() {
+        let home = tempfile::tempdir().unwrap();
+        let receipt = home.path().join("unpacked-env.txt");
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"#!/bin/sh\nexit 42\n");
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let tree = unpacked_env_probe(&image, 7547, &receipt);
+        let (_, command) = crate::installation::paths(home.path()).unwrap();
+        let desktop = crate::desktop::launcher(home.path()).unwrap();
+        assert!(desktop.is_file(), "desktop launcher installed");
+        for launcher in [&command, &desktop] {
+            fs::remove_file(&receipt).ok();
+            // A stale APPIMAGE/extract flag in the caller's environment must
+            // not leak: the unpacked build sees the managed image only.
+            let output = Command::new(launcher)
+                .env("APPIMAGE", "/stale/Other.AppImage")
+                .env("APPIMAGE_EXTRACT_AND_RUN", "1")
+                .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
+                .env_remove(ROLLED_BACK_ENV)
+                .arg("--build-info")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} failed: {}",
+                launcher.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(&receipt).unwrap(),
+                unpacked_env_expected(&image, &tree, None, None, "--build-info"),
+                "launcher {}",
+                launcher.display()
+            );
+        }
+
+        // The APPLY probe child runs `OKILUM_APPIMAGE_UPDATE_RECEIPT=$stage
+        // runtime_exec`: confirm_startup resolves the target from APPIMAGE,
+        // so the unpacked build must receive both.
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        fs::remove_file(&receipt).ok();
+        let output = Command::new(&command)
+            .env_remove("APPIMAGE")
+            .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage)
+            .env_remove(ROLLED_BACK_ENV)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            unpacked_env_expected(&image, &tree, Some(&stage), None, "")
+        );
+    }
+
+    #[test]
+    fn launcher_rollback_to_unpacked_previous_exports_managed_appimage_path() {
+        let home = tempfile::tempdir().unwrap();
+        let receipt = home.path().join("unpacked-env.txt");
+        let v1_script = b"#!/bin/sh\nexit 41\n";
+        let download = home.path().join("download.AppImage");
+        executable(&download, v1_script);
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let tree = unpacked_env_probe(&image, 7547, &receipt);
+        let (_, command) = crate::installation::paths(home.path()).unwrap();
+
+        // Helper killed after the rename: broken v2 on target, v1 and its
+        // unpacked build recorded in the stage, durable state with a dead PID.
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        executable(&stage.join("previous.AppImage"), v1_script);
+        crate::unpacked::record_previous_unpacked_build(&stage, 7547).unwrap();
+        crate::unpacked::write_active_record(&image, 7548).unwrap();
+        executable(&image, b"#!/bin/sh\nexit 42\n");
+        let new_sha = crate::sha(&image).unwrap();
+        let old_sha = crate::sha(&stage.join("previous.AppImage")).unwrap();
+        fs::write(
+            stage.join("expected.json"),
+            serde_json::to_vec(&test_release(&new_sha)).unwrap(),
+        )
+        .unwrap();
+        let state = write_test_state(
+            &image,
+            &stage,
+            &new_sha,
+            &old_sha,
+            "probing",
+            999_999_991,
+            12345,
+        );
+
+        let output = Command::new(&command)
+            .env_remove("APPIMAGE")
+            .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
+            .env_remove(ROLLED_BACK_ENV)
+            .args(["--vault", "v"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "launcher recovery failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!state.exists(), "apply-state cleared after recovery");
+        assert_eq!(fs::read(&image).unwrap(), v1_script);
+        assert_eq!(
+            crate::unpacked::read_active_build(&image).unwrap(),
+            Some(7547)
+        );
+        assert_eq!(
+            fs::read_to_string(&receipt).unwrap(),
+            unpacked_env_expected(&image, &tree, None, Some(&stage), "--vault v")
+        );
+    }
+
+    /// `Some(None)` = removed, `Some(Some(v))` = set, `None` = inherited.
+    fn command_env(command: &Command, key: &str) -> Option<Option<OsString>> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+            .map(|(_, value)| value.map(OsString::from))
+    }
+
+    #[test]
+    fn rust_relaunch_of_unpacked_build_exports_managed_appimage_path() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join(".local/share/okilum/Okilum.AppImage");
+        executable(&image, b"#!/bin/sh\nexit 42\n");
+        let tree = unpacked_env_probe(&image, 9, &home.path().join("unused"));
+        let stage = home.path().join("stage");
+        let command = image_command(&image, &["--x".into()], Some(&stage));
+        assert_eq!(
+            command.get_program(),
+            crate::unpacked::runtime_binary(&tree).as_os_str()
+        );
+        let set = |path: &Path| Some(Some(path.as_os_str().to_owned()));
+        assert_eq!(command_env(&command, "APPIMAGE"), set(&image));
+        assert_eq!(command_env(&command, "APPDIR"), set(&tree));
+        assert_eq!(command_env(&command, ROLLED_BACK_ENV), set(&stage));
+        assert_eq!(
+            command_env(&command, "APPIMAGE_EXTRACT_AND_RUN"),
+            Some(None)
+        );
+        assert_eq!(
+            command_env(&command, "OKILUM_APPIMAGE_UPDATE_RECEIPT"),
+            Some(None)
+        );
+
+        // Without an active unpacked build the AppImage runtime sets APPIMAGE itself.
+        crate::unpacked::remove_active(&image).unwrap();
+        let command = image_command(&image, &[], None);
+        assert_eq!(command.get_program(), image.as_os_str());
+        assert_eq!(command_env(&command, "APPIMAGE"), Some(None));
+        assert_eq!(
+            command_env(&command, "APPIMAGE_EXTRACT_AND_RUN"),
+            Some(Some("1".into()))
+        );
+    }
+
+    #[test]
+    fn managed_launch_from_unpacked_build_continues_without_reexec() {
+        // What the unpacked build now sees: APPIMAGE = the managed image, with
+        // an active unpacked tree for this build. enter_managed must continue
+        // in-process (an exec here would replace the test runner).
+        let home = tempfile::tempdir().unwrap();
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"#!/bin/sh\nexit 42\n");
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let receipt = home.path().join("unpacked-env.txt");
+        unpacked_env_probe(&image, 7547, &receipt);
+        for _ in 0..2 {
+            let outcome = enter_managed(home.path(), &image, 7547);
+            assert!(
+                matches!(outcome, EnterManaged::Continue(None)),
+                "unexpected outcome"
+            );
+        }
+        assert!(!receipt.exists(), "no relaunch of the unpacked build");
+        assert_eq!(
+            crate::unpacked::read_active_build(&image).unwrap(),
+            Some(7547)
         );
     }
 }

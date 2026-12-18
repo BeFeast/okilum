@@ -593,6 +593,55 @@ class Delivery(unittest.TestCase):
         self.assertEqual((self.image.read_bytes(), self.launches, self.signals), (self.payload, [], []))
         self.assertIn('Okilum was not open, not started', self.log())
 
+    def test_unpacked_active_record_is_private_on_first_and_later_deliveries(self):
+        # #3910 F2: under the usual umask 0022 the record came out 0644, and
+        # this script's own reader (like the launcher) refuses anything but an
+        # owned 0600 record: the first apply failed after the AppImage was
+        # already replaced, and every later delivery was refused.
+        previous_umask = os.umask(0o022)
+        self.addCleanup(os.umask, previous_umask)
+        extracted = []
+
+        def fake_unpack(image, stage):
+            # --appimage-extract of a type-2 image: the runtime tree in the stage.
+            build = json.loads((stage / 'expected.json').read_text())['build']
+            runtime = stage / 'unpacked-next' / 'usr' / 'bin' / 'okilum'
+            runtime.parent.mkdir(parents=True)
+            runtime.write_text(f'#!/bin/sh\necho {build}\n', encoding='utf-8')
+            runtime.chmod(0o755)
+            extracted.append(build)
+            return True
+        self.patch('unpack_image_into_stage', fake_unpack)
+        record = self.image.parent / '.unpacked-active'
+
+        def type2(build):
+            return b'\x7fELF' + b'\x00' * 4 + b'AI\x02' + f'\nbuild {build}\n'.encode() * 50
+
+        self.publish(7760, type2(7760))
+        self.assertEqual(self.deliver(), 'installed 7760')
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(record.read_text(), '7760\n')
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
+
+        self.publish(7761, type2(7761))
+        self.assertEqual(self.deliver(), 'installed 7761')
+        self.assertEqual(extracted, [7760, 7761])
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7761)
+        self.assertEqual(sorted(p.name for p in (self.image.parent / 'unpacked').iterdir()), ['7760', '7761'])
+        stage, = (s for s in self.stages() if json.loads((s / 'expected.json').read_text())['build'] == 7761)
+        previous = stage / 'previous-unpacked-build'
+        self.assertEqual(os.lstat(previous).st_mode & 0o777, 0o600)
+        self.assertEqual(previous.read_text(), '7760')
+        self.assertNotIn('refused', self.log())
+
+        # A failed start rolls back to the previous unpacked build, still private.
+        release = json.loads((stage / 'expected.json').read_text())
+        self.assertTrue(D.roll_back(self.settings, release, stage, 7760))
+        self.assertEqual(os.lstat(record).st_mode & 0o777, 0o600)
+        self.assertEqual(D.read_active_unpacked_build(self.image), 7760)
+        self.assertEqual(self.image.read_bytes(), type2(7760))
+
     def absent(self):
         self.settings.assume_absent = True
 
