@@ -163,7 +163,7 @@ impl Reader {
     /// Give the draft on screen another type. Its editor saves and lets go
     /// first; the rename runs off the UI thread; the window then shows the
     /// draft under its new name, or the unchanged draft when it failed.
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn change_draft_type(
         &mut self,
         kind: &'static DraftType,
@@ -315,6 +315,7 @@ impl Reader {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    use okilum_shell_platform::reader_untitled::FILE;
 
     #[test]
     fn every_type_is_highlighted_by_the_code_viewer() {

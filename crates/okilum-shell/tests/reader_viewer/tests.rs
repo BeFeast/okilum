@@ -1,8 +1,8 @@
 //! Exercise actual Reader dispatch, inline media, Canvas input and note navigation.
 use ::core::prelude::v1::test;
 use gpui::{
-    point, px, size, Bounds, Modifiers, Pixels, ScrollDelta, ScrollEvent,
-    TestAppContext, TouchPhase, VisualTestContext,
+    Bounds, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase,
+    VisualTestContext, point, px, size,
 };
 use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};
 use okilum_shell_kit::reader_actions::QuickLookFile;

@@ -59,12 +59,11 @@ jobs:
           cargo test --locked -p okilum-shell-project --lib project:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
           cargo test --locked -p okilum-shell-project --lib project:: -- --nocapture --test-threads=1
-          for filter in project:: reader_project_navigation::; do
-            cargo test --locked -p okilum-shell --lib "$filter" -- --list > "$RUNNER_TEMP/manager-tests.txt"
-            grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
-            cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
-          done
-          # Project workspace Reader tests run from the reader-test-support target (#3983).
+          cargo test --locked -p okilum-shell --lib project:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
+          grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
+          cargo test --locked -p okilum-shell --lib project:: -- --nocapture --test-threads=1
+          # Project navigation Reader tests (workspace #3983; icons and
+          # local-without-T3 #4008) run from the reader-test-support target.
           harness=(-p okilum-shell --features reader-test-support --test reader_project_navigation)
           cargo test --locked "${harness[@]}" reader_project_navigation:: -- --list > "$RUNNER_TEMP/manager-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/manager-tests.txt"
