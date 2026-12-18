@@ -16,7 +16,7 @@ use okilum_shell_platform::platform;
 use okilum_shell_project::project_terminal;
 use okilum_shell_viewers::reader_code_file::View as CodeView;
 use okilum_shell_viewers::reader_files;
-use okilum_shell_viewers::reader_viewer_chrome::{Disposition, ViewerAction};
+use okilum_shell_viewers::reader_viewer_chrome::Disposition;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -70,18 +70,18 @@ fn text_copy_menu_copies_disk_bytes_and_unsaved_buffer_without_writing(cx: &mut 
         }
         // Keyboard selection exercises the actual dropdown click handler.
         // In logs the unselected raw-line command is disabled and skipped.
-        // The first Down selects index 0 even when that item is disabled (a
-        // table's Copy cells without a selection); later presses skip
-        // disabled items. Count the presses that reach Copy file content.
-        // The log submenu opens with its own selection and keeps the original
-        // count of enabled items.
+        // GPUI Kit 1.0 skips disabled items on every press: the first Down
+        // selects the first enabled item (a table's Copy cells is disabled
+        // without a selection), and a submenu opens with its first enabled
+        // item already selected. Count the presses that reach Copy file
+        // content, which follows the viewer's own copy actions.
         let presses = reader.read_with(visual, |reader| {
             let actions = reader.viewer_chrome().copy_actions;
-            let enabled = |items: &[ViewerAction]| items.iter().filter(|a| a.enabled).count();
-            match actions.split_first() {
-                _ if name == "gateway.log" => 1 + enabled(&actions),
-                None => 1,
-                Some((_, rest)) => 2 + enabled(rest),
+            let enabled = actions.iter().filter(|a| a.enabled).count();
+            if name == "gateway.log" {
+                enabled
+            } else {
+                1 + enabled
             }
         });
         visual.simulate_keystrokes(&format!("{}enter", "down ".repeat(presses)));

@@ -1066,12 +1066,13 @@ mod tests {
         assert_eq!(names(false).len(), 8);
         assert_eq!(names(true).len(), 9);
         assert!(names(true).contains(&"subpixel_sprites"));
+        // GPUI 0.3.0 draws paths as single-sampled `path_tiles` strips; the
+        // MSAA `path_rasterization` pass of gpui-pre-wgpu is gone, so the
+        // renderer's path sample count no longer reaches any pipeline.
         let specs = pipeline_specs(2, false);
-        let path = specs
-            .iter()
-            .find(|spec| spec.name == "path_rasterization")
-            .unwrap();
-        assert_eq!((path.sample_count, path.triangle_list), (2, true));
+        assert!(!names(true).contains(&"path_rasterization"));
+        let path = specs.iter().find(|spec| spec.name == "path_tiles").unwrap();
+        assert_eq!((path.sample_count, path.triangle_list), (1, false));
     }
 
     #[test]

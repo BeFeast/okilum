@@ -3,11 +3,17 @@ use gpui::{
     px, AnyElement, App, AppContext, Entity, EntityId, EntityInputHandler, Focusable, IntoElement,
     SharedString, Styled, Window,
 };
+use gpui_component::input::clipboard::{
+    ClipboardReadError, ClipboardReadRequest, ExactClipboardProvider,
+};
 use gpui_component::input::{Editor, EditorState, Textarea, TextareaState, WrappingIndent};
 use okilum_shell_editor::editor_ext::EditorSourceExt as _;
 use okilum_shell_editor::projection::{
-    ActiveSource, ProjectionProvider, SourceProjection, SourceSnapshot, SourceStamp,
+    ActiveSource, ProjectionProvider, SourceMutationReason, SourceProjection, SourceSnapshot,
+    SourceStamp,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +27,24 @@ pub(super) struct LinkSelection {
 #[derive(Clone)]
 pub(super) enum SourceInput {
     Legacy(Entity<TextareaState>),
-    Managed(Entity<EditorState>),
+    /// The stamp right after the last programmatic [`SourceInput::reset`].
+    Managed(Entity<EditorState>, Rc<Cell<Option<SourceStamp>>>),
+}
+/// Managed Source never pastes normalized text. GPUI Kit 1.0 turns exact paste
+/// on only with a provider, so a missing platform reader is a provider that
+/// reports Unsupported instead of falling back to the system clipboard.
+struct NoExactClipboard;
+impl ExactClipboardProvider for NoExactClipboard {
+    fn read_text(
+        &self,
+        _: ClipboardReadRequest,
+        _: &App,
+    ) -> gpui::Task<Result<Option<String>, ClipboardReadError>> {
+        gpui::Task::ready(Err(ClipboardReadError::Unsupported))
+    }
+    fn read_text_now(&self, _: &App) -> Option<Result<Option<String>, ClipboardReadError>> {
+        Some(Err(ClipboardReadError::Unsupported))
+    }
 }
 #[allow(dead_code)]
 struct SourceOnly;
@@ -42,8 +65,9 @@ impl SourceInput {
         }
         let clipboard = cx
             .try_global::<crate::platform::ManagedClipboard>()
-            .map(|provider| provider.0.clone());
-        Self::Managed(cx.new(|cx| {
+            .map(|provider| provider.0.clone())
+            .unwrap_or_else(|| Arc::new(NoExactClipboard));
+        let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .line_number(false)
                 .folding(false)
@@ -56,14 +80,15 @@ impl SourceInput {
                 .placeholder("Choose a note to view or edit");
             // Source starts with exact clipboard hooks; Live Preview projection
             // moved out of Kit EditorState to editor_host (#3957).
-            state.set_exact_clipboard_provider(clipboard, cx);
+            state.set_exact_clipboard_provider(Some(clipboard), cx);
             state.set_readonly(true, cx);
             state
-        }))
+        });
+        Self::Managed(state, Rc::default())
     }
     pub fn managed(&self) -> Option<&Entity<EditorState>> {
         match self {
-            Self::Managed(state) => Some(state),
+            Self::Managed(state, _) => Some(state),
             _ => None,
         }
     }
@@ -115,16 +140,28 @@ impl SourceInput {
     pub fn value(&self, cx: &App) -> SharedString {
         match self {
             Self::Legacy(state) => state.read(cx).value(),
-            Self::Managed(state) => state.read(cx).value(),
+            Self::Managed(state, _) => state.read(cx).value(),
         }
     }
     pub fn reset(&self, value: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
         let value = value.into();
         match self {
             Self::Legacy(state) => state.update(cx, |state, cx| state.set_value(value, window, cx)),
-            Self::Managed(state) => {
-                state.update(cx, |state, cx| state.set_value(value, window, cx))
-            }
+            // GPUI Kit 1.0 `set_value` emits no Change, and a Change still queued
+            // from an earlier edit is read only after this reset. Record the
+            // reset's stamp and report it, so the owner sees a Reset (#4007).
+            Self::Managed(state, reset) => state.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+                reset.set(Some(state.source_stamp()));
+                cx.emit(gpui_component::input::InputEvent::Change);
+            }),
+        }
+    }
+    /// Why the managed source is at `stamp`: a programmatic reset or an edit.
+    pub fn mutation_reason(&self, stamp: SourceStamp) -> SourceMutationReason {
+        match self {
+            Self::Managed(_, reset) if reset.get() == Some(stamp) => SourceMutationReason::Reset,
+            _ => SourceMutationReason::Edit,
         }
     }
     pub fn stamp(&self, cx: &App) -> Option<SourceStamp> {
@@ -133,19 +170,21 @@ impl SourceInput {
     pub fn entity_id(&self) -> EntityId {
         match self {
             Self::Legacy(state) => state.entity_id(),
-            Self::Managed(state) => state.entity_id(),
+            Self::Managed(state, _) => state.entity_id(),
         }
     }
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match self {
             Self::Legacy(state) => state.focus_handle(cx).focus(window, cx),
-            Self::Managed(state) => state.focus_handle(cx).focus(window, cx),
+            Self::Managed(state, _) => state.focus_handle(cx).focus(window, cx),
         }
     }
     pub fn set_readonly(&self, readonly: bool, cx: &mut App) {
         match self {
             Self::Legacy(state) => state.update(cx, |state, cx| state.set_readonly(readonly, cx)),
-            Self::Managed(state) => state.update(cx, |state, cx| state.set_readonly(readonly, cx)),
+            Self::Managed(state, _) => {
+                state.update(cx, |state, cx| state.set_readonly(readonly, cx))
+            }
         }
     }
     pub fn render(&self, readonly: bool) -> AnyElement {
@@ -154,7 +193,7 @@ impl SourceInput {
                 .readonly(readonly)
                 .h(px(300.))
                 .into_any_element(),
-            Self::Managed(state) => Editor::new(state)
+            Self::Managed(state, _) => Editor::new(state)
                 .readonly(readonly)
                 // A note has no language server (#1010).
                 .context_menu(move |menu, _, cx| crate::hooks::text_menu(menu, !readonly, cx))

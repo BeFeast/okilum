@@ -693,15 +693,16 @@ impl BrainView {
                     cx.notify();
                 })
             }
-            source_input::SourceInput::Managed(source) => cx.subscribe_in(
+            source_input::SourceInput::Managed(source, _) => cx.subscribe_in(
                 source,
                 window,
                 |this, input, event: &gpui_component::input::InputEvent, window, cx| {
                     if matches!(event, gpui_component::input::InputEvent::Change) {
                         use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+                        let stamp = input.read(cx).source_stamp();
                         let mutation = okilum_shell_editor::projection::SourceMutation {
-                            stamp: input.read(cx).source_stamp(),
-                            reason: okilum_shell_editor::projection::SourceMutationReason::Edit,
+                            stamp,
+                            reason: this.source.mutation_reason(stamp),
                         };
                         this.managed_source_changed(mutation, window, cx);
                     }

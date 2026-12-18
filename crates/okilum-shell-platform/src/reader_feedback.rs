@@ -1808,14 +1808,24 @@ impl Render for FeedbackView {
                     .flex_shrink_0()
                     // Only the description sends with Enter. Reporter and
                     // attachment-limit inputs retain their own key handling.
-                    .capture_action(cx.listener(|this, action: &gpui_component::input::Enter, _, cx| {
+                    .capture_action(cx.listener(|this, action: &gpui_component::input::Enter, window, cx| {
                         // A candidate-confirming Enter may arrive just after
                         // its marked range has cleared. Never send or alter it.
                         if this.text.read(cx).ime_settling(cx) {
                             cx.stop_propagation();
                             return;
                         }
-                        if action.secondary || action.shift {
+                        if action.secondary {
+                            // GPUI Kit 1.0 treats Cmd/Ctrl+Enter as a submit
+                            // and never inserts a newline; here it is the
+                            // documented new-line key (#2749, #4007).
+                            cx.stop_propagation();
+                            this.text.update(cx, |text, cx| {
+                                gpui::EntityInputHandler::replace_text_in_range(
+                                    text, None, "\n", window, cx,
+                                );
+                            });
+                        } else if action.shift {
                             cx.propagate();
                         } else {
                             cx.stop_propagation();
