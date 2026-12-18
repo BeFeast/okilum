@@ -11,7 +11,9 @@ doctest = false
 
 # Features okilum-shell turns on through its `gpui` dependency.
 [features]
-test-support = ["gpui/test-support"]
+# GPUI 0.3.0 no longer compiles its entity leak detector under
+# `test-support`; gpui-pre did. Test builds keep it (#1669, #3039).
+test-support = ["gpui/test-support", "gpui/leak-detection"]
 bench-support = ["gpui/bench-support"]
 profiler = ["gpui/profiler"]
 

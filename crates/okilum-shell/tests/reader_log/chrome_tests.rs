@@ -911,7 +911,9 @@ fn toolbar2808_document_copy_submenu_uses_live_selection_and_confirms_every_payl
         cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
     });
     toolbar2808_open_copy_menu(visual);
-    visual.simulate_keystrokes("down enter"); // disabled raw is skipped
+    // The submenu opens on its first enabled item (GPUI Kit 1.0): the
+    // disabled raw Copy is skipped, so Enter picks Copy file content.
+    visual.simulate_keystrokes("enter");
     visual.run_until_parked();
     visual.update(|window, cx| {
         assert_eq!(
