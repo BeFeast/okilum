@@ -165,6 +165,9 @@ pub struct LivePreviewHost {
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
+    /// The first visible row of the last frame, held in place by the next
+    /// frame of the same source revision (#4007).
+    view_anchor: Rc<Cell<Option<ViewAnchor>>>,
     geometry: Geometries,
     block_geometry: BlockGeometries,
     typewriter: Rc<RefCell<Typewriter>>,
@@ -226,6 +229,7 @@ impl LivePreviewHost {
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
             pending_top_line: Rc::new(Cell::new(None)),
+            view_anchor: Rc::new(Cell::new(None)),
             geometry: Geometries::default(),
             block_geometry: BlockGeometries::default(),
             typewriter: Rc::default(),
@@ -1503,6 +1507,26 @@ struct Typewriter {
     caret_dy: Option<(u64, usize, Pixels)>,
 }
 
+/// The first visible row of a frame: the source byte that starts it, where
+/// it was drawn (below the viewport top) and the scroll it was drawn at.
+/// The next frame of the same source revision, unscrolled since, draws that
+/// byte at the same place, so rows above the view that change height (a
+/// projection adopted after a raw frame, a rewrap) never move the view, as
+/// the native input's scroll anchor did (#4007).
+#[derive(Clone, Copy)]
+struct ViewAnchor {
+    stamp: SourceStamp,
+    source: usize,
+    top: Pixels,
+    scroll_y: Pixels,
+}
+
+/// This frame's row holding the anchor's byte, laid out before prepaint.
+struct AnchorRow {
+    anchor: ViewAnchor,
+    layout: Rc<Cell<Option<LayoutId>>>,
+}
+
 /// The caret's row in this frame, for typewriter centring before the rows
 /// are prepainted.
 #[derive(Clone)]
@@ -1593,6 +1617,8 @@ struct HostCanvas {
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
+    view_anchor: Rc<Cell<Option<ViewAnchor>>>,
+    anchor_row: Option<AnchorRow>,
     child: AnyElement,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     geometry: Geometries,
@@ -1682,6 +1708,62 @@ impl HostCanvas {
         }
     }
 
+    /// Hold the last frame's first visible row: scroll so its row starts
+    /// where it did, estimated from this frame's row layout. Returns the
+    /// extra offset for this frame's prepaint, or `None` when this frame
+    /// does not anchor (an edit, a scroll, a requested top line).
+    fn hold_anchor(&self, window: &mut Window) -> Option<(ViewAnchor, Pixels)> {
+        let row = self.anchor_row.as_ref()?;
+        if self.pending_top_line.get().is_some()
+            || (self.scroll.offset().y - row.anchor.scroll_y).abs() > px(0.5)
+        {
+            return None;
+        }
+        let top = window.layout_bounds(row.layout.get()?).top() - self.scroll.bounds().top();
+        Some((row.anchor, self.scroll_by(row.anchor.top - top)))
+    }
+
+    /// Where source byte `source` is drawn in this frame's prepaint, below
+    /// the viewport top.
+    fn drawn_top(&self, source: usize, cx: &App) -> Option<Pixels> {
+        let (key, index) = self.entity.read(cx).leaf_of(source)?;
+        let top = self
+            .geometry
+            .borrow()
+            .get(&key)?
+            .position_for_index(index)
+            .y;
+        Some(top - self.scroll.bounds().top())
+    }
+
+    /// The first visible text row after this frame's prepaint, drawn while
+    /// the scroll was `drawn_at`: the anchor the next frame holds.
+    fn first_visible(&self, drawn_at: Pixels, cx: &App) -> Option<ViewAnchor> {
+        let shift = self.scroll.offset().y - drawn_at;
+        let view_top = self.scroll.bounds().top();
+        let geom = self.geometry.borrow();
+        let (key, leaf) = geom
+            .iter()
+            .filter(|(key, leaf)| {
+                *key & PREFIX_LEAF == 0 && leaf.bounds().bottom() + shift > view_top
+            })
+            .min_by(|a, b| {
+                a.1.bounds()
+                    .top()
+                    .partial_cmp(&b.1.bounds().top())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(b.0))
+            })?;
+        let host = self.entity.read(cx);
+        let (_, map) = host.leaf_maps.iter().find(|(k, _)| k == key)?;
+        Some(ViewAnchor {
+            stamp: host.input.read(cx).source_stamp(),
+            source: *map.first()?,
+            top: leaf.position_for_index(0).y + shift - view_top,
+            scroll_y: self.scroll.offset().y,
+        })
+    }
+
     /// Scroll the content down by `delta` within the extent; the applied
     /// change, zero under half a pixel.
     fn scroll_by(&self, delta: Pixels) -> Pixels {
@@ -1742,10 +1824,18 @@ impl Element for HostCanvas {
         let follow = self.typewriter_follows();
         // Typewriter: move the view before the rows are prepainted, so the
         // frame that shows an edit or a caret move already has it centred.
-        let (extra, row_top) = match &follow {
+        let (mut extra, row_top) = match &follow {
             Some(row) => self.centre_caret_row(row, window),
             None => (px(0.), None),
         };
+        let held = if follow.is_none() {
+            self.hold_anchor(window)
+        } else {
+            None
+        };
+        if let Some((_, by)) = held {
+            extra = by;
+        }
         self.block_geometry.borrow_mut().clear();
         let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
             window.with_element_offset(point(px(0.), extra), |window| {
@@ -1753,8 +1843,18 @@ impl Element for HostCanvas {
             });
         });
         *self.geometry.borrow_mut() = collected;
+        let drawn_at = self.scroll.offset().y;
         if let (Some(row), Some(row_top)) = (&follow, row_top) {
             self.settle_typewriter(row, row_top + extra, window);
+        }
+        if let Some((anchor, _)) = held {
+            // Correct the estimate with the prepainted row: the byte may
+            // start a row of a longer leaf this frame.
+            if let Some(top) = self.drawn_top(anchor.source, cx) {
+                if self.scroll_by(anchor.top - top) != px(0.) {
+                    window.refresh();
+                }
+            }
         }
         if let Some(row) = &self.caret_row {
             self.typewriter.borrow_mut().last = Some(row.key);
@@ -1819,6 +1919,8 @@ impl Element for HostCanvas {
                 }
             }
         }
+        drop(geom);
+        self.view_anchor.set(self.first_visible(drawn_at, cx));
     }
 
     fn paint(
@@ -2261,6 +2363,15 @@ impl Render for LivePreviewHost {
         let caret_leaf = self.leaf_of(head);
         let caret_layout = Rc::new(Cell::new(None));
         let mut caret_row = None;
+        // The last frame's first visible row, held by a frame of the same
+        // source revision; typewriter places the view itself.
+        let anchor = self
+            .view_anchor
+            .get()
+            .filter(|anchor| !typewriter && anchor.stamp == stamp);
+        let anchor_leaf = anchor.and_then(|anchor| self.leaf_of(anchor.source));
+        let anchor_layout = Rc::new(Cell::new(None));
+        let mut anchor_row = None;
         let bottom_room = if typewriter {
             self.scroll.bounds().size.height / 2.
         } else {
@@ -2348,7 +2459,22 @@ impl Render for LivePreviewHost {
                                 block: None,
                             });
                         }
-                        _ => content = content.child(row),
+                        _ => match (anchor, anchor_leaf) {
+                            (Some(anchor), Some((key, _)))
+                                if anchor_row.is_none() && key & !PREFIX_LEAF == leaf.key =>
+                            {
+                                anchor_row = Some(AnchorRow {
+                                    anchor,
+                                    layout: anchor_layout.clone(),
+                                });
+                                content = content.child(RowProbe {
+                                    child: row.into_any_element(),
+                                    layout: Some(anchor_layout.clone()),
+                                    block: None,
+                                });
+                            }
+                            _ => content = content.child(row),
+                        },
                     }
                 }
                 DisplayItem::RenderedBlock {
@@ -2419,6 +2545,8 @@ impl Render for LivePreviewHost {
             scroll: self.scroll.clone(),
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
             pending_top_line: self.pending_top_line.clone(),
+            view_anchor: self.view_anchor.clone(),
+            anchor_row,
             child: content.into_any_element(),
             decorations,
             geometry: self.geometry.clone(),
