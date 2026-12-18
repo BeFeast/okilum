@@ -1,0 +1,55 @@
+diff --git a/crates/component/src/input/language_config.rs b/crates/component/src/input/language_config.rs
+index 02e897ff..5e011e02 100644
+--- a/crates/component/src/input/language_config.rs
++++ b/crates/component/src/input/language_config.rs
+@@ -6,8 +6,15 @@ use gpui_base::input::{AutoClosingPair, BracketPair, IndentationRules, SyntaxCon
+ use regex::Regex;
+ use std::sync::LazyLock;
+ 
++/// Languages with their own editing defaults; every other name uses the fallback.
++const DEFAULT_LANGUAGES: [&str; 3] = ["text", "json", "python"];
++
++/// Builds each default on first use: Python's indentation rules compile two
++/// regular expressions, which `init` would otherwise pay on every start-up
++/// before any editor exists.
++#[derive(Default)]
+ struct ComponentLanguages {
+-    defaults: std::collections::HashMap<&'static str, std::rc::Rc<LanguageConfig>>,
++    defaults: std::cell::RefCell<std::collections::HashMap<&'static str, std::rc::Rc<LanguageConfig>>>,
+     fallback: std::rc::Rc<LanguageConfig>,
+ }
+ 
+@@ -17,7 +24,14 @@ impl gpui_base::input::LanguageProvider for ComponentLanguages {
+     }
+ 
+     fn config(&self, name: &str) -> std::rc::Rc<LanguageConfig> {
+-        self.defaults.get(name).unwrap_or(&self.fallback).clone()
++        let Some(&language) = DEFAULT_LANGUAGES.iter().find(|language| **language == name) else {
++            return self.fallback.clone();
++        };
++        self.defaults
++            .borrow_mut()
++            .entry(language)
++            .or_insert_with(|| std::rc::Rc::new(default_language_config(language)))
++            .clone()
+     }
+ 
+     fn syntax_context_provider(
+@@ -29,16 +43,7 @@ impl gpui_base::input::LanguageProvider for ComponentLanguages {
+ }
+ 
+ pub(crate) fn init(cx: &mut gpui::App) {
+-    gpui_base::input::set_language_provider(
+-        std::rc::Rc::new(ComponentLanguages {
+-            defaults: ["text", "json", "python"]
+-                .into_iter()
+-                .map(|name| (name, std::rc::Rc::new(default_language_config(name))))
+-                .collect(),
+-            fallback: std::rc::Rc::new(LanguageConfig::default()),
+-        }),
+-        cx,
+-    );
++    gpui_base::input::set_language_provider(std::rc::Rc::new(ComponentLanguages::default()), cx);
+ }
+ 
+ /// Language editing defaults. Editor preferences are stored separately on EditorState.

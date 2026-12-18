@@ -1357,6 +1357,8 @@ pub fn run() {
         note_paste::install_menu(cx);
         let components_phase = diagnostics.phase("components_init");
         gpui_component::init(cx);
+        // Before the toolkit's deferred font probes run (#3797).
+        brand::name_fonts(cx);
         reader_toast::init(cx);
         okilum_shell_platform::shortcut_toast::install(reader_shortcuts::action_label, cx);
         okilum_shell_platform::hooks::install(

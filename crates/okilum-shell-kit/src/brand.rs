@@ -1105,6 +1105,16 @@ fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
 /// Light / dark tint strength, chosen by Oleg from Linux frames (#1050).
 const TITLE_TINT_STRENGTH: (f32, f32) = (0.12, 0.18);
 
+/// Names the brand families on the theme. Called right after
+/// `gpui_component::init` too, so the toolkit's deferred probes for its
+/// platform-default UI and monospace fonts see an explicit choice and skip
+/// their font lookups on the start-up path (#3797).
+pub fn name_fonts(cx: &mut App) {
+    let t = Theme::global_mut(cx);
+    t.font_family = SANS_FONT.into();
+    t.mono_font_family = MONO_FONT.into();
+}
+
 /// Reapply after `Theme::sync_system_appearance` or `Theme::change`, which resets
 /// component colors. Code syntax colours come from the theme (#3156), else
 /// the toolkit's palette for the mode.
@@ -1121,10 +1131,9 @@ pub fn apply_theme(cx: &mut App) {
         None => {}
     }
     let syntax = syntax_theme(theme_id(cx), dark);
+    name_fonts(cx);
     let t = Theme::global_mut(cx);
     t.highlight_theme = syntax;
-    t.font_family = SANS_FONT.into();
-    t.mono_font_family = MONO_FONT.into();
     t.font_size = px(CHROME_FONT_SIZE);
     t.mono_font_size = px(MONO_FONT_SIZE);
     t.radius = px(CONTROL_RADIUS);
