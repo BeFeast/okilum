@@ -2054,12 +2054,12 @@ impl Vault {
                 other => parts.push(other),
             }
         }
-        let mut relative = parts.join("/");
+        let relative = parts.join("/");
         if !Path::new(&relative)
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
         {
-            relative.push_str(".md");
+            return None;
         }
         if self.crosses_nested_boundary(Path::new(&relative), from) {
             return None;

@@ -591,7 +591,6 @@ fn markdown_links_inside_a_nested_vault_open_files_of_that_vault() {
             for (link, expected) in [
                 ("opus55.md", "opus55.md"),
                 ("./opus55.md", "opus55.md"),
-                ("opus55", "opus55.md"),
                 ("%D0%91.md", "Б.md"),
                 ("with%20space.md", "with space.md"),
                 ("sub/child.md", "sub/child.md"),
@@ -617,6 +616,12 @@ fn markdown_links_inside_a_nested_vault_open_files_of_that_vault() {
                     "{marker} {label}: Read click on {link}: {read:?} {state:?}"
                 );
             }
+            // Links without an extension stay unsupported, as everywhere.
+            assert_eq!(
+                document_links::resolve("opus55", false, &vault, from).status,
+                "unsupported",
+                "{marker} {label}"
+            );
             // Missing files and files outside this nested vault stay closed.
             for link in ["missing.md", "../outer.md", "/../outer.md", "outer.md"] {
                 let edit = document_links::resolve(link, false, &vault, from);
