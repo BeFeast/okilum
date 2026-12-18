@@ -160,6 +160,40 @@ pub fn parse_at(at: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(at).ok()
 }
 
+/// How far back the Grove Пульт's first screen looks (#3582, Oleg 18.12: «две
+/// трети экрана занимают сообщения недельной давности»). Older open items stay
+/// one click away behind a counted line; nothing is resolved or hidden for good.
+pub const FRESH_HOURS: i64 = 48;
+
+/// Whether `at` (RFC 3339) lies within [`FRESH_HOURS`] of `now`. A future or
+/// unparseable time counts as fresh, so a bad clock never hides an item.
+pub fn is_fresh(at: &str, now: DateTime<FixedOffset>) -> bool {
+    parse_at(at).is_none_or(|at| now.signed_duration_since(at).num_hours() < FRESH_HOURS)
+}
+
+/// The Russian short age of `at` for a one-line row: «5 мин», «3 ч», «6 дн».
+pub fn short_age(at: &str, now: DateTime<FixedOffset>) -> Option<String> {
+    let minutes = now.signed_duration_since(parse_at(at)?).num_minutes();
+    Some(match minutes {
+        ..=0 => "сейчас".to_owned(),
+        1..=59 => format!("{minutes} мин"),
+        60..=1439 => format!("{} ч", minutes / 60),
+        _ => format!("{} дн", minutes / 1440),
+    })
+}
+
+/// Rows of «Нужно от меня» that say the same thing: the overseer files one
+/// blocker again in another topic. The key is the project and the display
+/// title, case- and space-insensitive.
+pub fn duplicate_key(item: &Item) -> (String, String) {
+    let title = clean_display_title(&item.title)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    (item.project.clone(), title)
+}
+
 /// A topic row of «Waiting for you»: blocking topics first, then the oldest
 /// waiting item first.
 pub struct WaitingTopic<'a> {

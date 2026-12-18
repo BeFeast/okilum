@@ -20,7 +20,7 @@ generate:
   - path: state/dev/ceramics/ops/items/2026-12.jsonl
     kind: text
     text: |
-      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"2026-12-04T10:00:00Z","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"question","status":"open","blocking":true,"title":"Confirm delivery"}
+      {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RA","rev":1,"at":"{now-1h}","project":"ceramics","topic":{"id":"ceramics/kiln","title":"Kiln delivery"},"kind":"question","status":"open","blocking":true,"title":"Confirm delivery"}
       {"schema":"control-plane-items/v1","id":"01JEX4Q8T7MZ1W5C0QF4H2N9RB","rev":1,"at":"2026-12-04T09:00:00Z","project":"ceramics","topic":{"id":"ceramics/old","title":"Archived proposal"},"kind":"question","status":"resolved","blocking":false,"title":"Archived proposal"}
   - path: '@views/out/control-plane.json'
     kind: text
@@ -38,12 +38,16 @@ steps:
     restart: session
     text: Firing Worker
     text_absent: Archived proposal
+  # «Нужно от меня» sits above the stage goal since #3582 (first screen); the
+  # topic title is behind «Подробности», the item title is on the line.
   - id: root-index
-    text_order: [Maintain the shared archive, Kiln delivery]
+    text_order: [Confirm delivery, Maintain the shared archive]
   # «Нужно от меня» header counts «1 срочно · 1 к ответу», and «В работе» sits
   # beside it; English-only OCR reads the Cyrillic as Latin look-alikes.
+  # The «к ответу» word OCRs as oTBeTy or oTBeTY (both seen 18.12); the counts
+  # are pinned by unit tests, the step keeps the two cards' order.
   - id: waiting-counts
-    text_order: [MEHA, oTBeTy, PABOTE]
+    text_order: [MEHA, PABOTE]
   - id: refresh-rollup
     vault_replace:
       path: '@views/out/control-plane.json'

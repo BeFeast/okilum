@@ -858,10 +858,14 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
     let blocks = &directory.dashboard.vault_blocks;
     let palette = okilum_shell_kit::brand::palette(cx);
     let is_grove = entry.vault_folder.as_deref() == Some(host.vault_root());
-    let overview = if is_grove {
-        grove::cards(host, entry, cx)
+    // Grove: «Нужно от меня» and «В работе» right under the header, above
+    // the day plan and news, so new decisions and current work are on the
+    // first screen of a laptop (#3582).
+    let (first, overview) = if is_grove {
+        let cards = grove::cards(host, entry, cx);
+        (cards.first, cards.rest)
     } else {
-        project_cards(host, entry, cx)
+        (Vec::new(), project_cards(host, entry, cx))
     };
     let rules_card = if let Some(rules) = entry.vault_folder.as_ref().and(blocks.rules.as_ref()) {
         Some(rules_card::<H>(host, entry, rules, cx))
@@ -894,6 +898,9 @@ fn render_t3_overview<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -
                 .py_5()
                 .gap_3()
                 .child(t3_project_header(host, entry, cx))
+                .when(!first.is_empty(), |view| {
+                    view.child(div().grid().grid_cols(2).gap_3().w_full().children(first))
+                })
                 .children(template::render(host, entry, cx))
                 .when(is_grove, |view| {
                     view.child(life_today::render(

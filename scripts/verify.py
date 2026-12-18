@@ -904,11 +904,23 @@ class NetworkCanary:
         self.sock.close()
 
 
-def expand_now(text):
-    if '{now}' not in text:
+NOW_OFFSET = re.compile(r'\{now(?:-(\d+)([dhm]))?\}')
+
+
+def expand_now(text, now=None):
+    """`{now}`, and `{now-5d}` / `{now-3h}` / `{now-20m}` for fixtures whose
+    ages matter (the Пульт splits fresh work from old by age)."""
+    if '{now' not in text:
         return text
-    now = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-    return text.replace('{now}', now)
+    now = now or datetime.now(timezone.utc)
+    unit = {'d': 'days', 'h': 'hours', 'm': 'minutes'}
+
+    def stamp(match):
+        at = now
+        if match.group(1):
+            at = now - timedelta(**{unit[match.group(2)]: int(match.group(1))})
+        return at.isoformat(timespec='seconds').replace('+00:00', 'Z')
+    return NOW_OFFSET.sub(stamp, text)
 
 
 def replace_vault_text(vault, spec):

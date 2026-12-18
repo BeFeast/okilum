@@ -475,3 +475,51 @@ fn superseded_revision_never_appears_in_active_sections() {
     assert!(actionable_waiting_topics(&fold).is_empty());
     assert!(in_progress_topics(&fold).is_empty());
 }
+
+#[test]
+fn grove3582_first_screen_freshness_and_age() {
+    let now = parse_at("2026-12-18T15:41:00+02:00").unwrap();
+    // Oleg's 18.12 screen: a blocker from 5 December is not fresh, a decision
+    // from this morning is.
+    assert!(!is_fresh("2026-12-05T05:54:00Z", now));
+    assert!(is_fresh("2026-12-18T00:21:00Z", now));
+    assert!(is_fresh("2026-12-16T14:00:00Z", now));
+    assert!(!is_fresh("2026-12-16T13:00:00Z", now));
+    // A bad or future clock never hides an item.
+    assert!(is_fresh("not a time", now));
+    assert!(is_fresh("2026-12-19T00:00:00Z", now));
+    assert_eq!(
+        short_age("2026-12-18T13:36:00Z", now).as_deref(),
+        Some("5 мин")
+    );
+    assert_eq!(
+        short_age("2026-12-18T10:41:00Z", now).as_deref(),
+        Some("3 ч")
+    );
+    assert_eq!(
+        short_age("2026-12-05T05:54:00Z", now).as_deref(),
+        Some("13 дн")
+    );
+    assert_eq!(short_age("x", now), None);
+}
+
+#[test]
+fn grove3582_overseer_duplicates_share_a_key() {
+    let item = |title: &str, project: &str| -> Item {
+        serde_json::from_value(serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": "01M90DWJ0000000000000000D1", "rev": 1,
+            "at": "2026-12-05T05:54:00Z", "project": project,
+            "topic": {"id": format!("{project}/t")}, "kind": "question", "status": "open",
+            "blocking": true, "title": title,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        duplicate_key(&item("Сверить списание  в CAL", "finance")),
+        duplicate_key(&item("OVERSEER: сверить списание в cal", "finance"))
+    );
+    assert_ne!(
+        duplicate_key(&item("Сверить списание", "finance")),
+        duplicate_key(&item("Сверить списание", "health"))
+    );
+}
