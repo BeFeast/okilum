@@ -1459,7 +1459,7 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
     );
     installation::note_verified_running(&target.path, expected.build, target.dev, target.ino);
     atomic_receipt(&directory.join("started"), b"startup confirmed\n")?;
-    if let Ok(_install_lock) = installation::lock_install_if_managed(&target.path) {
+    if let Ok(install_lock) = installation::lock_install_if_managed(&target.path) {
         if let Ok(_lock) = update_lock(&target.path) {
             if target.unchanged().is_ok() {
                 let _ = installation::commit_build_for_identity(
@@ -1470,6 +1470,11 @@ pub fn confirm_startup(build: &str, source: &str) -> Result<bool> {
                 );
                 if let Some(parent) = target.path.parent() {
                     let _ = recovery::commit_and_clear_state(&directory, &target.path, parent);
+                }
+                // A receipt start skips enter_managed; refresh the launcher
+                // here or an older one keeps unsetting APPIMAGE (#3910 F5).
+                if install_lock.is_some() {
+                    let _ = installation::refresh_managed_launcher_locked(&target.path);
                 }
             }
         }

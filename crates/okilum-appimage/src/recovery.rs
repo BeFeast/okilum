@@ -3690,3 +3690,194 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         );
     }
 }
+
+#[cfg(test)]
+mod f5_launcher_refresh_tests {
+    //! #3910 F5: installs made by 8599–8607 keep an `okilum-launch` that
+    //! unsets `APPIMAGE`. Receipt starts and unpacked starts must refresh it.
+    use super::*;
+
+    fn executable(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runtime fixture that records the `APPIMAGE` it was started with.
+    fn appimage_probe(image: &Path, build: u64, receipt: &Path) -> PathBuf {
+        let tree = crate::unpacked::version_dir(image, build).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf 'APPIMAGE=%s\\n' \"${{APPIMAGE-<unset>}}\" >> '{}'\n",
+            receipt.display()
+        );
+        executable(&crate::unpacked::runtime_binary(&tree), script.as_bytes());
+        crate::unpacked::write_active_record(image, build).unwrap();
+        tree
+    }
+
+    /// The launcher as 8599–8607 wrote it: same header and flow, but the
+    /// unpacked runtime is started with `APPIMAGE` unset.
+    fn seed_pre_f1_launcher(image: &Path) -> PathBuf {
+        let launcher = launcher_path(image);
+        let fresh = launcher_script(image).unwrap();
+        let old = fresh.replace("export APPIMAGE=\"$target\"", ":");
+        assert_ne!(old, fresh, "fixture must remove the F1 export");
+        fs::write(&launcher, &old).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        validate_owned_launcher(&launcher).unwrap();
+        launcher
+    }
+
+    /// Start the `okilum` command the way a menu/terminal launch does and
+    /// return the `APPIMAGE` the unpacked runtime saw.
+    fn launch_appimage_seen(command: &Path, receipt: &Path) -> String {
+        fs::remove_file(receipt).ok();
+        let output = Command::new(command)
+            .env_remove("APPIMAGE")
+            .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+            .env_remove("OKILUM_APPIMAGE_UPDATE_RECEIPT")
+            .env_remove(ROLLED_BACK_ENV)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "launch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read_to_string(receipt).unwrap()
+    }
+
+    fn assert_current_launcher(launcher: &Path, image: &Path) {
+        let text = fs::read_to_string(launcher).unwrap();
+        assert_eq!(text, launcher_script(image).unwrap());
+        assert!(text.contains("export APPIMAGE=\"$target\""));
+        let meta = fs::symlink_metadata(launcher).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn receipt_confirmation_refreshes_pre_f1_unpacked_launcher() {
+        const MODE: &str = "OKILUM_F5_RECEIPT_CONFIRM_TEST";
+        const NAME: &str =
+            "recovery::f5_launcher_refresh_tests::receipt_confirmation_refreshes_pre_f1_unpacked_launcher";
+        if std::env::var_os(MODE).is_some() {
+            match crate::confirm_startup("5011", &"a".repeat(40)) {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(3),
+                Err(error) => {
+                    eprintln!("confirm_startup: {error:#}");
+                    std::process::exit(2)
+                }
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let receipt = home.path().join("appimage-seen.txt");
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"#!/bin/sh\nexit 42\n");
+        let image = crate::installation::install(home.path(), &download, 5010).unwrap();
+        appimage_probe(&image, 5011, &receipt);
+        let (_, command) = crate::installation::paths(home.path()).unwrap();
+        let launcher = seed_pre_f1_launcher(&image);
+        // Control: the seeded launcher really hides APPIMAGE.
+        assert_eq!(
+            launch_appimage_seen(&command, &receipt),
+            "APPIMAGE=<unset>\n"
+        );
+
+        // Receipt start of the delivered build (beta-deliver / APPLY probe).
+        let stage = crate::stage_directory(&image).unwrap().keep();
+        let release = serde_json::json!({
+            "schema": 1, "platform": "linux-appimage", "channel": "beta",
+            "build": 5011, "version": "0.1.5011", "source": "a".repeat(40),
+            "filename": crate::IMAGE, "sha256": crate::sha(&image).unwrap(),
+            "size": 100, "key": format!("okilum/linux/builds/5011/{}", crate::IMAGE),
+            "fingerprint": crate::FINGERPRINT, "provenance_sha256": "c".repeat(64),
+        });
+        fs::write(
+            stage.join("expected.json"),
+            serde_json::to_vec(&release).unwrap(),
+        )
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(MODE, "confirm")
+            .env("APPIMAGE", &image)
+            .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "confirm failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stage.join("started").is_file(), "receipt confirmed");
+
+        assert_current_launcher(&launcher, &image);
+        assert_eq!(
+            launch_appimage_seen(&command, &receipt),
+            format!("APPIMAGE={}\n", image.display())
+        );
+    }
+
+    #[test]
+    fn unpacked_startup_refreshes_pre_f1_launcher_once() {
+        let home = tempfile::tempdir().unwrap();
+        let receipt = home.path().join("appimage-seen.txt");
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"#!/bin/sh\nexit 42\n");
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let tree = appimage_probe(&image, 7547, &receipt);
+        let exe = crate::unpacked::runtime_binary(&tree);
+        let (_, command) = crate::installation::paths(home.path()).unwrap();
+        let launcher = seed_pre_f1_launcher(&image);
+        let stale = fs::read(&launcher).unwrap();
+        assert_eq!(
+            launch_appimage_seen(&command, &receipt),
+            "APPIMAGE=<unset>\n"
+        );
+
+        // Only the runtime of that tree may refresh it.
+        use crate::installation::refresh_launcher_for_unpacked_runtime as refresh;
+        let not_build = image.parent().unwrap().join("unpacked/next");
+        let rejected = [
+            (tree.clone(), home.path().join("bin/okilum")),
+            (
+                not_build.clone(),
+                crate::unpacked::runtime_binary(&not_build),
+            ),
+            (
+                PathBuf::from("unpacked/7547"),
+                PathBuf::from("unpacked/7547/usr/bin/okilum"),
+            ),
+        ];
+        for (appdir, exe) in &rejected {
+            assert!(!refresh(appdir, exe).unwrap(), "{}", appdir.display());
+        }
+        assert_eq!(fs::read(&launcher).unwrap(), stale);
+
+        assert!(refresh(&tree, &exe).unwrap(), "stale launcher rewritten");
+        assert_current_launcher(&launcher, &image);
+        assert!(!refresh(&tree, &exe).unwrap(), "second start is a no-op");
+        assert_eq!(
+            launch_appimage_seen(&command, &receipt),
+            format!("APPIMAGE={}\n", image.display()),
+            "one launch, APPIMAGE = managed image"
+        );
+
+        // A foreign wrapper at the launcher path is never replaced.
+        fs::write(&launcher, b"#!/bin/sh\necho mine\n").unwrap();
+        assert!(!refresh(&tree, &exe).unwrap());
+        assert_eq!(fs::read(&launcher).unwrap(), b"#!/bin/sh\necho mine\n");
+
+        // An unowned image next to the tree is not a managed install.
+        seed_pre_f1_launcher(&image);
+        fs::remove_file(image.with_file_name(".appimage-owner")).unwrap();
+        assert!(!refresh(&tree, &exe).unwrap());
+        assert!(!fs::read_to_string(&launcher)
+            .unwrap()
+            .contains("export APPIMAGE=\"$target\""));
+    }
+}

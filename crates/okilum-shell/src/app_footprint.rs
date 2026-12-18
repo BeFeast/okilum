@@ -66,6 +66,20 @@ pub(crate) fn enter_managed_appimage() {
     if crate::appimage_acceptance::active() {
         return;
     }
+    // An unpacked build started by a pre-#3910-F1 `okilum-launch` has APPDIR
+    // but no APPIMAGE. Refresh that launcher so the next launch exports
+    // APPIMAGE; this process continues unchanged (#3910 F5).
+    if std::env::var_os("APPIMAGE").is_none() {
+        if let (Some(appdir), Ok(exe)) = (std::env::var_os("APPDIR"), std::env::current_exe()) {
+            if let Err(error) = okilum_appimage::installation::refresh_launcher_for_unpacked_runtime(
+                Path::new(&appdir),
+                &exe,
+            ) {
+                diagnostic_error!("AppImage launcher refresh: {error:#}");
+            }
+        }
+        return;
+    }
     if std::env::var_os("OKILUM_APPIMAGE_UPDATE_RECEIPT").is_some() {
         return;
     }
