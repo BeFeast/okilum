@@ -699,20 +699,33 @@ impl LivePreviewHost {
 
     fn source_at(&self, at: Point<Pixels>) -> Option<usize> {
         let geometry = self.geometry.borrow();
+        // A hanging prefix leaf and its text leaf share the first row's y
+        // range, so the horizontal distance breaks the tie; without it the
+        // HashMap order decided which leaf took a click (#4007). An exact
+        // tie (a point between the prefix column and the text) goes to the
+        // text leaf, then to the lower key, never to iteration order.
+        let gap = |at: Pixels, lo: Pixels, hi: Pixels| {
+            if at < lo {
+                lo - at
+            } else if at > hi {
+                at - hi
+            } else {
+                px(0.)
+            }
+        };
+        let dist = |g: &LeafGeometry| {
+            let bounds = g.bounds();
+            (
+                gap(at.y, bounds.top(), bounds.bottom()),
+                gap(at.x, bounds.left(), bounds.right()),
+            )
+        };
         let (key, leaf) = geometry.iter().min_by(|a, b| {
-            let dist = |g: &LeafGeometry| {
-                let bounds = g.bounds();
-                if at.y < bounds.top() {
-                    bounds.top() - at.y
-                } else if at.y > bounds.bottom() {
-                    at.y - bounds.bottom()
-                } else {
-                    px(0.)
-                }
-            };
             dist(a.1)
                 .partial_cmp(&dist(b.1))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (a.0 & PREFIX_LEAF).cmp(&(b.0 & PREFIX_LEAF)))
+                .then_with(|| a.0.cmp(b.0))
         })?;
         let index = leaf.index_for_position(at);
         let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
