@@ -6,9 +6,10 @@
 //! find, spelling, recovery, and Edit↔Source mode switches stay exact.
 use crate::editor_ext::EditorSourceExt as _;
 use crate::projection::{
-    line_hang, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias, MarkerClick,
-    MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations, ProjectionProvider,
-    SourceByte, SourceClick, SourceProjection, SourceSnapshot, SourceStamp, WrapAffinity,
+    line_hang, line_indent, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias,
+    MarkerClick, MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations,
+    ProjectionProvider, SourceByte, SourceClick, SourceProjection, SourceSnapshot, SourceStamp,
+    WrapAffinity,
 };
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
@@ -47,6 +48,13 @@ type Geometries = Rc<RefCell<HashMap<u64, LeafGeometry>>>;
 type BlockGeometries = Rc<RefCell<Vec<(Range<usize>, Bounds<Pixels>)>>>;
 type TaskHitboxes = Rc<RefCell<Vec<(Bounds<Pixels>, Range<SourceByte>, MarkerKind)>>>;
 type ContextMenuHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
+/// Draws the open hover popover of the shared input (#4007): the host owns
+/// the pointer in Live Preview, the application owns the popover's look.
+pub type HoverRenderer = Rc<dyn Fn(&input::HoverPopoverState, &mut Window, &mut App) -> AnyElement>;
+
+/// The pointer rests this long on a word before its hover is requested, as
+/// the native input waits.
+const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 const LINE_HEIGHT_RATIO: f32 = 1.5;
 const VERTICAL_PADDING: Pixels = px(8.);
@@ -58,6 +66,8 @@ struct OverlayMarker {
     source_range: Range<SourceByte>,
     kind: MarkerKind,
     is_first_quote_line: bool,
+    /// The key of the leaf with the line's text: its wrapped rows get bars.
+    body_key: u64,
 }
 
 #[derive(Clone)]
@@ -71,6 +81,9 @@ struct ProjectedLeaf {
     block: BlockNode,
     /// `map.len() == leaf_text_len + 1`: source byte for each leaf byte offset.
     map: Vec<usize>,
+    /// The same with concealed source on the right: a glyph that follows
+    /// hidden markup maps to its own source byte, not to the markup (#4007).
+    place: Vec<usize>,
     markers: Vec<(Range<usize>, Hsla)>,
     scale: f32,
     hang_bytes: usize,
@@ -80,7 +93,45 @@ struct ProjectedLeaf {
     link_ranges: Vec<Range<usize>>,
     spelling_ranges: Vec<Range<usize>>,
     heading_rule: bool,
+    /// The hanging prefix of this line (list marker, quote bars), laid out
+    /// in its own column left of this leaf's text.
+    prefix: Option<Box<ProjectedLeaf>>,
+    /// A prefix leaf's text, measured for its column width.
+    column_text: Option<String>,
 }
+
+/// The unwrapped width of a hanging prefix in the host's font, with a pixel
+/// to spare so the prefix never wraps inside its own column.
+fn column_width(
+    text: &str,
+    family: Option<&SharedString>,
+    font_size: Pixels,
+    window: &mut Window,
+) -> Pixels {
+    let mut font = window.text_style().font();
+    if let Some(family) = family {
+        font.family = family.clone();
+    }
+    let run = gpui::TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .layout_line(text, font_size, &[run], None)
+        .width
+        + px(1.)
+}
+
+/// Width of a quote bar, as the native editor painted it.
+const QUOTE_BAR_WIDTH: Pixels = px(2.);
+
+/// Key bit of a line's hanging prefix leaf; the text leaf keeps the line key.
+const PREFIX_LEAF: u64 = 1 << 62;
 
 enum DisplayItem {
     Leaf(Box<ProjectedLeaf>),
@@ -102,6 +153,10 @@ pub struct LivePreviewHost {
     /// as the native input does: handlers of the same press (focus on mouse
     /// down) can no longer take focus back from the menu (#4007).
     pending_context_menu: Option<Point<Pixels>>,
+    hover_renderer: Option<HoverRenderer>,
+    /// The source offset whose hover is being requested, and the request.
+    hover_request: Option<usize>,
+    _hover_task: gpui::Task<()>,
     presentation_epoch: u64,
     /// The last rendered source revision. A repaint of the same revision
     /// reuses it, so its flattened text is not copied from the rope again.
@@ -115,6 +170,8 @@ pub struct LivePreviewHost {
     typewriter: Rc<RefCell<Typewriter>>,
     task_hitboxes: TaskHitboxes,
     leaf_maps: Vec<(u64, Vec<usize>)>,
+    /// Right-biased leaf maps, by leaf key, for placing a source byte.
+    leaf_places: Vec<(u64, Vec<usize>)>,
     /// Held projection state across a pointer down → drag → up gesture (#3939).
     pointer_hold: Option<ActiveSource>,
     dragging: bool,
@@ -157,6 +214,9 @@ impl LivePreviewHost {
             block_press: BlockPressSlot::default(),
             context_menu: None,
             pending_context_menu: None,
+            hover_renderer: None,
+            hover_request: None,
+            _hover_task: gpui::Task::ready(()),
             presentation_epoch: 0,
             snapshot: None,
             // One focus target for both editors of the note: only the painted
@@ -171,6 +231,7 @@ impl LivePreviewHost {
             typewriter: Rc::default(),
             task_hitboxes: TaskHitboxes::default(),
             leaf_maps: Vec::new(),
+            leaf_places: Vec::new(),
             pointer_hold: None,
             dragging: false,
             caret_affinity: CaretAffinity::Downstream,
@@ -234,6 +295,98 @@ impl LivePreviewHost {
 
     pub fn set_context_menu(&mut self, handler: Option<ContextMenuHandler>) {
         self.context_menu = handler;
+    }
+
+    /// Live Preview hover (#2953, #4007): while the shared input has a
+    /// hover provider, resting the pointer on a word asks it, as the native
+    /// input does, and `renderer` draws the answer under the word.
+    pub fn set_hover_renderer(&mut self, renderer: Option<HoverRenderer>) {
+        self.hover_renderer = renderer;
+    }
+
+    /// The source byte under `at` when it is on painted text: unlike
+    /// [`Self::source_at`], a point beside every leaf is no text.
+    fn text_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let geometry = self.geometry.borrow();
+        let (key, leaf) = geometry
+            .iter()
+            .find(|(_, leaf)| leaf.bounds().contains(&at))?;
+        let index = leaf.index_for_position(at);
+        let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
+        map.get(index).or_else(|| map.last()).copied()
+    }
+
+    fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        self.hover_request = None;
+        self._hover_task = gpui::Task::ready(());
+        self.input.update(cx, |state, cx| {
+            if state.hover_popover().is_some() {
+                state.clear_hover_state(cx);
+            }
+        });
+    }
+
+    /// Ask the input's hover provider about the word under the pointer,
+    /// after the native delay, and present its answer on the input, so the
+    /// open popover, its dismissal on edit and the Source hover share one
+    /// state. An answer for a source revision that is gone is dropped.
+    fn hover_at(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button.is_some() || self.dragging {
+            return;
+        }
+        let state = self.input.read(cx);
+        let Some(provider) = state.lsp().hover_provider.clone() else {
+            return;
+        };
+        let Some(offset) = self.text_at(event.position) else {
+            self.clear_hover(cx);
+            return;
+        };
+        if state
+            .hover_popover()
+            .is_some_and(|open| open.symbol_range.contains(&offset))
+            || self.hover_request == Some(offset)
+        {
+            return;
+        }
+        let text = state.text().clone();
+        let stamp = state.source_stamp();
+        let symbol_range = text.word_range(offset).unwrap_or(offset..offset);
+        let delay = state.hover_popover().is_none();
+        let input = self.input.clone();
+        self.hover_request = Some(offset);
+        self._hover_task = cx.spawn_in(window, async move |this, cx| {
+            if delay {
+                cx.background_executor().timer(HOVER_DELAY).await;
+            }
+            let Ok(task) = this.update_in(cx, |_, window, cx| {
+                provider.hover(&text, offset, window, cx)
+            }) else {
+                return;
+            };
+            let result = task.await.ok().flatten();
+            _ = this.update(cx, |this, cx| {
+                this.hover_request = None;
+                input.update(cx, |state, cx| {
+                    if state.source_stamp() != stamp {
+                        return;
+                    }
+                    match result {
+                        Some(hover) => {
+                            let range = hover
+                                .range
+                                .map(|range| {
+                                    state.text().position_to_offset(&range.start)
+                                        ..state.text().position_to_offset(&range.end)
+                                })
+                                .unwrap_or(symbol_range);
+                            state.present_hover(range, hover, cx);
+                        }
+                        None => state.clear_hover_state(cx),
+                    }
+                });
+            });
+        });
     }
 
     pub fn set_spelling_underlines(
@@ -566,14 +719,19 @@ impl LivePreviewHost {
         map.get(index).or_else(|| map.last()).copied()
     }
 
+    /// The leaf and leaf index where source byte `source` is painted. Bytes
+    /// of concealed markup share the position of the glyph after them, so
+    /// both ends of a hidden `**` meet at one point (#4007).
     fn leaf_of(&self, source: usize) -> Option<(u64, usize)> {
-        for (key, map) in &self.leaf_maps {
+        for ((key, map), (_, place)) in self.leaf_maps.iter().zip(&self.leaf_places) {
             if let (Some(&first), Some(&last)) = (map.first(), map.last()) {
-                if first <= source && source <= last {
-                    let pos = map
+                // The byte where a hanging prefix ends starts the line's text.
+                let prefix_end = key & PREFIX_LEAF != 0 && source == last;
+                if first <= source && source <= last && !prefix_end {
+                    let pos = place
                         .iter()
                         .position(|&s| s >= source)
-                        .unwrap_or(map.len().saturating_sub(1));
+                        .unwrap_or(place.len().saturating_sub(1));
                     return Some((*key, pos));
                 }
             }
@@ -687,9 +845,13 @@ impl LivePreviewHost {
                 return map.get(index).or_else(|| map.last()).copied();
             }
             // Otherwise step to the adjacent projected leaf so tall headings never skip blank lines.
-            let pos = self.leaf_maps.iter().position(|(k, _)| *k == key)?;
+            // Step between lines by their text leaves, never into a hanging
+            // prefix column of the same or the next line.
+            let key = key & !PREFIX_LEAF;
+            let lines = self.leaf_maps.iter().filter(|(k, _)| k & PREFIX_LEAF == 0);
+            let pos = lines.clone().position(|(k, _)| *k == key)?;
             let next_pos = if down { pos + 1 } else { pos.checked_sub(1)? };
-            let (next_key, next_map) = self.leaf_maps.get(next_pos)?;
+            let (next_key, next_map) = lines.clone().nth(next_pos)?;
             if let Some(next_leaf) = geom.get(next_key) {
                 let nb = next_leaf.bounds();
                 let target_y = if down {
@@ -943,143 +1105,201 @@ fn build_display_items(
                 }
             }
 
-            let mut map = Vec::with_capacity(line.len() + 1);
-            for b in 0..=line.len() {
-                let src = proj
-                    .to_source(ProjectedByte(line_start + b), ConcealBias::Left)
-                    .map(|s| s.0)
-                    .unwrap_or_else(|| (line_start + b).min(source_text.len()));
-                map.push(src);
-            }
+            // A line whose wrapped rows hang under its text (a list item, a
+            // quote) lays its prefix out in its own column, so every wrapped
+            // row of the text starts at the same x (#1641, #4007).
+            let full_line = line;
+            let full_start = line_start;
+            let prefix = line_indent(proj.line_indents(), ix);
+            let parts: Vec<(usize, usize)> =
+                if prefix > 0 && prefix < line.len() && line.is_char_boundary(prefix) {
+                    vec![(0, prefix), (prefix, line.len())]
+                } else {
+                    vec![(0, line.len())]
+                };
+            let row_key = ix as u64 + 1;
+            let mut last_part_quote = false;
+            let mut prefix_leaf: Option<Box<ProjectedLeaf>> = None;
+            for (lo, hi) in parts {
+                let line = &full_line[lo..hi];
+                let line_start = full_start + lo;
+                let line_end = line_start + line.len();
+                let key = if hi < full_line.len() {
+                    row_key | PREFIX_LEAF
+                } else {
+                    row_key
+                };
 
-            let mut paragraph = Paragraph::default();
-            let mut markers = Vec::new();
-            let mut pos = 0usize;
-            for style in styles {
-                let s_start = style.range.start.0.max(line_start);
-                let s_end = style.range.end.0.min(line_end);
-                if s_start >= s_end {
-                    continue;
-                }
-                let rel_start = s_start - line_start;
-                let rel_end = s_end - line_start;
-                if rel_start > pos {
-                    paragraph.push(InlineNode::new(line[pos..rel_start].to_owned()));
-                }
-                if rel_end > rel_start {
-                    let run = line[rel_start..rel_end].to_owned();
-                    let run_len = run.len();
-                    let mut mark = TextMark::default();
-                    if style.bold {
-                        mark = mark.bold();
-                    }
-                    if style.italic {
-                        mark = mark.italic();
-                    }
-                    if style.strikethrough {
-                        mark = mark.strikethrough();
-                    }
-                    if style.font_family.is_some() {
-                        mark = mark.code();
-                    }
-                    if let Some(color) = style.color {
-                        markers.push((rel_start..rel_end, opaque_over(background_color, color)));
-                    }
-                    paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
-                    pos = rel_end;
-                }
-            }
-            if pos < line.len() {
-                paragraph.push(InlineNode::new(line[pos..].to_owned()));
-            }
-            if line.is_empty() {
-                paragraph.push(InlineNode::new(String::new()));
-            }
+                // A projected byte inside a multi-byte glyph has no source byte: it
+                // takes the source of the byte before it, never its own projected
+                // offset, which would stretch this leaf over unrelated source.
+                let source_map = |bias| {
+                    let mut last = None;
+                    (0..=line.len())
+                        .map(|b| {
+                            let source = proj
+                                .to_source(ProjectedByte(line_start + b), bias)
+                                .map(|s| s.0)
+                                .or(last)
+                                .unwrap_or_else(|| {
+                                    proj.to_source(ProjectedByte(line_start), ConcealBias::Left)
+                                        .map_or(0, |s| s.0)
+                                });
+                            last = Some(source);
+                            source
+                        })
+                        .collect::<Vec<usize>>()
+                };
+                let map = source_map(ConcealBias::Left);
+                let place = source_map(ConcealBias::Right);
 
-            // Apply FormattingMark colors after style colors so syntax marks win.
-            for (range, color) in &formatting_marks {
-                if let Some(rel) = clip_to_line(range, line_start, line_end) {
-                    markers.push((rel, opaque_over(background_color, *color)));
+                let mut paragraph = Paragraph::default();
+                let mut markers = Vec::new();
+                let mut pos = 0usize;
+                for style in styles {
+                    let s_start = style.range.start.0.max(line_start);
+                    let s_end = style.range.end.0.min(line_end);
+                    if s_start >= s_end {
+                        continue;
+                    }
+                    let rel_start = s_start - line_start;
+                    let rel_end = s_end - line_start;
+                    if rel_start > pos {
+                        paragraph.push(InlineNode::new(line[pos..rel_start].to_owned()));
+                    }
+                    if rel_end > rel_start {
+                        let run = line[rel_start..rel_end].to_owned();
+                        let run_len = run.len();
+                        let mut mark = TextMark::default();
+                        if style.bold {
+                            mark = mark.bold();
+                        }
+                        if style.italic {
+                            mark = mark.italic();
+                        }
+                        if style.strikethrough {
+                            mark = mark.strikethrough();
+                        }
+                        if style.font_family.is_some() {
+                            mark = mark.code();
+                        }
+                        if let Some(color) = style.color {
+                            markers
+                                .push((rel_start..rel_end, opaque_over(background_color, color)));
+                        }
+                        paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
+                        pos = rel_end;
+                    }
                 }
-            }
+                if pos < line.len() {
+                    paragraph.push(InlineNode::new(line[pos..].to_owned()));
+                }
+                if line.is_empty() {
+                    paragraph.push(InlineNode::new(String::new()));
+                }
 
-            let key = ix as u64 + 1;
-            let mut line_overlays = Vec::new();
-            let mut has_quote = false;
-            for (range, src_range, kind) in &overlay_defs {
-                if let Some(rel) = clip_to_line(range, line_start, line_end) {
-                    let is_quote = matches!(kind, MarkerKind::Quote { .. });
-                    if is_quote {
-                        has_quote = true;
+                // Apply FormattingMark colors after style colors so syntax marks win.
+                for (range, color) in &formatting_marks {
+                    if let Some(rel) = clip_to_line(range, line_start, line_end) {
+                        markers.push((rel, opaque_over(background_color, *color)));
                     }
-                    // Hide raw marker glyphs behind painted widget/ornament using opaque background.
-                    markers.push((rel.clone(), background_color));
-                    line_overlays.push(OverlayMarker {
-                        leaf_key: key,
-                        leaf_range: rel,
-                        source_range: src_range.clone(),
-                        kind: kind.clone(),
-                        is_first_quote_line: is_quote && !prev_was_quote,
-                    });
                 }
-            }
-            prev_was_quote = has_quote;
 
-            let mut tag_ranges = Vec::new();
-            let mut link_ranges = Vec::new();
-            let mut heading_rule = false;
-            if let Some(deco) = decorations {
-                for r in &deco.tags {
-                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
-                        tag_ranges.push(rel);
+                let mut line_overlays = Vec::new();
+                let mut has_quote = false;
+                for (range, src_range, kind) in &overlay_defs {
+                    if let Some(rel) = clip_to_line(range, line_start, line_end) {
+                        let is_quote = matches!(kind, MarkerKind::Quote { .. });
+                        if is_quote {
+                            has_quote = true;
+                        }
+                        // Hide raw marker glyphs behind painted widget/ornament using opaque background.
+                        markers.push((rel.clone(), background_color));
+                        line_overlays.push(OverlayMarker {
+                            leaf_key: key,
+                            leaf_range: rel,
+                            source_range: src_range.clone(),
+                            kind: kind.clone(),
+                            is_first_quote_line: is_quote && !prev_was_quote,
+                            body_key: row_key,
+                        });
                     }
                 }
-                for r in &deco.links {
-                    if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end) {
-                        link_ranges.push(rel);
-                    }
-                }
-                if let Some(task_box) = deco.slots.task_box {
-                    for r in &deco.checked_tasks {
+                last_part_quote |= has_quote;
+
+                let mut tag_ranges = Vec::new();
+                let mut link_ranges = Vec::new();
+                let mut heading_rule = false;
+                if let Some(deco) = decorations {
+                    for r in &deco.tags {
                         if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
                         {
-                            markers.push((rel, task_box.checked_text));
+                            tag_ranges.push(rel);
                         }
                     }
+                    for r in &deco.links {
+                        if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
+                        {
+                            link_ranges.push(rel);
+                        }
+                    }
+                    if let Some(task_box) = deco.slots.task_box {
+                        for r in &deco.checked_tasks {
+                            if let Some(rel) =
+                                clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
+                            {
+                                markers.push((rel, task_box.checked_text));
+                            }
+                        }
+                    }
+                    heading_rule =
+                        hi == full_line.len() && deco.heading_rule_lines.binary_search(&ix).is_ok();
                 }
-                heading_rule = deco.heading_rule_lines.binary_search(&ix).is_ok();
-            }
 
-            let mut line_spelling = Vec::new();
-            for r in &projected_spelling {
-                if let Some(rel) = clip_to_line(r, line_start, line_end) {
-                    line_spelling.push(rel);
+                let mut line_spelling = Vec::new();
+                for r in &projected_spelling {
+                    if let Some(rel) = clip_to_line(r, line_start, line_end) {
+                        line_spelling.push(rel);
+                    }
+                }
+
+                let scale = line_scale(scales, ix);
+                let hang_bytes = if lo == 0 {
+                    line_hang(scales, ix).min(line.len())
+                } else {
+                    0
+                };
+                let hang_prefix = if hang_bytes > 0 && line.is_char_boundary(hang_bytes) {
+                    line[..hang_bytes].to_owned()
+                } else {
+                    String::new()
+                };
+
+                let leaf = Box::new(ProjectedLeaf {
+                    key,
+                    block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
+                    map,
+                    place,
+                    markers,
+                    scale,
+                    hang_bytes,
+                    hang_prefix,
+                    overlay_markers: line_overlays,
+                    tag_ranges,
+                    link_ranges,
+                    spelling_ranges: line_spelling,
+                    heading_rule,
+                    prefix: prefix_leaf.take(),
+                    column_text: (key & PREFIX_LEAF != 0).then(|| line.to_owned()),
+                });
+                if key & PREFIX_LEAF != 0 {
+                    prefix_leaf = Some(leaf);
+                } else {
+                    items.push(DisplayItem::Leaf(leaf));
                 }
             }
-
-            let scale = line_scale(scales, ix);
-            let hang_bytes = line_hang(scales, ix).min(line.len());
-            let hang_prefix = if hang_bytes > 0 && line.is_char_boundary(hang_bytes) {
-                line[..hang_bytes].to_owned()
-            } else {
-                String::new()
-            };
-
-            items.push(DisplayItem::Leaf(Box::new(ProjectedLeaf {
-                key,
-                block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
-                map,
-                markers,
-                scale,
-                hang_bytes,
-                hang_prefix,
-                overlay_markers: line_overlays,
-                tag_ranges,
-                link_ranges,
-                spelling_ranges: line_spelling,
-                heading_rule,
-            })));
-            line_start = line_end + 1;
+            prev_was_quote = last_part_quote;
+            line_start = full_start + full_line.len() + 1;
         }
         return items;
     }
@@ -1103,6 +1323,7 @@ fn build_display_items(
         items.push(DisplayItem::Leaf(Box::new(ProjectedLeaf {
             key,
             block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
+            place: map.clone(),
             map,
             markers: Vec::new(),
             scale: 1.,
@@ -1113,6 +1334,8 @@ fn build_display_items(
             link_ranges: Vec::new(),
             spelling_ranges: line_spelling,
             heading_rule: false,
+            prefix: None,
+            column_text: None,
         })));
         line_start = line_end + 1;
     }
@@ -1800,13 +2023,25 @@ impl Element for HostCanvas {
                         let bar_color = quote_deco
                             .and_then(|q| q.border)
                             .unwrap_or(self.marker_color);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(span_bounds.left(), span_bounds.top()),
-                                size(px(3.), lh),
-                            ),
-                            bar_color,
-                        ));
+                        // One bar per row the quoted text takes, so a wrapped
+                        // quote keeps its bars on every row (#1641, #4007).
+                        let (top, rows, row_h) = match geom.get(&overlay.body_key) {
+                            Some(body) => {
+                                let row_h = body.line_height().max(px(1.));
+                                let rows = (body.bounds().size.height / row_h).round().max(1.);
+                                (body.bounds().top(), rows as usize, row_h)
+                            }
+                            None => (span_bounds.top(), 1, lh),
+                        };
+                        for row in 0..rows {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(span_bounds.left(), top + row_h * row as f32),
+                                    size(QUOTE_BAR_WIDTH, row_h),
+                                ),
+                                bar_color,
+                            ));
+                        }
                         if overlay.is_first_quote_line && depth == 1 {
                             if let Some(lead_mark) = quote_deco.and_then(|q| q.lead_mark) {
                                 let mark_bounds = Bounds::new(
@@ -1942,9 +2177,17 @@ impl Render for LivePreviewHost {
         let mut spelling_paints = Vec::new();
         let mut heading_rule_keys = Vec::new();
         self.leaf_maps.clear();
+        self.leaf_places.clear();
 
-        for item in &items {
-            if let DisplayItem::Leaf(leaf) = item {
+        let leaves = items.iter().flat_map(|item| match item {
+            DisplayItem::Leaf(leaf) => {
+                let leaf = &**leaf;
+                leaf.prefix.as_deref().into_iter().chain(Some(leaf))
+            }
+            DisplayItem::RenderedBlock { .. } => None.into_iter().chain(None),
+        });
+        for leaf in leaves {
+            {
                 if !leaf.markers.is_empty() {
                     base_rcx = base_rcx.with_foreground_ranges(leaf.key, leaf.markers.clone());
                 }
@@ -1980,6 +2223,7 @@ impl Render for LivePreviewHost {
                     heading_rule_keys.push(leaf.key);
                 }
                 self.leaf_maps.push((leaf.key, leaf.map.clone()));
+                self.leaf_places.push((leaf.key, leaf.place.clone()));
             }
         }
 
@@ -2026,15 +2270,45 @@ impl Render for LivePreviewHost {
                     } else {
                         base_rcx.clone()
                     };
-                    let single = [&leaf.block];
-                    let pos = FlowPosition::at(&single, 0, true);
-                    let rendered = leaf.block.render_with_id(
-                        ElementId::Integer(leaf.key),
-                        pos,
-                        &leaf_rcx,
-                        window,
-                        cx,
-                    );
+                    // The prefix keeps its natural width up to half the text width;
+                    // deeper nesting hangs left of the text column, as the native
+                    // editor did (#1641).
+                    let natural = leaf.prefix.as_deref().map(|prefix| {
+                        column_width(
+                            prefix.column_text.as_deref().unwrap_or_default(),
+                            self.font_family.as_ref(),
+                            scaled_size,
+                            window,
+                        )
+                    });
+                    let mut render_leaf = |leaf: &ProjectedLeaf| {
+                        let single = [&leaf.block];
+                        let pos = FlowPosition::at(&single, 0, true);
+                        leaf.block.render_with_id(
+                            ElementId::Integer(leaf.key),
+                            pos,
+                            &leaf_rcx,
+                            window,
+                            cx,
+                        )
+                    };
+                    let rendered =
+                        match (leaf.prefix.as_deref(), natural) {
+                            (Some(prefix), Some(natural)) => {
+                                let column = natural.min(text_width / 2.);
+                                let prefix_el = render_leaf(prefix);
+                                let body_el = render_leaf(&leaf);
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .child(div().flex_none().w(column).child(
+                                        div().w(natural).ml(column - natural).child(prefix_el),
+                                    ))
+                                    .child(div().flex_1().min_w_0().child(body_el))
+                                    .into_any_element()
+                            }
+                            _ => render_leaf(&leaf),
+                        };
                     let mut row = div()
                         .w_full()
                         .min_h(scaled_lh)
@@ -2048,7 +2322,7 @@ impl Render for LivePreviewHost {
                     }
                     let row = row.child(rendered);
                     match caret_leaf {
-                        Some((key, index)) if typewriter && key == leaf.key => {
+                        Some((key, index)) if typewriter && key & !PREFIX_LEAF == leaf.key => {
                             caret_row = Some(CaretRow {
                                 layout: caret_layout.clone(),
                                 leaf: Some((key, index)),
@@ -2187,6 +2461,14 @@ impl Render for LivePreviewHost {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.hover_at(event, window, cx)
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered {
+                    this.clear_hover(cx);
+                }
+            }))
             .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
                 // Scrolling by hand is free until the caret moves again.
                 this.typewriter.borrow_mut().paused = true;
@@ -2329,6 +2611,21 @@ impl Render for LivePreviewHost {
 
         if let Some(font) = &self.font_family {
             root = root.font_family(font.clone());
+        }
+        let hover = self
+            .hover_renderer
+            .clone()
+            .zip(self.input.read(cx).hover_popover().cloned());
+        if let Some((renderer, popover)) = hover {
+            if let Some(word) = self.range_to_bounds(&popover.symbol_range) {
+                let popover = renderer(&popover, window, cx);
+                root = root.child(gpui::deferred(
+                    gpui::anchored()
+                        .position(point(word.left(), word.bottom()))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(popover),
+                ));
+            }
         }
         let _ = input::InputEvent::Change;
         root

@@ -92,6 +92,17 @@ impl AgentLanguageReader {
         self.entity.read(cx).source_input()
     }
 
+    /// Window bounds of a source range in the painted editor, as last
+    /// prepainted: the Live Preview host in Live Preview (#4007).
+    pub fn painted_range_bounds(
+        &self,
+        range: std::ops::Range<usize>,
+        cx: &App,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let reader = self.entity.read(cx);
+        reader.pane.editing.as_ref()?.range_to_bounds(&range, cx)
+    }
+
     /// The Source editor's hover provider, as the editor installs it.
     pub fn source_hover(&self) -> Rc<dyn HoverProvider> {
         reader_image_actions::source_hover(self.entity.downgrade())

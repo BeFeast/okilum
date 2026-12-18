@@ -212,6 +212,19 @@ macro_rules! read_accessors {
                 let cx = self.cx();
                 self.reader.pane.editing.as_ref().map(|e| e.input_bounds(cx))
             }
+            /// Window bounds of a source range in the painted editor, as
+            /// last prepainted: the Live Preview host in Live Preview (#4007).
+            pub fn editing_range_to_bounds(
+                &self,
+                range: std::ops::Range<usize>,
+            ) -> Option<gpui::Bounds<gpui::Pixels>> {
+                let cx = self.cx();
+                self.reader
+                    .pane
+                    .editing
+                    .as_ref()
+                    .and_then(|e| e.range_to_bounds(&range, cx))
+            }
             /// The open editor shows Live Preview.
             pub fn live_preview(&self) -> Option<bool> {
                 self.reader

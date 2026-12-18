@@ -1206,6 +1206,7 @@ impl Reader {
                 live_blocks(root, rel, reader, press, context)
             }));
             host.set_projection_provider(Some(Arc::new(ExactSource)), cx);
+            host.set_hover_renderer(Some(Rc::new(live_hover)));
             host
         });
         // The first frame of the editor wraps the whole note on the UI thread
@@ -3800,6 +3801,42 @@ impl Reader {
 }
 
 type BlockContext = Rc<std::cell::RefCell<BlockNote>>;
+
+/// The term hover Live Preview shows over a marked word (#2953, #4007): the
+/// Source editor's hover answer, drawn under the word in the Reader's theme.
+fn live_hover(
+    popover: &gpui_component::input::HoverPopoverState,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use lsp_types::{HoverContents, MarkedString};
+    let marked = |item: &MarkedString| match item {
+        MarkedString::String(text) => text.clone(),
+        MarkedString::LanguageString(code) => code.value.clone(),
+    };
+    let text = match &popover.hover.contents {
+        HoverContents::Markup(markup) => markup.value.clone(),
+        HoverContents::Scalar(item) => marked(item),
+        HoverContents::Array(items) => items.iter().map(marked).collect::<Vec<_>>().join("\n\n"),
+    };
+    let theme = cx.theme();
+    div()
+        .id("live-hover-popover")
+        .max_w(px(480.))
+        .max_h(px(320.))
+        .overflow_y_scroll()
+        .p_2()
+        .rounded(theme.radius)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_1()
+        .border_color(theme.border)
+        .shadow_md()
+        // The pointer on the popover keeps it open for reading.
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        .child(TextView::markdown("live-hover-text", text))
+        .into_any_element()
+}
 
 /// Live Preview's rendered blocks (tables, images; S7, #936), drawn the way
 /// Reader draws them: the block's Markdown is prepared like a Reader document

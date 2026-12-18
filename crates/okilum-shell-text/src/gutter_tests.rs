@@ -2,13 +2,16 @@
 use crate::prelude::*;
 use crate::source_presentation::CachedProvider;
 use ::core::prelude::v1::test;
-use gpui_component::input::{Editor, EditorState, WrappingIndent};
+use gpui_component::input::{EditorState, WrappingIndent};
 use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::live_preview_host::LivePreviewHost;
 
-struct Surface(Entity<EditorState>);
+// Kit 1.0 (#4007): the projection is painted by the Live Preview host over
+// the shared `EditorState`, so the geometry is measured there.
+struct Surface(Entity<LivePreviewHost>);
 impl Render for Surface {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(Editor::new(&self.0).size_full())
+        div().size_full().child(self.0.clone())
     }
 }
 
@@ -20,9 +23,13 @@ fn frame(visual: &mut VisualTestContext) {
 fn editor<'a>(
     cx: &'a mut TestAppContext,
     text: &str,
-) -> (Entity<EditorState>, &'a mut VisualTestContext) {
+) -> (
+    Entity<EditorState>,
+    Entity<LivePreviewHost>,
+    &'a mut VisualTestContext,
+) {
     cx.update(crate::test_init);
-    let mut input = None;
+    let mut handles = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -31,20 +38,30 @@ fn editor<'a>(
                 .searchable(false)
                 .wrapping_indent(WrappingIndent::None);
             state.set_value(text.to_owned(), window, cx);
-            let _ = CachedProvider::classify(state.source_snapshot());
             state.focus_handle(cx).focus(window, cx);
             state
         });
-        input = Some(state.clone());
-        Root::new(cx.new(|_| Surface(state)), window, cx)
+        let host = cx.new(|cx| {
+            let mut host = LivePreviewHost::new(state.clone(), cx);
+            let provider = CachedProvider::classify(state.read(cx).source_snapshot());
+            host.set_projection_provider(Some(Arc::new(provider)), cx);
+            host
+        });
+        handles = Some((state, host.clone()));
+        Root::new(cx.new(|_| Surface(host)), window, cx)
     });
-    (input.unwrap(), visual)
+    let (input, host) = handles.unwrap();
+    (input, host, visual)
 }
 
 // Sample every source character, including row ends: an overflow assertion must
 // measure the right edge too, rather than only testing the beginning of each row.
-fn positions(input: &EditorState, range: std::ops::Range<usize>) -> Vec<Point<Pixels>> {
-    let text = input.value();
+fn positions(
+    input: &LivePreviewHost,
+    cx: &App,
+    range: std::ops::Range<usize>,
+) -> Vec<Point<Pixels>> {
+    let text = input.input().read(cx).value();
     text[range.clone()]
         .char_indices()
         .map(|(at, _)| {
@@ -57,8 +74,12 @@ fn positions(input: &EditorState, range: std::ops::Range<usize>) -> Vec<Point<Pi
         .collect()
 }
 
-fn assert_rows(input: &EditorState, body: std::ops::Range<usize>) -> Vec<Point<Pixels>> {
-    let positions = positions(input, body);
+fn assert_rows(
+    input: &LivePreviewHost,
+    cx: &App,
+    body: std::ops::Range<usize>,
+) -> Vec<Point<Pixels>> {
+    let positions = positions(input, cx, body);
     let first = positions[0];
     let mut rows = std::collections::BTreeMap::<u32, Pixels>::new();
     for position in &positions {
@@ -78,7 +99,10 @@ fn assert_rows(input: &EditorState, body: std::ops::Range<usize>) -> Vec<Point<P
     for left in rows.values() {
         assert!(
             (*left - first.x).abs() <= px(1.),
-            "continuation {left:?} must align under item text {first:?}"
+            "continuation {left:?} must align under item text {first:?}; rows {:?}",
+            rows.iter()
+                .map(|(y, x)| (f32::from_bits(*y), *x))
+                .collect::<Vec<_>>()
         );
     }
     positions
@@ -95,14 +119,15 @@ fn gutter_narrow_deep_items_stay_inside_and_align(cx: &mut TestAppContext) {
             let words = "Anchor words with **bold** and Unicode café 🧠 ".repeat(15);
             let text = format!("Outside\n\n{parents}{prefix}{words}\n\nTail\n");
             let start = text.find("Anchor").unwrap();
-            let (input, visual) = editor(cx, &text);
+            let (input, host, visual) = editor(cx, &text);
             for width in [240., 360., 600.] {
                 visual.simulate_resize(size(px(width), px(2200.)));
                 input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
                 frame(visual);
-                input.read_with(visual, |i, _| {
-                    assert_rows(i, start..start + words.len());
-                    assert_eq!(i.value().as_ref(), text, "wrap never edits source");
+                host.read_with(visual, |h, cx| {
+                    assert_rows(h, cx, start..start + words.len());
+                    let value = h.input().read(cx).value();
+                    assert_eq!(value.as_ref(), text, "wrap never edits source");
                 });
             }
         }
@@ -115,7 +140,7 @@ fn gutter_quote_bars_are_painted_on_every_wrapped_row(cx: &mut TestAppContext) {
         let words = "Anchor quoted words and more words ".repeat(15);
         let text = format!("Outside\n\n{}{words}\n\nTail\n", "> ".repeat(depth));
         let start = text.find("Anchor").unwrap();
-        let (input, visual) = editor(cx, &text);
+        let (_, host, visual) = editor(cx, &text);
         visual.simulate_resize(size(px(240.), px(2200.)));
         frame(visual);
         let row_starts = |points: Vec<Point<Pixels>>| {
@@ -127,14 +152,14 @@ fn gutter_quote_bars_are_painted_on_every_wrapped_row(cx: &mut TestAppContext) {
             }
             rows
         };
-        let (rows, body_rows) = input.read_with(visual, |i, _| {
+        let (rows, body_rows) = host.read_with(visual, |i, cx| {
             // The first source row owns the marker even if a broken wrapper
             // puts the entire body on another row. Detect that first bar
             // independently, rather than mistaking this bug for a dead probe.
             let quote_start = start - depth * 2;
             (
-                row_starts(positions(i, quote_start..start + words.len())),
-                row_starts(positions(i, start..start + words.len())),
+                row_starts(positions(i, cx, quote_start..start + words.len())),
+                row_starts(positions(i, cx, start..start + words.len())),
             )
         });
         assert!(rows.len() >= 3, "positive control: quote really wraps");

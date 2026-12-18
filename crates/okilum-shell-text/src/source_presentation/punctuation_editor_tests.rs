@@ -3,12 +3,14 @@
 use super::*;
 use ::core::prelude::v1::test;
 use gpui::*;
+use gpui_component::RopeExt as _;
 use gpui_component::{
-    input::{Editor, EditorState, Redo, Undo, WrappingIndent},
+    input::{EditorState, Redo, Undo, WrappingIndent},
     Root,
 };
 use okilum_core::file_editor::{FileEditor, Save};
 use okilum_shell_editor::editor_ext::EditorSourceExt as _;
+use okilum_shell_editor::live_preview_host::LivePreviewHost;
 use sha2::{Digest, Sha256};
 
 type Frame = Arc<Mutex<Option<Arc<dyn SourceProjection>>>>;
@@ -29,22 +31,31 @@ impl ProjectionProvider for Recording {
     }
 }
 
-struct Surface(Entity<EditorState>);
+// Kit 1.0 (#4007): the projection is painted by the Live Preview host over
+// the shared `EditorState`; the host is the mounted editor under test.
+struct Surface(Entity<LivePreviewHost>);
 impl Render for Surface {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(Editor::new(&self.0).size_full())
+        div().size_full().child(self.0.clone())
     }
 }
 
 const ORIGINAL: &str = "\u{feff}**\"Привет\" -- ...** `literal -- ...`\r\n\r\nTail\r\n";
 
-fn editor(cx: &mut TestAppContext) -> (Entity<EditorState>, Frame, &mut VisualTestContext) {
+type Mounted<'a> = (
+    Entity<EditorState>,
+    Entity<LivePreviewHost>,
+    Frame,
+    &'a mut VisualTestContext,
+);
+
+fn editor(cx: &mut TestAppContext) -> Mounted<'_> {
     cx.update(|cx| {
         cx.set_reduce_motion(true);
         gpui_component::init(cx);
     });
     let frame = Arc::new(Mutex::new(None));
-    let mut input = None;
+    let mut handles = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let state = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -57,24 +68,28 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorState>, Frame, &mut VisualTe
                 .folding(false);
             state.set_value(ORIGINAL, window, cx);
             state.set_selected_range(ORIGINAL.len()..ORIGINAL.len(), cx);
-            state.enable_layout_diagnostics();
-            let _ = Recording {
+            state
+        });
+        let host = cx.new(|cx| {
+            let mut host = LivePreviewHost::new(state.clone(), cx);
+            let recording = Recording {
                 provider: CachedProvider::classify(SourceSnapshot {
-                    stamp: state.source_stamp(),
+                    stamp: state.read(cx).source_stamp(),
                     text: okilum_shell_editor::projection::SourceText::from(ORIGINAL),
                 }),
                 frame: frame.clone(),
             };
-            state.focus_handle(cx).focus(window, cx);
-            window.activate_window();
-            state
+            host.set_projection_provider(Some(Arc::new(recording)), cx);
+            host
         });
-        input = Some(state.clone());
-        Root::new(cx.new(|_| Surface(state)), window, cx)
+        host.read(cx).focus_handle(cx).focus(window, cx);
+        window.activate_window();
+        handles = Some((state, host.clone()));
+        Root::new(cx.new(|_| Surface(host)), window, cx)
     });
     visual.simulate_resize(size(px(900.), px(450.)));
     draw(visual);
-    let input = input.unwrap();
+    let (input, host) = handles.unwrap();
     let current = frame
         .lock()
         .unwrap()
@@ -88,26 +103,26 @@ fn editor(cx: &mut TestAppContext) -> (Entity<EditorState>, Frame, &mut VisualTe
         current.text().contains("literal -- ..."),
         "code stays literal"
     );
-    input.read_with(visual, |state, _| {
-        let counts = state.layout_diagnostics().unwrap();
+    host.read_with(visual, |host, cx| {
+        let state = host.input().read(cx);
         assert!(
-            counts.layout_calls > 0,
+            host.caret_bounds(cx).is_some(),
             "the shared editor actually laid out a frame"
         );
         assert_eq!(current.source().stamp, state.source_stamp());
         assert_eq!(state.value().as_ref(), ORIGINAL);
-        // Compose counters alone also increment before a native raw fallback.
+        // Compose counters alone also increment before a raw fallback.
         // The actual painted layout must collapse both authored bold markers
-        // to the same point. Default Same wrapping disables projection.
+        // to the same point.
         let marker = ORIGINAL.find("**").unwrap();
-        let before = state.range_to_bounds(&(marker..marker)).unwrap();
-        let after = state.range_to_bounds(&(marker + 2..marker + 2)).unwrap();
+        let before = host.range_to_bounds(&(marker..marker)).unwrap();
+        let after = host.range_to_bounds(&(marker + 2..marker + 2)).unwrap();
         assert_eq!(
             before.origin, after.origin,
             "actual projected layout positive control"
         );
     });
-    (input, frame, visual)
+    (input, host, frame, visual)
 }
 
 fn draw(visual: &mut VisualTestContext) {
@@ -124,7 +139,7 @@ fn value(input: &Entity<EditorState>, visual: &mut VisualTestContext) -> String 
 fn punctuation_editor_keyboard_copy_safe_save_and_undo_keep_authored_bytes(
     cx: &mut TestAppContext,
 ) {
-    let (input, _, visual) = editor(cx);
+    let (input, _, _, visual) = editor(cx);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("note.md");
     std::fs::write(&path, ORIGINAL).unwrap();
@@ -184,23 +199,26 @@ fn punctuation_editor_rendered_hit_reveals_and_edits_the_same_source_position(
     cx: &mut TestAppContext,
 ) {
     let executor = cx.executor();
-    let (input, frame, visual) = editor(cx);
+    let (input, host, frame, visual) = editor(cx);
     let start = ORIGINAL.find("...").unwrap();
     let end = start + 3;
     let stamp = input.read_with(visual, |state, _| state.source_stamp());
-    let bounds = input.read_with(visual, |state, _| state.input_bounds());
+    let bounds = host.read_with(visual, |host, _| host.input_bounds());
     let native_range =
         ORIGINAL[..start].encode_utf16().count()..ORIGINAL[..end].encode_utf16().count();
     let glyph = visual
         .update(|window, cx| {
-            input.update(cx, |state, cx| {
-                EntityInputHandler::bounds_for_range(state, native_range, bounds, window, cx)
+            host.update(cx, |host, cx| {
+                EntityInputHandler::bounds_for_range(host, native_range, bounds, window, cx)
             })
         })
         .expect("the projected punctuation has real layout geometry");
     assert!(glyph.size.width > px(0.) && glyph.size.height > px(0.));
-    let hit = input.read_with(visual, |state, _| {
-        state.source_offset_for_point(glyph.center())
+    let hit = visual.update(|window, cx| {
+        let utf16 = host.update(cx, |host, cx| {
+            EntityInputHandler::character_index_for_point(host, glyph.center(), window, cx)
+        })?;
+        Some(input.read(cx).text().offset_utf16_to_offset(utf16))
     });
     assert!(
         hit == Some(start) || hit == Some(end),
