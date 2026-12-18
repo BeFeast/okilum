@@ -429,17 +429,17 @@ mod tests {
                 editor.update(visual, |i, cx| {
                     i.enable_layout_diagnostics();
                     i.set_selected_range(caret + 4..caret, cx);
-                    i.scroll_line_to_top(35, cx);
                 });
+                // The painted viewport: the Live Preview host or the input.
+                use crate::reader_editor::viewport::test_support as viewport;
+                viewport::scroll_line_to_top(&reader, visual, 35);
                 visual.run_until_parked();
                 visual.update(|window, cx| window.draw(cx).clear(cx));
-                let (scroll, top, caret_y) = editor.read_with(visual, |i, _| {
-                    (
-                        i.scroll_offset(),
-                        i.top_visible_line(),
-                        i.cursor_layout().unwrap().0.origin.y,
-                    )
-                });
+                let (scroll, top, caret_y) = (
+                    viewport::scroll_offset(&reader, visual),
+                    viewport::top_visible_line(&reader, visual),
+                    viewport::cursor_layout(&reader, visual).unwrap().0.origin.y,
+                );
                 assert!(
                     scroll.y < px(0.),
                     "positive control: editor viewport is scrolled"
@@ -455,13 +455,14 @@ mod tests {
                         "clean refresh retains the cursor and selection direction"
                     );
                     assert_eq!(i.selected_range(), caret..caret + 4);
-                    // Live Preview can remeasure rows above the viewport. A
-                    // corrected pixel offset must still retain the same source
-                    // row and caret on screen, which is the visible scroll state.
-                    assert_eq!(i.top_visible_line(), top, "profile={profile} live={live}: source row stays visible; before={scroll:?} after={:?}", i.scroll_offset());
-                    let after_y = i.cursor_layout().unwrap().0.origin.y;
-                    assert!((after_y - caret_y).abs() <= px(1.), "profile={profile} live={live}: viewport anchor moved: before={caret_y:?} after={after_y:?}; scroll before={scroll:?} after={:?}", i.scroll_offset());
                 });
+                // Live Preview can remeasure rows above the viewport. A
+                // corrected pixel offset must still retain the same source
+                // row and caret on screen, which is the visible scroll state.
+                let after = viewport::scroll_offset(&reader, visual);
+                assert_eq!(viewport::top_visible_line(&reader, visual), top, "profile={profile} live={live}: source row stays visible; before={scroll:?} after={after:?}");
+                let after_y = viewport::cursor_layout(&reader, visual).unwrap().0.origin.y;
+                assert!((after_y - caret_y).abs() <= px(1.), "profile={profile} live={live}: viewport anchor moved: before={caret_y:?} after={after_y:?}; scroll before={scroll:?} after={after:?}");
                 reader.read_with(visual, |r, _| {
                     assert!(!r.pane.editing.as_ref().unwrap().conflict_detected)
                 });

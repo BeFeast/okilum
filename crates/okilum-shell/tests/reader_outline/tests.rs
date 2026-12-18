@@ -259,9 +259,9 @@ fn click_draft_tail(fixture: &MountedDraft, visual: &mut VisualTestContext) {
     fixture.reader.read(visual, |view| {
         let input = fixture.input.read(view.cx());
         assert_eq!(input.cursor_position().line, line);
-        assert_eq!(input.top_visible_line(), Some(line as usize));
+        assert_eq!(view.editor_top_visible_line(), Some(line as usize));
         assert!(
-            input.scroll_offset().y < px(-100.),
+            view.editor_scroll_offset().unwrap().y < px(-100.),
             "visible editor actually scrolled"
         );
         assert_eq!(view.current_section(), Some(index));
@@ -490,14 +490,13 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
         );
     });
     if let Some(input) = &input {
-        input.update_in(visual, |input, window, cx| {
-            outline::place_caret(input, 0, window, cx)
-        });
+        reader.update(visual, |reader| reader.place_caret(0));
         settle(visual);
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line, 0);
             assert!(
-                input.scroll_offset().y >= px(-1.),
+                view.editor_scroll_offset().unwrap().y >= px(-1.),
                 "positive control: editor starts at the top"
             );
         });
@@ -527,11 +526,11 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
             );
             assert_eq!(input.cursor_position().character, 0);
             assert!(
-                input.scroll_offset().y < px(-100.),
+                view.editor_scroll_offset().unwrap().y < px(-100.),
                 "{mode:?}: visible editor must actually scroll"
             );
             assert_eq!(
-                input.top_visible_line(),
+                view.editor_top_visible_line(),
                 Some(target_line as usize),
                 "{mode:?}: heading reaches the top of the visible editor"
             );
@@ -563,20 +562,21 @@ fn click_heading(cx: &mut TestAppContext, mode: Mode) {
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line as usize, end_line);
-            assert_eq!(input.top_visible_line(), Some(end_line));
+            assert_eq!(view.editor_top_visible_line(), Some(end_line));
         });
         // A user caret move while parsing is pending cancels the landing.
         reader.update(visual, |reader| {
             reader.open_outline_heading(1);
-            let (window, cx) = reader.window_and_cx();
-            input.update(cx, |input, cx| outline::place_caret(input, 0, window, cx));
+            reader.place_caret(0);
         });
         settle(visual);
-        input.read_with(visual, |input, _| {
+        reader.read(visual, |view| {
+            let input = input.read(view.cx());
             assert_eq!(input.cursor_position().line, 0);
-            assert_eq!(input.top_visible_line(), Some(0));
+            assert_eq!(view.editor_top_visible_line(), Some(0));
             assert_eq!(input.value().as_ref(), original);
         });
     }

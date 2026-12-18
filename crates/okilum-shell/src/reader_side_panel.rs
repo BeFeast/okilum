@@ -185,9 +185,7 @@ impl Reader {
     /// top of the note, which moves without a Reader notify while scrolling.
     pub(super) fn sync_outline_section(&mut self, cx: &mut Context<Self>) {
         if let Some(editing) = &self.pane.editing {
-            if self.draft_outline.snapshot.is_pending()
-                || editing.input().read(cx).top_visible_line().is_none()
-            {
+            if self.draft_outline.snapshot.is_pending() || editing.top_visible_line(cx).is_none() {
                 // Keep the last highlighted section while the background draft
                 // outline or editor layout is updating instead of flickering
                 // Some(s) -> None -> Some(s) and redrawing the right panel

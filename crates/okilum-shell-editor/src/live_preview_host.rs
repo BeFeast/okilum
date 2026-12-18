@@ -101,6 +101,7 @@ pub struct LivePreviewHost {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    pending_top_line: Rc<Cell<Option<usize>>>,
     geometry: Geometries,
     task_hitboxes: TaskHitboxes,
     leaf_maps: Vec<(u64, Vec<usize>)>,
@@ -152,6 +153,7 @@ impl LivePreviewHost {
             focus,
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
+            pending_top_line: Rc::new(Cell::new(None)),
             geometry: Geometries::default(),
             task_hitboxes: TaskHitboxes::default(),
             leaf_maps: Vec::new(),
@@ -241,6 +243,113 @@ impl LivePreviewHost {
         });
         let height = leaf.caret_height().max(px(14.));
         Some(Bounds::new(origin, size(px(2.), height)))
+    }
+
+    /// Match [`gpui_base::input::EditorState::input_bounds`]: the host viewport.
+    pub fn input_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    /// Match [`gpui_base::input::EditorState::scroll_offset`].
+    pub fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    /// Match [`gpui_base::input::EditorState::set_scroll_offset`].
+    pub fn set_scroll_offset(&mut self, offset: Point<Pixels>, cx: &mut Context<Self>) {
+        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let y = offset.y.min(px(0.)).max(-max_y);
+        self.scroll.set_offset(point(offset.x.min(px(0.)), y));
+        cx.notify();
+    }
+
+    /// Match [`gpui_base::input::EditorState::scroll_line_to_top`].
+    pub fn scroll_line_to_top(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.pending_top_line.set(Some(line));
+        cx.notify();
+    }
+
+    /// Match [`gpui_base::input::EditorState::top_visible_line`]: the source
+    /// line at the top of the host viewport in the last prepaint. Leaf
+    /// geometry is in window coordinates, so it already carries the scroll.
+    pub fn top_visible_line(&self, cx: &App) -> Option<usize> {
+        self.visible_row_range(cx).map(|rows| rows.start)
+    }
+
+    /// Match [`gpui_base::input::EditorState::visible_row_range`]: source
+    /// rows from the top to the bottom of the host viewport, as last
+    /// prepainted (rows inside a rendered block count as visible).
+    pub fn visible_row_range(&self, cx: &App) -> Option<Range<usize>> {
+        let geom = self.geometry.borrow();
+        let viewport = self.scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return None;
+        }
+        let (top, bottom) = (viewport.top() + px(1.), viewport.bottom() - px(1.));
+        // (edge y, leaf key, index) of the highest and the lowest visible leaf.
+        let mut first: Option<(Pixels, u64, usize)> = None;
+        let mut last: Option<(Pixels, u64, usize)> = None;
+        for (key, leaf) in geom.iter() {
+            let bounds = leaf.bounds();
+            if bounds.bottom() <= top || bounds.top() >= bottom {
+                continue;
+            }
+            if first.is_none_or(|(y, _, _)| bounds.top() < y) {
+                let index = if bounds.top() >= top {
+                    0
+                } else {
+                    leaf.index_for_position(point(bounds.left(), top))
+                };
+                first = Some((bounds.top(), *key, index));
+            }
+            if last.is_none_or(|(y, _, _)| bounds.bottom() > y) {
+                let index = if bounds.bottom() <= bottom {
+                    usize::MAX
+                } else {
+                    leaf.index_for_position(point(bounds.right(), bottom))
+                };
+                last = Some((bounds.bottom(), *key, index));
+            }
+        }
+        let rope = self.input.read(cx).text();
+        let row = |(_, key, index): (Pixels, u64, usize)| {
+            let (_, map) = self.leaf_maps.iter().find(|(k, _)| *k == key)?;
+            let byte = map.get(index).or_else(|| map.last()).copied()?;
+            Some(rope.offset_to_point(byte).row)
+        };
+        let start = row(first?)?;
+        let end = row(last?)?.max(start);
+        Some(start..end + 1)
+    }
+
+    /// Match [`gpui_base::input::EditorState::cursor_layout`]: the caret in
+    /// content coordinates (the window position minus the vertical scroll).
+    pub fn cursor_layout(&self, cx: &App) -> Option<(Bounds<Pixels>, Pixels)> {
+        let (_, head) = self.selection_endpoints(cx);
+        let (key, _) = self.leaf_of(head)?;
+        let line_height = self.geometry.borrow().get(&key)?.line_height();
+        let mut bounds = self.caret_bounds(cx)?;
+        bounds.origin.y -= self.scroll.offset().y;
+        Some((bounds, line_height))
+    }
+
+    /// Match [`gpui_base::input::EditorState::range_to_bounds`]: window
+    /// bounds of a source byte range as last prepainted, `None` before the
+    /// first prepaint, when an end is not in a painted text leaf (concealed
+    /// markup, a rendered block) or when the range is outside the viewport.
+    pub fn range_to_bounds(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
+        let (start_key, start_idx) = self.leaf_of(range.start)?;
+        let (end_key, end_idx) = self.leaf_of(range.end)?;
+        let geom = self.geometry.borrow();
+        let start_leaf = geom.get(&start_key)?;
+        let end_leaf = geom.get(&end_key)?;
+        let start = start_leaf.position_for_index(start_idx);
+        let end = end_leaf.position_for_index(end_idx) + point(px(0.), end_leaf.line_height());
+        let view = self.scroll.bounds();
+        if end.y <= view.top() || start.y >= view.bottom() {
+            return None;
+        }
+        Some(Bounds::from_corners(start, end))
     }
 
     pub fn set_projection_provider(
@@ -1075,6 +1184,7 @@ struct HostCanvas {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    pending_top_line: Rc<Cell<Option<usize>>>,
     child: AnyElement,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     geometry: Geometries,
@@ -1137,9 +1247,35 @@ impl Element for HostCanvas {
         let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
             self.child.prepaint(window, cx);
         });
+        *self.geometry.borrow_mut() = collected;
+        let geom = self.geometry.borrow();
+        if let Some(line) = self.pending_top_line.take() {
+            // As in Source mode: the line's first row at the viewport top.
+            let host = self.entity.read(cx);
+            let rope = host.input.read(cx).text();
+            let line = line.min(rope.lines_len().saturating_sub(1));
+            let origin = host
+                .leaf_of(rope.line_start_offset(line))
+                .and_then(|(key, idx)| Some(geom.get(&key)?.position_for_index(idx)));
+            if let Some(origin) = origin {
+                let offset = self.scroll.offset();
+                let max_y = self.scroll.max_offset().y.max(px(0.));
+                let top = self.scroll.bounds().top();
+                // The first rows sit inside the top padding: keep it visible.
+                let new_y = if origin.y - offset.y - top <= VERTICAL_PADDING {
+                    px(0.)
+                } else {
+                    (offset.y + top - origin.y).min(px(0.)).max(-max_y)
+                };
+                if (new_y - offset.y).abs() > px(0.5) {
+                    self.scroll.set_offset(point(offset.x, new_y));
+                    window.refresh();
+                }
+            }
+        }
         if self.scroll_caret_into_view.replace(false) {
             if let Some((key, caret)) = self.caret {
-                if let Some(leaf) = collected.get(&key) {
+                if let Some(leaf) = geom.get(&key) {
                     let origin = leaf.position_for_caret(caret);
                     let height = leaf.caret_height().max(px(16.));
                     let viewport = self.scroll.bounds();
@@ -1165,7 +1301,6 @@ impl Element for HostCanvas {
                 }
             }
         }
-        *self.geometry.borrow_mut() = collected;
     }
 
     fn paint(
@@ -1681,6 +1816,7 @@ impl Render for LivePreviewHost {
             focus: self.focus.clone(),
             scroll: self.scroll.clone(),
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
+            pending_top_line: self.pending_top_line.clone(),
             child: content.into_any_element(),
             decorations,
             geometry: self.geometry.clone(),
