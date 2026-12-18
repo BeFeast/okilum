@@ -199,6 +199,7 @@ pub(super) fn render_line(
                         .style(reader_text_zoom::document_style(cx))
                         .font_family(reader_fonts::note(cx))
                         .text_size(px(reader_ui_state::font_size(cx)))
+                        .inline_code_style(reader_text_zoom::inline_code_style(cx))
                         .w_full()
                         .into_any_element()
                 }

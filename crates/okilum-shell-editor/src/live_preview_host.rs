@@ -127,6 +127,7 @@ pub struct LivePreviewHost {
     spelling_color: Hsla,
     font_family: Option<SharedString>,
     font_size: Pixels,
+    inline_code_style: Option<gpui::StyleRefinement>,
     margins: (Pixels, Pixels),
     background_color: Hsla,
     marker_color: Hsla,
@@ -181,6 +182,7 @@ impl LivePreviewHost {
             spelling_color: hsla(0., 0.85, 0.5, 1.0),
             font_family: None,
             font_size: px(15.),
+            inline_code_style: None,
             margins: (px(0.), px(0.)),
             background_color: hsla(0., 0., 1., 1.0),
             marker_color: hsla(0., 0., 0.5, 0.55),
@@ -443,6 +445,12 @@ impl LivePreviewHost {
         self.marker_color = marker_color;
         self.selection_color = selection_color;
         self.caret_color = caret_color;
+    }
+
+    /// Refines inline code over the themed text style, e.g. its padding
+    /// scaled with the document text (Kit pads inline code by a fixed amount).
+    pub fn set_inline_code_style(&mut self, style: Option<gpui::StyleRefinement>) {
+        self.inline_code_style = style;
     }
 
     fn selection_endpoints(&self, cx: &App) -> (usize, usize) {
@@ -1919,6 +1927,12 @@ impl Render for LivePreviewHost {
         );
 
         let mut base_rcx = RenderContext::from_app(cx).with_body_font_size(self.font_size);
+        if let Some(refinement) = &self.inline_code_style {
+            let mut inline_code = base_rcx.style().inline_code_style().clone();
+            gpui::Refineable::refine(&mut inline_code, refinement);
+            let style = base_rcx.style().clone().with_inline_code_style(inline_code);
+            base_rcx = base_rcx.with_style(style);
+        }
         let (anchor, head) = self.selection_endpoints(cx);
         let selection = anchor.min(head)..anchor.max(head);
         let mut decorations = HashMap::new();

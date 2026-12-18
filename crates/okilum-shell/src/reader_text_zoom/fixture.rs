@@ -134,6 +134,23 @@ impl ZoomRef<'_> {
     pub fn source_live_preview(&self) -> bool {
         self.reader.source_live_preview()
     }
+    /// The source line at the top of the painted Live Preview (the host
+    /// draws Live Preview, not the native editor), while editing.
+    pub fn live_top_visible_line(&self) -> Option<usize> {
+        let editing = self.reader.pane.editing.as_ref()?;
+        editing.live_host.read(self.cx).top_visible_line(self.cx)
+    }
+    /// Window bounds where Live Preview painted a source byte range.
+    pub fn live_range_to_bounds(&self, range: &std::ops::Range<usize>) -> Option<Bounds<Pixels>> {
+        let editing = self.reader.pane.editing.as_ref()?;
+        editing.live_host.read(self.cx).range_to_bounds(range)
+    }
+    /// The painted Live Preview viewport: visible source rows and scroll.
+    pub fn live_viewport(&self) -> Option<(Option<std::ops::Range<usize>>, Point<Pixels>)> {
+        let editing = self.reader.pane.editing.as_ref()?;
+        let host = editing.live_host.read(self.cx);
+        Some((host.visible_row_range(self.cx), host.scroll_offset()))
+    }
     /// The PDF preview on screen, if any.
     pub fn pdf(&self) -> Option<Entity<PdfViewer>> {
         self.reader.pane.file_preview.as_ref()?.pdf.clone()
@@ -204,6 +221,18 @@ impl ZoomMut<'_, '_> {
             .clone();
         let window = &mut *self.window;
         input.update(self.cx, |state, cx| f(state, window, cx))
+    }
+    /// Scrolls the painted Live Preview so a source line is at the top.
+    pub fn live_scroll_line_to_top(&mut self, line: usize) {
+        let host = self
+            .reader
+            .pane
+            .editing
+            .as_ref()
+            .expect("the note is being edited")
+            .live_host
+            .clone();
+        host.update(self.cx, |host, cx| host.scroll_line_to_top(line, cx));
     }
     pub fn note_text_margins(&mut self) -> (Pixels, Pixels) {
         self.reader.note_text_margins(self.window, self.cx)

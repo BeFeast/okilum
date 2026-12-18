@@ -3527,6 +3527,7 @@ impl Reader {
                 },
             );
             let background_color = cx.theme().background;
+            let inline_code = okilum_shell_text::reader_text_zoom::inline_code_style(cx);
             host.update(cx, |host, _| {
                 host.set_appearance(
                     font,
@@ -3537,6 +3538,7 @@ impl Reader {
                     selection_color,
                     caret_color,
                 );
+                host.set_inline_code_style(Some(inline_code));
                 host.set_context_menu(Some(context_menu));
             });
             return host.into_any_element();
@@ -4034,6 +4036,7 @@ fn live_blocks(
                 .style(style)
                 .font_family(reader_fonts::note(cx))
                 .text_size(font_size)
+                .inline_code_style(reader_text_zoom::inline_code_style(cx))
                 .w_full(),
             )
             // Drawn over the block, not around it: its height is unchanged.

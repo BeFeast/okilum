@@ -9,7 +9,7 @@ use super::*;
 use gpui::{DispatchPhase, InteractiveElement, PinchEvent};
 
 pub(crate) use okilum_shell_text::reader_text_zoom::{
-    modifier, parse_percent, step, wheel_delta, Reset, ZoomIn, ZoomOut,
+    inline_code_style, modifier, parse_percent, step, wheel_delta, Reset, ZoomIn, ZoomOut,
 };
 
 /// Entry points for the note text zoom integration harness (#4008, epic #3241).
