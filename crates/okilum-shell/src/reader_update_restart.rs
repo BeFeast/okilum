@@ -158,7 +158,11 @@ pub(crate) fn restore(mut base: Opts, cx: &mut App) -> Task<bool> {
                             .is_ok()
                     });
                 }
-                Err(error) => cx.update(|cx| reader_open::show_error(error, cx)),
+                // Await the error window, so the start-screen check below sees it.
+                Err(error) => {
+                    cx.update(|cx| reader_open::show_error_window(error, cx))
+                        .await
+                }
             }
         }
         // If every saved vault disappeared, use the normal start screen /

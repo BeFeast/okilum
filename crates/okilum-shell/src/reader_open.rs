@@ -1799,8 +1799,12 @@ pub(crate) fn open_reader_window(
     // `open_window` creates the platform window and its renderer, then runs the
     // closure, then draws once. Each step reports its own phase, so the first
     // launch's cost (#1008) is attributed to one of them.
-    let native_trace = super::reader_diagnostics::trace(cx);
+    // GPUI 0.3 opens the window from a task, so the whole open is timed from
+    // here and the first draw ends when that task returns, after its draw.
+    let native = super::reader_diagnostics::phase(cx, "native_window_open");
     let platform = super::reader_diagnostics::phase(cx, "window_platform_create");
+    let first_draw = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let first_draw_slot = first_draw.clone();
     let opened = cx.open_window(options, move |window, cx| {
         drop(platform);
         let _build = super::reader_diagnostics::phase(cx, "window_view_build");
@@ -1852,16 +1856,14 @@ pub(crate) fn open_reader_window(
         });
         let root = cx.new(|cx| Root::new(reader, window, cx));
         super::window_state::track_with_restore(&root, frame_key, !duplicate, window, cx);
+        *first_draw_slot.borrow_mut() = super::reader_diagnostics::phase(cx, "window_first_draw");
         root
     });
     cx.spawn(async move |cx| {
-        let _native = native_trace
-            .as_ref()
-            .map(|trace| trace.phase("native_window_open"));
-        let _first_draw = native_trace
-            .as_ref()
-            .map(|trace| trace.phase("window_first_draw"));
-        let window = opened.await?;
+        let opened = opened.await;
+        drop(first_draw.borrow_mut().take());
+        drop(native);
+        let window = opened?;
         let handle: AnyWindowHandle = window.into();
         cx.update(|cx| {
             super::reader_startup::supersede(cx);
@@ -2359,6 +2361,12 @@ fn open_error_text(error: &anyhow::Error) -> String {
 }
 
 pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
+    show_error_window(error, cx).detach();
+}
+
+/// `show_error`, returning the task that opens the error window. GPUI 0.3 opens
+/// windows from a task, so a caller that counts windows awaits it first.
+pub(crate) fn show_error_window(error: anyhow::Error, cx: &mut App) -> Task<()> {
     diagnostic_error!("Cannot open document: {error:#}");
     let message = open_error_text(&error);
     let (options, frame_key) = super::window_state::prepare(window_options(cx), "open-error", cx);
@@ -2375,7 +2383,6 @@ pub(crate) fn show_error(error: anyhow::Error, cx: &mut App) {
         }
         Err(error) => diagnostic_error!("Cannot show open failure: {error:#}"),
     })
-    .detach();
 }
 
 /// Cold events stay queued until application initialization; warm events use the

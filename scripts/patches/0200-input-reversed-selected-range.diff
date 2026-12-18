@@ -1,0 +1,21 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -5332,9 +5332,15 @@
+     /// Set the selected range using UTF-8 byte offsets, removing additional cursors.
+     ///
+     /// Non-empty ranges expand to character boundaries. Empty ranges remain empty and are
+-    /// clipped to the preceding character boundary.
++    /// clipped to the preceding character boundary. A range whose start is past its end
++    /// selects the same text backwards: the caret is at `range.end`, the anchor at
++    /// `range.start`.
+     pub fn set_selected_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+-        self.set_selected_range_with_direction(range, false, cx);
++        if range.start > range.end {
++            self.set_selected_range_with_direction(range.end..range.start, true, cx);
++        } else {
++            self.set_selected_range_with_direction(range, false, cx);
++        }
+     }
+ 
+     /// Set the selected UTF-8 byte range and the active caret direction.

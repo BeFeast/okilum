@@ -179,6 +179,30 @@ impl LivePreviewHost {
         &self.input
     }
 
+    /// Wraps the Source-mode editor so its presses reach this host's
+    /// [`SourceClick`] subscribers, as Live Preview presses do. Kit 1.0
+    /// inputs emit no click event of their own (#4007), so the press is
+    /// resolved here, in the capture phase, against the editor's last layout.
+    pub fn source_click_capture(this: &Entity<Self>, editor: AnyElement) -> AnyElement {
+        let host = this.clone();
+        div()
+            .size_full()
+            .capture_any_mouse_down(move |event, _, cx| {
+                let input = host.read(cx).input.read(cx);
+                let Some(at) = input.source_offset_for_point(event.position) else {
+                    return;
+                };
+                let click = SourceClick {
+                    stamp: input.source_stamp(),
+                    offset: SourceByte(at),
+                    event: event.clone(),
+                };
+                host.update(cx, |_, cx| cx.emit(click));
+            })
+            .child(editor)
+            .into_any_element()
+    }
+
     pub fn presentation_epoch(&self) -> u64 {
         self.presentation_epoch
     }

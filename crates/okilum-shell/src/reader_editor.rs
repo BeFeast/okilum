@@ -550,6 +550,20 @@ impl Editing {
             ));
     }
 
+    /// Show the store's text after a move. GPUI Kit 1.0 `set_value` is a new
+    /// revision even for the same text, which `is_dirty` reads as an edit: a
+    /// note the move left alone keeps its input, revision and Undo, and a
+    /// rewritten one takes the synced revision as the store's.
+    fn sync_input_to_store(&mut self, window: &mut Window, cx: &mut Context<Reader>) {
+        if *self.input.read(cx).text() == *self.store.text() {
+            return;
+        }
+        let text = self.store.text().to_owned();
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.draft_stamp = self.input.read(cx).source_stamp();
+    }
+
     pub(super) fn input(&self) -> &Entity<EditorState> {
         &self.input
     }
@@ -1258,6 +1272,22 @@ impl Reader {
             // (#4007). Live Preview still follows that revision: a provider of
             // the previous text must not stay accepted for the new one.
             let stamp = input.read(cx).source_stamp();
+            // Kit 1.0 `set_value` replaces the text without
+            // `InputEvent::Change` (#4007). A revision this editor has not
+            // bound is reported once, so recovery, Save, block context and
+            // every other Change listener follow it as they did before. An
+            // edit's own Change arrives in the same update as this notify, so
+            // wait for it; a clean reset binds its revision itself.
+            if this.silent_revision(&input, cx) {
+                let input = input.clone();
+                cx.defer_in(window, move |this, _, cx| {
+                    if this.silent_revision(&input, cx) {
+                        input.update(cx, |_, cx| {
+                            cx.emit(gpui_component::input::InputEvent::Change)
+                        });
+                    }
+                });
+            }
             if last_text_stamp.replace(stamp) != Some(stamp)
                 && this.pane.editing.as_ref().is_some_and(|editing| {
                     editing.input == input
@@ -3534,7 +3564,10 @@ impl Reader {
             .size_full()
             .into_any_element();
         if editing.markdown {
-            editor
+            okilum_shell_editor::live_preview_host::LivePreviewHost::source_click_capture(
+                &editing.live_host,
+                editor,
+            )
         } else {
             div()
                 .debug_selector(|| "file-edit-body".into())
@@ -4271,9 +4304,7 @@ impl Reader {
     }
     pub(super) fn sync_move_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.pane.editing.as_mut() {
-            e.input.update(cx, |input, cx| {
-                input.set_value(e.store.text().to_owned(), window, cx)
-            });
+            e.sync_input_to_store(window, cx);
         }
         self.resume_live_preview(cx);
     }
@@ -4331,6 +4362,17 @@ impl Reader {
     pub(super) fn source_indicator_dirty(&self, cx: &App) -> bool {
         self.source_presentation_status(cx)
             .is_some_and(|status| status.dirty)
+    }
+
+    /// The note's input holds a settled revision its editor has not bound:
+    /// text replaced without `InputEvent::Change` (#4007).
+    fn silent_revision(&self, input: &Entity<EditorState>, cx: &App) -> bool {
+        let state = input.read(cx);
+        self.pane.editing.as_ref().is_some_and(|editing| {
+            editing.input == *input
+                && editing.draft_stamp != state.source_stamp()
+                && !state.ime_composing()
+        })
     }
 
     pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
@@ -4523,9 +4565,7 @@ impl Reader {
                                 r.preview_file(&next, window, cx);
                             }
                         } else if let Some(e) = r.pane.editing.as_mut() {
-                            e.input.update(cx, |input, cx| {
-                                input.set_value(e.store.text().to_owned(), window, cx)
-                            });
+                            e.sync_input_to_store(window, cx);
                         } else {
                             let rel = r.pane.current_rel.clone();
                             r.prepare_document(&rel, None, None, window, cx);
