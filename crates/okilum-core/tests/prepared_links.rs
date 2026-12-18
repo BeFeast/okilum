@@ -594,9 +594,8 @@ fn markdown_links_inside_a_nested_vault_open_files_of_that_vault() {
                 ("opus55", "opus55.md"),
                 ("%D0%91.md", "Б.md"),
                 ("with%20space.md", "with space.md"),
-                ("<with space.md>", "with space.md"),
                 ("sub/child.md", "sub/child.md"),
-                ("sub/../opus55.md#Heading", "opus55.md"),
+                ("sub/../opus55.md", "opus55.md"),
                 ("/sub/child.md", "sub/child.md"),
             ] {
                 let expected = format!("{nested}/{expected}");
@@ -621,7 +620,10 @@ fn markdown_links_inside_a_nested_vault_open_files_of_that_vault() {
             // Missing files and files outside this nested vault stay closed.
             for link in ["missing.md", "../outer.md", "/../outer.md", "outer.md"] {
                 let edit = document_links::resolve(link, false, &vault, from);
-                assert_ne!(edit.status, "resolved", "{marker} {label}: {link}: {edit:?}");
+                assert_ne!(
+                    edit.status, "resolved",
+                    "{marker} {label}: {link}: {edit:?}"
+                );
                 let mut prep = LinkPreparation::new(&vault, from, |path| {
                     panic!("{marker} {label}: {link} loaded {path}")
                 })

@@ -1891,8 +1891,17 @@ impl Vault {
         indexed: bool,
         admits: &impl Fn(&str) -> bool,
     ) -> Resolution {
-        if self.nested_boundary(from).is_some() {
-            return Resolution::Unresolved;
+        if let Some((nested_root, _)) = self.nested_boundary(from) {
+            // The outer inventory does not index a nested vault, but its notes
+            // open from the tree. Their relative links name files of that
+            // nested vault only (#3950); render-time lookups never probe.
+            if indexed {
+                return Resolution::Unresolved;
+            }
+            return self
+                .resolve_nested_markdown(path, from, nested_root)
+                .filter(|path| admits(path))
+                .map_or(Resolution::Unresolved, |path| Resolution::Resolved { path });
         }
         let key = path.link_key();
         let key = key.strip_suffix(".md").unwrap_or(&key);
@@ -2017,6 +2026,51 @@ impl Vault {
                 .ancestors()
                 .skip(1)
                 .any(|parent| self.non_directory_paths.contains(&note_path(parent)))
+    }
+
+    /// A Markdown link written in a note of a nested vault names a file of that
+    /// same nested vault, verified on disk (#3950). The outer inventory has no
+    /// entries there, so there is no suffix or root-namesake fallback. A leading
+    /// `/` starts at the nested vault's own root. The result is the on-disk
+    /// spelling, so a case-insensitive file system opens the real note.
+    fn resolve_nested_markdown(&self, path: &str, from: &str, nested_root: &str) -> Option<String> {
+        if path.is_empty() || path.contains(['\0', '\\', ':']) {
+            return None;
+        }
+        let (mut parts, rest): (Vec<&str>, &str) = match path.strip_prefix('/') {
+            Some(rest) => (nested_root.split('/').collect(), rest),
+            None => {
+                let mut parts: Vec<&str> = from.split('/').collect();
+                parts.pop();
+                (parts, path)
+            }
+        };
+        for segment in rest.split('/') {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                other => parts.push(other),
+            }
+        }
+        let mut relative = parts.join("/");
+        if !Path::new(&relative)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+        {
+            relative.push_str(".md");
+        }
+        if self.crosses_nested_boundary(Path::new(&relative), from) {
+            return None;
+        }
+        let real = crate::open_diagnostics::fs(|| self.root.join(&relative).canonicalize()).ok()?;
+        if !crate::open_diagnostics::fs(|| real.is_file()) {
+            return None;
+        }
+        let root = crate::open_diagnostics::fs(|| self.root.canonicalize()).ok()?;
+        let real = real.strip_prefix(&root).ok()?;
+        (!self.crosses_nested_boundary(real, from)).then(|| note_path(real))
     }
 
     /// Apply a `./` `../` target to the directory of `from_note`, yielding a
