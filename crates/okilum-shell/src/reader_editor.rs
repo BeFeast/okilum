@@ -1222,6 +1222,7 @@ impl Reader {
         let mut last_embed_hover = None;
         let mut last_code_selection = None;
         let mut last_code_target = None;
+        let mut last_text_stamp = None;
         let highlighting = cx.observe_in(&input, window, move |this, input, window, cx| {
             // Editor/Input are RenderOnce wrappers owned by Reader. Native
             // hover state alone redraws the text engine, not its overlay host.
@@ -1251,6 +1252,24 @@ impl Reader {
                     last_code_target = target;
                     cx.notify();
                 }
+            }
+
+            // Kit 1.0 `set_value` replaces the text without `InputEvent::Change`
+            // (#4007). Live Preview still follows that revision: a provider of
+            // the previous text must not stay accepted for the new one.
+            let stamp = input.read(cx).source_stamp();
+            if last_text_stamp.replace(stamp) != Some(stamp)
+                && this.pane.editing.as_ref().is_some_and(|editing| {
+                    editing.input == input
+                        && editing.live_preview.enabled
+                        && editing
+                            .live_preview
+                            .accepted
+                            .as_ref()
+                            .is_some_and(|provider| provider.source().stamp != stamp)
+                })
+            {
+                this.schedule_live_preview(cx);
             }
 
             if this.pane.editing.as_ref().is_some_and(|editing| {

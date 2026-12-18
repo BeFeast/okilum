@@ -135,7 +135,9 @@ impl Focusable for LivePreviewHost {
 
 impl LivePreviewHost {
     pub fn new(input: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+        crate::editor_ext::track_source_lineage(&input, cx);
         let obs = cx.observe(&input, |_, _, cx| cx.notify());
+        let focus = input.read(cx).focus_handle(cx);
         Self {
             input,
             provider: None,
@@ -144,7 +146,10 @@ impl LivePreviewHost {
             context_menu: None,
             presentation_epoch: 0,
             snapshot: None,
-            focus: cx.focus_handle(),
+            // One focus target for both editors of the note: only the painted
+            // one is in the dispatch tree, so code that focuses the native
+            // input in Live Preview lands on the host (Kit 1.0, #4007).
+            focus,
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
             geometry: Geometries::default(),
@@ -610,9 +615,27 @@ fn opaque_over(bg: Hsla, fg: Hsla) -> Hsla {
     }
 }
 
+/// The display lines of `projection`, read from its persistent Rope when it
+/// has one: a projection keeps its predecessor's nodes across an edit, and
+/// `text()` would copy the whole display into one string on every repaint.
+fn display_lines(projection: &dyn SourceProjection) -> Vec<String> {
+    let Some(rope) = projection.display_rope() else {
+        return projection.text().split('\n').map(str::to_owned).collect();
+    };
+    let mut lines = vec![String::new()];
+    for chunk in rope.chunks() {
+        let mut parts = chunk.split('\n');
+        if let (Some(line), Some(first)) = (lines.last_mut(), parts.next()) {
+            line.push_str(first);
+        }
+        lines.extend(parts.map(str::to_owned));
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_display_items(
-    source_text: &str,
+    source_text: &Rope,
     projection: Option<&dyn SourceProjection>,
     block_renderer: Option<&BlockRenderer>,
     text_width: Pixels,
@@ -622,7 +645,7 @@ fn build_display_items(
     cx: &mut App,
 ) -> Vec<DisplayItem> {
     if let Some(proj) = projection {
-        let display = proj.text();
+        let lines = display_lines(proj);
         let styles = proj.styles();
         let scales = proj.line_scales();
         let proj_markers = proj.markers();
@@ -680,7 +703,8 @@ fn build_display_items(
         let mut block_idx = 0usize;
         let mut prev_was_quote = false;
 
-        for (ix, line) in display.split('\n').enumerate() {
+        for (ix, line) in lines.iter().enumerate() {
+            let line = line.as_str();
             let line_end = line_start + line.len();
 
             while block_idx < blocks.len() && blocks[block_idx].lines.end <= ix {
@@ -692,15 +716,16 @@ fn build_display_items(
                         if let Some(renderer) = block_renderer {
                             let src_start = block.source.start.0.min(source_text.len());
                             let src_end = block.source.end.0.min(source_text.len());
+                            // Only the block's own bytes are copied out of the Rope.
                             let block_src = if src_start <= src_end
                                 && source_text.is_char_boundary(src_start)
                                 && source_text.is_char_boundary(src_end)
                             {
-                                &source_text[src_start..src_end]
+                                source_text.slice(src_start..src_end).to_string()
                             } else {
-                                ""
+                                String::new()
                             };
-                            let element = renderer(block, block_src, text_width, window, cx);
+                            let element = renderer(block, &block_src, text_width, window, cx);
                             items.push(DisplayItem::RenderedBlock {
                                 key: block.key,
                                 source: src_start..src_end,
@@ -858,6 +883,7 @@ fn build_display_items(
     // Fallback: exact source lines (1:1 byte map) when no projection is active yet.
     let mut items = Vec::new();
     let mut line_start = 0usize;
+    let source_text = source_text.to_string();
     for (ix, line) in source_text.split('\n').enumerate() {
         let line_end = line_start + line.len();
         let map: Vec<usize> = (line_start..=line_end).collect();
@@ -1465,7 +1491,7 @@ impl Render for LivePreviewHost {
         let theme_decorations = projection.as_deref().and_then(|p| p.decorations()).cloned();
 
         let items = build_display_items(
-            &snapshot.text,
+            snapshot.text.rope(),
             projection.as_deref(),
             self.block_renderer.as_ref(),
             text_width,

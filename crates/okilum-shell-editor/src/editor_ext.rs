@@ -3,9 +3,109 @@
 //! Replaces the retired `0118` Kit patch using GPUI Kit 1.0.0's public
 //! `EditorState::document_revision()`, `text()`, and `replace_source_edits()`.
 use crate::projection::{SourceSnapshot, SourceStamp, SourceText};
-use gpui::{Context, Window};
-use gpui_base::input::EditorState;
+use gpui::{App, Context, Entity, Window};
+use gpui_base::input::{EditorState, InputEdit, InputEditsEvent};
+use ropey::Rope;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+
+/// The current revision of each tracked editor, with its edit ancestry.
+///
+/// Kit 1.0 keeps only a `Rope` and a revision counter, so a snapshot built
+/// from them is a new revision without ancestry on every call. Providers then
+/// cannot remap an accepted projection across a keystroke, and two reads of
+/// the same text look like different notes (#4007). The lineage is rebuilt
+/// from Kit's edit receipts, each carrying the edit and the Rope right after
+/// it, as the retired `0118` patch did inside the state. Rope identity is
+/// checked in O(1) with `ropes_are_instances`; note bytes are never compared.
+struct Lineage {
+    /// `document_revision()` of `text`, when known.
+    generation: Option<u64>,
+    text: Option<SourceText>,
+}
+
+thread_local! {
+    static LINEAGES: RefCell<HashMap<u64, Lineage>> = RefCell::new(HashMap::new());
+}
+
+fn same_rope(a: &Rope, b: &Rope) -> bool {
+    ropey::extra::esoterica::ropes_are_instances(a, b)
+}
+
+/// `text` extended by the receipts it does not contain yet. `None` when the
+/// receipts do not continue `text`.
+fn replay(text: &SourceText, edits: &[(InputEdit, Rope)]) -> Option<SourceText> {
+    let start = edits
+        .iter()
+        .rposition(|(_, after)| same_rope(after, text.rope()))
+        .map_or(0, |at| at + 1);
+    let mut text = text.clone();
+    for (edit, after) in &edits[start..] {
+        let old = edit.start_byte..edit.old_end_byte;
+        let inserted = edit.new_end_byte.checked_sub(edit.start_byte)?;
+        if old.start > old.end
+            || old.end > text.len()
+            || text.len() - old.len() + inserted != after.len()
+        {
+            return None;
+        }
+        text = text.edited(after.clone(), old, inserted);
+    }
+    Some(text)
+}
+
+/// Keep one `SourceText` per revision of `input`, with edit ancestry.
+///
+/// Idempotent per editor. The entry is dropped with the editor, so a later
+/// state allocated at the same address starts without a stale revision.
+pub fn track_source_lineage(input: &Entity<EditorState>, cx: &mut App) {
+    let document = editor_document_id(input.read(cx));
+    let fresh = LINEAGES.with(|lineages| {
+        let mut lineages = lineages.borrow_mut();
+        if lineages.contains_key(&document) {
+            return false;
+        }
+        lineages.insert(
+            document,
+            Lineage {
+                generation: None,
+                text: None,
+            },
+        );
+        true
+    });
+    if !fresh {
+        return;
+    }
+    // Changes that no snapshot read in between still extend the lineage when
+    // their events arrive, in order.
+    cx.subscribe(input, move |input, event: &InputEditsEvent, cx| {
+        let state = input.read(cx);
+        let Some((_, last)) = event.edits().last() else {
+            return;
+        };
+        LINEAGES.with(|lineages| {
+            let mut lineages = lineages.borrow_mut();
+            let Some(lineage) = lineages.get_mut(&document) else {
+                return;
+            };
+            let text = lineage
+                .text
+                .as_ref()
+                .and_then(|text| replay(text, event.edits()))
+                .unwrap_or_else(|| SourceText::from_rope(last.clone()));
+            lineage.generation =
+                same_rope(text.rope(), state.text()).then(|| state.document_revision());
+            lineage.text = Some(text);
+        });
+    })
+    .detach();
+    cx.observe_release(input, move |_, _| {
+        LINEAGES.with(|lineages| lineages.borrow_mut().remove(&document));
+    })
+    .detach();
+}
 
 /// Stable document identity for an `EditorState` (heap-allocated inside GPUI's `EntityMap`).
 pub fn editor_document_id(editor: &EditorState) -> u64 {
@@ -52,10 +152,38 @@ impl EditorSourceExt for EditorState {
     }
 
     fn source_snapshot(&self) -> SourceSnapshot {
-        SourceSnapshot {
-            stamp: self.source_stamp(),
-            text: SourceText::from_rope(self.text().clone()),
-        }
+        let stamp = self.source_stamp();
+        let current = self.text();
+        let text = LINEAGES.with(|lineages| {
+            let mut lineages = lineages.borrow_mut();
+            let Some(lineage) = lineages.get_mut(&stamp.document) else {
+                return SourceText::from_rope(current.clone());
+            };
+            if let Some(text) = &lineage.text {
+                if lineage.generation == Some(stamp.generation) && same_rope(text.rope(), current) {
+                    return text.clone();
+                }
+            }
+            // A read right after an edit, before its event is delivered,
+            // continues the lineage from the change's own receipts. Receipts
+            // that start before `text` must account for every revision since.
+            let edits = self.last_input_edits();
+            let continued = lineage.text.as_ref().and_then(|text| {
+                let contains = edits.iter().any(|(_, after)| same_rope(after, text.rope()));
+                let revisions = lineage
+                    .generation
+                    .map(|generation| stamp.generation.wrapping_sub(generation));
+                (contains || revisions == Some(edits.len() as u64))
+                    .then(|| replay(text, edits))
+                    .flatten()
+                    .filter(|text| same_rope(text.rope(), current))
+            });
+            let text = continued.unwrap_or_else(|| SourceText::from_rope(current.clone()));
+            lineage.generation = Some(stamp.generation);
+            lineage.text = Some(text.clone());
+            text
+        });
+        SourceSnapshot { stamp, text }
     }
 
     fn replace_source_range(
