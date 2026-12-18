@@ -61,8 +61,7 @@ gpui_sum_tree = { opt-level = 3 }
 ropey = { opt-level = 3 }
 # PDF pages rasterize on the CPU; unoptimised they take seconds each (#477).
 
-# Diagnostic cross-build: GPUI compiles HLSL at runtime on Windows.
-# Its offline shader build requires a Windows-hosted fxc.exe build script.
+# Windows diagnostics and releases use embedded D3D11 bytecode from fxc.exe.
 [profile.windows-diagnostic]
 inherits = "release"
 debug-assertions = true
