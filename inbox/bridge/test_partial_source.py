@@ -200,6 +200,48 @@ class PartialRunnerTests(unittest.TestCase):
                 self.assertLessEqual(len(self.source.history_calls), 2)
                 self.assertEqual((op['state'], len(self.source.sent)), ('uncertain', 1))
 
+    def test_history_budget_is_per_poll_not_per_operation(self):
+        # Accepted operations never become delivered, so they are reconciled on
+        # every poll. Their rows scroll out; recovery must not repeat per op.
+        op, old = self.lose_ack_then_scroll_out()
+        for n in range(100):
+            self.source.publish('pilot-thread', [], cursor='older' if n == 0 else f'c{n}',
+                                nextCursor=f'c{n + 1}', hasMoreHistory=True)
+        for _ in range(5):
+            extra = copy.deepcopy(op)
+            extra['request']['operation_id'] = str(t3_questions.uuid.uuid4())
+            extra['state'] = 'accepted'
+            self.inbox.ops.append(extra)
+        self.source.history_calls.clear(); self.source.snapshot_calls = 0
+        observed = len(self.inbox.observations)
+        self.assertEqual(self.runner.step(), ['pilot-thread'])
+        self.assertLessEqual(len(self.source.history_calls), t3_questions.HISTORY_PAGES)
+        # One bounded read per thread (plus the post-history recheck).
+        self.assertLessEqual(self.source.snapshot_calls, 2 * len(THREADS['thread_ids']))
+        # The held question is not refreshed; the healthy one once per poll.
+        pushed = [q['source']['thread_id'] for q, _ in self.inbox.observations[observed:]]
+        self.assertEqual(pushed, ['other-thread'])
+        self.assertEqual((op['state'], len(self.source.sent)), ('uncertain', 1))
+
+    def test_dispatch_rereads_the_source_after_the_poll_observation(self):
+        op = self.enqueue()
+        reads = []
+        original = self.source.snapshot
+        def snapshot(thread):
+            reads.append(thread)
+            value = original(thread)
+            if thread == 'pilot-thread' and reads.count(thread) == 2:
+                # The worker was replaced between the poll and the dispatch.
+                value['snapshotSequence'] += 1
+                value['projection']['runtimeRequests'][0]['responseCapability'] = {
+                    'type': 'live', 'providerSessionId': 'session-2'}
+            return value
+        self.source.snapshot = snapshot
+        self.runner.step()
+        self.assertEqual(reads.count('pilot-thread'), 2)
+        self.assertEqual(self.source.sent, [])
+        self.assertEqual((op['state'], op['error_code']), ('rejected', 'source_stale'))
+
     def test_history_read_against_a_changed_snapshot_is_discarded(self):
         op, old = self.lose_ack_then_scroll_out()
         self.source.publish('pilot-thread', old)
