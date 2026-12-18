@@ -437,17 +437,20 @@ class Runner:
         self.ready_threads = set()
         self.partial = {}
 
-    def observe(self, thread):
+    def observe(self, thread, recover=True):
+        """`recover=False` is the pre-dispatch read: the target question is
+        pending, so its row is in the window. It walks no history and leaves
+        the poll's partial report alone; rows it lacks are only not refreshed."""
         snapshot = self.source.snapshot(thread)
-        missing = missing_items(snapshot)
+        missing = missing_items(snapshot) if recover else set()
         history = recover_history(self.source, thread, snapshot, missing) if missing else {}
         sequence, records, incomplete = project(snapshot, self.config, thread, history)
         self.journal.observe(thread, sequence, records)
         for question, _ in records.values():
             self.inbox.observe(question, sequence)
-        if incomplete:
+        if recover and incomplete:
             self.partial[thread] = incomplete
-        else:
+        elif recover:
             self.partial.pop(thread, None)
         return records, incomplete
 
@@ -457,15 +460,19 @@ class Runner:
         A partial thread never blocks healthy threads. Its unrecoverable
         questions are not re-observed, so Inbox shows them as stale and locks
         replies; their operations are left untouched until a full refresh.
+
+        Each thread is read, and its history recovered, once per poll; the
+        operations reconcile against that observation. Accepted operations
+        stay open for good, so per-operation reads would multiply the history
+        budget by their count. Only an actual dispatch reads the source again.
         """
         operations = list(self.inbox.operations())
         if self.quarantine is None:
             self.quarantine = {o['request']['operation_id'] for o in operations if o['state'] == 'queued'}
-        observed = set()
+        observed = {}
         for thread in self.config['thread_ids']:
             try:
-                self.observe(thread)
-                observed.add(thread)
+                observed[thread] = self.observe(thread)
             except Unavailable as error:
                 if str(error) != 'partial_source':
                     raise
@@ -478,25 +485,28 @@ class Runner:
                 continue  # Partial thread: held until a full refresh.
             try:
                 self.reconcile(operation, recovery=operation['request']['operation_id'] in self.quarantine
-                               or thread not in self.ready_threads)
+                               or thread not in self.ready_threads, observation=observed.get(thread))
             except Unavailable as error:
                 # The pre-dispatch read can turn partial too: hold this thread only.
                 if str(error) != 'partial_source':
                     raise
                 self.partial[thread] = None
-                observed.discard(thread)
-        self.ready_threads |= observed
+                observed.pop(thread, None)
+        self.ready_threads |= observed.keys()
         return sorted(self.partial)
 
-    def reconcile(self, op, recovery):
+    def reconcile(self, op, recovery, observation=None):
         q = op['question']
         source = q['source']
         require(source['kind'] == 't3' and source['instance_id'] == self.config['instance_id'] and
                 source['project_id'] == self.config['source_project_id'] and
                 q['project_id'] == self.config['project_id'] and
                 source['thread_id'] in self.config['thread_ids'], 'operation_scope')
-        # Fresh authoritative snapshot immediately before any attempted response.
-        records, incomplete = self.observe(source['thread_id'])
+        if observation is None or (op['state'] == 'queued' and not recovery and
+                                   self._dispatchable(q, observation)):
+            # Fresh authoritative snapshot immediately before any attempted response.
+            observation = self.observe(source['thread_id'], recover=observation is None)
+        records, incomplete = observation
         if q['id'] in incomplete:
             # The request exists but its question row is unrecoverable right
             # now. Partial data neither withdraws nor acknowledges it.
@@ -550,6 +560,14 @@ class Runner:
         # A receipt means accepted, not delivered. Lost receipts are reconciled
         # on a later step without invoking respond again.
         self.inbox.advance(op, 'accepted')
+
+    @staticmethod
+    def _dispatchable(q, observation):
+        """The poll observation would let this queued reply be sent."""
+        current = observation[0].get(q['id'])
+        return (current is not None and current[0]['source'] == q['source'] and
+                current[0]['state'] == 'pending' and current[0]['can_reply'] and
+                current[0]['source_revision'] == q['source_revision'])
 
 
 def private_json(path):

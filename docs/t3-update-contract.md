@@ -14,7 +14,7 @@ Upstream commit `553203c57b780cef9fb30ad835d759befe0dcb7c` removed `payloadBudge
 
 `inbox/bridge/t3_questions.py:58–59` requires the removed `payloadBudgetExceeded` to be explicitly `False`; modern omission becomes `None` and deterministically yields `partial_source`. Proposed fix: validate modern `hasMoreHistory == false` plus an explicitly present null history cursor, validate the legacy flag only when present, and preserve request/item joins and fail-closed withdrawal safeguards. This is a source-level diagnosis; no live pilot poll, restart, repair or deployment was performed.
 
-Fixed by #2344: the question bridge applies exactly this completeness rule and recovers or holds question rows outside the bounded window (see `inbox/bridge/README.md`). The launch observer in `t3_launch.py` still requires the legacy flag.
+Fixed by #2344: the question bridge applies exactly this completeness rule and recovers or holds question rows outside the bounded window (see `inbox/bridge/README.md`). The launch observer in `t3_launch.py` uses the same rule since #3944.
 
 ## Safety and evidence
 

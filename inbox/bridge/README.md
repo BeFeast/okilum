@@ -95,6 +95,10 @@ a snapshot is complete only with `hasMoreHistory: false` and an explicit null
   different `snapshotSequence`, an unreachable endpoint or a snapshot that moved
   while paging leaves the row unrecovered. Inherited rows never answer a request
   of this thread.
+- The budget is per thread per poll. Each poll reads every thread and walks its
+  history once; open operations (accepted ones stay open for good) reconcile
+  against that observation. Only a reply about to be sent reads the source
+  again, without history, right before dispatch.
 - An unrecovered question is **held**: it is not re-observed, withdrawn or
   acknowledged, and its operations are left untouched. Inbox shows it as stale
   (`source_fresh: false`, "Reconnecting") and refuses new replies after 30 s.
