@@ -632,15 +632,12 @@ fn formatted_rows(rows: usize) -> String {
     }
 }
 
-/// Whole-document relayouts recorded since the editor started.
+/// Buffer lines re-wrapped since the last call, through the next frame.
+/// Kit 1.0 (#4007): the editor counts them, as its layout frames did before.
 fn rewrapped_lines(f: &Fixture, visual: &mut VisualTestContext) -> usize {
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    f.input.read_with(visual, |input, _| {
-        input
-            .layout_diagnostics()
-            .map(|d| d.relayouts as usize)
-            .unwrap_or(0)
-    })
+    f.input
+        .update(visual, |input, _| input.take_rewrapped_lines() as usize)
 }
 
 /// #2804: applying a multi-MB Format/Repair result, and undoing it, re-wraps

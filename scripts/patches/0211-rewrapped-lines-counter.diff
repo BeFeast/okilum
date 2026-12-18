@@ -1,0 +1,146 @@
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+index 94864c80..57a9543b 100644
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -628,6 +628,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) cursor_surrounding_lines: Option<usize>,
+     pub(super) blink_cursor: Entity<BlinkCursor>,
+     layout_diagnostics: Option<std::cell::Cell<LayoutDiagnostics>>,
++    /// [`DisplayMap::rewrapped_lines`] at the last [`Self::take_rewrapped_lines`].
++    rewrapped_lines_taken: u64,
+     pub(super) last_relayout: Option<Relayout>,
+     pub(super) loading: bool,
+     /// The cursors and selections.
+@@ -1221,6 +1223,16 @@ impl<M: InputModeKind> InputBaseState<M> {
+         self.layout_diagnostics.as_ref().map(std::cell::Cell::get)
+     }
+ 
++    /// Buffer lines wrapped since the last call (all of them on the first):
++    /// an edit re-wraps the lines it changes, a new wrap width the lines whose
++    /// rows change (Okilum #2804).
++    pub fn take_rewrapped_lines(&mut self) -> u64 {
++        let now = self.display_map.rewrapped_lines();
++        let since = now.saturating_sub(self.rewrapped_lines_taken);
++        self.rewrapped_lines_taken = now;
++        since
++    }
++
+     /// The last re-wrap of the whole document for a new wrap width or
+     /// wrapping indent; `None` before the first. Always recorded: it happens
+     /// on the first frame and on a resize, not per keystroke.
+@@ -1384,6 +1396,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             cursor_surrounding_lines: None,
+             blink_cursor,
+             layout_diagnostics: None,
++            rewrapped_lines_taken: 0,
+             last_relayout: None,
+             undo_manager,
+             inline_tokens: None,
+diff --git a/crates/base/src/input/editor/display_map/display_map.rs b/crates/base/src/input/editor/display_map/display_map.rs
+index 35fc2849..9c5aa396 100644
+--- a/crates/base/src/input/editor/display_map/display_map.rs
++++ b/crates/base/src/input/editor/display_map/display_map.rs
+@@ -106,6 +106,13 @@ impl DisplayMap {
+     /// of edits. Scrolling and inline completion ghost lines do not change it,
+     /// nor does a [`crate::input::SpacerProvider`] answering with the spacers
+     /// already shown.
++    /// Buffer lines wrapped since the map was made. Rows an edit or a rewrap
++    /// kept are not counted, so the change across an edit is what it cost
++    /// (Okilum #2804).
++    pub fn rewrapped_lines(&self) -> u64 {
++        self.wrap_map.wrapper().rewrapped_lines()
++    }
++
+     #[inline]
+     pub fn version(&self) -> usize {
+         self.rows_version().wrapping_add(self.spacers_version)
+diff --git a/crates/base/src/input/editor/display_map/text_wrapper.rs b/crates/base/src/input/editor/display_map/text_wrapper.rs
+index 1455c8de..3d931a70 100644
+--- a/crates/base/src/input/editor/display_map/text_wrapper.rs
++++ b/crates/base/src/input/editor/display_map/text_wrapper.rs
+@@ -543,6 +543,9 @@ pub(crate) struct TextWrapper {
+     width_measurements: Rc<std::cell::RefCell<WidthMeasurements>>,
+     /// Bumped whenever the lines are wrapped again.
+     version: usize,
++    /// Buffer lines wrapped since the wrapper was made, kept rows not counted:
++    /// what an edit cost (Okilum #2804).
++    rewrapped_lines: u64,
+     /// Whether the font measures printable ASCII by lookup; `None` until first needed.
+     monospace: Option<Option<Rc<MonospaceWidths>>>,
+     scratch: WrapScratch,
+@@ -568,6 +571,7 @@ impl TextWrapper {
+             font_spans: Rc::from([]),
+             width_measurements: Rc::default(),
+             version: 0,
++            rewrapped_lines: 0,
+             monospace: None,
+             scratch: WrapScratch::default(),
+             char_widths: CharWidths::default(),
+@@ -609,6 +613,12 @@ impl TextWrapper {
+ 
+     /// A number that changes whenever the lines are wrapped again.
+     #[inline]
++    /// Buffer lines wrapped since the wrapper was made; rows an edit or a
++    /// rewrap kept are not counted (Okilum #2804).
++    pub(crate) fn rewrapped_lines(&self) -> u64 {
++        self.rewrapped_lines
++    }
++
+     pub(crate) fn version(&self) -> usize {
+         self.version
+     }
+@@ -1472,6 +1482,7 @@ impl TextWrapper {
+ 
+         if self.lines.is_empty() {
+             let last_row = changed_text.offset_to_point(changed_text.len()).row;
++            self.rewrapped_lines += last_row as u64 + 1;
+             let mut lines = LinesFrom::new(changed_text, 0);
+             let items = (0..=last_row).map(|_| {
+                 let (line_start, line_str) = lines
+@@ -1489,10 +1500,12 @@ impl TextWrapper {
+         } else {
+             let mut cursor = self.lines.cursor::<BufferRows>(&());
+             let mut new_tree = SumTree::new(&());
++            let mut rewrapped = 0;
+             for &(old_start_row, old_end_row, new_start_row, new_end_row) in row_splices {
+                 new_tree.append(cursor.slice(&BufferRows(old_start_row), Bias::Right), &());
+                 cursor.seek_forward(&BufferRows(old_end_row + 1), Bias::Right);
+ 
++                rewrapped += (new_end_row - new_start_row + 1) as u64;
+                 let mut lines = LinesFrom::new(changed_text, new_start_row);
+                 let items = (new_start_row..=new_end_row).map(|_| {
+                     let (line_start, line_str) = lines
+@@ -1511,6 +1524,7 @@ impl TextWrapper {
+             new_tree.append(cursor.suffix(), &());
+             drop(cursor);
+             self.lines = new_tree;
++            self.rewrapped_lines += rewrapped;
+         }
+ 
+         self.text = changed_text.clone();
+@@ -1547,6 +1561,7 @@ impl TextWrapper {
+ 
+         if reuse_rows {
+             let mut previous = self.lines.iter();
++            let mut rewrapped = 0;
+             let mut lines = LinesFrom::new(changed_text, new_start_row);
+             let items = (new_start_row..=new_end_row).map(|_| {
+                 let (line_start, line_str) = lines
+@@ -1557,6 +1572,7 @@ impl TextWrapper {
+                 {
+                     return previous.clone();
+                 }
++                rewrapped += 1;
+                 Self::wrap_line_item(
+                     wrap_width,
+                     wrapping_indent,
+@@ -1568,7 +1584,9 @@ impl TextWrapper {
+             let new_tree = SumTree::from_iter(items, &());
+             drop(previous);
+             self.lines = new_tree;
++            self.rewrapped_lines += rewrapped;
+         } else {
++            self.rewrapped_lines += (new_end_row - new_start_row + 1) as u64;
+             let mut lines = LinesFrom::new(changed_text, new_start_row);
+             let items = (new_start_row..=new_end_row).map(|_| {
+                 let (line_start, line_str) = lines
