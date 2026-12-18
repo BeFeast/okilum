@@ -190,10 +190,10 @@ fn issue2953_live_preview_hover_shows_the_latin_form(cx: &mut TestAppContext) {
     assert_eq!(hover_text(visual, &input, &stale, term + 2), None);
 
     // The real pointer reaches the hover over the marked term in Live.
-    let point = input.read_with(visual, |input, _| {
-        input
-            .range_to_bounds(&(term..term + "Воркер".len()))
-            .expect("marked term has native bounds")
+    let point = visual.update(|_, cx| {
+        reader
+            .painted_range_bounds(term..term + "Воркер".len(), cx)
+            .expect("marked term has painted bounds")
             .center()
     });
     visual.simulate_mouse_move(point, None, Modifiers::default());
@@ -244,13 +244,16 @@ fn issue2953_live_preview_hover_shows_the_latin_form(cx: &mut TestAppContext) {
 /// Move the real pointer onto `range` and return the popup it shows.
 fn pointer_hover(
     visual: &mut VisualTestContext,
+    reader: &AgentLanguageReader,
     input: &Entity<gpui_component::input::EditorState>,
     range: std::ops::Range<usize>,
 ) -> Option<String> {
-    let point = input.read_with(visual, |input, _| {
-        input
-            .range_to_bounds(&range)
-            .expect("term has native bounds")
+    // Kit 1.0 (#4007): the painted editor's geometry, the Live Preview host
+    // in Live Preview, the native input in Source.
+    let point = visual.update(|_, cx| {
+        reader
+            .painted_range_bounds(range, cx)
+            .expect("term has painted bounds")
             .center()
     });
     visual.simulate_mouse_move(point, None, Modifiers::default());
@@ -311,7 +314,7 @@ fn issue2953_hover_never_outlives_its_text_or_publication(cx: &mut TestAppContex
     let old = "Latin form: worker\n";
 
     // Case 1: a policy-only change never leaves the old form on screen.
-    let shown = pointer_hover(visual, &input, range.clone()).expect("Live term popup");
+    let shown = pointer_hover(visual, &reader, &input, range.clone()).expect("Live term popup");
     assert!(shown.contains(old), "{shown}");
     std::fs::write(
         root.join("@Schema/language.yaml"),
@@ -337,7 +340,7 @@ fn issue2953_hover_never_outlives_its_text_or_publication(cx: &mut TestAppContex
             "stale Latin form after policy change: {shown}"
         );
     }
-    let shown = pointer_hover(visual, &input, range.start + 2..range.end)
+    let shown = pointer_hover(visual, &reader, &input, range.start + 2..range.end)
         .expect("the term hovers again with the new publication");
     assert!(shown.contains("Latin form: worker-new"), "{shown}");
 
@@ -360,8 +363,8 @@ fn issue2953_hover_never_outlives_its_text_or_publication(cx: &mut TestAppContex
     );
     let current = input.read_with(visual, |input, _| input.text().to_string());
     let term = current.find("Воркер").unwrap();
-    let shown =
-        pointer_hover(visual, &input, term..term + "Воркер".len()).expect("Source term popup");
+    let shown = pointer_hover(visual, &reader, &input, term..term + "Воркер".len())
+        .expect("Source term popup");
     assert!(shown.contains("Latin form: worker-new"), "{shown}");
     visual.simulate_input("y");
     visual.run_until_parked();

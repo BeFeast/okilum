@@ -29,6 +29,10 @@ mod display_metadata;
 #[path = "source_presentation/punctuation_editor_tests.rs"]
 mod punctuation_editor_tests;
 
+#[cfg(test)]
+#[path = "source_presentation/live_hanging_prefix_hit_tests.rs"]
+mod live_hanging_prefix_hit_tests;
+
 #[path = "source_presentation/code_languages.rs"]
 pub mod code_languages;
 

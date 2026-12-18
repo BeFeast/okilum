@@ -3,7 +3,6 @@
 //! `okilum_shell_text::gutter_tests` (#3241).
 use ::core::prelude::v1::test;
 use gpui::*;
-use gpui_component::input::EditorState;
 use okilum_shell::document_link_landing_fixture::{self as harness, DocReader, Launch};
 
 fn frame(visual: &mut VisualTestContext) {
@@ -40,29 +39,40 @@ fn fixture<'a>(
     (reader, visual, dir)
 }
 
-fn positions(input: &EditorState, range: std::ops::Range<usize>) -> Vec<Point<Pixels>> {
-    let text = input.value();
-    text[range.clone()]
-        .char_indices()
-        .map(|(at, _)| {
-            let at = range.start + at;
-            input
-                .range_to_bounds(&(at..at))
-                .expect("painted source byte")
-                .origin
-        })
-        .collect()
+/// Kit 1.0 (#4007): Live Preview is painted by the host, so geometry is read
+/// from the painted editor through the Reader, not the native input.
+fn positions(
+    reader: &DocReader,
+    cx: &mut VisualTestContext,
+    range: std::ops::Range<usize>,
+) -> Vec<Point<Pixels>> {
+    reader.read_with(cx, |r| {
+        let text = r.editing_input().unwrap().read(r.cx()).value();
+        text[range.clone()]
+            .char_indices()
+            .map(|(at, _)| {
+                let at = range.start + at;
+                r.editing_range_to_bounds(at..at)
+                    .expect("painted source byte")
+                    .origin
+            })
+            .collect()
+    })
 }
 
-fn assert_rows(input: &EditorState, body: std::ops::Range<usize>) -> Vec<Point<Pixels>> {
-    let positions = positions(input, body);
+fn assert_rows(
+    reader: &DocReader,
+    cx: &mut VisualTestContext,
+    body: std::ops::Range<usize>,
+) -> Vec<Point<Pixels>> {
+    let positions = positions(reader, cx, body);
+    let bounds = reader.read_with(cx, |r| r.editing_bounds().unwrap());
     let first = positions[0];
     let mut rows = std::collections::BTreeMap::<u32, Pixels>::new();
     for position in &positions {
         assert!(
-            position.x <= input.input_bounds().right() + px(1.),
-            "body {position:?} overflows editor {:?}",
-            input.input_bounds()
+            position.x <= bounds.right() + px(1.),
+            "body {position:?} overflows editor {bounds:?}"
         );
         rows.entry(f32::from(position.y).to_bits())
             .and_modify(|left| *left = (*left).min(position.x))
@@ -75,7 +85,10 @@ fn assert_rows(input: &EditorState, body: std::ops::Range<usize>) -> Vec<Point<P
     for left in rows.values() {
         assert!(
             (*left - first.x).abs() <= px(1.),
-            "continuation {left:?} must align under item text {first:?}"
+            "continuation {left:?} must align under item text {first:?}; rows {:?}",
+            rows.iter()
+                .map(|(y, x)| (f32::from_bits(*y), *x))
+                .collect::<Vec<_>>()
         );
     }
     positions
@@ -118,10 +131,13 @@ fn gutter_large_live_preview_caret_reveal_moves_text_at_most_one_pixel(cx: &mut 
     for start in starts {
         input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
         frame(visual);
-        let before = input.read_with(visual, |i, _| assert_rows(i, start..start + words.len()));
+        let before = assert_rows(&reader, visual, start..start + words.len());
         let marker = start + words.find("**").unwrap();
-        let hidden_width = input.read_with(visual, |i, _| {
-            i.range_to_bounds(&(marker..marker + 2)).unwrap().size.width
+        let hidden_width = reader.read_with(visual, |r| {
+            r.editing_range_to_bounds(marker..marker + 2)
+                .unwrap()
+                .size
+                .width
         });
         assert!(
             hidden_width < px(1.),
@@ -131,25 +147,27 @@ fn gutter_large_live_preview_caret_reveal_moves_text_at_most_one_pixel(cx: &mut 
         for caret in [start - 1, start, start + words.find("bold").unwrap(), 0] {
             input.update(visual, |i, cx| i.set_selected_range(caret..caret, cx));
             frame(visual);
-            input.read_with(visual, |i, _| {
-                assert_rows(i, start..start + words.len());
-                if caret == marker + 2 {
-                    let revealed_width =
-                        i.range_to_bounds(&(marker..marker + 2)).unwrap().size.width;
-                    assert!(
-                        revealed_width > hidden_width + px(1.),
-                        "positive control: item {start}, caret {caret} revealed inline markers: {hidden_width:?} -> {revealed_width:?}"
-                    );
-                }
-                let after = positions(i, start..start + "Anchor".len());
-                for (old, new) in before.iter().zip(after) {
-                    max_shift = max_shift.max(f32::from((old.x - new.x).abs()));
-                    assert!(
-                        (old.x - new.x).abs() <= px(1.),
-                        "caret {caret} moved item text: {old:?} -> {new:?}"
-                    );
-                }
-            });
+            assert_rows(&reader, visual, start..start + words.len());
+            if caret == marker + 2 {
+                let revealed_width = reader.read_with(visual, |r| {
+                    r.editing_range_to_bounds(marker..marker + 2)
+                        .unwrap()
+                        .size
+                        .width
+                });
+                assert!(
+                    revealed_width > hidden_width + px(1.),
+                    "positive control: item {start}, caret {caret} revealed inline markers: {hidden_width:?} -> {revealed_width:?}"
+                );
+            }
+            let after = positions(&reader, visual, start..start + "Anchor".len());
+            for (old, new) in before.iter().zip(after) {
+                max_shift = max_shift.max(f32::from((old.x - new.x).abs()));
+                assert!(
+                    (old.x - new.x).abs() <= px(1.),
+                    "caret {caret} moved item text: {old:?} -> {new:?}"
+                );
+            }
         }
     }
     eprintln!(

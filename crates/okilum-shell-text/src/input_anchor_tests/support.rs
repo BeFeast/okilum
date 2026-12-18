@@ -1,5 +1,5 @@
 use gpui::*;
-use gpui_component::input::EditorState;
+use okilum_shell_editor::live_preview_host::LivePreviewHost;
 
 /// Where the editor drew, read right after a draw.
 pub struct Frame {
@@ -10,21 +10,23 @@ pub struct Frame {
 }
 
 /// Draw one frame, as a slow machine would between a key and the next task.
+/// Kit 1.0 (#4007): the Live Preview host paints the projection, so it is
+/// the editor measured here.
 pub fn draw(
-    input: &Entity<EditorState>,
+    host: &Entity<LivePreviewHost>,
     reference: usize,
     visual: &mut VisualTestContext,
 ) -> Frame {
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    input.read_with(visual, |input, _| {
-        let cursor = input.cursor();
+    host.read_with(visual, |host, cx| {
+        let cursor = host.input().read(cx).cursor();
         Frame {
-            view: input.input_bounds(),
-            caret: input.range_to_bounds(&(cursor..cursor)),
-            reference: input
+            view: host.input_bounds(),
+            caret: host.range_to_bounds(&(cursor..cursor)),
+            reference: host
                 .range_to_bounds(&(reference..reference))
                 .map(|bounds| bounds.top()),
-            line: input.cursor_layout().expect("a painted caret").1,
+            line: host.cursor_layout(cx).expect("a painted caret").1,
         }
     })
 }
