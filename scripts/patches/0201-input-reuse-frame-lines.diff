@@ -1,0 +1,167 @@
+diff --git a/crates/base/src/input/base/element.rs b/crates/base/src/input/base/element.rs
+--- a/crates/base/src/input/base/element.rs
++++ b/crates/base/src/input/base/element.rs
+@@ -4583,6 +4583,51 @@
+             .deferred_scroll_offset
+             .map_or_else(|| state.scroll_handle.offset().x, |offset| offset.x);
+         let text_window = Self::text_window(&state, scroll_x, text_width, window);
++        // A large unwrapped document repainted with the same inputs reuses
++        // the last frame's lines (Okilum #2803: caret blink, popup hover).
++        let frame_key = (state.is_multi_line()
++            && !state.soft_wrap
++            && !state.masked
++            && !state.tokens_visible()
++            && state.text.len() > 256 * 1024
++            && state.ime_marked_range.is_none()
++            && document_colors.is_empty()
++            && whitespace_indicators.is_none())
++        .then(|| {
++            let advance = state.long_lines.borrow_mut().advance(window);
++            super::layout::FrameLinesKey {
++                document_revision: state.document_revision,
++                visible_buffer_lines: last_layout.visible_buffer_lines.clone(),
++                shaped_display_rows: shaped_display_rows.clone(),
++                columns: text_window
++                    .as_ref()
++                    .zip(advance)
++                    .map(|(visible, advance)| window_columns(visible, advance, usize::MAX)),
++                text_size,
++                scale_factor: window.scale_factor(),
++                text_width,
++                text_align: state.text_align,
++                paragraph_direction: state.paragraph_direction,
++                runs: runs.clone(),
++            }
++        });
++        let frame_hit = frame_key.as_ref().and_then(|key| {
++            state
++                .frame_lines
++                .borrow()
++                .as_ref()
++                .filter(|frame| frame.key == *key)
++                .map(|frame| {
++                    (
++                        frame.lines.clone(),
++                        frame.painted.clone(),
++                        frame.painted_columns.clone(),
++                    )
++                })
++        });
++        let lines = if let Some((lines, _, _)) = &frame_hit {
++            lines.clone()
++        } else {
+         let mut lines = Self::layout_lines(
+             &state,
+             &display_text,
+@@ -4613,6 +4658,8 @@
+                 line.start_align()
+             };
+         }
++        Rc::new(lines)
++        };
+ 
+         let mut longest_line_width = wrap_width.unwrap_or(px(0.));
+         // 1. Single line
+@@ -4697,7 +4744,13 @@
+                     .map_or(px(0.), |cache| cache.unwrapped_width)
+             };
+         }
+-        last_layout.lines = Rc::new(lines);
++        let frame_lines = lines.clone();
++        last_layout.lines = lines;
++        let mut painted_columns = frame_key.as_ref().and_then(|key| key.columns.clone());
++        if let Some((_, painted, columns)) = frame_hit {
++            last_layout.lines = painted;
++            painted_columns = columns;
++        }
+ 
+         let (ghost_first_line, ghost_lines) = Self::layout_inline_completion(
+             state,
+@@ -4814,10 +4867,19 @@
+                 -cursor_scroll_offset.x..(-cursor_scroll_offset.x + text_width.max(px(0.)));
+             let state = self.state.read(cx);
+             let advance = state.long_lines.borrow_mut().advance(window);
++            let needed = advance.map(|advance| window_columns(&visible, advance, usize::MAX));
++            if needed.is_some() && painted_columns != needed && frame_key.is_some() {
++                // A reused frame was painted for other columns: start from
++                // the lines shaped for this frame's window.
++                last_layout.lines = frame_lines.clone();
++                painted_columns = frame_key.as_ref().and_then(|key| key.columns.clone());
++            }
+             if let Some(advance) = advance
+                 && window_columns(previous, advance, usize::MAX)
+                     != window_columns(&visible, advance, usize::MAX)
++                && painted_columns != needed
+             {
++                painted_columns = needed;
+                 let mut lines = Self::layout_lines(
+                     state,
+                     &display_text,
+@@ -4848,6 +4910,12 @@
+                 last_layout.lines = Rc::new(lines);
+             }
+         }
++        *self.state.read(cx).frame_lines.borrow_mut() = frame_key.map(|key| super::layout::FrameLines {
++            key,
++            lines: frame_lines,
++            painted: last_layout.lines.clone(),
++            painted_columns,
++        });
+         last_layout.ghost_lines = current_row
+             .filter(|_| ghost_line_count > 0)
+             .map(|row| (row, ghost_lines_height));
+diff --git a/crates/base/src/input/base/layout.rs b/crates/base/src/input/base/layout.rs
+--- a/crates/base/src/input/base/layout.rs
++++ b/crates/base/src/input/base/layout.rs
+@@ -138,6 +138,32 @@
+     pub(super) document_revision: u64,
+ }
+ 
++/// What shapes the lines of one frame of a large unwrapped document.
++#[derive(PartialEq)]
++pub(super) struct FrameLinesKey {
++    pub(super) document_revision: u64,
++    pub(super) visible_buffer_lines: Vec<usize>,
++    pub(super) shaped_display_rows: Range<usize>,
++    pub(super) columns: Option<Range<usize>>,
++    pub(super) text_size: Pixels,
++    pub(super) scale_factor: f32,
++    pub(super) text_width: Pixels,
++    pub(super) text_align: TextAlign,
++    pub(super) paragraph_direction: bool,
++    pub(super) runs: Vec<gpui::TextRun>,
++}
++
++/// The last frame's shaped lines of a large unwrapped document. A repaint
++/// with the same inputs (caret blink, popup hover) reuses them instead of
++/// laying the visible lines out again. `lines` were shaped for the key's
++/// columns, `painted` for `painted_columns` after the caret moved the window.
++pub(super) struct FrameLines {
++    pub(super) key: FrameLinesKey,
++    pub(super) lines: Rc<Vec<LineLayout>>,
++    pub(super) painted: Rc<Vec<LineLayout>>,
++    pub(super) painted_columns: Option<Range<usize>>,
++}
++
+ impl LastLayout {
+     pub(crate) fn line(&self, row: usize) -> Option<&LineLayout> {
+         let pos = self.visible_buffer_lines.binary_search(&row).ok()?;
+diff --git a/crates/base/src/input/base/state.rs b/crates/base/src/input/base/state.rs
+--- a/crates/base/src/input/base/state.rs
++++ b/crates/base/src/input/base/state.rs
+@@ -718,6 +718,7 @@
+     pub(super) longest_line_width: Cell<Option<(LongestLineKey, Pixels)>>,
+     /// Cell geometry of long visible lines, shaped one window at a time.
+     pub(super) long_lines: std::cell::RefCell<super::long_lines::LongLineCache>,
++    pub(super) frame_lines: std::cell::RefCell<Option<super::layout::FrameLines>>,
+     pub(super) editor_paddings: Edges<Pixels>,
+     /// The style this state paints with: what was projected onto it, with
+     /// every colour left unset resolved from the palette that is current. It
+@@ -1410,6 +1411,7 @@
+             gutter_order: GutterColumn::DEFAULT_ORDER,
+             longest_line_width: Cell::new(None),
+             long_lines: Default::default(),
++            frame_lines: Default::default(),
+             editor_paddings: Edges::default(),
+             deferred_scroll_offset: None,
+             layout_scroll_y_f64: None,

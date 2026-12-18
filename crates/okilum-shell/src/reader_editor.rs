@@ -32,6 +32,7 @@ pub use spelling::fixture as spelling_fixture;
 pub(crate) use spelling::{ApplySpellingCorrection, IgnoreSpellingMatch, ShowSpellingCorrections};
 mod status;
 mod tables;
+mod viewport;
 #[cfg(any(test, feature = "reader-test-support"))]
 pub(crate) mod work;
 mod writing_modes;
@@ -550,6 +551,20 @@ impl Editing {
             ));
     }
 
+    /// Show the store's text after a move. GPUI Kit 1.0 `set_value` is a new
+    /// revision even for the same text, which `is_dirty` reads as an edit: a
+    /// note the move left alone keeps its input, revision and Undo, and a
+    /// rewritten one takes the synced revision as the store's.
+    fn sync_input_to_store(&mut self, window: &mut Window, cx: &mut Context<Reader>) {
+        if *self.input.read(cx).text() == *self.store.text() {
+            return;
+        }
+        let text = self.store.text().to_owned();
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.draft_stamp = self.input.read(cx).source_stamp();
+    }
+
     pub(super) fn input(&self) -> &Entity<EditorState> {
         &self.input
     }
@@ -938,9 +953,11 @@ impl Reader {
                 .as_ref()
                 .map(|editing| editing.input.clone());
             // The Reader opens where the editor was, not at the top (#1296).
-            let place = input
+            let place = self
+                .pane
+                .editing
                 .as_ref()
-                .and_then(|input| input.read(cx).top_visible_line())
+                .and_then(|editing| editing.top_visible_line(cx))
                 .and_then(|line| u32::try_from(line + 1).ok());
             if !self.leave_source(cx) {
                 return;
@@ -1222,6 +1239,7 @@ impl Reader {
         let mut last_embed_hover = None;
         let mut last_code_selection = None;
         let mut last_code_target = None;
+        let mut last_text_stamp = None;
         let highlighting = cx.observe_in(&input, window, move |this, input, window, cx| {
             // Editor/Input are RenderOnce wrappers owned by Reader. Native
             // hover state alone redraws the text engine, not its overlay host.
@@ -1251,6 +1269,45 @@ impl Reader {
                     last_code_target = target;
                     cx.notify();
                 }
+            }
+
+            // Kit 1.0 `set_value` replaces the text without `InputEvent::Change`
+            // (#4007). Live Preview still follows that revision: a provider of
+            // the previous text must not stay accepted for the new one, and a
+            // revision with none accepted yet is classified too. A save right
+            // after `set_value` binds the revision before the deferred Change
+            // below, while the first classification (of the old text) is still
+            // running and is then dropped as obsolete; nothing else would ask
+            // for the new one.
+            let stamp = input.read(cx).source_stamp();
+            // Kit 1.0 `set_value` replaces the text without
+            // `InputEvent::Change` (#4007). A revision this editor has not
+            // bound is reported once, so recovery, Save, block context and
+            // every other Change listener follow it as they did before. An
+            // edit's own Change arrives in the same update as this notify, so
+            // wait for it; a clean reset binds its revision itself.
+            if this.silent_revision(&input, cx) {
+                let input = input.clone();
+                cx.defer_in(window, move |this, _, cx| {
+                    if this.silent_revision(&input, cx) {
+                        input.update(cx, |_, cx| {
+                            cx.emit(gpui_component::input::InputEvent::Change)
+                        });
+                    }
+                });
+            }
+            if last_text_stamp.replace(stamp) != Some(stamp)
+                && this.pane.editing.as_ref().is_some_and(|editing| {
+                    editing.input == input
+                        && editing.live_preview.enabled
+                        && editing
+                            .live_preview
+                            .accepted
+                            .as_ref()
+                            .is_none_or(|provider| provider.source().stamp != stamp)
+                })
+            {
+                this.schedule_live_preview(cx);
             }
 
             if this.pane.editing.as_ref().is_some_and(|editing| {
@@ -3026,7 +3083,7 @@ impl Reader {
                         .pane
                         .editing
                         .as_ref()
-                        .and_then(|editing| editing.input.read(cx).top_visible_line())
+                        .and_then(|editing| editing.top_visible_line(cx))
                         .and_then(|line| u32::try_from(line + 1).ok());
                     this.pane.editing = None;
                     this.ui_state.auto_edit = false;
@@ -3364,15 +3421,10 @@ impl Reader {
                 return;
             };
             let _ = this.update_in(cx, |this, _window, cx| {
-                if this
-                    .pane
-                    .editing
-                    .as_ref()
-                    .is_none_or(|editing| editing.input != input)
-                {
+                let Some(editing) = this.pane.editing.as_ref().filter(|e| e.input == input) else {
                     return;
-                }
-                input.update(cx, |input, cx| {
+                };
+                let placed = input.update(cx, |input, cx| {
                     // Find does not move the editing selection. Its activation
                     // still supersedes an older Reader-to-editor handoff, even
                     // if Find has already closed when this parse completes.
@@ -3382,7 +3434,7 @@ impl Reader {
                         input.search_activation_revision(),
                     ) != untouched
                     {
-                        return;
+                        return false;
                     }
                     // Place the source selection without changing keyboard
                     // focus (including an IME in a later sidebar action).
@@ -3395,8 +3447,12 @@ impl Reader {
                                 character: 0,
                             });
                     input.set_selected_range(offset..offset, cx);
-                    input.scroll_line_to_top(line as usize - 1, cx);
+                    true
                 });
+                if placed {
+                    // The painted viewport scrolls: the host in Live Preview.
+                    editing.scroll_line_to_top(line as usize - 1, cx);
+                }
             });
         })
         .detach();
@@ -3409,12 +3465,18 @@ impl Reader {
         _: &mut Context<Self>,
     ) {
         if let Some(editing) = &self.pane.editing {
-            let input = editing.input.clone();
+            let (live, host, input) = (
+                editing.live_host_painted(),
+                editing.live_host.clone(),
+                editing.input.clone(),
+            );
             window.on_next_frame(move |_, cx| {
-                input.update(cx, |input, cx| {
-                    input
-                        .set_scroll_offset(point(px(offset[0].min(0.)), px(offset[1].min(0.))), cx);
-                });
+                let at = point(px(offset[0].min(0.)), px(offset[1].min(0.)));
+                if live {
+                    host.update(cx, |host, cx| host.set_scroll_offset(at, cx));
+                } else {
+                    input.update(cx, |input, cx| input.set_scroll_offset(at, cx));
+                }
             });
         }
     }
@@ -3430,7 +3492,7 @@ impl Reader {
         self.pane
             .editing
             .as_ref()
-            .map(|editing| editing.input.read(cx).scroll_offset())
+            .map(|editing| editing.scroll_offset(cx))
     }
 
     #[inline(never)]
@@ -3515,7 +3577,10 @@ impl Reader {
             .size_full()
             .into_any_element();
         if editing.markdown {
-            editor
+            okilum_shell_editor::live_preview_host::LivePreviewHost::source_click_capture(
+                &editing.live_host,
+                editor,
+            )
         } else {
             div()
                 .debug_selector(|| "file-edit-body".into())
@@ -4252,9 +4317,7 @@ impl Reader {
     }
     pub(super) fn sync_move_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = self.pane.editing.as_mut() {
-            e.input.update(cx, |input, cx| {
-                input.set_value(e.store.text().to_owned(), window, cx)
-            });
+            e.sync_input_to_store(window, cx);
         }
         self.resume_live_preview(cx);
     }
@@ -4312,6 +4375,17 @@ impl Reader {
     pub(super) fn source_indicator_dirty(&self, cx: &App) -> bool {
         self.source_presentation_status(cx)
             .is_some_and(|status| status.dirty)
+    }
+
+    /// The note's input holds a settled revision its editor has not bound:
+    /// text replaced without `InputEvent::Change` (#4007).
+    fn silent_revision(&self, input: &Entity<EditorState>, cx: &App) -> bool {
+        let state = input.read(cx);
+        self.pane.editing.as_ref().is_some_and(|editing| {
+            editing.input == *input
+                && editing.draft_stamp != state.source_stamp()
+                && !state.ime_composing()
+        })
     }
 
     pub(super) fn source_is_dirty(&self, cx: &App) -> bool {
@@ -4504,9 +4578,7 @@ impl Reader {
                                 r.preview_file(&next, window, cx);
                             }
                         } else if let Some(e) = r.pane.editing.as_mut() {
-                            e.input.update(cx, |input, cx| {
-                                input.set_value(e.store.text().to_owned(), window, cx)
-                            });
+                            e.sync_input_to_store(window, cx);
                         } else {
                             let rel = r.pane.current_rel.clone();
                             r.prepare_document(&rel, None, None, window, cx);
@@ -6033,19 +6105,20 @@ mod tests {
                 });
                 visual.run_until_parked();
                 visual.update(|w, cx| w.draw(cx).clear(cx));
-                let input = reader.read_with(visual, |v, _| {
-                    v.pane.editing.as_ref().unwrap().input.clone()
-                });
-                let line = input
-                    .read_with(visual, |v, _| v.top_visible_line())
-                    .unwrap();
+                let line =
+                    crate::reader_editor::viewport::test_support::top_visible_line(&reader, visual)
+                        .unwrap();
                 assert_eq!(
                     line,
                     2 * block,
                     "{note} live={live_preview}: editor opens at the place"
                 );
                 // Move the editor further down, then leave it with Esc.
-                input.update(visual, |v, cx| v.scroll_line_to_top(2 * (block + 5), cx));
+                crate::reader_editor::viewport::test_support::scroll_line_to_top(
+                    &reader,
+                    visual,
+                    2 * (block + 5),
+                );
                 visual.run_until_parked();
                 visual.update(|w, cx| w.draw(cx).clear(cx));
                 // Esc ends in Dismiss → toggle_source once nothing else is
@@ -6134,8 +6207,9 @@ mod tests {
         let input = reader.read_with(visual, |v, _| {
             v.pane.editing.as_ref().unwrap().input.clone()
         });
+        use crate::reader_editor::viewport::test_support as viewport;
         let scroll_to_bottom = |visual: &mut VisualTestContext| {
-            let bounds = input.read_with(visual, |v, _| v.input_bounds());
+            let bounds = viewport::input_bounds(&reader, visual);
             visual.simulate_event(ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-100000.))),
@@ -6144,20 +6218,19 @@ mod tests {
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
             // Positive control: the edit is out of view before Undo/Redo.
-            input.read_with(visual, |v, _| {
-                assert!(v.scroll_offset().y < px(-500.), "editor actually scrolled");
-            });
+            assert!(
+                viewport::scroll_offset(&reader, visual).y < px(-500.),
+                "editor actually scrolled"
+            );
         };
         let edit_in_view = |visual: &mut VisualTestContext, what: &str| {
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            input.read_with(visual, |v, _| {
-                let caret = v.range_to_bounds(&(0..1)).unwrap();
-                let view = v.input_bounds();
-                assert!(
-                    caret.top() >= view.top() && caret.bottom() <= view.bottom(),
-                    "{what} shows the restored caret: {caret:?} in {view:?}"
-                );
-            });
+            let caret = viewport::range_to_bounds(&reader, visual, &(0..1)).unwrap();
+            let view = viewport::input_bounds(&reader, visual);
+            assert!(
+                caret.top() >= view.top() && caret.bottom() <= view.bottom(),
+                "{what} shows the restored caret: {caret:?} in {view:?}"
+            );
         };
         for live_preview in [false, true] {
             reader.update_in(visual, |v, window, cx| {
@@ -6621,9 +6694,13 @@ mod tests {
             "the formula is drawn, money and an unknown command stay as written"
         );
         let click = |offset: usize, visual: &mut gpui::VisualTestContext| {
-            let position = input.read_with(visual, |input, _| {
-                input.range_to_bounds(&(offset..offset)).unwrap().center()
-            });
+            let position = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader,
+                visual,
+                &(offset..offset),
+            )
+            .unwrap()
+            .center();
             visual.simulate_click(position, gpui::Modifiers::default());
             visual.run_until_parked();
         };
@@ -6639,9 +6716,12 @@ mod tests {
             .expect("the caret in a formula shows its card");
         assert!(visual.debug_bounds("math-preview-formula").is_some());
         assert!(visual.debug_bounds("math-preview-error").is_none());
-        let line = input.read_with(visual, |input, _| {
-            input.range_to_bounds(&(formula..formula + 5)).unwrap()
-        });
+        let line = crate::reader_editor::viewport::test_support::range_to_bounds(
+            &reader,
+            visual,
+            &(formula..formula + 5),
+        )
+        .unwrap();
         assert!(
             card.top() >= line.bottom(),
             "the card sits under the line: {card:?} {line:?}"
@@ -6818,12 +6898,13 @@ mod tests {
             });
             let offset = original.find("היעד").unwrap();
             input.read_with(visual, |input, _| assert_eq!(input.value(), original));
-            let position = input.read_with(visual, |input, _| {
-                input
-                    .range_to_bounds(&(offset..offset + "ה".len()))
-                    .unwrap()
-                    .center()
-            });
+            let position = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader,
+                visual,
+                &(offset..offset + "ה".len()),
+            )
+            .unwrap()
+            .center();
             visual.simulate_click(
                 position,
                 gpui::Modifiers {
@@ -8894,23 +8975,21 @@ mod mode_navigation_tests {
         let assert_cursor_visible = |visual: &mut VisualTestContext, label: &str| {
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            input.read_with(visual, |v, _| {
-                let cursor = v.cursor();
-                let probe = if cursor < v.value().len() {
-                    cursor..cursor + 1
-                } else {
-                    cursor.saturating_sub(1)..cursor
-                };
-                let bounds = v
-                    .range_to_bounds(&probe)
-                    .unwrap_or_else(|| panic!("{label}: cursor at {cursor} not in visible layout"));
-                let view = v.input_bounds();
-                assert!(
-                    bounds.top() >= view.top() - px(2.)
-                        && bounds.bottom() <= view.bottom() + px(2.),
-                    "{label}: cursor bounds {bounds:?} outside viewport {view:?}"
-                );
-            });
+            let (cursor, len) = input.read_with(visual, |v, _| (v.cursor(), v.value().len()));
+            let probe = if cursor < len {
+                cursor..cursor + 1
+            } else {
+                cursor.saturating_sub(1)..cursor
+            };
+            let bounds = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader, visual, &probe,
+            )
+            .unwrap_or_else(|| panic!("{label}: cursor at {cursor} not in visible layout"));
+            let view = crate::reader_editor::viewport::test_support::input_bounds(&reader, visual);
+            assert!(
+                bounds.top() >= view.top() - px(2.) && bounds.bottom() <= view.bottom() + px(2.),
+                "{label}: cursor bounds {bounds:?} outside viewport {view:?}"
+            );
         };
 
         for live_preview in [false, true] {
@@ -8970,10 +9049,12 @@ mod mode_navigation_tests {
             input.update(visual, |i, cx| i.set_selected_range(0..0, cx));
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
-            let top_y = input.read_with(visual, |i, _| i.scroll_offset().y);
+            let top_y =
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y;
             visual.simulate_keystrokes("shift-pagedown shift-pagedown");
             assert_cursor_visible(visual, &format!("{mode} shift-pagedown"));
-            let after_pgdn_y = input.read_with(visual, |i, _| i.scroll_offset().y);
+            let after_pgdn_y =
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y;
             assert!(
                 after_pgdn_y < top_y - px(50.),
                 "{mode}: shift-pagedown must scroll down (was {top_y:?}, now {after_pgdn_y:?})"
@@ -8987,7 +9068,8 @@ mod mode_navigation_tests {
 
             visual.simulate_keystrokes("shift-pageup shift-pageup");
             assert_cursor_visible(visual, &format!("{mode} shift-pageup"));
-            let after_pgup_y = input.read_with(visual, |i, _| i.scroll_offset().y);
+            let after_pgup_y =
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y;
             assert!(
                 after_pgup_y > after_pgdn_y + px(50.),
                 "{mode}: shift-pageup must scroll back up (was {after_pgdn_y:?}, now {after_pgup_y:?})"
@@ -9005,7 +9087,8 @@ mod mode_navigation_tests {
                 "{mode}: {doc_end} selects to end of document"
             );
             assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) < px(-200.),
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y
+                    < px(-200.),
                 "{mode}: {doc_end} scrolls to bottom"
             );
 
@@ -9024,7 +9107,8 @@ mod mode_navigation_tests {
                 "{mode}: {doc_start} selects to start of document"
             );
             assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) >= px(-10.),
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y
+                    >= px(-10.),
                 "{mode}: {doc_start} scrolls back to top"
             );
 
@@ -9037,7 +9121,8 @@ mod mode_navigation_tests {
             }
             assert_cursor_visible(visual, &format!("{mode} shift-down"));
             assert!(
-                input.read_with(visual, |i, _| i.scroll_offset().y) < px(-100.),
+                crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y
+                    < px(-100.),
                 "{mode}: shift-down past viewport bottom must scroll"
             );
 

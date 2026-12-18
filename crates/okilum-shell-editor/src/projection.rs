@@ -27,6 +27,7 @@ pub(crate) fn record_materialized_value_bytes(bytes: usize) {
 /// Explicit block commands check both; recovery snapshots have their own scope.
 pub fn take_materialized_value_bytes() -> usize {
     MATERIALIZED_VALUE_BYTES.with(|count| count.replace(0))
+        + gpui_base::input::take_materialized_value_bytes()
 }
 
 pub fn clip_hit_offset(text: &str, offset: usize, bias: ConcealBias) -> Option<usize> {

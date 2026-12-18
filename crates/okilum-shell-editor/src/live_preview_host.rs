@@ -8,16 +8,16 @@ use crate::editor_ext::EditorSourceExt as _;
 use crate::projection::{
     line_hang, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias, MarkerClick,
     MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations, ProjectionProvider,
-    SourceByte, SourceClick, SourceProjection, SourceSnapshot, WrapAffinity,
+    SourceByte, SourceClick, SourceProjection, SourceSnapshot, SourceStamp, WrapAffinity,
 };
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
     Context, Edges, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
     InteractiveElement as _, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, UTF16Selection,
-    Window,
+    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollEvent,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    UTF16Selection, Window,
 };
 use gpui_base::actions::{
     SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
@@ -41,6 +41,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 type Geometries = Rc<RefCell<HashMap<u64, LeafGeometry>>>;
+/// Window bounds of every rendered block in the last prepaint, with the
+/// source bytes it draws (#4007): bytes a block renderer draws have no text
+/// leaf, so geometry queries answer with the whole block.
+type BlockGeometries = Rc<RefCell<Vec<(Range<usize>, Bounds<Pixels>)>>>;
 type TaskHitboxes = Rc<RefCell<Vec<(Bounds<Pixels>, Range<SourceByte>, MarkerKind)>>>;
 type ContextMenuHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
@@ -101,7 +105,10 @@ pub struct LivePreviewHost {
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    pending_top_line: Rc<Cell<Option<usize>>>,
     geometry: Geometries,
+    block_geometry: BlockGeometries,
+    typewriter: Rc<RefCell<Typewriter>>,
     task_hitboxes: TaskHitboxes,
     leaf_maps: Vec<(u64, Vec<usize>)>,
     /// Held projection state across a pointer down → drag → up gesture (#3939).
@@ -135,7 +142,9 @@ impl Focusable for LivePreviewHost {
 
 impl LivePreviewHost {
     pub fn new(input: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+        crate::editor_ext::track_source_lineage(&input, cx);
         let obs = cx.observe(&input, |_, _, cx| cx.notify());
+        let focus = input.read(cx).focus_handle(cx);
         Self {
             input,
             provider: None,
@@ -144,10 +153,16 @@ impl LivePreviewHost {
             context_menu: None,
             presentation_epoch: 0,
             snapshot: None,
-            focus: cx.focus_handle(),
+            // One focus target for both editors of the note: only the painted
+            // one is in the dispatch tree, so code that focuses the native
+            // input in Live Preview lands on the host (Kit 1.0, #4007).
+            focus,
             scroll: ScrollHandle::new(),
             scroll_caret_into_view: Rc::new(Cell::new(false)),
+            pending_top_line: Rc::new(Cell::new(None)),
             geometry: Geometries::default(),
+            block_geometry: BlockGeometries::default(),
+            typewriter: Rc::default(),
             task_hitboxes: TaskHitboxes::default(),
             leaf_maps: Vec::new(),
             pointer_hold: None,
@@ -172,6 +187,30 @@ impl LivePreviewHost {
 
     pub fn input(&self) -> &Entity<EditorState> {
         &self.input
+    }
+
+    /// Wraps the Source-mode editor so its presses reach this host's
+    /// [`SourceClick`] subscribers, as Live Preview presses do. Kit 1.0
+    /// inputs emit no click event of their own (#4007), so the press is
+    /// resolved here, in the capture phase, against the editor's last layout.
+    pub fn source_click_capture(this: &Entity<Self>, editor: AnyElement) -> AnyElement {
+        let host = this.clone();
+        div()
+            .size_full()
+            .capture_any_mouse_down(move |event, _, cx| {
+                let input = host.read(cx).input.read(cx);
+                let Some(at) = input.source_offset_for_point(event.position) else {
+                    return;
+                };
+                let click = SourceClick {
+                    stamp: input.source_stamp(),
+                    offset: SourceByte(at),
+                    event: event.clone(),
+                };
+                host.update(cx, |_, cx| cx.emit(click));
+            })
+            .child(editor)
+            .into_any_element()
     }
 
     pub fn presentation_epoch(&self) -> u64 {
@@ -212,6 +251,163 @@ impl LivePreviewHost {
         });
         let height = leaf.caret_height().max(px(14.));
         Some(Bounds::new(origin, size(px(2.), height)))
+    }
+
+    /// Match [`gpui_base::input::EditorState::input_bounds`]: the host viewport.
+    pub fn input_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    /// Match [`gpui_base::input::EditorState::scroll_offset`].
+    pub fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    /// Match [`gpui_base::input::EditorState::set_scroll_offset`].
+    pub fn set_scroll_offset(&mut self, offset: Point<Pixels>, cx: &mut Context<Self>) {
+        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let y = offset.y.min(px(0.)).max(-max_y);
+        self.scroll.set_offset(point(offset.x.min(px(0.)), y));
+        self.typewriter.borrow_mut().paused = true;
+        cx.notify();
+    }
+
+    /// Match [`gpui_base::input::EditorState::scroll_line_to_top`].
+    pub fn scroll_line_to_top(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.pending_top_line.set(Some(line));
+        self.typewriter.borrow_mut().paused = true;
+        cx.notify();
+    }
+
+    /// Typewriter mode, as [`gpui_base::input::EditorState::set_typewriter`]:
+    /// every caret move and every edit puts the caret row at the middle of
+    /// the viewport, in the frame that shows it. A wheel scroll or a
+    /// requested scroll pauses it until the caret or the source changes.
+    pub fn set_typewriter(&mut self, on: bool, cx: &mut Context<Self>) {
+        let mut typewriter = self.typewriter.borrow_mut();
+        if typewriter.on == on {
+            return;
+        }
+        *typewriter = Typewriter {
+            on,
+            ..Typewriter::default()
+        };
+        drop(typewriter);
+        cx.notify();
+    }
+
+    pub fn is_typewriter(&self) -> bool {
+        self.typewriter.borrow().on
+    }
+
+    /// The next caret or selection change keeps the view where it is, as
+    /// `set_selected_range_preserving_view` does for the native input: a
+    /// rendered block opened or closed from the keyboard is presentation,
+    /// not a caret move, so typewriter holds until the next real one.
+    pub fn hold_view(&mut self) {
+        self.typewriter.borrow_mut().hold = true;
+    }
+
+    /// Match [`gpui_base::input::EditorState::top_visible_line`]: the source
+    /// line at the top of the host viewport in the last prepaint. Leaf
+    /// geometry is in window coordinates, so it already carries the scroll.
+    pub fn top_visible_line(&self, cx: &App) -> Option<usize> {
+        self.visible_row_range(cx).map(|rows| rows.start)
+    }
+
+    /// Match [`gpui_base::input::EditorState::visible_row_range`]: source
+    /// rows from the top to the bottom of the host viewport, as last
+    /// prepainted (rows inside a rendered block count as visible).
+    pub fn visible_row_range(&self, cx: &App) -> Option<Range<usize>> {
+        let geom = self.geometry.borrow();
+        let viewport = self.scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return None;
+        }
+        let (top, bottom) = (viewport.top() + px(1.), viewport.bottom() - px(1.));
+        // (edge y, leaf key, index) of the highest and the lowest visible leaf.
+        let mut first: Option<(Pixels, u64, usize)> = None;
+        let mut last: Option<(Pixels, u64, usize)> = None;
+        for (key, leaf) in geom.iter() {
+            let bounds = leaf.bounds();
+            if bounds.bottom() <= top || bounds.top() >= bottom {
+                continue;
+            }
+            if first.is_none_or(|(y, _, _)| bounds.top() < y) {
+                let index = if bounds.top() >= top {
+                    0
+                } else {
+                    leaf.index_for_position(point(bounds.left(), top))
+                };
+                first = Some((bounds.top(), *key, index));
+            }
+            if last.is_none_or(|(y, _, _)| bounds.bottom() > y) {
+                let index = if bounds.bottom() <= bottom {
+                    usize::MAX
+                } else {
+                    leaf.index_for_position(point(bounds.right(), bottom))
+                };
+                last = Some((bounds.bottom(), *key, index));
+            }
+        }
+        let rope = self.input.read(cx).text();
+        let row = |(_, key, index): (Pixels, u64, usize)| {
+            let (_, map) = self.leaf_maps.iter().find(|(k, _)| *k == key)?;
+            let byte = map.get(index).or_else(|| map.last()).copied()?;
+            Some(rope.offset_to_point(byte).row)
+        };
+        let start = row(first?)?;
+        let end = row(last?)?.max(start);
+        Some(start..end + 1)
+    }
+
+    /// Match [`gpui_base::input::EditorState::cursor_layout`]: the caret in
+    /// content coordinates (the window position minus the vertical scroll).
+    pub fn cursor_layout(&self, cx: &App) -> Option<(Bounds<Pixels>, Pixels)> {
+        let (_, head) = self.selection_endpoints(cx);
+        let (key, _) = self.leaf_of(head)?;
+        let line_height = self.geometry.borrow().get(&key)?.line_height();
+        let mut bounds = self.caret_bounds(cx)?;
+        bounds.origin.y -= self.scroll.offset().y;
+        Some((bounds, line_height))
+    }
+
+    /// Match [`gpui_base::input::EditorState::range_to_bounds`]: window
+    /// bounds of a source byte range as last prepainted, `None` before the
+    /// first prepaint, when an end is not in a painted text leaf (concealed
+    /// markup, a rendered block) or when the range is outside the viewport.
+    /// A byte drawn by a rendered block (a code fence, a table, an embed)
+    /// answers with that block's bounds: its top-left for the start of a
+    /// range and its bottom-right for the end (#4007).
+    pub fn range_to_bounds(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
+        let start = self.painted_corner(range.start, false)?;
+        let end = self.painted_corner(range.end, true)?;
+        let view = self.scroll.bounds();
+        if end.y <= view.top() || start.y >= view.bottom() {
+            return None;
+        }
+        Some(Bounds::from_corners(start, end))
+    }
+
+    /// The top-left (or, with `end`, the bottom-right of the row) of where
+    /// source byte `at` was painted in the last prepaint.
+    fn painted_corner(&self, at: usize, end: bool) -> Option<Point<Pixels>> {
+        if let Some((key, index)) = self.leaf_of(at) {
+            let geom = self.geometry.borrow();
+            let leaf = geom.get(&key)?;
+            let origin = leaf.position_for_index(index);
+            return Some(if end {
+                origin + point(px(0.), leaf.line_height())
+            } else {
+                origin
+            });
+        }
+        let bounds = block_at(&self.block_geometry.borrow(), at)?;
+        Some(if end {
+            bounds.bottom_right()
+        } else {
+            bounds.origin
+        })
     }
 
     pub fn set_projection_provider(
@@ -610,9 +806,27 @@ fn opaque_over(bg: Hsla, fg: Hsla) -> Hsla {
     }
 }
 
+/// The display lines of `projection`, read from its persistent Rope when it
+/// has one: a projection keeps its predecessor's nodes across an edit, and
+/// `text()` would copy the whole display into one string on every repaint.
+fn display_lines(projection: &dyn SourceProjection) -> Vec<String> {
+    let Some(rope) = projection.display_rope() else {
+        return projection.text().split('\n').map(str::to_owned).collect();
+    };
+    let mut lines = vec![String::new()];
+    for chunk in rope.chunks() {
+        let mut parts = chunk.split('\n');
+        if let (Some(line), Some(first)) = (lines.last_mut(), parts.next()) {
+            line.push_str(first);
+        }
+        lines.extend(parts.map(str::to_owned));
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_display_items(
-    source_text: &str,
+    source_text: &Rope,
     projection: Option<&dyn SourceProjection>,
     block_renderer: Option<&BlockRenderer>,
     text_width: Pixels,
@@ -622,7 +836,7 @@ fn build_display_items(
     cx: &mut App,
 ) -> Vec<DisplayItem> {
     if let Some(proj) = projection {
-        let display = proj.text();
+        let lines = display_lines(proj);
         let styles = proj.styles();
         let scales = proj.line_scales();
         let proj_markers = proj.markers();
@@ -680,7 +894,8 @@ fn build_display_items(
         let mut block_idx = 0usize;
         let mut prev_was_quote = false;
 
-        for (ix, line) in display.split('\n').enumerate() {
+        for (ix, line) in lines.iter().enumerate() {
+            let line = line.as_str();
             let line_end = line_start + line.len();
 
             while block_idx < blocks.len() && blocks[block_idx].lines.end <= ix {
@@ -692,15 +907,16 @@ fn build_display_items(
                         if let Some(renderer) = block_renderer {
                             let src_start = block.source.start.0.min(source_text.len());
                             let src_end = block.source.end.0.min(source_text.len());
+                            // Only the block's own bytes are copied out of the Rope.
                             let block_src = if src_start <= src_end
                                 && source_text.is_char_boundary(src_start)
                                 && source_text.is_char_boundary(src_end)
                             {
-                                &source_text[src_start..src_end]
+                                source_text.slice(src_start..src_end).to_string()
                             } else {
-                                ""
+                                String::new()
                             };
-                            let element = renderer(block, block_src, text_width, window, cx);
+                            let element = renderer(block, &block_src, text_width, window, cx);
                             items.push(DisplayItem::RenderedBlock {
                                 key: block.key,
                                 source: src_start..src_end,
@@ -858,6 +1074,7 @@ fn build_display_items(
     // Fallback: exact source lines (1:1 byte map) when no projection is active yet.
     let mut items = Vec::new();
     let mut line_start = 0usize;
+    let source_text = source_text.to_string();
     for (ix, line) in source_text.split('\n').enumerate() {
         let line_end = line_start + line.len();
         let map: Vec<usize> = (line_start..=line_end).collect();
@@ -1020,14 +1237,119 @@ impl EntityInputHandler for LivePreviewHost {
     }
 }
 
+/// Typewriter mode in Live Preview (#1643, #4007).
+#[derive(Default)]
+struct Typewriter {
+    on: bool,
+    /// A wheel or requested scroll owns the view until the caret or the
+    /// source changes.
+    paused: bool,
+    /// The next prepaint adopts the current caret without moving the view.
+    hold: bool,
+    /// The source revision and caret the last prepaint followed.
+    last: Option<(SourceStamp, usize)>,
+    /// The caret's offset below the top of its row in the last prepaint, by
+    /// leaf key and caret index: the estimate for a caret inside a wrapped
+    /// paragraph before this frame's text is laid out.
+    caret_dy: Option<(u64, usize, Pixels)>,
+}
+
+/// The caret's row in this frame, for typewriter centring before the rows
+/// are prepainted.
+#[derive(Clone)]
+struct CaretRow {
+    layout: Rc<Cell<Option<LayoutId>>>,
+    /// The caret's text leaf and index; `None` in a rendered block.
+    leaf: Option<(u64, usize)>,
+    line_height: Pixels,
+    key: (SourceStamp, usize),
+}
+
+/// The rendered block drawing source byte `at`, if any.
+fn block_at(blocks: &[(Range<usize>, Bounds<Pixels>)], at: usize) -> Option<Bounds<Pixels>> {
+    blocks
+        .iter()
+        .find(|(source, _)| source.start <= at && at < source.end)
+        .or_else(|| blocks.iter().find(|(source, _)| source.end == at))
+        .map(|(_, bounds)| *bounds)
+}
+
+/// A row of the host's flow that reports its layout: the caret's row
+/// (its layout id, read before prepaint) or a rendered block (its bounds
+/// and source, recorded in prepaint).
+struct RowProbe {
+    child: AnyElement,
+    layout: Option<Rc<Cell<Option<LayoutId>>>>,
+    block: Option<(Range<usize>, BlockGeometries)>,
+}
+
+impl Element for RowProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let id = self.child.request_layout(window, cx);
+        if let Some(layout) = &self.layout {
+            layout.set(Some(id));
+        }
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some((source, blocks)) = &self.block {
+            blocks.borrow_mut().push((source.clone(), bounds));
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 struct HostCanvas {
     entity: Entity<LivePreviewHost>,
     focus: FocusHandle,
     scroll: ScrollHandle,
     scroll_caret_into_view: Rc<Cell<bool>>,
+    pending_top_line: Rc<Cell<Option<usize>>>,
     child: AnyElement,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     geometry: Geometries,
+    block_geometry: BlockGeometries,
+    typewriter: Rc<RefCell<Typewriter>>,
+    caret_row: Option<CaretRow>,
     task_hitboxes: TaskHitboxes,
     caret: Option<(u64, Caret)>,
     caret_color: Hsla,
@@ -1039,6 +1361,90 @@ struct HostCanvas {
     spelling_color: Hsla,
     heading_rule_keys: Vec<u64>,
     theme_decorations: Option<ProjectionDecorations>,
+}
+
+impl HostCanvas {
+    /// Whether typewriter centres the caret this frame; its row when so.
+    fn typewriter_follows(&self) -> Option<CaretRow> {
+        let row = self.caret_row.as_ref()?;
+        let mut typewriter = self.typewriter.borrow_mut();
+        if !typewriter.on {
+            return None;
+        }
+        if std::mem::take(&mut typewriter.hold) {
+            typewriter.paused = true;
+            return None;
+        }
+        if typewriter.last != Some(row.key) {
+            typewriter.paused = false;
+        }
+        (!typewriter.paused).then(|| row.clone())
+    }
+
+    /// Set the scroll that puts the caret row's middle at the viewport's,
+    /// estimated from this frame's row layout. Returns the extra offset for
+    /// this frame's prepaint and the row top it was measured at.
+    fn centre_caret_row(&self, row: &CaretRow, window: &mut Window) -> (Pixels, Option<Pixels>) {
+        let Some(layout) = row.layout.get() else {
+            return (px(0.), None);
+        };
+        let row_top = window.layout_bounds(layout).top();
+        let dy = match (row.leaf, self.typewriter.borrow().caret_dy) {
+            (Some((key, index)), Some((dy_key, dy_index, dy)))
+                if (key, index) == (dy_key, dy_index) =>
+            {
+                dy
+            }
+            (Some((key, index)), _) => self.geometry.borrow().get(&key).map_or(px(0.), |leaf| {
+                leaf.position_for_caret(Caret {
+                    index,
+                    affinity: CaretAffinity::Downstream,
+                })
+                .y - leaf.bounds().top()
+            }),
+            (None, _) => px(0.),
+        };
+        let delta = self.scroll.bounds().center().y - (row_top + dy + row.line_height / 2.);
+        (self.scroll_by(delta), Some(row_top))
+    }
+
+    /// Correct the estimate with the prepainted caret; a remaining error
+    /// (a rewrap moved the caret inside its paragraph) is fixed next frame.
+    fn settle_typewriter(&self, row: &CaretRow, row_top: Pixels, window: &mut Window) {
+        let caret = match row.leaf {
+            Some((key, index)) => {
+                let geom = self.geometry.borrow();
+                let Some(leaf) = geom.get(&key) else {
+                    return;
+                };
+                let top = leaf
+                    .position_for_caret(Caret {
+                        index,
+                        affinity: CaretAffinity::Downstream,
+                    })
+                    .y;
+                self.typewriter.borrow_mut().caret_dy = Some((key, index, top - row_top));
+                top + leaf.line_height() / 2.
+            }
+            None => row_top + row.line_height / 2.,
+        };
+        if self.scroll_by(self.scroll.bounds().center().y - caret) != px(0.) {
+            window.refresh();
+        }
+    }
+
+    /// Scroll the content down by `delta` within the extent; the applied
+    /// change, zero under half a pixel.
+    fn scroll_by(&self, delta: Pixels) -> Pixels {
+        let offset = self.scroll.offset();
+        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let new_y = (offset.y + delta).min(px(0.)).max(-max_y);
+        if (new_y - offset.y).abs() <= px(0.5) {
+            return px(0.);
+        }
+        self.scroll.set_offset(point(offset.x, new_y));
+        new_y - offset.y
+    }
 }
 
 fn paint_checkmark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -1084,14 +1490,63 @@ impl Element for HostCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let follow = self.typewriter_follows();
+        // Typewriter: move the view before the rows are prepainted, so the
+        // frame that shows an edit or a caret move already has it centred.
+        let (extra, row_top) = match &follow {
+            Some(row) => self.centre_caret_row(row, window),
+            None => (px(0.), None),
+        };
+        self.block_geometry.borrow_mut().clear();
         let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
-            self.child.prepaint(window, cx);
+            window.with_element_offset(point(px(0.), extra), |window| {
+                self.child.prepaint(window, cx);
+            });
         });
+        *self.geometry.borrow_mut() = collected;
+        if let (Some(row), Some(row_top)) = (&follow, row_top) {
+            self.settle_typewriter(row, row_top + extra, window);
+        }
+        if let Some(row) = &self.caret_row {
+            self.typewriter.borrow_mut().last = Some(row.key);
+        }
+        let geom = self.geometry.borrow();
+        if follow.is_some() {
+            // Typewriter replaces the requested top line and caret-follow.
+            self.pending_top_line.take();
+            self.scroll_caret_into_view.set(false);
+        }
+        if let Some(line) = self.pending_top_line.take() {
+            // As in Source mode: the line's first row at the viewport top.
+            let host = self.entity.read(cx);
+            let rope = host.input.read(cx).text();
+            let line = line.min(rope.lines_len().saturating_sub(1));
+            let origin = host
+                .leaf_of(rope.line_start_offset(line))
+                .and_then(|(key, idx)| Some(geom.get(&key)?.position_for_index(idx)));
+            if let Some(origin) = origin {
+                let offset = self.scroll.offset();
+                let max_y = self.scroll.max_offset().y.max(px(0.));
+                let top = self.scroll.bounds().top();
+                // The first rows sit inside the top padding: keep it visible.
+                let new_y = if origin.y - offset.y - top <= VERTICAL_PADDING {
+                    px(0.)
+                } else {
+                    (offset.y + top - origin.y).min(px(0.)).max(-max_y)
+                };
+                if (new_y - offset.y).abs() > px(0.5) {
+                    self.scroll.set_offset(point(offset.x, new_y));
+                    window.refresh();
+                }
+            }
+        }
         if self.scroll_caret_into_view.replace(false) {
             if let Some((key, caret)) = self.caret {
-                if let Some(leaf) = collected.get(&key) {
+                if let Some(leaf) = geom.get(&key) {
+                    // Reveal the caret's whole row, as the native input does:
+                    // a caret-high reveal scrolls by part of a row (#4007).
                     let origin = leaf.position_for_caret(caret);
-                    let height = leaf.caret_height().max(px(16.));
+                    let height = leaf.line_height().max(leaf.caret_height());
                     let viewport = self.scroll.bounds();
                     if viewport.size.height > px(0.) {
                         let margin = px(8.);
@@ -1115,7 +1570,6 @@ impl Element for HostCanvas {
                 }
             }
         }
-        *self.geometry.borrow_mut() = collected;
     }
 
     fn paint(
@@ -1465,7 +1919,7 @@ impl Render for LivePreviewHost {
         let theme_decorations = projection.as_deref().and_then(|p| p.decorations()).cloned();
 
         let items = build_display_items(
-            &snapshot.text,
+            snapshot.text.rope(),
             projection.as_deref(),
             self.block_renderer.as_ref(),
             text_width,
@@ -1541,12 +1995,23 @@ impl Render for LivePreviewHost {
         };
 
         let base_line_height = self.font_size * LINE_HEIGHT_RATIO;
+        // Typewriter: the caret's row, a text leaf or the rendered block
+        // drawing it, and room below the last line to bring it to the middle.
+        let typewriter = self.typewriter.borrow().on;
+        let caret_leaf = self.leaf_of(head);
+        let caret_layout = Rc::new(Cell::new(None));
+        let mut caret_row = None;
+        let bottom_room = if typewriter {
+            self.scroll.bounds().size.height / 2.
+        } else {
+            px(0.)
+        };
         let mut content = div()
             .flex()
             .flex_col()
             .w_full()
             .pt(VERTICAL_PADDING)
-            .pb(VERTICAL_PADDING);
+            .pb(VERTICAL_PADDING + bottom_room);
 
         for item in items {
             match item {
@@ -1578,7 +2043,23 @@ impl Render for LivePreviewHost {
                         let hang_w = scaled_size * (leaf.hang_prefix.chars().count() as f32 * 0.56);
                         row = row.ml(-hang_w);
                     }
-                    content = content.child(row.child(rendered));
+                    let row = row.child(rendered);
+                    match caret_leaf {
+                        Some((key, index)) if typewriter && key == leaf.key => {
+                            caret_row = Some(CaretRow {
+                                layout: caret_layout.clone(),
+                                leaf: Some((key, index)),
+                                line_height: scaled_lh,
+                                key: (stamp, head),
+                            });
+                            content = content.child(RowProbe {
+                                child: row.into_any_element(),
+                                layout: Some(caret_layout.clone()),
+                                block: None,
+                            });
+                        }
+                        _ => content = content.child(row),
+                    }
                 }
                 DisplayItem::RenderedBlock {
                     key,
@@ -1588,8 +2069,23 @@ impl Render for LivePreviewHost {
                     let host_entity = cx.entity();
                     let block_start = source.start;
                     let block_press = self.block_press.clone();
-                    content = content.child(
-                        div()
+                    let holds_caret = typewriter
+                        && caret_leaf.is_none()
+                        && caret_row.is_none()
+                        && source.start <= head
+                        && head <= source.end;
+                    if holds_caret {
+                        caret_row = Some(CaretRow {
+                            layout: caret_layout.clone(),
+                            leaf: None,
+                            line_height: base_line_height,
+                            key: (stamp, head),
+                        });
+                    }
+                    content = content.child(RowProbe {
+                        layout: holds_caret.then(|| caret_layout.clone()),
+                        block: Some((source.clone(), self.block_geometry.clone())),
+                        child: div()
                             .id(ElementId::Name(
                                 format!("lp-block-{key}-{block_start}").into(),
                             ))
@@ -1620,8 +2116,9 @@ impl Render for LivePreviewHost {
                                 });
                                 cx.stop_propagation();
                             })
-                            .child(element),
-                    );
+                            .child(element)
+                            .into_any_element(),
+                    });
                 }
             }
         }
@@ -1631,9 +2128,13 @@ impl Render for LivePreviewHost {
             focus: self.focus.clone(),
             scroll: self.scroll.clone(),
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
+            pending_top_line: self.pending_top_line.clone(),
             child: content.into_any_element(),
             decorations,
             geometry: self.geometry.clone(),
+            block_geometry: self.block_geometry.clone(),
+            typewriter: self.typewriter.clone(),
+            caret_row,
             task_hitboxes: self.task_hitboxes.clone(),
             caret,
             caret_color: self.caret_color,
@@ -1654,6 +2155,10 @@ impl Render for LivePreviewHost {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
+                // Scrolling by hand is free until the caret moves again.
+                this.typewriter.borrow_mut().paused = true;
+            }))
             .pl(left_margin)
             .pr(right_margin)
             .text_size(self.font_size)

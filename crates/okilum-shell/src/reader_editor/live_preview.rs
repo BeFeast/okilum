@@ -1569,34 +1569,39 @@ mod tests {
             );
         });
         // A distant visible edit exercises the 1 MiB anchor admission too.
-        use okilum_shell_text::input_anchor_tests::{assert_held, draw};
+        use okilum_shell_text::input_anchor_tests::assert_held;
         let at = input.read_with(visual, |i, _| i.cursor() - 1);
         input.update(visual, |i, cx| i.set_selected_range(at..at, cx));
         visual.run_until_parked();
         let reference = at.saturating_sub(16);
-        draw(&input, reference, visual);
-        let before = draw(&input, reference, visual);
-        let scroll = input.read_with(visual, |i, _| {
-            assert!(i.scroll_offset().y < px(-200.), "scrolled positive control");
-            i.scroll_offset()
-        });
+        draw_live(&reader, reference, visual);
+        let before = draw_live(&reader, reference, visual);
+        let scroll = {
+            use crate::reader_editor::viewport::test_support as viewport;
+            let y = viewport::scroll_offset(&reader, visual).y;
+            assert!(y < px(-200.), "scrolled positive control");
+            viewport::scroll_offset(&reader, visual)
+        };
         reader.update_in(visual, |_, window, cx| {
             input.update(cx, |i, cx| {
                 let utf16 = i.text().byte_to_utf16_idx(at);
                 i.replace_text_in_range(Some(utf16..utf16 + 1), "q", window, cx);
             });
         });
-        let immediate = draw(&input, reference, visual);
+        let immediate = draw_live(&reader, reference, visual);
         assert_held(&before, &immediate, "distant immediate edit");
         input.read_with(visual, |i, _| {
             assert_eq!(i.selected_range(), at + 1..at + 1);
+        });
+        {
+            use crate::reader_editor::viewport::test_support as viewport;
             assert!(
-                (f32::from(i.scroll_offset().y - scroll.y)).abs() < 0.5,
+                (f32::from(viewport::scroll_offset(&reader, visual).y - scroll.y)).abs() < 0.5,
                 "first visible row stays at the same pixel"
             );
-        });
+        }
         visual.run_until_parked();
-        let adopted = draw(&input, reference, visual);
+        let adopted = draw_live(&reader, reference, visual);
         assert_held(&immediate, &adopted, "distant classification adoption");
         let _provider = reader.read_with(visual, |r, _| {
             r.pane
@@ -2118,6 +2123,26 @@ mod tests {
         (reader, input, visual, directory)
     }
 
+    fn draw_live(
+        reader: &Entity<Reader>,
+        reference: usize,
+        visual: &mut VisualTestContext,
+    ) -> okilum_shell_text::input_anchor_tests::Frame {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        reader.read_with(visual, |r, cx| {
+            let editing = r.pane.editing.as_ref().unwrap();
+            let cursor = editing.input.read(cx).cursor();
+            okilum_shell_text::input_anchor_tests::Frame {
+                view: editing.input_bounds(cx),
+                caret: editing.range_to_bounds(&(cursor..cursor), cx),
+                reference: editing
+                    .range_to_bounds(&(reference..reference), cx)
+                    .map(|bounds| bounds.top()),
+                line: editing.cursor_layout(cx).expect("a painted caret").1,
+            }
+        })
+    }
+
     #[gpui::test]
     fn math_2684_live_array_renders_and_reveals_unchanged_source(cx: &mut TestAppContext) {
         let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
@@ -2544,25 +2569,23 @@ mod tests {
             );
             // Explicitly expose the reference source row: an offscreen range
             // is not evidence of stable painted geometry.
-            input.update(visual, |i, cx| i.scroll_line_to_top(reference_line, cx));
-            block_draw(visual);
-            input.read_with(visual, |i, _| {
-                assert!(
-                    i.visible_row_range().unwrap().contains(&reference_line),
-                    "positive control: the actual reference source row is laid out"
-                );
-                assert!(i.input_bounds().contains(
-                    &i.range_to_bounds(&(reference_at..reference_at))
-                        .unwrap()
-                        .origin
-                ));
-            });
-            let reference = input.read_with(visual, |i, _| {
-                i.range_to_bounds(&(reference_at..reference_at))
+            use crate::reader_editor::viewport::test_support as viewport;
+            let painted = |visual: &mut VisualTestContext| {
+                viewport::range_to_bounds(&reader, visual, &(reference_at..reference_at))
                     .unwrap()
                     .origin
-            });
-            let scroll = input.read_with(visual, |i, _| i.scroll_offset());
+            };
+            viewport::scroll_line_to_top(&reader, visual, reference_line);
+            block_draw(visual);
+            assert!(
+                viewport::visible_row_range(&reader, visual)
+                    .unwrap()
+                    .contains(&reference_line),
+                "positive control: the actual reference source row is laid out"
+            );
+            assert!(viewport::input_bounds(&reader, visual).contains(&painted(visual)));
+            let reference = painted(visual);
+            let scroll = viewport::scroll_offset(&reader, visual);
             assert!(
                 scroll.y < px(-200.),
                 "positive control: the editor is scrolled"
@@ -2580,13 +2603,8 @@ mod tests {
                     assert_eq!(i.selected_range(), block, "{key}: whole {source} selected");
                     assert_eq!(i.cursor(), block.start);
                     assert_eq!(i.source_stamp(), stamp, "entry changes no authored bytes");
-                    assert_eq!(
-                        i.range_to_bounds(&(reference_at..reference_at))
-                            .unwrap()
-                            .origin,
-                        reference
-                    );
                 });
+                assert_eq!(painted(visual), reference);
                 crate::reader_editor::block_entry::take_source_work_bytes();
                 visual.simulate_keystrokes("escape");
                 block_draw(visual);
@@ -2600,14 +2618,9 @@ mod tests {
                 });
                 input.read_with(visual, |i, _| {
                     assert_eq!(i.selected_range(), held.caret..held.caret);
-                    assert_eq!(
-                        i.range_to_bounds(&(reference_at..reference_at))
-                            .unwrap()
-                            .origin,
-                        reference
-                    );
                     assert_eq!(i.value().as_ref(), note);
                 });
+                assert_eq!(painted(visual), reference);
             }
             visual.simulate_keystrokes("enter");
             block_draw(visual);
@@ -2646,26 +2659,36 @@ mod tests {
             state.set_selected_range(block.start..block.start, cx)
         });
         block_draw(visual);
+        // Read from the painted editor, the Live Preview host (#4007).
+        use crate::reader_editor::viewport::test_support as viewport;
         let position = |visual: &mut VisualTestContext| {
             assert!(
                 visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)),
                 "positive control: continuous centring is enabled"
             );
-            input.read_with(visual, |state, _| {
-                let position = state
-                    .range_to_bounds(&(reference..reference))
+            assert!(
+                reader.read_with(visual, |r, cx| r
+                    .pane
+                    .editing
+                    .as_ref()
                     .unwrap()
-                    .origin;
-                assert!(
-                    state.input_bounds().contains(&position),
-                    "positive control: the unchanged reference is visible"
-                );
-                assert!(
-                    state.scroll_offset().y < px(-200.),
-                    "the editor is scrolled"
-                );
-                position
-            })
+                    .live_host
+                    .read(cx)
+                    .is_typewriter()),
+                "positive control: the painted editor centres"
+            );
+            let position = viewport::range_to_bounds(&reader, visual, &(reference..reference))
+                .unwrap()
+                .origin;
+            assert!(
+                viewport::input_bounds(&reader, visual).contains(&position),
+                "positive control: the unchanged reference is visible"
+            );
+            assert!(
+                viewport::scroll_offset(&reader, visual).y < px(-200.),
+                "the editor is scrolled"
+            );
+            position
         };
         let before = position(visual);
         visual.simulate_keystrokes("escape");
@@ -2699,23 +2722,23 @@ mod tests {
         }
         // A real caret movement ends the presentation pause. The fixture is
         // far from either document edge, so centring must visibly move it.
-        let held_scroll = input.read_with(visual, |state, _| state.scroll_offset());
+        let held_scroll = viewport::scroll_offset(&reader, visual);
         visual.simulate_keystrokes("right");
         block_draw(visual);
         assert!(visual.update(|_, cx| reader_ui_state::typewriter_mode(cx)));
-        input.read_with(visual, |state, _| {
-            assert!(
-                (state.scroll_offset().y - held_scroll.y).abs() > px(1.),
-                "positive control: arrow movement resumes typewriter centring"
-            );
-            let caret = state.cursor();
-            let bounds = state.range_to_bounds(&(caret..caret)).unwrap();
-            assert!(state.input_bounds().contains(&bounds.origin));
-            assert!(
-                (bounds.center().y - state.input_bounds().center().y).abs() < px(32.),
-                "the moved caret is centred again"
-            );
-        });
+        let scroll = viewport::scroll_offset(&reader, visual);
+        assert!(
+            (scroll.y - held_scroll.y).abs() > px(1.),
+            "positive control: arrow movement resumes typewriter centring"
+        );
+        let caret = input.read_with(visual, |state, _| state.cursor());
+        let bounds = viewport::range_to_bounds(&reader, visual, &(caret..caret)).unwrap();
+        let view = viewport::input_bounds(&reader, visual);
+        assert!(view.contains(&bounds.origin));
+        assert!(
+            (bounds.center().y - view.center().y).abs() < px(32.),
+            "the moved caret is centred again"
+        );
         input.read_with(visual, |state, _| assert_eq!(state.value().as_ref(), note));
         visual.update(|_, cx| reader_ui_state::set_typewriter_mode(false, cx));
     }
@@ -2881,7 +2904,7 @@ mod tests {
     /// the rows above changed height and the view jumped on every Enter.
     #[gpui::test]
     fn enter_after_a_fence_below_rendered_blocks_keeps_the_view(cx: &mut TestAppContext) {
-        use okilum_shell_text::input_anchor_tests::{assert_held, draw};
+        use okilum_shell_text::input_anchor_tests::assert_held;
         let css: String = (0..60)
             .map(|i| format!("  .rule-{i} {{ padding: {i}px; }}\n"))
             .collect();
@@ -2905,7 +2928,7 @@ mod tests {
         input.update(visual, |input, cx| {
             input.set_selected_range(note.len()..note.len(), cx)
         });
-        let bounds = input.read_with(visual, |input, _| input.input_bounds());
+        let bounds = crate::reader_editor::viewport::test_support::input_bounds(&reader, visual);
         visual.simulate_event(ScrollEvent {
             position: bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
@@ -2914,14 +2937,15 @@ mod tests {
         visual.run_until_parked();
         // The closing fence line, a few rows above the caret.
         let reference = note.rfind("```").unwrap();
-        draw(&input, reference, visual);
+        draw_live(&reader, reference, visual);
         visual.run_until_parked();
-        let mut before = draw(&input, reference, visual);
+        let mut before = draw_live(&reader, reference, visual);
+        assert!(
+            crate::reader_editor::viewport::test_support::scroll_offset(&reader, visual).y
+                < px(-200.),
+            "positive control: the editor is scrolled"
+        );
         input.read_with(visual, |input, _| {
-            assert!(
-                input.scroll_offset().y < px(-200.),
-                "positive control: the editor is scrolled"
-            );
             assert!(input.value().starts_with("# Days Gone"));
         });
         assert!(before.caret.is_some() && before.reference.is_some());
@@ -2929,7 +2953,7 @@ mod tests {
             visual.update(|window, cx| {
                 window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
             });
-            let edit = draw(&input, reference, visual);
+            let edit = draw_live(&reader, reference, visual);
             input.read_with(visual, |input, _| {
                 assert_eq!(
                     input.value().len(),
@@ -2943,7 +2967,7 @@ mod tests {
                 &format!("Enter {key}, before classification"),
             );
             visual.run_until_parked();
-            let adopted = draw(&input, reference, visual);
+            let adopted = draw_live(&reader, reference, visual);
             assert_held(
                 &edit,
                 &adopted,
@@ -2951,7 +2975,7 @@ mod tests {
             );
             // Blocks measured in that frame take their height in the next one.
             visual.run_until_parked();
-            let settled = draw(&input, reference, visual);
+            let settled = draw_live(&reader, reference, visual);
             assert_held(&adopted, &settled, &format!("Enter {key}, settled"));
             before = settled;
         }
@@ -2978,16 +3002,11 @@ mod tests {
             assert!(r.save_source(cx));
         });
         visual.run_until_parked();
-        reader.update_in(visual, |r, _, cx| {
-            r.pane
-                .editing
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |input, cx| {
-                    input.set_scroll_offset(point(px(0.), px(-120.)), cx);
-                });
-        });
+        crate::reader_editor::viewport::test_support::set_scroll_offset(
+            &reader,
+            visual,
+            point(px(0.), px(-120.)),
+        );
         visual.run_until_parked();
         let snapshot = |r: &Reader, cx: &App| {
             let e = r.pane.editing.as_ref().unwrap();
@@ -2997,7 +3016,7 @@ mod tests {
                 input.source_stamp(),
                 e.live_host.read(cx).presentation_epoch(),
                 input.selected_range(),
-                input.scroll_offset(),
+                e.scroll_offset(cx),
                 input.value().to_string(),
             )
         };
@@ -3415,8 +3434,13 @@ mod tests {
         }
         reader.read_with(visual, |r, cx| {
             assert!(r.live_preview_shown(), "heading keeps Live Preview");
-            let i = r.pane.editing.as_ref().unwrap().input.read(cx);
-            assert_eq!(i.top_visible_line(), Some(line), "large heading is visible");
+            let e = r.pane.editing.as_ref().unwrap();
+            let i = e.input.read(cx);
+            assert_eq!(
+                e.top_visible_line(cx),
+                Some(line),
+                "large heading is visible"
+            );
             assert_eq!(i.cursor_position().line as usize, line);
             assert!(r.link_notice.is_none(), "{:?}", r.link_notice);
         });
@@ -3439,13 +3463,7 @@ mod tests {
             assert_eq!(r.pane.current_rel, "note.md");
             assert!(r.live_preview_shown(), "Back keeps Live Preview");
             assert_eq!(
-                r.pane
-                    .editing
-                    .as_ref()
-                    .unwrap()
-                    .input
-                    .read(cx)
-                    .top_visible_line(),
+                r.pane.editing.as_ref().unwrap().top_visible_line(cx),
                 Some(line),
                 "Back restores the large-note heading"
             );
@@ -3824,15 +3842,24 @@ mod tests {
         });
         let start = original.find('Ж').unwrap();
         let end = original.find('🧠').unwrap();
-        let from = input.read_with(visual, |i, _| {
-            i.range_to_bounds(&(start..start + 2)).unwrap().center()
-        });
+        let from = crate::reader_editor::viewport::test_support::range_to_bounds(
+            &reader,
+            visual,
+            &(start..start + 2),
+        )
+        .unwrap()
+        .center();
         visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
         visual.run_until_parked();
-        let to = input.read_with(visual, |i, _| {
-            let bounds = i.range_to_bounds(&(end..end + 4)).unwrap();
+        let to = {
+            let bounds = crate::reader_editor::viewport::test_support::range_to_bounds(
+                &reader,
+                visual,
+                &(end..end + 4),
+            )
+            .unwrap();
             point(bounds.right(), bounds.center().y)
-        });
+        };
         visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
         visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
         visual.run_until_parked();

@@ -1,0 +1,90 @@
+diff --git a/crates/base/src/scroll_bounce.rs b/crates/base/src/scroll_bounce.rs
+--- a/crates/base/src/scroll_bounce.rs
++++ b/crates/base/src/scroll_bounce.rs
+@@ -156,6 +156,9 @@
+     scroll_wheel: bool,
+     motion: ScrollBounceMotion,
+     on_scroll: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
++    /// The entity notified when the wheel scrolls or the edge moves; the
++    /// view painting this element unless [`Self::notify`] names another.
++    notify: Option<EntityId>,
+ }
+ 
+ impl ScrollBounce {
+@@ -176,6 +179,7 @@
+             scroll_wheel: true,
+             motion: ScrollBounceMotion::default(),
+             on_scroll: None,
++            notify: None,
+         }
+     }
+ 
+@@ -220,6 +224,16 @@
+         self.on_scroll = Some(Rc::new(handler));
+         self
+     }
++
++    /// Notify `entity` instead of the view painting this element when a wheel
++    /// scroll or the stretch changes. Pass the entity whose view draws the
++    /// scrolled content (as `TextView` does with its state), so a host view
++    /// and its observers are not told about every scroll frame; the host
++    /// still redraws, because a notified view marks its ancestors dirty.
++    pub fn notify(mut self, entity: EntityId) -> Self {
++        self.notify = Some(entity);
++        self
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -736,7 +750,7 @@
+             let handle = self.handle.clone();
+             let key = self.key;
+             let bounces = self.enabled && !cx.reduce_motion();
+-            let view = window.current_view();
++            let view = self.notify.unwrap_or_else(|| window.current_view());
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 observe_scroll(event, phase, window, cx);
+                 if phase != DispatchPhase::Capture {
+@@ -792,7 +806,7 @@
+             let state = prepaint.state.clone();
+             let hitbox = prepaint.hitbox.id;
+             let handle = self.handle.clone();
+-            let view = window.current_view();
++            let view = self.notify.unwrap_or_else(|| window.current_view());
+             let on_scroll = self.on_scroll.clone();
+             let mut before = 0.;
+             let mut allow_end_bounce = false;
+@@ -949,7 +963,7 @@
+             let state = prepaint.state.clone();
+             let hitbox = prepaint.hitbox.id;
+             let handle = self.handle.clone();
+-            let view = window.current_view();
++            let view = self.notify.unwrap_or_else(|| window.current_view());
+             let on_scroll = self.on_scroll.clone();
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+diff --git a/crates/base/src/text/text_view.rs b/crates/base/src/text/text_view.rs
+--- a/crates/base/src/text/text_view.rs
++++ b/crates/base/src/text/text_view.rs
+@@ -1420,11 +1420,16 @@
+             .on_action(window.listener_for(&state, TextViewState::on_action_select_all))
+             .map(|this| {
+                 if self.scrollable {
+-                    this.child(crate::ScrollBounce::new(
+-                        ("text-view-bounce", state.entity_id()),
+-                        &list_state,
+-                        state.clone(),
+-                    ))
++                    this.child(
++                        crate::ScrollBounce::new(
++                            ("text-view-bounce", state.entity_id()),
++                            &list_state,
++                            state.clone(),
++                        )
++                        // The state draws the list as its own view: scrolling
++                        // it does not notify the view hosting this TextView.
++                        .notify(state.entity_id()),
++                    )
+                 } else {
+                     this.child(state.clone())
+                 }

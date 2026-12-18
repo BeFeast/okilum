@@ -772,7 +772,12 @@ impl Reader {
         let input = self.link_complete_input(window, cx)?;
         let open = self.pane.editing.as_ref()?.link_complete.open.as_ref()?;
         let state = input.read(cx);
-        let caret = state.range_to_bounds(&(open.query.caret..open.query.caret))?;
+        // The painted editor: the Live Preview host or the native input.
+        let caret = self
+            .pane
+            .editing
+            .as_ref()?
+            .range_to_bounds(&(open.query.caret..open.query.caret), cx)?;
         Some(completion_ui::render_link_complete(
             open,
             state.source_stamp(),

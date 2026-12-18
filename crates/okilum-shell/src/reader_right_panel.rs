@@ -228,9 +228,7 @@ impl Reader {
     pub(super) fn current_section(&self, cx: &App) -> Option<usize> {
         if let Some(editing) = &self.pane.editing {
             return editing
-                .input()
-                .read(cx)
-                .top_visible_line()
+                .top_visible_line(cx)
                 .and_then(|line| self.draft_outline.snapshot.current(line));
         }
         let top = self

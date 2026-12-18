@@ -630,28 +630,10 @@ pub fn typed_hook(markdown: TypedTextHook) -> TypedTextHook {
                 }
             }
         }
-        if let Some(edit) = markdown(input, cx) {
-            return Some(edit);
-        }
-        // GPUI Kit 1.0 auto-closes when the hook returns None. Outside fenced
-        // code bodies, claim plain typing so Okilum's Markdown hook owns pairing.
-        let mut chars = input.typed.chars();
-        let ch = chars.next()?;
-        if chars.next().is_some() {
-            return None;
-        }
-        let text = input.text.to_string();
-        let in_body = block_at(&text, input.selection.start)
-            .is_some_and(|block| block.contains(input.selection.end));
-        if in_body {
-            return None;
-        }
-        let end = input.selection.start + ch.len_utf8();
-        Some(TypedEdit {
-            insert_typed: true,
-            edits: Vec::new(),
-            selection: end..end,
-        })
+        // Plain typing stays the editor's own: patch 0088 keeps Kit auto-close
+        // off while this hook is installed, and claiming the character here
+        // would reset the selection after each one and split Undo per key.
+        markdown(input, cx)
     })
 }
 

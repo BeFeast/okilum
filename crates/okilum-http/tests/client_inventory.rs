@@ -50,11 +50,6 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         1,
         "Linux AppImage updater, not in the Windows package",
     ),
-    (
-        "crates/okilum-shell/src/reader_project_navigation.rs",
-        1,
-        "cfg(test) loopback WebSocket probe",
-    ),
     // okilum-brain links into okilum-cored, not into the Windows package.
     (
         "crates/okilum-brain/src/t3.rs",

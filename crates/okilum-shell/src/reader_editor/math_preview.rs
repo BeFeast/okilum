@@ -59,8 +59,8 @@ impl MathPreview {
             .filter(|editing| editing.input == self.input)?
             .live_preview
             .formula_at(input)?;
-        let start = input.range_to_bounds(&(formula.range.start..formula.range.start))?;
-        let end = input.range_to_bounds(&(formula.range.end..formula.range.end))?;
+        let start = editing.range_to_bounds(&(formula.range.start..formula.range.start), cx)?;
+        let end = editing.range_to_bounds(&(formula.range.end..formula.range.end), cx)?;
         let position = point(start.left(), start.bottom().max(end.bottom()) + px(GAP));
         Some((formula, position))
     }
