@@ -321,7 +321,11 @@ impl LivePreviewHost {
         cx: &mut Context<Self>,
     ) {
         self.input.update(cx, |state, cx| {
-            state.replace_text_grouped(range, replacement, group_typing, window, cx);
+            if group_typing && replacement.chars().count() == 1 && range == state.selected_range() {
+                EntityInputHandler::replace_text_in_range(state, None, replacement, window, cx);
+            } else {
+                state.replace_text_grouped(range, replacement, group_typing, window, cx);
+            }
         });
         self.scroll_caret_into_view.set(true);
         cx.notify();

@@ -419,7 +419,7 @@ mod tests {
             .collect();
         assert_eq!(bound.len(), 1, "OpenVaultDashboard has one default");
         let keys = bound[0].keystrokes().to_vec();
-        let expected = KeyBinding::new(OPEN_VAULT_DASHBOARD_KEY, OpenVaultDashboard, None);
+        let expected = gpui::key_binding(OPEN_VAULT_DASHBOARD_KEY, OpenVaultDashboard, None);
         assert_eq!(keys, expected.keystrokes());
         let others: Vec<_> = keymap
             .bindings()
@@ -1199,14 +1199,16 @@ mod tests {
             "ctrl-shift-k",
             "cmd-shift-k",
         ] {
-            let stroke = gpui::Keystroke::parse(chord).unwrap();
+            let stroke =
+                gpui::Keystroke::parse_with_os(chord, okilum_shell_editor::host_os()).unwrap();
             assert!(
                 altgr_conflict(false, &stroke.modifiers, &stroke.key).is_none(),
                 "macOS/Linux must allow {chord}"
             );
         }
         for chord in ["alt-j", "alt-k"] {
-            let stroke = gpui::Keystroke::parse(chord).unwrap();
+            let stroke =
+                gpui::Keystroke::parse_with_os(chord, okilum_shell_editor::host_os()).unwrap();
             assert!(
                 altgr_conflict(true, &stroke.modifiers, &stroke.key).is_none(),
                 "Windows must allow {chord}"
