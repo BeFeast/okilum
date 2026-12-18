@@ -274,7 +274,10 @@ class WorkflowTests(unittest.TestCase):
                          [("inputs.mode == 'payload'", handoff.ARTIFACT), ("inputs.mode != 'payload'", handoff.ARTIFACT)])
         self.assertIn('product/target/windows-dist/okilum-*-x86_64.zip', uploads[1]['with']['path'])
         self.assertNotIn('product/target/windows-release/', uploads[0]['with']['path'])
-        self.assertEqual(self.beta['timeout-minutes'] * 60 + 120, handoff.RUN_TIMEOUT)
+        shaders = jobs['windows-shaders']
+        self.assertEqual(self.beta['needs'], 'windows-shaders')
+        self.assertEqual((shaders['timeout-minutes'] + self.beta['timeout-minutes'] + 2) * 60,
+                         handoff.RUN_TIMEOUT)
 
     def test_hosted_build_holds_no_secrets_and_separates_tooling_from_product(self):
         self.assertNotIn('secrets.', self.text)

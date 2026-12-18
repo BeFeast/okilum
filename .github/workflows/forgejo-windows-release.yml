@@ -87,7 +87,7 @@ jobs:
           if-no-files-found: error
   windows-shaders:
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
     outputs:
       compiled: ${{ steps.compile.outputs.compiled }}
     steps:
@@ -179,12 +179,31 @@ jobs:
           $package = Get-ChildItem "$env:RUNNER_TEMP/unsigned-windows" -Filter '*-full.nupkg'
           $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
           [System.IO.Compression.ZipFile]::ExtractToDirectory($package.FullName, $unpacked)
+          $exe = "$unpacked/lib/app/okilum.exe"
+          $env:OKILUM_STATE_DIR = Join-Path $env:RUNNER_TEMP 'shader-smoke-entry-state'
+          $stderr = Join-Path $env:RUNNER_TEMP 'shader-smoke-entry-stderr.txt'
+          $entry = Start-Process $exe -WorkingDirectory $env:RUNNER_TEMP -RedirectStandardError $stderr -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(60)
+            do {
+              $entry.Refresh()
+              if ($entry.HasExited -or $entry.MainWindowHandle -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($entry.HasExited -or $entry.MainWindowHandle -eq [IntPtr]::Zero) {
+              Get-Content $stderr -ErrorAction SilentlyContinue
+              throw 'Packaged Reader did not open a window on a launch without arguments'
+            }
+            Write-Host "Packaged Reader opened a window without arguments: $($entry.MainWindowTitle)"
+          } finally {
+            if (!$entry.HasExited) { Stop-Process -InputObject $entry -Force; $entry.WaitForExit() }
+          }
           $vault = Join-Path $env:RUNNER_TEMP 'shader-smoke-vault'
           New-Item -ItemType Directory $vault | Out-Null
           '# Packaged Reader' | Set-Content "$vault/Welcome.md"
           $env:OKILUM_STATE_DIR = Join-Path $env:RUNNER_TEMP 'shader-smoke-state'
           $log = Join-Path $env:OKILUM_STATE_DIR 'reader-diagnostic.log'
-          $app = Start-Process "$unpacked/lib/app/okilum.exe" -ArgumentList ('--vault "{0}" --no-history' -f $vault) -WorkingDirectory $env:RUNNER_TEMP -PassThru
+          $app = Start-Process $exe -ArgumentList ('--vault "{0}" --no-history' -f $vault) -WorkingDirectory $env:RUNNER_TEMP -PassThru
           try {
             $deadline = [DateTime]::UtcNow.AddSeconds(60)
             while (!$app.HasExited -and [DateTime]::UtcNow -lt $deadline) {
