@@ -308,6 +308,10 @@ pub fn text_markdown_plugins(
     let embed_link_handler = link_handler.clone();
     let footnote_link_handler = link_handler.clone();
     view.selection_format(sel_format)
+        // Core turns `$…$` into `okilum://math/` images before rendering
+        // (#2596); Kit's own math construct would pair a leftover prose `$`
+        // with one inside a code span or an image's alt text.
+        .markdown_math(false)
         .code_block_language(reader_code_language::resolver())
         .code_block_actions(reader_code::actions)
         .markdown_block_parser(reader_mermaid::parse)
