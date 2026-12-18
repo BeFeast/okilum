@@ -544,8 +544,16 @@ impl LivePreviewHost {
     /// answers with that block's bounds: its top-left for the start of a
     /// range and its bottom-right for the end (#4007).
     pub fn range_to_bounds(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
-        let start = self.painted_corner(range.start, false)?;
-        let end = self.painted_corner(range.end, true)?;
+        // A range starts on the row after a soft wrap and ends on the row
+        // before it; an empty range sits where a caret before that byte
+        // is drawn, at the start of the next row (#4007).
+        let start = self.painted_corner(range.start, false, CaretAffinity::Downstream)?;
+        let end_affinity = if range.is_empty() {
+            CaretAffinity::Downstream
+        } else {
+            CaretAffinity::Upstream
+        };
+        let end = self.painted_corner(range.end, true, end_affinity)?;
         let view = self.scroll.bounds();
         if end.y <= view.top() || start.y >= view.bottom() {
             return None;
@@ -554,14 +562,50 @@ impl LivePreviewHost {
     }
 
     /// The top-left (or, with `end`, the bottom-right of the row) of where
-    /// source byte `at` was painted in the last prepaint.
-    fn painted_corner(&self, at: usize, end: bool) -> Option<Point<Pixels>> {
+    /// source byte `at` was painted in the last prepaint, on the row
+    /// `affinity` names at a soft wrap.
+    fn painted_corner(
+        &self,
+        at: usize,
+        end: bool,
+        affinity: CaretAffinity,
+    ) -> Option<Point<Pixels>> {
         if let Some((key, index)) = self.leaf_of(at) {
             let geom = self.geometry.borrow();
             let leaf = geom.get(&key)?;
-            let origin = leaf.position_for_index(index);
+            let mut origin = leaf.position_for_caret(Caret { index, affinity });
+            // Inline code is laid out in its own padded piece, a few pixels
+            // below its row: report the row's top, as for the text around
+            // it (#4007). Rows of a leaf share its line height.
+            let line = leaf.line_height();
+            if line > px(0.) {
+                let top = leaf.bounds().top();
+                let row = top + line * ((origin.y - top) / line).round();
+                if (origin.y - row).abs() <= line / 4. {
+                    origin.y = row;
+                }
+                // A byte that starts a row inside that padding (inline code
+                // after a soft wrap) reports the row's left edge, where its
+                // box starts, like the rows of plain text around it.
+                let starts_row = index == 0
+                    || leaf
+                        .position_for_caret(Caret {
+                            index,
+                            affinity: CaretAffinity::Upstream,
+                        })
+                        .y
+                        < origin.y - line / 2.;
+                let inset = origin.x - leaf.bounds().left();
+                if affinity == CaretAffinity::Downstream
+                    && starts_row
+                    && inset > px(0.)
+                    && inset <= line / 4.
+                {
+                    origin.x = leaf.bounds().left();
+                }
+            }
             return Some(if end {
-                origin + point(px(0.), leaf.line_height())
+                origin + point(px(0.), line)
             } else {
                 origin
             });
