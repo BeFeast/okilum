@@ -172,7 +172,7 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_active_record(image: &Path, build: u64) -> Result<()> {
+pub(crate) fn write_active_record(image: &Path, build: u64) -> Result<()> {
     let path = active_record_path(image)?;
     let parent = path.parent().context("active record parent")?.to_path_buf();
     fs::create_dir_all(&parent)?;
@@ -301,6 +301,11 @@ runtime_exec() {
             export APPDIR="$root"
             export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
+            # The AppImage runtime exports APPIMAGE; the updater, startup
+            # recovery and managed-install handling key on it (#3910 F1).
+            case $target in
+                /*) export APPIMAGE="$target" ;;
+            esac
             exec "$run" "$@"
         fi
     fi
