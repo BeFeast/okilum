@@ -8,13 +8,89 @@ const CARD_NEEDS_ME: &str = "Нужно от меня";
 const EMPTY_NEEDS_ME: &str = "От тебя ничего не нужно";
 const CARD_IN_PROGRESS: &str = "В работе";
 const EMPTY_IN_PROGRESS: &str = "Нет задач в работе.";
+const EMPTY_FRESH_NEEDS_ME: &str = "За 2 дня нового нет";
+const EMPTY_FRESH_IN_PROGRESS: &str = "За 2 дня движения нет";
+/// `expanded_details` keys of the two «старше 2 дней» sections (#3582).
+const OLD_WAITING_KEY: &str = "grove-old-waiting";
+const OLD_RUNNING_KEY: &str = "grove-old-running";
 
+type At = chrono::DateTime<chrono::FixedOffset>;
+
+/// One project's rows in each card. The first screen shows only fresh rows
+/// (#3582); older ones go to the `*_old` lists behind one counted line.
 #[derive(Default)]
 struct Group {
     waiting: Vec<AnyElement>,
+    waiting_old: Vec<AnyElement>,
     running: Vec<AnyElement>,
+    running_old: Vec<AnyElement>,
     done: Vec<AnyElement>,
-    oldest_blocker: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// A fresh blocking row: the project goes to the top.
+    fresh_blocking: bool,
+    /// The newest fresh activity: projects with new work come first.
+    fresh_at: Option<At>,
+    /// An old blocker: the project leads the «старше 2 дней» list.
+    old_blocking: bool,
+}
+
+impl Group {
+    fn touch(&mut self, at: Option<At>) {
+        self.fresh_at = self.fresh_at.max(at);
+    }
+}
+
+/// What the counted «старше 2 дней» line of a card says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OldSummary {
+    rows: usize,
+    blocking: usize,
+    oldest: Option<At>,
+}
+
+impl OldSummary {
+    fn add(&mut self, blocking: bool, at: Option<At>) {
+        self.rows += 1;
+        self.blocking += usize::from(blocking);
+        self.oldest = match (self.oldest, at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    /// «Старше 2 дней: 10 срочно · 6 других · с 05.12».
+    fn waiting_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.blocking > 0 {
+            parts.push(format!("{} срочно", self.blocking));
+        }
+        let rest = self.rows - self.blocking;
+        if rest > 0 {
+            parts.push(format!("{rest} {}", others_word(rest)));
+        }
+        self.with_oldest(format!("Старше 2 дней: {}", parts.join(" · ")))
+    }
+
+    /// «Без движения дольше 2 дней: 25 · с 05.12».
+    fn running_label(&self) -> String {
+        self.with_oldest(format!("Без движения дольше 2 дней: {}", self.rows))
+    }
+
+    fn with_oldest(&self, mut text: String) -> String {
+        if let Some(oldest) = self.oldest {
+            text.push_str(&format!(
+                " · с {}",
+                oldest.with_timezone(&chrono::Local).format("%d.%m")
+            ));
+        }
+        text
+    }
+}
+
+fn others_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, rem) if rem != 11 => "другой",
+        _ => "других",
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,11 +488,7 @@ fn rollup_entry<'a>(
         })
 }
 
-pub(super) fn cards<H: Host>(
-    host: &H,
-    root_entry: &T3Entry,
-    cx: &mut Context<H>,
-) -> Vec<gpui::Div> {
+pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>) -> GroveCards {
     let directory = &host.navigation().t3;
     let root = host.vault_root();
     let blocks = &directory.dashboard.vault_blocks;
@@ -494,26 +566,33 @@ pub(super) fn cards<H: Host>(
         )
     };
     let expanded_details = &directory.dashboard.expanded_details;
+    let now_at = now.fixed_offset();
+    let fresh = |at: Option<&str>| at.is_none_or(|at| view::is_fresh(at, now_at));
     let mut groups: BTreeMap<_, Group> = BTreeMap::new();
     let mut urgent = 0;
+    let mut to_answer = 0;
+    let mut old_waiting = OldSummary::default();
+    let mut old_running = OldSummary::default();
     if let Some(fold) = fold {
-        for row in view::actionable_waiting_topics(fold) {
+        for (row, copies) in first_screen_order(view::actionable_waiting_topics(fold), now_at) {
             let group = groups
                 .entry(group_key(&row.latest.item.project))
                 .or_default();
-            if row.blocking > 0 {
-                urgent += 1;
-                let first_blocking = row
-                    .topic
-                    .items
-                    .iter()
-                    .find(|item| item.item.blocking && view::is_actionable_for_user(item))
-                    .and_then(|item| view::parse_at(&item.item.at));
-                group.oldest_blocker = group.oldest_blocker.into_iter().chain(first_blocking).min();
+            to_answer += 1;
+            let blocking = row.blocking > 0;
+            urgent += usize::from(blocking);
+            let at = view::parse_at(&row.latest.item.at);
+            let element = actionable_topic_row::<H>(&row, copies, now_at, expanded_details, cx)
+                .into_any_element();
+            if view::is_fresh(&row.latest.item.at, now_at) {
+                group.fresh_blocking |= blocking;
+                group.touch(at);
+                group.waiting.push(element);
+            } else {
+                old_waiting.add(blocking, at);
+                group.old_blocking |= blocking;
+                group.waiting_old.push(element);
             }
-            group
-                .waiting
-                .push(actionable_topic_row::<H>(&row, expanded_details, cx).into_any_element());
         }
         for row in view::overview_done_today(fold, now.date_naive(), &chrono::Local) {
             groups
@@ -556,20 +635,29 @@ pub(super) fn cards<H: Host>(
             .entry((name_of(entry), entry.id.clone()))
             .or_default();
         let other = (!is_root).then(|| entry.id.clone());
-        group
-            .waiting
-            .extend(buckets.waiting.into_iter().map(|thread| {
-                if is_root {
-                    replies::waiting_row(host, entry, thread, now, cx).into_any_element()
-                } else {
-                    actionable_thread_row::<H>(thread, false, other.clone(), cx).into_any_element()
-                }
-            }));
-        group
-            .waiting
-            .extend(buckets.failed.into_iter().map(|thread| {
-                actionable_thread_row::<H>(thread, true, other.clone(), cx).into_any_element()
-            }));
+        // A pending request is a live question: always on the first screen.
+        for thread in buckets.waiting {
+            to_answer += 1;
+            group.touch(thread_at(thread));
+            group.waiting.push(if is_root {
+                replies::waiting_row(host, entry, thread, now, cx).into_any_element()
+            } else {
+                actionable_thread_row::<H>(thread, false, other.clone(), now_at, cx)
+                    .into_any_element()
+            });
+        }
+        for thread in buckets.failed {
+            to_answer += 1;
+            let element = actionable_thread_row::<H>(thread, true, other.clone(), now_at, cx)
+                .into_any_element();
+            if fresh(thread.updated_at.as_deref()) {
+                group.touch(thread_at(thread));
+                group.waiting.push(element);
+            } else {
+                old_waiting.add(false, thread_at(thread));
+                group.waiting_old.push(element);
+            }
+        }
         for (thread, _) in buckets.running {
             if claimed.contains(thread.id.as_str()) {
                 thread_titles.insert(thread.id.as_str(), thread.title.clone());
@@ -577,8 +665,10 @@ pub(super) fn cards<H: Host>(
             }
             seen_work_threads.insert(thread.id.as_str());
             let spec = work_line_for_thread(thread, false);
+            group.touch(thread_at(thread));
             group.running.push(
-                work_thread_row::<H>(thread.id.clone(), spec, other.clone(), cx).into_any_element(),
+                work_thread_row::<H>(thread.id.clone(), spec, other.clone(), None, cx)
+                    .into_any_element(),
             );
         }
         for thread in buckets
@@ -592,9 +682,19 @@ pub(super) fn cards<H: Host>(
             }
             seen_work_threads.insert(thread.id.as_str());
             let spec = work_line_for_thread(thread, true);
-            group.running.push(
-                work_thread_row::<H>(thread.id.clone(), spec, other.clone(), cx).into_any_element(),
-            );
+            let age = thread
+                .updated_at
+                .as_deref()
+                .and_then(|at| view::short_age(at, now_at));
+            let element = work_thread_row::<H>(thread.id.clone(), spec, other.clone(), age, cx)
+                .into_any_element();
+            if fresh(thread.updated_at.as_deref()) {
+                group.touch(thread_at(thread));
+                group.running.push(element);
+            } else {
+                old_running.add(false, thread_at(thread));
+                group.running_old.push(element);
+            }
         }
         group.done.extend(
             threads
@@ -635,11 +735,17 @@ pub(super) fn cards<H: Host>(
                 .and_then(|project| project_target(&item.project, project, None, fold))
                 .map(WorkTarget::Project),
         };
-        groups
-            .entry(group_key(&item.project))
-            .or_default()
-            .running
-            .push(work_queue_row::<H>(&item.operation_id, spec, target, cx).into_any_element());
+        let group = groups.entry(group_key(&item.project)).or_default();
+        let element = work_queue_row::<H>(&item.operation_id, spec, target, cx).into_any_element();
+        // Queued and running work is current; a no-result item ages out.
+        let at = item.updated_at.as_deref();
+        if !queue_no_result(item) || fresh(at) {
+            group.touch(at.and_then(view::parse_at));
+            group.running.push(element);
+        } else {
+            old_running.add(false, at.and_then(view::parse_at));
+            group.running_old.push(element);
+        }
     }
     seen_work_threads.extend(queue_items.iter().filter_map(queue_thread_id));
 
@@ -649,11 +755,21 @@ pub(super) fn cards<H: Host>(
                 continue;
             }
             let spec = work_line_for_item(view::topic_title(row.topic), &row.latest.item);
-            groups
+            let item_at = &row.latest.item.at;
+            let at = view::parse_at(item_at);
+            let group = groups
                 .entry(group_key(&row.latest.item.project))
-                .or_default()
-                .running
-                .push(work_topic_row::<H>(&row.topic.id, spec, cx).into_any_element());
+                .or_default();
+            let element =
+                work_topic_row::<H>(&row.topic.id, spec, view::short_age(item_at, now_at), cx)
+                    .into_any_element();
+            if view::is_fresh(item_at, now_at) {
+                group.touch(at);
+                group.running.push(element);
+            } else {
+                old_running.add(false, at);
+                group.running_old.push(element);
+            }
         }
     }
 
@@ -662,6 +778,8 @@ pub(super) fn cards<H: Host>(
         let group = groups
             .entry((root_entry.project.name.clone(), root_entry.id.clone()))
             .or_default();
+        let filed = blocks.questions.as_ref().map_or(0, |q| q.items.len()) + blocks.reviews.len();
+        to_answer += filed;
         if let Some(questions) = &blocks.questions {
             group
                 .waiting
@@ -676,17 +794,26 @@ pub(super) fn cards<H: Host>(
             }));
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(_, group)| (group.oldest_blocker.is_none(), group.oldest_blocker));
+    // New work first: a project with a fresh blocker, then the newest activity.
+    groups.sort_by_key(|(_, group)| (!group.fresh_blocking, std::cmp::Reverse(group.fresh_at)));
     let mut waiting = Vec::new();
+    let mut waiting_old = Vec::new();
     let mut running = Vec::new();
+    let mut running_old = Vec::new();
     let mut done = Vec::new();
-    let to_answer: usize = groups.iter().map(|(_, group)| group.waiting.len()).sum();
     for ((name, _), group) in groups {
         if !group.waiting.is_empty() {
             waiting.push(project_group::<H>(&name, group.waiting, cx));
         }
+        if !group.waiting_old.is_empty() {
+            let rows = project_group::<H>(&name, group.waiting_old, cx);
+            waiting_old.push((!group.old_blocking, rows));
+        }
         if !group.running.is_empty() {
             running.push(project_group::<H>(&name, group.running, cx));
+        }
+        if !group.running_old.is_empty() {
+            running_old.push(project_group::<H>(&name, group.running_old, cx));
         }
         if !group.done.is_empty() {
             done.push(project_group::<H>(&name, group.done, cx));
@@ -710,31 +837,143 @@ pub(super) fn cards<H: Host>(
     } else {
         format!("{to_answer} к ответу")
     };
-    vec![
-        activity_card::<H>(CARD_NEEDS_ME, waiting_counts, waiting, EMPTY_NEEDS_ME, cx),
-        activity_card::<H>(
-            CARD_IN_PROGRESS,
-            String::new(),
-            running,
-            EMPTY_IN_PROGRESS,
-            cx,
+    // Old blockers before old questions; otherwise the first-screen order.
+    waiting_old.sort_by_key(|(not_blocking, _)| *not_blocking);
+    let waiting_old: Vec<_> = waiting_old.into_iter().map(|(_, rows)| rows).collect();
+    let needs_me = activity_card::<H>(
+        CARD_NEEDS_ME,
+        waiting_counts,
+        waiting,
+        if old_waiting.rows > 0 {
+            EMPTY_FRESH_NEEDS_ME
+        } else {
+            EMPTY_NEEDS_ME
+        },
+        old_section(
+            OLD_WAITING_KEY,
+            old_waiting.waiting_label(),
+            &old_waiting,
+            waiting_old,
+            expanded_details,
         ),
+        cx,
+    );
+    let in_progress = activity_card::<H>(
+        CARD_IN_PROGRESS,
+        String::new(),
+        running,
+        if old_running.rows > 0 {
+            EMPTY_FRESH_IN_PROGRESS
+        } else {
+            EMPTY_IN_PROGRESS
+        },
+        old_section(
+            OLD_RUNNING_KEY,
+            old_running.running_label(),
+            &old_running,
+            running_old,
+            expanded_details,
+        ),
+        cx,
+    );
+    let rest = vec![
         activity_card::<H>(
             "Сделано сегодня",
             String::new(),
             done,
             "Пока нет результатов.",
+            None,
             cx,
         ),
         projects,
     ]
     .into_iter()
     .chain(super::ideas::render(directory.dashboard.ideas.as_ref(), cx))
-    .collect()
+    .collect();
+    GroveCards {
+        first: vec![needs_me, in_progress],
+        rest,
+    }
+}
+
+/// The Grove Пульт in two parts: the cards of the first screen («Нужно от
+/// меня», «В работе»), placed right under the header, and the rest.
+pub(super) struct GroveCards {
+    pub first: Vec<gpui::Div>,
+    pub rest: Vec<gpui::Div>,
+}
+
+/// The counted «старше 2 дней» part of a card, if it has rows.
+struct OldSection {
+    key: &'static str,
+    label: String,
+    danger: bool,
+    expanded: bool,
+    groups: Vec<gpui::Div>,
+}
+
+fn old_section(
+    key: &'static str,
+    label: String,
+    summary: &OldSummary,
+    groups: Vec<gpui::Div>,
+    expanded: &BTreeSet<String>,
+) -> Option<OldSection> {
+    (summary.rows > 0).then(|| OldSection {
+        key,
+        label,
+        danger: summary.blocking > 0,
+        expanded: expanded.contains(key),
+        groups,
+    })
+}
+
+fn thread_at(thread: &Thread) -> Option<At> {
+    thread.updated_at.as_deref().and_then(view::parse_at)
+}
+
+/// «Нужно от меня» rows for the first screen: one row per overseer duplicate
+/// (with how many copies it stands for), then a fresh blocker first and the
+/// newest first, so this morning's decision is above a blocker from last week.
+fn first_screen_order(
+    rows: Vec<view::WaitingTopic<'_>>,
+    now: At,
+) -> Vec<(view::WaitingTopic<'_>, usize)> {
+    let mut by_key: BTreeMap<(String, String), (view::WaitingTopic<'_>, usize)> = BTreeMap::new();
+    for row in rows {
+        let key = view::duplicate_key(&row.latest.item);
+        match by_key.get_mut(&key) {
+            Some((kept, copies)) => {
+                *copies += 1;
+                let newer =
+                    view::parse_at(&row.latest.item.at) > view::parse_at(&kept.latest.item.at);
+                if newer || (row.blocking > 0 && kept.blocking == 0) {
+                    let blocking = kept.blocking.max(row.blocking);
+                    *kept = row;
+                    kept.blocking = blocking;
+                }
+            }
+            None => {
+                by_key.insert(key, (row, 1));
+            }
+        }
+    }
+    let mut rows: Vec<_> = by_key.into_values().collect();
+    rows.sort_by(|(a, _), (b, _)| {
+        let fresh = |row: &view::WaitingTopic<'_>| view::is_fresh(&row.latest.item.at, now);
+        fresh(b)
+            .cmp(&fresh(a))
+            .then_with(|| (b.blocking > 0).cmp(&(a.blocking > 0)))
+            .then_with(|| view::parse_at(&b.latest.item.at).cmp(&view::parse_at(&a.latest.item.at)))
+            .then_with(|| a.topic.id.cmp(&b.topic.id))
+    });
+    rows
 }
 
 fn actionable_topic_row<H: Host>(
     row: &view::WaitingTopic<'_>,
+    copies: usize,
+    now: At,
     expanded_details: &BTreeSet<String>,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
@@ -761,62 +1000,62 @@ fn actionable_topic_row<H: Host>(
     let toggle_key = detail_key.clone();
     let body_excerpt =
         (!item.body_md.trim().is_empty()).then(|| truncate_excerpt(&item.body_md, 280));
+    // One line: tag, title, how many, age, the action (#3582: a row is a line,
+    // not a card; the topic title and body sit behind «Подробности»).
+    let mut meta = Vec::new();
+    if row.waiting > 1 {
+        meta.push(format!("{} в теме", row.waiting));
+    }
+    if copies > 1 {
+        meta.push(format!("×{copies}"));
+    }
+    meta.extend(view::short_age(&item.at, now));
+    meta.extend(action_hint);
     v_flex()
         .w_full()
         .min_w_0()
-        .gap_1()
-        .py(px(5.))
+        .py(px(2.))
         .child(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .items_start()
+                .items_center()
                 .gap_2()
-                .child(div().pt(px(1.)).child(tag))
+                .child(tag)
                 .child(
-                    v_flex()
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().min_w_0().line_clamp(2).child(title))
-                        .when_some(context, |col, ctx| {
-                            col.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_muted)
-                                    .child(ctx),
-                            )
-                        }),
-                ),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .items_center()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(title),
+                )
+                .when(!meta.is_empty(), |line| {
+                    line.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(palette.text_muted)
+                            .child(meta.join(" · ")),
+                    )
+                })
                 .child(
                     Button::new(SharedString::from(format!("grove-action-{}", row.topic.id)))
                         .outline()
-                        .small()
+                        .xsmall()
                         .label(primary_label)
                         .on_click(cx.listener(move |this: &mut H, _, _, cx| {
                             this.navigation_mut().t3.dashboard.topic = Some(open_topic.clone());
                             cx.notify();
                         })),
                 )
-                .when_some(action_hint, |row, hint| {
-                    row.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.text_muted)
-                            .child(hint),
-                    )
-                })
                 .child(
                     Button::new(SharedString::from(format!(
                         "grove-details-{}",
                         row.topic.id
                     )))
                     .ghost()
-                    .small()
+                    .xsmall()
                     .label(if details_open {
                         "Скрыть"
                     } else {
@@ -840,6 +1079,9 @@ fn actionable_topic_row<H: Host>(
                     .gap_1()
                     .border_l_2()
                     .border_color(palette.border_subtle)
+                    .when_some(context, |details, context| {
+                        details.child(div().text_size(px(12.)).child(context))
+                    })
                     .child(
                         div()
                             .text_size(px(12.))
@@ -897,8 +1139,14 @@ fn actionable_thread_row<H: Host>(
     thread: &Thread,
     failed: bool,
     project: Option<String>,
+    now: At,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let age = thread
+        .updated_at
+        .as_deref()
+        .and_then(|at| view::short_age(at, now));
     let id = thread.id.clone();
     let tag = if failed {
         pill("сбой", Tone::Danger, cx)
@@ -909,21 +1157,31 @@ fn actionable_thread_row<H: Host>(
     h_flex()
         .w_full()
         .min_w_0()
-        .items_start()
+        .items_center()
         .gap_2()
-        .py(px(5.))
-        .child(div().pt(px(1.)).child(tag))
+        .py(px(2.))
+        .child(tag)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .line_clamp(2)
+                .text_ellipsis()
+                .whitespace_nowrap()
                 .child(thread.title.clone()),
         )
+        .when_some(age, |row, age| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child(age),
+            )
+        })
         .child(
             Button::new(SharedString::from(format!("grove-thread-action-{id}")))
                 .outline()
-                .small()
+                .xsmall()
                 .label(button_label)
                 .on_click(cx.listener(move |this: &mut H, _, window, cx| {
                     if let Some(project) = project.as_deref() {
@@ -935,14 +1193,18 @@ fn actionable_thread_row<H: Host>(
         )
 }
 
-fn work_line_inner<H: Host>(spec: WorkLineSpec, cx: &mut Context<H>) -> gpui::Div {
+fn work_line_inner<H: Host>(
+    spec: WorkLineSpec,
+    age: Option<String>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
     let palette = okilum_shell_kit::brand::palette(cx);
     h_flex()
         .w_full()
         .min_w_0()
         .items_center()
         .gap_2()
-        .py(px(4.))
+        .py(px(2.))
         .child(pill(spec.status, spec.tone, cx))
         .child(
             div()
@@ -953,12 +1215,22 @@ fn work_line_inner<H: Host>(spec: WorkLineSpec, cx: &mut Context<H>) -> gpui::Di
                 .child(format!("{} · {}", spec.task, spec.summary))
                 .text_color(palette.text),
         )
+        .when_some(age, |line, age| {
+            line.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .text_color(palette.text_muted)
+                    .child(age),
+            )
+        })
 }
 
 fn work_thread_row<H: Host>(
     thread_id: String,
     spec: WorkLineSpec,
     project: Option<String>,
+    age: Option<String>,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let palette = okilum_shell_kit::brand::palette(cx);
@@ -967,7 +1239,7 @@ fn work_thread_row<H: Host>(
         .w_full()
         .cursor_pointer()
         .hover(move |row| row.text_color(palette.link))
-        .child(work_line_inner::<H>(spec, cx))
+        .child(work_line_inner::<H>(spec, age, cx))
         .on_click(cx.listener(move |this: &mut H, _, window, cx| {
             if let Some(project) = project.as_deref() {
                 super::super::enter_t3_project_thread(this, project, &thread_id, window, cx);
@@ -999,7 +1271,7 @@ fn work_queue_row<H: Host>(
             "grove-work-queue-{operation_id}"
         )))
         .w_full()
-        .child(work_line_inner::<H>(spec, cx))
+        .child(work_line_inner::<H>(spec, None, cx))
         .when_some(target, |row, target| {
             row.cursor_pointer()
                 .hover(move |row| row.text_color(palette.link))
@@ -1026,6 +1298,7 @@ fn work_queue_row<H: Host>(
 fn work_topic_row<H: Host>(
     topic_id: &str,
     spec: WorkLineSpec,
+    age: Option<String>,
     cx: &mut Context<H>,
 ) -> impl IntoElement {
     let palette = okilum_shell_kit::brand::palette(cx);
@@ -1035,7 +1308,7 @@ fn work_topic_row<H: Host>(
         .w_full()
         .cursor_pointer()
         .hover(move |row| row.text_color(palette.link))
-        .child(work_line_inner::<H>(spec, cx))
+        .child(work_line_inner::<H>(spec, age, cx))
         .on_click(cx.listener(move |this: &mut H, _, _, cx| {
             this.navigation_mut().t3.dashboard.topic = Some(open_topic.clone());
             cx.notify();
@@ -1062,8 +1335,10 @@ fn activity_card<H: Host>(
     counts: String,
     groups: Vec<gpui::Div>,
     empty_label: &'static str,
+    old: Option<OldSection>,
     cx: &mut Context<H>,
 ) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
     let empty = groups.is_empty();
     card(title, counts, cx)
         .when(!empty, |card| {
@@ -1075,7 +1350,56 @@ fn activity_card<H: Host>(
                     .children(groups),
             )
         })
-        .when(empty, |card| card.child(div().text_sm().child(empty_label)))
+        .when(empty, |card| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(if old.is_some() {
+                        palette.text_muted
+                    } else {
+                        palette.text
+                    })
+                    .child(empty_label),
+            )
+        })
+        .when_some(old, |card, old| {
+            let key = old.key;
+            let color = if old.danger {
+                palette.danger
+            } else {
+                palette.text_muted
+            };
+            card.child(
+                div()
+                    .id(SharedString::from(key))
+                    .mt_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(palette.link))
+                    .child(format!(
+                        "{} {}",
+                        old.label,
+                        if old.expanded { "▾" } else { "▸" }
+                    ))
+                    .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+                        this.navigation_mut().t3.dashboard.toggle_details(key);
+                        cx.notify();
+                    })),
+            )
+            .when(old.expanded, |card| {
+                card.child(
+                    v_flex()
+                        .id(SharedString::from(format!("{key}-list")))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .children(old.groups),
+                )
+            })
+        })
 }
 
 /// What a project row opens: its T3 project, else its latest topic in this
@@ -1514,6 +1838,100 @@ mod tests {
                 ("op-s", "запускается | Boot · сессия запускается".to_owned()),
             ]
         );
+    }
+
+    /// Oleg's 18.12 shape: blockers from 5 and 7 December, an overseer copy of
+    /// one of them, and this morning's decision.
+    #[test]
+    fn grove3582_first_screen_puts_new_decisions_above_week_old_blockers() {
+        let line = |id: &str, at: &str, topic: &str, title: &str, blocking: bool| {
+            serde_json::json!({
+                "schema": "control-plane-items/v1", "id": id, "rev": 1, "at": at,
+                "project": "finance", "topic": {"id": topic}, "kind": "question",
+                "status": "open", "blocking": blocking, "title": title,
+                "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t"}
+            })
+            .to_string()
+        };
+        let log = [
+            line(
+                "01M90DWJ0000000000000000A1",
+                "2026-12-05T05:54:00Z",
+                "finance/t-cal",
+                "Сверить списание в CAL?",
+                true,
+            ),
+            line(
+                "01M90DWJ0000000000000000A2",
+                "2026-12-07T10:11:00Z",
+                "finance/t-cursor",
+                "Разрешить списание за Cursor?",
+                true,
+            ),
+            line(
+                "01M90DWJ0000000000000000A3",
+                "2026-12-10T10:00:00Z",
+                "finance/t-cal-2",
+                "OVERSEER: Сверить списание в CAL?",
+                true,
+            ),
+            line(
+                "01M90DWJ0000000000000000A4",
+                "2026-12-18T09:00:00Z",
+                "finance/t-new",
+                "Выбрать план?",
+                false,
+            ),
+            line(
+                "01M90DWJ0000000000000000A5",
+                "2026-12-18T07:00:00Z",
+                "finance/t-new-b",
+                "Решить сегодня?",
+                true,
+            ),
+        ]
+        .join("\n");
+        let fold = okilum_core::control_plane::fold_logs([(
+            "state/dev/finance/ops/items/2026-12.jsonl",
+            log.as_bytes(),
+        )]);
+        let now = view::parse_at("2026-12-18T13:41:00Z").unwrap();
+        let rows = first_screen_order(view::actionable_waiting_topics(&fold), now);
+        let order: Vec<_> = rows
+            .iter()
+            .map(|(row, copies)| (row.topic.id.as_str(), *copies))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                // Fresh first: today's blocker, then today's question.
+                ("finance/t-new-b", 1),
+                ("finance/t-new", 1),
+                // Old: the CAL blocker once, its newest copy, counted twice.
+                ("finance/t-cal-2", 2),
+                ("finance/t-cursor", 1),
+            ]
+        );
+        let mut old = OldSummary::default();
+        for (row, _) in rows
+            .iter()
+            .filter(|(row, _)| !view::is_fresh(&row.latest.item.at, now))
+        {
+            old.add(row.blocking > 0, view::parse_at(&row.latest.item.at));
+        }
+        old.add(false, view::parse_at("2026-12-09T10:00:00Z"));
+        let label = old.waiting_label();
+        assert!(
+            label.starts_with("Старше 2 дней: 2 срочно · 1 другой · с "),
+            "{label}"
+        );
+        assert!(OldSummary {
+            rows: 25,
+            blocking: 0,
+            oldest: None
+        }
+        .running_label()
+        .ends_with(": 25"));
     }
 
     #[test]
