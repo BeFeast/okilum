@@ -4,12 +4,19 @@
 //! wrapper and a rope lookup per row. It now wraps once, ASCII rows through a
 //! byte-table copy of the same wrapper, and walks the rows in one pass. These
 //! tests pin the single re-wrap and that the result is unchanged.
+//!
+//! Since GPUI Kit 1.0 the editor paints a tab up to the next tab stop and
+//! wraps by that painted width (#4007). gpui's wrapper gives a tab its glyph
+//! width instead, so the reference here is gpui's wrapping rule with tab-stop
+//! widths: it equals gpui's wrapper on every line without a tab, and on lines
+//! with tabs it gives the rows the editor paints.
 use ::core::prelude::v1::test;
 use gpui::*;
 use gpui_component::{
-    input::{DisplayMap, Editor, EditorState, Rope, WrappingIndent},
+    input::{DisplayMap, Editor, EditorState, Rope, TabSize, WrappingIndent},
     Root,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 const FONT_SIZE: Pixels = px(13.);
 
@@ -88,21 +95,150 @@ fn ascii_lines() -> Vec<String> {
     lines
 }
 
-/// The editor's ASCII wrap gives exactly the boundaries and indents of
-/// `gpui::LineWrapper::wrap_line` for the same font, size and width. A change
-/// to gpui's wrapping rules after an upgrade makes this fail.
+/// gpui's wrapping rule over rows as wide as the editor paints them.
+///
+/// The editor shapes a row and moves everything after a tab so the tab ends
+/// on the next multiple of `tab_size` spaces, counted from the start of that
+/// row: a soft-wrapped row starts its own stops. This reference measures each
+/// row that way, independently of the editor's wrapper, and picks breaks by
+/// the steps of `gpui::LineWrapper::wrap_line` (text fragments,
+/// `IndentAdjustment::SameIndent`): the same break opportunities and grapheme
+/// boundaries, a row ends before the grapheme that overflows it, at the last
+/// break opportunity when the carried text fits a row, and the first wrap fixes
+/// the continuation indent at the leading spaces.
+struct TabStopWrapper {
+    text_system: WindowTextSystem,
+    font: Font,
+    stop: f64,
+}
+
+impl TabStopWrapper {
+    /// A tab that starts within this distance below a stop counts as on it:
+    /// glyph positions are `f32` sums and can fall a hair short of a stop.
+    const ON_STOP: f64 = 0.01;
+
+    fn new(font: &Font, tab_size: usize, cx: &App) -> Self {
+        let font_id = cx.text_system().resolve_font(font);
+        let space = cx.text_system().layout_width(font_id, FONT_SIZE, ' ');
+        Self {
+            text_system: WindowTextSystem::new(cx.text_system().clone()),
+            font: font.clone(),
+            stop: f64::from(f32::from(space * tab_size as f32)),
+        }
+    }
+
+    /// The painted width of `text` drawn as one row.
+    fn row_width(&self, text: &str) -> Pixels {
+        let run = TextRun {
+            len: text.len(),
+            font: self.font.clone(),
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = self.text_system.layout_line(text, FONT_SIZE, &[run], None);
+        let x_at = |index: usize| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .find(|glyph| glyph.index >= index)
+                .map_or(layout.width, |glyph| glyph.position.x)
+        };
+        let mut shift = 0_f64;
+        for (ix, _) in text.match_indices('\t') {
+            let start = f64::from(f32::from(x_at(ix))) + shift;
+            let end = f64::from(f32::from(x_at(ix + 1)));
+            let next = self.stop * (((start + Self::ON_STOP) / self.stop).floor() + 1.);
+            shift = next - end;
+        }
+        layout.width + px(shift as f32)
+    }
+
+    /// `(boundary, next_indent)` pairs, as `LineWrapper::wrap_line` returns them.
+    fn wrap(&self, line: &str, wrap_width: Pixels) -> Vec<(usize, u32)> {
+        let breaks: Vec<usize> =
+            icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
+                .segment_str(line)
+                .collect();
+        let ends: Vec<usize> = line
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| ix + grapheme.len())
+            .collect();
+        let first_non_space = line.find(|c| c != ' ');
+        let mut result = Vec::new();
+        let mut indent: Option<u32> = None;
+        let mut start = 0;
+        loop {
+            // A continuation row starts where its indent spaces end.
+            let indent_width = self.row_width(&" ".repeat(indent.unwrap_or(0) as usize));
+            let available = wrap_width - indent_width;
+            let first = ends.partition_point(|&end| end <= start);
+            if first == ends.len() {
+                break;
+            }
+            // Graphemes of the row that fit: widths grow with every grapheme.
+            let rest = &ends[first..];
+            let fit = rest.partition_point(|&end| self.row_width(&line[start..end]) <= available);
+            if fit == rest.len() {
+                break;
+            }
+            // The grapheme that overflows the row; the first one always stays.
+            let over = fit.max(1);
+            if over == rest.len() {
+                break;
+            }
+            let (overflow, carried_end) = (rest[over - 1], rest[over]);
+            let candidate = breaks[..breaks.partition_point(|&ix| ix <= overflow)]
+                .iter()
+                .rev()
+                .copied()
+                .find(|&ix| ends.binary_search(&ix).is_ok())
+                .filter(|&ix| ix > start && first_non_space.is_some_and(|nw| nw < ix));
+            let wrap_at = match candidate {
+                Some(ix) if self.row_width(&line[ix..carried_end]) <= wrap_width => ix,
+                _ => overflow,
+            };
+            if indent.is_none() {
+                indent = first_non_space
+                    .filter(|&nw| nw < carried_end)
+                    .map(|nw| LineWrapper::MAX_INDENT.min(nw.saturating_sub(start) as u32));
+            }
+            result.push((wrap_at, indent.unwrap_or(0)));
+            start = wrap_at;
+        }
+        result
+    }
+}
+
+/// The widths of the test text system, per column of the wrap width.
+fn source_em(cx: &App) -> Pixels {
+    let font = source_font();
+    cx.text_system()
+        .layout_width(cx.text_system().resolve_font(&font), FONT_SIZE, 'm')
+}
+
+/// The reference wrapper gives exactly the boundaries and indents of
+/// `gpui::LineWrapper::wrap_line` for the same font, size and width on every
+/// line without a tab (CR included), and differs on lines with tabs, where it
+/// follows the editor's tab stops. A change to gpui's wrapping rules after an
+/// upgrade makes this fail.
 #[gpui::test]
 fn issue3073_ascii_wrap_matches_the_line_wrapper(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let font = source_font();
         let mut wrapper = cx.text_system().line_wrapper(font.clone(), FONT_SIZE);
-        let em =
-            cx.text_system()
-                .layout_width(cx.text_system().resolve_font(&font), FONT_SIZE, 'm');
+        let tabs = TabStopWrapper::new(&font, TabSize::default().tab_size, cx);
+        let em = source_em(cx);
         assert!(em > px(0.), "positive control: the test font has widths");
-        let mut wrapped = 0;
+        let (mut wrapped, mut several, mut indented, mut with_cr) = (0, 0, 0, 0);
+        let mut tab_lines_differ = 0;
         for line in ascii_lines() {
-            for columns in [1., 3., 8., 20., 41.5, 80., 200.] {
+            // Half columns: gpui's wrapper sums widths by subtracting earlier
+            // rows, so at a width that a row fills exactly f32 rounding
+            // decides the fit, differently from row to row.
+            for columns in [1.5, 3.5, 8.5, 20.5, 41.5, 80.5, 200.5] {
                 let width = em * columns;
                 let expected: Vec<(usize, u32)> = wrapper
                     .wrap_line(
@@ -112,58 +248,54 @@ fn issue3073_ascii_wrap_matches_the_line_wrapper(cx: &mut TestAppContext) {
                     )
                     .map(|b| (b.ix, b.next_indent))
                     .collect();
+                let actual = tabs.wrap(&line, width);
+                if line.contains('\t') {
+                    tab_lines_differ += usize::from(actual != expected);
+                    continue;
+                }
+                assert_eq!(actual, expected, "line {line:?} at {columns} columns");
                 wrapped += usize::from(!expected.is_empty());
+                several += usize::from(expected.len() > 2);
+                indented += usize::from(expected.iter().any(|(_, indent)| *indent > 0));
+                with_cr += usize::from(line.contains('\r') && !expected.is_empty());
             }
         }
-        assert!(wrapped > 1000, "positive control: {wrapped} wrapped");
+        assert!(
+            wrapped > 500 && several > 250 && indented > 50 && with_cr > 50,
+            "positive control: {wrapped} wrapped, {several} with 3+ boundaries, \
+             {indented} indented, {with_cr} with a CR"
+        );
+        assert!(
+            tab_lines_differ > 100,
+            "positive control: tab stops change {tab_lines_differ} wraps"
+        );
     });
 }
 
-/// Rows a buffer line takes, as the editor computed them before #3073: gpui's
-/// wrapper per line, the first visual row of a `None` indent wrapped as is.
-fn expected_rows(
-    wrapper: &mut LineWrapperHandle,
+/// Start offsets of the rows a buffer line takes, as the editor computed them
+/// before #3073 (the first visual row of a `None` indent wrapped as is), with
+/// `wrap` as the line wrapper.
+fn expected_row_starts(
+    mut wrap: impl FnMut(&str) -> Vec<usize>,
     line: &str,
-    width: Pixels,
     indent: WrappingIndent,
-) -> usize {
-    let mut boundaries = 0;
-    let mut last = 0;
-    match indent {
-        WrappingIndent::Same => {
-            for b in wrapper.wrap_line(
-                &[LineFragment::text(line)],
-                width,
-                gpui::IndentAdjustment::default(),
-            ) {
-                boundaries += 1;
-                last = b.ix;
-            }
-        }
-        WrappingIndent::None => {
-            let first = wrapper
-                .wrap_line(
-                    &[LineFragment::text(line)],
-                    width,
-                    gpui::IndentAdjustment::default(),
-                )
-                .next()
-                .map(|b| b.ix);
-            if let Some(first) = first {
-                boundaries += 1;
-                last = first;
-                for b in wrapper.wrap_line(
-                    &[LineFragment::text(&line[first..])],
-                    width,
-                    gpui::IndentAdjustment::default(),
-                ) {
-                    boundaries += 1;
-                    last = first + b.ix;
-                }
-            }
-        }
+) -> Vec<usize> {
+    let boundaries = match indent {
+        WrappingIndent::Same => wrap(line),
+        WrappingIndent::None => match wrap(line).first().copied() {
+            Some(first) => std::iter::once(first)
+                .chain(wrap(&line[first..]).into_iter().map(|ix| first + ix))
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let last = boundaries.last().copied().unwrap_or(0);
+    let mut starts = vec![0];
+    starts.extend(boundaries);
+    if !(last < line.len() || last == 0) {
+        starts.pop();
     }
-    boundaries + usize::from(last < line.len() || last == 0)
+    starts
 }
 
 /// Rows of a note at or above which the editor lays rows out on several
@@ -196,9 +328,13 @@ fn mixed_note() -> String {
     note
 }
 
-/// Laid out through the editor's display map, every row wraps exactly as
-/// gpui's wrapper wraps it, in both indent modes, and one layout change for
-/// width and indent re-wraps the note once.
+/// Laid out through the editor's display map, every row starts exactly where
+/// the reference wrapper starts it, in both indent modes: gpui's wrapper on
+/// lines without a tab, gpui's rule with the editor's tab stops on lines with
+/// one. One layout change for width and indent re-wraps the note once.
+///
+/// Control: the same reference with a tab stop one space wider disagrees with
+/// the map, so the tab lines check the stops the editor paints.
 #[gpui::test]
 fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -214,10 +350,19 @@ fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
             lines.len()
         );
         let font = source_font();
-        let em =
-            cx.text_system()
-                .layout_width(cx.text_system().resolve_font(&font), FONT_SIZE, 'm');
+        let em = source_em(cx);
         let mut wrapper = cx.text_system().line_wrapper(font.clone(), FONT_SIZE);
+        // A display map wraps with the editor's default tab size.
+        let tab_size = TabSize::default().tab_size;
+        let tabs = TabStopWrapper::new(&font, tab_size, cx);
+        let wider_tabs = TabStopWrapper::new(&font, tab_size + 1, cx);
+        let mut line_starts = Vec::with_capacity(lines.len());
+        let mut offset = 0;
+        for line in &lines {
+            line_starts.push(offset);
+            offset += line.len() + 1;
+        }
+        let (mut tab_lines, mut tab_lines_wrapped, mut wider_tabs_differ) = (0, 0, 0);
         for indent in [WrappingIndent::None, WrappingIndent::Same] {
             for columns in [9., 33., 96.] {
                 let width = em * columns;
@@ -246,24 +391,62 @@ fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
                     alone.set_layout(Some(width), indent, cx);
                     alone.display_row_count()
                 };
+                let reference = |tabs: &TabStopWrapper, line: &str| {
+                    expected_row_starts(
+                        |text| tabs.wrap(text, width).into_iter().map(|b| b.0).collect(),
+                        line,
+                        indent,
+                    )
+                };
                 for (ix, line) in lines.iter().enumerate() {
-                    let expected = if line.contains('🧠') {
-                        emoji_rows
-                    } else {
-                        expected_rows(&mut wrapper, line, width, indent)
-                    };
-                    let rows = map
+                    let display_rows = map
                         .buffer_line_to_display_row_range(ix)
-                        .expect("every line is shown")
-                        .len();
+                        .expect("every line is shown");
+                    let rows = display_rows.len();
+                    total += rows;
+                    multi += usize::from(rows > 1);
+                    if line.contains('🧠') {
+                        assert_eq!(rows, emoji_rows, "emoji line {ix}, {indent:?}, {columns}");
+                        continue;
+                    }
+                    let expected = reference(&tabs, line);
+                    if !line.contains('\t') {
+                        let gpui_rows = expected_row_starts(
+                            |text| {
+                                wrapper
+                                    .wrap_line(
+                                        &[LineFragment::text(text)],
+                                        width,
+                                        gpui::IndentAdjustment::default(),
+                                    )
+                                    .map(|b| b.ix)
+                                    .collect()
+                            },
+                            line,
+                            indent,
+                        );
+                        assert_eq!(
+                            expected, gpui_rows,
+                            "the reference is gpui's wrapper without tabs: line {ix}"
+                        );
+                    } else {
+                        tab_lines += 1;
+                        tab_lines_wrapped += usize::from(expected.len() > 1);
+                        wider_tabs_differ += usize::from(reference(&wider_tabs, line) != expected);
+                    }
+                    let starts: Vec<usize> = display_rows
+                        .map(|row| map.display_row_column_to_offset(row, 0) - line_starts[ix])
+                        .collect();
+                    assert_eq!(
+                        starts, expected,
+                        "row starts of line {ix} ({line:?}), {indent:?}, {columns} columns"
+                    );
                     assert_eq!(
                         rows,
-                        expected,
+                        expected.len(),
                         "line {ix} ({} bytes), {indent:?}, {columns} columns",
                         line.len()
                     );
-                    total += rows;
-                    multi += usize::from(rows > 1);
                 }
                 assert_eq!(map.display_row_count(), total);
                 assert!(
@@ -272,6 +455,14 @@ fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
                 );
             }
         }
+        assert!(
+            tab_lines > 1_000 && tab_lines_wrapped > 1_000,
+            "positive control: {tab_lines} tab lines, {tab_lines_wrapped} wrapped"
+        );
+        assert!(
+            wider_tabs_differ > 500,
+            "control: a wider tab stop changes {wider_tabs_differ} tab lines' rows"
+        );
     });
 }
 

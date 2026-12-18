@@ -67,6 +67,8 @@ okilum-core = { workspace = true, features = ["test-support"] }
 okilum-shell-kit = { path = "../okilum-shell-kit", features = ["test-support"] }
 okilum-shell-platform = { path = "../okilum-shell-platform", features = ["test-support"] }
 gpui = { package = "okilum-gpui", path = "../okilum-gpui", features = ["test-support"] }
+# issue3073_tests: the reference wrapper takes gpui's own line break opportunities.
+icu_segmenter = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }

@@ -6637,6 +6637,7 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui_renderer_wgpu",
+ "icu_segmenter",
  "image",
  "jiff 1.1.1",
  "libc",
