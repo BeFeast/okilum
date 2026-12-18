@@ -88,14 +88,64 @@ pub(crate) fn enter_managed_appimage() {
         return;
     };
     let build = env!("OKILUM_BUILD_VERSION").parse().unwrap_or(0);
-    match okilum_appimage::enter_managed(Path::new(&home), &PathBuf::from(source), build) {
-        okilum_appimage::EnterManaged::Continue(Some(message)) => diagnostic_error!("{message}"),
-        okilum_appimage::EnterManaged::Continue(None) => {}
+    let source = PathBuf::from(source);
+    match okilum_appimage::enter_managed(Path::new(&home), &source, build) {
+        okilum_appimage::EnterManaged::Continue(message) => {
+            if let Some(message) = message {
+                diagnostic_error!("{message}");
+            }
+            let _ = PENDING_UNPACK.set((PathBuf::from(home), source, build));
+        }
         okilum_appimage::EnterManaged::Exit { code, message } => {
             diagnostic_error!("{message}");
             std::process::exit(code);
         }
     }
+}
+
+/// The ordinary managed start that may still need its unpacked tree (#4018).
+#[cfg(target_os = "linux")]
+static PENDING_UNPACK: std::sync::OnceLock<(PathBuf, PathBuf, u64)> = std::sync::OnceLock::new();
+
+/// Unpack the managed AppImage on a background thread once the first window
+/// has drawn its first frame, never during startup (#4018). The primary
+/// instance calls this; receipt and unpacked starts have nothing pending
+/// or publish nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_unpacked_after_first_frame(cx: &mut gpui::App) {
+    let Some((home, source, build)) = PENDING_UNPACK.get().cloned() else {
+        return;
+    };
+    let (frame_ready, first_frame) = async_channel::bounded(1);
+    let windows = cx.observe_new::<gpui_component::Root>(move |_, window, _| {
+        if let Some(window) = window {
+            let frame_ready = frame_ready.clone();
+            window.on_next_frame(move |_, _| {
+                let _ = frame_ready.try_send(());
+            });
+        }
+    });
+    // GPUI runs on_next_frame callbacks before presenting the frame; the
+    // main executor resumes this after the frame callback has returned.
+    cx.spawn(async move |_| {
+        if first_frame.recv().await.is_err() {
+            return;
+        }
+        drop(windows);
+        let _ = std::thread::Builder::new()
+            .name("appimage-unpack".into())
+            .spawn(move || {
+                match okilum_appimage::installation::publish_managed_unpacked(&home, &source, build)
+                {
+                    Ok(Some(tree)) => {
+                        diagnostic_error!("AppImage unpacked to {}", tree.display())
+                    }
+                    Ok(None) => {}
+                    Err(error) => diagnostic_error!("AppImage unpack: {error:#}"),
+                }
+            });
+    })
+    .detach();
 }
 
 /// Ordinary Linux AppImage startup only; CLI commands and acceptance fixtures

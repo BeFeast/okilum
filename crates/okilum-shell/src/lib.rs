@@ -1200,6 +1200,9 @@ pub fn run() {
     if _instance_lock.is_some() {
         app_footprint::install_appimage_desktop();
     }
+    // Only the primary instance unpacks, after its first frame (#4018).
+    #[cfg(target_os = "linux")]
+    let publish_unpacked = _instance_lock.is_some();
 
     // Prepare recovery markers (fsyncs), persisted preferences, window geometry,
     // keymap bytes and session-restore history on background threads while GPUI
@@ -1297,6 +1300,10 @@ pub fn run() {
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);
         reader_features::install_defaults(cx);
+        #[cfg(target_os = "linux")]
+        if publish_unpacked {
+            app_footprint::publish_unpacked_after_first_frame(cx);
+        }
         let recovery_phase = diagnostics.phase("recovery_and_window_state");
         let preloaded_keymap = match preloaded_state.and_then(|handle| handle.join().ok()) {
             Some(preloaded) => {

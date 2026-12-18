@@ -16,6 +16,11 @@ use std::{
 pub const RESTORE_FLAG: &str = "--restore-previous-update";
 pub const ROLLED_BACK_ENV: &str = "OKILUM_APPIMAGE_ROLLED_BACK";
 const LAUNCHER_HEADER: &str = "#!/bin/sh\n# Okilum managed AppImage launcher v2\n";
+/// Header of the launcher written by builds before #3910 (≤ 8597). It is
+/// ours too: refusing it as foreign left that launcher in place forever, so
+/// every start after such an update mounted the AppImage and never used the
+/// unpacked tree (#4018). Same length as [`LAUNCHER_HEADER`].
+const LEGACY_LAUNCHER_HEADER: &str = "#!/bin/sh\n# Okilum managed AppImage launcher v1\n";
 const RECOVERY_NOTICE_TITLE: &str = "Okilum update did not open";
 
 /// POSIX `/bin/sh` helpers shared by `APPLY` and `okilum-launch` so apply-state
@@ -472,7 +477,8 @@ pub fn validate_owned_launcher(launcher: &Path) -> Result<()> {
     let mut reader = fd;
     reader.read_exact(&mut bytes)?;
     ensure!(
-        bytes.as_slice() == LAUNCHER_HEADER.as_bytes(),
+        bytes.as_slice() == LAUNCHER_HEADER.as_bytes()
+            || bytes.as_slice() == LEGACY_LAUNCHER_HEADER.as_bytes(),
         "Refusing foreign AppImage launcher: {}",
         launcher.display()
     );
@@ -3879,5 +3885,44 @@ mod f5_launcher_refresh_tests {
         assert!(!fs::read_to_string(&launcher)
             .unwrap()
             .contains("export APPIMAGE=\"$target\""));
+    }
+
+    /// #4018: the launcher written by builds ≤ 8597 (`launcher v1`, no
+    /// `runtime_exec`) is ours. The first ordinary start through it, and
+    /// an explicit refresh, replace it with the current one.
+    #[test]
+    fn v1_launcher_from_builds_before_3910_is_refreshed() {
+        let home = tempfile::tempdir().unwrap();
+        let download = home.path().join("download.AppImage");
+        executable(&download, b"#!/bin/sh\nexit 42\n");
+        let image = crate::installation::install(home.path(), &download, 7547).unwrap();
+        let launcher = launcher_path(&image);
+        let seed_v1 = || {
+            let v1 = launcher_script(&image)
+                .unwrap()
+                .replace(
+                    "# Okilum managed AppImage launcher v2",
+                    "# Okilum managed AppImage launcher v1",
+                )
+                .replace("runtime_exec \"$@\"", "exec \"$target\" \"$@\"");
+            assert!(v1.starts_with(LEGACY_LAUNCHER_HEADER));
+            fs::write(&launcher, &v1).unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        seed_v1();
+        assert!(crate::installation::refresh_managed_launcher(&image).unwrap());
+        assert_current_launcher(&launcher, &image);
+
+        // An ordinary managed start (FUSE mount, APPIMAGE = managed image).
+        seed_v1();
+        crate::installation::install(home.path(), &image, 7547).unwrap();
+        assert_current_launcher(&launcher, &image);
+
+        // Any other header is still a user's own wrapper.
+        let foreign = "#!/bin/sh\n# Okilum managed AppImage launcher v0\nexit 0\n";
+        fs::write(&launcher, foreign).unwrap();
+        assert!(!crate::installation::refresh_managed_launcher(&image).unwrap());
+        assert_eq!(fs::read_to_string(&launcher).unwrap(), foreign);
     }
 }
