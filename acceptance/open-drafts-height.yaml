@@ -80,7 +80,7 @@ steps:
     hover: [700, 600]
     wait: .8
     region: [0, 38, 280, 520]
-    text_order: [Tree, Open / Drafts, Juniper, Vault Index, Cedar Studio]
+    text_order: [Tree, Open / Drafts, Juniper, Cedar Studio]
     layout:
       - a: Open
         b: Cedar
