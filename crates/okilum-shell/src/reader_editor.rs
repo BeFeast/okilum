@@ -602,7 +602,7 @@ impl Editing {
         &self.menu_facts
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(super) fn test_input(&self) -> Entity<EditorState> {
         self.input.clone()
     }

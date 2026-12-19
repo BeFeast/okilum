@@ -193,32 +193,51 @@ plutil -lint "$APP/Contents/Info.plist"
 [[ $(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$APP/Contents/Info.plist") == okilum ]]
 
 okilum_phase package-dsym
-# Verify that symbols were stripped into a matching standalone .dSYM before
-# signing, and that no .dSYM bundle is shipped inside Okilum.app (#3332).
+# Verify that symbols were stripped into matching standalone .dSYM bundles
+# before signing for every Rust binary shipped in Okilum.app (okilum,
+# okilum-sync-supervisor, and optional helpers like okilum-draft-shortcut;
+# okilum-macos-bundle-tools are build-time generators and not shipped, while
+# syncthing is a prebuilt Go binary), and that no .dSYM bundle is inside the
+# app bundle (#3332).
 RELEASE_TARGET_DIR="$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
-APP_DSYM="$RELEASE_TARGET_DIR/okilum.dSYM"
-[[ -f "$APP_DSYM/Contents/Resources/DWARF/okilum" ]] || {
-    echo "missing okilum.dSYM after release build: $APP_DSYM" >&2
-    exit 1
-}
-APP_UUID="$(dwarfdump --uuid "$APP/Contents/MacOS/okilum" | awk '/^UUID:/ { print $2; exit }')"
-DSYM_UUID="$(dwarfdump --uuid "$APP_DSYM" | awk '/^UUID:/ { print $2; exit }')"
-[[ -n $APP_UUID && "$APP_UUID" == "$DSYM_UUID" ]] || {
-    echo "Mach-O UUID mismatch between okilum ($APP_UUID) and okilum.dSYM ($DSYM_UUID)" >&2
-    exit 1
-}
 if [[ -n $(find "$APP" -name '*.dSYM' -print -quit) ]]; then
     echo "unexpected .dSYM bundle inside $APP" >&2
     exit 1
 fi
+DSYM_BINARIES=(okilum okilum-sync-supervisor)
+for bin_path in "$APP/Contents/MacOS"/*; do
+    [[ -f "$bin_path" ]] || continue
+    bin_name="$(basename "$bin_path")"
+    case "$bin_name" in
+        okilum|okilum-sync-supervisor|syncthing) continue ;;
+        *) DSYM_BINARIES+=("$bin_name") ;;
+    esac
+done
 DSYM_STAGE="$OUTPUT/dsym"
 rm -rf "$DSYM_STAGE"
 mkdir -p "$DSYM_STAGE"
-ditto "$APP_DSYM" "$DSYM_STAGE/okilum.dSYM"
-for helper_dsym in okilum-sync-supervisor.dSYM okilum-draft-shortcut.dSYM; do
-    if [[ -d "$RELEASE_TARGET_DIR/$helper_dsym" ]]; then
-        ditto "$RELEASE_TARGET_DIR/$helper_dsym" "$DSYM_STAGE/$helper_dsym"
+APP_UUID=""
+for bin_name in "${DSYM_BINARIES[@]}"; do
+    bin_path="$APP/Contents/MacOS/$bin_name"
+    dsym_path="$RELEASE_TARGET_DIR/$bin_name.dSYM"
+    [[ -f "$bin_path" ]] || {
+        echo "missing shipped binary before dSYM packaging: $bin_path" >&2
+        exit 1
+    }
+    [[ -f "$dsym_path/Contents/Resources/DWARF/$bin_name" ]] || {
+        echo "missing $bin_name.dSYM after release build: $dsym_path" >&2
+        exit 1
+    }
+    bin_uuid="$(dwarfdump --uuid "$bin_path" | awk '/^UUID:/ { print $2; exit }')"
+    dsym_uuid="$(dwarfdump --uuid "$dsym_path" | awk '/^UUID:/ { print $2; exit }')"
+    [[ -n $bin_uuid && "$bin_uuid" == "$dsym_uuid" ]] || {
+        echo "Mach-O UUID mismatch between $bin_name ($bin_uuid) and $bin_name.dSYM ($dsym_uuid)" >&2
+        exit 1
+    }
+    if [[ "$bin_name" == "okilum" ]]; then
+        APP_UUID="$bin_uuid"
     fi
+    ditto "$dsym_path" "$DSYM_STAGE/$bin_name.dSYM"
 done
 DSYM_ARCHIVE="$OUTPUT/okilum-macos-arm64-${SOURCE_SHA}-dsym.zip"
 rm -f "$DSYM_ARCHIVE"

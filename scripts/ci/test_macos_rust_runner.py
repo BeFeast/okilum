@@ -66,6 +66,15 @@ chmod +x "$2"
                 self.assertTrue(any(control in line for line in receipts['production']))
                 self.assertFalse(any(control in line for line in receipts['tests']))
             self.assertTrue(any('--workspace --no-run' in line for line in receipts['tests']))
+            test_lines = [line for line in receipts['tests'] if line.startswith('cargo test ')]
+            self.assertTrue(test_lines)
+            for line in test_lines:
+                self.assertIn('--config profile.release.debug-assertions=true', line)
+            self.assertNotIn('debug-assertions', production_build)
+            prepared_lines = [line for line in test_lines if '--test=prepared_links' in line]
+            self.assertTrue(prepared_lines)
+            for line in prepared_lines:
+                self.assertIn('--features okilum-shell/reader-test-support', line)
             workflow = (Path(__file__).parents[2] / '.github/workflows/forgejo-macos.yml').read_text()
             for job, mode in (('macos', 'tests'), ('production', 'production')):
                 # This module also runs before dependencies on a fresh Mac.

@@ -5,10 +5,12 @@ import json
 import plistlib
 import re
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 spec = importlib.util.spec_from_file_location('macos_shipping_policy', Path(__file__).with_name('macos-hosted.py'))
 m = importlib.util.module_from_spec(spec)
@@ -211,7 +213,7 @@ class ShippingPolicy(unittest.TestCase):
             self.assertLess(build.index(line), build.index('okilum_phase cargo-app'))
         self.assertLess(build.index('okilum_phase package-dsym'),
                         build.index('okilum_phase sign-notarize-staple-app'))
-        self.assertLess(build.index('dwarfdump --uuid "$APP/Contents/MacOS/okilum"'),
+        self.assertLess(build.index('dwarfdump --uuid "$bin_path"'),
                         build.index('scripts/updater/sign-bundle.sh'))
         self.assertIn("find \"$APP\" -name '*.dSYM'", build)
         self.assertIn('DSYM_ARCHIVE=$DSYM_ARCHIVE', build)
@@ -276,6 +278,120 @@ class ShippingPolicy(unittest.TestCase):
                             self.assertFalse(Path('dist/macos-dsym').exists())
                 finally:
                     os.chdir(old)
+
+    def test_package_dsym_requires_and_uuid_checks_every_shipped_rust_binary(self):
+        repo = Path(__file__).resolve().parents[2]
+        build_script = (repo / 'scripts/build-macos-ci.sh').read_text()
+        start = build_script.index('okilum_phase package-dsym\n') + len('okilum_phase package-dsym\n')
+        end = build_script.index('\nokilum_phase sign-notarize-staple-app')
+        package_block = build_script[start:end]
+
+        dwarfdump_stub = (
+            '#!/usr/bin/env python3\n'
+            'import sys\n'
+            'from pathlib import Path\n'
+            'target = Path(sys.argv[-1])\n'
+            'if target.is_dir():\n'
+            '    dwarf_files = list((target / "Contents/Resources/DWARF").iterdir())\n'
+            '    uuid = dwarf_files[0].read_text().strip()\n'
+            'else:\n'
+            '    uuid = target.read_text().strip()\n'
+            'print(f"UUID: {uuid} (arm64) {target}")\n'
+        )
+        ditto_stub = (
+            '#!/usr/bin/env python3\n'
+            'import shutil, sys, zipfile\n'
+            'from pathlib import Path\n'
+            'if "-c" in sys.argv:\n'
+            '    src, dst = Path(sys.argv[-2]), Path(sys.argv[-1])\n'
+            '    with zipfile.ZipFile(dst, "w") as zf:\n'
+            '        for p in sorted(src.rglob("*")):\n'
+            '            if p.is_file():\n'
+            '                zf.write(p, p.relative_to(src))\n'
+            'else:\n'
+            '    shutil.copytree(sys.argv[-2], sys.argv[-1], dirs_exist_ok=True)\n'
+        )
+        otool_stub = '#!/bin/sh\nprintf "segname __LINKEDIT\\n  filesize 4096\\n"\n'
+
+        cases = [
+            ('all_present', ['okilum', 'okilum-sync-supervisor', 'okilum-draft-shortcut', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-sync-supervisor': 'UUID-SUP', 'okilum-draft-shortcut': 'UUID-DRAFT'},
+             True),
+            ('older_source_without_draft_shortcut', ['okilum', 'okilum-sync-supervisor', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-sync-supervisor': 'UUID-SUP'},
+             True),
+            ('missing_supervisor_dsym', ['okilum', 'okilum-sync-supervisor', 'okilum-draft-shortcut', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-draft-shortcut': 'UUID-DRAFT'},
+             False),
+            ('missing_draft_shortcut_dsym', ['okilum', 'okilum-sync-supervisor', 'okilum-draft-shortcut', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-sync-supervisor': 'UUID-SUP'},
+             False),
+            ('supervisor_uuid_mismatch', ['okilum', 'okilum-sync-supervisor', 'okilum-draft-shortcut', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-sync-supervisor': 'UUID-WRONG', 'okilum-draft-shortcut': 'UUID-DRAFT'},
+             False),
+            ('draft_shortcut_uuid_mismatch', ['okilum', 'okilum-sync-supervisor', 'okilum-draft-shortcut', 'syncthing'],
+             {'okilum': 'UUID-APP', 'okilum-sync-supervisor': 'UUID-SUP', 'okilum-draft-shortcut': 'UUID-WRONG'},
+             False),
+        ]
+
+        binary_uuids = {
+            'okilum': 'UUID-APP',
+            'okilum-sync-supervisor': 'UUID-SUP',
+            'okilum-draft-shortcut': 'UUID-DRAFT',
+            'syncthing': 'UUID-SYNCTHING',
+        }
+
+        for name, shipped_bins, dsym_uuids, should_succeed in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_bin = root / 'bin'
+                fake_bin.mkdir()
+                for tool, body in [('dwarfdump', dwarfdump_stub), ('ditto', ditto_stub), ('otool', otool_stub)]:
+                    p = fake_bin / tool
+                    p.write_text(body)
+                    p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+                target_dir = root / 'target'
+                rel_dir = target_dir / 'aarch64-apple-darwin/release'
+                rel_dir.mkdir(parents=True)
+                output_dir = root / 'output'
+                app_macos = output_dir / 'Okilum.app/Contents/MacOS'
+                app_macos.mkdir(parents=True)
+
+                for b in shipped_bins:
+                    (app_macos / b).write_text(binary_uuids[b])
+                for b, uuid in dsym_uuids.items():
+                    dwarf = rel_dir / f'{b}.dSYM/Contents/Resources/DWARF/{b}'
+                    dwarf.parent.mkdir(parents=True)
+                    dwarf.write_text(uuid)
+
+                env = os.environ.copy()
+                env.update({
+                    'PATH': f'{fake_bin}:{env.get("PATH", "")}',
+                    'CARGO_TARGET_DIR': str(target_dir),
+                    'APP': str(output_dir / 'Okilum.app'),
+                    'OUTPUT': str(output_dir),
+                    'SOURCE_SHA': SOURCE,
+                })
+                env.pop('GITHUB_STEP_SUMMARY', None)
+
+                proc = subprocess.run(
+                    ['bash', '-Eeuo', 'pipefail', '-c', package_block],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                dsym_zip = output_dir / f'okilum-macos-arm64-{SOURCE}-dsym.zip'
+                if should_succeed:
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertTrue(dsym_zip.is_file())
+                    with zipfile.ZipFile(dsym_zip) as zf:
+                        entries = set(zf.namelist())
+                    expected = {f'{b}.dSYM/Contents/Resources/DWARF/{b}' for b in dsym_uuids}
+                    self.assertEqual(entries, expected)
+                else:
+                    self.assertNotEqual(proc.returncode, 0, msg=f'expected failure for {name}')
+                    self.assertFalse(dsym_zip.exists())
 
 
 if __name__ == '__main__':

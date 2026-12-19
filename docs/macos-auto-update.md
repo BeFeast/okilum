@@ -96,10 +96,17 @@ the standalone `okilum.dSYM` bundle. Linux and Windows `[profile.release]`
 settings are unchanged.
 
 `.dSYM` bundles are never placed inside `Okilum.app`. Instead, `build-macos-ci.sh`
-packs `okilum.dSYM` (and helper `.dSYM` bundles when present) into
+requires and UUID-checks a matching `.dSYM` for every Rust binary shipped in
+`Okilum.app` (`okilum`, `okilum-sync-supervisor`, and optional helpers such as
+`okilum-draft-shortcut`) before signing, packs them into
 `okilum-macos-arm64-<source>-dsym.zip`, and `forgejo-macos-shipping.yml` uploads
 it as a separate GitHub Actions artifact `macos-dsym-<source>-<build>` (30-day
 retention), with its SHA-256 recorded under `dsym` in `provenance.json`.
+
+Because shipped binaries are built with `strip=symbols` and no `.dSYM` sits next
+to them in `Okilum.app`, in-app `RUST_BACKTRACE` frames show `<unknown>` rather
+than function names; symbolicate raw addresses offline with the matching `.dSYM`
+(`atos`). The panic hook's `file:line` location is unaffected.
 
 To symbolicate a macOS crash report (`.ips` / `.crash`):
 
