@@ -103,14 +103,18 @@ impl TableGrid {
         // Compare an IME commit with the last committed source, not its
         // preedit. A candidate can commit with identical bytes to preedit.
         if event.reason == SourceMutationReason::Preedit {
-            cx.notify();
+            if self.binding.is_some() || self.error.is_some() {
+                cx.notify();
+            }
             return;
         }
         // Persistent Rope clones keep whole-note copying/scanning off the
         // typing path shared with Live Preview layout (#1679).
         let text = self.input.read(cx).text().clone();
         let before = std::mem::replace(&mut self.seen_document, text.clone());
-        cx.notify();
+        if self.binding.is_some() || self.error.is_some() {
+            cx.notify();
+        }
         let owned_range = self
             .committed_table_edit
             .take()

@@ -69,7 +69,11 @@ impl TableGrid {
         Self {
             reader: reader.downgrade(),
             live_host,
-            _input_watch: cx.observe(&input, |_, _, cx| cx.notify()),
+            _input_watch: cx.observe(&input, |this, _, cx| {
+                if this.binding.is_some() || this.error.is_some() {
+                    cx.notify();
+                }
+            }),
             _source: cx.subscribe_in(
                 &input,
                 window,
