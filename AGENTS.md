@@ -37,6 +37,15 @@ these warm measurements exclude that automatic pool cleanup.
 After restoring the changed line, the ordinary verify command took 70.853 s
 end to end (60.286 s vendor + rebuild, 65.756 s total in the slot).
 
+PDF tests load PDFium from `OKILUM_PDFIUM_TEST_LIBRARY` (the `okilum-shell`
+test binary runs from `<target>/debug/build/okilum-shell-*/out`, so a library
+beside the profile is not found); a plain test run in a build slot has neither.
+Stage it first, as `scripts/ci/shell-full.sh` does:
+`python3 scripts/pdfium-setup.py linux-x64 <target>/debug <target>/debug/pdfium-licenses`
+and `export OKILUM_PDFIUM_TEST_LIBRARY=<target>/debug/libpdfium.so` (absolute;
+`<target>` from `cargo metadata`). Without it the `okilum-shell --lib` PDF test
+stops with "PDFium is not available" (#4058).
+
 ### Native acceptance
 
 ```bash
