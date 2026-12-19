@@ -83,5 +83,20 @@ class TimedFixtureTests(unittest.TestCase):
         self.assertGreaterEqual(text.count('- Bullet '), 10)
 
 
+class FileTextTests(unittest.TestCase):
+    def test_check_file_text_reports_actual_text_on_mismatch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'scenario.md').write_text('# Note\n\nA speling slipq', encoding='utf-8')
+            self.assertEqual(verify_mod.check_file_text(root, {'scenario.md': '# Note\n\nA speling slipq'}),
+                             ['scenario.md'])
+            with self.assertRaises(AssertionError) as caught:
+                verify_mod.check_file_text(root, {'scenario.md': '# Note\n\nA speling slip'})
+            details = caught.exception.args[0]
+            self.assertEqual(details['file_differs'], 'scenario.md')
+            self.assertEqual(details['actual'], '# Note\n\nA speling slipq')
+
+
 if __name__ == '__main__':
     unittest.main()

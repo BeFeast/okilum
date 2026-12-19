@@ -10,7 +10,7 @@
 # 2. Edit: the note is checked again; "speling" stays unmarked, "teh" is
 #    underlined. Right-click "teh" → category and Ignore at the top of the
 #    editor menu; Ignore removes its underline without a request or an edit.
-note: |
+note: &note |
   # Suggestion popup
 
   A speling slip and teh end.
@@ -53,6 +53,9 @@ steps:
     text_absent: [Typo, spelling mistake found]
     languagetool_requests:
       count: 1
+    # Ignore writes nothing to the note.
+    vault_text: &unchanged
+      scenario.md: *note
     word_pixels:
       - {word: speling, expression: *amber, max: 25}
       - {word: here, expression: *amber, max: 25}
@@ -83,7 +86,8 @@ steps:
   - id: edit-ignore
     region: [292, 160, 782, 500]
     click_word: {word: Ignore}
-    wait: 1.5
+    # Past the autosave ceiling (2 s): an edit from Ignore would be on disk.
+    wait: 2.5
     text: A speling slip and teh end
     text_absent: [Typo, spelling mistake found]
     languagetool_requests:
@@ -91,3 +95,4 @@ steps:
     word_pixels:
       - {word: teh, expression: *red, max: 2}
       - {word: speling, expression: *red, max: 2}
+    vault_text: *unchanged

@@ -47,6 +47,9 @@ steps:
     languagetool_requests:
       count: 2
       checked_absent: [Clean first paragraph]
+    # Autosave (1 s pause) has written the typed paragraph.
+    vault_text: &typed
+      scenario.md: "# Spelling edit\n\nClean first paragraph.\n\nA speling slip"
     pixels:
       <<: *underline
       min: 12
@@ -62,13 +65,22 @@ steps:
     text: [spelling mistake found, spelling]
   - id: close-menu
     keys: [Escape]
-    wait: 0.5
+    # Past the autosave ceiling (2 s): a key that leaked into the note would
+    # be on disk and checked by LanguageTool by now.
+    wait: 2.5
     text_absent: spelling mistake found
+    languagetool_requests:
+      count: 2
+    vault_text: *typed
+  - id: caret-off-mistake
+    # The caret on the start of "speling" OCRs as "kpeling"; move it to the
+    # line end so the right-click below can find the word.
+    keys: [End]
+    wait: 0.3
   - id: right-click-mistake
-    # The misspelt word of the typed paragraph ("A speling slip").
-    # Caret sits on the start of "speling" after caret-on-mistake, so a
-    # coordinate avoids OCR reading "|speling" as "kpeling".
-    right_click: [400, 230]
+    # The misspelt word of the typed paragraph ("A speling slip"), found by
+    # OCR in the body below the H1 heading.
+    right_click_word: {word: speling, region: [292, 160, 782, 500]}
     wait: 0.8
     text: [spelling mistake found, Cut, Copy]
   - id: apply-correction
@@ -82,6 +94,8 @@ steps:
     languagetool_requests:
       count: 3
     pixels: *underline
+    vault_text:
+      scenario.md: "# Spelling edit\n\nClean first paragraph.\n\nA spelling slip"
   - id: undo-restores-mistake
     keys: [z]
     mods: [ctrl]
@@ -93,3 +107,4 @@ steps:
       <<: *underline
       min: 12
       max: 4000
+    vault_text: *typed
