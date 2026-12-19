@@ -395,6 +395,22 @@ required-features = ["reader-test-support"]
 name = "reader_text_zoom"
 path = "tests/reader_text_zoom.rs"
 required-features = ["reader-test-support"]
+
+# Archive viewer, rename/move, and startup Reader tests (#4047, epic #3241).
+[[test]]
+name = "reader_archive"
+path = "tests/reader_archive.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_move"
+path = "tests/reader_move.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_startup"
+path = "tests/reader_startup.rs"
+required-features = ["reader-test-support"]
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
@@ -422,7 +438,7 @@ welcome-ui-harness = []
 # Non-publishing Reader integration test support (#3517): exposes fixture entry
 # points on okilum_shell for tests/*.rs harnesses. Never a release feature;
 # normal app builds exclude test support.
-reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation"]
+reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation", "okilum-shell-platform/test-support"]
 
 [dependencies]
 oklabs-feedback-client = { path = "../oklabs-feedback-client" }

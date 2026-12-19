@@ -10,9 +10,9 @@ struct PendingDiscards(std::collections::HashSet<PathBuf>);
 impl Global for PendingDiscards {}
 
 // Only the freedesktop trash backend has an isolated `Trashed::test_move`.
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "reader-test-support"), unix))]
 pub(crate) struct TestTrashDir(pub(crate) PathBuf);
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "reader-test-support"), unix))]
 impl Global for TestTrashDir {}
 
 pub(crate) fn pending(file: &Path, cx: &App) -> bool {
@@ -178,19 +178,19 @@ fn discard_verified(
         .insert(target.file.clone());
     let file = target.file.clone();
     let handle = window.window_handle();
-    #[cfg(all(test, unix))]
+    #[cfg(all(any(test, feature = "reader-test-support"), unix))]
     let test_trash = cx.try_global::<TestTrashDir>().map(|dir| dir.0.clone());
     let executor = cx.background_executor().clone();
     let moved = executor.clone().spawn(async move {
         for _ in 0..20 {
-            #[cfg(all(test, unix))]
+            #[cfg(all(any(test, feature = "reader-test-support"), unix))]
             let attempt = match &test_trash {
                 Some(trash) => target.move_with(|root, rel| {
                     Ok(reader_trash_fs::Trashed::test_move(root, rel, trash))
                 }),
                 None => target.move_to_trash(),
             };
-            #[cfg(not(all(test, unix)))]
+            #[cfg(not(all(any(test, feature = "reader-test-support"), unix)))]
             let attempt = target.move_to_trash();
             if let Some(trashed) = attempt? {
                 return Ok(trashed);

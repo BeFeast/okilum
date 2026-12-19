@@ -9,10 +9,12 @@ use gpui::*;
 use gpui_component::{button::Button, notification::Notification};
 #[cfg(feature = "welcome-ui-harness")]
 pub(crate) use okilum_shell_platform::reader_welcome::apply_harness;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(crate) use okilum_shell_platform::reader_welcome::compose;
 pub(crate) use okilum_shell_platform::reader_welcome::{
-    compose, install, visible_rows, EntryEscape, EntryFirst, EntryFocusNext, EntryFocusPrevious,
-    EntryLast, EntryNewFile, EntryNext, EntryOpen, EntryPageDown, EntryPageUp, EntryPrevious,
-    EntryRemove, Launch, OpenRecent, View, WelcomeEntry,
+    install, visible_rows, EntryEscape, EntryFirst, EntryFocusNext, EntryFocusPrevious, EntryLast,
+    EntryNewFile, EntryNext, EntryOpen, EntryPageDown, EntryPageUp, EntryPrevious, EntryRemove,
+    Launch, OpenRecent, View, WelcomeEntry,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -187,17 +189,17 @@ impl WelcomeEntry for Entry {
 }
 
 impl Entry {
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         okilum_shell_platform::reader_welcome::set_query(self, query, cx);
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn open_nth(&mut self, number: usize, window: &mut Window, cx: &mut Context<Self>) {
         okilum_shell_platform::reader_welcome::open_nth(self, number, window, cx);
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn confirm_discard(
         &mut self,
         file: PathBuf,
