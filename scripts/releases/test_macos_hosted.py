@@ -189,6 +189,93 @@ class ShippingPolicy(unittest.TestCase):
         self.assertIn("|| 'dist/shipping-download/*'", gh)
         self.assertIn("inputs.verify_only == 'true'", gh)
         self.assertIn("github.run_attempt == 1", gh)
+        self.assertIn("name: macos-dsym-${{ inputs.source }}-${{ inputs.build }}", gh)
+        self.assertIn("path: dist/macos-dsym/*", gh)
+        self.assertLess(gh.index("path: dist/macos-dsym/*"),
+                        gh.index("- name: Remove ephemeral signing material"))
+
+    def test_macos_release_strips_and_splits_dsym_before_signing_without_changing_other_platforms(self):
+        root = Path(__file__).resolve().parents[2]
+        build = (root / 'scripts/build-macos-ci.sh').read_text()
+        cargo = (root / 'Cargo.toml').read_text()
+        release_section = cargo.split('[profile.release]', 1)[1].split('\n[', 1)[0]
+        self.assertIn('debug = false', release_section)
+        self.assertNotIn('strip =', release_section)
+        self.assertNotIn('split-debuginfo =', release_section)
+        for line in (
+            'export CARGO_PROFILE_RELEASE_DEBUG="line-tables-only"',
+            'export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="packed"',
+            'export CARGO_PROFILE_RELEASE_STRIP="symbols"',
+        ):
+            self.assertIn(line, build)
+            self.assertLess(build.index(line), build.index('okilum_phase cargo-app'))
+        self.assertLess(build.index('okilum_phase package-dsym'),
+                        build.index('okilum_phase sign-notarize-staple-app'))
+        self.assertLess(build.index('dwarfdump --uuid "$APP/Contents/MacOS/okilum"'),
+                        build.index('scripts/updater/sign-bundle.sh'))
+        self.assertIn("find \"$APP\" -name '*.dSYM'", build)
+        self.assertIn('DSYM_ARCHIVE=$DSYM_ARCHIVE', build)
+
+    def test_build_stages_optional_dsym_separately_from_shipping_payload(self):
+        repo = Path(__file__).resolve().parents[2]
+        names = list(m.DELIVERY_SCRIPTS)
+        scripts = {name: (repo / name).read_bytes() for name in names}
+        for mode in ['valid', 'symlink', 'escape']:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                old = os.getcwd()
+                os.chdir(tmp)
+                for name, data in scripts.items():
+                    dest = Path(name); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
+                try:
+                    def execute(argv, **kwargs):
+                        if argv[0] == 'git':
+                            return
+                        out = Path(argv[2]); app = out / 'Okilum.app/Contents'
+                        app.mkdir(parents=True)
+                        (app / 'Info.plist').write_bytes(plistlib.dumps({
+                            'OkilumSourceCommit': SOURCE,
+                            'OkilumSourceTree': 'c' * 40, 'CFBundleVersion': '5600'}))
+                        (out / 'app.zip').write_bytes(b'signed zip fixture')
+                        (out / 'app.dmg').write_bytes(b'signed dmg fixture')
+                        if mode == 'valid':
+                            dsym_target = out / 'app-dsym.zip'
+                            dsym_target.write_bytes(b'dsym zip fixture')
+                        elif mode == 'symlink':
+                            real = out / 'real-dsym.zip'
+                            real.write_bytes(b'dsym zip fixture')
+                            dsym_target = out / 'app-dsym.zip'
+                            dsym_target.symlink_to(real)
+                        else:
+                            dsym_target = out.parent / 'escaped-dsym.zip'
+                            dsym_target.write_bytes(b'dsym zip fixture')
+                        (out / 'release.env').write_text(
+                            f'SOURCE_SHA={SOURCE}\nSOURCE_TREE={"c" * 40}\nBUILD=5600\n'
+                            f'DISPLAY_VERSION=0.1.5600\nARCHIVE={out / "app.zip"}\n'
+                            f'DMG={out / "app.dmg"}\nDSYM_ARCHIVE={dsym_target}\n')
+                        for n in ['notarization.json', 'notarization-dmg.json']:
+                            (out / n).write_text(json.dumps({'status': 'Accepted'}))
+                    with patch.object(m, 'preflight', return_value=(SOURCE, WORKFLOW)), \
+                            patch.object(m.subprocess, 'run', side_effect=execute), \
+                            patch.object(m.subprocess, 'check_output', side_effect=[SOURCE, 'c' * 40]):
+                        if mode == 'valid':
+                            m.build(self.env())
+                            self.assertEqual({x.name for x in Path('dist/shipping-download').iterdir()},
+                                             {'app.zip', 'app.dmg', 'provenance.json', 'release.json'})
+                            self.assertEqual({x.name for x in Path('dist/macos-dsym').iterdir()},
+                                             {'app-dsym.zip'})
+                            receipt = json.loads(Path('dist/shipping-download/provenance.json').read_text())
+                            self.assertEqual(len(receipt['assets']), 2)
+                            self.assertEqual(receipt['dsym'], {
+                                'name': 'app-dsym.zip',
+                                'sha256': hashlib.sha256(b'dsym zip fixture').hexdigest(),
+                                'size': len(b'dsym zip fixture'),
+                            })
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'dSYM output outside'):
+                                m.build(self.env())
+                            self.assertFalse(Path('dist/macos-dsym').exists())
+                finally:
+                    os.chdir(old)
 
 
 if __name__ == '__main__':
