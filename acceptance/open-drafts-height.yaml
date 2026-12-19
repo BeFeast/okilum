@@ -1,0 +1,129 @@
+# Open / Drafts reserves exactly its own height above the Notes tree (#3564 / #4068 nit):
+# ten drafts (more than the 192 px scroll cap), collapsed, and at 125% UI zoom.
+# The gap from the section header to the first tree row must match main before
+# #4068 (891268c2d), where the section was laid out inline without a fixed height:
+# 249 px expanded (scrolled or not), 58 px collapsed, 71 / 310 px at 125%.
+vault: tests/fixtures/project-record-views
+appearance: light
+preferences:
+  note_open_mode: read
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [285, 95, 1000, 630]
+rig:
+  persistent_pointer: true
+state_files:
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026000/draft.json
+    text: '{"created": 1795000000, "number": 1}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026000/Untitled.md
+    text: "Alder draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026001/draft.json
+    text: '{"created": 1795000001, "number": 2}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026001/Untitled.md
+    text: "Birch draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026002/draft.json
+    text: '{"created": 1795000002, "number": 3}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026002/Untitled.md
+    text: "Cypress draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026003/draft.json
+    text: '{"created": 1795000003, "number": 4}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026003/Untitled.md
+    text: "Dogwood draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026004/draft.json
+    text: '{"created": 1795000004, "number": 5}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026004/Untitled.md
+    text: "Elm draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026005/draft.json
+    text: '{"created": 1795000005, "number": 6}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026005/Untitled.md
+    text: "Fir draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026006/draft.json
+    text: '{"created": 1795000006, "number": 7}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026006/Untitled.md
+    text: "Gingko draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026007/draft.json
+    text: '{"created": 1795000007, "number": 8}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026007/Untitled.md
+    text: "Hazel draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026008/draft.json
+    text: '{"created": 1795000008, "number": 9}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026008/Untitled.md
+    text: "Ironwood draft\n"
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026009/draft.json
+    text: '{"created": 1795000009, "number": 10}'
+  - path: untitled/3f053a27-4166-4f7c-9f04-98b14e026009/Untitled.md
+    text: "Juniper draft\n"
+steps:
+  - id: enter-vault-editor
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text: Ledger
+  - id: many-drafts-scroll-cap
+    wait: .6
+    region: [0, 38, 280, 520]
+    # 10 rows x 28 px > 192 px cap: the last rows are scrolled out of view.
+    text_order: [Tree, Open / Drafts, Alder, Birch, Fir, Cedar Studio]
+    text_absent: Juniper
+    layout:
+      - a: Open
+        b: Cedar
+        axis: y
+        min: 247
+        max: 251
+  - id: scrolled-list-keeps-tree
+    scroll: [140, 160, 40]
+    hover: [700, 600]
+    wait: .8
+    region: [0, 38, 280, 520]
+    text_order: [Tree, Open / Drafts, Juniper, Cedar Studio]
+    layout:
+      - a: Open
+        b: Cedar
+        axis: y
+        min: 247
+        max: 251
+  - id: collapsed
+    click_word: Drafts
+    click_region: [0, 38, 280, 200]
+    hover: [700, 600]
+    wait: .6
+    region: [0, 38, 280, 520]
+    text_order: [Tree, Open / Drafts, Cedar Studio]
+    text_absent: Juniper
+    layout:
+      - a: Open
+        b: Cedar
+        axis: y
+        min: 56
+        max: 60
+  - id: collapsed-zoom-125
+    keys: [plus, plus, plus, plus, plus]
+    mods: [ctrl, shift]
+    wait: 1
+    ui_scale: 1.25
+    region: [0, 38, 360, 640]
+    text_order: [Open / Drafts, Cedar Studio]
+    text_absent: Alder
+    layout:
+      - a: Open
+        b: Cedar
+        axis: y
+        min: 69
+        max: 73
+  - id: expanded-zoom-125
+    click_word: Drafts
+    click_region: [0, 38, 360, 240]
+    hover: [700, 600]
+    wait: .6
+    region: [0, 38, 360, 640]
+    text_order: [Open / Drafts, Alder, Birch, Cedar Studio]
+    layout:
+      - a: Open
+        b: Cedar
+        axis: y
+        min: 308
+        max: 312

@@ -92,6 +92,9 @@ pub fn header_controls() -> Div {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// Side of [`reader_icon_button`] (docs/design/reader.md §Icons).
+pub const READER_ICON_BUTTON_SIZE: Pixels = px(28.);
+
 /// Icon-only Reader control (docs/design/reader.md §Icons): 28px, ghost, tooltip.
 pub fn reader_icon_button(
     id: impl Into<ElementId>,
@@ -103,8 +106,8 @@ pub fn reader_icon_button(
         .ghost()
         .icon(icon)
         .tooltip(tooltip)
-        .w(px(28.))
-        .h(px(28.))
+        .w(READER_ICON_BUTTON_SIZE)
+        .h(READER_ICON_BUTTON_SIZE)
         .rounded(px(6.))
 }
 
