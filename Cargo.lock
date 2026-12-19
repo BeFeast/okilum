@@ -3001,6 +3001,7 @@ dependencies = [
  "gpui-pre-macros",
  "gpui_sum_tree",
  "html5ever",
+ "icu_segmenter",
  "itertools 0.14.0",
  "jiff 1.1.1",
  "lsp-types",
