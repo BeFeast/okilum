@@ -168,6 +168,9 @@ pub struct LivePreviewHost {
     /// The first visible row of the last frame, held in place by the next
     /// frame of the same source revision (#4007).
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
+    /// The source the anchor was taken from: a later revision of the same
+    /// document holds the anchor while the text before its byte is unchanged.
+    view_anchor_text: Rc<RefCell<Option<Rope>>>,
     geometry: Geometries,
     block_geometry: BlockGeometries,
     typewriter: Rc<RefCell<Typewriter>>,
@@ -230,6 +233,7 @@ impl LivePreviewHost {
             scroll_caret_into_view: Rc::new(Cell::new(false)),
             pending_top_line: Rc::new(Cell::new(None)),
             view_anchor: Rc::new(Cell::new(None)),
+            view_anchor_text: Rc::default(),
             geometry: Geometries::default(),
             block_geometry: BlockGeometries::default(),
             typewriter: Rc::default(),
@@ -944,6 +948,15 @@ impl LivePreviewHost {
     }
 }
 
+/// Whether `after` starts with the first `len` bytes of `before`.
+fn prefix_unchanged(before: &Rope, after: &Rope, len: usize) -> bool {
+    len <= before.len()
+        && len <= after.len()
+        && before.is_char_boundary(len)
+        && after.is_char_boundary(len)
+        && before.slice(..len) == after.slice(..len)
+}
+
 fn next_grapheme(rope: &Rope, offset: usize) -> usize {
     use unicode_segmentation::UnicodeSegmentation as _;
     let len = rope.len();
@@ -1553,10 +1566,13 @@ struct Typewriter {
 
 /// The first visible row of a frame: the source byte that starts it, where
 /// it was drawn (below the viewport top) and the scroll it was drawn at.
-/// The next frame of the same source revision, unscrolled since, draws that
-/// byte at the same place, so rows above the view that change height (a
-/// projection adopted after a raw frame, a rewrap) never move the view, as
-/// the native input's scroll anchor did (#4007).
+/// The next frame, unscrolled since, draws that byte at the same place, so
+/// rows above the view that change height (a projection adopted after a raw
+/// frame, a rewrap) never move the view, as the native input's scroll anchor
+/// did (#4007). That frame may show a later revision of the same document
+/// whose text before the byte is unchanged (an edit or an external rewrite
+/// below the anchor): its raw frame, drawn before the projection is adopted,
+/// is held too, so the view does not jump with it.
 #[derive(Clone, Copy)]
 struct ViewAnchor {
     stamp: SourceStamp,
@@ -1662,6 +1678,7 @@ struct HostCanvas {
     scroll_caret_into_view: Rc<Cell<bool>>,
     pending_top_line: Rc<Cell<Option<usize>>>,
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
+    view_anchor_text: Rc<RefCell<Option<Rope>>>,
     anchor_row: Option<AnchorRow>,
     child: AnyElement,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
@@ -1964,7 +1981,10 @@ impl Element for HostCanvas {
             }
         }
         drop(geom);
-        self.view_anchor.set(self.first_visible(drawn_at, cx));
+        let anchor = self.first_visible(drawn_at, cx);
+        *self.view_anchor_text.borrow_mut() =
+            anchor.map(|_| self.entity.read(cx).input.read(cx).text().clone());
+        self.view_anchor.set(anchor);
     }
 
     fn paint(
@@ -2408,11 +2428,20 @@ impl Render for LivePreviewHost {
         let caret_layout = Rc::new(Cell::new(None));
         let mut caret_row = None;
         // The last frame's first visible row, held by a frame of the same
-        // source revision; typewriter places the view itself.
-        let anchor = self
-            .view_anchor
-            .get()
-            .filter(|anchor| !typewriter && anchor.stamp == stamp);
+        // source, or of a later revision of the same document with the text
+        // before that row unchanged; typewriter places the view itself.
+        let anchor = self.view_anchor.get().filter(|anchor| {
+            !typewriter
+                && (anchor.stamp == stamp
+                    || (anchor.stamp.document == stamp.document
+                        && self
+                            .view_anchor_text
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|before| {
+                                prefix_unchanged(before, self.input.read(cx).text(), anchor.source)
+                            })))
+        });
         let anchor_leaf = anchor.and_then(|anchor| self.leaf_of(anchor.source));
         let anchor_layout = Rc::new(Cell::new(None));
         let mut anchor_row = None;
@@ -2590,6 +2619,7 @@ impl Render for LivePreviewHost {
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
             pending_top_line: self.pending_top_line.clone(),
             view_anchor: self.view_anchor.clone(),
+            view_anchor_text: self.view_anchor_text.clone(),
             anchor_row,
             child: content.into_any_element(),
             decorations,
