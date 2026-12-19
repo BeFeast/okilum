@@ -33,7 +33,7 @@
 //! `OKILUM_GPU_WARMUP=1` enables any single hardware Vulkan adapter,
 //! `OKILUM_GPU_WARMUP=0` disables it.
 //!
-//! `gpu_warmup/*.wgsl` are byte-identical copies of gpui-pre-wgpu 0.3.3's
+//! `gpu_warmup/*.wgsl` are byte-identical copies of `gpui_renderer_wgpu` 0.3.0's
 //! shaders (Apache-2.0, Zed Industries). The cache key covers the compiled
 //! SPIR-V, so a copy that drifts on a GPUI upgrade only loses the gain;
 //! `shaders_match_gpui` fails when it does.
@@ -76,12 +76,17 @@ const CHILD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The surface format GPUI prefers and Mesa's Vulkan drivers offer.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+/// The depth attachment format GPUI 0.3.0 attaches to every render pipeline.
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Bump when pipeline state (outside the WGSL text) changes so stale markers
+/// cannot skip re-warming the driver cache.
+const PIPELINE_SPEC_VERSION: &[u8] = b"gpui-0.3.0-depth32f-v1";
 
 const INTEL: u32 = 0x8086;
 const ANV: &str = "Intel open-source Mesa driver";
 
 struct Pending {
-    done: mpsc::Receiver<()>,
+    done: mpsc::Receiver<&'static str>,
     child: Arc<Mutex<Option<Child>>>,
     aborted: Arc<AtomicBool>,
     #[cfg(test)]
@@ -197,13 +202,16 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
     let spawn_settled = Arc::clone(&settled);
     let spawn_started = started;
 
-    fn release_waiter(release: &Arc<Mutex<Option<mpsc::SyncSender<()>>>>) {
+    fn release_waiter(
+        release: &Arc<Mutex<Option<mpsc::SyncSender<&'static str>>>>,
+        outcome: &'static str,
+    ) {
         if let Some(send) = release
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
         {
-            let _ = send.send(());
+            let _ = send.send(outcome);
         }
     }
 
@@ -262,7 +270,19 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
                             }
-                            release_waiter(&supervise_release);
+                            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
+                                |_| {
+                                    serde_json::json!({ "outcome": "failed", "error": "no helper report" })
+                                },
+                            );
+                            let wait_outcome = match details
+                                .get("outcome")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                Some("built" | "skipped") => "ready",
+                                _ => "failed",
+                            };
+                            release_waiter(&supervise_release, wait_outcome);
                             if supervise_aborted.load(Ordering::Acquire) {
                                 if let Some(child) = reaped
                                     .lock()
@@ -288,11 +308,6 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
                                     Err(error) => break Err(error),
                                 }
                             };
-                            let mut details = serde_json::from_str(line.trim()).unwrap_or_else(
-                                |_| {
-                                    serde_json::json!({ "outcome": "failed", "error": "no helper report" })
-                                },
-                            );
                             details["duration_ms"] =
                                 (spawn_started.elapsed().as_secs_f64() * 1000.).into();
                             details["exit"] = match status {
@@ -307,6 +322,7 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
                             let _ = handle.join();
                         }
                         Err(error) => {
+                            release_waiter(&release, "failed");
                             if let Some(child) = killer
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
@@ -327,6 +343,7 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
                     }
                 }
                 Err(error) => {
+                    release_waiter(&release, "failed");
                     spawn_settled.store(true, Ordering::Release);
                     trace(
                         "gpu_pipeline_warmup",
@@ -372,8 +389,10 @@ pub fn wait<F: Fn(&'static str, serde_json::Value)>(trace: Option<F>) {
 fn finish(pending: Pending, limit: Duration) -> &'static str {
     // A helper that already finished while CPU-only app init ran must not be
     // treated as timed out if `wait` is reached after `pending.started + limit`.
-    if pending.done.try_recv().is_ok() {
-        return "ready";
+    match pending.done.try_recv() {
+        Ok(outcome) => return outcome,
+        Err(mpsc::TryRecvError::Disconnected) => return "failed",
+        Err(mpsc::TryRecvError::Empty) => {}
     }
     let deadline = pending.started + limit;
     loop {
@@ -384,9 +403,9 @@ fn finish(pending: Pending, limit: Duration) -> &'static str {
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(20));
         match pending.done.recv_timeout(slice) {
-            Ok(()) => return "ready",
+            Ok(outcome) => return outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return "failed",
         }
     }
     pending.aborted.store(true, Ordering::Release);
@@ -463,6 +482,7 @@ fn skipped(reason: &str) -> serde_json::Value {
 fn marker_name(drivers: &str, mesa_cache: Option<&std::ffi::OsStr>) -> String {
     let mut hash = Sha256::new();
     for part in [
+        PIPELINE_SPEC_VERSION,
         SHADERS.as_bytes(),
         SUBPIXEL_SHADERS.as_bytes(),
         drivers.as_bytes(),
@@ -616,9 +636,9 @@ struct Built {
     pipelines_ms: f64,
 }
 
-/// The device, bind group layouts and pipelines of gpui-pre-wgpu 0.3.3
-/// (`WgpuContext::create_device`, `WgpuRenderer::create_bind_group_layouts`,
-/// `WgpuRenderer::create_pipelines`) for the storage-buffer path. `Ok` only
+/// The device, bind group layouts and pipelines of `gpui_renderer_wgpu` 0.3.0
+/// (`WgpuContext::create_device`, `WgpuRendererCore::create_bind_group_layouts`,
+/// `WgpuRendererCore::create_pipelines`) for the storage-buffer path. `Ok` only
 /// when every pipeline was created without a device error.
 fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
     let started = Instant::now();
@@ -644,23 +664,17 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
     )
     .map_err(|error| error.to_string())?;
     let device_error: Arc<Mutex<Option<String>>> = Arc::default();
+    let failed = Arc::new(AtomicBool::new(false));
     let recorded = Arc::clone(&device_error);
+    let recorded_failed = Arc::clone(&failed);
     device.on_uncaptured_error(Arc::new(move |error| {
+        recorded_failed.store(true, Ordering::Release);
         recorded
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get_or_insert_with(|| error.to_string());
     }));
     let device_ms = started.elapsed().as_secs_f64() * 1000.;
-    let path_sample_count = [4, 2, 1]
-        .into_iter()
-        .find(|&count| {
-            adapter
-                .get_texture_format_features(FORMAT)
-                .flags
-                .sample_count_supported(count)
-        })
-        .unwrap_or(1);
     let layouts = Layouts::new(&device);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("gpui_shaders"),
@@ -672,12 +686,21 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
             source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
         })
     });
-    let specs = pipeline_specs(path_sample_count, dual_source_blending);
+    if failed.load(Ordering::Acquire) {
+        if let Some(error) = device_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            return Err(error);
+        }
+    }
+    let specs = pipeline_specs(dual_source_blending);
     let created = std::thread::scope(|scope| {
         let threads: Vec<_> = specs
             .iter()
             .map(|spec| {
-                let (device, layouts) = (&device, &layouts);
+                let (device, layouts, failed) = (&device, &layouts, &failed);
                 let module = match (spec.subpixel, &subpixel_module) {
                     (true, Some(subpixel)) => subpixel,
                     _ => &module,
@@ -685,6 +708,9 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
                 std::thread::Builder::new()
                     .name("gpu-warmup-pipeline".into())
                     .spawn_scoped(scope, move || {
+                        if failed.load(Ordering::Acquire) {
+                            return;
+                        }
                         drop(create_pipeline(device, layouts, module, spec));
                     })
             })
@@ -696,15 +722,15 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
             .filter(|compiled| *compiled)
             .count()
     });
-    if created != specs.len() {
-        return Err(format!("{created} of {} pipelines compiled", specs.len()));
-    }
     if let Some(error) = device_error
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take()
     {
         return Err(error);
+    }
+    if created != specs.len() {
+        return Err(format!("{created} of {} pipelines compiled", specs.len()));
     }
     Ok(Built {
         pipelines: specs.len(),
@@ -716,12 +742,13 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
 struct Layouts {
     globals: wgpu::BindGroupLayout,
     instances: wgpu::BindGroupLayout,
+    path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
 }
 
-/// Sizes of gpui-pre-wgpu's `GlobalParams`, `GammaParams` and `SurfaceParams`.
-const GLOBAL_PARAMS_SIZE: u64 = 16;
+/// Sizes of `gpui_renderer_wgpu` 0.3.0's `GlobalParams`, `GammaParams` and `SurfaceParams`.
+const GLOBAL_PARAMS_SIZE: u64 = 32;
 const GAMMA_PARAMS_SIZE: u64 = 32;
 const SURFACE_PARAMS_SIZE: u64 = 32;
 
@@ -735,6 +762,16 @@ impl Layouts {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
                 min_binding_size: std::num::NonZeroU64::new(size),
+            },
+            count: None,
+        };
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: Stages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
             count: None,
         };
@@ -768,19 +805,8 @@ impl Layouts {
                     uniform(1, Stages::FRAGMENT, GAMMA_PARAMS_SIZE),
                 ],
             ),
-            instances: layout(
-                "instances_layout",
-                &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: Stages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            ),
+            instances: layout("instances_layout", &[storage(0)]),
+            path_tiles: layout("path_tiles_layout", &[storage(0), storage(1), storage(2)]),
             texture: layout(
                 "texture_layout",
                 &[
@@ -801,21 +827,27 @@ impl Layouts {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataLayout {
+    Instances,
+    PathTiles,
+    Surfaces,
+}
+
 #[derive(Debug)]
 struct Spec {
     name: &'static str,
     vertex: &'static str,
     fragment: &'static str,
-    surfaces: bool,
+    data_layout: DataLayout,
     texture: bool,
-    triangle_list: bool,
-    blend: wgpu::BlendState,
+    blend: Option<wgpu::BlendState>,
     write_mask: wgpu::ColorWrites,
-    sample_count: u32,
+    depth_write_enabled: bool,
     subpixel: bool,
 }
 
-fn pipeline_specs(_path_sample_count: u32, dual_source_blending: bool) -> Vec<Spec> {
+fn pipeline_specs(dual_source_blending: bool) -> Vec<Spec> {
     let add = wgpu::BlendOperation::Add;
     let subpixel_blend = wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -833,34 +865,37 @@ fn pipeline_specs(_path_sample_count: u32, dual_source_blending: bool) -> Vec<Sp
         name,
         vertex,
         fragment,
-        surfaces: false,
+        data_layout: DataLayout::Instances,
         texture,
-        triangle_list: false,
-        // An opaque window's blend; the key does not depend on it.
-        blend: wgpu::BlendState::ALPHA_BLENDING,
+        // An opaque window's blend; ANV's shader cache key does not depend on it.
+        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
         write_mask: wgpu::ColorWrites::ALL,
-        sample_count: 1,
+        depth_write_enabled: false,
         subpixel: false,
     };
     let mut specs = vec![
         spec("quads", "vs_quad", "fs_quad", false),
         Spec {
-            blend: wgpu::BlendState::REPLACE,
+            blend: None,
+            depth_write_enabled: true,
             ..spec("opaque_quads", "vs_opaque_quad", "fs_opaque_quad", false)
         },
         spec("shadows", "vs_shadow", "fs_shadow", false),
-        spec("path_tiles", "vs_path_tile", "fs_path_tile", false),
+        Spec {
+            data_layout: DataLayout::PathTiles,
+            ..spec("path_tiles", "vs_path_tile", "fs_path_tile", false)
+        },
         spec("underlines", "vs_underline", "fs_underline", false),
         spec("mono_sprites", "vs_mono_sprite", "fs_mono_sprite", true),
         spec("poly_sprites", "vs_poly_sprite", "fs_poly_sprite", true),
         Spec {
-            surfaces: true,
+            data_layout: DataLayout::Surfaces,
             ..spec("surfaces", "vs_surface", "fs_surface", false)
         },
     ];
     if dual_source_blending {
         specs.push(Spec {
-            blend: subpixel_blend,
+            blend: Some(subpixel_blend),
             write_mask: wgpu::ColorWrites::COLOR,
             subpixel: true,
             ..spec(
@@ -880,10 +915,10 @@ fn create_pipeline(
     module: &wgpu::ShaderModule,
     spec: &Spec,
 ) -> wgpu::RenderPipeline {
-    let data = if spec.surfaces {
-        &layouts.surfaces
-    } else {
-        &layouts.instances
+    let data = match spec.data_layout {
+        DataLayout::Instances => &layouts.instances,
+        DataLayout::PathTiles => &layouts.path_tiles,
+        DataLayout::Surfaces => &layouts.surfaces,
     };
     let mut bind_group_layouts = vec![Some(&layouts.globals), Some(data)];
     if spec.texture {
@@ -908,17 +943,13 @@ fn create_pipeline(
             entry_point: Some(spec.fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: FORMAT,
-                blend: Some(spec.blend),
+                blend: spec.blend,
                 write_mask: spec.write_mask,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
-            topology: if spec.triangle_list {
-                wgpu::PrimitiveTopology::TriangleList
-            } else {
-                wgpu::PrimitiveTopology::TriangleStrip
-            },
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
             strip_index_format: None,
             front_face: wgpu::FrontFace::Ccw,
             cull_mode: None,
@@ -926,12 +957,14 @@ fn create_pipeline(
             unclipped_depth: false,
             conservative: false,
         },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState {
-            count: spec.sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(spec.depth_write_enabled),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     })
@@ -1040,25 +1073,191 @@ mod tests {
             );
         }
         let renderer = std::fs::read_to_string(source.join("wgpu_renderer.rs")).unwrap();
-        for spec in pipeline_specs(4, true) {
-            for needle in [spec.name, spec.vertex, spec.fragment] {
+        let calls: Vec<&str> = renderer.split("create_pipeline(\n").skip(1).collect();
+        let specs = pipeline_specs(true);
+        assert_eq!(
+            calls.len(),
+            specs.len(),
+            "gpui_renderer_wgpu builds a different set of pipelines"
+        );
+        for spec in &specs {
+            let call = calls
+                .iter()
+                .find(|block| {
+                    block
+                        .trim_start()
+                        .starts_with(&format!("\"{}\",", spec.name))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "gpui_renderer_wgpu has no create_pipeline call for {}",
+                        spec.name
+                    )
+                });
+            let block = call.split(");").next().unwrap_or(call);
+            assert!(
+                block.contains(&format!("\"{}\"", spec.vertex)),
+                "{}: vertex entry {} missing",
+                spec.name,
+                spec.vertex
+            );
+            assert!(
+                block.contains(&format!("\"{}\"", spec.fragment)),
+                "{}: fragment entry {} missing",
+                spec.name,
+                spec.fragment
+            );
+            let expected_layout = match spec.data_layout {
+                DataLayout::Instances => "&layouts.instances,",
+                DataLayout::PathTiles => "&layouts.path_tiles,",
+                DataLayout::Surfaces => "&layouts.surfaces,",
+            };
+            assert!(
+                block.contains(expected_layout),
+                "{}: expected data layout {expected_layout}",
+                spec.name
+            );
+            let expected_texture = if spec.texture {
+                "Some(&layouts.texture),"
+            } else {
+                "None,"
+            };
+            assert!(
+                block.contains(expected_texture),
+                "{}: expected texture layout {expected_texture}",
+                spec.name
+            );
+            assert!(
+                block.contains("wgpu::PrimitiveTopology::TriangleStrip,"),
+                "{}: expected TriangleStrip topology",
+                spec.name
+            );
+            let expected_depth = if spec.depth_write_enabled {
+                "true,"
+            } else {
+                "false,"
+            };
+            assert!(
+                block.lines().any(|line| line.trim() == expected_depth),
+                "{}: expected depth_write_enabled={}",
+                spec.name,
+                spec.depth_write_enabled
+            );
+            if spec.blend.is_none() {
                 assert!(
-                    renderer.contains(&format!("\"{needle}\"")),
-                    "gpui-pre-wgpu no longer builds {needle}"
+                    block.contains("blend: None,"),
+                    "{}: expected blend: None in renderer",
+                    spec.name
+                );
+            } else {
+                assert!(
+                    !block.contains("blend: None,"),
+                    "{}: renderer uses blend: None but warmup sets Some",
+                    spec.name
                 );
             }
         }
+        // Verify GPUI 0.3.0 bind group layout sizes, depth-stencil state, and
+        // path_tiles storage bindings.
         assert_eq!(
-            renderer.matches("create_pipeline(\n").count(),
-            pipeline_specs(4, true).len(),
-            "gpui-pre-wgpu builds a different set of pipelines"
+            GLOBAL_PARAMS_SIZE, 32,
+            "GlobalParams in gpui_renderer_wgpu 0.3.0 is 32 bytes"
+        );
+        assert!(
+            renderer.contains(
+                "const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;"
+            ),
+            "gpui_renderer_wgpu DEPTH_FORMAT changed"
+        );
+        assert!(
+            renderer.contains("depth_compare: Some(wgpu::CompareFunction::Greater),"),
+            "gpui_renderer_wgpu depth_compare changed"
+        );
+        assert!(
+            renderer.contains("label: Some(\"path_tiles_layout\"),")
+                && renderer.contains("binding: 1,")
+                && renderer.contains("binding: 2,"),
+            "gpui_renderer_wgpu path_tiles_layout bindings changed"
+        );
+    }
+
+    #[test]
+    fn build_validates_all_pipelines_on_adapter() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::VALIDATION,
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let adapters =
+            futures::executor::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+        let Some(adapter) = adapters
+            .iter()
+            .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+            .or_else(|| adapters.first())
+        else {
+            panic!("no Vulkan adapter (hardware or lavapipe) available to validate pipelines");
+        };
+        let info = adapter.get_info();
+        let dual_source_blending = adapter
+            .features()
+            .contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        let expected = pipeline_specs(dual_source_blending).len();
+        let built = build(adapter).expect("warmup pipeline creation failed wgpu validation");
+        eprintln!(
+            "gpu_warmup_validate: adapter={:?} type={:?} driver={:?} ({:?}) dual_source={} pipelines={} device_ms={:.2} pipelines_ms={:.2}",
+            info.name,
+            info.device_type,
+            info.driver,
+            info.driver_info,
+            dual_source_blending,
+            built.pipelines,
+            built.device_ms,
+            built.pipelines_ms,
+        );
+        assert_eq!(built.pipelines, expected);
+    }
+
+    /// When spawning the helper fails, startup must release immediately rather
+    /// than blocking until `WAIT_LIMIT`.
+    #[test]
+    fn spawn_failure_releases_wait_immediately() {
+        let _session = SuperviseSession::start();
+        let started = Instant::now();
+        let command = Command::new("/nonexistent-okilum-gpu-warmup-helper");
+        let trace: TraceEventSink = Arc::new(|_, _| {});
+        let pending = supervise(command, trace, Duration::ZERO);
+        assert_eq!(finish(pending, Duration::from_secs(5)), "failed");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "spawn failure blocked wait for {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A helper that reports `outcome: failed` releases the wait immediately
+    /// with `"failed"` rather than `"ready"`.
+    #[test]
+    fn failed_helper_report_releases_wait_immediately() {
+        let session = SuperviseSession::start();
+        let started = Instant::now();
+        let (pending, _state) = pending(
+            &session,
+            "echo '{\"outcome\":\"failed\",\"error\":\"validation\"}'; sleep 30",
+        );
+        assert_eq!(finish(pending, Duration::from_secs(5)), "failed");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "failed helper blocked wait for {:?}",
+            started.elapsed()
         );
     }
 
     #[test]
     fn specs_follow_dual_source_blending() {
         let names = |dual| -> Vec<_> {
-            pipeline_specs(4, dual)
+            pipeline_specs(dual)
                 .into_iter()
                 .map(|spec| spec.name)
                 .collect()
@@ -1066,13 +1265,20 @@ mod tests {
         assert_eq!(names(false).len(), 8);
         assert_eq!(names(true).len(), 9);
         assert!(names(true).contains(&"subpixel_sprites"));
-        // GPUI 0.3.0 draws paths as single-sampled `path_tiles` strips; the
-        // MSAA `path_rasterization` pass of gpui-pre-wgpu is gone, so the
-        // renderer's path sample count no longer reaches any pipeline.
-        let specs = pipeline_specs(2, false);
+        // GPUI 0.3.0 draws paths as single-sampled `path_tiles` strips with its
+        // own 3-binding storage layout; `opaque_quads` disables blending and
+        // writes depth.
+        let specs = pipeline_specs(false);
         assert!(!names(true).contains(&"path_rasterization"));
         let path = specs.iter().find(|spec| spec.name == "path_tiles").unwrap();
-        assert_eq!((path.sample_count, path.triangle_list), (1, false));
+        assert_eq!(path.data_layout, DataLayout::PathTiles);
+        assert!(!path.depth_write_enabled);
+        let opaque = specs
+            .iter()
+            .find(|spec| spec.name == "opaque_quads")
+            .unwrap();
+        assert!(opaque.blend.is_none());
+        assert!(opaque.depth_write_enabled);
     }
 
     #[test]
@@ -1234,7 +1440,7 @@ mod tests {
         let started = Instant::now();
         assert_eq!(
             finish(pending(&session, "kill -SEGV $$").0, Duration::from_secs(5)),
-            "ready"
+            "failed"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
