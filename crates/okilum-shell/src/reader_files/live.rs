@@ -269,6 +269,17 @@ mod native_tests {
         let one = crate::pdf_engine::fixture::pdf(&[(300., 300., [1., 0., 0.])]);
         std::fs::write(&path, &one).unwrap();
         let (reader, visual) = reader_window(cx, dir.path());
+        // #4058: without a staged PDFium the viewer only shows its unreadable
+        // state, and the first wait timed out as a missing notification.
+        if let Err(error) = crate::pdf_engine::with_engine(|_| ()) {
+            panic!(
+                "PDFium is not available ({error:?}); searched {:?}. Stage it with \
+                 `python3 scripts/pdfium-setup.py linux-x64 <target>/debug \
+                 <target>/debug/pdfium-licenses` and set OKILUM_PDFIUM_TEST_LIBRARY \
+                 to that libpdfium.so, as scripts/ci/shell-full.sh does",
+                crate::pdf_engine::library_location().search_paths()
+            );
+        }
         reader.update_in(visual, |reader, window, cx| {
             reader.preview_file("doc.pdf", window, cx)
         });
