@@ -63,27 +63,6 @@ impl OpenDraftsKey {
     }
 }
 
-/// Row height matches `reader_icon_button` (`28 px`) in `reader_open_drafts_ui`.
-const OPEN_DRAFTS_ROW_HEIGHT: f32 = 28.0;
-/// Scroll container cap matches `.max_h(px(192.))` in `reader_open_drafts_ui`.
-const OPEN_DRAFTS_ROWS_MAX_HEIGHT: f32 = 192.0;
-/// Bottom divider matches `.border_b_1()` in `reader_open_drafts_ui`.
-const OPEN_DRAFTS_BORDER_HEIGHT: f32 = 1.0;
-
-fn open_drafts_height(visible_rows: Option<usize>, rem_size: Pixels) -> Pixels {
-    let Some(rows) = visible_rows else {
-        return px(0.);
-    };
-    // `Button::small()` uses `h_6()` = 1.5 rem.
-    let header_height = rem_size * 1.5;
-    let rows_height = if rows == 0 {
-        px(0.)
-    } else {
-        px((rows as f32 * OPEN_DRAFTS_ROW_HEIGHT).min(OPEN_DRAFTS_ROWS_MAX_HEIGHT))
-    };
-    header_height + rows_height + px(OPEN_DRAFTS_BORDER_HEIGHT)
-}
-
 impl OpenDraftsView {
     pub(crate) fn new(cx: &mut Context<Reader>) -> Entity<Self> {
         let reader = cx.entity();
@@ -207,7 +186,10 @@ impl Reader {
         let Some(view) = &self.open_drafts.view else {
             return div().into_any_element();
         };
-        let height = open_drafts_height(view.read(cx).visible_rows(), window.rem_size());
+        let height = okilum_shell_kit::reader_open_drafts_ui::open_drafts_height(
+            view.read(cx).visible_rows(),
+            window.rem_size(),
+        );
         let view = AnyView::from(view.clone());
         if reader_side_panel::cache_panels() {
             view.cached(
