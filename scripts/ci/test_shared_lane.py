@@ -107,6 +107,34 @@ class SharedLaneTests(unittest.TestCase):
         self.assertNotIn('actions/cache/save', hosted)
         self.assertNotIn('workflow_dispatch', hosted)
 
+    def test_hosted_shared_and_linux_lanes_reclaim_runner_disk_before_builds(self):
+        # Nightly #4016 (run 43456): both forgejo-shared and forgejo-linux
+        # linux-checks (checks) crashed with ENOSPC on ubuntu-24.04 because
+        # unused preinstalled SDKs were not removed before full workspace builds.
+        targets = (
+            ('.github/workflows/forgejo-shared.yml', 'shared', 'Run every shared suite'),
+            ('.github/workflows/forgejo-linux.yml', 'linux-checks', 'Run full Linux gate'),
+        )
+        required_paths = (
+            '/usr/local/lib/android',
+            '/usr/share/dotnet',
+            '/opt/hostedtoolcache/CodeQL',
+        )
+        for rel, job_name, gate_step in targets:
+            with self.subTest(workflow=rel, job=job_name):
+                steps = yaml.safe_load((ROOT / rel).read_text())['jobs'][job_name]['steps']
+                reclaim_idx = [
+                    i for i, step in enumerate(steps)
+                    if all(p in (step.get('run') or '') for p in required_paths)
+                ]
+                gate_idx = [
+                    i for i, step in enumerate(steps)
+                    if step.get('name') == gate_step
+                ]
+                self.assertTrue(reclaim_idx, f'{rel} {job_name} must reclaim unused SDKs')
+                self.assertTrue(gate_idx, f'{rel} {job_name} missing gate step {gate_step}')
+                self.assertLess(reclaim_idx[0], gate_idx[0])
+
 
 if __name__ == '__main__':
     unittest.main()
