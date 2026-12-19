@@ -102,6 +102,28 @@ class NativeGates(unittest.TestCase):
         self.assertIn('scripts/vendor-setup.sh --verify', shared)
         self.assertNotIn('check-linux.sh', shared)
 
+    def test_windows_uninstall_control_names_exist_in_rust_tests(self):
+        # Nightly #4016 (run 43456): forgejo-native-shell.yml kept pre-#3319 names
+        # after app_footprint tests were renamed, failing Windows discovery.
+        import yaml
+        wf = yaml.safe_load((ROOT / '.github/workflows/forgejo-native-shell.yml').read_text())
+        step = next(s for s in wf['jobs']['native']['steps']
+                    if s.get('name') == 'Run uninstall Sync identity regression')
+        match = re.search(r'foreach \(\$name in @\((.*?)\)\)', step['run'], re.S)
+        self.assertIsNotNone(match, 'expected control list in Run uninstall Sync identity regression')
+        names = re.findall(r"'([^']+)'", match.group(1))
+        self.assertTrue(names, 'control list must not be empty')
+        sources = '\n'.join((ROOT / p).read_text() for p in (
+            'crates/okilum-shell/tests/app_footprint/tests.rs',
+            'crates/okilum-shell-platform/src/app_footprint_purge.rs',
+        ))
+        for name in names:
+            with self.subTest(control=name):
+                self.assertIsNotNone(
+                    re.search(rf'\bfn {re.escape(name)}\s*\(', sources),
+                    f'Windows uninstall control {name} not found in Rust test sources',
+                )
+
 
 
 if __name__ == '__main__':
