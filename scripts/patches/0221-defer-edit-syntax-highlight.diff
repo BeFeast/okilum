@@ -1,0 +1,53 @@
+diff --git a/crates/component/src/highlighter/input_adapter.rs b/crates/component/src/highlighter/input_adapter.rs
+index cb624a99..115e9524 100644
+--- a/crates/component/src/highlighter/input_adapter.rs
++++ b/crates/component/src/highlighter/input_adapter.rs
+@@ -275,7 +275,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
+         let timeout = self.parse_timeout();
+         let completed = {
+             let mut highlighter = self.inner.borrow_mut();
+-            if text.len() > SYNC_PARSE_MAX_BYTES {
++            if text.len() > SYNC_PARSE_MAX_BYTES || (edit.is_some() && self.parsed.get()) {
+                 highlighter.edit_tree(edit, text);
+                 false
+             } else {
+@@ -677,6 +677,39 @@ mod tests {
+                 );
+             });
+         }
++
++        #[gpui::test]
++        fn small_file_interactive_edit_defers_reparse_off_typing_frame(cx: &mut TestAppContext) {
++            use gpui::EntityInputHandler as _;
++
++            let (small, cx) = editor(cx, String::new());
++            cx.update(|window, cx| {
++                small.update(cx, |state, cx| {
++                    state.ensure_highlighter_factory(crate::highlighter::input_highlighter_factory());
++                    state.set_value(functions(3), window, cx);
++                    state.prepare_highlighting(window, cx);
++                    assert!(
++                        !state.highlighting_pending(),
++                        "initial small-file parse must complete synchronously"
++                    );
++                    state.replace_text_in_range(Some(0..0), "// ", window, cx);
++                    assert!(
++                        state.highlighting_pending(),
++                        "interactive edit after initial parse must defer reparse off the typing frame (#3564)"
++                    );
++                });
++            });
++            cx.cx
++                .executor()
++                .advance_clock(super::PARSE_DEBOUNCE + std::time::Duration::from_millis(50));
++            cx.cx.run_until_parked();
++            cx.update(|_, cx| {
++                assert!(
++                    !small.read(cx).highlighting_pending(),
++                    "deferred background reparse must complete after debounce"
++                );
++            });
++        }
+     }
+ 
+     #[cfg(feature = "tree-sitter-rust")]
