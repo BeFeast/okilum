@@ -38,7 +38,10 @@ if [[ "$mode" != tests && "${GITHUB_ACTIONS:-}" == true && "${GITHUB_SERVER_URL:
     python3 scripts/ci/sparkle-freshness/negative_control.py "$archive"
     python3 scripts/ci/sparkle-freshness/run.py "$archive"
 fi
-cargo_args=(test --release --locked --target aarch64-apple-darwin)
+# GPUI 0.3 records debug_selector bounds only when debug_assertions is enabled
+# alongside test-support; keep production builds (cargo build --release below)
+# unaffected by scoping debug-assertions to cargo test invocations only (#4016).
+cargo_args=(test --release --config profile.release.debug-assertions=true --locked --target aarch64-apple-darwin)
 if [[ "$mode" != production ]]; then
     profile="$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
     python3 scripts/pdfium-setup.py mac-arm64 "$profile" "$profile/pdfium-licenses"
@@ -162,10 +165,12 @@ done
 # #1120: one note that is not valid UTF-8 must not block links between readable notes.
 # The integration test is its own target; the positive control keeps a renamed test from
 # passing by running nothing.
-run_tests okilum-core --test=prepared_links a_non_utf8_note_leaves_links_between_readable_notes_working --exact
-# The shell side runs from the reader-test-support integration targets (#3972, #4006).
+# SHARED=(--workspace) selects both okilum-core and okilum-shell's prepared_links
+# targets, and okilum-shell's target requires reader-test-support (#4016).
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-core --test=prepared_links a_non_utf8_note_leaves_links_between_readable_notes_working --exact
+# The shell side runs from the reader-test-support integration targets (#3972, #4006).
 run_tests okilum-shell --test=document_link_landing document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes --exact
 run_tests okilum-shell --test=document_link_landing document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start --exact
 # #1234: the first click on a link after a word selection (press and release in one frame).
