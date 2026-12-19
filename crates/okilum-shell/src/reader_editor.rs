@@ -1566,7 +1566,7 @@ impl Reader {
                 let dirty = this.source_is_dirty(cx);
                 this.record_open_draft_edit(&source, dirty, cx);
                 if dirty != was_dirty && this.has_open_vault_notes() {
-                    cx.notify();
+                    this.schedule_open_drafts_notify(cx);
                 }
                 this.refresh_draft_outline(cx);
             }
@@ -2809,7 +2809,7 @@ impl Reader {
                             );
                             this.link_notice = Some(DRAFT_WRITE_NOTICE.into());
                             cx.notify();
-                        } else if this.has_open_vault_notes() {
+                        } else if this.panels.notes && this.has_open_vault_notes() {
                             cx.notify();
                         }
                     });
@@ -9201,5 +9201,98 @@ mod mode_navigation_tests {
                 "{mode}: {select_all_key} selects entire document"
             );
         }
+    }
+
+    #[gpui::test]
+    fn issue3564_typing_does_not_synchronously_rerender_reader(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::test_init(cx);
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "okilum-issue3564-typing-render-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let vault = directory.join("vault");
+        let state = directory.join("state");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(vault.join("tiny.md"), "# Title\n\nBody paragraph.\n").unwrap();
+
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        open_path: Some(vault.join("tiny.md")),
+                        index_dir: Some(directory.join("index")),
+                        session_directory: Some(state.clone()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        // Production default has the Notes sidebar open.
+        reader.update_in(visual, |reader, window, cx| {
+            reader.panels.notes = true;
+            reader.toggle_source(window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+
+        let input = reader.read_with(visual, |reader, _| {
+            assert!(reader.panels.notes);
+            reader.pane.editing.as_ref().unwrap().input.clone()
+        });
+
+        let reader_notifies = Rc::new(std::cell::Cell::new(0usize));
+        let notifies_counter = reader_notifies.clone();
+        let _watch = visual.update(|_, cx| {
+            cx.observe(&reader, move |_, _| {
+                notifies_counter.set(notifies_counter.get() + 1);
+            })
+        });
+
+        // First edit (clean -> dirty + line-0 title change) with Notes panel open:
+        // must record the open draft immediately, without synchronously notifying
+        // the root Reader view on the hot typing frame.
+        input.update_in(visual, |input, window, cx| {
+            input.replace_text_in_range(Some(0..0), "x", window, cx);
+        });
+        assert_eq!(
+            reader_notifies.get(),
+            0,
+            "first keystroke must not synchronously notify Reader"
+        );
+        reader.read_with(visual, |reader, _| {
+            assert!(reader.has_open_vault_notes());
+        });
+
+        // Second edit on line 0: still 0 synchronous Reader notifications.
+        input.update_in(visual, |input, window, cx| {
+            input.replace_text_in_range(Some(1..1), "y", window, cx);
+        });
+        assert_eq!(
+            reader_notifies.get(),
+            0,
+            "line-0 typing must not synchronously notify Reader"
+        );
+
+        // Positive control: once the debounce elapses, Reader IS notified so
+        // the Notes sidebar open-drafts row and dirty dot refresh.
+        visual.executor().advance_clock(Duration::from_millis(150));
+        visual.run_until_parked();
+        assert!(
+            reader_notifies.get() > 0,
+            "sidebar open-drafts refresh must notify Reader after debounce"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

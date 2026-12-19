@@ -7,12 +7,16 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct OpenDrafts {
     scratch: Vec<reader_untitled::Listed>,
     scan: Option<Task<()>>,
+    notify_task: Option<Task<()>>,
     live_scratch: Option<LiveScratch>,
     vault: Vec<VaultNote>,
     minute: u64,
     /// The open «New draft of type» / «Change type» picker (#3474).
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
+
+/// Coalesces sidebar Open-drafts repaints off the hot typing frame (#3564).
+const OPEN_DRAFTS_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(100);
 
 struct LiveScratch {
     editor: EntityId,
@@ -101,6 +105,23 @@ impl Reader {
         }
     }
 
+    pub(super) fn schedule_open_drafts_notify(&mut self, cx: &mut Context<Self>) {
+        if !self.panels.notes {
+            return;
+        }
+        self.open_drafts.notify_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(OPEN_DRAFTS_NOTIFY_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.open_drafts.notify_task = None;
+                if this.panels.notes {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn record_open_draft_edit(
         &mut self,
         text: &okilum_core::source_projection::revision::Text,
@@ -148,13 +169,14 @@ impl Reader {
             if changed {
                 let source = cx.entity_id();
                 let session = self.session_directory.clone();
-                cx.notify();
+                self.schedule_open_drafts_notify(cx);
                 cx.defer(move |cx| {
                     for reader in reader_open::readers(cx) {
                         if reader.entity_id() != source
                             && reader.read(cx).session_directory == session
+                            && reader.read(cx).panels.notes
                         {
-                            reader.update(cx, |_, cx| cx.notify());
+                            reader.update(cx, |reader, cx| reader.schedule_open_drafts_notify(cx));
                         }
                     }
                 });
@@ -174,7 +196,7 @@ impl Reader {
                 first.label = label;
                 first.modified = modified;
                 if changed {
-                    cx.notify();
+                    self.schedule_open_drafts_notify(cx);
                 }
                 return;
             }
@@ -187,7 +209,7 @@ impl Reader {
                     modified,
                 },
             );
-            cx.notify();
+            self.schedule_open_drafts_notify(cx);
         }
     }
 

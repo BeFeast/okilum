@@ -32,14 +32,39 @@ impl MathPreview {
     ) -> Self {
         Self {
             _subscriptions: [
-                cx.observe(&input, |_, _, cx| cx.notify()),
-                cx.observe(&reader, |_, _, cx| cx.notify()),
+                cx.observe(&input, |this, _, cx| {
+                    if this.should_notify(cx) {
+                        cx.notify();
+                    }
+                }),
+                cx.observe(&reader, |this, _, cx| {
+                    if this.should_notify(cx) {
+                        cx.notify();
+                    }
+                }),
             ],
             reader: reader.downgrade(),
             input,
             parsed: None,
             shown_at: None,
         }
+    }
+
+    fn should_notify(&self, cx: &App) -> bool {
+        if self.shown_at.is_some() {
+            return true;
+        }
+        let Some(reader) = self.reader.upgrade() else {
+            return false;
+        };
+        let input = self.input.read(cx);
+        reader
+            .read(cx)
+            .pane
+            .editing
+            .as_ref()
+            .filter(|editing| editing.input == self.input)
+            .is_some_and(|editing| editing.live_preview.formula_at(input).is_some())
     }
 
     /// The formula under the caret and where its card goes, in window
