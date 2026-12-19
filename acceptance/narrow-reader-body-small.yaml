@@ -1,0 +1,18 @@
+# #4034: the Reader note body must render in a small floating window.
+# The #4034 report window: 420x280 floating at zoom 1.0.
+note: |
+  # Zoom detail
+
+  Bodyline marker sentence here.
+preferences:
+  ui_zoom: 1.0
+  ui_zoom_step: 10
+rig:
+  output_scale: 1.0
+  floating: [420, 280]
+region: [0, 0, 1366, 768]
+ready_text: Zoom detail
+steps:
+  - id: body
+    wait: 3
+    text: marker
