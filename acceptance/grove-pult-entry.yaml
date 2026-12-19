@@ -1,7 +1,8 @@
-# #3582: the vault's dashboard is one key (or the title-bar «Dashboard») away
-# from a note, opens on start even after a session that ended in a note, names
-# projects by the rollup's title, lists idle projects and opens a project
-# that has no T3 entry. #3994: the title bar reads in English, «Dashboard».
+# #3582 / #4061: the vault's dashboard is one key (or the title-bar «Dashboard»)
+# away from a note, opens on a fresh start and restores when the session ended
+# on the Dashboard, while a session that ended in Files restores Files. Names
+# projects by the rollup's title, lists idle projects and opens a project that
+# has no T3 entry. #3994: the title bar reads in English, «Dashboard».
 note: '# Workspace entry'
 open: null
 appearance: light
@@ -37,17 +38,17 @@ steps:
     wait: 7
     text: Workspace entry
     text_absent: Sonereli
+  - id: restart-after-note
+    restart: session
+    wait: 3
+    text: Workspace entry
+    text_absent: Sonereli
   - id: pult-shortcut
     keys: [d]
     mods: [ctrl, shift]
     wait: 3
     text_order: [Lighthouse, Sonereli, Apertune]
-  - id: back-to-note
-    reopen: scenario.md
-    wait: 7
-    text: Workspace entry
-    text_absent: Sonereli
-  - id: restart-after-note
+  - id: restart-after-dashboard
     restart: session
     wait: 3
     text_order: [Lighthouse, Sonereli, Apertune]

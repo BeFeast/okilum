@@ -1,0 +1,58 @@
+# #4061 (regression of #3648, #3655, #3656): a vault with start.dashboard: true
+# opens Dashboard on a fresh start, but once the user is in Files on a note,
+# restarting the session restores Files with the same note body, note header H1,
+# and tree selection highlight — not the Dashboard.
+note: '# Workspace entry'
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+sidebar_state:
+  left_mode: tree
+  now_enabled: false
+region: [280, 98, 800, 600]
+ready_text: Workspace entry
+wait_for_vault: 20
+rig:
+  persistent_pointer: true
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"version":1,"name":"Grove Desk","start":{"dashboard":true}}'
+  - path: Hummingbird.md
+    kind: text
+    text: |
+      # Hummingbird fixture body
+
+      Workspace restoration check.
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {"schema":"control-plane-rollup/v1","generated":"2026-12-04T12:00:00Z","open":1,"blocking":1,"projects":{"lighthouse":{"open":1,"blocking":1,"last_at":"2026-12-04T09:00:00Z","title":"Lighthouse","folder":"state/dev/lighthouse","topics":{}}}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+  threads: []
+steps:
+  - id: open-from-tree
+    click: [100, 137]
+    wait: 1
+    text: Workspace restoration check
+  - id: header-before-quit
+    region: &header [280, 39, 660, 56]
+    text: Hummingbird fixture body
+    pixels: &tree_focus_frame
+      region: [5, 121, 269, 32]
+      expression: 'r<0.35 && g<0.65 && b>0.75 ? 1 : 0'
+      min: 150
+      max: 900
+  - id: restore-files-note
+    restart: session
+    wait: 2
+    text: Workspace restoration check
+    text_absent: Lighthouse
+  - id: header-and-tree-after-restart
+    region: *header
+    text: Hummingbird fixture body
+    pixels: *tree_focus_frame

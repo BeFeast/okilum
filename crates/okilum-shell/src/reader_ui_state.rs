@@ -246,12 +246,6 @@ impl Reader {
             saved.workspace_view,
             Some(WorkspaceView::Files { .. } | WorkspaceView::Now { .. })
         ) {
-            // A vault that starts on its Пульт does so even after a session
-            // that ended in a note (#3582). The note, its history and drafts
-            // are restored under the Пульт; leaving the Пульт shows them.
-            if matches!(saved.workspace_view, Some(WorkspaceView::Files { .. })) {
-                self.queue_vault_start(cx);
-            }
             return;
         }
         if !reader_features::enabled(reader_features::Feature::Agents, cx) {
