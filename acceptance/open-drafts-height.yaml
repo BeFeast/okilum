@@ -66,7 +66,8 @@ steps:
     wait: .6
     region: [0, 38, 280, 520]
     # 10 rows x 28 px > 192 px cap: the last rows are scrolled out of view.
-    text_order: [Tree, Open / Drafts, Alder, Birch, Fir, Cedar Studio]
+    # Vault Index (the tree header) stays readable: rows clipped, not drawn over it.
+    text_order: [Tree, Open / Drafts, Alder, Birch, Fir, Vault Index, Cedar Studio]
     text_absent: Juniper
     layout:
       - a: Open
@@ -79,7 +80,7 @@ steps:
     hover: [700, 600]
     wait: .8
     region: [0, 38, 280, 520]
-    text_order: [Tree, Open / Drafts, Juniper, Cedar Studio]
+    text_order: [Tree, Open / Drafts, Juniper, Vault Index, Cedar Studio]
     layout:
       - a: Open
         b: Cedar
@@ -92,7 +93,7 @@ steps:
     hover: [700, 600]
     wait: .6
     region: [0, 38, 280, 520]
-    text_order: [Tree, Open / Drafts, Cedar Studio]
+    text_order: [Tree, Open / Drafts, Vault Index, Cedar Studio]
     text_absent: Juniper
     layout:
       - a: Open
@@ -120,7 +121,7 @@ steps:
     hover: [700, 600]
     wait: .6
     region: [0, 38, 360, 640]
-    text_order: [Open / Drafts, Alder, Birch, Cedar Studio]
+    text_order: [Open / Drafts, Alder, Birch, Vault Index, Cedar Studio]
     layout:
       - a: Open
         b: Cedar
