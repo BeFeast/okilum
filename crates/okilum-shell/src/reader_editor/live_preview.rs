@@ -67,7 +67,7 @@ pub(super) struct LivePreview {
     code_font: std::cell::RefCell<SharedString>,
     syntax_theme: std::cell::RefCell<Option<Arc<gpui_component::highlighter::HighlightTheme>>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    latency_subscriptions: Option<(Subscription, Subscription, Subscription)>,
+    latency_subscriptions: Option<(Subscription, Subscription, Subscription, Subscription)>,
     #[cfg(test)]
     worker_reports: Vec<okilum_core::open_diagnostics::Report>,
 }
@@ -737,6 +737,11 @@ fn latency_now_ns() -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
+/// The last traced (source stamp, presentation epoch, limited) identity.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type LastClassification =
+    Rc<Cell<Option<(okilum_shell_editor::projection::SourceStamp, u64, bool)>>>;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Reader {
     fn install_editor_latency_diagnostics(
@@ -769,6 +774,7 @@ impl Reader {
         let key_received = Rc::new(Cell::new(None));
         let key_seen = key_received.clone();
         let key_input = input.clone();
+        let live_host_observed = live_host.clone();
         let key_host = live_host;
         let handle = window.window_handle();
         let key = cx.intercept_keystrokes(move |_, event_window, app| {
@@ -821,58 +827,82 @@ impl Reader {
                 );
             },
         );
+        // Classification finishes on a background task and only updates the
+        // Live Preview host (#4016): observe the host as well as the input,
+        // so the full frame is traced without a later source notification.
         let last = Rc::new(Cell::new(None));
-        let live_trace = trace.clone();
-        let classified = cx.observe_in(&input, window, move |this, input, window, cx| {
-            let Some(editing) = this.pane.editing.as_ref().filter(|e| e.input == input) else {
-                return;
-            };
-            if !editing.live_preview.enabled {
-                return;
-            }
-            let editor = input.read(cx);
-            let stamp = editor.source_stamp();
-            let oversize = editor.text().len() > okilum_core::source_classifier::MAX_BYTES;
-            let accepted = editing
-                .live_preview
-                .accepted
-                .as_ref()
-                .filter(|provider| provider.source().stamp == stamp);
-            if !oversize && accepted.is_none() {
-                return;
-            }
-            let limited = oversize || accepted.is_some_and(|provider| provider.limited());
-            let epoch = editing.live_host.read(cx).presentation_epoch();
-            let identity = (stamp, epoch, limited);
-            if last.replace(Some(identity)) == Some(identity) {
-                return;
-            }
-            live_trace.event(
-                if limited {
-                    "live_preview_limited"
-                } else {
-                    "live_preview_accepted"
-                },
-                serde_json::json!({"document": stamp.document, "generation": stamp.generation,
-                    "presentation_epoch": epoch, "limited": limited,
-                    "monotonic_ns": latency_now_ns()}),
-            );
-            if !limited {
-                this.trace_editor_latency_frame(
-                    input.clone(),
-                    stamp,
-                    "live",
-                    0,
-                    0,
-                    live_trace.clone(),
-                    window,
-                    cx,
-                );
-            }
-        });
-        editing.live_preview.latency_subscriptions = Some((changed, classified, key));
+        let classified = {
+            let (last, trace) = (last.clone(), trace.clone());
+            cx.observe_in(&input, window, move |this, input, window, cx| {
+                this.trace_live_classification(input, &last, &trace, window, cx);
+            })
+        };
+        let hosted = {
+            let (input, trace) = (input.clone(), trace.clone());
+            cx.observe_in(&live_host_observed, window, move |this, _, window, cx| {
+                this.trace_live_classification(input.clone(), &last, &trace, window, cx);
+            })
+        };
+        editing.live_preview.latency_subscriptions = Some((changed, classified, hosted, key));
         let stamp = input.read(cx).source_stamp();
         self.trace_editor_latency_frame(input, stamp, "open", 0, 0, trace, window, cx);
+    }
+
+    /// Traces `live_preview_accepted`/`_limited` and the full `live` frame once
+    /// per (source stamp, presentation epoch, limited) identity.
+    fn trace_live_classification(
+        &self,
+        input: Entity<EditorState>,
+        last: &LastClassification,
+        trace: &reader_diagnostics::Trace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editing) = self.pane.editing.as_ref().filter(|e| e.input == input) else {
+            return;
+        };
+        if !editing.live_preview.enabled {
+            return;
+        }
+        let editor = input.read(cx);
+        let stamp = editor.source_stamp();
+        let oversize = editor.text().len() > okilum_core::source_classifier::MAX_BYTES;
+        let accepted = editing
+            .live_preview
+            .accepted
+            .as_ref()
+            .filter(|provider| provider.source().stamp == stamp);
+        if !oversize && accepted.is_none() {
+            return;
+        }
+        let limited = oversize || accepted.is_some_and(|provider| provider.limited());
+        let epoch = editing.live_host.read(cx).presentation_epoch();
+        let identity = (stamp, epoch, limited);
+        if last.replace(Some(identity)) == Some(identity) {
+            return;
+        }
+        trace.event(
+            if limited {
+                "live_preview_limited"
+            } else {
+                "live_preview_accepted"
+            },
+            serde_json::json!({"document": stamp.document, "generation": stamp.generation,
+                "presentation_epoch": epoch, "limited": limited,
+                "monotonic_ns": latency_now_ns()}),
+        );
+        if !limited {
+            self.trace_editor_latency_frame(
+                input.clone(),
+                stamp,
+                "live",
+                0,
+                0,
+                trace.clone(),
+                window,
+                cx,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1154,6 +1184,128 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "enabled frame event missing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// #4016: the perf probe waits for a painted `live` frame once Live
+    /// Preview has classified the note. Classification finishes on a
+    /// background task and only updates the host, so the trace must not
+    /// depend on the source input being notified again afterwards.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[gpui::test]
+    fn latency_live_frame_follows_background_classification(cx: &mut TestAppContext) {
+        let fixture = tempfile::tempdir().unwrap();
+        let vault = fixture.path().join("notes");
+        let state = fixture.path().join("state");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(
+            vault.join("Note.md"),
+            "# Note\n\nBody with **bold** and `code`.\n\n- item\n",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            bind_keys(cx);
+            reader_ui_state::install(&state, cx);
+            cx.set_global(reader_history::TestSessionDirectory(
+                fixture.path().join("history"),
+            ));
+        });
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let entity = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        note: Some("Note.md".into()),
+                        index_dir: Some(fixture.path().join("index")),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(entity.clone());
+            Root::new(entity, window, cx)
+        });
+        let reader = reader.unwrap();
+        visual.run_until_parked();
+        // As at a Live Preview launch: diagnostics are installed while the
+        // classification is still pending (the positive control below).
+        reader.update_in(visual, |reader, window, cx| {
+            reader.toggle_source(window, cx);
+            reader.set_live_preview(true, window, cx);
+            reader.loading.as_mut().unwrap().opts.diagnostics = Some(
+                reader_diagnostics::Trace::new(Some(state.clone()), Some(vault.clone())),
+            );
+            let editing = reader.pane.editing.as_ref().unwrap();
+            assert!(editing.live_preview.enabled);
+            assert!(
+                editing.live_preview.accepted.is_none(),
+                "positive control: classification is still pending at install"
+            );
+            reader.install_editor_latency_diagnostics(true, window, cx);
+        });
+        for _ in 0..3 {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        reader.read_with(visual, |reader, _| {
+            let accepted = reader
+                .pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .live_preview
+                .accepted
+                .as_ref();
+            assert!(
+                accepted.is_some_and(|provider| !provider.limited()),
+                "positive control: the small note was classified in full"
+            );
+        });
+        let log = state.join("reader-diagnostic.log");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let events: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            let frame = |purpose: &str| {
+                events.iter().find(|event| {
+                    event["phase"] == "editor_latency_frame"
+                        && event["details"]["purpose"] == purpose
+                })
+            };
+            if let (Some(open), Some(live)) = (frame("open"), frame("live")) {
+                assert_eq!(open["details"]["live"], true, "{open}");
+                assert_eq!(live["details"]["outcome"], "painted", "{live}");
+                assert_eq!(live["details"]["live"], true, "{live}");
+                assert_eq!(live["details"]["limited"], false, "{live}");
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event["phase"] == "live_preview_accepted"),
+                    "the accepted classification is traced"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no full Live Preview frame after classification: {:?}",
+                events
+                    .iter()
+                    .filter(|event| event["phase"] == "editor_latency_frame"
+                        || event["phase"]
+                            .as_str()
+                            .is_some_and(|p| p.starts_with("live_preview")))
+                    .collect::<Vec<_>>()
             );
             std::thread::sleep(Duration::from_millis(5));
         }
