@@ -1898,6 +1898,12 @@ pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
 /// Fixture entry points of `tests/reader_split.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_split_fixture;
+/// Fixture entry points of `tests/reader_move.rs` (#4047, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test), any(unix, windows)))]
+pub use reader_move::fixture as reader_move_fixture;
+/// Fixture entry points of `tests/reader_startup.rs` (#4047, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_startup::fixture as reader_startup_fixture;
 /// Fixture entry points of `tests/reader_tasks.rs` (#3983, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_tasks::fixture as reader_tasks_fixture;

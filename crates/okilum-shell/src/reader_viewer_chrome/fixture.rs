@@ -388,6 +388,9 @@ impl ReaderMut<'_, '_> {
     pub fn preview_file(&mut self, rel: &str) {
         self.reader.preview_file(rel, self.window, self.cx);
     }
+    pub fn maximize_note(&mut self) {
+        self.reader.maximize_note(self.window, self.cx);
+    }
     pub fn toggle_source(&mut self) {
         self.reader.toggle_source(self.window, self.cx);
     }
