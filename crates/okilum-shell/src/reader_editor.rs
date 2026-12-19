@@ -9284,13 +9284,161 @@ mod mode_navigation_tests {
             "line-0 typing must not synchronously notify Reader"
         );
 
-        // Positive control: once the debounce elapses, Reader IS notified so
-        // the Notes sidebar open-drafts row and dirty dot refresh.
+        // Positive control: once the throttle window elapses, Reader IS notified
+        // and the rendered Notes sidebar Open drafts row shows the updated title
+        // and dirty marker.
         visual.executor().advance_clock(Duration::from_millis(150));
         visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
             reader_notifies.get() > 0,
-            "sidebar open-drafts refresh must notify Reader after debounce"
+            "sidebar open-drafts refresh must notify Reader after throttle window"
+        );
+        assert_eq!(
+            crate::reader_open_drafts::rendered_open_drafts(reader.entity_id()),
+            vec![crate::reader_open_drafts::RenderedOpenDraftRow {
+                label: "xy# Title".into(),
+                dirty: true,
+            }],
+            "rendered Open drafts row must reflect updated title and dirty marker"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[gpui::test]
+    fn issue3564_continuous_typing_throttles_open_drafts_row(cx: &mut TestAppContext) {
+        struct RestorePanelCache;
+        impl Drop for RestorePanelCache {
+            fn drop(&mut self) {
+                crate::reader_side_panel::set_cache_in_tests(false);
+            }
+        }
+        crate::reader_side_panel::set_cache_in_tests(true);
+        let _restore_cache = RestorePanelCache;
+
+        cx.update(|cx| {
+            crate::test_init(cx);
+        });
+        let directory = std::env::temp_dir().join(format!(
+            "okilum-issue3564-continuous-throttle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let vault = directory.join("vault");
+        let state = directory.join("state");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(vault.join("tiny.md"), "Title\n\nBody paragraph.\n").unwrap();
+
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(vault.clone()),
+                        open_path: Some(vault.join("tiny.md")),
+                        index_dir: Some(directory.join("index")),
+                        session_directory: Some(state.clone()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let reader = reader.unwrap();
+        let reader_id = reader.entity_id();
+        visual.run_until_parked();
+        reader.update_in(visual, |reader, window, cx| {
+            reader.panels.notes = true;
+            reader.toggle_source(window, cx);
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            crate::reader_open_drafts::rendered_open_drafts(reader_id).is_empty(),
+            "clean note has no Open drafts row before typing"
+        );
+
+        let input = reader.read_with(visual, |reader, _| {
+            assert!(reader.panels.notes);
+            reader.pane.editing.as_ref().unwrap().input.clone()
+        });
+
+        let reader_notifies = Rc::new(std::cell::Cell::new(0usize));
+        let notifies_counter = reader_notifies.clone();
+        let _watch = visual.update(|_, cx| {
+            cx.observe(&reader, move |_, _| {
+                notifies_counter.set(notifies_counter.get() + 1);
+            })
+        });
+
+        // Type continuously: 8 keys spaced 50 ms apart (350 ms total > 300 ms,
+        // every gap < 100 ms) into the first line (non-heading so outline stays
+        // unchanged and only the open-drafts notify can refresh the sidebar).
+        let keys = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for (i, ch) in keys.iter().enumerate() {
+            if i > 0 {
+                visual.executor().advance_clock(Duration::from_millis(50));
+                visual.run_until_parked();
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                visual.run_until_parked();
+            }
+            let elapsed_ms = i * 50;
+            if elapsed_ms == 100 {
+                assert_eq!(
+                    crate::reader_open_drafts::rendered_open_drafts(reader_id),
+                    vec![crate::reader_open_drafts::RenderedOpenDraftRow {
+                        label: "abTitle".into(),
+                        dirty: true,
+                    }],
+                    "Open drafts row must refresh within 100 ms during continuous typing"
+                );
+            } else if elapsed_ms == 300 {
+                assert_eq!(
+                    crate::reader_open_drafts::rendered_open_drafts(reader_id),
+                    vec![crate::reader_open_drafts::RenderedOpenDraftRow {
+                        label: "abcdefTitle".into(),
+                        dirty: true,
+                    }],
+                    "Open drafts row must keep refreshing during continuous typing"
+                );
+            }
+
+            let notifies_before_key = reader_notifies.get();
+            let pos = i;
+            input.update_in(visual, |input, window, cx| {
+                input.replace_text_in_range(Some(pos..pos), ch, window, cx);
+            });
+            assert_eq!(
+                reader_notifies.get(),
+                notifies_before_key,
+                "keystroke {i} must not synchronously notify Reader"
+            );
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        assert!(
+            reader_notifies.get() < keys.len(),
+            "throttle must coalesce notifies during continuous typing (got {} for {} keys)",
+            reader_notifies.get(),
+            keys.len()
+        );
+
+        // Trailing flush on pause: after typing stops, the final characters
+        // (`g`, `h`) must appear in the rendered Open drafts row.
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            crate::reader_open_drafts::rendered_open_drafts(reader_id),
+            vec![crate::reader_open_drafts::RenderedOpenDraftRow {
+                label: "abcdefghTitle".into(),
+                dirty: true,
+            }],
+            "trailing flush on pause must render the final Open drafts title"
         );
 
         std::fs::remove_dir_all(directory).unwrap();

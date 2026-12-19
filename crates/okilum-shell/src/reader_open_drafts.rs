@@ -15,8 +15,42 @@ pub(super) struct OpenDrafts {
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
 
-/// Coalesces sidebar Open-drafts repaints off the hot typing frame (#3564).
-const OPEN_DRAFTS_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Maximum delay before coalesced sidebar Open-drafts repaints flush off the
+/// hot typing frame (#3564).
+const OPEN_DRAFTS_NOTIFY_THROTTLE: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenderedOpenDraftRow {
+    pub(super) label: String,
+    pub(super) dirty: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RENDERED_OPEN_DRAFTS: std::cell::RefCell<HashMap<EntityId, Vec<RenderedOpenDraftRow>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
+    let snapshot = rows
+        .iter()
+        .map(|row| RenderedOpenDraftRow {
+            label: row.label.clone(),
+            dirty: row.dirty,
+        })
+        .collect();
+    RENDERED_OPEN_DRAFTS.with(|rendered| {
+        rendered.borrow_mut().insert(reader, snapshot);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
+    RENDERED_OPEN_DRAFTS
+        .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
+}
 
 struct LiveScratch {
     editor: EntityId,
@@ -106,12 +140,12 @@ impl Reader {
     }
 
     pub(super) fn schedule_open_drafts_notify(&mut self, cx: &mut Context<Self>) {
-        if !self.panels.notes {
+        if !self.panels.notes || self.open_drafts.notify_task.is_some() {
             return;
         }
         self.open_drafts.notify_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(OPEN_DRAFTS_NOTIFY_DEBOUNCE)
+                .timer(OPEN_DRAFTS_NOTIFY_THROTTLE)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.open_drafts.notify_task = None;
@@ -378,6 +412,8 @@ impl Reader {
 
     pub(super) fn render_open_drafts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rows = self.open_draft_rows(cx);
+        #[cfg(test)]
+        record_rendered_open_drafts(cx.entity_id(), &rows);
         if rows.is_empty() {
             return None;
         }
