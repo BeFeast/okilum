@@ -40,13 +40,13 @@ pub(crate) struct Session {
     index: Option<PathBuf>,
     // Pin the cache for every window and all outstanding workers.
     lease: Option<Arc<reader_cache::Lease>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) hold: Option<async_channel::Receiver<()>>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Session>>;
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn with_worker_baseline_detached(session: &Shared, f: impl FnOnce()) {
     let state = session
         .lock()
@@ -122,7 +122,7 @@ impl Reader {
             reload_owner: None,
             index: self.index_dir.clone(),
             lease: self.cache_lease.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             hold: None,
         }));
         self.shared_version = 1;
@@ -397,13 +397,13 @@ impl Reader {
         let navigation = self.navigation_paths();
         let state_directory = self.session_directory.clone();
         let index = shared.index.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = shared.hold.take();
         shared.busy = true;
         drop(shared);
         cx.background_executor()
             .spawn(async move {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "reader-test-support"))]
                 if let Some(hold) = hold {
                     let _ = hold.recv().await;
                 }

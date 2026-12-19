@@ -6,8 +6,6 @@ use super::{
 };
 use gpui::*;
 use gpui_component::Root;
-#[cfg(test)]
-pub(crate) use okilum_shell_viewers::reader_startup_data::recent_label;
 pub(crate) use okilum_shell_viewers::reader_startup_data::{
     entry_min_size, recorded_slots, restore_order, EntryState, Notice, Preloaded,
 };

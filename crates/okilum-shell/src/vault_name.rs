@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 pub(crate) use names::{
     clean, folder_name, path_tooltip, read, remember, shown, stored, window_title,
 };
-#[cfg(test)]
-pub(crate) use names::{Names, DIRECTORY};
 
 pub(crate) fn watch(root: PathBuf, cx: &mut App) {
     names::watch(
@@ -39,7 +37,7 @@ pub(crate) fn open_rename(root: PathBuf, window: &mut Window, cx: &mut App) {
     names::open_rename(root, name_changed, window, cx);
 }
 
-#[cfg(any(test, feature = "reader-test-support"))]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn set(root: &Path, name: &str, cx: &mut App) {
     if let Err(message) = names::try_set(root, name, name_changed, cx) {
         diagnostic_error!("{message}");
