@@ -133,15 +133,69 @@ Rules enforced by `consume.py`:
   ceilings in `judge.py` only. Its verdict reads `UNAVAILABLE` until the
   reference reports are added in the Stable report.
 
+## Native Linux GNOME Wayland collector (#3562, #3564)
+
+`collect_gnome_wayland.py` runs the same isolated-profile protocol and positive
+controls on a real-GPU Linux GNOME Wayland session (no Xvfb, no X11):
+
+- **Single-binary full run:**
+  ```sh
+  python3 scripts/perf/speed/collect_gnome_wayland.py /path/to/okilum OUTDIR \
+    --source-commit <40-char sha> --measured-rounds 10
+  ```
+- **Single-session interleaved typing comparison:**
+  ```sh
+  python3 scripts/perf/speed/collect_gnome_wayland.py \
+    --compare base=/path/to/base --compare fix=/path/to/fix \
+    OUTDIR --measured-rounds 10
+  ```
+
+### Harness isolation against screenshot overlap (#3564)
+
+Taking a full-screen GNOME Shell screenshot immediately (`0 ms`) before `sent_ns`
+queues a compositor/GPU readback that overlaps a fast Vulkan `present` (~7–9 ms
+stall on 60 Hz integrated GPUs), whereas inserting a long idle sleep lets
+`powersave` CPU governors ramp down clocks. To measure realistic continuous
+typing without harness-induced compositor contention:
+
+1. The `before` screenshot is captured first, and `before_shot_done_ns` is
+   recorded when it completes.
+2. The harness waits for at least `--settle-frames` (default `2`) GNOME Shell
+   compositor `after-update` cycles (each spaced by at least one display refresh
+   period) so the screenshot readback finishes draining.
+3. A short continuous-typing warmup burst (`--warmup-keys`, default `"abc"`,
+   paced at `--burst-interval-ms`, default `50` ms, waiting for each key's
+   painted `edit` frame) keeps the CPU and compositor in an active typing state
+   before injecting the measured key (`x`).
+4. Every measured round enforces `check_harness_isolation`: if
+   `post_screenshot_gap_ms < --min-post-screenshot-gap-ms` (default `50.0` ms)
+   or fewer than `--settle-frames` compositor updates completed, the round fails
+   as `NoEvidence`.
+5. Positive controls remain unchanged in strength: painted `open` and `edit`
+   frames with matching document and strictly increasing generation, one visible
+   GNOME window, visible screenshot pixel change (`after_png != before_hash`),
+   and Wayland clipboard match (`wl-paste --no-newline == warmup_keys + "x" + source`).
+
+Additive result fields (all existing `#2094` fields are preserved):
+
+- Per-round `evidence[]`: `before_shot_done_ns`, `post_screenshot_gap_ms`,
+  `compositor_settle` (`frames`, `elapsed_ms`, `refresh_hz`), `warmup_keys`,
+  `burst_interval_ms`, `warmup_key_events`, `harness_isolation`, `in_app_ms`.
+- `summary.json`: `telemetry_before`, `telemetry_after`, `harness_config`,
+  `metrics.typing_ms.in_app` (`key_received_ns → presented_ns` stats), and
+  `metrics.typing_ms.harness_isolation`.
+
 ## Files
 
 | file | what |
 |---|---|
 | `collect.py` | runs the app rounds, reads the search JSON, writes `summary.json` |
+| `collect_gnome_wayland.py` | #3562/#3564: native Linux GNOME Wayland collector and `--compare` typing harness with screenshot-overlap isolation |
 | `judge.py` | verdict, Markdown table, exit code (`--enforce`) |
 | `consume.py` | #3561: exact-source Stable report consumer (`reference`, `hosted`, `xvfb-ct`), report-only by default |
 | `budgets.json` | product budgets and hosted ceilings |
 | `notes.py`, `manifest.json` | the pinned notes |
 | `test_speed.py` | verdict, pairing, controls and pin tests |
+| `test_collect_gnome_wayland.py` | #3564: screenshot-overlap guard, warmup burst ordering, and GNOME Wayland flow tests |
 | `test_consume.py` | #3561: exact-source SHA, unavailable evidence, P1 vs ceiling, and report-only CLI tests |
 | `typing_phases.py` | #3564: splits each typing sample into inject / apply / tick wait / frame / pacing / `typing_ms` (`presented_ns`) / total (`monotonic_ns`) from the app's own stamps; with a `build-linux-trace.sh` binary and `--trace`, the frame into draw phases and present |
