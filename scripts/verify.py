@@ -969,8 +969,11 @@ def check_file_text(root, expected):
         require(len(matches) == 1, f'Expected one fixture file matching: {pattern}')
         target = matches[0]
         require(target.resolve().is_relative_to(root), f'File leaves the fixture: {pattern}')
-        require(target.read_bytes() == source.encode('utf-8'),
-                f'File differs from the expected UTF-8 bytes: {target.relative_to(root)}')
+        actual = target.read_bytes()
+        # The actual text goes into result.json, so a leaked key shows what reached disk.
+        require(actual == source.encode('utf-8'),
+                {'file_differs': str(target.relative_to(root)),
+                 'expected': source, 'actual': actual.decode('utf-8', 'replace')[:2000]})
         checked.append(str(target.relative_to(root)))
     return sorted(checked)
 
