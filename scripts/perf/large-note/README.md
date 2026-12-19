@@ -35,8 +35,11 @@ checked by `scripts/verify reader-open-layout` on an Obsidianite fixture.
 
 A run is rejected, never counted, when a control fails: the note's blocks painted, the outline
 has every heading, scrolling moved, each jump put its heading's block on top, the control note
-opened. Budgets are for the median of the runs on a 4–6 vCPU Linux host under Xvfb; compare
-numbers only from one machine in one session. Tighten, never loosen, without review.
+opened. A jump that misses its 8 frames is followed for up to 120 more untimed frames:
+`late_frame` says when it landed (null: never) and `landed_after_ms` how long after the click,
+so a rejected run tells a late landing from a dropped one (#4052). Budgets are for the median
+of the runs on a 4–6 vCPU Linux host under Xvfb; compare numbers only from one machine in one
+session. Tighten, never loosen, without review.
 
 ## Theme A/B on code blocks (#3156)
 
