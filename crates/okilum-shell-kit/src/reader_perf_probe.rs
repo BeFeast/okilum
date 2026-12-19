@@ -25,6 +25,11 @@ const SCROLL_FRAMES: usize = 240;
 /// frames without other input; the landing is read on the last of them.
 const JUMPS: [f32; 4] = [0.5, 0.95, 0.25, 0.75];
 const FRAMES_PER_JUMP: usize = 8;
+/// A jump that has not landed within `FRAMES_PER_JUMP` is followed for up to
+/// this many more frames (untimed), so a report tells a late landing from a
+/// dropped one (#4052). The control still requires the landing within
+/// `FRAMES_PER_JUMP`.
+const LATE_FRAMES: usize = 120;
 /// The timed phase (#3154): scroll steps sent by a wall-clock timer, not by
 /// paint callbacks, then a quiet settle. Every frame painted and all text
 /// layout work in that window are counted, so a decoration that caused an
@@ -57,6 +62,22 @@ struct Jump {
     target: usize,
     top: usize,
     landed_frame: Option<usize>,
+    /// For a jump that missed `FRAMES_PER_JUMP`: the frame it landed in
+    /// within `LATE_FRAMES` more, or `None` when it never did (#4052).
+    late_frame: Option<usize>,
+    /// Launch-clock milliseconds from the click to the landing frame.
+    landed_after_ms: Option<f64>,
+}
+
+/// The jump in progress.
+#[derive(Debug, PartialEq)]
+struct PendingJump {
+    row: usize,
+    target: usize,
+    clicked_ms: f64,
+    landed: Option<(usize, f64)>,
+    /// The top block on the last timed frame.
+    top: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,8 +102,7 @@ pub struct Probe {
     start_item: usize,
     end_item: usize,
     jumps: Vec<Jump>,
-    /// (outline row, its target block, first frame with the block on top)
-    pending_jump: Option<(usize, usize, Option<usize>)>,
+    pending_jump: Option<PendingJump>,
     /// Text layout work per phase, counted by the TextView and its inline
     /// elements themselves (#3154), not by this probe's frame count.
     phase_layout_start: LayoutCounts,
@@ -185,25 +205,37 @@ impl Probe {
                 self.scroll_layout = now.since(self.phase_layout_start);
                 self.phase_layout_start = now;
                 self.phase = Phase::Jumping { jump: 0, frame: 0 };
-                self.jump(0, outline)
+                self.jump(0, outline, elapsed_ms)
             }
             Phase::Jumping { jump, frame } => {
-                self.jump_frames.push(frame_ms);
-                if let Some((_, target, landed)) = &mut self.pending_jump {
-                    if landed.is_none() && top == *target {
-                        *landed = Some(*frame);
+                if *frame < FRAMES_PER_JUMP {
+                    self.jump_frames.push(frame_ms);
+                }
+                if let Some(pending) = &mut self.pending_jump {
+                    if pending.landed.is_none() && top == pending.target {
+                        pending.landed = Some((*frame, elapsed_ms - pending.clicked_ms));
+                    }
+                    if *frame + 1 == FRAMES_PER_JUMP {
+                        pending.top = Some(top);
                     }
                 }
                 *frame += 1;
-                if *frame < FRAMES_PER_JUMP {
+                let landed = self
+                    .pending_jump
+                    .as_ref()
+                    .is_none_or(|pending| pending.landed.is_some());
+                if *frame < FRAMES_PER_JUMP || (!landed && *frame < FRAMES_PER_JUMP + LATE_FRAMES) {
                     return Step::ScrollBy(px(0.));
                 }
-                if let Some((row, target, landed_frame)) = self.pending_jump.take() {
+                if let Some(pending) = self.pending_jump.take() {
+                    let landed_frame = pending.landed.map(|(frame, _)| frame);
                     self.jumps.push(Jump {
-                        row,
-                        target,
-                        top,
-                        landed_frame,
+                        row: pending.row,
+                        target: pending.target,
+                        top: pending.top.unwrap_or(top),
+                        landed_frame: landed_frame.filter(|&frame| frame < FRAMES_PER_JUMP),
+                        late_frame: landed_frame.filter(|&frame| frame >= FRAMES_PER_JUMP),
+                        landed_after_ms: pending.landed.map(|(_, ms)| ms),
                     });
                 }
                 let next = *jump + 1;
@@ -212,7 +244,7 @@ impl Probe {
                         jump: next,
                         frame: 0,
                     };
-                    return self.jump(next, outline);
+                    return self.jump(next, outline, elapsed_ms);
                 }
                 let now = layout_counters::snapshot();
                 self.jump_layout = now.since(self.phase_layout_start);
@@ -229,11 +261,17 @@ impl Probe {
         }
     }
 
-    fn jump(&mut self, jump: usize, outline: &[usize]) -> Step {
+    fn jump(&mut self, jump: usize, outline: &[usize], elapsed_ms: f64) -> Step {
         let row = (outline.len().saturating_sub(1) as f32 * JUMPS[jump]) as usize;
         match outline.get(row) {
             Some(&block) => {
-                self.pending_jump = Some((row, block, None));
+                self.pending_jump = Some(PendingJump {
+                    row,
+                    target: block,
+                    clicked_ms: elapsed_ms,
+                    landed: None,
+                    top: None,
+                });
                 Step::Jump(row)
             }
             // No outline: the report's controls reject the run.
@@ -274,7 +312,8 @@ impl Probe {
             "scroll_end_item": self.end_item,
             "jumps": self.jumps.iter().map(|jump| serde_json::json!({
                 "outline_row": jump.row, "target_block": jump.target, "top_block": jump.top,
-                "landed_frame": jump.landed_frame,
+                "landed_frame": jump.landed_frame, "late_frame": jump.late_frame,
+                "landed_after_ms": jump.landed_after_ms,
             })).collect::<Vec<_>>(),
         });
         std::fs::write(&self.output, serde_json::to_vec_pretty(&report)?)
@@ -364,6 +403,8 @@ mod tests {
                     target: outline[row],
                     top: outline[row],
                     landed_frame: Some(1),
+                    late_frame: None,
+                    landed_after_ms: Some(0.),
                 })
                 .collect::<Vec<_>>()
         );
@@ -379,6 +420,81 @@ mod tests {
         assert_eq!(probe.phase, Phase::Done);
         probe.render_started();
         assert_eq!(probe.painted(2000, 0, &outline, 60.), Step::Idle);
+    }
+
+    /// Drive the probe to its first jump; returns the outline row it opened.
+    fn probe_at_first_jump(probe: &mut Probe, outline: &[usize]) -> usize {
+        let mut top = 0;
+        loop {
+            probe.render_started();
+            match probe.painted(2000, top, outline, 0.) {
+                Step::Jump(row) => return row,
+                Step::ScrollBy(distance) if distance > px(0.) => top += 1,
+                Step::ScrollBy(_) => {}
+                step => panic!("unexpected {step:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_jump_is_followed_past_its_timed_frames_and_still_fails_the_control() {
+        let mut probe = Probe::new(PathBuf::new());
+        let outline: Vec<usize> = (0..1000).map(|i| i * 2).collect();
+        let row = probe_at_first_jump(&mut probe, &outline);
+        // The landing arrives on frame 12, after the 8 timed frames.
+        let mut frame = 0;
+        let step = loop {
+            let top = if frame >= 12 { outline[row] } else { 7 };
+            probe.render_started();
+            let step = probe.painted(2000, top, &outline, 100. + 10. * frame as f64);
+            frame += 1;
+            if !matches!(step, Step::ScrollBy(_)) {
+                break step;
+            }
+        };
+        assert_eq!(
+            step,
+            Step::Jump(949),
+            "the next jump follows the late landing"
+        );
+        assert_eq!(frame, 13);
+        assert_eq!(
+            probe.jump_frames.len(),
+            FRAMES_PER_JUMP,
+            "late frames are untimed"
+        );
+        assert_eq!(
+            probe.jumps,
+            vec![Jump {
+                row,
+                target: outline[row],
+                top: 7,
+                landed_frame: None,
+                late_frame: Some(12),
+                landed_after_ms: Some(220.),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_dropped_jump_is_followed_for_late_frames_then_recorded_unlanded() {
+        let mut probe = Probe::new(PathBuf::new());
+        let outline: Vec<usize> = (0..1000).map(|i| i * 2).collect();
+        let row = probe_at_first_jump(&mut probe, &outline);
+        let mut frames = 0;
+        loop {
+            probe.render_started();
+            let step = probe.painted(2000, 7, &outline, 0.);
+            frames += 1;
+            if !matches!(step, Step::ScrollBy(_)) {
+                break;
+            }
+        }
+        assert_eq!(frames, FRAMES_PER_JUMP + LATE_FRAMES);
+        assert_eq!(probe.jumps[0].row, row);
+        assert_eq!(probe.jumps[0].top, 7);
+        assert_eq!(probe.jumps[0].landed_frame, None);
+        assert_eq!(probe.jumps[0].late_frame, None);
     }
 
     #[test]

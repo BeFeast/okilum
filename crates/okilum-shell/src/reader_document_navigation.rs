@@ -580,97 +580,129 @@ impl Reader {
     }
 
     pub(super) fn scroll_to_position(&mut self, position: ListOffset, cx: &mut Context<Self>) {
+        self.land_position(position, false, cx);
+    }
+
+    /// Scroll to top-level block `ix` as a click on an «On this page» row
+    /// does: when the shown document is already prepared, the list moves now,
+    /// so the frame drawn for the click already shows the heading on top.
+    /// Otherwise it lands as [`Self::scroll_to_block`] does, once parsing
+    /// finishes (#4052).
+    pub(super) fn jump_to_block(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.land_position(
+            ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            },
+            true,
+            cx,
+        );
+    }
+
+    /// Record `position` as the pending landing and apply it once the shown
+    /// document is prepared. `now` tries that before the first poll: the
+    /// poll runs on a 50 ms timer, independent of painting, so without it a
+    /// ready document kept showing the old place for one or more frames.
+    fn land_position(&mut self, position: ListOffset, now: bool, cx: &mut Context<Self>) {
         self.cancel_pending_landing();
         self.pane.navigation.pending_landing = Some(position);
         let landing = self.pane.navigation.landing_generation;
         let ticket = self.pane.navigation_ticket();
         let content = self.pane.content.entity_id();
-        cx.spawn(async move |entity, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                let done = entity
-                    .update(cx, |this, cx| {
-                        // Started for another pane: leave this one's landing alone.
-                        if !this.pane.owns(ticket) {
-                            return true;
-                        }
-                        if landing != this.pane.navigation.landing_generation {
-                            return true;
-                        }
-                        if !this.pane.holds_navigation(ticket)
-                            || content != this.pane.content.entity_id()
-                        {
-                            this.pane.navigation.pending_landing = None;
-                            return true;
-                        }
-                        if this.pane.typed_navigation.active.get() {
-                            this.pane.navigation.pending_landing = None;
-                            if let Err(reason) = reader_typed_view::land(this, position.item_ix) {
-                                this.link_notice = Some(reason.into());
-                            }
-                            cx.notify();
-                            return true;
-                        }
-                        if this.pane.query_navigation.pending.get() {
-                            return false;
-                        }
-                        let query = this.pane.query_navigation.active.borrow().clone();
-                        let (visible, position) = if let Some(query) = &query {
-                            match query.landing(&this.pane.outline, position) {
-                                Ok(position) => (query.text.clone(), position),
-                                Err(reason) => {
-                                    this.pane.navigation.pending_landing = None;
-                                    this.link_notice = Some(reason.into());
-                                    cx.notify();
-                                    return true;
-                                }
-                            }
-                        } else {
-                            (this.pane.content.clone(), position)
-                        };
-                        // Parsing owns readiness. A hidden Reader (Source/Live
-                        // session restoration) never renders its list, so waiting
-                        // for item_count to grow can never finish. Publish the
-                        // prepared list's position before its first layout instead.
-                        match visible.read(cx).preparation_status() {
-                            None => false,
-                            Some(Err(reason)) => {
-                                this.pane.navigation.pending_landing = None;
-                                if this.pane.editing.is_none() {
-                                    this.link_notice = Some(
-                                        format!(
-                                            "Could not render the requested position: {reason}"
-                                        )
-                                        .into(),
-                                    );
-                                }
-                                cx.notify();
-                                true
-                            }
-                            Some(Ok(())) => {
-                                visible.update(cx, |s, cx| {
-                                    s.scroll_to_prepared_position(position, cx);
-                                });
-                                this.pane.navigation.pending_landing = None;
-                                let flash = this.pane.navigation.flash_pending.take();
-                                if query.is_some() {
-                                    cx.notify();
-                                } else if flash == Some(position.item_ix) {
-                                    this.flash_block(position.item_ix, cx);
-                                }
-                                true
-                            }
-                        }
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
+        if now && self.try_land(landing, ticket, content, position, cx) {
+            return;
+        }
+        cx.spawn(async move |entity, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            let done = entity
+                .update(cx, |this, cx| {
+                    this.try_land(landing, ticket, content, position, cx)
+                })
+                .unwrap_or(true);
+            if done {
+                break;
             }
         })
         .detach();
+    }
+
+    /// One attempt at a pending landing; `true` once it has landed or was
+    /// abandoned.
+    fn try_land(
+        &mut self,
+        landing: u64,
+        ticket: reader_pane::Ticket,
+        content: gpui::EntityId,
+        position: ListOffset,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Started for another pane: leave this one's landing alone.
+        if !self.pane.owns(ticket) {
+            return true;
+        }
+        if landing != self.pane.navigation.landing_generation {
+            return true;
+        }
+        if !self.pane.holds_navigation(ticket) || content != self.pane.content.entity_id() {
+            self.pane.navigation.pending_landing = None;
+            return true;
+        }
+        if self.pane.typed_navigation.active.get() {
+            self.pane.navigation.pending_landing = None;
+            if let Err(reason) = reader_typed_view::land(self, position.item_ix) {
+                self.link_notice = Some(reason.into());
+            }
+            cx.notify();
+            return true;
+        }
+        if self.pane.query_navigation.pending.get() {
+            return false;
+        }
+        let query = self.pane.query_navigation.active.borrow().clone();
+        let (visible, position) = if let Some(query) = &query {
+            match query.landing(&self.pane.outline, position) {
+                Ok(position) => (query.text.clone(), position),
+                Err(reason) => {
+                    self.pane.navigation.pending_landing = None;
+                    self.link_notice = Some(reason.into());
+                    cx.notify();
+                    return true;
+                }
+            }
+        } else {
+            (self.pane.content.clone(), position)
+        };
+        // Parsing owns readiness. A hidden Reader (Source/Live
+        // session restoration) never renders its list, so waiting
+        // for item_count to grow can never finish. Publish the
+        // prepared list's position before its first layout instead.
+        match visible.read(cx).preparation_status() {
+            None => false,
+            Some(Err(reason)) => {
+                self.pane.navigation.pending_landing = None;
+                if self.pane.editing.is_none() {
+                    self.link_notice =
+                        Some(format!("Could not render the requested position: {reason}").into());
+                }
+                cx.notify();
+                true
+            }
+            Some(Ok(())) => {
+                visible.update(cx, |s, cx| {
+                    s.scroll_to_prepared_position(position, cx);
+                });
+                self.pane.navigation.pending_landing = None;
+                let flash = self.pane.navigation.flash_pending.take();
+                if query.is_some() {
+                    cx.notify();
+                } else if flash == Some(position.item_ix) {
+                    self.flash_block(position.item_ix, cx);
+                }
+                true
+            }
+        }
     }
 
     pub(super) fn scroll_reader_key(
