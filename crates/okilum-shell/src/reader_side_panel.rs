@@ -177,7 +177,11 @@ impl Reader {
                 ))
                 .into_any_element()
         } else {
-            panel
+            v_flex()
+                .size_full()
+                .child(self.open_drafts_panel())
+                .child(div().flex_1().min_h_0().w_full().child(panel))
+                .into_any_element()
         }
     }
 

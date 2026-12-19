@@ -1182,7 +1182,7 @@ impl Reader {
         }
         okilum_shell_kit::reader_sidebar_shell_ui::render_sidebar_shell(
             self.contextual_offer_slot(cx),
-            self.render_open_drafts(cx),
+            None,
             self.render_tree(window, cx),
             self.render_sync_offer(cx),
             self.render_contextual_offer(cx),

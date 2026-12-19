@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct OpenDrafts {
+    view: Option<Entity<OpenDraftsView>>,
     scratch: Vec<reader_untitled::Listed>,
     scan: Option<Task<()>>,
     notify_task: Option<Task<()>>,
@@ -15,8 +16,77 @@ pub(super) struct OpenDrafts {
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
 
-/// Coalesces sidebar Open-drafts repaints off the hot typing frame (#3564).
-const OPEN_DRAFTS_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Own GPUI view for the Open / Drafts sidebar section (#3564).
+///
+/// Embedded as a sibling above the cached Notes tree [`reader_side_panel::SidePanel`]
+/// so throttled typing updates notify only this view without notifying the root
+/// `Reader` or invalidating either cached side panel.
+pub(crate) struct OpenDraftsView {
+    reader: WeakEntity<Reader>,
+    _reader: Subscription,
+}
+
+impl OpenDraftsView {
+    pub(crate) fn new(cx: &mut Context<Reader>) -> Entity<Self> {
+        let reader = cx.entity();
+        cx.new(|cx| Self {
+            reader: reader.downgrade(),
+            _reader: cx.observe(&reader, |_, _, cx| cx.notify()),
+        })
+    }
+}
+
+impl Render for OpenDraftsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reader
+            .update(cx, |reader, cx| {
+                if reader.project_navigation.active.is_some() {
+                    return None;
+                }
+                reader.render_open_drafts(cx)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| div().into_any_element())
+    }
+}
+
+/// Maximum delay before coalesced sidebar Open-drafts repaints flush off the
+/// hot typing frame (#3564).
+const OPEN_DRAFTS_NOTIFY_THROTTLE: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenderedOpenDraftRow {
+    pub(super) label: String,
+    pub(super) dirty: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RENDERED_OPEN_DRAFTS: std::cell::RefCell<HashMap<EntityId, Vec<RenderedOpenDraftRow>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
+    let snapshot = rows
+        .iter()
+        .map(|row| RenderedOpenDraftRow {
+            label: row.label.clone(),
+            dirty: row.dirty,
+        })
+        .collect();
+    RENDERED_OPEN_DRAFTS.with(|rendered| {
+        rendered.borrow_mut().insert(reader, snapshot);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
+    RENDERED_OPEN_DRAFTS
+        .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
+}
 
 struct LiveScratch {
     editor: EntityId,
@@ -46,6 +116,34 @@ struct Row {
 }
 
 impl Reader {
+    pub(super) fn init_open_drafts_view(&mut self, cx: &mut Context<Self>) {
+        self.open_drafts.view = Some(OpenDraftsView::new(cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_drafts_view(&self) -> Option<Entity<OpenDraftsView>> {
+        self.open_drafts.view.clone()
+    }
+
+    pub(super) fn open_drafts_panel(&self) -> AnyElement {
+        let Some(view) = &self.open_drafts.view else {
+            return div().into_any_element();
+        };
+        let view = AnyView::from(view.clone());
+        if reader_side_panel::cache_panels() {
+            view.cached(StyleRefinement::default().w_full().flex_shrink_0())
+                .into_any_element()
+        } else {
+            view.into_any_element()
+        }
+    }
+
+    fn notify_open_drafts(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.open_drafts.view.clone() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub(super) fn load_open_drafts(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session_directory.clone() else {
             return;
@@ -100,23 +198,23 @@ impl Reader {
             if self.panels.notes
                 && (!self.open_drafts.scratch.is_empty() || !self.open_drafts.vault.is_empty())
             {
-                cx.notify();
+                self.notify_open_drafts(cx);
             }
         }
     }
 
     pub(super) fn schedule_open_drafts_notify(&mut self, cx: &mut Context<Self>) {
-        if !self.panels.notes {
+        if !self.panels.notes || self.open_drafts.notify_task.is_some() {
             return;
         }
         self.open_drafts.notify_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(OPEN_DRAFTS_NOTIFY_DEBOUNCE)
+                .timer(OPEN_DRAFTS_NOTIFY_THROTTLE)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.open_drafts.notify_task = None;
                 if this.panels.notes {
-                    cx.notify();
+                    this.notify_open_drafts(cx);
                 }
             });
         }));
@@ -378,6 +476,8 @@ impl Reader {
 
     pub(super) fn render_open_drafts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rows = self.open_draft_rows(cx);
+        #[cfg(test)]
+        record_rendered_open_drafts(cx.entity_id(), &rows);
         if rows.is_empty() {
             return None;
         }
