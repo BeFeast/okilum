@@ -139,7 +139,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         let Some(editing) = &self.pane.editing else {
-            self.scroll_to_block(heading.target.block, cx);
+            self.jump_to_block(heading.target.block, cx);
             self.visible_markdown()
                 .read(cx)
                 .focus_handle()
