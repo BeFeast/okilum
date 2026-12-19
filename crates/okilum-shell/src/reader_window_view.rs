@@ -1048,7 +1048,7 @@ impl Reader {
                     {
                         self.render_manager_panel(cx)
                     } else {
-                        self.side_panel(panel == reader_layout::Panel::Notes)
+                        self.side_panel(panel == reader_layout::Panel::Notes, window, cx)
                     }
                 })
             });

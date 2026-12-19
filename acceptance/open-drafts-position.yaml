@@ -1,0 +1,91 @@
+# Open / Drafts sits under the Notes sidebar header and above the file tree,
+# and is absent in project view where the Notes sidebar is hidden (#3564 / #4068).
+vault: tests/fixtures/project-record-views
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+note: |
+  Orchard Ledger
+
+  Golden pears are ready for harvest.
+ready_text: Golden pears are ready for harvest
+region: [285, 95, 1000, 630]
+rig:
+  persistent_pointer: true
+t3_projects:
+  projects:
+    - id: cedar
+      title: Cedar Studio
+      workspaceRoot: '{vault}/Cedar Studio'
+steps:
+  - id: enter-vault-editor
+    keys: [e]
+    mods: [ctrl]
+    text: Ledger
+  - id: notes-sidebar-dirty-draft
+    keys: [Home]
+    type: "Updated "
+    wait: .6
+    region: [0, 38, 280, 320]
+    text_order: [Tree, Open / Drafts, Updated Orchard Ledger, Vault Index, Cedar Studio]
+    pixels:
+      region: [4, 122, 10, 12]
+      expression: 'b>0.6 && r<0.25 && g<0.55 ? 1 : 0'
+      min: 5
+      max: 30
+    layout:
+      - a: Tree
+        b: Open
+        axis: y
+        min: 20
+        max: 55
+      - a: Open
+        b: Updated
+        axis: y
+        min: 15
+        max: 35
+      - a: Updated
+        b: Vault
+        axis: y
+        min: 20
+        max: 50
+      - a: Vault
+        b: Cedar
+        axis: y
+        min: 18
+        max: 45
+  - id: open-project-picker
+    keys: [p]
+    mods: [ctrl, alt]
+    wait: 1
+    region: [120, 48, 760, 185]
+    text_order: [Groups, Cedar Studio]
+  - id: project-view-hides-open-drafts
+    keys: [Return]
+    wait: 1
+    region: [0, 38, 790, 320]
+    text: Cedar Studio
+    text_absent: Open / Drafts
+  - id: back-to-files-restores-open-drafts
+    click: [640, 75]
+    wait: 1
+    region: [0, 38, 280, 320]
+    text_order: [Tree, Open / Drafts, Updated Orchard Ledger, handovers, scenario]
+    layout:
+      - a: Tree
+        b: Open
+        axis: y
+        min: 20
+        max: 55
+      - a: Open
+        b: Updated
+        axis: y
+        min: 15
+        max: 35
+      - a: Updated
+        b: handovers
+        axis: y
+        min: 70
+        max: 125

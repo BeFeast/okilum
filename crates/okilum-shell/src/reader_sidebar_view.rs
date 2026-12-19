@@ -1171,18 +1171,26 @@ impl Reader {
             cx,
         )
     }
+    /// Whether the left panel currently hosts the Notes sidebar (not a project
+    /// workspace). Shared between `render_sidebar`, `side_panel`, and
+    /// `OpenDraftsView` so the Open / Drafts section appears only where the
+    /// Notes sidebar itself is shown.
+    pub(super) fn shows_notes_sidebar(&self) -> bool {
+        self.project_navigation.active.is_none()
+    }
+
     /// `![alt](relative path)` → `![alt](file:///abs%20path)` via resolve_asset.
     pub(super) fn render_sidebar(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.project_navigation.active.is_some() {
+        if !self.shows_notes_sidebar() {
             return div().into_any_element();
         }
         okilum_shell_kit::reader_sidebar_shell_ui::render_sidebar_shell(
             self.contextual_offer_slot(cx),
-            self.render_open_drafts(cx),
+            None,
             self.render_tree(window, cx),
             self.render_sync_offer(cx),
             self.render_contextual_offer(cx),

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct OpenDrafts {
+    view: Option<Entity<OpenDraftsView>>,
     scratch: Vec<reader_untitled::Listed>,
     scan: Option<Task<()>>,
     notify_task: Option<Task<()>>,
@@ -15,8 +16,155 @@ pub(super) struct OpenDrafts {
     pub(super) type_picker: Option<Entity<reader_untitled::types::TypePicker>>,
 }
 
-/// Coalesces sidebar Open-drafts repaints off the hot typing frame (#3564).
-const OPEN_DRAFTS_NOTIFY_DEBOUNCE: Duration = Duration::from_millis(100);
+/// Own GPUI view for the Open / Drafts sidebar section (#3564).
+///
+/// Embedded as a sibling above the cached Notes tree [`reader_side_panel::SidePanel`]
+/// so throttled typing updates notify only this view without notifying the root
+/// `Reader` or invalidating either cached side panel.
+///
+/// Observes `Reader` through [`OpenDraftsKey`] so unrelated `Reader` notifies
+/// (outline updates, focus changes, live preview, status bar) do not invalidate
+/// or re-render this view, and tracks [`Self::visible_rows`] so the cached box
+/// always reserves the exact intrinsic height of the section.
+pub(crate) struct OpenDraftsView {
+    reader: WeakEntity<Reader>,
+    _reader: Subscription,
+    last_key: Option<OpenDraftsKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenDraftKeyRow {
+    key: String,
+    label: String,
+    suffix: Option<String>,
+    modified_minute: u64,
+    dirty: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OpenDraftsKey {
+    visible: bool,
+    collapsed: bool,
+    minute: u64,
+    vault_root: PathBuf,
+    theme_mode: gpui_component::ThemeMode,
+    rows: Vec<OpenDraftKeyRow>,
+}
+
+impl OpenDraftsKey {
+    fn visible_rows(&self) -> Option<usize> {
+        if !self.visible || self.rows.is_empty() {
+            None
+        } else if self.collapsed {
+            Some(0)
+        } else {
+            Some(self.rows.len())
+        }
+    }
+}
+
+/// Row height matches `reader_icon_button` (`28 px`) in `reader_open_drafts_ui`.
+const OPEN_DRAFTS_ROW_HEIGHT: f32 = 28.0;
+/// Scroll container cap matches `.max_h(px(192.))` in `reader_open_drafts_ui`.
+const OPEN_DRAFTS_ROWS_MAX_HEIGHT: f32 = 192.0;
+/// Bottom divider matches `.border_b_1()` in `reader_open_drafts_ui`.
+const OPEN_DRAFTS_BORDER_HEIGHT: f32 = 1.0;
+
+fn open_drafts_height(visible_rows: Option<usize>, rem_size: Pixels) -> Pixels {
+    let Some(rows) = visible_rows else {
+        return px(0.);
+    };
+    // `Button::small()` uses `h_6()` = 1.5 rem.
+    let header_height = rem_size * 1.5;
+    let rows_height = if rows == 0 {
+        px(0.)
+    } else {
+        px((rows as f32 * OPEN_DRAFTS_ROW_HEIGHT).min(OPEN_DRAFTS_ROWS_MAX_HEIGHT))
+    };
+    header_height + rows_height + px(OPEN_DRAFTS_BORDER_HEIGHT)
+}
+
+impl OpenDraftsView {
+    pub(crate) fn new(cx: &mut Context<Reader>) -> Entity<Self> {
+        let reader = cx.entity();
+        cx.new(|cx| Self {
+            reader: reader.downgrade(),
+            _reader: cx.observe(&reader, |this: &mut Self, reader, cx| {
+                let key = reader.read(cx).open_drafts_key(reader.entity_id(), cx);
+                this.sync_key(key, cx);
+            }),
+            last_key: None,
+        })
+    }
+
+    fn visible_rows(&self) -> Option<usize> {
+        self.last_key.as_ref().and_then(OpenDraftsKey::visible_rows)
+    }
+
+    fn sync_key(&mut self, key: OpenDraftsKey, cx: &mut Context<Self>) {
+        if self.last_key.as_ref() != Some(&key) {
+            self.last_key = Some(key);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for OpenDraftsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rendered = self
+            .reader
+            .update(cx, |reader, cx| reader.render_open_drafts_with_key(cx))
+            .ok();
+        match rendered {
+            Some((key, Some(element))) => {
+                self.last_key = Some(key);
+                div().size_full().child(element).into_any_element()
+            }
+            Some((key, None)) => {
+                self.last_key = Some(key);
+                div().into_any_element()
+            }
+            None => div().into_any_element(),
+        }
+    }
+}
+
+/// Maximum delay before coalesced sidebar Open-drafts repaints flush off the
+/// hot typing frame (#3564).
+const OPEN_DRAFTS_NOTIFY_THROTTLE: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RenderedOpenDraftRow {
+    pub(super) label: String,
+    pub(super) dirty: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RENDERED_OPEN_DRAFTS: std::cell::RefCell<HashMap<EntityId, Vec<RenderedOpenDraftRow>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn record_rendered_open_drafts(reader: EntityId, rows: &[Row]) {
+    let snapshot = rows
+        .iter()
+        .map(|row| RenderedOpenDraftRow {
+            label: row.label.clone(),
+            dirty: row.dirty,
+        })
+        .collect();
+    RENDERED_OPEN_DRAFTS.with(|rendered| {
+        rendered.borrow_mut().insert(reader, snapshot);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn rendered_open_drafts(reader: EntityId) -> Vec<RenderedOpenDraftRow> {
+    RENDERED_OPEN_DRAFTS
+        .with(|rendered| rendered.borrow().get(&reader).cloned().unwrap_or_default())
+}
 
 struct LiveScratch {
     editor: EntityId,
@@ -46,6 +194,81 @@ struct Row {
 }
 
 impl Reader {
+    pub(super) fn init_open_drafts_view(&mut self, cx: &mut Context<Self>) {
+        self.open_drafts.view = Some(OpenDraftsView::new(cx));
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_drafts_view(&self) -> Option<Entity<OpenDraftsView>> {
+        self.open_drafts.view.clone()
+    }
+
+    pub(super) fn open_drafts_panel(&self, window: &Window, cx: &App) -> AnyElement {
+        let Some(view) = &self.open_drafts.view else {
+            return div().into_any_element();
+        };
+        let height = open_drafts_height(view.read(cx).visible_rows(), window.rem_size());
+        let view = AnyView::from(view.clone());
+        if reader_side_panel::cache_panels() {
+            view.cached(
+                StyleRefinement::default()
+                    .w_full()
+                    .h(height)
+                    .flex_shrink_0(),
+            )
+            .into_any_element()
+        } else {
+            view.into_any_element()
+        }
+    }
+
+    fn open_drafts_key_from_rows(&self, visible: bool, rows: &[Row], cx: &App) -> OpenDraftsKey {
+        let key_rows = if visible {
+            rows.iter()
+                .map(|row| OpenDraftKeyRow {
+                    key: match &row.item {
+                        Item::Scratch(file) => file.to_string_lossy().into_owned(),
+                        Item::Note(path) => path.clone(),
+                    },
+                    label: row.label.clone(),
+                    suffix: row.suffix.clone(),
+                    modified_minute: row.modified / 60,
+                    dirty: row.dirty,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        OpenDraftsKey {
+            visible,
+            collapsed: self.sidebar.open_drafts_collapsed,
+            minute: self.open_drafts.minute,
+            vault_root: self.vault_root.clone(),
+            theme_mode: cx.theme().mode,
+            rows: key_rows,
+        }
+    }
+
+    fn open_drafts_key(&self, reader_id: EntityId, cx: &App) -> OpenDraftsKey {
+        let visible = self.shows_notes_sidebar();
+        let rows = if visible {
+            self.open_draft_rows(reader_id, cx)
+        } else {
+            Vec::new()
+        };
+        self.open_drafts_key_from_rows(visible, &rows, cx)
+    }
+
+    fn notify_open_drafts(&self, cx: &mut Context<Self>) {
+        if let Some(view) = self.open_drafts.view.clone() {
+            let key = self.open_drafts_key(cx.entity_id(), cx);
+            view.update(cx, move |view, cx| {
+                view.last_key = Some(key);
+                cx.notify();
+            });
+        }
+    }
+
     pub(super) fn load_open_drafts(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session_directory.clone() else {
             return;
@@ -100,23 +323,23 @@ impl Reader {
             if self.panels.notes
                 && (!self.open_drafts.scratch.is_empty() || !self.open_drafts.vault.is_empty())
             {
-                cx.notify();
+                self.notify_open_drafts(cx);
             }
         }
     }
 
     pub(super) fn schedule_open_drafts_notify(&mut self, cx: &mut Context<Self>) {
-        if !self.panels.notes {
+        if !self.panels.notes || self.open_drafts.notify_task.is_some() {
             return;
         }
         self.open_drafts.notify_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(OPEN_DRAFTS_NOTIFY_DEBOUNCE)
+                .timer(OPEN_DRAFTS_NOTIFY_THROTTLE)
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.open_drafts.notify_task = None;
                 if this.panels.notes {
-                    cx.notify();
+                    this.notify_open_drafts(cx);
                 }
             });
         }));
@@ -226,7 +449,7 @@ impl Reader {
         .then_some(draft)
     }
 
-    fn open_draft_rows(&self, cx: &Context<Self>) -> Vec<Row> {
+    fn open_draft_rows(&self, reader_id: EntityId, cx: &App) -> Vec<Row> {
         let mut rows: Vec<_> = self
             .open_drafts
             .vault
@@ -242,7 +465,7 @@ impl Reader {
         if !self.open_drafts.scratch.is_empty() {
             let others: Vec<_> = reader_open::readers(cx)
                 .into_iter()
-                .filter(|reader| reader.entity_id() != cx.entity_id())
+                .filter(|reader| reader.entity_id() != reader_id)
                 .collect();
             let live: HashMap<_, _> = others
                 .iter()
@@ -376,10 +599,21 @@ impl Reader {
         cx.notify();
     }
 
-    pub(super) fn render_open_drafts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows = self.open_draft_rows(cx);
+    fn render_open_drafts_with_key(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (OpenDraftsKey, Option<AnyElement>) {
+        let visible = self.shows_notes_sidebar();
+        if !visible {
+            let key = self.open_drafts_key_from_rows(false, &[], cx);
+            return (key, None);
+        }
+        let rows = self.open_draft_rows(cx.entity_id(), cx);
+        let key = self.open_drafts_key_from_rows(true, &rows, cx);
+        #[cfg(test)]
+        record_rendered_open_drafts(cx.entity_id(), &rows);
         if rows.is_empty() {
-            return None;
+            return (key, None);
         }
         let reader = cx.entity().downgrade();
         let view_rows = (!self.sidebar.open_drafts_collapsed).then(|| {
@@ -431,17 +665,20 @@ impl Reader {
                 .collect()
         });
         let toggle_reader = reader;
-        Some(okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
-            view_rows,
-            Rc::new(move |cx| {
-                let _ = toggle_reader.update(cx, |this, cx| {
-                    this.sidebar.open_drafts_collapsed = !this.sidebar.open_drafts_collapsed;
-                    this.save_sidebar(cx);
-                    cx.notify();
-                });
-            }),
-            cx,
-        ))
+        (
+            key,
+            Some(okilum_shell_kit::reader_open_drafts_ui::render_open_drafts(
+                view_rows,
+                Rc::new(move |cx| {
+                    let _ = toggle_reader.update(cx, |this, cx| {
+                        this.sidebar.open_drafts_collapsed = !this.sidebar.open_drafts_collapsed;
+                        this.save_sidebar(cx);
+                        cx.notify();
+                    });
+                }),
+                cx,
+            )),
+        )
     }
 }
 

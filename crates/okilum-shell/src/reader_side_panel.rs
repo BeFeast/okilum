@@ -155,7 +155,7 @@ pub(super) fn cache_panels() -> bool {
 
 impl Reader {
     /// The panel's cached view (made with the Reader, see [`SidePanel::pair`]).
-    pub(super) fn side_panel(&self, left: bool) -> AnyElement {
+    pub(super) fn side_panel(&self, left: bool, window: &Window, cx: &App) -> AnyElement {
         let Some(panel) = &self.side_panels[usize::from(!left)] else {
             return div().into_any_element();
         };
@@ -175,6 +175,12 @@ impl Reader {
                 .child(reader_right_panel::file_outline::View::track_viewport(
                     move |cx| weak_panel.upgrade()?.read(cx).file_outline.clone(),
                 ))
+                .into_any_element()
+        } else if self.shows_notes_sidebar() {
+            v_flex()
+                .size_full()
+                .child(self.open_drafts_panel(window, cx))
+                .child(div().flex_1().min_h_0().w_full().child(panel))
                 .into_any_element()
         } else {
             panel

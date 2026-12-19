@@ -353,6 +353,7 @@ impl Reader {
                 this.refocus_lost_field(window, cx)
             }));
         this.side_panels = reader_side_panel::SidePanel::pair(cx);
+        this.init_open_drafts_view(cx);
         // Nothing has focus on a fresh window, and gpui then dispatches keys
         // to the root node only, where the reader's context is not on the
         // stack. Take focus so the bindings are live from the first keystroke.
