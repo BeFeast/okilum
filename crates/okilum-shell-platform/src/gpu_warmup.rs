@@ -71,8 +71,12 @@ pub const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
 const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
 
 /// Longest the first window waits, counted from the helper's start. A cold
-/// warm-up measured 67–127 ms on Iris Xe (helper start included).
-const WAIT_LIMIT: Duration = Duration::from_millis(150);
+/// warm-up measured 67–127 ms on Iris Xe (4c/8t) and 185–225 ms on Skylake
+/// HD 520 (2c/4t). Killing the helper at 150 ms left Mesa's cache cold
+/// and forced single-threaded compilation inside `window_platform_create`
+/// (~295 ms vs ~115 ms warm), turning the warm-up into a net regression (#3563).
+/// Fast GPUs and warm launches still return as soon as the helper reports.
+const WAIT_LIMIT: Duration = Duration::from_millis(350);
 
 /// The helper gives up on its own after this, should the app not reap it.
 const CHILD_DEADLINE: Duration = Duration::from_secs(10);
@@ -679,51 +683,75 @@ fn build(adapter: &wgpu::Adapter) -> Result<Built, String> {
     }));
     let device_ms = started.elapsed().as_secs_f64() * 1000.;
     let layouts = Layouts::new(&device);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("gpui_shaders"),
-        source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
-    });
-    let subpixel_module = dual_source_blending.then(|| {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gpui_subpixel_shaders"),
-            source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
-        })
-    });
-    if failed.load(Ordering::Acquire) {
-        if let Some(error) = device_error
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-        {
-            return Err(error);
-        }
-    }
     let specs = pipeline_specs(dual_source_blending);
+    let (subpixel_specs, regular_specs): (Vec<_>, Vec<_>) =
+        specs.iter().partition(|spec| spec.subpixel);
     let created = std::thread::scope(|scope| {
-        let threads: Vec<_> = specs
-            .iter()
-            .map(|spec| {
-                let (device, layouts, failed) = (&device, &layouts, &failed);
-                let module = match (spec.subpixel, &subpixel_module) {
-                    (true, Some(subpixel)) => subpixel,
-                    _ => &module,
-                };
-                std::thread::Builder::new()
-                    .name("gpu-warmup-pipeline".into())
-                    .spawn_scoped(scope, move || {
+        // Parse/validate the subpixel WGSL shader module and compile its
+        // pipeline(s) concurrently with the regular shader module and its
+        // pipelines, so the two Naga passes overlap on multi-core CPUs (#3563).
+        let subpixel_thread = (dual_source_blending && !subpixel_specs.is_empty()).then(|| {
+            let (device, layouts, failed) = (&device, &layouts, &failed);
+            std::thread::Builder::new()
+                .name("gpu-warmup-subpixel".into())
+                .spawn_scoped(scope, move || {
+                    if failed.load(Ordering::Acquire) {
+                        return 0usize;
+                    }
+                    let subpixel_module =
+                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("gpui_subpixel_shaders"),
+                            source: wgpu::ShaderSource::Wgsl(SUBPIXEL_SHADERS.into()),
+                        });
+                    if failed.load(Ordering::Acquire) {
+                        return 0usize;
+                    }
+                    let mut count = 0usize;
+                    for spec in subpixel_specs {
                         if failed.load(Ordering::Acquire) {
-                            return;
+                            break;
                         }
-                        drop(create_pipeline(device, layouts, module, spec));
+                        drop(create_pipeline(device, layouts, &subpixel_module, spec));
+                        count += 1;
+                    }
+                    count
+                })
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_shaders"),
+            source: wgpu::ShaderSource::Wgsl(SHADERS.into()),
+        });
+        let regular_created = if failed.load(Ordering::Acquire) {
+            0usize
+        } else {
+            std::thread::scope(|inner| {
+                let threads: Vec<_> = regular_specs
+                    .into_iter()
+                    .map(|spec| {
+                        let (device, layouts, module, failed) =
+                            (&device, &layouts, &module, &failed);
+                        std::thread::Builder::new()
+                            .name("gpu-warmup-pipeline".into())
+                            .spawn_scoped(inner, move || {
+                                if failed.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                drop(create_pipeline(device, layouts, module, spec));
+                            })
                     })
+                    .collect();
+                // A thread that could not start or panicked counts as not compiled.
+                threads
+                    .into_iter()
+                    .map(|thread| thread.is_ok_and(|thread| thread.join().is_ok()))
+                    .filter(|compiled| *compiled)
+                    .count()
             })
-            .collect();
-        // A thread that could not start or panicked counts as not compiled.
-        threads
-            .into_iter()
-            .map(|thread| thread.is_ok_and(|thread| thread.join().is_ok()))
-            .filter(|compiled| *compiled)
-            .count()
+        };
+        let subpixel_created = subpixel_thread
+            .and_then(|thread| thread.ok()?.join().ok())
+            .unwrap_or(0);
+        regular_created + subpixel_created
     });
     if let Some(error) = device_error
         .lock()
@@ -1942,6 +1970,25 @@ mod tests {
         let session = SuperviseSession::start();
         let (pending, _state) = pending(&session, "echo '{\"outcome\":\"built\"}'; sleep 30");
         assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
+    }
+
+    /// Regression guard (#3563): slower Intel GPUs (e.g. Skylake HD 520 2c/4t)
+    /// need ~185–194 ms to compile all 9 pipelines on a cold Mesa cache.
+    /// `WAIT_LIMIT` must let such a helper finish rather than killing it early
+    /// and forcing single-threaded compilation in `window_platform_create`.
+    #[test]
+    fn wait_limit_covers_slow_intel_cold_warmup() {
+        assert!(
+            WAIT_LIMIT >= Duration::from_millis(300),
+            "WAIT_LIMIT ({WAIT_LIMIT:?}) is too short for cold Intel HD 520 warmup"
+        );
+        let session = SuperviseSession::start();
+        let (pending, _state) = pending(&session, "sleep 0.2; echo '{\"outcome\":\"built\"}'");
+        assert_eq!(
+            finish(pending, WAIT_LIMIT),
+            "ready",
+            "a 200 ms helper must complete within WAIT_LIMIT ({WAIT_LIMIT:?})"
+        );
     }
 
     /// When CPU-only startup overlaps the warmup past `limit`, a helper that
