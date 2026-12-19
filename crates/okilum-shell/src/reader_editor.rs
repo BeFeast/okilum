@@ -5938,6 +5938,14 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The painted row of the caret at the end of `source`, in window
+    /// coordinates.
+    fn last_rendered_line(content: &TextViewState, source: &str) -> Bounds<Pixels> {
+        content
+            .bounds_for_source_offset(source.len(), gpui_component::text::CaretAffinity::Upstream)
+            .expect("the last line was painted")
+    }
+
     #[gpui::test]
     fn document_end_space_resizes_in_reader_and_editor(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -5969,6 +5977,13 @@ mod tests {
             Root::new(view, window, cx)
         });
         let reader = reader.unwrap();
+        // Record painted text positions so the test can find the last line;
+        // this changes no layout (only images get a wrapper, and there are none).
+        reader.update_in(visual, |v, _, cx| {
+            v.pane
+                .content
+                .update(cx, |content, cx| content.set_hit_testable(true, cx));
+        });
         visual.run_until_parked();
         // Establish the no-notification baseline independently of fixture startup notices.
         visual.update(|window, cx| {
@@ -5991,13 +6006,22 @@ mod tests {
             visual.run_until_parked();
             visual.update(|w, cx| w.draw(cx).clear(cx));
             reader.read_with(visual, |v, cx| {
-                let list = v.pane.content.read(cx).list_state();
+                let content = v.pane.content.read(cx);
+                let list = content.list_state();
                 assert!(
                     list.logical_scroll_top().item_ix > 0,
                     "document actually scrolled"
                 );
+                // Since Kit patch 0214 (#4034) the end space is part of the
+                // final list item, so measure the painted last line itself.
                 let last = list.bounds_for_item(list.item_count() - 1).unwrap();
-                let gap = list.viewport_bounds().bottom() - last.bottom();
+                let viewport = list.viewport_bounds();
+                let line = last_rendered_line(content, &source);
+                let gap = viewport.bottom() - line.bottom();
+                assert!(
+                    (last.bottom() - viewport.bottom()).abs() < px(2.),
+                    "scrolled to the end, the final item reaches the viewport bottom"
+                );
                 assert!(
                     (gap - reader_bottom_space(px(height))).abs() < px(2.),
                     "Reader gap {gap:?}"
@@ -6026,14 +6050,14 @@ mod tests {
         visual.run_until_parked();
         let toast = visual.debug_bounds("end-space-toast").unwrap();
         reader.read_with(visual, |v, cx| {
-            let list = v.pane.content.read(cx).list_state();
-            let last = list.bounds_for_item(list.item_count() - 1).unwrap();
+            let content = v.pane.content.read(cx);
+            let line = last_rendered_line(content, &source);
             assert!(
-                last.bottom() < toast.top(),
+                line.bottom() < toast.top(),
                 "last Reader line scrolls above the overlay"
             );
             assert!(
-                last.top() >= list.viewport_bounds().top(),
+                line.top() >= content.list_state().viewport_bounds().top(),
                 "last line remains in view"
             );
         });
