@@ -9,7 +9,7 @@ use crate::projection::{
     line_hang, line_indent, line_scale, ActiveSource, BlockPressSlot, BlockRenderer, ConcealBias,
     MarkerClick, MarkerKind, ProjectedByte, ProjectionBlock, ProjectionDecorations,
     ProjectionProvider, SourceByte, SourceClick, SourceProjection, SourceSnapshot, SourceStamp,
-    WrapAffinity,
+    SourceText, WrapAffinity,
 };
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
@@ -1582,6 +1582,21 @@ struct CaretRow {
     key: (SourceStamp, usize),
 }
 
+/// Whether `next` keeps every byte of `previous` before `at`: the edit
+/// between them starts at or after `at`, or, without a recorded edit (a
+/// reset), the two prefixes are equal.
+fn unchanged_before(previous: &SourceText, next: &SourceText, at: usize) -> bool {
+    if let Some(edit) = next.edit_since(previous.id()) {
+        return edit.old.start >= at;
+    }
+    let (old, new) = (previous.rope(), next.rope());
+    at <= old.len()
+        && at <= new.len()
+        && old.is_char_boundary(at)
+        && new.is_char_boundary(at)
+        && old.slice(..at) == new.slice(..at)
+}
+
 /// The rendered block drawing source byte `at`, if any.
 fn block_at(blocks: &[(Range<usize>, Bounds<Pixels>)], at: usize) -> Option<Bounds<Pixels>> {
     blocks
@@ -2287,6 +2302,8 @@ impl Render for LivePreviewHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let input = self.input.read(cx);
         let stamp = input.source_stamp();
+        // The revision the last frames drew, for an anchor taken on it.
+        let previous = self.snapshot.clone();
         let snapshot = match &self.snapshot {
             Some(snapshot) if snapshot.stamp == stamp => snapshot.clone(),
             _ => {
@@ -2408,11 +2425,17 @@ impl Render for LivePreviewHost {
         let caret_layout = Rc::new(Cell::new(None));
         let mut caret_row = None;
         // The last frame's first visible row, held by a frame of the same
-        // source revision; typewriter places the view itself.
-        let anchor = self
-            .view_anchor
-            .get()
-            .filter(|anchor| !typewriter && anchor.stamp == stamp);
+        // source revision, or of a new revision that changed nothing before
+        // it (#4016: a clean reload's first frame is drawn before the new
+        // revision is classified); typewriter places the view itself.
+        let anchor = self.view_anchor.get().filter(|anchor| {
+            !typewriter
+                && (anchor.stamp == stamp
+                    || previous.as_ref().is_some_and(|previous| {
+                        previous.stamp == anchor.stamp
+                            && unchanged_before(&previous.text, &snapshot.text, anchor.source)
+                    }))
+        });
         let anchor_leaf = anchor.and_then(|anchor| self.leaf_of(anchor.source));
         let anchor_layout = Rc::new(Cell::new(None));
         let mut anchor_row = None;
