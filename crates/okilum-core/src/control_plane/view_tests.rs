@@ -523,3 +523,174 @@ fn grove3582_overseer_duplicates_share_a_key() {
         duplicate_key(&item("Сверить списание", "health"))
     );
 }
+
+#[test]
+fn pult3582_project_topics_and_entries_fold_old_history_into_earlier() {
+    let line = |id: &str, at: &str, topic: &str, kind: &str, status: &str, blocking: bool| {
+        serde_json::json!({
+            "schema": ITEMS_SCHEMA, "id": id, "rev": 1, "at": at, "project": "okilum",
+            "topic": {"id": topic, "title": topic},
+            "kind": kind, "status": status, "blocking": blocking,
+            "title": format!("item {id}"),
+        })
+        .to_string()
+    };
+    let log = [
+        // A closed topic from last week: only «Earlier».
+        line(
+            "01M90DWJ0000000000000000A1",
+            "2026-12-06T10:00:00Z",
+            "okilum/old",
+            "result",
+            "resolved",
+            false,
+        ),
+        // The manager topic: old history, an old open blocker, today's work.
+        line(
+            "01M90DWJ0000000000000000B1",
+            "2026-12-09T10:00:00Z",
+            "okilum/manager",
+            "question",
+            "answered",
+            true,
+        ),
+        line(
+            "01M90DWJ0000000000000000B2",
+            "2026-12-10T10:00:00Z",
+            "okilum/manager",
+            "decision",
+            "open",
+            true,
+        ),
+        line(
+            "01M90DWJ0000000000000000B3",
+            "2026-12-11T10:00:00Z",
+            "okilum/manager",
+            "question",
+            "superseded",
+            false,
+        ),
+        line(
+            "01M90DWJ0000000000000000B4",
+            "2026-12-18T08:00:00Z",
+            "okilum/manager",
+            "result",
+            "resolved",
+            false,
+        ),
+        line(
+            "01M90DWJ0000000000000000B5",
+            "2026-12-18T09:00:00Z",
+            "okilum/manager",
+            "incident",
+            "open",
+            false,
+        ),
+        line(
+            "01M90DWJ0000000000000000B6",
+            "2026-12-18T07:00:00Z",
+            "okilum/manager",
+            "question",
+            "superseded",
+            false,
+        ),
+        // An old topic with one open incident stays current.
+        line(
+            "01M90DWJ0000000000000000C1",
+            "2026-12-12T10:00:00Z",
+            "okilum/incident",
+            "incident",
+            "open",
+            false,
+        ),
+    ]
+    .join("\n");
+    let fold = fold_logs([("state/dev/okilum/ops/items/2026-12.jsonl", log.as_bytes())]);
+    let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+    let utc = chrono::Utc;
+
+    let topics = split_topics(&fold, today, &utc);
+    let names = |list: &[&TopicFold]| list.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&topics.current),
+        ["okilum/manager", "okilum/incident"]
+    );
+    assert_eq!(names(&topics.earlier), ["okilum/old"]);
+
+    let split = split_entries(topic_entries(&fold, "okilum/manager"), today, &utc);
+    // Open blocker first even though it is old, then today's open incident,
+    // then today's result; today's superseded question is not current.
+    assert_eq!(
+        ids(&split.current),
+        [
+            "01M90DWJ0000000000000000B2",
+            "01M90DWJ0000000000000000B5",
+            "01M90DWJ0000000000000000B4",
+        ]
+    );
+    assert_eq!(
+        ids(&split.earlier),
+        [
+            "01M90DWJ0000000000000000B1",
+            "01M90DWJ0000000000000000B3",
+            "01M90DWJ0000000000000000B6",
+        ]
+    );
+
+    // A settled topic shows its whole history when opened.
+    let settled = split_entries(topic_entries(&fold, "okilum/old"), today, &utc);
+    assert_eq!(ids(&settled.current), ["01M90DWJ0000000000000000A1"]);
+    assert!(settled.earlier.is_empty());
+
+    // A chain of corrections: the live end comes first under the head.
+    let chain = [
+        line(
+            "01M90DWJ0000000000000000D1",
+            "2026-12-18T01:00:00Z",
+            "okilum/chain",
+            "question",
+            "superseded",
+            false,
+        ),
+        line(
+            "01M90DWJ0000000000000000D2",
+            "2026-12-18T02:00:00Z",
+            "okilum/chain",
+            "incident",
+            "superseded",
+            false,
+        ),
+        line(
+            "01M90DWJ0000000000000000D3",
+            "2026-12-18T03:00:00Z",
+            "okilum/chain",
+            "incident",
+            "open",
+            false,
+        ),
+    ];
+    let chain: Vec<String> = chain
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if index > 0 {
+                value["supersedes"] = format!("01M90DWJ0000000000000000D{index}").into();
+            }
+            value.to_string()
+        })
+        .collect();
+    let chain = chain.join("\n");
+    let fold = fold_logs([("state/dev/okilum/ops/items/2026-12.jsonl", chain.as_bytes())]);
+    let split = split_entries(topic_entries(&fold, "okilum/chain"), today, &utc);
+    assert_eq!(ids(&split.current), ["01M90DWJ0000000000000000D1"]);
+    let corrections: Vec<_> = split.current[0]
+        .corrections
+        .iter()
+        .map(|correction| correction.item.item.id.as_str())
+        .collect();
+    assert_eq!(
+        corrections,
+        ["01M90DWJ0000000000000000D3", "01M90DWJ0000000000000000D2"]
+    );
+}

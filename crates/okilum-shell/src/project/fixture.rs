@@ -10,7 +10,6 @@ use gpui_component::Root;
 use okilum_shell_kit::projects_picker::ProjectsPicker;
 use okilum_shell_project::project::ProjectView;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Installs the app's test globals, as the Project unit tests did.
 pub fn test_init(cx: &mut App) {
@@ -401,6 +400,7 @@ impl ProjectReader {
     }
 
     /// Synthetic Manager on the right panel for performance regressions (#4000).
+    #[cfg(target_os = "linux")]
     pub fn mount_reference_performance(
         &self,
         fixture_dir: PathBuf,
@@ -412,7 +412,7 @@ impl ProjectReader {
             let project = cx.new(|cx| {
                 native_fixture::view(
                     fixture_dir,
-                    Arc::new(native_fixture::Fake::default()),
+                    std::sync::Arc::new(native_fixture::Fake::default()),
                     window,
                     cx,
                 )
@@ -430,6 +430,7 @@ impl ProjectReader {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub fn header_render_calls(&self, visual: &VisualTestContext) -> usize {
         self.entity.read_with(visual, |reader, _| {
             reader
@@ -438,6 +439,7 @@ impl ProjectReader {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub fn set_header_render_calls(&self, visual: &VisualTestContext, count: usize) {
         self.entity.read_with(visual, |reader, _| {
             reader

@@ -298,6 +298,38 @@ Choices made here (the simplest that fits the PRD):
   project. A link that arrives before the T3 project list waits for it. Another
   `v`, no topic or two topics are refused with a message.
 
+### Earlier on a project Пульт (#3582)
+
+Oleg, 18.12 evening: about two thirds of the Okilum Пульт were old
+messages, so current items sat below them. On the live data, «Waiting for
+you» carried seven `ops/oleg-questions.md` lines that the manager had already
+marked `**ANSWERED …**` or `**CLOSED …**` in place (long paragraphs), «Topics»
+listed all 53 topics (50 of them settled), and the 89-item manager topic
+opened on its 13.12 history. The simplest rule that fits decision 4 (only
+what blocks reaches the first screen):
+
+- **Current**: an open item that no correction replaced, of any age, and
+  anything written today (local date). Everything else is **Earlier**.
+- «Waiting for you»: a `## Open` line with a bold `ANSWERED`, `CLOSED`,
+  `RESOLVED` or `WITHDRAWN` marker (or the Russian equivalents) is not a
+  question any more; such lines sit behind one «Earlier · N answered
+  questions ▸» line, muted, without Reply. Plain words («the 14 closed
+  issues») do not count. The file itself is not changed.
+- «Topics»: topics with a current item or activity today, last activity
+  first; the rest behind «Earlier · N topics ▸».
+- Topic column: open blocking items, then the other open items, then today's
+  settled items, each newest first, a correction staying under the item it
+  corrects; older history behind «Earlier · N items ▸», oldest first as
+  before. The overseer chains a topic's day through `supersedes` (18.12: one
+  chain of 26 items under a struck-through head of 00:53), so in the current
+  part the corrections run newest first and the live item sits right under
+  the head. Only corrections in the same topic make an entry current; a live
+  correction filed elsewhere is current in its own topic. A topic with
+  nothing current (opened from a link) shows its whole history in order.
+- Each Earlier line expands in place and stays expanded for the session.
+  Nothing is resolved, dropped or written; the overseer's files and format
+  are unchanged. The Grove first screen keeps its 48-hour rule (#4022).
+
 ### Inline answers (S3-min, #3579)
 
 Open questions and decisions with a T3 reply route show recommended options

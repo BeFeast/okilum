@@ -188,6 +188,18 @@ pub(super) fn question_row<H: Host>(
     )
 }
 
+/// A line of `## Open` already settled in place, listed under «Earlier»:
+/// muted, no Reply.
+pub(super) fn answered_question_row<H: Host>(title: &str, cx: &mut Context<H>) -> impl IntoElement {
+    let (text, meta) = question_parts(title);
+    item_row(
+        Some(pill("answered", Tone::Neutral, cx)),
+        text,
+        Some(meta.join(" · ")),
+        cx,
+    )
+}
+
 fn draft_question<H: Host>(host: &mut H, question: &str, window: &mut Window, cx: &mut Context<H>) {
     let directory = &host.navigation().t3;
     if directory.active_entry().is_none()
