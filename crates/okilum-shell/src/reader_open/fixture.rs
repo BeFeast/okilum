@@ -26,7 +26,8 @@ pub const VAULT_URL_PREFIX: &str = open::VAULT_URL_PREFIX;
 pub const SINGLE_FILE_URL_PREFIX: &str = open::SINGLE_FILE_URL_PREFIX;
 
 /// The launch options the tests set or read; every other `Opts` field keeps
-/// its default.
+/// its default. The loading hooks (holds, build/read hooks, in-place search
+/// publication) are the ones the in-app loading tests set under `cfg(test)`.
 #[derive(Default, Clone)]
 pub struct Opts {
     pub vault: Option<PathBuf>,
@@ -46,36 +47,84 @@ pub struct Opts {
     pub copy_source: bool,
     pub managed_workspace: bool,
     pub brain_endpoint: Option<std::net::SocketAddr>,
+    pub exact_restore: bool,
+    pub force_source_read: bool,
+    pub diagnostics: Option<okilum_shell_platform::diagnostic_trace::Trace>,
+    pub cache_lease: Option<Arc<okilum_shell_platform::reader_cache::Lease>>,
+    pub panel_settings_override: Option<PathBuf>,
+    pub preparation_hold: Option<async_channel::Receiver<()>>,
+    pub validation_hold: Option<async_channel::Receiver<()>>,
+    pub panel_preferences_hold: Option<async_channel::Receiver<()>>,
+    pub rest_snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub index_build_hook: Option<IndexBuildHook>,
+    pub first_document_read: Option<FirstDocumentRead>,
+    pub search_publish_in_place: bool,
+    /// The app's own options this mirror was read from, if any: converting
+    /// back keeps every field the mirror does not carry (an exact retry).
+    pub launch: Option<Launch>,
+}
+
+/// Called at each search index build checkpoint with the staging directory.
+pub type IndexBuildHook = Arc<dyn Fn(&Path) + Send + Sync>;
+/// Replaces the first document's read in candidate publication.
+pub type FirstDocumentRead = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
+/// A Reader's complete launch options, opaque to the harness.
+#[derive(Clone)]
+pub struct Launch(Box<crate::Opts>);
+
+impl Opts {
+    /// `base` with every field of this mirror applied; the fields the mirror
+    /// does not carry keep `base`'s values (an exact retry of a Reader's own
+    /// launch options).
+    pub(crate) fn over(self, base: crate::Opts) -> crate::Opts {
+        crate::Opts {
+            vault: self.vault,
+            note: self.note,
+            open_path: self.open_path,
+            single_file: self.single_file,
+            read_only: self.read_only,
+            defer_loading: self.defer_loading,
+            session_directory: self.session_directory,
+            index_dir: self.index_dir,
+            cache_base_override: self.cache_base_override,
+            extra_logs: self.extra_logs,
+            no_history: self.no_history,
+            link: self.link,
+            query: self.query,
+            jump: self.jump,
+            copy_source: self.copy_source,
+            managed_workspace: self.managed_workspace,
+            brain_endpoint: self.brain_endpoint,
+            exact_restore: self.exact_restore,
+            force_source_read: self.force_source_read,
+            diagnostics: self.diagnostics,
+            cache_lease: self.cache_lease,
+            panel_settings_override: self.panel_settings_override,
+            preparation_hold: self.preparation_hold,
+            validation_hold: self.validation_hold,
+            panel_preferences_hold: self.panel_preferences_hold,
+            rest_snapshot_hook: self.rest_snapshot_hook,
+            index_build_hook: self.index_build_hook,
+            first_document_read: self.first_document_read,
+            search_publish_in_place: self.search_publish_in_place,
+            ..base
+        }
+    }
 }
 
 impl From<Opts> for crate::Opts {
-    fn from(opts: Opts) -> Self {
-        crate::Opts {
-            vault: opts.vault,
-            note: opts.note,
-            open_path: opts.open_path,
-            single_file: opts.single_file,
-            read_only: opts.read_only,
-            defer_loading: opts.defer_loading,
-            session_directory: opts.session_directory,
-            index_dir: opts.index_dir,
-            cache_base_override: opts.cache_base_override,
-            extra_logs: opts.extra_logs,
-            no_history: opts.no_history,
-            link: opts.link,
-            query: opts.query,
-            jump: opts.jump,
-            copy_source: opts.copy_source,
-            managed_workspace: opts.managed_workspace,
-            brain_endpoint: opts.brain_endpoint,
-            ..Default::default()
-        }
+    fn from(mut opts: Opts) -> Self {
+        let base = opts.launch.take().map(|launch| *launch.0);
+        opts.over(base.unwrap_or_default())
     }
 }
 
 impl From<crate::Opts> for Opts {
     fn from(opts: crate::Opts) -> Self {
+        let launch = Some(Launch(Box::new(opts.clone())));
         Opts {
+            launch,
             vault: opts.vault,
             note: opts.note,
             open_path: opts.open_path,
@@ -93,6 +142,18 @@ impl From<crate::Opts> for Opts {
             copy_source: opts.copy_source,
             managed_workspace: opts.managed_workspace,
             brain_endpoint: opts.brain_endpoint,
+            exact_restore: opts.exact_restore,
+            force_source_read: opts.force_source_read,
+            diagnostics: opts.diagnostics,
+            cache_lease: opts.cache_lease,
+            panel_settings_override: opts.panel_settings_override,
+            preparation_hold: opts.preparation_hold,
+            validation_hold: opts.validation_hold,
+            panel_preferences_hold: opts.panel_preferences_hold,
+            rest_snapshot_hook: opts.rest_snapshot_hook,
+            index_build_hook: opts.index_build_hook,
+            first_document_read: opts.first_document_read,
+            search_publish_in_place: opts.search_publish_in_place,
         }
     }
 }
