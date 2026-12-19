@@ -16,6 +16,8 @@ pub(crate) mod format;
 mod ime_guard;
 mod latency;
 mod link_complete;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use link_complete::fixture as link_complete_fixture;
 mod lists;
 mod live_preview;
 pub(crate) mod math_preview;
@@ -197,16 +199,6 @@ struct SourceStatus {
     key: SourceStatusKey,
     store_dirty: bool,
     dirty: bool,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SOURCE_STATUS_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn take_source_status_bytes() -> usize {
-    SOURCE_STATUS_BYTES.with(|bytes| bytes.replace(0))
 }
 
 #[derive(Default)]
