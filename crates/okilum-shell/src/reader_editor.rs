@@ -9320,6 +9320,16 @@ mod mode_navigation_tests {
             "rendered Open drafts row must reflect updated title and dirty marker"
         );
 
+        // Unrelated Reader notifies must not invalidate or re-render OpenDraftsView.
+        let before_unrelated = drafts_notifies.get();
+        reader.update(visual, |_, cx| cx.notify());
+        visual.run_until_parked();
+        assert_eq!(
+            drafts_notifies.get(),
+            before_unrelated,
+            "unrelated Reader notify must not notify OpenDraftsView"
+        );
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 
