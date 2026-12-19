@@ -22,7 +22,7 @@ impl Editing {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn visible_row_range(&self, cx: &App) -> Option<Range<usize>> {
         if self.live_host_painted() {
             self.live_host.read(cx).visible_row_range(cx)
@@ -56,7 +56,7 @@ impl Editing {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     pub(crate) fn cursor_layout(&self, cx: &App) -> Option<(Bounds<Pixels>, Pixels)> {
         if self.live_host_painted() {
             self.live_host.read(cx).cursor_layout(cx)
@@ -75,7 +75,7 @@ impl Editing {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn set_scroll_offset(&self, offset: Point<Pixels>, cx: &mut App) {
         if self.live_host_painted() {
             self.live_host
@@ -141,13 +141,6 @@ pub(crate) mod test_support {
         with_editing(reader, visual, |editing, cx| editing.cursor_layout(cx))
     }
 
-    pub(crate) fn visible_row_range(
-        reader: &Entity<Reader>,
-        visual: &VisualTestContext,
-    ) -> Option<Range<usize>> {
-        with_editing(reader, visual, |editing, cx| editing.visible_row_range(cx))
-    }
-
     pub(crate) fn scroll_line_to_top(
         reader: &Entity<Reader>,
         visual: &mut VisualTestContext,
@@ -156,17 +149,6 @@ pub(crate) mod test_support {
         reader.update(visual, |reader, cx| {
             let editing = reader.pane.editing.as_ref().expect("editing");
             editing.scroll_line_to_top(line, cx);
-        });
-    }
-
-    pub(crate) fn set_scroll_offset(
-        reader: &Entity<Reader>,
-        visual: &mut VisualTestContext,
-        offset: Point<Pixels>,
-    ) {
-        reader.update(visual, |reader, cx| {
-            let editing = reader.pane.editing.as_ref().expect("editing");
-            editing.set_scroll_offset(offset, cx);
         });
     }
 }

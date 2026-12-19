@@ -214,11 +214,15 @@ impl Reader {
 
 /// Source bytes copied by explicit block commands, including native value().
 /// Typing probes count projection snapshots separately from durable recovery.
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 pub(super) fn take_source_work_bytes() -> usize {
+    #[cfg(test)]
+    let status = super::take_source_status_bytes();
+    #[cfg(not(test))]
+    let status = 0;
     okilum_shell_editor::projection::take_flattened_bytes()
         + okilum_shell_editor::projection::take_materialized_value_bytes()
-        + super::take_source_status_bytes()
+        + status
 }
 
 #[cfg(test)]

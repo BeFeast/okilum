@@ -319,6 +319,11 @@ path = "tests/reader_editor_gutter.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_live_preview"
+path = "tests/reader_editor_live_preview.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_editor_code_operations_registry"
 path = "tests/reader_editor_code_operations_registry.rs"
 required-features = ["reader-test-support"]
