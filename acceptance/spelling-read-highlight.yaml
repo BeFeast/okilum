@@ -81,6 +81,29 @@ steps:
       - {word: speling, expression: &amber 'r-b>0.12 && g-b>0.05 && abs((r-b)/(g-b)-1.53)<0.15 ? 1 : 0', min: 50}
       - {word: mistake, expression: *amber, max: 25}
       - {word: has, expression: *amber, max: 25}
+  # Another program rewrites the note on disk: the new revision is checked
+  # once more, and the marks follow the new text ("biuld" is new, "speling"
+  # moved right) instead of staying at the old offsets.
+  - id: disk-change
+    vault_replace:
+      path: scenario.md
+      before: This note has a **speling** mistake.
+      after: A biuld note has a **speling** mistake.
+    wait: 2.5
+    text: [biuld note has, speling mistake]
+    languagetool_requests:
+      count: 2
+      last: {language: auto}
+    word_pixels:
+      - {word: biuld, expression: *amber, min: 50}
+      - {word: speling, expression: *amber, min: 50}
+      - {word: note, expression: *amber, max: 25}
+      - {word: mistake, expression: *amber, max: 25}
+  # The same revision is not sent again.
+  - id: same-revision-cached
+    wait: 2.0
+    languagetool_requests:
+      count: 2
   - id: read-highlight-off
     keys: [comma]
     mods: [ctrl]
@@ -97,7 +120,7 @@ steps:
   - id: underline-gone
     wait: 1.5
     languagetool_requests:
-      count: 1
+      count: 2
     word_pixels:
       - {word: speling, expression: *amber, max: 25}
       - {word: mistake, expression: *amber, max: 25}
