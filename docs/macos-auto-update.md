@@ -84,6 +84,42 @@ normal installed profile for production beta update acceptance. Native updater
 fixtures use their own bundle identities and local feeds. Isolated Reader tests
 must not acquire the production installation or change its update preferences.
 
+## Crash symbolication (`.dSYM`)
+
+macOS release builds (`scripts/build-macos-ci.sh`, issue #3332) override Cargo's
+release profile via `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`,
+`CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`, and
+`CARGO_PROFILE_RELEASE_STRIP=symbols`. `rustc` runs `dsymutil` before stripping
+symbols, so the shipped `Okilum.app/Contents/MacOS/okilum` binary is stripped
+before code signing and notarization while keeping its Mach-O `LC_UUID` matching
+the standalone `okilum.dSYM` bundle. Linux and Windows `[profile.release]`
+settings are unchanged.
+
+`.dSYM` bundles are never placed inside `Okilum.app`. Instead, `build-macos-ci.sh`
+packs `okilum.dSYM` (and helper `.dSYM` bundles when present) into
+`okilum-macos-arm64-<source>-dsym.zip`, and `forgejo-macos-shipping.yml` uploads
+it as a separate GitHub Actions artifact `macos-dsym-<source>-<build>` (30-day
+retention), with its SHA-256 recorded under `dsym` in `provenance.json`.
+
+To symbolicate a macOS crash report (`.ips` / `.crash`):
+
+1. Identify the crashed build's `OkilumSourceCommit` (or `CFBundleVersion`) and
+   binary UUID from the crash report's `usedImages` section (or from the binary
+   with `dwarfdump --uuid /Applications/Okilum.app/Contents/MacOS/okilum`).
+2. Download and unzip the matching `macos-dsym-<source>-<build>` artifact from
+   the `forgejo-macos-shipping` workflow run.
+3. Confirm the UUID matches:
+   ```bash
+   dwarfdump --uuid okilum.dSYM
+   ```
+4. Resolve crash frame addresses (using the image load address `-l` and the
+   frame PC addresses from the crash report):
+   ```bash
+   atos -arch arm64 -o okilum.dSYM/Contents/Resources/DWARF/okilum -l <load_addr> <pc_addr> ...
+   ```
+   Or load the symbols in `lldb` (`target create --no-dependents okilum.dSYM/Contents/Resources/DWARF/okilum`
+   and `image lookup --address <file_addr>`).
+
 ## Rolling back
 
 Sparkle does not downgrade. Each build stays a separate release: download the ZIP

@@ -36,7 +36,10 @@
 //! `gpu_warmup/*.wgsl` are byte-identical copies of `gpui_renderer_wgpu` 0.3.0's
 //! shaders (Apache-2.0, Zed Industries). The cache key covers the compiled
 //! SPIR-V, so a copy that drifts on a GPUI upgrade only loses the gain;
-//! `shaders_match_gpui` fails when it does.
+//! `shaders_match_gpui` fails when it does. It also reads the renderer's
+//! uniform structs, bind group layouts and `create_pipeline` calls and fails
+//! when the pipeline state below no longer matches them. The marker hashes
+//! that state ([`pipeline_fingerprint`]), so editing it re-warms by itself.
 
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
@@ -78,9 +81,6 @@ const CHILD_DEADLINE: Duration = Duration::from_secs(10);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// The depth attachment format GPUI 0.3.0 attaches to every render pipeline.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Bump when pipeline state (outside the WGSL text) changes so stale markers
-/// cannot skip re-warming the driver cache.
-const PIPELINE_SPEC_VERSION: &[u8] = b"gpui-0.3.0-depth32f-v1";
 
 const INTEL: u32 = 0x8086;
 const ANV: &str = "Intel open-source Mesa driver";
@@ -479,10 +479,12 @@ fn skipped(reason: &str) -> serde_json::Value {
 }
 
 /// Everything that decides whether Mesa's cache already holds the result.
-fn marker_name(drivers: &str, mesa_cache: Option<&std::ffi::OsStr>) -> String {
+/// `pipelines` is [`pipeline_fingerprint`]: any change to the pipeline state
+/// the helper compiles gives a new marker, with no version to bump by hand.
+fn marker_name(pipelines: &str, drivers: &str, mesa_cache: Option<&std::ffi::OsStr>) -> String {
     let mut hash = Sha256::new();
     for part in [
-        PIPELINE_SPEC_VERSION,
+        pipelines.as_bytes(),
         SHADERS.as_bytes(),
         SUBPIXEL_SHADERS.as_bytes(),
         drivers.as_bytes(),
@@ -565,6 +567,7 @@ fn locate_library(manifest: &std::path::Path, library: &str) -> Option<std::path
 fn marker_path() -> Option<std::path::PathBuf> {
     marker_dir().map(|dir| {
         dir.join(marker_name(
+            &pipeline_fingerprint(&pipeline_specs(true)),
             &vulkan_drivers(),
             std::env::var_os("MESA_SHADER_CACHE_DIR").as_deref(),
         ))
@@ -747,84 +750,146 @@ struct Layouts {
     surfaces: wgpu::BindGroupLayout,
 }
 
-/// Sizes of `gpui_renderer_wgpu` 0.3.0's `GlobalParams`, `GammaParams` and `SurfaceParams`.
+/// Sizes of `gpui_renderer_wgpu` 0.3.0's `GlobalParams`, `GammaParams` and
+/// `SurfaceParams`; `shaders_match_gpui` derives them from the renderer source.
 const GLOBAL_PARAMS_SIZE: u64 = 32;
 const GAMMA_PARAMS_SIZE: u64 = 32;
 const SURFACE_PARAMS_SIZE: u64 = 32;
+/// The read-only storage bindings of `path_tiles_layout` on the storage-buffer
+/// path (curves, paints and tiles).
+const PATH_TILES_BINDINGS: [u32; 3] = [0, 1, 2];
+
+/// The primitive state every GPUI 0.3.0 pipeline uses.
+const PRIMITIVE: wgpu::PrimitiveState = wgpu::PrimitiveState {
+    topology: wgpu::PrimitiveTopology::TriangleStrip,
+    strip_index_format: None,
+    front_face: wgpu::FrontFace::Ccw,
+    cull_mode: None,
+    polygon_mode: wgpu::PolygonMode::Fill,
+    unclipped_depth: false,
+    conservative: false,
+};
+
+/// The entries of `globals_layout`, `instances_layout`, `path_tiles_layout`,
+/// `texture_layout` and `surfaces_layout`, in that order.
+type LayoutTable = [(&'static str, Vec<wgpu::BindGroupLayoutEntry>); 5];
+
+fn layout_entries() -> LayoutTable {
+    use wgpu::ShaderStages as Stages;
+    let uniform = |binding, visibility, size| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: std::num::NonZeroU64::new(size),
+        },
+        count: None,
+    };
+    let storage = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: Stages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let texture = |binding, visibility| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let sampler = |binding, visibility| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    };
+    [
+        (
+            "globals_layout",
+            vec![
+                uniform(0, Stages::VERTEX_FRAGMENT, GLOBAL_PARAMS_SIZE),
+                uniform(1, Stages::FRAGMENT, GAMMA_PARAMS_SIZE),
+            ],
+        ),
+        ("instances_layout", vec![storage(0)]),
+        (
+            "path_tiles_layout",
+            PATH_TILES_BINDINGS.iter().map(|&b| storage(b)).collect(),
+        ),
+        (
+            "texture_layout",
+            vec![
+                texture(0, Stages::VERTEX_FRAGMENT),
+                sampler(1, Stages::VERTEX_FRAGMENT),
+            ],
+        ),
+        (
+            "surfaces_layout",
+            vec![
+                uniform(0, Stages::VERTEX_FRAGMENT, SURFACE_PARAMS_SIZE),
+                texture(1, Stages::FRAGMENT),
+                texture(2, Stages::FRAGMENT),
+                sampler(3, Stages::FRAGMENT),
+            ],
+        ),
+    ]
+}
 
 impl Layouts {
     fn new(device: &wgpu::Device) -> Self {
-        use wgpu::ShaderStages as Stages;
-        let uniform = |binding, visibility, size| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: std::num::NonZeroU64::new(size),
-            },
-            count: None,
-        };
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: Stages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let texture = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let sampler = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries,
-            })
-        };
+        let [globals, instances, path_tiles, texture, surfaces] =
+            layout_entries().map(|(label, entries)| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(label),
+                    entries: &entries,
+                })
+            });
         Self {
-            globals: layout(
-                "globals_layout",
-                &[
-                    uniform(0, Stages::VERTEX_FRAGMENT, GLOBAL_PARAMS_SIZE),
-                    uniform(1, Stages::FRAGMENT, GAMMA_PARAMS_SIZE),
-                ],
-            ),
-            instances: layout("instances_layout", &[storage(0)]),
-            path_tiles: layout("path_tiles_layout", &[storage(0), storage(1), storage(2)]),
-            texture: layout(
-                "texture_layout",
-                &[
-                    texture(0, Stages::VERTEX_FRAGMENT),
-                    sampler(1, Stages::VERTEX_FRAGMENT),
-                ],
-            ),
-            surfaces: layout(
-                "surfaces_layout",
-                &[
-                    uniform(0, Stages::VERTEX_FRAGMENT, SURFACE_PARAMS_SIZE),
-                    texture(1, Stages::FRAGMENT),
-                    texture(2, Stages::FRAGMENT),
-                    sampler(3, Stages::FRAGMENT),
-                ],
-            ),
+            globals,
+            instances,
+            path_tiles,
+            texture,
+            surfaces,
         }
     }
+}
+
+fn depth_stencil(spec: &Spec) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: DEPTH_FORMAT,
+        depth_write_enabled: Some(spec.depth_write_enabled),
+        depth_compare: Some(wgpu::CompareFunction::Greater),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+/// Every piece of pipeline state the helper compiles besides the WGSL text:
+/// the color format, the bind group layouts and each pipeline's spec,
+/// primitive, depth-stencil and multisample state. Hashed into the marker.
+fn pipeline_fingerprint(specs: &[Spec]) -> String {
+    let pipelines: Vec<_> = specs
+        .iter()
+        .map(|spec| (spec, PRIMITIVE, depth_stencil(spec)))
+        .collect();
+    format!(
+        "{:?}",
+        (
+            FORMAT,
+            layout_entries(),
+            wgpu::MultisampleState::default(),
+            pipelines,
+        )
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,22 +1013,8 @@ fn create_pipeline(
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(spec.depth_write_enabled),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        primitive: PRIMITIVE,
+        depth_stencil: Some(depth_stencil(spec)),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -1073,112 +1124,542 @@ mod tests {
             );
         }
         let renderer = std::fs::read_to_string(source.join("wgpu_renderer.rs")).unwrap();
-        let calls: Vec<&str> = renderer.split("create_pipeline(\n").skip(1).collect();
-        let specs = pipeline_specs(true);
-        assert_eq!(
-            calls.len(),
-            specs.len(),
-            "gpui_renderer_wgpu builds a different set of pipelines"
+        let mismatches = renderer_mismatches(&renderer, &Expected::warmup());
+        assert!(
+            mismatches.is_empty(),
+            "the warm-up's pipeline state differs from {}:\n{}",
+            source.display(),
+            mismatches.join("\n")
         );
-        for spec in &specs {
-            let call = calls
-                .iter()
-                .find(|block| {
-                    block
-                        .trim_start()
-                        .starts_with(&format!("\"{}\",", spec.name))
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "gpui_renderer_wgpu has no create_pipeline call for {}",
-                        spec.name
-                    )
-                });
-            let block = call.split(");").next().unwrap_or(call);
-            assert!(
-                block.contains(&format!("\"{}\"", spec.vertex)),
-                "{}: vertex entry {} missing",
-                spec.name,
-                spec.vertex
-            );
-            assert!(
-                block.contains(&format!("\"{}\"", spec.fragment)),
-                "{}: fragment entry {} missing",
-                spec.name,
-                spec.fragment
-            );
-            let expected_layout = match spec.data_layout {
-                DataLayout::Instances => "&layouts.instances,",
-                DataLayout::PathTiles => "&layouts.path_tiles,",
-                DataLayout::Surfaces => "&layouts.surfaces,",
-            };
-            assert!(
-                block.contains(expected_layout),
-                "{}: expected data layout {expected_layout}",
-                spec.name
-            );
-            let expected_texture = if spec.texture {
-                "Some(&layouts.texture),"
-            } else {
-                "None,"
-            };
-            assert!(
-                block.contains(expected_texture),
-                "{}: expected texture layout {expected_texture}",
-                spec.name
-            );
-            assert!(
-                block.contains("wgpu::PrimitiveTopology::TriangleStrip,"),
-                "{}: expected TriangleStrip topology",
-                spec.name
-            );
-            let expected_depth = if spec.depth_write_enabled {
-                "true,"
-            } else {
-                "false,"
-            };
-            assert!(
-                block.lines().any(|line| line.trim() == expected_depth),
-                "{}: expected depth_write_enabled={}",
-                spec.name,
-                spec.depth_write_enabled
-            );
-            if spec.blend.is_none() {
-                assert!(
-                    block.contains("blend: None,"),
-                    "{}: expected blend: None in renderer",
-                    spec.name
-                );
-            } else {
-                assert!(
-                    !block.contains("blend: None,"),
-                    "{}: renderer uses blend: None but warmup sets Some",
-                    spec.name
-                );
+    }
+
+    /// What the warm-up builds, as `renderer_mismatches` compares it.
+    struct Expected {
+        specs: Vec<Spec>,
+        path_tiles_bindings: Vec<u32>,
+        /// `GlobalParams`, `GammaParams`, `SurfaceParams`.
+        sizes: [u64; 3],
+    }
+
+    impl Expected {
+        fn warmup() -> Self {
+            Self {
+                specs: pipeline_specs(true),
+                path_tiles_bindings: PATH_TILES_BINDINGS.to_vec(),
+                sizes: [GLOBAL_PARAMS_SIZE, GAMMA_PARAMS_SIZE, SURFACE_PARAMS_SIZE],
             }
         }
-        // Verify GPUI 0.3.0 bind group layout sizes, depth-stencil state, and
-        // path_tiles storage bindings.
-        assert_eq!(
-            GLOBAL_PARAMS_SIZE, 32,
-            "GlobalParams in gpui_renderer_wgpu 0.3.0 is 32 bytes"
-        );
-        assert!(
-            renderer.contains(
-                "const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;"
-            ),
-            "gpui_renderer_wgpu DEPTH_FORMAT changed"
-        );
-        assert!(
-            renderer.contains("depth_compare: Some(wgpu::CompareFunction::Greater),"),
-            "gpui_renderer_wgpu depth_compare changed"
-        );
-        assert!(
-            renderer.contains("label: Some(\"path_tiles_layout\"),")
-                && renderer.contains("binding: 1,")
-                && renderer.contains("binding: 2,"),
-            "gpui_renderer_wgpu path_tiles_layout bindings changed"
-        );
+    }
+
+    /// Every difference between `expected` and the pipelines, bind group
+    /// layouts and uniform structs of `gpui_renderer_wgpu`'s `wgpu_renderer.rs`.
+    fn renderer_mismatches(renderer: &str, expected: &Expected) -> Vec<String> {
+        let mut out = Vec::new();
+        uniform_mismatches(renderer, expected, &mut out);
+        path_tiles_mismatches(renderer, &expected.path_tiles_bindings, &mut out);
+        pipeline_mismatches(renderer, &expected.specs, &mut out);
+        for needle in [
+            "const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;",
+            "format: DEPTH_FORMAT,",
+            "depth_compare: Some(wgpu::CompareFunction::Greater),",
+            "stencil: wgpu::StencilState::default(),",
+            "bias: wgpu::DepthBiasState::default(),",
+        ] {
+            if !renderer.contains(needle) {
+                out.push(format!("renderer no longer has `{needle}`"));
+            }
+        }
+        out
+    }
+
+    /// The uniform sizes, summed from the renderer's `#[repr(C)]` structs, and
+    /// the binding each one sizes.
+    fn uniform_mismatches(renderer: &str, expected: &Expected, out: &mut Vec<String>) {
+        for ((layout, binding, name), size) in [
+            ("globals_layout", 0, "GlobalParams"),
+            ("globals_layout", 1, "GammaParams"),
+            ("surfaces_layout", 0, "SurfaceParams"),
+        ]
+        .into_iter()
+        .zip(expected.sizes)
+        {
+            match struct_size(renderer, name) {
+                Ok(actual) if actual == size => {}
+                Ok(actual) => out.push(format!(
+                    "{name} is {actual} bytes in the renderer, the warm-up uses {size}"
+                )),
+                Err(error) => out.push(error),
+            }
+            let found = descriptor(renderer, layout, 0).and_then(entries);
+            let sized = found.and_then(|found| {
+                found
+                    .into_iter()
+                    .find(|entry| entry.contains(&format!("binding: {binding},")))
+            });
+            if !sized.is_some_and(|entry| {
+                entry.contains(&format!("std::mem::size_of::<{name}>() as u64"))
+            }) {
+                out.push(format!(
+                    "{layout} binding {binding} is no longer sized by {name}"
+                ));
+            }
+        }
+    }
+
+    /// Size of a `#[repr(C)]` struct of 4-byte scalars, arrays of them and
+    /// other such structs (no padding is possible then). Any other field type
+    /// is an error, so a GPUI change cannot be summed wrongly.
+    fn struct_size(renderer: &str, name: &str) -> Result<u64, String> {
+        let head = format!("struct {name} {{");
+        let at = renderer
+            .find(&head)
+            .ok_or_else(|| format!("renderer has no `struct {name}`"))?;
+        let attributes: Vec<&str> = renderer[..at]
+            .lines()
+            .rev()
+            .map(str::trim)
+            .take_while(|line| line.starts_with("#["))
+            .collect();
+        if !attributes.contains(&"#[repr(C)]") {
+            return Err(format!("{name} is not #[repr(C)]"));
+        }
+        let body = &renderer[at + head.len()..];
+        let body = &body[..body
+            .find('}')
+            .ok_or_else(|| format!("{name}: unterminated struct"))?];
+        let body: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut total = 0;
+        for field in body.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            let (_, ty) = field
+                .split_once(':')
+                .ok_or_else(|| format!("{name}: cannot read field `{field}`"))?;
+            total += type_size(renderer, ty.trim())
+                .map_err(|error| format!("{name}.{field}: {error}"))?;
+        }
+        Ok(total)
+    }
+
+    fn type_size(renderer: &str, ty: &str) -> Result<u64, String> {
+        match ty {
+            "f32" | "u32" | "i32" => Ok(4),
+            _ if ty.starts_with('[') && ty.ends_with(']') => {
+                let (element, count) = ty[1..ty.len() - 1]
+                    .split_once(';')
+                    .ok_or_else(|| format!("cannot read array type `{ty}`"))?;
+                let count: u64 = count
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("cannot read array length in `{ty}`"))?;
+                Ok(type_size(renderer, element.trim())? * count)
+            }
+            _ if ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                struct_size(renderer, ty)
+            }
+            _ => Err(format!("unsupported field type `{ty}`")),
+        }
+    }
+
+    /// The storage-buffer branch of `let path_tiles = if uses_texture_instance_data
+    /// { … } else { … }`: its `path_tiles_layout` entries must be exactly the
+    /// read-only storage bindings the warm-up creates. Bindings of other
+    /// layouts do not count.
+    fn path_tiles_mismatches(renderer: &str, expected: &[u32], out: &mut Vec<String>) {
+        let found = (|| {
+            let at = renderer.find("let path_tiles = if uses_texture_instance_data {")?;
+            let open = at + renderer[at..].find('{')?;
+            let then_end = open + 1 + block_len(&renderer[open + 1..])?;
+            let rest = renderer[then_end + 1..]
+                .trim_start()
+                .strip_prefix("else {")?;
+            let storage_branch = &rest[..block_len(rest)?];
+            if !storage_branch.contains("label: Some(\"path_tiles_layout\"),") {
+                return None;
+            }
+            entries(storage_branch)
+        })();
+        let Some(found) = found else {
+            out.push("renderer's storage-buffer path_tiles_layout not found".into());
+            return;
+        };
+        // `instance_data_entry` is binding 0, a read-only storage buffer
+        // when the instance texture is not used.
+        let instance_entry_is_storage = renderer
+            .split("let instance_data_entry = wgpu::BindGroupLayoutEntry {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .is_some_and(|entry| {
+                entry.contains("binding: 0,")
+                    && entry.contains("ty: wgpu::BufferBindingType::Storage { read_only: true },")
+                    && entry.contains("min_binding_size: None,")
+            });
+        if !instance_entry_is_storage {
+            out.push("renderer's instance_data_entry is no longer storage binding 0".into());
+        }
+        let bindings: Vec<Option<u32>> = found
+            .iter()
+            .map(|entry| {
+                if entry == "instance_data_entry" {
+                    return Some(0);
+                }
+                let entry = entry.strip_prefix("wgpu::BindGroupLayoutEntry {")?;
+                entry.contains("..instance_data_entry").then_some(())?;
+                let after = entry.split("binding:").nth(1)?;
+                after.split(',').next()?.trim().parse().ok()
+            })
+            .collect();
+        if bindings != expected.iter().map(|&b| Some(b)).collect::<Vec<_>>() {
+            out.push(format!(
+                "path_tiles_layout storage bindings are {bindings:?} in the renderer, the warm-up uses {expected:?}"
+            ));
+        }
+    }
+
+    /// Each `create_pipeline(…)` call, read by argument position from the
+    /// renderer's closure signature, against the matching spec.
+    fn pipeline_mismatches(renderer: &str, specs: &[Spec], out: &mut Vec<String>) {
+        let Some(params) = renderer
+            .split("let create_pipeline = |")
+            .nth(1)
+            .and_then(|rest| rest.split('|').next())
+            .map(|params| {
+                split_top_level(params)
+                    .into_iter()
+                    .map(|param| param.split(':').next().unwrap_or("").trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        else {
+            out.push("renderer has no create_pipeline closure".into());
+            return;
+        };
+        let position = |name: &str| params.iter().position(|param| param == name);
+        let [Some(name_at), Some(vs_at), Some(fs_at), Some(globals_at), Some(data_at), Some(texture_at), Some(topology_at), Some(targets_at), Some(depth_at), Some(module_at)] =
+            [
+                "name",
+                "vs_entry",
+                "fs_entry",
+                "globals_layout",
+                "data_layout",
+                "texture_layout",
+                "topology",
+                "color_targets",
+                "depth_write_enabled",
+                "module",
+            ]
+            .map(position)
+        else {
+            out.push(format!("create_pipeline parameters changed: {params:?}"));
+            return;
+        };
+        let calls: Vec<Vec<String>> = renderer
+            .match_indices("create_pipeline(")
+            .filter(|(at, _)| {
+                !renderer[..*at]
+                    .ends_with(|c: char| c == '.' || c == '_' || c.is_ascii_alphanumeric())
+            })
+            .filter_map(|(at, call)| {
+                let args = &renderer[at + call.len()..];
+                Some(split_top_level(&args[..block_len_paren(args)?]))
+            })
+            .collect();
+        if calls.len() != specs.len() || calls.iter().any(|args| args.len() != params.len()) {
+            out.push(format!(
+                "renderer builds {} pipelines (argument counts {:?}), the warm-up {}",
+                calls.len(),
+                calls.iter().map(Vec::len).collect::<Vec<_>>(),
+                specs.len()
+            ));
+            return;
+        }
+        for spec in specs {
+            let Some(args) = calls
+                .iter()
+                .find(|args| args[name_at] == format!("\"{}\"", spec.name))
+            else {
+                out.push(format!(
+                    "renderer has no create_pipeline call for {}",
+                    spec.name
+                ));
+                continue;
+            };
+            let mut expect = |what: &str, actual: &str, wanted: &str| {
+                if actual != wanted {
+                    out.push(format!(
+                        "{}: {what} is `{actual}` in the renderer, the warm-up uses `{wanted}`",
+                        spec.name
+                    ));
+                }
+            };
+            expect(
+                "vertex entry",
+                &args[vs_at],
+                &format!("\"{}\"", spec.vertex),
+            );
+            expect(
+                "fragment entry",
+                &args[fs_at],
+                &format!("\"{}\"", spec.fragment),
+            );
+            expect("globals layout", &args[globals_at], "&layouts.globals");
+            expect(
+                "data layout",
+                &args[data_at],
+                match spec.data_layout {
+                    DataLayout::Instances => "&layouts.instances",
+                    DataLayout::PathTiles => "&layouts.path_tiles",
+                    DataLayout::Surfaces => "&layouts.surfaces",
+                },
+            );
+            expect(
+                "texture layout",
+                &args[texture_at],
+                if spec.texture {
+                    "Some(&layouts.texture)"
+                } else {
+                    "None"
+                },
+            );
+            expect(
+                "topology",
+                &args[topology_at],
+                "wgpu::PrimitiveTopology::TriangleStrip",
+            );
+            expect(
+                "depth_write_enabled",
+                &args[depth_at],
+                if spec.depth_write_enabled {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            expect(
+                "module",
+                &args[module_at],
+                if spec.subpixel {
+                    "subpixel_module"
+                } else {
+                    "&shader_module"
+                },
+            );
+            let targets = &args[targets_at];
+            // `color_target` is the shared ALL-writing, blended target.
+            let renderer_blend_none = targets.contains("blend: None,");
+            if renderer_blend_none != spec.blend.is_none() {
+                out.push(format!(
+                    "{}: renderer blend is {}, the warm-up's {:?}",
+                    spec.name,
+                    if renderer_blend_none { "None" } else { "Some" },
+                    spec.blend
+                ));
+            }
+            let renderer_color_only = targets.contains("write_mask: wgpu::ColorWrites::COLOR,");
+            if renderer_color_only != (spec.write_mask == wgpu::ColorWrites::COLOR) {
+                out.push(format!(
+                    "{}: renderer write mask {} COLOR, the warm-up's is {:?}",
+                    spec.name,
+                    if renderer_color_only { "is" } else { "is not" },
+                    spec.write_mask
+                ));
+            }
+        }
+    }
+
+    /// The `entries: &[…]` list of the bind group layout labelled `label`
+    /// inside `text` (the `nth` such label), split into entries.
+    fn descriptor<'a>(text: &'a str, label: &str, nth: usize) -> Option<&'a str> {
+        let needle = format!("label: Some(\"{label}\"),");
+        let at = text.match_indices(&needle).nth(nth)?.0;
+        let rest = &text[at..];
+        Some(&rest[..block_len(rest)?])
+    }
+
+    fn entries(text: &str) -> Option<Vec<String>> {
+        let at = text.find("entries: &[")? + "entries: &[".len();
+        let rest = &text[at..];
+        let end = bracket_len(rest, '[', ']')?;
+        Some(split_top_level(&rest[..end]))
+    }
+
+    /// Length of `text` up to the `}` that closes a block already opened.
+    fn block_len(text: &str) -> Option<usize> {
+        bracket_len(text, '{', '}')
+    }
+
+    fn block_len_paren(text: &str) -> Option<usize> {
+        bracket_len(text, '(', ')')
+    }
+
+    fn bracket_len(text: &str, open: char, close: char) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut previous = '\0';
+        for (at, c) in text.char_indices() {
+            if in_string {
+                in_string = !(c == '"' && previous != '\\');
+            } else if c == '"' {
+                in_string = true;
+            } else if c == open {
+                depth += 1;
+            } else if c == close {
+                if depth == 0 {
+                    return Some(at);
+                }
+                depth -= 1;
+            }
+            previous = c;
+        }
+        None
+    }
+
+    /// Split at commas outside brackets and strings; trimmed, empty dropped.
+    fn split_top_level(text: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut previous = '\0';
+        let mut start = 0;
+        for (at, c) in text.char_indices() {
+            if in_string {
+                in_string = !(c == '"' && previous != '\\');
+            } else {
+                match c {
+                    '"' => in_string = true,
+                    '(' | '[' | '{' | '<' => depth += 1,
+                    ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push(text[start..at].trim().to_owned());
+                        start = at + 1;
+                    }
+                    _ => {}
+                }
+            }
+            previous = c;
+        }
+        parts.push(text[start..].trim().to_owned());
+        parts.retain(|part| !part.is_empty());
+        parts
+    }
+
+    /// A deliberately wrong spec, layout or renderer must make the parity
+    /// check fail, each with its own message.
+    #[test]
+    fn renderer_check_catches_wrong_specs() {
+        for source in gpui_wgpu_sources() {
+            let renderer = std::fs::read_to_string(source.join("wgpu_renderer.rs")).unwrap();
+            assert_eq!(
+                renderer_mismatches(&renderer, &Expected::warmup()),
+                Vec::<String>::new()
+            );
+            let fails = |expected: &Expected, renderer: &str, wanted: &str| {
+                let mismatches = renderer_mismatches(renderer, expected);
+                eprintln!("wrong spec → {mismatches:?}");
+                assert!(
+                    mismatches.iter().any(|m| m.contains(wanted)),
+                    "expected a mismatch containing {wanted:?}, got {mismatches:?}"
+                );
+            };
+            let mutated = |edit: &dyn Fn(&mut Expected)| {
+                let mut expected = Expected::warmup();
+                edit(&mut expected);
+                expected
+            };
+            let spec = |name: &str, edit: &dyn Fn(&mut Spec)| {
+                mutated(&|e| edit(e.specs.iter_mut().find(|s| s.name == name).unwrap()))
+            };
+            let edit_renderer = |from: &str, to: &str| {
+                assert!(renderer.contains(from), "mutation target {from:?} gone");
+                renderer.replacen(from, to, 1)
+            };
+            // 1. Uniform sizes come from the renderer's structs.
+            fails(
+                &mutated(&|e| e.sizes[0] = 28),
+                &renderer,
+                "GlobalParams is 32 bytes",
+            );
+            fails(
+                &mutated(&|e| e.sizes[2] = 48),
+                &renderer,
+                "SurfaceParams is 32 bytes",
+            );
+            fails(
+                &Expected::warmup(),
+                &edit_renderer(
+                    "    quad_count: u32,\n",
+                    "    quad_count: u32,\n    extra: [f32; 2],\n",
+                ),
+                "GlobalParams is 40 bytes",
+            );
+            // 2. path_tiles bindings are read from path_tiles_layout alone:
+            // dropping its binding 2 fails although globals/surfaces keep one.
+            fails(
+                &mutated(&|e| e.path_tiles_bindings = vec![0, 1]),
+                &renderer,
+                "path_tiles_layout storage bindings",
+            );
+            let storage_branch = renderer
+                .split("let path_tiles = if uses_texture_instance_data {")
+                .nth(1)
+                .unwrap();
+            let binding_2 = storage_branch
+                .find("wgpu::BindGroupLayoutEntry {\n                        binding: 2,")
+                .expect("path_tiles binding 2 entry");
+            let entry_end = binding_2 + storage_branch[binding_2..].find("},").unwrap() + 2;
+            let without_2 = renderer.replacen(&storage_branch[binding_2..entry_end], "", 1);
+            assert!(
+                without_2.contains("binding: 2,"),
+                "other layouts still have binding 2"
+            );
+            fails(
+                &Expected::warmup(),
+                &without_2,
+                "path_tiles_layout storage bindings are [Some(0), Some(1)]",
+            );
+            // 3. depth write is read per call, by argument position.
+            fails(
+                &spec("quads", &|s| s.depth_write_enabled = true),
+                &renderer,
+                "quads: depth_write_enabled is `false`",
+            );
+            fails(
+                &spec("opaque_quads", &|s| s.depth_write_enabled = false),
+                &renderer,
+                "opaque_quads: depth_write_enabled is `true`",
+            );
+            // Other per-call state.
+            fails(
+                &spec("path_tiles", &|s| s.data_layout = DataLayout::Instances),
+                &renderer,
+                "path_tiles: data layout",
+            );
+            fails(
+                &spec("shadows", &|s| s.texture = true),
+                &renderer,
+                "shadows: texture layout",
+            );
+            fails(
+                &spec("quads", &|s| s.blend = None),
+                &renderer,
+                "quads: renderer blend is Some",
+            );
+            fails(
+                &spec("subpixel_sprites", &|s| {
+                    s.write_mask = wgpu::ColorWrites::ALL
+                }),
+                &renderer,
+                "subpixel_sprites: renderer write mask is COLOR",
+            );
+            fails(
+                &mutated(&|e| {
+                    e.specs.pop();
+                }),
+                &renderer,
+                "renderer builds 9 pipelines",
+            );
+        }
     }
 
     #[test]
@@ -1197,7 +1678,18 @@ mod tests {
             .find(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
             .or_else(|| adapters.first())
         else {
-            panic!("no Vulkan adapter (hardware or lavapipe) available to validate pipelines");
+            // Hosts without a Vulkan driver (the hosted CI images install no
+            // lavapipe) cannot run this; the source parity checks above still
+            // run there. A job that installs `mesa-vulkan-drivers` can set
+            // OKILUM_REQUIRE_VULKAN_ADAPTER=1 so a missing adapter fails.
+            assert!(
+                std::env::var_os("OKILUM_REQUIRE_VULKAN_ADAPTER").is_none_or(|v| v != "1"),
+                "OKILUM_REQUIRE_VULKAN_ADAPTER=1 but no Vulkan adapter (hardware or lavapipe)"
+            );
+            eprintln!(
+                "gpu_warmup_validate: SKIPPED: no Vulkan adapter (hardware or lavapipe) on this host"
+            );
+            return;
         };
         let info = adapter.get_info();
         let dual_source_blending = adapter
@@ -1479,22 +1971,64 @@ mod tests {
 
     #[test]
     fn marker_follows_drivers_and_cache_dir() {
-        let base = marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None);
-        assert_eq!(
-            base,
-            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 1", None)
-        );
-        assert_ne!(
-            base,
-            marker_name("intel_icd.json 1.4.354 libvulkan_intel.so 2", None)
-        );
+        let pipelines = pipeline_fingerprint(&pipeline_specs(true));
+        let drivers = "intel_icd.json 1.4.354 libvulkan_intel.so 1";
+        let base = marker_name(&pipelines, drivers, None);
+        assert_eq!(base, marker_name(&pipelines, drivers, None));
         assert_ne!(
             base,
             marker_name(
-                "intel_icd.json 1.4.354 libvulkan_intel.so 1",
-                Some(std::ffi::OsStr::new("/x"))
+                &pipelines,
+                "intel_icd.json 1.4.354 libvulkan_intel.so 2",
+                None
             )
         );
+        assert_ne!(
+            base,
+            marker_name(&pipelines, drivers, Some(std::ffi::OsStr::new("/x")))
+        );
+    }
+
+    /// Any change to the pipeline state gives a new marker, so a spec edit
+    /// re-warms without a hand-bumped version.
+    #[test]
+    fn marker_follows_pipeline_state() {
+        let drivers = "intel_icd.json 1.4.354 libvulkan_intel.so 1";
+        let marker = |specs: &[Spec]| marker_name(&pipeline_fingerprint(specs), drivers, None);
+        let base = marker(&pipeline_specs(true));
+        assert_eq!(base, marker(&pipeline_specs(true)));
+        type SpecEdit<'a> = (&'a str, &'a dyn Fn(&mut Spec));
+        let edits: [SpecEdit; 6] = [
+            ("depth write", &|s| {
+                s.depth_write_enabled = !s.depth_write_enabled
+            }),
+            ("blend", &|s| {
+                s.blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+            }),
+            ("write mask", &|s| s.write_mask = wgpu::ColorWrites::COLOR),
+            ("data layout", &|s| s.data_layout = DataLayout::Surfaces),
+            ("texture", &|s| s.texture = !s.texture),
+            ("fragment", &|s| s.fragment = "fs_shadow"),
+        ];
+        for (what, edit) in edits {
+            let mut specs = pipeline_specs(true);
+            edit(&mut specs[0]);
+            assert_ne!(base, marker(&specs), "{what} change kept the marker");
+        }
+        let mut specs = pipeline_specs(true);
+        specs.pop();
+        assert_ne!(base, marker(&specs), "dropped pipeline kept the marker");
+        // Layout and depth state come from the same tables the device uses.
+        let fingerprint = pipeline_fingerprint(&pipeline_specs(true));
+        for needle in [
+            "Depth32Float",
+            "Greater",
+            "TriangleStrip",
+            "path_tiles_layout",
+            "Bgra8Unorm",
+        ] {
+            assert!(fingerprint.contains(needle), "fingerprint lacks {needle}");
+        }
     }
 
     #[test]

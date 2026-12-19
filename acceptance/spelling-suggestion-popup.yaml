@@ -64,6 +64,9 @@ steps:
     keys: [e]
     mods: [ctrl, shift]
     wait: 3.0
+    # Body region below the H1 heading: Live Preview renders the heading at H1
+    # size, which skews Tesseract --psm 6 word-space detection on body lines.
+    region: [292, 160, 782, 500]
     text: A speling slip and teh end
     languagetool_requests:
       count: 2
@@ -73,10 +76,12 @@ steps:
       - {word: speling, expression: &red 'r>0.7 && g<0.45 && b<0.45 ? 1 : 0', max: 2}
       - {word: teh, expression: *red, min: 5}
   - id: edit-menu
+    region: [292, 160, 782, 500]
     right_click_word: {word: teh}
     wait: 0.8
     text_order: [Typo, spelling mistake found, Ignore, Cut]
   - id: edit-ignore
+    region: [292, 160, 782, 500]
     click_word: {word: Ignore}
     wait: 1.5
     text: A speling slip and teh end

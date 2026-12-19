@@ -108,12 +108,23 @@ def build(env):
             raise ValueError('Shipping output outside exact artifact directory')
         files.append({'name': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                       'size': path.stat().st_size})
+    dsym = None
+    dsym_path = None
+    if values.get('DSYM_ARCHIVE'):
+        raw_dsym = Path(values['DSYM_ARCHIVE'])
+        dsym_path = raw_dsym.resolve()
+        if raw_dsym.is_symlink() or dsym_path.parent != output or not dsym_path.is_file():
+            raise ValueError('dSYM output outside exact artifact directory')
+        dsym = {'name': dsym_path.name, 'sha256': hashlib.sha256(dsym_path.read_bytes()).hexdigest(),
+                'size': dsym_path.stat().st_size}
     receipt = {'platform': 'macos-arm64', 'source': source, 'tree': tree, 'workflow_sha': workflow,
                'build': int(env['SHIPPING_BUILD']), 'producer': env['PRODUCER'],
                'producer_number': env['PRODUCER_NUMBER'], 'producer_attempt': env['PRODUCER_ATTEMPT'], 'github_run': env['GITHUB_RUN_ID'],
                'signature': 'Developer ID + notarization Accepted + stapler/Gatekeeper verified by shipping script',
                'delivery_script_sha256': tool_hashes,
                'publication': 'NONE; QA artifact only, not Stable or beta feed', 'assets': files}
+    if dsym is not None:
+        receipt['dsym'] = dsym
     (output / 'provenance.json').write_text(json.dumps(receipt, indent=2) + '\n')
     # The Sparkle private key stays in Forgejo; this public metadata is signed
     # there only after the hosted artifact/source/digests are checked.
@@ -126,6 +137,10 @@ def build(env):
     destination.mkdir()
     for name in keep:
         (output / name).rename(destination / name)
+    if dsym_path is not None:
+        dsym_destination = output.parent / 'macos-dsym'
+        dsym_destination.mkdir()
+        dsym_path.rename(dsym_destination / dsym_path.name)
     print(json.dumps(receipt))
 
 

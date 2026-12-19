@@ -49,6 +49,12 @@ bash scripts/vendor-setup.sh --verify
 # Build cache lives outside the checkout.
 export CARGO_TARGET_DIR="$HOME/.cache/okilum-macos/reader-arm64"
 export CARGO_INCREMENTAL=0
+# Shrink the shipped Mach-O binary (#3332) without altering Linux/Windows
+# [profile.release]: emit line-table DWARF into a standalone .dSYM via dsymutil,
+# then strip symbols from the executables before staging and code signing.
+export CARGO_PROFILE_RELEASE_DEBUG="line-tables-only"
+export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO="packed"
+export CARGO_PROFILE_RELEASE_STRIP="symbols"
 source scripts/ci/release-cache.sh
 SPARKLE_ARCHIVE="$OUTPUT/Sparkle-2.10.0.tar.xz"
 python3 scripts/updater/sparkle.py fetch "$SPARKLE_ARCHIVE"
@@ -186,6 +192,65 @@ PLIST
 plutil -lint "$APP/Contents/Info.plist"
 [[ $(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$APP/Contents/Info.plist") == okilum ]]
 
+okilum_phase package-dsym
+# Verify that symbols were stripped into a matching standalone .dSYM before
+# signing, and that no .dSYM bundle is shipped inside Okilum.app (#3332).
+RELEASE_TARGET_DIR="$CARGO_TARGET_DIR/aarch64-apple-darwin/release"
+APP_DSYM="$RELEASE_TARGET_DIR/okilum.dSYM"
+[[ -f "$APP_DSYM/Contents/Resources/DWARF/okilum" ]] || {
+    echo "missing okilum.dSYM after release build: $APP_DSYM" >&2
+    exit 1
+}
+APP_UUID="$(dwarfdump --uuid "$APP/Contents/MacOS/okilum" | awk '/^UUID:/ { print $2; exit }')"
+DSYM_UUID="$(dwarfdump --uuid "$APP_DSYM" | awk '/^UUID:/ { print $2; exit }')"
+[[ -n $APP_UUID && "$APP_UUID" == "$DSYM_UUID" ]] || {
+    echo "Mach-O UUID mismatch between okilum ($APP_UUID) and okilum.dSYM ($DSYM_UUID)" >&2
+    exit 1
+}
+if [[ -n $(find "$APP" -name '*.dSYM' -print -quit) ]]; then
+    echo "unexpected .dSYM bundle inside $APP" >&2
+    exit 1
+fi
+DSYM_STAGE="$OUTPUT/dsym"
+rm -rf "$DSYM_STAGE"
+mkdir -p "$DSYM_STAGE"
+ditto "$APP_DSYM" "$DSYM_STAGE/okilum.dSYM"
+for helper_dsym in okilum-sync-supervisor.dSYM okilum-draft-shortcut.dSYM; do
+    if [[ -d "$RELEASE_TARGET_DIR/$helper_dsym" ]]; then
+        ditto "$RELEASE_TARGET_DIR/$helper_dsym" "$DSYM_STAGE/$helper_dsym"
+    fi
+done
+DSYM_ARCHIVE="$OUTPUT/okilum-macos-arm64-${SOURCE_SHA}-dsym.zip"
+rm -f "$DSYM_ARCHIVE"
+ditto -c -k --sequesterRsrc "$DSYM_STAGE" "$DSYM_ARCHIVE"
+rm -rf "$DSYM_STAGE"
+python3 - "$APP/Contents/MacOS/okilum" "$DSYM_ARCHIVE" "$APP_UUID" <<'PY'
+import os, re, subprocess, sys
+from pathlib import Path
+binary, dsym_zip, uuid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+bin_bytes = binary.stat().st_size
+dsym_bytes = dsym_zip.stat().st_size
+otool = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+match = re.search(r"segname __LINKEDIT\b.*?\bfilesize (\d+)", otool, re.S)
+linkedit_bytes = int(match.group(1)) if match else -1
+print(
+    f"okilum-macos-binary: bytes={bin_bytes} ({bin_bytes / 1048576:.1f} MiB) "
+    f"linkedit_bytes={linkedit_bytes} ({linkedit_bytes / 1048576:.1f} MiB) "
+    f"uuid={uuid} dsym_zip_bytes={dsym_bytes} ({dsym_bytes / 1048576:.1f} MiB)"
+)
+summary = os.environ.get("GITHUB_STEP_SUMMARY")
+if summary:
+    with open(summary, "a", encoding="utf-8") as handle:
+        handle.write(
+            "\n### macOS stripped binary metrics (#3332)\n\n"
+            "| metric | value |\n|---|---|\n"
+            f"| `okilum` binary | {bin_bytes} bytes ({bin_bytes / 1048576:.1f} MiB) |\n"
+            f"| `__LINKEDIT` | {linkedit_bytes} bytes ({linkedit_bytes / 1048576:.1f} MiB) |\n"
+            f"| Mach-O UUID | `{uuid}` |\n"
+            f"| `.dSYM` archive | {dsym_bytes} bytes ({dsym_bytes / 1048576:.1f} MiB) |\n"
+        )
+PY
+
 okilum_phase sign-notarize-staple-app
 # The delivery runner can rebuild a product commit predating PDF support.
 if [[ -f scripts/pdfium-setup.py ]]; then
@@ -222,6 +287,7 @@ SOURCE_SHA=$SOURCE_SHA
 SOURCE_TREE=$SOURCE_TREE
 ARCHIVE=$ARCHIVE
 DMG=$DMG
+DSYM_ARCHIVE=$DSYM_ARCHIVE
 SIGN_UPDATE=$(find "$OUTPUT/sparkle-bin" -name sign_update -type f | head -1)
 EOF
 cat "$OUTPUT/release.env"

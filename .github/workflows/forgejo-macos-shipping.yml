@@ -156,6 +156,14 @@ jobs:
           if-no-files-found: error
           # macos-release.yml waits up to 100 minutes for this hosted artifact and fetches it for beta.
           retention-days: 3
+      - name: Upload macOS dSYM symbols artifact
+        if: inputs.verify_only != 'true' && hashFiles('dist/macos-dsym/*') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dsym-${{ inputs.source }}-${{ inputs.build }}
+          path: dist/macos-dsym/*
+          if-no-files-found: error
+          retention-days: 30
       - name: Remove ephemeral signing material
         if: always()
         continue-on-error: true
