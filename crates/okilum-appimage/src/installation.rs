@@ -567,20 +567,73 @@ pub(crate) fn install_with_desktop_changed(
         // An absent/empty legacy directory may go; foreign files always survive.
         let _ = fs::remove_dir(legacy.parent().unwrap());
     }
-    if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage"))
-        && owned(&image).is_ok()
-        && crate::unpacked::looks_like_type2_appimage(&image)
-    {
-        let publish_build = committed_build(&image).unwrap_or(build);
-        let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
-        crate::unpacked::publish_from_appimage(&image, publish_build)?;
-        let mut retain = vec![publish_build];
-        if let Some(previous) = previous_active.filter(|active| *active != publish_build) {
-            retain.push(previous);
+    // The unpack itself runs after the first frame
+    // ([`publish_managed_unpacked`], #4018). Here only an active record that
+    // no longer matches the image is dropped, so neither `okilum-launch` nor
+    // the exec below starts a tree of another build in the meantime.
+    if image.file_name() == Some(std::ffi::OsStr::new("Okilum.AppImage")) && owned(&image).is_ok() {
+        if let Ok(Some(active)) = crate::unpacked::read_active_build(&image) {
+            if replace || committed_build(&image).is_some_and(|committed| committed != active) {
+                crate::unpacked::remove_active(&image)?;
+                let _ = fs::File::open(image.parent().unwrap()).and_then(|dir| dir.sync_all());
+            }
         }
-        let _ = crate::unpacked::prune_versions(&image, &retain);
     }
     Ok((image, desktop_changed))
+}
+
+/// Unpack the managed image this process runs from into `unpacked/<build>`
+/// (#3910), meant for a background thread after the first frame (#4018).
+///
+/// The extract runs without locks at the lowest CPU/IO priority into a
+/// private staging directory. Publishing then takes the install and update
+/// locks without waiting, re-checks that the image is the same inode with
+/// the same size and mtime as before the extract, and renames the staging
+/// tree into place before writing the active record. A busy lock or a
+/// changed image discards the staging tree; the next start tries again.
+/// Returns the published tree, or `None` when there was nothing to do.
+pub fn publish_managed_unpacked(home: &Path, source: &Path, build: u64) -> Result<Option<PathBuf>> {
+    let (image, _) = paths(home)?;
+    if source != image
+        || image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage"))
+        || owned(&image).is_err()
+        || !crate::unpacked::looks_like_type2_appimage(&image)
+    {
+        return Ok(None);
+    }
+    let before = regular(&image)?;
+    let publish_build = committed_build(&image).unwrap_or(build);
+    let previous_active = crate::unpacked::read_active_build(&image).ok().flatten();
+    if previous_active == Some(publish_build)
+        && crate::unpacked::runtime_for_image(&image).is_ok_and(|runtime| runtime.is_some())
+    {
+        return Ok(None);
+    }
+    let staging = crate::unpacked::extract_to_staging(&image)?;
+    let install_lock = open_install_lock(&image)?;
+    match install_lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let Ok(_update) = crate::update_lock(&image) else {
+        return Ok(None);
+    };
+    let after = regular(&image)?;
+    if !same_file(&before, &after)
+        || identity(&before) != identity(&after)
+        || committed_build(&image).unwrap_or(build) != publish_build
+        || crate::unpacked::read_active_build(&image).ok().flatten() != previous_active
+    {
+        return Ok(None);
+    }
+    let tree = crate::unpacked::activate_staging(&image, staging, publish_build)?;
+    let mut retain = vec![publish_build];
+    if let Some(previous) = previous_active.filter(|active| *active != publish_build) {
+        retain.push(previous);
+    }
+    let _ = crate::unpacked::prune_versions(&image, &retain);
+    Ok(Some(tree))
 }
 
 /// Locks and ownership proof taken before uninstall deletes anything else.
@@ -1861,5 +1914,102 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
             None,
             "external_launcher install must not stamp stale build onto an already-replaced image"
         );
+    }
+
+    fn type2_image(path: &Path, tag: &[u8]) {
+        let mut bytes = vec![0u8; 64];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[8..11].copy_from_slice(b"AI\x02");
+        bytes.extend_from_slice(tag);
+        executable(path, &bytes);
+    }
+
+    fn staging_leftovers(image: &Path) -> Vec<String> {
+        fs::read_dir(image.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".unpack-staging-") || n.starts_with(".tmp"))
+            .collect()
+    }
+
+    /// #4018: an ordinary managed start no longer unpacks during startup;
+    /// the tree appears only through the after-first-frame publish, and a
+    /// replaced image never keeps pointing at the previous build's tree.
+    #[test]
+    fn managed_start_defers_unpack_to_background_publish() {
+        let _env = crate::unpacked::test_support::unpack_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let fixture = home.path().join("fixture");
+        executable(
+            &crate::unpacked::runtime_binary(&fixture.join("squashfs-root")),
+            b"#!/bin/sh\n",
+        );
+        unsafe {
+            std::env::set_var("OKILUM_TEST_UNPACK_ROOT", &fixture);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let download = home.path().join("Okilum-8615.AppImage");
+            type2_image(&download, b"8615");
+            let image = install(home.path(), &download, 8615).unwrap();
+            assert!(
+                !crate::unpacked::unpacked_root(&image).unwrap().exists(),
+                "install must not unpack synchronously"
+            );
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+
+            // Only the process running the managed image publishes.
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &download, 8615).unwrap(),
+                None
+            );
+            let tree = publish_managed_unpacked(home.path(), &image, 8615)
+                .unwrap()
+                .expect("published");
+            assert_eq!(tree, crate::unpacked::version_dir(&image, 8615).unwrap());
+            assert_eq!(
+                crate::unpacked::read_active_build(&image).unwrap(),
+                Some(8615)
+            );
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &image, 8615).unwrap(),
+                None,
+                "the next start has nothing to unpack"
+            );
+
+            // A newer download replaces the image: the 8615 tree must not run
+            // for it, before any unpack of 8616 has happened.
+            let newer = home.path().join("Okilum-8616.AppImage");
+            type2_image(&newer, b"8616");
+            install(home.path(), &newer, 8616).unwrap();
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+
+            // A busy install lock skips the publish and leaves no staging.
+            let lock = open_install_lock(&image).unwrap();
+            lock.lock().unwrap();
+            assert_eq!(
+                publish_managed_unpacked(home.path(), &image, 8616).unwrap(),
+                None
+            );
+            drop(lock);
+            assert_eq!(crate::unpacked::read_active_build(&image).unwrap(), None);
+            assert!(staging_leftovers(&image).is_empty());
+
+            let tree = publish_managed_unpacked(home.path(), &image, 8616)
+                .unwrap()
+                .expect("published");
+            assert_eq!(tree, crate::unpacked::version_dir(&image, 8616).unwrap());
+            assert_eq!(
+                crate::unpacked::read_active_build(&image).unwrap(),
+                Some(8616)
+            );
+            assert!(staging_leftovers(&image).is_empty());
+        });
+        unsafe {
+            std::env::remove_var("OKILUM_TEST_UNPACK_ROOT");
+        }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

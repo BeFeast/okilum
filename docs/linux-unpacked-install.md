@@ -23,9 +23,17 @@ when `.unpacked-active` matches a verified tree.
 ## State machine
 
 1. **Fresh / legacy AppImage-only install** — `installation::install` publishes
-   `Okilum.AppImage` as today, then unpacks into a temp dir beside `unpacked/`,
-   verifies `usr/bin/okilum`, renames to `unpacked/<build>/`, writes
-   `.unpacked-active`.
+   `Okilum.AppImage` as today and only drops an `.unpacked-active` that no
+   longer matches the image (a replaced image never starts another build's
+   tree). The unpack runs later in the primary instance, on a background
+   thread after the first window's first frame
+   (`installation::publish_managed_unpacked`, #4018): extract into
+   `.unpack-staging-<pid>-*` beside `unpacked/` without locks, then take the
+   install and update locks without waiting, re-check the image inode, size
+   and mtime, verify `usr/bin/okilum`, rename to `unpacked/<build>/`, write
+   `.unpacked-active`. A busy lock or changed image discards the staging tree;
+   the next start retries. Staging left by a dead process is removed by the
+   next unpack.
 2. **Ordinary launch** — `okilum-launch` fast path calls `runtime_exec` (unpacked
    binary). If `.unpacked-active` is missing or the tree is incomplete, fall back
    to `APPIMAGE_EXTRACT_AND_RUN` on the AppImage (external downloads only).
@@ -42,6 +50,19 @@ when `.unpacked-active` matches a verified tree.
    unpacked build when `previous-unpacked-build` is present.
 6. **Rollback (`--restore-previous-update`)** — restoring `previous.AppImage`
    also restores `.unpacked-active` from stage metadata when available.
+
+Every unpack (`unpacked::extract_appimage` and the APPLY helper
+`unpack_target_into_stage_sh`) runs `--appimage-extract` at `nice 19` in the
+idle IO class (`ioprio_set` in Rust, `nice -n 19 ionice -c3` in shell, each
+best effort), so the ~326 MiB / ~100-file write burst does not compete with
+the desktop on encrypted disks or under on-access scanners (#4018).
+
+## Launcher versions
+
+`okilum-launch` v1 (builds ≤ 8597, no `runtime_exec`) is still recognised as
+owned. Before #4018 it was refused as foreign, so it was never rewritten after
+an update from such a build and every start mounted the AppImage. Now the
+first ordinary start through it (and a receipt start) rewrites it to v2.
 
 ## Failure cases
 

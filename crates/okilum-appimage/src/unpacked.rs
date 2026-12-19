@@ -126,6 +126,38 @@ fn normalize_extract_layout(destination: &Path) -> Result<()> {
     verify_tree(destination)
 }
 
+const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+/// Lowest CPU priority for the unpack child (`nice -n 19`).
+pub const UNPACK_NICE: libc::c_int = 19;
+
+/// Run the child at the lowest CPU priority and in the idle IO class, the
+/// equivalent of `nice -n 19 ionice -c3` (#4018). The 326 MiB unpack is
+/// a burst of about a hundred new executables; on an encrypted disk with
+/// an on-access scanner that burst must not compete with the desktop.
+/// Both calls are best effort: a kernel that refuses them still unpacks.
+/// The child also dies with the thread that waits for it, so a quit
+/// during a background unpack does not leave the extractor writing.
+fn low_priority(command: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only async-signal-safe syscalls run between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, UNPACK_NICE);
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0,
+                IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+            );
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    command
+}
+
 /// Extract `appimage` into an empty destination with the official `--appimage-extract` flag.
 pub fn extract_appimage(appimage: &Path, destination: &Path) -> Result<()> {
     ensure!(appimage.is_absolute(), "AppImage path must be absolute");
@@ -145,7 +177,7 @@ pub fn extract_appimage(appimage: &Path, destination: &Path) -> Result<()> {
         copy_tree(&source, destination)?;
         return normalize_extract_layout(destination);
     }
-    let status = Command::new(appimage)
+    let status = low_priority(&mut Command::new(appimage))
         .arg("--appimage-extract")
         .current_dir(destination)
         .status()
@@ -200,15 +232,90 @@ pub fn publish_from_appimage(appimage: &Path, build: u64) -> Result<PathBuf> {
         write_active_record(appimage, build)?;
         return Ok(final_dir);
     }
-    let staging_parent = data_root(appimage)?;
-    let staging = tempfile::tempdir_in(&staging_parent)?;
+    let staging = extract_to_staging(appimage)?;
+    activate_staging(appimage, staging, build)
+}
+
+const STAGING_PREFIX: &str = ".unpack-staging-";
+
+/// Unpack `appimage` into a private staging directory beside it. Nothing
+/// reads a staging directory: only [`activate_staging`] renames it into
+/// `unpacked/<build>`. A staging directory left by a process that died
+/// mid-unpack is removed here (#4018).
+pub(crate) fn extract_to_staging(appimage: &Path) -> Result<tempfile::TempDir> {
+    let parent = data_root(appimage)?;
+    remove_stale_staging(&parent);
+    let staging = tempfile::Builder::new()
+        .prefix(&format!("{STAGING_PREFIX}{}-", std::process::id()))
+        .tempdir_in(&parent)?;
     extract_appimage(appimage, staging.path())?;
-    fs::rename(staging.path(), &final_dir)
-        .with_context(|| format!("Activate unpacked tree at {}", final_dir.display()))?;
-    staging.close().ok();
+    Ok(staging)
+}
+
+/// Publish a verified staging tree as `unpacked/<build>` and make it active.
+/// An existing valid tree wins; the staging copy is then discarded.
+pub(crate) fn activate_staging(
+    appimage: &Path,
+    staging: tempfile::TempDir,
+    build: u64,
+) -> Result<PathBuf> {
+    verify_tree(staging.path())?;
+    let root = unpacked_root(appimage)?;
+    fs::create_dir_all(&root)?;
+    let final_dir = version_dir(appimage, build)?;
+    if final_dir.exists() {
+        ensure!(
+            verify_tree(&final_dir).is_ok(),
+            "Existing unpacked version {} is corrupt",
+            build
+        );
+        staging.close().ok();
+    } else {
+        let staged = staging.keep();
+        if let Err(error) = fs::rename(&staged, &final_dir) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error)
+                .with_context(|| format!("Activate unpacked tree at {}", final_dir.display()));
+        }
+    }
     write_active_record(appimage, build)?;
     File::open(&root)?.sync_all()?;
     Ok(final_dir)
+}
+
+fn remove_stale_staging(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let own = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else {
+            continue;
+        };
+        let Some(pid) = rest
+            .split('-')
+            .next()
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+            .filter(|pid| *pid > 0)
+        else {
+            continue;
+        };
+        if pid as u32 == own || !process_gone(pid) {
+            continue;
+        }
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn process_gone(pid: libc::pid_t) -> bool {
+    let failed = unsafe { libc::kill(pid, 0) } == -1;
+    failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 pub fn runtime_for_image(image: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
@@ -344,6 +451,16 @@ activate_unpacked_build_sh() {
     sync -- "$parent/.unpacked-active" "$parent"
     return 0
 }
+# `nice -n 19 ionice -c3` when available, like the Rust unpack (#4018).
+low_priority_sh() {
+    if command -v ionice >/dev/null 2>&1 && ionice -c3 true >/dev/null 2>&1; then
+        set -- ionice -c3 "$@"
+    fi
+    if command -v nice >/dev/null 2>&1; then
+        set -- nice -n 19 "$@"
+    fi
+    "$@"
+}
 unpack_target_into_stage_sh() {
     _uts_stage=$1
     _uts_appimage=$2
@@ -351,7 +468,7 @@ unpack_target_into_stage_sh() {
     mkdir -p "$_uts_stage/unpacked-next"
     (
         cd "$_uts_stage/unpacked-next" || exit 1
-        "$_uts_appimage" --appimage-extract >/dev/null 2>&1
+        low_priority_sh "$_uts_appimage" --appimage-extract >/dev/null 2>&1
         promote_squashfs_extract_sh .
     ) || return 1
     test -x "$_uts_stage/unpacked-next/usr/bin/okilum"
@@ -552,8 +669,16 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     use std::path::PathBuf;
+    use std::sync::{Mutex, MutexGuard};
+
+    static UNPACK_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serialises every test that sets or relies on the unpack override.
+    pub(crate) fn unpack_env_lock() -> MutexGuard<'static, ()> {
+        UNPACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub(super) fn unpack_root_override() -> Option<PathBuf> {
         std::env::var_os("OKILUM_TEST_UNPACK_ROOT").map(PathBuf::from)
@@ -562,14 +687,8 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::unpack_env_lock;
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    static UNPACK_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn unpack_env_lock() -> MutexGuard<'static, ()> {
-        UNPACK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     fn fixture_unpack_source(home: &Path) -> PathBuf {
         let tree = home.join("fixture-unpack/squashfs-root");
@@ -810,5 +929,154 @@ mod tests {
         record_previous_unpacked_build(&stage, 3).unwrap();
         let retain = retain_builds_for_prune(&image, &stage).unwrap();
         assert_eq!(retain, vec![3, 5]);
+    }
+
+    fn nice_of(pid: u32) -> i64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let rest = &stat[stat.rfind(')').unwrap() + 2..];
+        // Fields after `comm`: state is field 3, nice is field 19.
+        rest.split(' ').nth(16).unwrap().parse().unwrap()
+    }
+
+    fn io_class_of(pid: u32) -> libc::c_long {
+        let prio =
+            unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, pid as libc::c_int) };
+        assert!(prio >= 0, "ioprio_get: {}", std::io::Error::last_os_error());
+        prio >> IOPRIO_CLASS_SHIFT
+    }
+
+    /// #4018: the extractor runs at nice 19 in the idle IO class, while this
+    /// process keeps its own priority. Fails if the child inherits ours.
+    #[test]
+    fn extract_child_runs_at_lowest_cpu_and_io_priority() {
+        let own_nice = nice_of(std::process::id());
+        if own_nice >= i64::from(UNPACK_NICE) || io_class_of(std::process::id()) == 3 {
+            // Already at the floor: inheritance alone would pass. GitHub
+            // runners start at nice 0, where this test proves the change.
+            eprintln!("SKIP: test process already at nice {own_nice} or idle IO");
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let mut child = low_priority(&mut command).spawn().unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default() != "sleep\n" {
+            assert!(std::time::Instant::now() < deadline, "child never exec'd");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let (nice, class) = (nice_of(pid), io_class_of(pid));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(nice, i64::from(UNPACK_NICE));
+        assert_eq!(class, libc::c_long::from(IOPRIO_CLASS_IDLE));
+        assert_eq!(nice_of(std::process::id()), own_nice, "parent unchanged");
+    }
+
+    /// The real `extract_appimage` path (no test override) uses that child.
+    #[test]
+    fn extract_appimage_runs_the_image_niced() {
+        let _lock = unpack_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("fake.AppImage");
+        fs::write(
+            &image,
+            "#!/bin/sh\n\
+             test \"$1\" = --appimage-extract || exit 9\n\
+             mkdir -p squashfs-root/usr/bin\n\
+             printf '#!/bin/sh\\n' > squashfs-root/usr/bin/okilum\n\
+             chmod 755 squashfs-root/usr/bin/okilum\n\
+             set -- $(sed 's/.*) //' /proc/$$/stat)\n\
+             printf '%s\\n' \"${17}\" > squashfs-root/nice\n",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        let destination = home.path().join("out");
+        extract_appimage(&image, &destination).unwrap();
+        assert!(runtime_binary(&destination).is_file());
+        assert_eq!(
+            fs::read_to_string(destination.join("nice")).unwrap().trim(),
+            UNPACK_NICE.to_string()
+        );
+    }
+
+    /// The APPLY helper unpacks through `low_priority_sh` (#4018).
+    #[test]
+    fn shell_unpack_runs_the_image_niced() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("fake.AppImage");
+        fs::write(
+            &image,
+            "#!/bin/sh\n\
+             mkdir -p squashfs-root/usr/bin\n\
+             printf '#!/bin/sh\\n' > squashfs-root/usr/bin/okilum\n\
+             chmod 755 squashfs-root/usr/bin/okilum\n\
+             set -- $(sed 's/.*) //' /proc/$$/stat)\n\
+             printf '%s\\n' \"${17}\" > squashfs-root/nice\n\
+             if command -v ionice >/dev/null 2>&1; then ionice -p $$ > squashfs-root/ionice; fi\n",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755)).unwrap();
+        let stage = home.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let script = format!(
+            "set -eu\n{helpers}\nunpack_target_into_stage_sh {stage} {image}\n",
+            helpers = shell_helpers(),
+            stage = shell_escape_single(&stage.display().to_string()),
+            image = shell_escape_single(&image.display().to_string()),
+        );
+        let status = Command::new("/bin/sh")
+            .args(["-eu", "-c", &script])
+            .status()
+            .unwrap();
+        assert!(status.success(), "unpack_target_into_stage_sh: {status:?}");
+        let next = stage.join(STAGE_NEXT_DIR);
+        assert!(runtime_binary(&next).is_file());
+        assert_eq!(fs::read_to_string(next.join("nice")).unwrap().trim(), "19");
+        if let Ok(class) = fs::read_to_string(next.join("ionice")) {
+            assert!(class.starts_with("idle"), "ionice -p: {class}");
+        }
+    }
+
+    /// A staging directory of a process that died mid-unpack is removed by
+    /// the next unpack; a live process's staging and foreign names stay.
+    #[test]
+    fn next_unpack_removes_dead_process_staging() {
+        let _lock = unpack_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let image = managed_image(home.path());
+        fs::create_dir_all(image.parent().unwrap()).unwrap();
+        fs::write(&image, b"x").unwrap();
+        let mut dead = Command::new("true").spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        let data = image.parent().unwrap();
+        let stale = data.join(format!("{STAGING_PREFIX}{dead_pid}-abc"));
+        let live = data.join(format!("{STAGING_PREFIX}{}-abc", std::process::id()));
+        let foreign = data.join(".tmp-foreign");
+        for dir in [&stale, &live, &foreign] {
+            fs::create_dir_all(dir.join("usr")).unwrap();
+        }
+        let source = fixture_unpack_source(home.path());
+        unsafe {
+            std::env::set_var("OKILUM_TEST_UNPACK_ROOT", &source);
+        }
+        let staging = extract_to_staging(&image);
+        unsafe {
+            std::env::remove_var("OKILUM_TEST_UNPACK_ROOT");
+        }
+        let staging = staging.unwrap();
+        assert!(!stale.exists(), "dead process staging removed");
+        assert!(live.exists() && foreign.exists());
+        let tree = activate_staging(&image, staging, 77).unwrap();
+        assert!(runtime_binary(&tree).is_file());
+        assert_eq!(read_active_build(&image).unwrap(), Some(77));
+        let leftovers: Vec<_> = fs::read_dir(data)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(STAGING_PREFIX) && !live.ends_with(n))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }
