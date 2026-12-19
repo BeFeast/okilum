@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 139826,
+      "max_lines": 136495,
       "measured": {
-        "lines": 138826,
-        "commit": "Move reader_archive, reader_move, and reader_startup inline tests into integration harnesses (Fixes #4047, Refs #3241)",
+        "lines": 135495,
+        "commit": "Move reader_open inline tests into the reader_open integration harness (Fixes #4069, Refs #3241)",
         "date": "2026-12-19",
-        "lowered_from": 141087,
-        "reason": "The inline #[cfg(test)] suites of src/reader_archive.rs (9 tests, ~690 lines), src/reader_move.rs (3 tests, ~877 lines), and src/reader_startup.rs (19 tests, ~1,038 lines) now run from tests/reader_archive.rs, tests/reader_move.rs, and tests/reader_startup.rs against the reader-test-support library through narrow fixtures (reader_file_viewer_fixture, reader_move::fixture, reader_startup::fixture). Audit of #3241 follow-up #5 (comment 101301) confirmed the pure reader_untitled draft storage core was already extracted to okilum-shell-platform in 1b0211586. Rebased on 680a3fe03 (140,820 lines), this commit measures 138,826 (-1,994 net), leaving 1,000 lines of headroom."
+        "lowered_from": 139826,
+        "reason": "The inline #[cfg(test)] suites of src/reader_open.rs (tests, entry_tests, destination_tests; 61 tests, ~4,800 lines) now run from tests/reader_open/{tests,entry_tests,destination_tests}.rs against the reader-test-support library through reader_open::fixture, which installs the cfg(test) Reader defaults (UnitTestDefaults in reader_window_state.rs). On d2344b703 (139,535 lines) this commit measures 135,495 (-4,040 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

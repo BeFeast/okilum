@@ -12,7 +12,7 @@ use okilum_shell_kit::reader_open_windows::write_modes;
 pub(crate) use okilum_shell_kit::reader_open_windows::{
     load_recorded_windows, load_session_windows, Window,
 };
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 use std::path::Path;
 
 struct State {
@@ -125,7 +125,7 @@ fn open_windows(cx: &App) -> (Vec<Window>, Vec<bool>) {
 
 /// The vault roots to reopen, in order; empty when none were recorded or the
 /// file cannot be read, so startup falls back to the last vault.
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
     load_windows(directory)
         .into_iter()
@@ -135,7 +135,7 @@ pub(crate) fn load(directory: &Path) -> Vec<PathBuf> {
 
 /// The windows to reopen, each with the note it showed. A note that is not
 /// a plain relative path is dropped, and the window opens as its vault would.
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn load_windows(directory: &Path) -> Vec<Window> {
     load_session_windows(directory)
         .into_iter()

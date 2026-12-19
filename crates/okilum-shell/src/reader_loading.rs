@@ -3228,7 +3228,7 @@ impl Reader {
         // GPUI's test scheduler times out a blocking wait at random; tests
         // keep the asynchronous publication they were written against.
         // Restored macOS windows draw while their documents are prepared.
-        if cfg!(test)
+        if super::reader_window_state::unit_test_defaults(cx)
             || (cfg!(target_os = "macos")
                 && self
                     .loading

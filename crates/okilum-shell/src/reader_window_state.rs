@@ -22,16 +22,18 @@ impl Reader {
         if opts.read_only {
             opts.session_directory = None;
         } else if opts.session_directory.is_none() {
-            #[cfg(not(test))]
-            {
-                opts.session_directory = reader_history::state_directory().ok();
-            }
-            #[cfg(test)]
-            {
-                opts.session_directory = cx
-                    .try_global::<reader_history::TestSessionDirectory>()
-                    .map(|d| d.0.clone());
-            }
+            opts.session_directory = if unit_test_defaults(cx) {
+                #[cfg(any(test, feature = "reader-test-support"))]
+                {
+                    test_session_directory(cx)
+                }
+                #[cfg(not(any(test, feature = "reader-test-support")))]
+                {
+                    None
+                }
+            } else {
+                reader_history::state_directory().ok()
+            };
         }
         #[cfg(windows)]
         if let (Some(state), Some(root)) = (&opts.session_directory, &opts.vault) {
@@ -313,8 +315,8 @@ impl Reader {
             // docks; compact windows still start with every panel closed.
             // Tests keep the accepted closed default (#321).
             panels: reader_layout::Panels {
-                notes: cfg!(not(test)) && !reader_recovery::is_recovering(cx),
-                backlinks: cfg!(not(test)) && !reader_recovery::is_recovering(cx),
+                notes: !unit_test_defaults(cx) && !reader_recovery::is_recovering(cx),
+                backlinks: !unit_test_defaults(cx) && !reader_recovery::is_recovering(cx),
                 ..Default::default()
             },
             embedded_in_workspace: false,
@@ -1027,4 +1029,31 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|load| load.active && !load.published)
     }
+}
+
+/// A harness asked for the app's unit-test Reader defaults (closed side
+/// panels, the `TestSessionDirectory` fallback, asynchronous first
+/// publication), which the library otherwise builds without `cfg(test)`.
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub(crate) struct UnitTestDefaults;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+impl Global for UnitTestDefaults {}
+
+/// `cfg(test)`, or a harness that installed `UnitTestDefaults`.
+pub(crate) fn unit_test_defaults(cx: &App) -> bool {
+    #[cfg(all(feature = "reader-test-support", not(test)))]
+    if cx.has_global::<UnitTestDefaults>() {
+        return true;
+    }
+    let _ = cx;
+    cfg!(test)
+}
+
+/// The tests' state directory, when the unit-test defaults apply.
+#[cfg(any(test, feature = "reader-test-support"))]
+pub(crate) fn test_session_directory(cx: &App) -> Option<PathBuf> {
+    unit_test_defaults(cx)
+        .then(|| cx.try_global::<reader_history::TestSessionDirectory>())
+        .flatten()
+        .map(|directory| directory.0.clone())
 }

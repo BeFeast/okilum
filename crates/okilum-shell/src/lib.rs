@@ -1878,6 +1878,9 @@ pub use reader_incremental::fixture as reader_incremental_fixture;
 /// Fixture entry points of `tests/reader_keymap.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_keymap::fixture as reader_keymap_fixture;
+/// Fixture entry points of `tests/reader_open.rs` open/launch suites (epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_open::fixture as reader_open_fixture;
 /// Fixture entry points of `tests/reader_open.rs` (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_open::missing_note_fixture as reader_open_missing_note_fixture;
