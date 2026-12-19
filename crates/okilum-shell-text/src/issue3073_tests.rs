@@ -156,8 +156,19 @@ impl TabStopWrapper {
         layout.width + px(shift as f32)
     }
 
-    /// `(boundary, next_indent)` pairs, as `LineWrapper::wrap_line` returns them.
-    fn wrap(&self, line: &str, wrap_width: Pixels) -> Vec<(usize, u32)> {
+    /// `(boundary, next_indent)` pairs, as `LineWrapper::wrap_line` returns them
+    /// for `adjustment` (`SameIndent` or `NoIndent`).
+    fn wrap(
+        &self,
+        line: &str,
+        wrap_width: Pixels,
+        adjustment: gpui::IndentAdjustment,
+    ) -> Vec<(usize, u32)> {
+        let same = match adjustment {
+            gpui::IndentAdjustment::SameIndent => true,
+            gpui::IndentAdjustment::NoIndent => false,
+            gpui::IndentAdjustment::ExtraColumns(_) => unimplemented!("not a Source mode"),
+        };
         let breaks: Vec<usize> =
             icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default())
                 .segment_str(line)
@@ -200,7 +211,9 @@ impl TabStopWrapper {
                 Some(ix) if self.row_width(&line[ix..carried_end]) <= wrap_width => ix,
                 _ => overflow,
             };
-            if indent.is_none() {
+            if !same {
+                indent = Some(0);
+            } else if indent.is_none() {
                 indent = first_non_space
                     .filter(|&nw| nw < carried_end)
                     .map(|nw| LineWrapper::MAX_INDENT.min(nw.saturating_sub(start) as u32));
@@ -248,7 +261,7 @@ fn issue3073_ascii_wrap_matches_the_line_wrapper(cx: &mut TestAppContext) {
                     )
                     .map(|b| (b.ix, b.next_indent))
                     .collect();
-                let actual = tabs.wrap(&line, width);
+                let actual = tabs.wrap(&line, width, gpui::IndentAdjustment::SameIndent);
                 if line.contains('\t') {
                     tab_lines_differ += usize::from(actual != expected);
                     continue;
@@ -272,19 +285,30 @@ fn issue3073_ascii_wrap_matches_the_line_wrapper(cx: &mut TestAppContext) {
     });
 }
 
-/// Start offsets of the rows a buffer line takes, as the editor computed them
-/// before #3073 (the first visual row of a `None` indent wrapped as is), with
-/// `wrap` as the line wrapper.
+/// Start offsets of the rows a buffer line takes, with `wrap(text, adjustment)`
+/// as the line wrapper. `Same` keeps the leading spaces as the continuation
+/// indent (`IndentAdjustment::SameIndent`). `None` wraps as the editor does:
+/// the first row as is, then the rest of the line as text of its own, flush
+/// left at the full width (`IndentAdjustment::NoIndent`), as
+/// `WrappingIndent::None` documents. (Before, the rest got gpui's default
+/// `SameIndent`, an indent of its leading spaces the editor never draws, #4007.)
 fn expected_row_starts(
-    mut wrap: impl FnMut(&str) -> Vec<usize>,
+    mut wrap: impl FnMut(&str, gpui::IndentAdjustment) -> Vec<usize>,
     line: &str,
     indent: WrappingIndent,
 ) -> Vec<usize> {
     let boundaries = match indent {
-        WrappingIndent::Same => wrap(line),
-        WrappingIndent::None => match wrap(line).first().copied() {
+        WrappingIndent::Same => wrap(line, gpui::IndentAdjustment::SameIndent),
+        WrappingIndent::None => match wrap(line, gpui::IndentAdjustment::NoIndent)
+            .first()
+            .copied()
+        {
             Some(first) => std::iter::once(first)
-                .chain(wrap(&line[first..]).into_iter().map(|ix| first + ix))
+                .chain(
+                    wrap(&line[first..], gpui::IndentAdjustment::NoIndent)
+                        .into_iter()
+                        .map(|ix| first + ix),
+                )
                 .collect(),
             None => Vec::new(),
         },
@@ -393,7 +417,12 @@ fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
                 };
                 let reference = |tabs: &TabStopWrapper, line: &str| {
                     expected_row_starts(
-                        |text| tabs.wrap(text, width).into_iter().map(|b| b.0).collect(),
+                        |text, adjustment| {
+                            tabs.wrap(text, width, adjustment)
+                                .into_iter()
+                                .map(|b| b.0)
+                                .collect()
+                        },
                         line,
                         indent,
                     )
@@ -412,13 +441,9 @@ fn issue3073_display_map_rows_match_the_line_wrapper(cx: &mut TestAppContext) {
                     let expected = reference(&tabs, line);
                     if !line.contains('\t') {
                         let gpui_rows = expected_row_starts(
-                            |text| {
+                            |text, adjustment| {
                                 wrapper
-                                    .wrap_line(
-                                        &[LineFragment::text(text)],
-                                        width,
-                                        gpui::IndentAdjustment::default(),
-                                    )
+                                    .wrap_line(&[LineFragment::text(text)], width, adjustment)
                                     .map(|b| b.ix)
                                     .collect()
                             },
