@@ -1,8 +1,112 @@
 diff --git a/crates/component/src/highlighter/input_adapter.rs b/crates/component/src/highlighter/input_adapter.rs
-index cb624a99..115e9524 100644
+index cb624a99..c1ae8a08 100644
 --- a/crates/component/src/highlighter/input_adapter.rs
 +++ b/crates/component/src/highlighter/input_adapter.rs
-@@ -275,7 +275,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
+@@ -6,7 +6,7 @@ use std::{
+         Arc,
+         atomic::{AtomicBool, Ordering},
+     },
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ 
+ use gpui::{HighlightStyle, SharedString, Task};
+@@ -79,6 +79,10 @@ const SYNC_PARSE_TIMEOUT: Duration = Duration::from_millis(2);
+ const FIRST_PARSE_TIMEOUT: Duration = Duration::from_millis(16);
+ const SYNC_PARSE_MAX_BYTES: usize = 256 * 1024;
+ const PARSE_DEBOUNCE: Duration = Duration::from_millis(150);
++/// Upper bound on how long continuous typing can defer a background reparse
++/// before one runs anyway, so syntax highlighting stays fresh during
++/// sustained bursts without blocking individual keystrokes (#3564, #4070).
++const PARSE_MAX_WAIT: Duration = Duration::from_millis(250);
+ 
+ struct TreeSitterInputHighlighter {
+     inner: Rc<RefCell<SyntaxHighlighter>>,
+@@ -89,6 +93,10 @@ struct TreeSitterInputHighlighter {
+     /// tree, so keying "first parse" off `tree()` would miss it.
+     parsed: Rc<Cell<bool>>,
+     pending: Rc<Cell<bool>>,
++    /// Timestamp (on the executor clock) of the first unparsed edit in the
++    /// current deferred burst, used to cap debounce starvation at
++    /// `PARSE_MAX_WAIT`.
++    pending_since: Rc<Cell<Option<Instant>>>,
+ }
+ 
+ impl TreeSitterInputHighlighter {
+@@ -98,6 +106,7 @@ impl TreeSitterInputHighlighter {
+             parse_task: Rc::new(RefCell::new(None)),
+             parsed: Rc::new(Cell::new(false)),
+             pending: Rc::new(Cell::new(false)),
++            pending_since: Rc::new(Cell::new(None)),
+         }
+     }
+ 
+@@ -126,6 +135,7 @@ impl TreeSitterInputHighlighter {
+     ) {
+         if completed {
+             self.pending.set(false);
++            self.pending_since.set(None);
+             self.parse_task.borrow_mut().take();
+             self.parsed.set(true);
+             return;
+@@ -133,6 +143,7 @@ impl TreeSitterInputHighlighter {
+ 
+         self.pending.set(true);
+         let pending = self.pending.clone();
++        let pending_since = self.pending_since.clone();
+         let highlighter = self.inner.clone();
+         let parse_task = self.parse_task.clone();
+         let parsed = self.parsed.clone();
+@@ -140,6 +151,21 @@ impl TreeSitterInputHighlighter {
+         // nothing to coalesce, and paying it there delays the first colours
+         // by the full debounce for no benefit.
+         let first_parse = !parsed.get();
++        let delay = if first_parse {
++            pending_since.set(None);
++            Duration::ZERO
++        } else {
++            let now = cx.background_executor().now();
++            let since = match pending_since.get() {
++                Some(since) => since,
++                None => {
++                    pending_since.set(Some(now));
++                    now
++                }
++            };
++            let elapsed = now.saturating_duration_since(since);
++            PARSE_DEBOUNCE.min(PARSE_MAX_WAIT.saturating_sub(elapsed))
++        };
+         let text = text.clone();
+         let text_for_apply = text.clone();
+         let cancel = Arc::new(AtomicBool::new(false));
+@@ -152,8 +178,8 @@ impl TreeSitterInputHighlighter {
+                 }
+             }
+             let _cancel_guard = CancelOnDrop(cancel.clone());
+-            if !first_parse {
+-                cx.background_executor().timer(PARSE_DEBOUNCE).await;
++            if !delay.is_zero() {
++                cx.background_executor().timer(delay).await;
+             }
+ 
+             // Capture the host tree and injection snapshot only after the
+@@ -163,6 +189,7 @@ impl TreeSitterInputHighlighter {
+                 let inner = highlighter.borrow();
+                 if !inner.text().eq(&text) {
+                     pending.set(false);
++                    pending_since.set(None);
+                     return;
+                 }
+                 (
+@@ -225,6 +252,7 @@ impl TreeSitterInputHighlighter {
+                 .await;
+ 
+             pending.set(false);
++            pending_since.set(None);
+             if let Some((tree, injections, folds)) = result.map(BackgroundParseResult::into_inner) {
+                 highlighter
+                     .borrow_mut()
+@@ -275,7 +303,7 @@ impl InputHighlighter for TreeSitterInputHighlighter {
          let timeout = self.parse_timeout();
          let completed = {
              let mut highlighter = self.inner.borrow_mut();
@@ -11,7 +115,7 @@ index cb624a99..115e9524 100644
                  highlighter.edit_tree(edit, text);
                  false
              } else {
-@@ -677,6 +677,39 @@ mod tests {
+@@ -677,6 +705,79 @@ mod tests {
                  );
              });
          }
@@ -47,6 +151,46 @@ index cb624a99..115e9524 100644
 +                    "deferred background reparse must complete after debounce"
 +                );
 +            });
++        }
++
++        #[gpui::test]
++        fn continuous_typing_reparses_within_max_wait_cap(cx: &mut TestAppContext) {
++            use gpui::EntityInputHandler as _;
++
++            let (small, cx) = editor(cx, String::new());
++            cx.update(|window, cx| {
++                small.update(cx, |state, cx| {
++                    state.ensure_highlighter_factory(crate::highlighter::input_highlighter_factory());
++                    state.set_value(functions(3), window, cx);
++                    state.prepare_highlighting(window, cx);
++                    assert!(!state.highlighting_pending());
++                });
++            });
++
++            // Type keys every 80 ms (< PARSE_DEBOUNCE = 150 ms) so a plain
++            // restarting debounce would starve forever. With PARSE_MAX_WAIT
++            // (250 ms), the background reparse must fire while typing continues.
++            let step = std::time::Duration::from_millis(80);
++            let mut cleared_during_burst = false;
++            for i in 0..5 {
++                let pos = i;
++                cx.update(|window, cx| {
++                    small.update(cx, |state, cx| {
++                        state.replace_text_in_range(Some(pos..pos), " ", window, cx);
++                    });
++                });
++                cx.cx.executor().advance_clock(step);
++                cx.cx.run_until_parked();
++                let pending = cx.update(|_, cx| small.read(cx).highlighting_pending());
++                if !pending {
++                    cleared_during_burst = true;
++                    break;
++                }
++            }
++            assert!(
++                cleared_during_burst,
++                "continuous typing below PARSE_DEBOUNCE must still trigger a background reparse within PARSE_MAX_WAIT (#4070)"
++            );
 +        }
      }
  
