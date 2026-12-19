@@ -82,13 +82,16 @@ steps:
   - id: scroll-to-edit-mode
     scroll: [760, 500, 300]
     wait: 0.6
+    # Settings content pane only: excluding the left navigation sidebar keeps
+    # Tesseract --psm 6 from interleaving "Features" with "Edit mode".
+    region: [475, 100, 599, 545]
     text_order:
       - Edit mode
       - Highlight mistakes while editing
       - Offer corrections while editing
   - id: edit-correct-off
     # The switch right of "Offer corrections while editing" (#3927 added rows below).
-    click_word: {word: corrections, below: Edit, offset: [469, 11]}
+    click_word: {word: corrections, below: Edit, region: [475, 100, 599, 545], offset: [469, 11]}
     wait: 0.5
     state_json:
       reader-ui.json:
