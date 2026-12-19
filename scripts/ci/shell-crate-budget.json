@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 136495,
+      "max_lines": 133923,
       "measured": {
-        "lines": 135495,
-        "commit": "Move reader_open inline tests into the reader_open integration harness (Fixes #4069, Refs #3241)",
+        "lines": 132923,
+        "commit": "Move reader_editor/live_preview inline tests into the reader_editor_live_preview integration harness (Fixes #4073, Refs #3241)",
         "date": "2026-12-19",
-        "lowered_from": 139826,
-        "reason": "The inline #[cfg(test)] suites of src/reader_open.rs (tests, entry_tests, destination_tests; 61 tests, ~4,800 lines) now run from tests/reader_open/{tests,entry_tests,destination_tests}.rs against the reader-test-support library through reader_open::fixture, which installs the cfg(test) Reader defaults (UnitTestDefaults in reader_window_state.rs). On d2344b703 (139,535 lines) this commit measures 135,495 (-4,040 net), leaving 1,000 lines of headroom."
+        "lowered_from": 136495,
+        "reason": "The inline #[cfg(test)] suite of src/reader_editor/live_preview.rs (reader_editor::live_preview::tests; 44 tests, ~3,650 lines) now runs from tests/reader_editor_live_preview.rs (tests/reader_editor/live_preview/tests.rs) against the reader-test-support library through reader_editor_live_preview_fixture, reusing UnitTestDefaults in reader_window_state.rs. On 37dca93b3 (135,495 lines) this commit measures 132,923 (-2,572 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {
