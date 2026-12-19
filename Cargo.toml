@@ -39,6 +39,10 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = [
 gpui-component = { path = "vendor/gpui-component/crates/component" }
 gpui-kit-assets = { path = "vendor/gpui-component/crates/assets" }
 
+# Keep Linux/Windows release builds unchanged; macOS release builds
+# (scripts/build-macos-ci.sh) override debug=line-tables-only,
+# split-debuginfo=packed, and strip=symbols via CARGO_PROFILE_RELEASE_*
+# so the shipped binary is stripped while retaining a standalone .dSYM (#3332).
 [profile.release]
 debug = false
 
