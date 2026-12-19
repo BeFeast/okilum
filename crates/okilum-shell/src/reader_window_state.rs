@@ -146,7 +146,7 @@ impl Reader {
             watcher_generation: 0,
             open_note_watch: None,
             watcher_poll_active: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "reader-test-support"))]
             watcher_poll_hold: None,
             deferred_vault_changes: Default::default(),
             incremental_state: None,
@@ -445,7 +445,7 @@ impl Reader {
         let Some(mut watcher) = self.watcher.take() else {
             return;
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "reader-test-support"))]
         let hold = self.watcher_poll_hold.take();
         self.watcher_poll_active = true;
         let generation = self.watcher_generation;
@@ -455,7 +455,7 @@ impl Reader {
             let (watcher, changes, error, poll_unavailable) = cx
                 .background_executor()
                 .spawn(async move {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "reader-test-support"))]
                     if let Some(hold) = hold {
                         let _ = hold.recv().await;
                     }

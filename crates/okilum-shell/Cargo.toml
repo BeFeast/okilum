@@ -238,6 +238,11 @@ path = "tests/reader_editor_context_menu.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_loading"
+path = "tests/reader_loading.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_open"
 path = "tests/reader_open.rs"
 required-features = ["reader-test-support"]
