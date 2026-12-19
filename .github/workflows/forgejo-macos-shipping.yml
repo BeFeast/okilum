@@ -157,6 +157,7 @@ jobs:
           # macos-release.yml waits up to 100 minutes for this hosted artifact and fetches it for beta.
           retention-days: 3
       - name: Upload macOS dSYM symbols artifact
+        # Older product sources/scripts predate package-dsym; skip cleanly when no dSYM archive was produced.
         if: inputs.verify_only != 'true' && hashFiles('dist/macos-dsym/*') != ''
         uses: actions/upload-artifact@v4
         with:
