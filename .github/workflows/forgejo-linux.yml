@@ -45,6 +45,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Free runner disk space
+        run: |
+          df -h /
+          # Full workspace builds and tests exhausted the hosted runner's disk (#4016, #2592).
+          # These SDKs are unused by this lane.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Install system libraries
         timeout-minutes: 10
         run: |
