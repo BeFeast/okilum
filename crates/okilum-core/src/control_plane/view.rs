@@ -357,6 +357,99 @@ pub fn recent_topics(fold: &Fold) -> Vec<&TopicFold> {
     rows
 }
 
+/// Whether `at` (RFC 3339) falls on `today` (or later) in `tz`. An
+/// unparseable time counts as today, so a bad clock never hides an item.
+pub fn is_on_day<Tz: chrono::TimeZone>(at: &str, today: NaiveDate, tz: &Tz) -> bool {
+    parse_at(at).is_none_or(|at| at.with_timezone(tz).date_naive() >= today)
+}
+
+/// Still current on a project Пульт (#3582): an open item nobody corrected.
+pub fn is_open_current(item: &FoldedItem) -> bool {
+    item.item.status == Status::Open && !is_superseded(item)
+}
+
+/// What a project Пульт shows first and what it folds into «Earlier»
+/// (#3582, Oleg 18.12: old messages took two thirds of the screen). Current:
+/// open, uncorrected items of any age, and anything written today. Earlier:
+/// everything resolved, answered, superseded or withdrawn before today, and
+/// every superseded item. Nothing is dropped; «Earlier» is one click away.
+pub struct Split<T> {
+    pub current: Vec<T>,
+    pub earlier: Vec<T>,
+}
+
+/// The «Topics» card: topics with an open item or activity today first, last
+/// activity first; every other topic under «Earlier».
+pub fn split_topics<'a, Tz: chrono::TimeZone>(
+    fold: &'a Fold,
+    today: NaiveDate,
+    tz: &Tz,
+) -> Split<&'a TopicFold> {
+    let (current, earlier) = recent_topics(fold).into_iter().partition(|topic| {
+        topic.items.iter().any(is_open_current) || is_on_day(&topic.last_at, today, tz)
+    });
+    Split { current, earlier }
+}
+
+/// The topic column: open blocking items, then the other open items, then
+/// today's settled items, each newest first; older history under «Earlier»,
+/// oldest first as before. A correction stays under the item it corrects;
+/// in the current part the corrections run newest first, so the live end of
+/// a long chain is not pushed down. A topic with nothing current shows its
+/// whole history in order.
+pub fn split_entries<'a, Tz: chrono::TimeZone>(
+    entries: Vec<Entry<'a>>,
+    today: NaiveDate,
+    tz: &Tz,
+) -> Split<Entry<'a>> {
+    let current_item = |item: &FoldedItem| {
+        is_open_current(item) || (!is_superseded(item) && is_on_day(&item.item.at, today, tz))
+    };
+    let (mut current, earlier): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        // A live correction filed in another topic is current there, not
+        // here: a settled topic keeps its history in order.
+        current_item(entry.item)
+            || entry
+                .corrections
+                .iter()
+                .any(|correction| correction.other_topic.is_none() && current_item(correction.item))
+    });
+    // Rank by the entry's newest visible state: an open correction counts
+    // as open.
+    let rank = |entry: &Entry<'_>| {
+        let items: Vec<&FoldedItem> = std::iter::once(entry.item)
+            .chain(
+                entry
+                    .corrections
+                    .iter()
+                    .filter(|correction| correction.other_topic.is_none())
+                    .map(|correction| correction.item),
+            )
+            .collect();
+        let open: Vec<_> = items.iter().filter(|item| is_open_current(item)).collect();
+        let blocking = open.iter().any(|item| item.item.blocking);
+        let newest = items
+            .iter()
+            .filter_map(|item| parse_at(&item.item.at))
+            .max();
+        (!blocking, open.is_empty(), std::cmp::Reverse(newest))
+    };
+    if current.is_empty() {
+        // A settled topic opened on purpose keeps its whole history in order.
+        return Split {
+            current: earlier,
+            earlier: Vec::new(),
+        };
+    }
+    current.sort_by_key(|entry| rank(entry));
+    // The overseer chains a day of one topic through `supersedes`, so the
+    // live item is the newest correction: show it right under the head.
+    for entry in &mut current {
+        entry.corrections.reverse();
+    }
+    Split { current, earlier }
+}
+
 /// Project rows of the rollup: projects with open items, most urgent first,
 /// and the idle (zero-count) projects, by title, shown under them.
 pub struct RollupRows<'a> {

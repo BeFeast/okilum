@@ -134,34 +134,113 @@ pub(super) fn done_rows<H: Host>(fold: &Fold, cx: &mut Context<H>) -> Vec<AnyEle
         .collect()
 }
 
-/// The «Topics» card that replaces Notes for a project with item logs.
-pub(super) fn topics_card<H: Host>(fold: &Fold, cx: &mut Context<H>) -> gpui::Div {
-    let topics = view::recent_topics(fold);
-    card::<H>("Topics", format!("{} · ops/items", topics.len()), cx).children(
-        topics.into_iter().enumerate().map(|(index, topic)| {
-            let tag = if topic.blocking_open > 0 {
-                pill::<H>("blocking", Tone::Danger, cx)
-            } else if topic.open > 0 {
-                pill::<H>(format!("{} open", topic.open), Tone::Warning, cx)
-            } else {
-                pill::<H>("closed", Tone::Neutral, cx)
-            };
-            let meta = format!(
-                "{} · {} items · {}",
-                topic.id,
-                topic.items.len(),
-                when(&topic.last_at)
-            );
-            topic_row::<H>(
-                format!("t3-topic-row-{index}"),
-                tag,
-                view::topic_title(topic).to_owned(),
-                meta,
-                &topic.id,
-                cx,
-            )
-        }),
+/// The counted «Earlier · N ▸» line of a project Пульт (#3582): history
+/// folded under the current rows, one click to expand. `key` is kept in the
+/// dashboard's expanded set.
+pub(super) fn earlier_toggle<H: Host>(
+    key: String,
+    count: usize,
+    noun: (&str, &str),
+    expanded: bool,
+    cx: &mut Context<H>,
+) -> impl IntoElement {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let noun = if count == 1 { noun.0 } else { noun.1 };
+    div()
+        .id(SharedString::from(key.clone()))
+        .mt_1()
+        .pt_1()
+        .border_t_1()
+        .border_color(palette.border_subtle)
+        .text_sm()
+        .text_color(palette.text_muted)
+        .cursor_pointer()
+        .hover(move |row| row.text_color(palette.link))
+        .child(format!(
+            "Earlier · {count} {noun} {}",
+            if expanded { "▾" } else { "▸" }
+        ))
+        .on_click(cx.listener(move |this: &mut H, _, _, cx| {
+            this.navigation_mut().t3.dashboard.toggle_details(&key);
+            cx.notify();
+        }))
+}
+
+pub(super) const TOPICS_EARLIER_KEY: &str = "t3-topics-earlier";
+
+fn topic_list_row<H: Host>(index: usize, topic: &TopicFold, cx: &mut Context<H>) -> AnyElement {
+    let tag = if topic.blocking_open > 0 {
+        pill::<H>("blocking", Tone::Danger, cx)
+    } else if topic.open > 0 {
+        pill::<H>(format!("{} open", topic.open), Tone::Warning, cx)
+    } else {
+        pill::<H>("closed", Tone::Neutral, cx)
+    };
+    let meta = format!(
+        "{} · {} items · {}",
+        topic.id,
+        topic.items.len(),
+        when(&topic.last_at)
+    );
+    topic_row::<H>(
+        format!("t3-topic-row-{index}"),
+        tag,
+        view::topic_title(topic).to_owned(),
+        meta,
+        &topic.id,
+        cx,
     )
+    .into_any_element()
+}
+
+/// The «Topics» card that replaces Notes for a project with item logs:
+/// topics with an open item or activity today, then every other topic
+/// behind «Earlier» (#3582).
+pub(super) fn topics_card<H: Host>(
+    fold: &Fold,
+    expanded: &BTreeSet<String>,
+    cx: &mut Context<H>,
+) -> gpui::Div {
+    let palette = okilum_shell_kit::brand::palette(cx);
+    let split = view::split_topics(fold, chrono::Local::now().date_naive(), &chrono::Local);
+    let total = split.current.len() + split.earlier.len();
+    let earlier_open = expanded.contains(TOPICS_EARLIER_KEY);
+    let earlier = split.earlier.len();
+    let current = split.current.len();
+    card::<H>("Topics", format!("{total} · ops/items"), cx)
+        .children(
+            split
+                .current
+                .into_iter()
+                .enumerate()
+                .map(|(index, topic)| topic_list_row::<H>(index, topic, cx)),
+        )
+        .when(current == 0, |card| {
+            card.child(
+                div()
+                    .text_sm()
+                    .text_color(palette.text_muted)
+                    .child("No open topics and nothing new today."),
+            )
+        })
+        .when(earlier > 0, |card| {
+            card.child(earlier_toggle::<H>(
+                TOPICS_EARLIER_KEY.to_owned(),
+                earlier,
+                ("topic", "topics"),
+                earlier_open,
+                cx,
+            ))
+            .when(earlier_open, |card| {
+                card.children(
+                    split
+                        .earlier
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, topic)| topic_list_row::<H>(current + index, topic, cx)),
+                )
+            })
+        })
 }
 
 /// The topic column: every item of the topic in order, corrections under the
@@ -231,7 +310,12 @@ pub(super) fn render_topic<H: Host>(
         .is_some_and(|entry| entry.vault_folder.as_deref() == Some(host.vault_root()));
     let column = match (fold, topic) {
         (Some(fold), Some(topic)) => {
-            let entries = view::topic_entries(fold, topic_id);
+            let split = view::split_entries(
+                view::topic_entries(fold, topic_id),
+                chrono::Local::now().date_naive(),
+                &chrono::Local,
+            );
+            let earlier_key = format!("t3-topic-earlier-{topic_id}");
             let outbox = host.navigation().t3.topic_replies.as_ref();
             let expanded = &host.navigation().t3.dashboard.expanded_details;
             let subtitle = if is_grove {
@@ -262,10 +346,29 @@ pub(super) fn render_topic<H: Host>(
                         .text_color(palette.text_muted)
                         .child(subtitle),
                 )
-                .children(entries.iter().map(|entry| {
+                .children(split.current.iter().map(|entry| {
                     entry_block::<H>(topic, entry, outbox, expanded, is_grove, window, cx)
                         .into_any_element()
                 }))
+                .when(!split.earlier.is_empty(), |column| {
+                    let open = expanded.contains(&earlier_key);
+                    column
+                        .child(earlier_toggle::<H>(
+                            earlier_key.clone(),
+                            split.earlier.len(),
+                            ("item", "items"),
+                            open,
+                            cx,
+                        ))
+                        .when(open, |column| {
+                            column.children(split.earlier.iter().map(|entry| {
+                                entry_block::<H>(
+                                    topic, entry, outbox, expanded, is_grove, window, cx,
+                                )
+                                .into_any_element()
+                            }))
+                        })
+                })
         }
         (None, _) => column.child(div().text_sm().child("Loading topic…")),
         (Some(_), None) => column.child(empty::<H>(

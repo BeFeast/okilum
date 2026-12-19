@@ -774,7 +774,12 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     }
 
     // The previous root dashboard still owns its manually filed questions and reviews.
-    if blocks.questions.is_some() || !blocks.reviews.is_empty() {
+    if blocks
+        .questions
+        .as_ref()
+        .is_some_and(|q| !q.items.is_empty())
+        || !blocks.reviews.is_empty()
+    {
         let group = groups
             .entry((root_entry.project.name.clone(), root_entry.id.clone()))
             .or_default();
