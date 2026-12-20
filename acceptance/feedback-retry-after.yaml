@@ -4,10 +4,10 @@ note: |
 appearance: light
 rig:
   persistent_pointer: true
-region: [300, 90, 800, 540]
-ready_text: Feedback cooldown
+region: [195, 675, 555, 54]
+ready_text: Open Feedback Folder
 feedback_intake:
-  retry_after: 60
+  retry_after: 180
 steps:
   - id: open-feedback
     wait: 2.5
@@ -33,9 +33,12 @@ steps:
     wait: 1
     text: Keep this report
     region: [180, 60, 600, 700]
+  - id: reveal-status
+    scroll: [450, 400, 220]
+    wait: 0.6
   - id: early-retry
     click: [715, 704]
     wait: 2
-    region: [180, 60, 1000, 700]
+    region: [200, 100, 550, 580]
     text: [Keep this report, rate limited, Retry after]
     feedback_intake_check: {count: 1}
