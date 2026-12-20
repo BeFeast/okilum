@@ -244,6 +244,17 @@ impl EditorReader {
 }
 
 impl EditorRef<'_> {
+    pub fn stignore_status(&self) -> Option<okilum_core::syncthing_ignore::Status> {
+        self.reader
+            .stignore
+            .as_ref()
+            .map(|(_, status)| status.clone())
+    }
+
+    pub fn stignore_declined(&self) -> bool {
+        self.reader.sidebar.stignore_declined
+    }
+
     pub fn cx(&self) -> &App {
         self.cx
     }
@@ -376,6 +387,10 @@ impl EditorRef<'_> {
 }
 
 impl EditorMut<'_, '_> {
+    pub fn check_stignore(&mut self, window: &mut Window) {
+        self.reader.check_stignore(window, self.cx);
+    }
+
     /// Read access to the same Reader.
     pub fn view(&self) -> EditorRef<'_> {
         EditorRef {
