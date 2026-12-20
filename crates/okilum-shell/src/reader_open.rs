@@ -2159,8 +2159,9 @@ pub(crate) fn receive_events(receiver: async_channel::Receiver<Vec<String>>, cx:
     .detach();
 }
 
-#[cfg(all(test, unix, feature = "brain"))]
-pub(crate) fn reader_locations(cx: &App) -> Vec<(PathBuf, String)> {
+#[cfg(all(any(test, feature = "reader-test-support"), unix, feature = "brain"))]
+#[cfg_attr(test, allow(dead_code))]
+pub fn reader_locations(cx: &App) -> Vec<(PathBuf, String)> {
     cx.global::<Readers>()
         .0
         .iter()
