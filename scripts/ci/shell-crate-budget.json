@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 124081,
+      "max_lines": 122633,
       "measured": {
-        "lines": 123081,
-        "commit": "Shell split: extract inline #[cfg(test)] suites from reader_editor/paste_jobs.rs, reader_deleted_note.rs, and reader_editor/code_comforts.rs (Fixes #4086, Refs #3241)",
+        "lines": 121633,
+        "commit": "Move reader_editor autosave, mode navigation and edit error inline tests into integration harnesses (Fixes #4093, Refs #3241)",
         "date": "2026-12-20",
-        "lowered_from": 127081,
-        "reason": "The inline #[cfg(test)] suites of src/reader_editor/paste_jobs.rs (attachment_refresh_tests, reader_drop_tests; 22 tests, ~1,189 lines), src/reader_deleted_note.rs (tests; 25 tests, ~988 lines), and src/reader_editor/code_comforts.rs (tests; 17 tests, ~920 lines) now run from tests/reader_editor_paste_jobs.rs, tests/reader_deleted_note.rs, and tests/reader_editor_code_comforts.rs against the reader-test-support library. On bf9ecfcca this branch measures 123,081 (-2,561 net from this slice), leaving 1,000 lines of headroom."
+        "lowered_from": 124081,
+        "reason": "The inline #[cfg(test)] suites reader_editor::{autosave_tests, mode_navigation_tests, edit_error_tests} of src/reader_editor.rs (21 + 10 + 2 tests, ~1,935 lines) now run from tests/reader_editor_autosave.rs and tests/reader_editor_mode_navigation.rs (tests/reader_editor/{autosave_tests,edit_error_tests,mode_navigation_tests}.rs) against the reader-test-support library through reader_editor::fixture (491 lines). The work meter scopes, LIVE_PREPARES, FAIL_AUTOSAVE_COPY and the rendered Open drafts record widen from cfg(test) to the harness build; the unused cfg(test) Reader::autosaved wrapper is removed. On b22569811 (123,085 lines) this commit measures 121,633 (-1,452 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

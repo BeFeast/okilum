@@ -125,9 +125,11 @@ unsafe impl GlobalAlloc for Meter {
         unsafe { NATIVE_ALLOCATION.realloc(ptr, layout, size) }
     }
 }
+#[cfg(not(test))]
 pub fn reset() {
     WORK.with(|s| s.set(Some(Work::default())));
 }
+#[cfg(not(test))]
 pub fn take() -> Work {
     WORK.with(|s| s.replace(None).unwrap())
 }
