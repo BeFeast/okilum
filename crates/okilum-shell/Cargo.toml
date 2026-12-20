@@ -161,6 +161,11 @@ path = "tests/reader_read_menu.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_shortcuts"
+path = "tests/reader_shortcuts.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_deleted_note"
 path = "tests/reader_deleted_note.rs"
 required-features = ["reader-test-support"]
@@ -240,6 +245,11 @@ required-features = ["reader-test-support"]
 [[test]]
 name = "reader_editor_context_menu"
 path = "tests/reader_editor_context_menu.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_loading"
+path = "tests/reader_loading.rs"
 required-features = ["reader-test-support"]
 
 [[test]]

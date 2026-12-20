@@ -439,9 +439,9 @@ fn load_appearance(cx: &App) -> (AppearancePreference, brand::ThemeChoice) {
         .unwrap_or_default()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 type IndexBuildHook = Arc<dyn Fn(&Path) + Send + Sync>;
-#[cfg(test)]
+#[cfg(any(test, feature = "reader-test-support"))]
 type FirstDocumentRead = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
 type OutsideNoteSnapshot = Arc<std::sync::OnceLock<okilum_core::note_symlink::OutsideNoteLinks>>;
@@ -495,21 +495,21 @@ struct Opts {
     /// Explicit manual refresh verifies canonical bytes even with unchanged revisions.
     force_source_read: bool,
     reconcile_recent: Vec<String>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     preparation_hold: Option<async_channel::Receiver<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     validation_hold: Option<async_channel::Receiver<()>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     panel_preferences_hold: Option<async_channel::Receiver<()>>,
     #[cfg(any(test, feature = "reader-test-support"))]
     panel_settings_override: Option<PathBuf>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     rest_snapshot_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     index_build_hook: Option<IndexBuildHook>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     first_document_read: Option<FirstDocumentRead>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     search_publish_in_place: bool,
     cache_lease: Option<Arc<reader_cache::Lease>>,
     /// Explicit search index override. Direct opens default to application cache.
@@ -667,7 +667,7 @@ struct Reader {
     /// The independent selected-document watcher owns current canonical source.
     open_note_watch: Option<(PathBuf, String)>,
     watcher_poll_active: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "reader-test-support"))]
     watcher_poll_hold: Option<async_channel::Receiver<()>>,
     deferred_vault_changes: okilum_core::Changes,
     incremental_state: Option<okilum_core::vault::warm::incremental::State>,
@@ -1881,6 +1881,9 @@ pub use reader_incremental::fixture as reader_incremental_fixture;
 /// Fixture entry points of `tests/reader_keymap.rs` (#3999, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_keymap::fixture as reader_keymap_fixture;
+/// Fixture entry points of `tests/reader_loading.rs` (epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_loading::fixture as reader_loading_fixture;
 /// Fixture entry points of `tests/reader_open.rs` open/launch suites (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_open::fixture as reader_open_fixture;
@@ -1908,6 +1911,9 @@ pub use reader_reminder::fixture as reader_reminder_fixture;
 /// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_shortcuts.rs` (#4082, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_shortcuts::fixture as reader_shortcuts_fixture;
 /// Fixture entry points of `tests/reader_split.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_split_fixture;

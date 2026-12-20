@@ -610,7 +610,7 @@ fn persist(
     state.persist_delta(index)
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn has_native_watcher(session: &Shared) -> bool {
     session.lock().unwrap().watcher.is_some()
 }
