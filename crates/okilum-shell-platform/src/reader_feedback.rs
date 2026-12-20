@@ -604,6 +604,9 @@ impl FeedbackView {
         {
             Ok(saved) => {
                 let (drafts, errors) = saved.unwrap_or_default();
+                for error in &errors {
+                    eprintln!("Feedback recovery: {error}");
+                }
                 (drafts, (!errors.is_empty()).then(|| errors.join("\n")))
             }
             Err(error) => (

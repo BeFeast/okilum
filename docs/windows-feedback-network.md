@@ -22,8 +22,11 @@ allow one attempt at `https://feedback.befeast.com/api/feedback/okilum`.
 A lost response or interrupted upload leaves delivery uncertain (#3804).
 The reporter must check the tracker before explicitly retrying. A 429 with
 a valid Retry-After blocks another attempt on that draft until the deadline,
-including after restart. Expiry never triggers a background send. Any HTTP
-rejection, malformed receipt, invalid issue link or local payload error stops
+including after restart. Both delta-seconds and HTTP dates are capped at one
+hour from receipt. Invalid or expired headers and legacy deadlines more than
+an hour ahead permit immediate manual retry. Expiry never triggers a background
+send. Any HTTP rejection, malformed receipt, invalid issue link or local
+payload error stops
 without fallback. A received HTTP 201 also stops automatic retries when its
 receipt body is interrupted, because the server may already have created the
 issue; the UI states that acceptance could not be confirmed. Each attempt rebuilds multipart from the retained report;
@@ -34,6 +37,14 @@ streamed from disk, and local file-read failures never trigger fallback. The
 same 201/issue-link validation applies to both addresses. Only the successful
 local attempt sets the UI delivery host and diagnostic delivery endpoint; these
 cannot be supplied by the server. No infrastructure change is made by the app.
+
+On all platforms, Feedback keeps the latest two committed revisions per
+draft and the individual and composed screenshots those revisions reference.
+Cleanup runs after durable publication and during discovery. Discovery retains
+the ten most recently sent reports by final revision modification time.
+Unsent drafts never expire. If a revision cannot be read or validated, cleanup
+leaves that directory intact for recovery. Video selections refer to external
+files that cleanup never touches.
 
 The tester subsequently updated successfully through About, so updater changes
 are deferred. Velopack 1.2.161 has no agent injection point in HttpSource, but its

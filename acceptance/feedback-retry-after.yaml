@@ -37,5 +37,5 @@ steps:
     click: [715, 704]
     wait: 2
     region: [180, 60, 1000, 700]
-    text: Keep this report
+    text: [Keep this report, rate limited, Retry after]
     feedback_intake_check: {count: 1}

@@ -117,6 +117,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("identity.json");
         let mut first = Store::open(path.clone()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let id = first.data.install_id;
         first.remember("  synthetic-reporter  ").unwrap();
         let mut second = Store::open(path.clone()).unwrap();
