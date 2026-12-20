@@ -106,6 +106,7 @@ impl Outbox {
         screenshot: Option<&[u8]>,
     ) -> Result<()> {
         ensure!(!draft.sent, "Feedback draft was already sent.");
+        draft.delivery.check_retry()?;
         draft.delivery = DeliveryState::Uncertain;
         self.save(draft, screenshot)
     }
@@ -237,6 +238,18 @@ pub enum DeliveryState {
     RateLimited(Option<RetryAfter>),
 }
 impl DeliveryState {
+    /// Check an explicit retry before preparing attachments. A missing or
+    /// expired deadline permits user action, never automatic resubmission.
+    pub fn check_retry(self) -> Result<()> {
+        if let Self::RateLimited(Some(deadline)) = self {
+            ensure!(
+                chrono::DateTime::<chrono::Utc>::from(SystemTime::now()) >= deadline.0,
+                "Feedback is rate limited. Retry after {deadline}."
+            );
+        }
+        Ok(())
+    }
+
     fn is_draft(&self) -> bool {
         *self == Self::Draft
     }

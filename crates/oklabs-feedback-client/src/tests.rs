@@ -496,3 +496,24 @@ fn delivery_state_follows_the_response() {
         DeliveryState::Draft
     );
 }
+
+#[test]
+fn outbox_refuses_early_retry_without_replacing_the_saved_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    let mut saved = draft();
+    saved.delivery = DeliveryState::RateLimited(RetryAfter::parse("3600"));
+    Outbox::new(path.clone()).save(saved.clone(), None).unwrap();
+    let (mut outbox, recovered) = Outbox::load::<serde_json::Value>(path.clone()).unwrap();
+    let error = outbox.begin_send(recovered, None).unwrap_err();
+    assert!(error.to_string().contains("Retry after"));
+    assert!(!path.join("2.json").exists());
+    assert_eq!(
+        Outbox::load::<serde_json::Value>(path).unwrap().1.delivery,
+        saved.delivery
+    );
+    for deadline in [RetryAfter::parse("Wed, 21 Oct 2015 07:28:00 GMT"), None] {
+        saved.delivery = DeliveryState::RateLimited(deadline);
+        outbox.begin_send(saved.clone(), None).unwrap();
+    }
+}

@@ -1117,6 +1117,11 @@ impl FeedbackView {
         if !self.can_send(cx) {
             return;
         }
+        if let Err(error) = self.delivery.check_retry() {
+            self.state = SendState::Failed(error.to_string());
+            cx.notify();
+            return;
+        }
         self._draft_checkpoint = None;
         let report = match self.report(cx) {
             Ok(report) => report,

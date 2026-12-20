@@ -16,8 +16,13 @@ Integrated NTLM/Kerberos proxy authentication is not implemented; an authenticat
 challenge is reported rather than silently using the user's login.
 
 The UI reports a short certificate/proxy/timeout/HTTP cause and preserves the draft.
-The existing bounded diagnostic log records the full error chain. After a DNS/TCP/TLS/timeout failure, the explicitly approved alternate endpoint
-`https://feedback.befeast.com/api/feedback/okilum` is attempted once. Any HTTP
+The existing bounded diagnostic log records the full error chain. Only failures
+before delivery is possible (such as a DNS, TCP or TLS connection failure)
+allow one attempt at `https://feedback.befeast.com/api/feedback/okilum`.
+A lost response or interrupted upload leaves delivery uncertain (#3804).
+The reporter must check the tracker before explicitly retrying. A 429 with
+a valid Retry-After blocks another attempt on that draft until the deadline,
+including after restart. Expiry never triggers a background send. Any HTTP
 rejection, malformed receipt, invalid issue link or local payload error stops
 without fallback. A received HTTP 201 also stops automatic retries when its
 receipt body is interrupted, because the server may already have created the
@@ -40,7 +45,7 @@ current-user Root store, an inspecting proxy for the Feedback host, cleared prox
 environment variables and a controlled HTTP receipt. Negative controls remove
 trust or use the old bundled-root/environment-only policy. Positive controls prove
 static system proxy and PAC routing and capture the production client's User-Agent.
-Mocks cover primary success, transport fallback, HTTP errors without fallback,
+Mocks cover primary success, connection fallback, lost responses without replay,
 invalid receipts without fallback and the two-attempt maximum. No valid test
 payload is sent to either public endpoint. Application before/after evidence must distinguish fixture delivery from the real
 Feedback service and retain the source/artifact identity. Rollback removes the

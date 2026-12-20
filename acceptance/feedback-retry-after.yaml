@@ -1,0 +1,41 @@
+# #3804: a 429 keeps the draft and blocks an early retry after restart.
+note: |
+  # Feedback cooldown
+appearance: light
+rig:
+  persistent_pointer: true
+region: [300, 90, 800, 540]
+ready_text: Feedback cooldown
+feedback_intake:
+  retry_after: 60
+steps:
+  - id: open-feedback
+    wait: 2.5
+    text: Open Feedback Folder
+    region: [180, 60, 1000, 700]
+  - id: describe
+    click: [420, 280]
+    type: 'Keep this report'
+    wait: 1
+  - id: rate-limited
+    keys: [Return]
+    wait: 2
+    region: [180, 60, 1000, 700]
+    feedback_intake_check: {text_contains: Keep this report, count: 1}
+  - id: restart
+    restart: true
+    wait: 2.5
+    text: Reopen saved draft
+    region: [180, 60, 600, 700]
+  - id: recover
+    click_word: Reopen
+    click_region: [180, 60, 600, 260]
+    wait: 1
+    text: Keep this report
+    region: [180, 60, 600, 700]
+  - id: early-retry
+    click: [715, 704]
+    wait: 2
+    region: [180, 60, 1000, 700]
+    text: Keep this report
+    feedback_intake_check: {count: 1}
