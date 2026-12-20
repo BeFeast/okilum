@@ -1,0 +1,103 @@
+diff --git a/crates/base/src/text/decorations.rs b/crates/base/src/text/decorations.rs
+index d07d7ccc..ed43930d 100644
+--- a/crates/base/src/text/decorations.rs
++++ b/crates/base/src/text/decorations.rs
+@@ -530,6 +530,8 @@ impl<'a> LetterGradient<'a> {
+ /// and `row_x` the layout x of its first glyph (0 for the first row of a
+ /// line); `start` is the line's first byte in the text `letters` indexes. Emoji keep their own colours and are skipped:
+ /// the ordinary paint drew them, since an emoji ignores its run colour.
++// Keep the public paint API usable without constructing a private PaintedRow.
++#[allow(clippy::too_many_arguments)]
+ pub fn paint_gradient_glyphs(
+     layout: &gpui::LineLayout,
+     glyphs: impl Iterator<Item = (gpui::FontId, gpui::ShapedGlyph)>,
+diff --git a/crates/base/src/text/format/markdown.rs b/crates/base/src/text/format/markdown.rs
+index 04080ba4..ade69353 100644
+--- a/crates/base/src/text/format/markdown.rs
++++ b/crates/base/src/text/format/markdown.rs
+@@ -746,7 +746,7 @@ fn shift_positions(node: &mut Node, origin: &Point) {
+
+ enum InlineGroup<'a> {
+     Node(&'a Node),
+-    Marked(TextMark, &'a [Node]),
++    Marked(Box<TextMark>, &'a [Node]),
+     /// A `<q>`: its children between the open and close tag nodes, drawn in
+     /// quotation marks.
+     Quoted(&'a Node, &'a [Node], &'a Node),
+@@ -778,10 +778,10 @@ fn inline_groups(children: &[Node]) -> Vec<InlineGroup<'_>> {
+         {
+             // A tag left open ends with its container, as in HTML.
+             let Some(close) = matching_close_tag(children, ix, &name) else {
+-                groups.push(InlineGroup::Marked(mark, &children[ix + 1..]));
++                groups.push(InlineGroup::Marked(Box::new(mark), &children[ix + 1..]));
+                 break;
+             };
+-            groups.push(InlineGroup::Marked(mark, &children[ix + 1..close]));
++            groups.push(InlineGroup::Marked(Box::new(mark), &children[ix + 1..close]));
+             ix = close + 1;
+             continue;
+         }
+@@ -815,7 +815,7 @@ fn parse_quoted(
+         text.push_str(&match group {
+             InlineGroup::Node(child) => parse_paragraph(source, paragraph, child, cx),
+             InlineGroup::Marked(mark, nodes) => {
+-                merge_children_with_mark(source, paragraph, nodes, mark, cx)
++                merge_children_with_mark(source, paragraph, nodes, *mark, cx)
+             }
+             InlineGroup::Quoted(open, nodes, close) => {
+                 parse_quoted(source, paragraph, open, nodes, close, cx)
+@@ -952,7 +952,7 @@ fn parse_inline_children(
+                 parse_paragraph(source, paragraph, child, cx);
+             }
+             InlineGroup::Marked(mark, nodes) => {
+-                merge_children_with_mark(source, paragraph, nodes, mark, cx);
++                merge_children_with_mark(source, paragraph, nodes, *mark, cx);
+             }
+             InlineGroup::Quoted(open, nodes, close) => {
+                 parse_quoted(source, paragraph, open, nodes, close, cx);
+@@ -1283,7 +1283,7 @@ fn merge_children_with_mark(
+         let child_text = match group {
+             InlineGroup::Node(child) => parse_paragraph(source, &mut child_paragraph, child, cx),
+             InlineGroup::Marked(child_mark, nodes) => {
+-                merge_children_with_mark(source, &mut child_paragraph, nodes, child_mark, cx)
++                merge_children_with_mark(source, &mut child_paragraph, nodes, *child_mark, cx)
+             }
+             InlineGroup::Quoted(open, nodes, close) => {
+                 parse_quoted(source, &mut child_paragraph, open, nodes, close, cx)
+diff --git a/crates/base/src/text/inline_flow.rs b/crates/base/src/text/inline_flow.rs
+index ef53fc4a..1afeeb37 100644
+--- a/crates/base/src/text/inline_flow.rs
++++ b/crates/base/src/text/inline_flow.rs
+@@ -640,7 +640,7 @@ impl Element for InlineFlow {
+         let current = layout_state.current.clone();
+
+         let layout_id = window.request_measured_layout(Default::default(), {
+-            move |known_dimensions, available_space, window, cx| {
++            move |known_dimensions, available_space, window, _cx| {
+                 let wrap_width = if typography.text_style.white_space == WhiteSpace::Normal {
+                     known_dimensions.width.or(match available_space.width {
+                         AvailableSpace::Definite(width) => Some(width),
+@@ -669,7 +669,6 @@ impl Element for InlineFlow {
+                                 wrap_width,
+                                 key.table_wrap,
+                                 window,
+-                                cx,
+                             )
+                         },
+                     )
+@@ -1296,7 +1295,6 @@ fn layout_flow(
+         wrap_width,
+         false,
+         window,
+-        cx,
+     )
+ }
+
+@@ -1326,7 +1324,6 @@ fn layout_measured_flow(
+     wrap_width: Option<Pixels>,
+     table_wrap: bool,
+     window: &mut Window,
+-    _cx: &mut App,
+ ) -> InlineFlowLayout {
+     #[cfg(test)]
+     FLOW_LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
