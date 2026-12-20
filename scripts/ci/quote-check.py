@@ -5,13 +5,15 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-COMMAND = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib']
+SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support']
+FORMAT = SHELL + ['--test', 'reader_editor_format']
+EDITOR = ['cargo', 'test', '--locked', '-p', 'okilum-shell-editor', '--lib']
+KEYMAP = SHELL + ['--test', 'reader_keymap']
 PREFIX = 'reader_editor::format::key_tests::quote_2625_'
 
 
-def run(name, *args, include_editor=False):
-    packages = ['-p', 'okilum-shell-editor'] if include_editor else []
-    result = subprocess.run(COMMAND + packages + [name, '--', *args], cwd=ROOT,
+def run(name, *args, command=FORMAT):
+    result = subprocess.run(command + [name, '--', *args], cwd=ROOT,
                             capture_output=True, text=True, timeout=1200)
     print(result.stdout, end='', flush=True)
     print(result.stderr, end='', flush=True)
@@ -40,25 +42,11 @@ def main():
     finally:
         path.write_bytes(original)
         assert path.read_bytes() == original
-    inventory = run('quote_2625_', '--list', include_editor=True)
-    assert inventory.returncode == 0
-    keymap_cmd = ['cargo', 'test', '--locked', '-p', 'okilum-shell',
-                  '--features', 'okilum-shell/reader-test-support',
-                  '--test', 'reader_keymap', 'quote_2625_', '--']
-    keymap_inv = subprocess.run(keymap_cmd + ['--list'], cwd=ROOT,
-                                capture_output=True, text=True, timeout=1200)
-    print(keymap_inv.stdout, end='', flush=True)
-    print(keymap_inv.stderr, end='', flush=True)
-    assert keymap_inv.returncode == 0
-    found = (len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M))
-             + len(re.findall(r'^.*quote_2625_.*: test$', keymap_inv.stdout, re.M)))
-    assert found >= 5
-    assert run('quote_2625_', '--nocapture', '--test-threads=1', include_editor=True).returncode == 0
-    keymap_run = subprocess.run(keymap_cmd + ['--nocapture', '--test-threads=1'], cwd=ROOT,
-                                capture_output=True, text=True, timeout=1200)
-    print(keymap_run.stdout, end='', flush=True)
-    print(keymap_run.stderr, end='', flush=True)
-    assert keymap_run.returncode == 0
+    for command, minimum in ((FORMAT, 2), (EDITOR, 3), (KEYMAP, 1)):
+        inventory = run('quote_2625_', '--list', command=command)
+        assert inventory.returncode == 0
+        assert len(re.findall(r'^.*quote_2625_.*: test$', inventory.stdout, re.M)) >= minimum
+        assert run('quote_2625_', '--nocapture', '--test-threads=1', command=command).returncode == 0
     print('QUOTE_RESTORED_PASS', flush=True)
 
 

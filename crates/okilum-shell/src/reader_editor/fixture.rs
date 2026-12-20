@@ -489,3 +489,37 @@ impl EditorMut<'_, '_> {
         self.cx.notify();
     }
 }
+
+impl EditorReader {
+    pub fn cursor_layout(&self, visual: &VisualTestContext) -> Option<(Bounds<Pixels>, Pixels)> {
+        self.with_editing(visual, |editing, cx| editing.cursor_layout(cx))
+    }
+
+    pub fn republish_projection(&self, visual: &mut VisualTestContext) {
+        let provider = self.with_editing(visual, |editing, _| {
+            editing.live_preview.accepted_provider().unwrap()
+        });
+        let host = self.with_editing(visual, |editing, _| editing.live_host.clone());
+        host.update(visual, |h, cx| {
+            h.set_projection_provider(Some(provider), cx)
+        });
+    }
+}
+
+impl EditorRef<'_> {
+    pub fn live_enabled(&self) -> bool {
+        self.editing().live_preview.enabled
+    }
+    pub fn concealed_text(&self) -> Option<String> {
+        self.editing().live_preview.concealed_text()
+    }
+    pub fn live_typewriter(&self) -> bool {
+        self.editing().live_host.read(self.cx).is_typewriter()
+    }
+}
+
+impl EditorMut<'_, '_> {
+    pub fn toggle_live_preview(&mut self, window: &mut Window) {
+        self.reader.toggle_live_preview(window, self.cx);
+    }
+}

@@ -105,26 +105,30 @@ pub struct Launch {
 }
 
 impl Launch {
-    fn opts(self) -> Opts {
+    fn opts(mut self) -> Opts {
         // The app's unit tests leave the session directory unset when a test
         // gives none (`cfg(test)` in `Reader::new`); this library would fall
         // back to the process-wide isolated state directory instead, shared
         // by every test of the binary. A fresh empty directory keeps each
         // Reader's session state its own.
-        let session_directory = self.session_directory.or_else(|| {
+        self.session_directory = self.session_directory.or_else(|| {
             let directory = std::env::temp_dir()
                 .join("file-viewer-sessions")
                 .join(uuid::Uuid::new_v4().to_string());
             std::fs::create_dir_all(&directory).expect("session directory");
             Some(directory)
         });
+        self.into_opts()
+    }
+
+    fn into_opts(self) -> Opts {
         Opts {
             vault: self.vault,
             note: self.note,
             open_path: self.open_path,
             single_file: self.single_file,
             index_dir: self.index_dir,
-            session_directory,
+            session_directory: self.session_directory,
             panel_settings_override: self.panel_settings_override,
             ..Opts::default()
         }
@@ -134,10 +138,18 @@ impl Launch {
 /// Opens a Reader window.
 pub fn open(cx: &mut TestAppContext, launch: Launch) -> (FileReader, &mut VisualTestContext) {
     let backlinks = launch.backlinks_panel;
+    open_with_opts(cx, launch.opts(), backlinks)
+}
+
+fn open_with_opts(
+    cx: &mut TestAppContext,
+    opts: Opts,
+    backlinks: bool,
+) -> (FileReader, &mut VisualTestContext) {
     let mut entity = None;
     let (_, visual) = cx.add_window_view(|window, cx| {
         let reader = cx.new(|cx| {
-            let mut reader = Reader::new(launch.opts(), window, cx);
+            let mut reader = Reader::new(opts, window, cx);
             // The app's unit tests start with both side panels closed (#321,
             // `cfg!(not(test))` in the Reader's construction). This library is
             // built without cfg(test), so apply the same default here.
@@ -442,5 +454,102 @@ impl ReaderMut<'_, '_> {
             .as_mut()
             .expect("open file")
             .pdf = Some(pdf);
+    }
+}
+
+/// Open with the same session and panel defaults as the inline Reader tests.
+pub fn open_with_test_defaults(
+    cx: &mut TestAppContext,
+    launch: Launch,
+) -> (FileReader, &mut VisualTestContext) {
+    cx.update(|cx| cx.set_global(crate::reader_window_state::UnitTestDefaults));
+    let backlinks = launch.backlinks_panel;
+    open_with_opts(cx, launch.into_opts(), backlinks)
+}
+
+pub struct PreviewMetadata {
+    pub image: bool,
+    pub details: String,
+}
+
+impl PreviewMetadata {
+    pub fn load(root: &Path, rel: &str) -> anyhow::Result<Self> {
+        let preview = reader_files::FilePreview::load(root, rel)?;
+        Ok(Self {
+            image: preview.image,
+            details: preview.details,
+        })
+    }
+}
+
+impl FileReader {
+    pub fn show_row_menu(&self, row: &'static str, visual: &mut VisualTestContext) {
+        let popup = visual.update(|window, cx| {
+            let reader = self.entity.clone();
+            PopupMenu::build(window, cx, move |menu, window, cx| {
+                crate::reader_sidebar_view::reader_item_menu(menu, &reader, row.into(), window, cx)
+            })
+        });
+        self.entity.update_in(visual, |r, window, cx| {
+            popup.focus_handle(cx).focus(window, cx);
+            r.file_menu = Some((popup.clone(), point(px(40.), px(40.))));
+            cx.notify();
+        });
+    }
+}
+
+impl ReaderMut<'_, '_> {
+    pub fn dismiss_row_menu(&mut self) {
+        self.reader.file_menu = None;
+        self.window.focus(&self.reader.focus_handle, self.cx);
+    }
+
+    pub fn toggle_live_preview(&mut self) {
+        self.reader.toggle_live_preview(self.window, self.cx);
+    }
+    pub fn source_live_preview(&self) -> bool {
+        self.reader.source_live_preview()
+    }
+    pub fn file_editor_find_target(&self) -> Option<crate::reader_find_field::Target> {
+        self.reader.file_editor_find_target(self.cx)
+    }
+    pub fn drop_editing(&mut self) {
+        self.reader.pane.editing = None;
+    }
+    pub fn file_action(&mut self, action: reader_files::FileAction) {
+        self.reader.file_action(action, self.window, self.cx);
+    }
+    pub fn copy_document_link(&mut self) {
+        self.reader.copy_document_link(self.window, self.cx);
+    }
+    pub fn selected_title(&self) -> String {
+        self.reader.selected_title()
+    }
+    pub fn note_label(&self, path: &str) -> String {
+        self.reader.note_label(path)
+    }
+    pub fn last_history_entry(&self) -> &str {
+        self.reader.pane.navigation.history.last().unwrap()
+    }
+    pub fn preview_image(&self) -> bool {
+        self.reader.pane.file_preview.as_ref().unwrap().image
+    }
+    pub fn preview_has_text(&self) -> bool {
+        self.reader
+            .pane
+            .file_preview
+            .as_ref()
+            .unwrap()
+            .text
+            .is_some()
+    }
+    pub fn preview_has_log(&self) -> bool {
+        self.reader
+            .pane
+            .file_preview
+            .as_ref()
+            .unwrap()
+            .log
+            .is_some()
     }
 }
