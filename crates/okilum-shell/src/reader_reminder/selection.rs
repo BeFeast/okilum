@@ -277,6 +277,7 @@ impl Request {
     }
 
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn apply(&self, reader: &mut Reader, window: &mut Window, cx: &mut Context<Reader>) {
         if !self.preflight(reader, window, cx) {
             return;

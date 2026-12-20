@@ -1,5 +1,5 @@
-//! Fixture entry points for the `tests/reader_editor_autosave.rs` and
-//! `tests/reader_editor_mode_navigation.rs` integration harnesses (#4093,
+//! Fixture entry points for autosave, mode navigation, external block editing
+//! and rendered image metadata integration harnesses (#4093, #4113,
 //! epic #3241). Compiled only into the `reader-test-support` library;
 //! `Reader` and `Editing` stay private to the app and are reached through
 //! `EditorReader`.
@@ -11,6 +11,8 @@ use gpui::{Subscription, TestAppContext, VisualTestContext};
 use std::ops::Range;
 use std::path::PathBuf;
 
+pub use crate::reader_image_actions::metadata::fixture as image_hover;
+use crate::reader_image_actions::{ImageCommand, Target, TargetExt};
 pub use crate::reader_open_drafts::{rendered_open_drafts, RenderedOpenDraftRow};
 pub use okilum_core::source_projection::revision::Text as DraftText;
 
@@ -521,5 +523,69 @@ impl EditorRef<'_> {
 impl EditorMut<'_, '_> {
     pub fn toggle_live_preview(&mut self, window: &mut Window) {
         self.reader.toggle_live_preview(window, self.cx);
+    }
+}
+
+impl EditorRef<'_> {
+    /// Read the same demand-driven facts as opening the menu.
+    pub fn code_block(&self) -> Option<bool> {
+        self.editing().menu_facts().code_block(self.cx)
+    }
+
+    pub fn external_sessions(&self) -> usize {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .map_or(0, |e| e.external.0.len())
+    }
+}
+
+impl EditorMut<'_, '_> {
+    pub fn start_external_block(
+        &mut self,
+        launch: impl FnOnce(&Path) -> anyhow::Result<String>,
+        window: &mut Window,
+    ) -> Option<u64> {
+        self.reader.start_external_block(launch, window, self.cx)
+    }
+
+    pub fn stop_block_externally(&mut self, window: &mut Window) {
+        self.reader.stop_block_externally(window, self.cx);
+    }
+}
+
+impl EditorReader {
+    pub fn image_navigation(
+        &self,
+        visual: &mut VisualTestContext,
+    ) -> (String, Option<String>, u64, Option<FocusHandle>) {
+        visual.update(|window, cx| {
+            let reader = self.entity.read(cx);
+            (
+                reader.pane.current_rel.clone(),
+                reader.tree.cursor.clone(),
+                reader.pane.navigation.preparation_generation,
+                window.focused(cx),
+            )
+        })
+    }
+
+    pub fn image_tooltip(&self, visual: &mut VisualTestContext, target: Target) {
+        visual.update(|window, cx| {
+            image_hover::build(self.entity.downgrade(), target, window, cx);
+        });
+    }
+}
+
+impl EditorRef<'_> {
+    pub fn capture_image(&self, url: Option<&str>) -> Target {
+        Target::captured(self.reader, url)
+    }
+}
+
+impl EditorMut<'_, '_> {
+    pub fn image_command(&mut self, action: &ImageCommand, window: &mut Window) {
+        self.reader.image_command(action, window, self.cx);
     }
 }
