@@ -336,6 +336,16 @@ name = "reader_document_menu"
 path = "tests/reader_document_menu.rs"
 required-features = ["reader-test-support"]
 
+[[test]]
+name = "reader_ui_state"
+path = "tests/reader_ui_state.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_toast"
+path = "tests/reader_toast.rs"
+required-features = ["reader-test-support"]
+
 # Settings window and app footprint / uninstall tests (#4005, epic #3241).
 [[test]]
 name = "reader_settings"

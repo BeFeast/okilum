@@ -1,8 +1,9 @@
 //! Fixture entry points for `tests/reader_document_menu.rs` (#4000, epic #3241).
+use crate::reader_open::fixture::{ReaderMut, ReaderView};
 use crate::{
     bind_keys, reader_features, reader_history, reader_layout, reader_ui_state, Opts, Reader,
 };
-use gpui::{px, size, App, AppContext, Entity, TestAppContext, VisualTestContext};
+use gpui::{px, size, App, AppContext, Entity, ListOffset, TestAppContext, VisualTestContext};
 use gpui_component::Root;
 use okilum_shell_kit::reader_actions::FocusCurrentFolder;
 
@@ -155,5 +156,69 @@ impl RevealReader {
             cx.notify();
         });
         visual.run_until_parked();
+    }
+}
+
+impl ReaderView<'_> {
+    pub fn document_at_top(&self) -> bool {
+        self.reader.document_at_top(self.cx)
+    }
+    pub fn scroll_position(&self) -> ListOffset {
+        self.reader
+            .pane
+            .content
+            .read(self.cx)
+            .list_state()
+            .logical_scroll_top()
+    }
+    pub fn source_is_dirty(&self) -> bool {
+        self.reader.source_is_dirty(self.cx)
+    }
+    pub fn load_phase(&self) -> &str {
+        &self.reader.loading.as_ref().unwrap().phase
+    }
+    pub fn backlinks_visible(&self) -> bool {
+        self.reader.panels.visible(
+            reader_layout::Panel::Backlinks,
+            f32::from(self.reader.body_bounds.size.width),
+        )
+    }
+}
+
+impl ReaderMut<'_, '_> {
+    pub fn set_live_preview(&mut self, on: bool) {
+        self.reader.set_live_preview(on, self.window, self.cx)
+    }
+    pub fn cancel_creation(&mut self) {
+        self.reader.cancel_creation(self.window, self.cx)
+    }
+    pub fn refresh_inventory(&mut self, changes: okilum_core::Changes) {
+        self.reader.refresh_inventory(changes, self.window, self.cx)
+    }
+    pub fn focus_reader(&mut self) {
+        self.reader.focus_handle.focus(self.window, self.cx)
+    }
+    pub fn navigate_history(&mut self, delta: isize) {
+        self.reader.history_move(delta, self.window, self.cx)
+    }
+    pub fn scroll_to_start(&self) {
+        self.reader
+            .pane
+            .content
+            .read(self.cx)
+            .list_state()
+            .scroll_to(ListOffset::default())
+    }
+    pub fn notify(&mut self) {
+        self.cx.notify()
+    }
+    pub fn focus_content(&mut self) {
+        self.reader
+            .pane
+            .content
+            .read(self.cx)
+            .focus_handle()
+            .clone()
+            .focus(self.window, self.cx)
     }
 }
