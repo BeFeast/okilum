@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 133057,
+      "max_lines": 127081,
       "measured": {
-        "lines": 132057,
+        "lines": 126081,
         "commit": "Move reader_editor/link_complete inline tests into the reader_editor_link_complete integration harness (Fixes #4079, Refs #3241)",
-        "date": "2026-12-19",
-        "lowered_from": 133923,
-        "reason": "The inline #[cfg(test)] suite of src/reader_editor/link_complete.rs (reader_editor::link_complete::tests; 20 tests, ~1,065 lines) now runs from tests/reader_editor_link_complete.rs (tests/reader_editor/link_complete/tests.rs) against the reader-test-support library through reader_editor::link_complete::fixture, reusing UnitTestDefaults in reader_window_state.rs; the dead SOURCE_STATUS_BYTES counter in reader_editor.rs is removed. On 20d08db73 (132,923 lines) this commit measures 132,057 (-866 net), leaving 1,000 lines of headroom."
+        "date": "2026-12-20",
+        "lowered_from": 128609,
+        "reason": "The inline #[cfg(test)] suite of src/reader_editor/link_complete.rs (reader_editor::link_complete::tests; 20 tests, ~1,065 lines) now runs from tests/reader_editor_link_complete.rs (tests/reader_editor/link_complete/tests.rs) against the reader-test-support library through reader_editor::link_complete::fixture, reusing UnitTestDefaults in reader_window_state.rs; the dead SOURCE_STATUS_BYTES counter in reader_editor.rs is removed. On fe232a58d (127,609 lines) this commit measures 126,081 (-1,528 net), leaving 1,000 lines of headroom."
       },
       "raised": [
         {

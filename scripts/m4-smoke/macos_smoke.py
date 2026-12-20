@@ -1141,6 +1141,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                         return ok_k_local, err_k_local, True, "", ocr_local, False, cap_ok, cap_err, False
                     ok_type_local, err_type_local = send_keystroke_pid(active_proc.pid, search_query)
                     _, cap_ok, _, cap_err, ocr_local = snap_until(png5a, query_shown, 5.0)
+                    # Full-window OCR may merge the title with nearby text after typing.
+                    # Check the same frame's header before giving up on the palette.
+                    if cap_ok and not palette_shown(ocr_local):
+                        ocr_local = ocr_local + helper.ocr(png5a, crop=HEADER_CROP)
                     palette = cap_ok and palette_shown(ocr_local)
                     typed = cap_ok and query_shown(ocr_local)
                     return (
@@ -1408,16 +1412,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         send_key_code_pid(active_proc.pid, 53)  # Escape
                     # The reference header for 08b: wait until the strip names the target
                     # note with no palette over it (last frame kept on timeout).
-                    _, cap6b_ok, win6b, cap6b_err, header_ocr6 = snap_until(
+                    header_ready, cap6b_ok, win6b, cap6b_err, header_ocr6 = snap_until(
                         png6b,
                         lambda o: lib.header_names_note(o, note_rel),
                         5.0,
                         crop=HEADER_CROP,
                         settle_s=0.0,
                     )
-                    pre_quit_header = lib.extract_note_header(
-                        header_ocr6 if cap6b_ok else header_probe6
-                    )
+                    if header_ready:
+                        pre_quit_header = lib.extract_note_header(header_ocr6)
                     pre_quit_selection_px = (
                         helper.tree_selection_pixels(png6b, crop=TREE_SELECT_CROP) if cap6b_ok else 0
                     )
