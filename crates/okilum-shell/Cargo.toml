@@ -334,6 +334,11 @@ path = "tests/reader_editor_gutter.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_code_comforts"
+path = "tests/reader_editor_code_comforts.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_editor_live_preview"
 path = "tests/reader_editor_live_preview.rs"
 required-features = ["reader-test-support"]
@@ -341,6 +346,11 @@ required-features = ["reader-test-support"]
 [[test]]
 name = "reader_editor_link_complete"
 path = "tests/reader_editor_link_complete.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_paste_jobs"
+path = "tests/reader_editor_paste_jobs.rs"
 required-features = ["reader-test-support"]
 
 [[test]]

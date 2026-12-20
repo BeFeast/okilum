@@ -1857,12 +1857,18 @@ pub use reader_editor::code_operations_fixture as reader_editor_code_operations_
 /// Fixture entry points of `tests/reader_editor_context_menu.rs` (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::context_menu_fixture as reader_editor_context_menu_fixture;
+/// Fixture entry points of `tests/reader_editor_code_comforts.rs` (#4086, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_editor_code_comforts_fixture;
 /// Fixture entry points of `tests/reader_editor_link_complete.rs` (#4079, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::link_complete_fixture as reader_editor_link_complete_fixture;
 /// Fixture entry points of `tests/reader_editor_live_preview.rs` (#4073, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_editor_live_preview_fixture;
+/// Fixture entry points of `tests/reader_editor_paste_jobs.rs` (#4086, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_editor_paste_jobs_fixture;
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
