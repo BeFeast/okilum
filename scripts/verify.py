@@ -2099,6 +2099,13 @@ def run_app(args, scenario, output, result):
         dns_marker = None
         dns_min_attempts = 2
         try:
+            if scenario.get('accessibility'):
+                # Request AccessKit text runs on the rig's private session bus.
+                require(getattr(rig, 'dbus_pid', None), 'private D-Bus session required')
+                command('gdbus', 'call', '--session', '--dest', 'org.a11y.Bus',
+                        '--object-path', '/org/a11y/bus', '--method',
+                        'org.freedesktop.DBus.Properties.Set', 'org.a11y.Status',
+                        'IsEnabled', '<true>', env=rig.env)
             for spec in scenario.get('data_files', ()):
                 create_vault_text(data, spec)
             kibana_link = None
