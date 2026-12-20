@@ -50,7 +50,7 @@ GROUPS = {
     "heic": (
         [
             ("okilum-shell-platform", "--lib", "heic::tests"),
-            ("okilum-shell", None, "heic"),
+            ("okilum-shell", "reader_files", "heic"),
         ],
         [
             "issue2177_non_heif_bytes_never_reach_a_decoder",
@@ -75,7 +75,7 @@ GROUPS = {
 
 
 # okilum-shell integration targets that need the fixture library (#3241).
-READER_TEST_SUPPORT_TARGETS = {"reader_viewer"}
+READER_TEST_SUPPORT_TARGETS = {"reader_viewer", "reader_files"}
 
 
 def build_command(package, target, prefix):

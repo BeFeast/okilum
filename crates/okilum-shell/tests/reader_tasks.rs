@@ -1,6 +1,6 @@
-//! Snooze calendar integration harness (#3983, epic #3241).
+//! Tasks and Snooze calendar integration harness (#3983, epic #3241).
 //!
-//! The Task date menu's Snooze calendar Reader tests, compiled as their own
+//! Native query and Snooze calendar Reader tests, compiled as their own
 //! test binary against the `reader-test-support` library instead of inside the
 //! app's unit-test harness. The module path keeps every test name
 //! (`reader_tasks::snooze_tests::…`) identical to its former in-app path for
@@ -10,4 +10,9 @@
 #[cfg(unix)]
 mod reader_tasks {
     mod snooze_tests;
+    mod tests;
 }
+
+#[cfg(unix)]
+#[path = "support/reader_temp.rs"]
+mod reader_temp;
