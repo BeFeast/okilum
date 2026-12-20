@@ -76,7 +76,30 @@ pub struct Video<'a> {
     pub mime: &'a str,
 }
 
+/// A private, per-draft retry key. Never include this in metadata or logs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReportId(Uuid);
+
+impl ReportId {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let id = Uuid::parse_str(raw).ok();
+        ensure!(
+            id.is_some_and(|v| v.get_version_num() == 4
+                && v.get_variant() == uuid::Variant::RFC4122
+                && v.to_string() == raw),
+            "Invalid Feedback draft ID."
+        );
+        Ok(Self(id.unwrap()))
+    }
+}
+impl std::fmt::Debug for ReportId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReportId([private])")
+    }
+}
+
 pub struct Report<'a> {
+    pub report_id: Option<ReportId>,
     pub target: Target<'a>,
     pub text: &'a str,
     pub title: Option<&'a str>,
@@ -122,6 +145,7 @@ impl Report<'_> {
             !self.meta.as_object().is_some_and(|meta| meta
                 .keys()
                 .any(|key| key.eq_ignore_ascii_case("install_id")
+                    || key.eq_ignore_ascii_case("report_id")
                     || key.eq_ignore_ascii_case("reporter_name"))),
             "Feedback identity belongs in private multipart fields."
         );
@@ -152,6 +176,13 @@ impl Report<'_> {
         let mut form = Form::new()
             .text("text", self.text.to_owned())
             .text("kind", self.kind.wire());
+        if let Some(id) = self.report_id {
+            ensure!(
+                Some(id.0) != self.install_id,
+                "Feedback requires a distinct draft ID."
+            );
+            form = form.text("report_id", id.0.to_string());
+        }
         if let Some(id) = self.install_id {
             form = form.text("install_id", id.to_string());
         }

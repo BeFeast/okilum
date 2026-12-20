@@ -1076,6 +1076,7 @@ impl FeedbackView {
     }
     pub fn report_without_log(&self, cx: &App) -> Report {
         Report {
+            report_id: None,
             text: report_text(&self.text.read(cx).value(), sprint_enabled()),
             kind: self.kind,
             meta: self.meta.clone(),
@@ -1156,6 +1157,24 @@ impl FeedbackView {
                 SendState::Failed("Sending stopped because the draft could not be saved.".into());
             cx.notify();
             return;
+        }
+        // The immutable outbox identity survives retries and app restarts.
+        // Sprint reports use a separate ingestion contract.
+        let mut report = report;
+        if !sprint_enabled() {
+            if let Some(store) = &self.draft_store {
+                match store.report_id() {
+                    Ok(id) => report.report_id = Some(id),
+                    Err(error) => {
+                        self.send_abort = None;
+                        *self.send_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        self.state = SendState::Failed(error.to_string());
+                        self.checkpoint(cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
         }
         let sender = self.sender.clone();
         let selected_video = report.video.clone();

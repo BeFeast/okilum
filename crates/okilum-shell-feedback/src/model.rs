@@ -282,6 +282,7 @@ impl Metadata {
 }
 #[derive(Clone, Debug)]
 pub struct Report {
+    pub report_id: Option<oklabs_feedback_client::ReportId>,
     pub text: String,
     pub kind: Kind,
     pub meta: Metadata,
@@ -619,6 +620,7 @@ async fn send_to_async(endpoint: &str, report: &Report) -> Result<Receipt> {
         None
     };
     let payload = oklabs_feedback_client::Report {
+        report_id: report.report_id,
         target: TARGET,
         text: &report.text,
         title: title.as_deref(),
@@ -982,6 +984,7 @@ mod limits_tests {
             text: "Keep authored feedback".into(),
             kind: Kind::Bug,
             meta: tests::meta(),
+            report_id: None,
             identity: super::super::identity::Data::anonymous(),
             screenshot: Some(Arc::new(vec![1; 8])),
             log: Some("log".into()),
@@ -1024,6 +1027,7 @@ mod cancellation_tests {
             text: "Keep this draft".into(),
             kind: Kind::Bug,
             meta: tests::meta(),
+            report_id: None,
             identity: super::super::identity::Data::anonymous(),
             screenshot: Some(Arc::new(b"\x89PNG\r\n\x1a\n".to_vec())),
             log: None,

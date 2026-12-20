@@ -35,6 +35,17 @@ impl Outbox {
             revision: 0,
         }
     }
+    /// UUID-backed outboxes reuse one ID across checkpoints, cancellation,
+    /// restarts and lost responses. Never send the directory path.
+    pub fn report_id(&self) -> Result<crate::ReportId> {
+        ensure!(self.revision > 0, "Save the Feedback draft before sending.");
+        let name = self
+            .directory
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("Missing Feedback draft ID")?;
+        crate::ReportId::parse(name)
+    }
     fn latest(&self) -> Result<u64> {
         if !self.directory.try_exists()? {
             return Ok(0);

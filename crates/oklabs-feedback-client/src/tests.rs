@@ -14,6 +14,7 @@ const CREATED: &str =
 
 fn report() -> Report<'static> {
     Report {
+        report_id: None,
         target: TARGET,
         text: "a report",
         title: None,
@@ -94,6 +95,7 @@ fn multipart_preserves_field_order_and_attachment_bytes() {
         || {},
     );
     let report = Report {
+        report_id: Some(ReportId::parse("87a84a24-6a4a-48c8-b5ba-34352eea1ea8").unwrap()),
         title: Some("feature title"),
         screenshot: Some(png),
         log: Some("log text"),
@@ -122,6 +124,10 @@ fn multipart_preserves_field_order_and_attachment_bytes() {
     for (headers, body) in [
         ("name=\"text\"", b"a report".as_slice()),
         ("name=\"kind\"", b"fr"),
+        (
+            "name=\"report_id\"",
+            b"87a84a24-6a4a-48c8-b5ba-34352eea1ea8",
+        ),
         (
             "name=\"install_id\"",
             b"71973b67-77e5-4fde-9097-9e7301c4bc04",
@@ -625,4 +631,39 @@ fn corrupt_sent_screenshot_prevents_retirement() {
     let (_, errors) = discover::<serde_json::Value>(dir.path(), |_| Ok(())).unwrap();
     assert_eq!(errors.len(), 1);
     assert!(dir.path().join("sent-00/1.json").exists());
+}
+
+#[test]
+fn checkpoint_and_restart_reuse_only_the_private_draft_id() {
+    let root = tempfile::tempdir().unwrap();
+    let name = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+    let dir = root.path().join(name);
+    let mut outbox = Outbox::new(dir.clone());
+    assert!(outbox.report_id().is_err());
+    outbox.save(draft(), None).unwrap();
+    let key = outbox.report_id().unwrap();
+    outbox.begin_send(draft(), None).unwrap();
+    let (loaded, _) = Outbox::load::<serde_json::Value>(dir).unwrap();
+    assert_eq!(loaded.report_id().unwrap(), key);
+    assert!(!format!("{key:?}").contains(name));
+    for invalid in [
+        "bad",
+        "87a84a24-6a4a-18c8-b5ba-34352eea1ea8",
+        &name.to_uppercase(),
+    ] {
+        assert!(ReportId::parse(invalid).is_err());
+    }
+    assert!(Report {
+        report_id: Some(key),
+        install_id: Some(name.parse().unwrap()),
+        ..report()
+    }
+    .multipart()
+    .is_err());
+    assert!(Report {
+        meta: serde_json::json!({"REPORT_ID": name}),
+        ..report()
+    }
+    .multipart()
+    .is_err());
 }

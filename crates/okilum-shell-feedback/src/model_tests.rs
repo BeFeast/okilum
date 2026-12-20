@@ -30,6 +30,7 @@ fn report() -> Report {
         text: "A report with Ελληνικά and an idea 💡".into(),
         kind: Kind::Bug,
         meta: meta(),
+        report_id: None,
         identity: super::super::identity::Data::anonymous(),
         screenshot: None,
         log: None,
