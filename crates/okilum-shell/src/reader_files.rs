@@ -200,7 +200,10 @@ pub(crate) struct FilePreview {
     pub audio: Option<Entity<reader_audio::AudioView>>,
     pub canvas: Option<Entity<reader_canvas::CanvasView>>,
     pub drawing: Option<Entity<reader_drawing::FileHandle>>,
-    #[cfg(any(target_os = "macos", all(test, unix)))]
+    #[cfg(any(
+        target_os = "macos",
+        all(any(test, feature = "reader-test-support"), unix)
+    ))]
     pub thumbnail: Option<Entity<reader_thumbnail::Thumbnail>>,
     /// The log view, for a log opened in the quick viewer (#602).
     pub log: Option<Entity<reader_log::LogView>>,
@@ -220,7 +223,10 @@ impl FilePreview {
             .unwrap_or("")
             .to_ascii_lowercase();
         Ok(Self {
-            #[cfg(any(target_os = "macos", all(test, unix)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(any(test, feature = "reader-test-support"), unix)
+            ))]
             thumbnail: None,
             pdf: None,
             log: None,
@@ -782,14 +788,20 @@ impl Reader {
                 },
             )
         });
-        #[cfg(any(target_os = "macos", all(test, unix)))]
+        #[cfg(any(
+            target_os = "macos",
+            all(any(test, feature = "reader-test-support"), unix)
+        ))]
         let thumbnail_scroll = preview.thumbnail.clone().map(|thumbnail| {
             (
                 thumbnail.into_any_element(),
                 SharedString::from(preview.details.clone()),
             )
         });
-        #[cfg(not(any(target_os = "macos", all(test, unix))))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(any(test, feature = "reader-test-support"), unix)
+        )))]
         let thumbnail_scroll = None;
         let typed = preview.virtual_log.is_some()
             || preview.audio.is_some()
@@ -890,4 +902,14 @@ fn file_image(preview: &FilePreview, window: &mut Window, cx: &mut App) -> Optio
         Some(cache) => image.with_cache(cache.clone()).into_any_element(),
         None => image.into_any_element(),
     })
+}
+
+#[cfg(all(feature = "reader-test-support", not(test)))]
+impl FilePreview {
+    pub(crate) fn has_subscription(&self) -> bool {
+        self._live.is_some()
+    }
+    pub(crate) fn live_identity(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.live_identity)
+    }
 }
