@@ -6,19 +6,6 @@ pub(crate) use okilum_shell_viewers::reader_viewer_chrome::*;
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 
-/// Measures a fresh frame's `debug_bounds` for unit tests in `reader_files` and `reader_archive`.
-#[cfg(test)]
-pub(crate) fn measured_bounds(
-    visual: &mut VisualTestContext,
-    selector: &'static str,
-) -> Option<Bounds<Pixels>> {
-    visual.update(|window, cx| {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    });
-    visual.debug_bounds(selector)
-}
-
 // The «Open with» popup as built, for the app's tests and the file viewer
 // harness (tests/reader_viewer_chrome.rs).
 #[cfg(any(test, feature = "reader-test-support"))]

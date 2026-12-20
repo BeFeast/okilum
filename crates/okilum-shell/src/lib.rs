@@ -229,8 +229,6 @@ use reader_markdown::{
     markdown_plugins, note_outline, reader_plugins, reader_plugins_at, reader_text_style,
     MarkdownImage, MarkdownScope,
 };
-#[cfg(test)]
-use reader_sidebar_view::reader_item_menu;
 use reader_sidebar_view::{
     SideItem, SidebarAction, SidebarNameItem, TreeKey, HIDDEN_FILES_MENU, TREE_ROW_HEIGHT,
     VAULT_ACCENT_LINE,
