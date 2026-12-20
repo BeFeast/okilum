@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 121150,
+      "max_lines": 119644,
       "measured": {
-        "lines": 120150,
+        "lines": 118644,
         "commit": "Extract Feedback recovery, hover and timeline integration suites (Fixes #4098, Refs #3241)",
         "date": "2026-12-20",
         "lowered_from": 122633,
-        "reason": "Move reader_feedback::recovery_mounted_tests (7), reader_hover::tests (7) and reader_timeline::tests (3) into reader-test-support targets reader_feedback_recovery, reader_hover and reader_timeline. Shared OpenReader fixture access keeps Reader private. Leave 1,000 lines of headroom."
+        "reason": "Move reader_feedback::recovery_mounted_tests (7), reader_hover::tests (7) and reader_timeline::tests (3) into reader-test-support targets reader_feedback_recovery, reader_hover and reader_timeline. Shared OpenReader fixture access keeps Reader private. Leave 1,000 lines of headroom. After merging main efacef8bb (#4097, 120,127 lines) the crate measures 118,644, leaving 1,000 lines of headroom."
       },
       "raised": [
         {
