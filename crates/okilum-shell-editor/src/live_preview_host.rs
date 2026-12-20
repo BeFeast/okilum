@@ -745,6 +745,15 @@ impl LivePreviewHost {
         cx.notify();
     }
 
+    /// Resolve a window point against the painted leaves only while their
+    /// byte offsets still belong to the current editor revision.
+    pub fn source_offset_for_point(&self, at: Point<Pixels>, cx: &App) -> Option<usize> {
+        if self.snapshot.as_ref()?.stamp != self.input.read(cx).source_stamp() {
+            return None;
+        }
+        self.source_at(at)
+    }
+
     fn source_at(&self, at: Point<Pixels>) -> Option<usize> {
         let geometry = self.geometry.borrow();
         // A hanging prefix leaf and its text leaf share the first row's y

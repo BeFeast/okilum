@@ -864,3 +864,53 @@ fn dropped_text_in_edit_is_inserted(cx: &mut TestAppContext) {
         assert_eq!(source.replacen("XYZ", "", 1), NOTE);
     });
 }
+
+const DROP_NOTE: &str =
+    "---\ncategory: example\n---\n\nFirst paragraph.\n\nSecond paragraph.\n\nFinal paragraph.\n";
+
+fn live_target(
+    reader: &PasteJobsReader,
+    visual: &mut VisualTestContext,
+    needle: &str,
+) -> Point<Pixels> {
+    visual.update(|window, cx| reader.open_live_preview(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("ctrl-home");
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.read(|cx| reader.live_point(DROP_NOTE.find(needle).unwrap(), cx))
+}
+
+#[gpui::test]
+fn live_drop_uses_the_painted_byte_in_a_later_paragraph(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = reader_on(cx, DROP_NOTE);
+    let target = live_target(&reader, visual, " paragraph.\n\nFinal");
+    drop_data_at(visual, target, &[("public.utf8-plain-text", b"Marker")]);
+    let (source, _) = source_and_line(&reader, visual, "Marker");
+    assert_eq!(source, DROP_NOTE.replace("Second", "SecondMarker"));
+}
+
+#[gpui::test]
+fn live_drop_over_frontmatter_appends_after_the_body(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = reader_on(cx, DROP_NOTE);
+    let target = live_target(&reader, visual, "example");
+    drop_data_at(visual, target, &[("public.utf8-plain-text", b"Marker")]);
+    let (source, _) = source_and_line(&reader, visual, "Marker");
+    assert_eq!(source, format!("{DROP_NOTE}Marker"));
+}
+
+#[gpui::test]
+fn live_drop_png_uses_the_same_painted_byte(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = reader_on(cx, DROP_NOTE);
+    let target = live_target(&reader, visual, " paragraph.\n\nFinal");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    drop_data_at(visual, target, &[("public.png", png.get_ref())]);
+    let (source, _) = source_and_line(&reader, visual, "![[");
+    let (before, rest) = source.split_once("![[").expect("image embedded");
+    let (_, after) = rest.split_once("]]").unwrap();
+    assert!(before.ends_with("Second"), "{source:?}");
+    assert_eq!(format!("{before}{after}"), DROP_NOTE);
+}

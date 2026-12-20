@@ -240,7 +240,7 @@ impl Reader {
     }
 
     /// Files dropped onto the note: the same router as a paste of their
-    /// URLs, at the drop point (the caret when the point has no offset).
+    /// URLs, at the drop point or the end of the note if layout is unavailable.
     /// Dropped text, rich text, URLs and image data (#1615): the same router
     /// as a paste of them.
     pub(crate) fn drop_on_editor(
@@ -249,19 +249,23 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.source_input() else {
+        let Some(editing) = self.pane.editing.as_ref() else {
             return;
         };
         if dropped.is_empty() {
             return;
         }
+        let input = editing.input.clone();
         let position = window.mouse_position();
-        let offset = {
-            let state = input.read(cx);
-            state
-                .source_offset_for_point(position)
-                .unwrap_or_else(|| state.cursor())
-        };
+        let offset = if editing.live_host_painted() {
+            editing
+                .live_host
+                .read(cx)
+                .source_offset_for_point(position, cx)
+        } else {
+            input.read(cx).source_offset_for_point(position)
+        }
+        .unwrap_or_else(|| input.read(cx).text().len());
         self.route_dropped(input, dropped, DropAt::Inline(offset), window, cx);
     }
 
@@ -401,7 +405,19 @@ impl Reader {
         let original = input.read(cx).value().to_string();
         let source = original.clone();
         let (source, offset, slot) = match at {
-            DropAt::Inline(offset) => (source, offset, None),
+            DropAt::Inline(offset) => {
+                // The nearest painted leaf can be YAML, including its opening
+                // delimiter. Guard the shared text and attachment route (#4117).
+                let offset = if self.live_preview_shown()
+                    && offset
+                        < source.len() - okilum_core::render::without_frontmatter(&source).len()
+                {
+                    source.len()
+                } else {
+                    offset
+                };
+                (source, offset, None)
+            }
             DropAt::Block(offset) => {
                 let slot = BlockSlot::new(&source, offset);
                 (

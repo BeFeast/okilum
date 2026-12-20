@@ -207,6 +207,16 @@ impl PasteJobsReader {
             .viewport_bounds()
     }
 
+    pub fn live_point(&self, offset: usize, cx: &App) -> Point<Pixels> {
+        let editing = self.entity.read(cx).pane.editing.as_ref().unwrap();
+        assert!(editing.live_host_painted());
+        assert_eq!(editing.input().read(cx).cursor(), 0);
+        editing
+            .range_to_bounds(&(offset..offset), cx)
+            .expect("painted byte")
+            .center()
+    }
+
     pub fn body_bounds_center(&self, cx: &App) -> Point<Pixels> {
         self.entity.read(cx).body_bounds.center()
     }
