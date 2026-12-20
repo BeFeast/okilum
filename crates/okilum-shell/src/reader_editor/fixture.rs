@@ -79,6 +79,7 @@ pub struct Opts {
     pub index_dir: Option<PathBuf>,
     pub session_directory: Option<PathBuf>,
     pub defer_loading: bool,
+    pub panel_settings_override: Option<PathBuf>,
 }
 
 impl From<Opts> for crate::Opts {
@@ -90,6 +91,7 @@ impl From<Opts> for crate::Opts {
             index_dir: opts.index_dir,
             session_directory: opts.session_directory,
             defer_loading: opts.defer_loading,
+            panel_settings_override: opts.panel_settings_override,
             ..Default::default()
         }
     }
@@ -589,3 +591,5 @@ impl EditorMut<'_, '_> {
         self.reader.image_command(action, window, self.cx);
     }
 }
+
+mod reader_views;

@@ -561,6 +561,17 @@ required-features = ["reader-test-support"]
 name = "reader_startup"
 path = "tests/reader_startup.rs"
 required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_table_copy"
+path = "tests/reader_table_copy.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_typed_view"
+path = "tests/reader_typed_view.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
@@ -588,7 +599,7 @@ welcome-ui-harness = []
 # Non-publishing Reader integration test support (#3517): exposes fixture entry
 # points on okilum_shell for tests/*.rs harnesses. Never a release feature;
 # normal app builds exclude test support.
-reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation", "okilum-shell-platform/test-support", "okilum-shell-kit/test-support"]
+reader-test-support = ["gpui/test-support", "okilum-write-authority/test-isolation", "okilum-shell-platform/test-support", "okilum-shell-kit/test-support", "okilum-shell-viewers/test-support"]
 
 [dependencies]
 oklabs-feedback-client = { path = "../oklabs-feedback-client" }

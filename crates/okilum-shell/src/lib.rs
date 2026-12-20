@@ -192,7 +192,10 @@ mod reader_tasks;
 #[cfg(any(unix, windows))]
 mod reader_templates;
 mod reader_text_zoom;
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(any(
+    target_os = "macos",
+    all(any(test, feature = "reader-test-support"), unix)
+))]
 mod reader_thumbnail;
 #[cfg(any(unix, windows))]
 mod reader_timeline;
