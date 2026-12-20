@@ -302,3 +302,66 @@ impl ReaderMut<'_, '_> {
         self.reader.start_incremental(changes, self.window, self.cx);
     }
 }
+
+// The own-save and warm-reopen tests use the common launch options and defaults.
+use crate::reader_open::fixture::{Opts as LaunchOpts, ReaderMut as OpenMut, ReaderView};
+
+impl<'a> ReaderView<'a> {
+    pub fn vault_arc(&self) -> &'a Arc<okilum_core::Vault> {
+        &self.reader.vault
+    }
+    pub fn backlink_title(&self, path: &str) -> Option<&'a str> {
+        self.reader.backlink_titles.get(path).map(String::as_str)
+    }
+    pub fn source_stamp(&self) -> okilum_shell_editor::projection::SourceStamp {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .input()
+            .read(self.cx)
+            .source_stamp()
+    }
+    pub fn loading_generation(&self) -> u64 {
+        self.reader.loading.as_ref().unwrap().generation
+    }
+    pub fn loading_active(&self) -> bool {
+        self.reader.loading.as_ref().unwrap().active
+    }
+    pub fn search_index(&self) -> Option<&'a Arc<Searcher>> {
+        self.reader.searcher.as_ref()
+    }
+    pub fn has_incremental_state(&self) -> bool {
+        self.reader.incremental_state.is_some()
+    }
+    pub fn incremental_active(&self) -> bool {
+        self.reader.incremental_active
+    }
+}
+
+impl OpenMut<'_, '_> {
+    pub fn share_session(&mut self) -> bool {
+        self.reader.share_session().is_some()
+    }
+    pub fn set_source_value(&mut self, value: &str) {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .unwrap()
+            .set_value(value, self.window, self.cx);
+    }
+    pub fn start_loading(&mut self, opts: LaunchOpts) {
+        self.reader.start_loading(opts.into(), self.window, self.cx);
+    }
+    pub fn refresh_inventory(&mut self, changes: okilum_core::Changes) {
+        self.reader.refresh_inventory(changes, self.window, self.cx);
+    }
+    pub fn hold_incremental(&mut self, hold: async_channel::Receiver<()>) {
+        self.reader.incremental_hold = Some(hold);
+    }
+    pub fn change_deferred(&self, path: &str) -> bool {
+        self.reader.deferred_vault_changes.changed.contains(path)
+    }
+}

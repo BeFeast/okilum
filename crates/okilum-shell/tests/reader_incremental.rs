@@ -10,4 +10,5 @@ mod work;
 mod reader_incremental {
     mod reconcile_tests;
     mod save_work_tests;
+    mod tests;
 }
