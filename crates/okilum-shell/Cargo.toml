@@ -387,6 +387,16 @@ path = "tests/reader_trash.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_context_menu"
+path = "tests/reader_context_menu.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_external_changes"
+path = "tests/reader_external_changes.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_single_folder_watch"
 path = "tests/reader_single_folder_watch.rs"
 required-features = ["reader-test-support"]

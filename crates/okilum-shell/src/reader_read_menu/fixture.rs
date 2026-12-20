@@ -69,6 +69,14 @@ impl ReadMenuReader {
         self.entity.read(cx).quick_open.open
     }
 
+    pub fn select_all(&self, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.pane
+                .content
+                .update(cx, |content, cx| content.select_all(cx));
+        });
+    }
+
     pub fn clear_selection(&self, cx: &mut App) {
         self.entity.update(cx, |r, cx| {
             r.pane

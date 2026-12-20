@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 111510,
+      "max_lines": 111054,
       "measured": {
-        "lines": 110510,
-        "commit": "Shell split: extract Trash and list key tests (Fixes #4121, Refs #3241)",
+        "lines": 110054,
+        "commit": "Shell split: extract Reader context menu and external change tests (Fixes #4125, Refs #3241)",
         "date": "2026-12-20",
-        "lowered_from": 113550,
-        "reason": "Moved reader_trash (9 tests) and reader_editor_lists (9) to reader-test-support integration targets. From 05ce10ec0 (112,550 lines) to 111,437 lines (-1,113 net), leaving 1,000 lines of headroom. After merging main 04ec2d0e7 (#4119, 111,623 lines) the crate measures 110,510, leaving 1,000 lines of headroom."
+        "lowered_from": 111510,
+        "reason": "Moved reader_context_menu (2 tests) and reader_external_changes (3) to reader-test-support integration targets. The crate measures 110,054 lines, leaving 1,000 lines of headroom."
       },
       "raised": [
         {
