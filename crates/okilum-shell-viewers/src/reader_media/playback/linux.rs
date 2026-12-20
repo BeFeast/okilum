@@ -21,7 +21,43 @@ use std::{
 
 // Raw BGRA carries no timestamps. Keep FFmpeg's output cadence and the
 // playback clock on the same time base, including for variable-rate inputs.
-const FPS: u32 = 30;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FrameRate(f64);
+
+impl Default for FrameRate {
+    fn default() -> Self {
+        Self(30.)
+    }
+}
+
+impl FrameRate {
+    fn from_stream(line: &str) -> Self {
+        // FFmpeg reports the average as fps and the nominal rate as tbr.
+        // Disagreement suggests VFR. Never infer a cadence from tbn (time base).
+        let field = |suffix: &str| {
+            line.split(',')
+                .find_map(|part| part.trim().strip_suffix(suffix))
+        };
+        let parse = |value: &str| {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n > 0.)
+        };
+        let Some(fps) = field(" fps").and_then(parse) else {
+            return Self::default();
+        };
+        if field(" tbr").is_some_and(|value| parse(value) != Some(fps)) {
+            return Self::default();
+        }
+        Self(fps.min(60.))
+    }
+
+    fn pts(self, index: u64) -> Duration {
+        Duration::from_secs_f64(index as f64 / self.0)
+    }
+}
+
 #[cfg(test)]
 const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 const FRAME_QUEUE_CAP: usize = 4;
@@ -144,17 +180,20 @@ enum SyncAction {
     DropLate,
 }
 
-fn frame_pts(index: u64) -> Duration {
-    Duration::from_secs_f64(index as f64 / FPS as f64)
-}
-
-fn sync_decision(pts: Duration, clock_pos: Duration, has_queued_frames: bool) -> SyncAction {
-    if pts > clock_pos {
-        SyncAction::Wait((pts - clock_pos).min(Duration::from_millis(20)))
-    } else if clock_pos.saturating_sub(pts) >= frame_pts(1) && has_queued_frames {
-        SyncAction::DropLate
-    } else {
-        SyncAction::Present
+impl FrameRate {
+    fn sync_decision(
+        self,
+        pts: Duration,
+        clock_pos: Duration,
+        has_queued_frames: bool,
+    ) -> SyncAction {
+        if pts > clock_pos {
+            SyncAction::Wait((pts - clock_pos).min(Duration::from_millis(20)))
+        } else if clock_pos.saturating_sub(pts) >= self.pts(1) && has_queued_frames {
+            SyncAction::DropLate
+        } else {
+            SyncAction::Present
+        }
     }
 }
 
@@ -653,6 +692,15 @@ pub(super) fn thumbnail(root: &Path, relative: &str, at: Duration) -> anyhow::Re
 
 fn still_frame(root: &Path, relative: &str, at: Duration, limit: u32) -> anyhow::Result<Poster> {
     let (file, container) = open_video(root, relative)?;
+    still_frame_from_file(file, container, at, limit)
+}
+
+fn still_frame_from_file(
+    file: File,
+    container: VideoContainer,
+    at: Duration,
+    limit: u32,
+) -> anyhow::Result<Poster> {
     let scale = format!(
         "scale=w='max(2,trunc(min(min(iw,{limit}),{limit}*dar)/2)*2)':h='max(2,trunc(ow/dar/2)*2)',setsar=1"
     );
@@ -759,6 +807,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
         width <= POSTER_LIMIT && height <= POSTER_LIMIT,
         "Video poster exceeds the decoding limit."
     );
+    let mut frame_rate = FrameRate::default();
     let mut codec = None;
     let mut display_size = None;
     // The mapped stream, which need not be the first stream when cover art exists.
@@ -796,6 +845,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
                         (f64::from(w) * sin.abs() + f64::from(h) * cos.abs()).round() as u32,
                     )
                 });
+                frame_rate = FrameRate::from_stream(line);
                 codec = name.map(super::codec_label);
                 break;
             }
@@ -811,7 +861,10 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
     }
     let frame = image::RgbaImage::from_raw(width, height, pixels)
         .ok_or_else(|| anyhow::anyhow!("FFmpeg returned an incomplete video poster."))?;
-    Ok(Poster::new(frame, display_size, codec))
+    Ok(Poster {
+        frame_rate,
+        ..Poster::new(frame, display_size, codec)
+    })
 }
 
 pub(super) fn run_session(
@@ -826,6 +879,15 @@ pub(super) fn run_session(
     let fd_path = format!("/proc/self/fd/{}", video_file.as_raw_fd());
     let (frame_width, frame_height) = options.frame_size.unwrap_or((WIDTH, HEIGHT));
     let audio_file = File::open(&fd_path)?;
+    // Inline embeds and playback started before the poster arrives have no
+    // cached metadata. Probe a tiny still from the same checked file.
+    let frame_rate = options.frame_rate.unwrap_or_else(|| {
+        File::open(&fd_path)
+            .ok()
+            .and_then(|file| still_frame_from_file(file, container, Duration::ZERO, 16).ok())
+            .map(|poster| poster.frame_rate)
+            .unwrap_or_default()
+    });
 
     let paused = Arc::new(AtomicBool::new(false));
     let paused_decode = paused.clone();
@@ -840,7 +902,10 @@ pub(super) fn run_session(
             decode_video(
                 video_file,
                 container,
-                options.frame_size,
+                VideoOutput {
+                    frame_size: options.frame_size,
+                    frame_rate,
+                },
                 options.from,
                 frame_tx,
                 paused_decode,
@@ -968,7 +1033,7 @@ pub(super) fn run_session(
                 }
             }
             if let Some(frame) = pending.take() {
-                let pts = frame_pts(frame.index);
+                let pts = frame_rate.pts(frame.index);
                 let now = Instant::now();
                 let now_pos = clock.position(audio.position(), now);
                 if options.frame_size.is_some()
@@ -977,7 +1042,7 @@ pub(super) fn run_session(
                     last_position = now;
                     let _ = ui_tx.try_send(UiEvent::Position(options.from + now_pos));
                 }
-                match sync_decision(pts, now_pos, !frame_rx.is_empty()) {
+                match frame_rate.sync_decision(pts, now_pos, !frame_rx.is_empty()) {
                     SyncAction::Wait(delay) => {
                         pending = Some(frame);
                         if !wait_command(
@@ -1130,10 +1195,16 @@ fn wait_command(
     }
 }
 
+#[derive(Default)]
+struct VideoOutput {
+    frame_size: Option<(u32, u32)>,
+    frame_rate: FrameRate,
+}
+
 fn decode_video(
     file: File,
     container: VideoContainer,
-    frame_size: Option<(u32, u32)>,
+    output: VideoOutput,
     from: Duration,
     frame_tx: Sender<DecodedFrame>,
     paused: Arc<AtomicBool>,
@@ -1143,11 +1214,13 @@ fn decode_video(
     reader.set_read_timeout(Some(Duration::from_millis(100)))?;
     let decode_threads =
         video_decode_threads(thread::available_parallelism().ok().map(usize::from)).to_string();
+    let frame_size = output.frame_size;
+    let fps = output.frame_rate.0;
     let filter = frame_size.map_or_else(
         || format!(
-            "fps={FPS},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+            "fps={fps},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
         ),
-        |(width, height)| format!("fps={FPS},scale={width}:{height},setsar=1"),
+        |(width, height)| format!("fps={fps},scale={width}:{height},setsar=1"),
     );
     let (width, height) = frame_size.unwrap_or((WIDTH, HEIGHT));
     // Pass the already checked, seekable file as stdin. A file protocol and
@@ -1332,7 +1405,7 @@ mod tests {
     fn poster_uses_the_mapped_video_stream_and_its_rotation() {
         let diagnostics = "\
   Stream #0:0: Video: mjpeg, yuvj420p, 600x600 (attached pic)
-  Stream #0:1[0x2](und): Video: h264 (High), yuv420p, 1920x1080, 30 fps
+  Stream #0:1[0x2](und): Video: h264 (High), yuv420p, 1920x1080, 25 fps, 25 tbr
     Side data:
       displaymatrix: rotation of -90.00 degrees
 Stream mapping:
@@ -1340,6 +1413,7 @@ Stream mapping:
 Output #0, rawvideo, to 'pipe:1':
   Stream #0:0: Video: rawvideo, rgba, 2x4, 30 fps";
         let poster = poster_from_output(vec![0; 2 * 4 * 4], diagnostics).unwrap();
+        assert_eq!(poster.frame_rate, FrameRate(25.));
         assert_eq!(poster.frame_size(), (2, 4));
         assert_eq!(poster.display_size, Some((1080, 1920)));
         assert_eq!(poster.codec.as_deref(), Some("H.264"));
@@ -1416,35 +1490,63 @@ Output #0, rawvideo, to 'pipe:1':
     }
 
     #[test]
-    fn video_paces_thirty_frames_per_second_and_skips_obsolete_frames() {
-        assert_eq!(frame_pts(30), Duration::from_secs(1));
+    fn source_rate_paces_frames_and_bounds_lateness() {
+        for fps in [24, 25, 30, 60, 120] {
+            let rate = FrameRate::from_stream(&format!("Video: h264, {fps} fps, {fps} tbr"));
+            assert_eq!(rate.pts(fps.min(60)), Duration::from_secs(1));
+            assert_eq!(
+                rate.sync_decision(Duration::ZERO, rate.pts(1), true),
+                SyncAction::DropLate
+            );
+            assert_eq!(
+                rate.sync_decision(Duration::ZERO, rate.pts(1), false),
+                SyncAction::Present
+            );
+        }
         assert_eq!(
-            sync_decision(frame_pts(0), frame_pts(1), true),
-            SyncAction::DropLate
+            FrameRate::from_stream("29.97 fps, 29.97 tbr"),
+            FrameRate(29.97)
         );
     }
 
     #[test]
+    fn uncertain_cadence_uses_thirty_fps() {
+        for line in [
+            "",
+            "90k tbn",
+            "0 fps",
+            "0/0 fps",
+            "-1 fps",
+            "NaN fps",
+            "inf fps",
+            "23.5 fps, 60 tbr",
+        ] {
+            assert_eq!(FrameRate::from_stream(line), FrameRate(30.), "{line}");
+        }
+    }
+
+    #[test]
     fn sync_decision_waits_presents_and_drops_late_frames() {
+        let rate = FrameRate::default();
         assert_eq!(
-            sync_decision(Duration::from_millis(500), Duration::from_millis(490), true),
+            rate.sync_decision(Duration::from_millis(500), Duration::from_millis(490), true),
             SyncAction::Wait(Duration::from_millis(10))
         );
         assert_eq!(
-            sync_decision(Duration::from_millis(500), Duration::from_millis(400), true),
+            rate.sync_decision(Duration::from_millis(500), Duration::from_millis(400), true),
             SyncAction::Wait(Duration::from_millis(20))
         );
         assert_eq!(
-            sync_decision(Duration::from_millis(500), Duration::from_millis(520), true),
+            rate.sync_decision(Duration::from_millis(500), Duration::from_millis(520), true),
             SyncAction::Present
         );
         assert_eq!(
-            sync_decision(Duration::from_millis(500), Duration::from_millis(800), true),
+            rate.sync_decision(Duration::from_millis(500), Duration::from_millis(800), true),
             SyncAction::DropLate
         );
         // Never drop when there are no newer frames queued.
         assert_eq!(
-            sync_decision(
+            rate.sync_decision(
                 Duration::from_millis(500),
                 Duration::from_millis(800),
                 false
@@ -1602,7 +1704,7 @@ Output #0, rawvideo, to 'pipe:1':
                 decode_video(
                     file,
                     container,
-                    None,
+                    VideoOutput::default(),
                     Duration::ZERO,
                     frame_tx,
                     paused,
@@ -1650,7 +1752,7 @@ Output #0, rawvideo, to 'pipe:1':
         let result = decode_video(
             corrupt,
             VideoContainer::Matroska,
-            None,
+            VideoOutput::default(),
             Duration::ZERO,
             frame_tx,
             paused,
@@ -1741,7 +1843,10 @@ Output #0, rawvideo, to 'pipe:1':
             decode_video(
                 file,
                 VideoContainer::Mp4,
-                Some(size),
+                VideoOutput {
+                    frame_size: Some(size),
+                    frame_rate: poster.frame_rate,
+                },
                 Duration::ZERO,
                 frame_tx,
                 Arc::new(AtomicBool::new(false)),
