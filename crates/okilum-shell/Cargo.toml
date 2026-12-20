@@ -354,6 +354,21 @@ path = "tests/reader_editor_paste_jobs.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_open_note_sync"
+path = "tests/reader_editor_open_note_sync.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_code_operations"
+path = "tests/reader_editor_code_operations.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_tables_idle"
+path = "tests/reader_editor_tables_idle.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_editor_autosave"
 path = "tests/reader_editor_autosave.rs"
 required-features = ["reader-test-support"]

@@ -1870,9 +1870,15 @@ pub use reader_editor::link_complete_fixture as reader_editor_link_complete_fixt
 /// Fixture entry points of `tests/reader_editor_live_preview.rs` (#4073, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_editor_live_preview_fixture;
+/// Fixture entry points of `tests/reader_editor_open_note_sync.rs` (#4096, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_editor_open_note_sync_fixture;
 /// Fixture entry points of `tests/reader_editor_paste_jobs.rs` (#4086, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_editor_paste_jobs_fixture;
+/// Fixture entry points of `tests/reader_editor_tables_idle.rs` (#4096, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub mod reader_editor_tables_idle_fixture;
 /// Fixture entry points of `tests/reader_editor_note_open_mode.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_editor::note_open_mode_fixture as reader_editor_note_open_mode_fixture;
