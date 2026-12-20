@@ -488,6 +488,40 @@ impl WeakReader {
 }
 
 impl OpenReader {
+    /// Mount a Reader in a GPUI test window with the caller's launch options.
+    pub fn mount(
+        cx: &mut gpui::TestAppContext,
+        opts: Opts,
+    ) -> (Self, &mut gpui::VisualTestContext) {
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = new_reader(opts, window, cx);
+            let root = root_view(&view, window, cx);
+            reader = Some(view);
+            root
+        });
+        (reader.unwrap(), visual)
+    }
+
+    pub fn read_with<R>(
+        &self,
+        visual: &gpui::VisualTestContext,
+        f: impl FnOnce(ReaderView<'_>, &App) -> R,
+    ) -> R {
+        self.0
+            .read_with(visual, |reader, cx| f(ReaderView { reader, cx }, cx))
+    }
+
+    pub fn update_visual<R>(
+        &self,
+        visual: &mut gpui::VisualTestContext,
+        f: impl FnOnce(&mut ReaderMut<'_, '_>) -> R,
+    ) -> R {
+        self.0.update_in(visual, |reader, window, cx| {
+            f(&mut ReaderMut { reader, window, cx })
+        })
+    }
+
     pub fn read<'a>(&self, cx: &'a App) -> ReaderView<'a> {
         ReaderView {
             reader: self.0.read(cx),
@@ -535,8 +569,8 @@ impl OpenReader {
 
 /// Read access to one Reader's state.
 pub struct ReaderView<'a> {
-    reader: &'a Reader,
-    cx: &'a App,
+    pub(crate) reader: &'a Reader,
+    pub(crate) cx: &'a App,
 }
 
 impl<'a> ReaderView<'a> {
@@ -639,12 +673,19 @@ impl<'a> ReaderView<'a> {
 
 /// One Reader inside its window's update.
 pub struct ReaderMut<'a, 'b> {
-    reader: &'a mut Reader,
-    window: &'a mut Window,
-    cx: &'a mut Context<'b, Reader>,
+    pub(crate) reader: &'a mut Reader,
+    pub(crate) window: &'a mut Window,
+    pub(crate) cx: &'a mut Context<'b, Reader>,
 }
 
 impl ReaderMut<'_, '_> {
+    pub fn view(&self) -> ReaderView<'_> {
+        ReaderView {
+            reader: self.reader,
+            cx: self.cx,
+        }
+    }
+
     pub fn open_note(&mut self, rel: &str) {
         self.reader.open_note(rel, None, self.window, self.cx);
     }

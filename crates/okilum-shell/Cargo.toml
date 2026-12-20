@@ -79,6 +79,21 @@ path = "tests/reader_har.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_feedback_recovery"
+path = "tests/reader_feedback_recovery.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_hover"
+path = "tests/reader_hover.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_timeline"
+path = "tests/reader_timeline.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_feedback"
 path = "tests/reader_feedback.rs"
 required-features = ["reader-test-support"]

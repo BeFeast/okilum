@@ -14,6 +14,16 @@ pub fn init(state: PathBuf, cx: &mut App) {
         "the harness runs only inside write-authority test isolation"
     );
     crate::reader_features::test_init(cx);
+    install_diagnostics(state, cx);
+}
+
+/// Recovery tests use the unit-test panel and first-publication defaults.
+pub fn init_recovery(state: PathBuf, cx: &mut App) {
+    crate::reader_open::fixture::test_init(cx);
+    install_diagnostics(state, cx);
+}
+
+fn install_diagnostics(state: PathBuf, cx: &mut App) {
     cx.set_global(reader_diagnostics::LaunchTrace(
         reader_diagnostics::Trace::new(Some(state), None),
     ));
