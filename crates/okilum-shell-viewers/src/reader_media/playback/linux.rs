@@ -19,7 +19,9 @@ use std::{
     time::Instant,
 };
 
-const FPS: u32 = 12;
+// Raw BGRA carries no timestamps. Keep FFmpeg's output cadence and the
+// playback clock on the same time base, including for variable-rate inputs.
+const FPS: u32 = 30;
 #[cfg(test)]
 const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 const FRAME_QUEUE_CAP: usize = 4;
@@ -32,7 +34,6 @@ const AUDIO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const FFMPEG_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIO_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-const LATE_DROP_THRESHOLD: Duration = Duration::from_millis(250);
 
 /// Video decoder threads: 4K and 1080p60 HEVC camera clips need more than two
 /// to keep real time on a laptop CPU (#3583); four leaves room for the UI.
@@ -150,7 +151,7 @@ fn frame_pts(index: u64) -> Duration {
 fn sync_decision(pts: Duration, clock_pos: Duration, has_queued_frames: bool) -> SyncAction {
     if pts > clock_pos {
         SyncAction::Wait((pts - clock_pos).min(Duration::from_millis(20)))
-    } else if clock_pos.saturating_sub(pts) > LATE_DROP_THRESHOLD && has_queued_frames {
+    } else if clock_pos.saturating_sub(pts) >= frame_pts(1) && has_queued_frames {
         SyncAction::DropLate
     } else {
         SyncAction::Present
@@ -1415,6 +1416,15 @@ Output #0, rawvideo, to 'pipe:1':
     }
 
     #[test]
+    fn video_paces_thirty_frames_per_second_and_skips_obsolete_frames() {
+        assert_eq!(frame_pts(30), Duration::from_secs(1));
+        assert_eq!(
+            sync_decision(frame_pts(0), frame_pts(1), true),
+            SyncAction::DropLate
+        );
+    }
+
+    #[test]
     fn sync_decision_waits_presents_and_drops_late_frames() {
         assert_eq!(
             sync_decision(Duration::from_millis(500), Duration::from_millis(490), true),
@@ -1425,7 +1435,7 @@ Output #0, rawvideo, to 'pipe:1':
             SyncAction::Wait(Duration::from_millis(20))
         );
         assert_eq!(
-            sync_decision(Duration::from_millis(500), Duration::from_millis(550), true),
+            sync_decision(Duration::from_millis(500), Duration::from_millis(520), true),
             SyncAction::Present
         );
         assert_eq!(

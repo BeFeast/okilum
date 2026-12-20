@@ -509,6 +509,22 @@ def generate_tar_gz(spec):
     return buf.getvalue()
 
 
+def measure_video_fps(rig, rule):
+    """Count distinct compositor samples in a changing video patch (logical pixels)."""
+    x, y, w, h = rule['region']
+    seen = set()
+    samples = 0
+    start = time.monotonic()
+    while time.monotonic() - start < rule['seconds']:
+        data = subprocess.check_output(
+            ['grim', '-g', f'{x},{y} {w}x{h}', '-t', 'ppm', '-'], env=rig.env)
+        seen.add(hashlib.sha256(data).digest())
+        samples += 1
+    elapsed = time.monotonic() - start
+    return {'samples': samples, 'distinct': len(seen), 'seconds': elapsed,
+            'fps': (len(seen) - 1) / elapsed}
+
+
 def generate_video(spec, target):
     """Generate a small synthetic two-color video (red -> green) with optional tone."""
     seg_secs = float(spec.get('segment_seconds', 3))
@@ -2905,6 +2921,9 @@ def run_app(args, scenario, output, result):
                         if 'trash_text' in step:
                             trash = Path(rig.env['XDG_DATA_HOME']) / 'Trash/files'
                             check['trash_text'] = check_file_text(trash, step['trash_text'])
+                        if 'video_fps' in step:
+                            check['video_fps'] = measure_video_fps(rig, step['video_fps'])
+                            require(check['video_fps']['fps'] >= step['video_fps']['min'], check)
                         if 'max_ms' not in step and 'pixels' in step:
                             rule = step['pixels']
                             check['pixels'] = pixels(shot, rule['region'], rule['expression'])
