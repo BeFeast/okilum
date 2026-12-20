@@ -87,14 +87,15 @@ jobs:
             OKILUM_WINDOWS_ICON="$(cygpath -w "$PWD/target/windows-dist/okilum.ico")"
             export OKILUM_WINDOWS_ICON
           fi
-          for package in okilum-shell okilum-shell-editor; do
-            cargo test --locked -p "$package" --lib quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-tests.txt"
+          run_quote() {
+            cargo test --locked "$@" quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-tests.txt"
             grep -q ': test$' "$RUNNER_TEMP/quote-tests.txt"
-            cargo test --locked -p "$package" --lib quote_2625_ -- --nocapture --test-threads=1
+            cargo test --locked "$@" quote_2625_ -- --nocapture --test-threads=1
+          }
+          run_quote -p okilum-shell-editor --lib
+          for target in reader_editor_format reader_keymap; do
+            run_quote -p okilum-shell --features reader-test-support --test "$target"
           done
-          cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_keymap quote_2625_ -- --list | tee "$RUNNER_TEMP/quote-keymap-tests.txt"
-          grep -q ': test$' "$RUNNER_TEMP/quote-keymap-tests.txt"
-          cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_keymap quote_2625_ -- --nocapture --test-threads=1
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/quote-check.py
           fi

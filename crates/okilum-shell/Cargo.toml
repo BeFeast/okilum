@@ -354,6 +354,21 @@ path = "tests/reader_files_terminal.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_format"
+path = "tests/reader_editor_format.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_editor_writing_modes"
+path = "tests/reader_editor_writing_modes.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_files"
+path = "tests/reader_files.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_editor_gutter"
 path = "tests/reader_editor_gutter.rs"
 required-features = ["reader-test-support"]

@@ -85,6 +85,8 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
     # reader_code_file integration target (#3987, header Find #4001).
     suite('file2811_', base=CODE_FILE)
     suite('code2810_', base=CODE_FILE)
+    suite('reader_files::tests::delimited_attachment_edit_saves_only_changed_bytes_and_conflicts_keep_drafts',
+          1, base=harness('reader_files'))
     for regression in [
         'edit2803_',
         'code2810_',
@@ -93,7 +95,6 @@ pub(crate) fn data_view_native_control(name: &str) -> bool {
         'reader_shortcuts::tests::every_bound_reader_action_is_listed',
         'reader_editor::mode_navigation_tests::',
         'reader_loading::quick_view_tests::window_mode_switch_keeps_typed_preview_entities_in_both_directions',
-        'reader_files::tests::delimited_attachment_edit_saves_only_changed_bytes_and_conflicts_keep_drafts',
         'reader_files::live::native_tests::native_image_notifications_evict_cached_pixels_and_recover',
     ]:
         suite(regression)

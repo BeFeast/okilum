@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 118338,
+      "max_lines": 116806,
       "measured": {
-        "lines": 117338,
+        "lines": 115806,
         "commit": "Extract daily note, reminder notification and incremental integration suites (Fixes #4102, Refs #3241)",
         "date": "2026-12-20",
         "lowered_from": 119644,
-        "reason": "Move reader_daily_notes::tests (10), reader_reminder_notify::tests (6) and reader_incremental::tests (4) to reader-test-support integration targets. Keep 1,000 lines of headroom."
+        "reason": "Move reader_daily_notes::tests (10), reader_reminder_notify::tests (6) and reader_incremental::tests (4) to reader-test-support integration targets. Keep 1,000 lines of headroom. After merging main b131744f3 (#4101, 117,112 lines) the crate measures 115,806, leaving 1,000 lines of headroom."
       },
       "raised": [
         {
