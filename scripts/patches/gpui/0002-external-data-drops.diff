@@ -109,7 +109,7 @@ index 054c0a6..10afa75 100644
      Exited,
      /// The platform-owned drag session has ended.
 diff --git a/src/window.rs b/src/window.rs
-index 1e993e6..eed19ca 100644
+index 1e993e6..5faa89f 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -11,21 +11,21 @@ use crate::{
@@ -149,7 +149,19 @@ index 1e993e6..eed19ca 100644
  };
  
  use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
-@@ -6686,6 +6686,49 @@ impl Window {
+@@ -6612,6 +6612,11 @@ impl Window {
+         let old_modality = self.last_input_modality;
+         self.last_input_modality = match &event {
+             PlatformInput::KeyDown(_) => InputModality::Keyboard,
+             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
++            // External data drags can arrive directly after a keystroke, without
++            // a native MouseMove. Hover hit testing must see the drop target.
++            PlatformInput::FileDrop(
++                FileDropEvent::DataEntered { .. } | FileDropEvent::DataSubmit { .. },
++            ) => InputModality::Mouse,
+             PlatformInput::Touch(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+@@ -6686,6 +6691,49 @@ impl Window {
                          modifiers: Modifiers::default(),
                      })
                  }
@@ -199,7 +211,7 @@ index 1e993e6..eed19ca 100644
                  FileDropEvent::Pending { position } => {
                      self.mouse_position = position;
                      PlatformInput::MouseMove(MouseMoveEvent {
-@@ -8921,14 +8964,14 @@ mod tests {
+@@ -8921,14 +8969,14 @@ mod tests {
      use crate::{
          AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
          ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
@@ -222,7 +234,7 @@ index 1e993e6..eed19ca 100644
          prelude::FluentBuilder as _, px, size,
      };
  
-@@ -12268,6 +12311,65 @@ mod tests {
+@@ -12268,6 +12316,69 @@ mod tests {
              .collect::<SmallVec<[image::Frame; 1]>>();
          Arc::new(RenderImage::new(frames))
      }
@@ -254,6 +266,9 @@ index 1e993e6..eed19ca 100644
 +        let html: SharedString = "public.html".into();
 +        cx.update_window(window, |_, window, cx| {
 +            window.draw(cx).clear(cx);
++            // AppKit can start a data drag without a preceding mouse move.
++            window.dispatch_keystroke(Keystroke::parse("home").unwrap(), cx);
++            assert!(window.last_input_was_keyboard());
 +            window.dispatch_event(
 +                FileDropEvent::DataEntered {
 +                    position,
@@ -262,6 +277,7 @@ index 1e993e6..eed19ca 100644
 +                .to_platform_input(),
 +                cx,
 +            );
++            assert!(!window.last_input_was_keyboard());
 +            let drag = cx.active_drag.as_ref().expect("a data drag is active");
 +            let data = drag.value.downcast_ref::<ExternalData>().unwrap();
 +            assert_eq!(data.types(), [text.clone(), html.clone()]);

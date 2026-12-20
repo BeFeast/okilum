@@ -2369,6 +2369,8 @@ def run_app(args, scenario, output, result):
                                 rig.keys(*step['keys'], mods=step.get('mods', ()))
                             if 'click' in step:
                                 rig.click(*step['click'])
+                            if 'external_text_drop' in step:
+                                rig.external_text_drop(*step['external_text_drop'])
                             if 'drag' in step:
                                 rig.drag(*step['drag'])
                             if 'window_click' in step:
