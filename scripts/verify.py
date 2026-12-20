@@ -1038,7 +1038,7 @@ def check_feedback_export(path, rule, previous_report_dir=None, previous_diagnos
     return check, str(report_dir), diagnostics_text
 
 
-def start_feedback_intake(output):
+def start_feedback_intake(output, config):
     """Local multipart feedback intake server for acceptance scenarios (#3801)."""
     from email.parser import BytesParser
     from email.policy import default as email_policy
@@ -1046,6 +1046,8 @@ def start_feedback_intake(output):
 
     request_file = output / 'intake-request.json'
     screenshot_file = output / 'intake-screenshot.png'
+    retry_after = config.get('retry_after') if isinstance(config, dict) else None
+    count = 0
 
     def read_chunked(rfile):
         chunks = []
@@ -1092,7 +1094,10 @@ def start_feedback_intake(output):
                         fields[name] = payload.decode('utf-8', 'replace')
             if screenshot_bytes is not None:
                 screenshot_file.write_bytes(screenshot_bytes)
+            nonlocal count
+            count += 1
             record = {
+                'count': count,
                 'path': self.path,
                 'fields': sorted(fields.keys()) + (['screenshot'] if screenshot_bytes is not None else []),
                 'text': fields.get('text', ''),
@@ -1103,6 +1108,12 @@ def start_feedback_intake(output):
             tmp = request_file.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(record, indent=2), encoding='utf-8')
             os.replace(tmp, request_file)
+            if count == 1 and retry_after is not None:
+                self.send_response(429)
+                self.send_header('Retry-After', str(retry_after))
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             response = json.dumps({
                 'issue_number': 3801,
                 'issue_url': 'https://git.oklabs.uk/BeFeast/okilum/issues/3801',
@@ -1274,7 +1285,7 @@ def _count_color_pixels(image_path, rgb):
 def check_feedback_intake(output, rule):
     """Verify a Feedback submission received by the local fake intake server (#3801)."""
     require(set(rule) <= {'text_contains', 'screenshot_present', 'screenshot_has_colors',
-                          'screenshot_absent_colors', 'wait'},
+                          'screenshot_absent_colors', 'count', 'wait'},
             f'Unknown feedback_intake_check keys: {rule}')
     request_file = output / 'intake-request.json'
     deadline = time.monotonic() + float(rule.get('wait', 15))
@@ -1287,6 +1298,9 @@ def check_feedback_intake(output, rule):
         'text': record.get('text', ''),
         'screenshot_bytes': record.get('screenshot_bytes', 0),
     }
+    if 'count' in rule:
+        check['count'] = record['count']
+        require(record['count'] == rule['count'], check)
     if 'text_contains' in rule:
         needle = rule['text_contains']
         check['text_contains'] = needle in record.get('text', '')
@@ -2123,7 +2137,7 @@ def run_app(args, scenario, output, result):
                     ui_file.write_text(ui_text.replace(
                         '{languagetool_endpoint}', result['languagetool_endpoint']), encoding='utf-8')
             if scenario.get('feedback_intake'):
-                feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output)
+                feedback_intake_server, feedback_intake_endpoint = start_feedback_intake(output, scenario['feedback_intake'])
                 result['feedback_intake_endpoint'] = feedback_intake_endpoint
                 rig.env['OKILUM_VERIFY_FEEDBACK_ENDPOINT'] = feedback_intake_endpoint
                 rig.env['OKILUM_VERIFY_OPEN_FEEDBACK'] = '1'

@@ -604,6 +604,9 @@ impl FeedbackView {
         {
             Ok(saved) => {
                 let (drafts, errors) = saved.unwrap_or_default();
+                for error in &errors {
+                    eprintln!("Feedback recovery: {error}");
+                }
                 (drafts, (!errors.is_empty()).then(|| errors.join("\n")))
             }
             Err(error) => (
@@ -1115,6 +1118,11 @@ impl FeedbackView {
     }
     pub fn send(&mut self, cx: &mut Context<Self>) {
         if !self.can_send(cx) {
+            return;
+        }
+        if let Err(error) = self.delivery.check_retry() {
+            self.state = SendState::Failed(error.to_string());
+            cx.notify();
             return;
         }
         self._draft_checkpoint = None;

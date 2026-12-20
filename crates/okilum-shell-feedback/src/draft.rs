@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -51,56 +51,24 @@ fn read_bounded_png(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn publish_png(directory: &Path, bytes: &[u8]) -> Result<String> {
-    ensure!(
-        bytes.len() <= MAX_IMAGE,
-        "Feedback screenshot exceeds its limit."
-    );
-    fs::create_dir_all(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    let name = format!("{:x}.png", Sha256::digest(bytes));
-    let target = directory.join(&name);
-    if !target.try_exists()? {
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist_noclobber(&target)
-            .map_err(|error| error.error)?;
-        #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
-    } else {
-        ensure!(
-            read_bounded_png(&target)? == bytes,
-            "Saved screenshot changed. Its files have been kept."
-        );
-    }
-    Ok(name)
-}
-
 /// Publish all individual attached images content-addressed into `store.directory`
 /// and save the draft revision (with `composed_screenshot` as `Draft::screenshot`).
 pub fn save_with_images(
     store: &mut Store,
-    mut saved: Saved,
+    saved: Saved,
     images: &[&[u8]],
     composed_screenshot: Option<&[u8]>,
     begin_send: bool,
 ) -> Result<()> {
-    let mut names = Vec::with_capacity(images.len());
-    for bytes in images {
-        names.push(publish_png(&store.directory, bytes)?);
-    }
-    saved.contents.images = names;
-    if begin_send {
-        store.begin_send(saved, composed_screenshot)
-    } else {
-        store.save(saved, composed_screenshot)
-    }
+    store.checkpoint(
+        saved,
+        composed_screenshot,
+        begin_send,
+        images,
+        |contents, names| {
+            contents.images = names;
+        },
+    )
 }
 
 /// Load all persisted images for a draft. Supports multi-image drafts via
@@ -317,5 +285,58 @@ mod tests {
         fs::write(reopened.directory.join(&second_name), b"tampered").unwrap();
         let err = load_images(&reopened, &recovered).unwrap_err();
         assert_eq!(err.filename, second_name);
+    }
+
+    #[test]
+    fn checkpoint_prunes_only_superseded_images_and_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feedback-drafts/draft");
+        let mut store = Store::new(path.clone());
+        for n in 1..=4u8 {
+            save_with_images(
+                &mut store,
+                saved(),
+                &[&[n], b"shared"],
+                Some(&[n, n]),
+                false,
+            )
+            .unwrap();
+        }
+        assert!(!path.join("1.json").exists());
+        assert!(!path.join("2.json").exists());
+        for n in 3..=4u8 {
+            let revision: Saved =
+                serde_json::from_slice(&fs::read(path.join(format!("{n}.json"))).unwrap()).unwrap();
+            assert_eq!(
+                load_images(&store, &revision).unwrap(),
+                [vec![n], b"shared".to_vec()]
+            );
+            assert_eq!(store.screenshot(&revision).unwrap().unwrap(), vec![n, n]);
+        }
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 7); // 2 revisions + 5 images
+        fs::write(path.join("3.json"), b"broken").unwrap();
+        save_with_images(&mut store, saved(), &[], None, false).unwrap();
+        assert_eq!(fs::read(path.join("3.json")).unwrap(), b"broken");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_does_not_abort_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let inaccessible = dir.path().join("inaccessible");
+        fs::create_dir(&inaccessible).unwrap();
+        Store::new(dir.path().join("healthy"))
+            .save(saved(), None)
+            .unwrap();
+        fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read_dir(&inaccessible).is_err();
+        let result = discover(dir.path());
+        fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+        let (drafts, errors) = result.unwrap();
+        assert_eq!(drafts.len(), 1);
+        // Privileged test runners can traverse mode 000 directories.
+        assert_eq!(errors.len(), usize::from(denied));
     }
 }

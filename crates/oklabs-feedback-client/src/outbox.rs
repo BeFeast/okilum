@@ -1,4 +1,5 @@
 //! Immutable draft revisions. Recovery never sends a report.
+mod retention;
 use crate::MAX_IMAGE;
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -51,39 +52,47 @@ impl Outbox {
         }
         Ok(latest)
     }
-    /// Publish a revision. After a valid receipt set `sent` to remove the draft
-    /// from discovery while retaining its local history.
-    pub fn save<T: Serialize>(
+    pub fn save<T: Serialize + DeserializeOwned>(
+        &mut self,
+        saved: Draft<T>,
+        screenshot: Option<&[u8]>,
+    ) -> Result<()> {
+        self.checkpoint(saved, screenshot, false, &[], |_, _| {})
+    }
+
+    /// Publish individual images, the composed screenshot and the revision under
+    /// one lock. A concurrent cleanup must never see a pending image as orphaned.
+    /// The caller stores the individual filenames in the flattened images field.
+    pub fn checkpoint<T: Serialize + DeserializeOwned>(
         &mut self,
         mut saved: Draft<T>,
         screenshot: Option<&[u8]>,
+        begin_send: bool,
+        images: &[&[u8]],
+        set_images: impl FnOnce(&mut T, Vec<String>),
     ) -> Result<()> {
-        fs::create_dir_all(&self.directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700))?;
+        if begin_send {
+            ensure!(!saved.sent, "Feedback draft was already sent.");
+            saved.delivery.check_retry()?;
+            saved.delivery = DeliveryState::Uncertain;
         }
+        let root = self
+            .directory
+            .parent()
+            .context("Missing Feedback draft root")?;
+        let _lock = retention::lock(root)?;
+        retention::private_directory(&self.directory)?;
         ensure!(
             self.latest()? == self.revision,
             "Feedback draft has a newer revision. Reopen it before editing or retrying."
         );
+        let names = images
+            .iter()
+            .map(|bytes| self.publish_image(bytes))
+            .collect::<Result<_>>()?;
+        set_images(&mut saved.contents, names);
         if let Some(bytes) = screenshot {
-            use sha2::{Digest, Sha256};
-            ensure!(
-                bytes.len() <= MAX_IMAGE,
-                "Feedback screenshot exceeds its limit."
-            );
-            let name = format!("{:x}.png", Sha256::digest(bytes));
-            if !self.directory.join(&name).try_exists()? {
-                publish(&self.directory, &name, bytes)?;
-            } else {
-                ensure!(
-                    read_bounded(&self.directory.join(&name), MAX_IMAGE as u64)? == bytes,
-                    "Saved screenshot changed. Its files have been kept."
-                );
-            }
-            saved.screenshot = Some(name);
+            saved.screenshot = Some(self.publish_image(bytes)?);
         }
         let revision = self
             .revision
@@ -96,18 +105,39 @@ impl Outbox {
         );
         publish(&self.directory, &format!("{revision}.json"), &bytes)?;
         self.revision = revision;
+        // Cleanup failure cannot turn a durable checkpoint into a failed send.
+        if let Err(error) = retention::prune::<T>(self, false) {
+            eprintln!("Could not prune Feedback history: {error}");
+        }
         Ok(())
     }
+    fn publish_image(&self, bytes: &[u8]) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        ensure!(
+            bytes.len() <= MAX_IMAGE,
+            "Feedback screenshot exceeds its limit."
+        );
+        let name = format!("{:x}.png", Sha256::digest(bytes));
+        let path = self.directory.join(&name);
+        if path.try_exists()? {
+            ensure!(
+                read_bounded(&path, MAX_IMAGE as u64)? == bytes,
+                "Saved screenshot changed. Its files have been kept."
+            );
+        } else {
+            publish(&self.directory, &name, bytes)?;
+        }
+        Ok(name)
+    }
+
     /// Commit the draft before starting the request. A process exit during the
     /// request leaves the revision uncertain, so discovery never schedules a retry.
-    pub fn begin_send<T: Serialize>(
+    pub fn begin_send<T: Serialize + DeserializeOwned>(
         &mut self,
-        mut draft: Draft<T>,
+        draft: Draft<T>,
         screenshot: Option<&[u8]>,
     ) -> Result<()> {
-        ensure!(!draft.sent, "Feedback draft was already sent.");
-        draft.delivery = DeliveryState::Uncertain;
-        self.save(draft, screenshot)
+        self.checkpoint(draft, screenshot, true, &[], |_, _| {})
     }
 
     pub fn load<T: DeserializeOwned>(directory: PathBuf) -> Result<(Self, Draft<T>)> {
@@ -182,25 +212,51 @@ pub fn discover<T: DeserializeOwned>(
     }
     let mut result = Vec::new();
     let mut errors = Vec::new();
+    // Read-only recovery still works if maintenance cannot take the lock.
+    let lock = retention::lock(root)
+        .map_err(|error| errors.push(error.to_string()))
+        .ok();
+    let mut sent = Vec::new();
     for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        // A corrupt committed draft is visible as an error, never silently
-        // treated as an empty draft or overwritten by a newly allocated one.
-        if Outbox::new(entry.path()).latest()? == 0 {
-            continue;
-        }
-        match Outbox::load(entry.path()).and_then(|(store, mut draft)| {
+        let inspect = || -> Result<()> {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || Outbox::new(entry.path()).latest()? == 0 {
+                return Ok(());
+            }
+            let (store, mut draft) = Outbox::load(entry.path())?;
             restore(&mut draft)?;
-            Ok((store, draft))
-        }) {
-            Ok(loaded) if !loaded.1.sent => result.push(loaded),
-            Ok(_) => {}
-            Err(error) => errors.push(format!(
+            if draft.sent {
+                let modified = store
+                    .directory
+                    .join(format!("{}.json", store.revision))
+                    .metadata()?
+                    .modified()?;
+                sent.push((modified, store));
+            } else {
+                result.push((store, draft));
+            }
+            Ok(())
+        };
+        if let Err(error) = inspect() {
+            errors.push(format!(
                 "Couldn't reopen a saved Feedback draft: {error}. Its files have been kept."
-            )),
+            ));
+        }
+    }
+    if lock.is_some() {
+        sent.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.directory.cmp(&a.1.directory))
+        });
+        let sent = sent
+            .iter()
+            .enumerate()
+            .map(|(index, (_, store))| (store, index >= retention::SENT_LIMIT));
+        let unsent = result.iter().map(|(store, _)| (store, false));
+        for (store, retire) in sent.chain(unsent) {
+            if let Err(error) = retention::prune::<T>(store, retire) {
+                errors.push(format!("Could not prune Feedback history: {error}"));
+            }
         }
     }
     result.sort_by(|a, b| a.0.directory.cmp(&b.0.directory));
@@ -212,15 +268,19 @@ pub fn discover<T: DeserializeOwned>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryAfter(pub chrono::DateTime<chrono::Utc>);
 impl RetryAfter {
+    // A proxy may return a bogus date or an arbitrarily long decimal.
+    // Never block a manual retry for more than one hour.
+    const MAX_DELAY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
+        let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
         let time = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-            let delay = chrono::TimeDelta::try_seconds(value.parse().ok()?)?;
-            chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).checked_add_signed(delay)?
+            let seconds = value.parse::<i64>().unwrap_or(i64::MAX);
+            now + chrono::TimeDelta::seconds(seconds.min(Self::MAX_DELAY.num_seconds()))
         } else {
             chrono::DateTime::parse_from_rfc2822(value).ok()?.to_utc()
         };
-        Some(Self(time))
+        Some(Self(time.min(now + Self::MAX_DELAY)))
     }
 }
 impl std::fmt::Display for RetryAfter {
@@ -237,6 +297,21 @@ pub enum DeliveryState {
     RateLimited(Option<RetryAfter>),
 }
 impl DeliveryState {
+    /// Check an explicit retry before preparing attachments. A missing or
+    /// expired deadline permits user action, never automatic resubmission.
+    pub fn check_retry(self) -> Result<()> {
+        if let Self::RateLimited(Some(deadline)) = self {
+            // Ignore impossible legacy deadlines. Re-clamping relative to
+            // each check would keep moving the deadline on every restart.
+            let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
+            ensure!(
+                deadline.0 <= now || deadline.0 > now + RetryAfter::MAX_DELAY,
+                "Feedback is rate limited. Retry after {deadline}."
+            );
+        }
+        Ok(())
+    }
+
     fn is_draft(&self) -> bool {
         *self == Self::Draft
     }
