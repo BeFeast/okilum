@@ -45,6 +45,35 @@ class TransportTests(unittest.TestCase):
         finally:
             server.shutdown();server.server_close();thread.join()
 
+    def test_guard_runs_after_connect_and_can_stop_the_first_frame(self):
+        connected = threading.Event()
+        closed = threading.Event()
+        frames = []
+
+        def handler(socket):
+            connected.set()
+            frames.extend(socket)
+            closed.set()
+
+        server = serve(handler, '127.0.0.1', 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = T3(f'http://127.0.0.1:{server.socket.getsockname()[1]}', TOKEN)
+            command = {'type': 'runtime-request.respond', 'commandId': 'stale',
+                       'threadId': 'pilot', 'requestId': 'question', 'answers': {'q': 'Blue'}}
+
+            def guard():
+                self.assertTrue(connected.wait(2))
+                return False
+
+            self.assertFalse(client.respond(command, guard))
+            self.assertTrue(closed.wait(2))
+            self.assertEqual(frames, [])
+        finally:
+            server.shutdown()
+            thread.join()
+
     def test_native_rpc_ping_receipt_and_lost_ack_are_distinct(self):
         seen=[]
         def handler(socket):
@@ -62,16 +91,16 @@ class TransportTests(unittest.TestCase):
         command={'type':'runtime-request.respond','commandId':'stable-op-id','threadId':'pilot',
                  'requestId':'native-question','answers':{'colour':'Blue'}}
         try:
-            client.respond(command)
+            client.respond(command, lambda: True)
             request,frame=seen[0]
             self.assertEqual(request.path,'/ws?orchestrationProtocol=2')
             self.assertEqual(request.headers['Authorization'],'Bearer '+TOKEN)
             self.assertEqual(frame['tag'],'orchestration.dispatchCommand')
             self.assertEqual(frame['payload'],command)
             command=dict(command,requestId='lose-ack')
-            with self.assertRaisesRegex(Unavailable,'source_outcome_uncertain'):client.respond(command)
+            with self.assertRaisesRegex(Unavailable,'source_outcome_uncertain'):client.respond(command, lambda: True)
             self.assertEqual(len(seen),2)  # transport never retries
-            with self.assertRaises(Unavailable):client.respond(dict(command,type='thread.create'))
+            with self.assertRaises(Unavailable):client.respond(dict(command,type='thread.create'), lambda: True)
             self.assertEqual(len(seen),2)
         finally:
             server.shutdown();thread.join()
