@@ -181,12 +181,14 @@ run_tests okilum-core --lib syncthing_ignore::
 run_tests okilum-shell --lib reader_stignore::
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader_settings reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
+run_tests okilum-shell --test=reader_instance reader_instance::tests::
+run_tests okilum-shell --test=reader_replay reader_replay::tests::
 cargo_args=("${base_cargo_args[@]}")
 # The shell has a single binary target; avoid example/test harnesses with zero matches.
 # #1510: dispatch unit tests run on hosted macOS; the real-NSApp fixture is
 # ignored because hosted runners cannot establish an active/key application.
 run_tests okilum-shell-platform --lib platform::exact_macos_clipboard::native_tests
-run_tests okilum-shell --lib reader_replay::
+run_tests okilum-shell --lib reader_replay::native::tests::
 # #1462: use the platform NewNote shortcut after an external folder deletion.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
