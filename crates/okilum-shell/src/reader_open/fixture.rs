@@ -862,3 +862,9 @@ pub mod reader_update_restart {
 pub mod brand {
     pub use okilum_shell_kit::brand::apply_theme;
 }
+
+mod daily_notes;
+#[cfg(any(unix, windows))]
+mod notifications;
+#[cfg(any(unix, windows))]
+pub use notifications::{install_notifications, set_notification_time};
