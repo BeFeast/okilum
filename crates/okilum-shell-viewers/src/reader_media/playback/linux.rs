@@ -42,7 +42,7 @@ impl FrameRate {
             value
                 .parse::<f64>()
                 .ok()
-                .filter(|n| n.is_finite() && *n > 0.)
+                .filter(|n| n.is_finite() && *n >= 1.)
         };
         let Some(fps) = field(" fps").and_then(parse) else {
             return Self::default();
@@ -1517,6 +1517,8 @@ Output #0, rawvideo, to 'pipe:1':
             "0 fps",
             "0/0 fps",
             "-1 fps",
+            "0.5 fps, 0.5 tbr",
+            "1e-300 fps, 1e-300 tbr",
             "NaN fps",
             "inf fps",
             "23.5 fps, 60 tbr",

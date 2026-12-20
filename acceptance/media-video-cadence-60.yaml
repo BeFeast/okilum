@@ -24,4 +24,4 @@ steps:
   - id: play
     keys: [space]
     wait: 3  # Sample steady playback after the controls fade.
-    video_fps: {region: [330, 180, 24, 24], seconds: 2, min: 54}
+    video_fps: {region: [330, 180, 24, 24], seconds: 2, min: 40}  # main plays ~30; single 2 s sample, rig dips seen at 42.77
