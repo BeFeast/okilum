@@ -240,7 +240,7 @@ impl Reader {
     }
 
     /// Files dropped onto the note: the same router as a paste of their
-    /// URLs, at the drop point (the caret when the point has no offset).
+    /// URLs, at the drop point or the end of the note if layout is unavailable.
     /// Dropped text, rich text, URLs and image data (#1615): the same router
     /// as a paste of them.
     pub(crate) fn drop_on_editor(
@@ -249,20 +249,32 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.source_input() else {
+        let Some(editing) = self.pane.editing.as_ref() else {
             return;
         };
         if dropped.is_empty() {
             return;
         }
+        let input = editing.input.clone();
         let position = window.mouse_position();
-        let offset = {
-            let state = input.read(cx);
-            state
+        let at = if editing.live_host_painted() {
+            use okilum_shell_editor::live_preview_host::SourceHit;
+            editing
+                .live_host
+                .read(cx)
+                .drop_target(position, cx)
+                .map(|hit| match hit {
+                    SourceHit::Text(offset) => DropAt::Inline(offset),
+                    SourceHit::Block(offset) => DropAt::Block(offset),
+                })
+        } else {
+            input
+                .read(cx)
                 .source_offset_for_point(position)
-                .unwrap_or_else(|| state.cursor())
-        };
-        self.route_dropped(input, dropped, DropAt::Inline(offset), window, cx);
+                .map(DropAt::Inline)
+        }
+        .unwrap_or_else(|| DropAt::Block(input.read(cx).text().len()));
+        self.route_dropped(input, dropped, at, window, cx);
     }
 
     /// #1615: files dropped onto the rendered note. The note switches to
@@ -399,6 +411,21 @@ impl Reader {
             .is_some_and(|p| reader_delimited::editable(&p.rel));
         let note_rel = (!plain_file).then(|| self.selected_file().to_owned());
         let original = input.read(cx).value().to_string();
+        // Never insert into a painted metadata leaf, including the closing
+        // delimiter of a metadata-only note without a final newline.
+        let (DropAt::Inline(offset) | DropAt::Block(offset)) = at;
+        let at = if self
+            .pane
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.live_host_painted())
+            && okilum_core::source_fences::frontmatter_range(&original)
+                .is_some_and(|range| range.contains(&offset) || range.end == original.len())
+        {
+            DropAt::Block(original.len())
+        } else {
+            at
+        };
         let source = original.clone();
         let (source, offset, slot) = match at {
             DropAt::Inline(offset) => (source, offset, None),
