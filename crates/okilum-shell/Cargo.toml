@@ -273,6 +273,16 @@ path = "tests/reader_open.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_daily_notes"
+path = "tests/reader_daily_notes.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_reminder_notify"
+path = "tests/reader_reminder_notify.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_incremental"
 path = "tests/reader_incremental.rs"
 required-features = ["reader-test-support"]
