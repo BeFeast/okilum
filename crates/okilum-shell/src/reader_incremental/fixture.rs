@@ -355,9 +355,6 @@ impl OpenMut<'_, '_> {
     pub fn start_loading(&mut self, opts: LaunchOpts) {
         self.reader.start_loading(opts.into(), self.window, self.cx);
     }
-    pub fn refresh_inventory(&mut self, changes: okilum_core::Changes) {
-        self.reader.refresh_inventory(changes, self.window, self.cx);
-    }
     pub fn hold_incremental(&mut self, hold: async_channel::Receiver<()>) {
         self.reader.incremental_hold = Some(hold);
     }

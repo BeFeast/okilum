@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 115692,
+      "max_lines": 114684,
       "measured": {
-        "lines": 114692,
-        "commit": "Shell split: extract document menu, UI state and toast tests (Fixes #4104, Refs #3241)",
+        "lines": 113684,
+        "commit": "Extract deep link, recent switcher and mounted gallery integration suites (Fixes #4106, Refs #3241)",
         "date": "2026-12-20",
-        "lowered_from": 118112,
-        "reason": "Moved reader_document_menu, reader_ui_state and reader_toast (4 tests each) to reader-test-support integration targets. From b131744f3 (117,112 lines) to 115,998 lines (-1,114 net), leaving 1,000 lines of headroom. After merging main de9e177c3 (#4103, 115,806 lines) the crate measures 114,692, leaving 1,000 lines of headroom."
+        "lowered_from": 115692,
+        "reason": "Move reader_deep_link::tests (3), reader_recent::tests (5) and reader_recent::gallery::mounted_tests (3) to reader-test-support integration targets. Keep 1,000 lines of headroom."
       },
       "raised": [
         {
