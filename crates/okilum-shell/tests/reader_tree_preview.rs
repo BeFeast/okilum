@@ -10,4 +10,5 @@
 mod reader_tree_preview {
     mod keyboard_tests;
     mod quick_look_tests;
+    mod tests;
 }
