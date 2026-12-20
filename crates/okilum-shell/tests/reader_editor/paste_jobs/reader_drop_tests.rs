@@ -878,7 +878,18 @@ fn live_target(
     visual.simulate_keystrokes("ctrl-home");
     visual.run_until_parked();
     visual.update(|window, cx| window.draw(cx).clear(cx));
-    visual.read(|cx| reader.live_point(DROP_NOTE.find(needle).unwrap(), cx))
+    visual.read(|cx| {
+        reader.live_point(
+            reader
+                .source_input(cx)
+                .unwrap()
+                .read(cx)
+                .value()
+                .find(needle)
+                .unwrap(),
+            cx,
+        )
+    })
 }
 
 #[gpui::test]
@@ -896,7 +907,7 @@ fn live_drop_over_frontmatter_appends_after_the_body(cx: &mut TestAppContext) {
     let target = live_target(&reader, visual, "example");
     drop_data_at(visual, target, &[("public.utf8-plain-text", b"Marker")]);
     let (source, _) = source_and_line(&reader, visual, "Marker");
-    assert_eq!(source, format!("{DROP_NOTE}Marker"));
+    assert_eq!(source, format!("{DROP_NOTE}\nMarker\n"));
 }
 
 #[gpui::test]
@@ -913,4 +924,80 @@ fn live_drop_png_uses_the_same_painted_byte(cx: &mut TestAppContext) {
     let (_, after) = rest.split_once("]]").unwrap();
     assert!(before.ends_with("Second"), "{source:?}");
     assert_eq!(format!("{before}{after}"), DROP_NOTE);
+}
+
+#[gpui::test]
+fn live_drop_after_unterminated_last_line(cx: &mut TestAppContext) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    for body in [
+        "Final paragraph.",
+        "```rs\ncode\n```",
+        "| a | b |\n|---|---|\n| c | d |",
+    ] {
+        let note = format!("---\ncategory: example\n---\n\n{body}");
+        for (kind, data) in [
+            ("public.utf8-plain-text", b"Marker".as_slice()),
+            ("public.png", png.get_ref().as_slice()),
+        ] {
+            let (reader, visual, _temp) = reader_on(cx, &note);
+            let target = live_target(&reader, visual, "example");
+            drop_data_at(visual, target, &[(kind, data)]);
+            let (source, _) = source_and_line(&reader, visual, "Marker");
+            let inserted = source
+                .strip_prefix(&format!("{note}\n\n"))
+                .unwrap_or_else(|| panic!("{source:?}"));
+            if kind == "public.png" {
+                assert!(
+                    inserted.starts_with("![[") && inserted.ends_with("]]\n"),
+                    "{source:?}"
+                );
+            } else {
+                assert_eq!(inserted, "Marker\n");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn live_drop_on_metadata_only(cx: &mut TestAppContext) {
+    for note in [
+        "+++\ncategory = 'example'\n+++",
+        "---\ncategory: example\n---",
+        "---\ncategory: example\n...",
+    ] {
+        let (reader, visual, _temp) = reader_on(cx, note);
+        let target = live_target(&reader, visual, "example");
+        drop_data_at(visual, target, &[("public.utf8-plain-text", b"Marker")]);
+        let (source, _) = source_and_line(&reader, visual, "Marker");
+        assert_eq!(source, format!("{note}\n\nMarker\n"));
+    }
+}
+
+#[gpui::test]
+fn live_drop_on_upper_rendered_block_after_metadata(cx: &mut TestAppContext) {
+    let note = "---\ncategory: example\n---\n\n```rs\ncode\nmore\n```\n\nFinal paragraph.";
+    let (reader, visual, _temp) = reader_on(cx, note);
+    live_target(&reader, visual, "example");
+    let target = visual.read(|cx| reader.live_block_top(note.find("code").unwrap(), cx));
+    drop_data_at(visual, target, &[("public.utf8-plain-text", b"Marker")]);
+    let (source, _) = source_and_line(&reader, visual, "Marker");
+    assert_eq!(source, note.replacen("```rs", "Marker\n\n```rs", 1));
+}
+
+#[gpui::test]
+fn live_drop_before_first_layout_appends_a_block(cx: &mut TestAppContext) {
+    let note = "No trailing newline";
+    let (reader, visual, _temp) = reader_on(cx, note);
+    let kind = SharedString::from("public.utf8-plain-text");
+    let data = gpui::ExternalData::with_contents([kind.clone()], [(kind, b"Marker"[..].into())]);
+    visual.update(|window, cx| {
+        reader.open_live_preview(window, cx);
+        reader.drop_data_on_editor(&data, window, cx);
+    });
+    visual.run_until_parked();
+    let (source, _) = source_and_line(&reader, visual, "Marker");
+    assert_eq!(source, format!("{note}\n\nMarker\n"));
 }

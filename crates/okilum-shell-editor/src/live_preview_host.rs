@@ -745,16 +745,31 @@ impl LivePreviewHost {
         cx.notify();
     }
 
-    /// Resolve a window point against the painted leaves only while their
-    /// byte offsets still belong to the current editor revision.
-    pub fn source_offset_for_point(&self, at: Point<Pixels>, cx: &App) -> Option<usize> {
+    /// Resolve a drop only while the painted offsets belong to this revision.
+    pub fn drop_target(&self, at: Point<Pixels>, cx: &App) -> Option<SourceHit> {
         if self.snapshot.as_ref()?.stamp != self.input.read(cx).source_stamp() {
             return None;
         }
-        self.source_at(at)
+        self.source_hit(at)
     }
 
     fn source_at(&self, at: Point<Pixels>) -> Option<usize> {
+        match self.source_hit(at)? {
+            SourceHit::Text(offset) | SourceHit::Block(offset) => Some(offset),
+        }
+    }
+
+    fn source_hit(&self, at: Point<Pixels>) -> Option<SourceHit> {
+        // A collapsed block owns its whole row. The nearest text leaf may
+        // otherwise belong to front matter above it or a paragraph below.
+        if let Some((range, _)) = self
+            .block_geometry
+            .borrow()
+            .iter()
+            .find(|(_, bounds)| bounds.contains(&at))
+        {
+            return Some(SourceHit::Block(range.start));
+        }
         let geometry = self.geometry.borrow();
         // A hanging prefix leaf and its text leaf share the first row's y
         // range, so the horizontal distance breaks the tie; without it the
@@ -786,7 +801,10 @@ impl LivePreviewHost {
         })?;
         let index = leaf.index_for_position(at);
         let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
-        map.get(index).or_else(|| map.last()).copied()
+        map.get(index)
+            .or_else(|| map.last())
+            .copied()
+            .map(SourceHit::Text)
     }
 
     /// The leaf and leaf index where source byte `source` is painted. Bytes
@@ -1541,6 +1559,12 @@ impl EntityInputHandler for LivePreviewHost {
         let source = self.source_at(point)?;
         Some(self.input.read(cx).text().offset_to_offset_utf16(source))
     }
+}
+
+/// A painted text insertion point or the start of a collapsed block.
+pub enum SourceHit {
+    Text(usize),
+    Block(usize),
 }
 
 /// Typewriter mode in Live Preview (#1643, #4007).

@@ -257,16 +257,24 @@ impl Reader {
         }
         let input = editing.input.clone();
         let position = window.mouse_position();
-        let offset = if editing.live_host_painted() {
+        let at = if editing.live_host_painted() {
+            use okilum_shell_editor::live_preview_host::SourceHit;
             editing
                 .live_host
                 .read(cx)
-                .source_offset_for_point(position, cx)
+                .drop_target(position, cx)
+                .map(|hit| match hit {
+                    SourceHit::Text(offset) => DropAt::Inline(offset),
+                    SourceHit::Block(offset) => DropAt::Block(offset),
+                })
         } else {
-            input.read(cx).source_offset_for_point(position)
+            input
+                .read(cx)
+                .source_offset_for_point(position)
+                .map(DropAt::Inline)
         }
-        .unwrap_or_else(|| input.read(cx).text().len());
-        self.route_dropped(input, dropped, DropAt::Inline(offset), window, cx);
+        .unwrap_or_else(|| DropAt::Block(input.read(cx).text().len()));
+        self.route_dropped(input, dropped, at, window, cx);
     }
 
     /// #1615: files dropped onto the rendered note. The note switches to
@@ -403,21 +411,24 @@ impl Reader {
             .is_some_and(|p| reader_delimited::editable(&p.rel));
         let note_rel = (!plain_file).then(|| self.selected_file().to_owned());
         let original = input.read(cx).value().to_string();
+        // Never insert into a painted metadata leaf, including the closing
+        // delimiter of a metadata-only note without a final newline.
+        let (DropAt::Inline(offset) | DropAt::Block(offset)) = at;
+        let at = if self
+            .pane
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.live_host_painted())
+            && okilum_core::source_fences::frontmatter_range(&original)
+                .is_some_and(|range| range.contains(&offset) || range.end == original.len())
+        {
+            DropAt::Block(original.len())
+        } else {
+            at
+        };
         let source = original.clone();
         let (source, offset, slot) = match at {
-            DropAt::Inline(offset) => {
-                // The nearest painted leaf can be YAML, including its opening
-                // delimiter. Guard the shared text and attachment route (#4117).
-                let offset = if self.live_preview_shown()
-                    && offset
-                        < source.len() - okilum_core::render::without_frontmatter(&source).len()
-                {
-                    source.len()
-                } else {
-                    offset
-                };
-                (source, offset, None)
-            }
+            DropAt::Inline(offset) => (source, offset, None),
             DropAt::Block(offset) => {
                 let slot = BlockSlot::new(&source, offset);
                 (
