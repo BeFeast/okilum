@@ -2012,3 +2012,6 @@ pub fn reader_markdown_plugins(
 ) -> TextView {
     reader_markdown::markdown_plugins(view, link_handler, image_resolver, sel_format)
 }
+
+#[cfg(all(feature = "reader-test-support", not(test), unix, feature = "brain"))]
+pub use {reader_open::reader_locations, workspace::host as workspace_host};

@@ -8,6 +8,8 @@ mod json_associations;
 mod live;
 #[path = "reader_single_folder_watch.rs"]
 mod single_folder_watch;
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use single_folder_watch::{read_selected_source, Selection};
 #[cfg(all(test, target_os = "macos"))]
 mod sips_reference;
 

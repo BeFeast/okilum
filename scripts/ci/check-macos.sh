@@ -288,7 +288,10 @@ run_tests okilum-shell-platform --lib reader_trash_fs::vault_trash_inventory_tes
 run_tests okilum-sync-controller --lib sidecar::macos::preparation::
 
 # #2347: bounded folder watches and stale shallow-listing publication guards.
-run_tests okilum-shell --lib reader_files::single_folder_watch::tests::
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_single_folder_watch reader_files::single_folder_watch::tests::
+cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-shell --lib reader_loading::quick_view_tests::quick_folder_
 
 # #1986: retained deleted/returned notes and navigation choices on native macOS.

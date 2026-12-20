@@ -352,6 +352,21 @@ path = "tests/reader_ui_state.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "workspace"
+path = "tests/workspace.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_view_query_set"
+path = "tests/reader_view_query_set.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_single_folder_watch"
+path = "tests/reader_single_folder_watch.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_toast"
 path = "tests/reader_toast.rs"
 required-features = ["reader-test-support"]

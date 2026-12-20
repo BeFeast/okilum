@@ -93,7 +93,6 @@ jobs:
         foreach ($filter in @(
           @('okilum-shell', '--lib', 'reader_deleted_note::tests::'),
           @('okilum-shell', '--lib', 'reader_editor::open_note_sync::tests::'),
-          @('okilum-shell', '--lib', 'reader_files::single_folder_watch::tests::'),
           @('okilum-shell', '--lib', 'reader_loading::quick_view_tests::quick_folder_'),
           @('okilum-core', '--lib', 'syncthing_ignore::'),
           @('okilum-shell', '--lib', 'reader_stignore::')
@@ -103,6 +102,12 @@ jobs:
           if (-not ($found -match ': test$')) { throw "no test matches $($filter[2])" }
           cargo test --locked -p $filter[0] $filter[1] $filter[2] -- --nocapture --test-threads=1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
+        $watchFilter = 'reader_files::single_folder_watch::tests::'
+        $watchArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader_single_folder_watch', $watchFilter)
+        $found = & cargo @watchArgs -- --list 2>$null
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        if (-not ($found -match ': test$')) { throw "no test matches $watchFilter" }
+        & cargo @watchArgs -- --nocapture --test-threads=1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $settingsFilter = 'reader_settings::tests::settings_files_shows_the_syncthing'
         $settingsArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader_settings', $settingsFilter)
         $found = & cargo @settingsArgs -- --list 2>$null
