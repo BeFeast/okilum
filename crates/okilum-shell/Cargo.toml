@@ -293,6 +293,21 @@ path = "tests/reader_recent.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_external_edit"
+path = "tests/reader_editor_external_edit.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_image_metadata"
+path = "tests/reader_image_metadata.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_reminder_visual"
+path = "tests/reader_reminder_visual.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_incremental"
 path = "tests/reader_incremental.rs"
 required-features = ["reader-test-support"]

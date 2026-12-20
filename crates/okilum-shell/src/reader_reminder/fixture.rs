@@ -1,5 +1,5 @@
-//! Fixture entry points for the Reminder selection integration harness
-//! (`tests/reader_reminder.rs`, #3980, epic #3241). Compiled only into the
+//! Fixture entry points for reminder selection and visual tests
+//! (#3980, #4113, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the accessors below.
 use super::*;
@@ -327,5 +327,100 @@ impl ReminderReader {
         self.entity.update_in(visual, |reader, window, cx| {
             reader.add_reminder(selection.into(), date, None, window, cx);
         });
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub use super::selected_date;
+
+#[cfg(any(unix, windows))]
+impl ReminderReader {
+    pub fn mount_visual<'a>(
+        cx: &'a mut TestAppContext,
+        root: &Path,
+        state: &Path,
+    ) -> (Self, &'a mut VisualTestContext) {
+        assert!(okilum_write_authority::test_isolation::active());
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::reader_features::test_init(cx);
+            cx.set_global(crate::reader_window_state::UnitTestDefaults);
+            bind_keys(cx);
+        });
+        let mut reader = None;
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                Reader::new(
+                    Opts {
+                        vault: Some(root.to_owned()),
+                        note: Some("start.md".into()),
+                        session_directory: Some(state.to_owned()),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            });
+            reader = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        visual.run_until_parked();
+        (
+            Self {
+                entity: reader.unwrap(),
+            },
+            visual,
+        )
+    }
+
+    pub fn receipt(&self, visual: &VisualTestContext) -> Option<Arc<Receipt>> {
+        self.entity
+            .read_with(visual, |v, _| v.reminder_undo.clone())
+    }
+
+    pub fn undo_reminder(
+        &self,
+        visual: &mut VisualTestContext,
+        receipt: &Arc<Receipt>,
+        root: &Path,
+        drafts: &Path,
+    ) {
+        self.entity.update_in(visual, |v, window, cx| {
+            v.undo_reminder(receipt, root, drafts, window, cx)
+        });
+    }
+
+    pub fn content_bounds(&self, visual: &VisualTestContext) -> Bounds<Pixels> {
+        self.entity
+            .read_with(visual, |v, cx| v.pane.content.read(cx).bounds())
+    }
+
+    pub fn pointer_on_link(&self, visual: &VisualTestContext) -> bool {
+        self.entity.read_with(visual, |v, _| v.pointer_on_link())
+    }
+
+    pub fn has_file_menu(&self, visual: &VisualTestContext) -> bool {
+        self.entity.read_with(visual, |v, _| v.file_menu.is_some())
+    }
+
+    pub fn shift_preparation(&self, visual: &mut VisualTestContext, delta: i64) {
+        self.entity.update(visual, |v, _| {
+            let generation = &mut v.pane.navigation.preparation_generation;
+            *generation = generation.wrapping_add_signed(delta);
+        });
+    }
+
+    pub fn dispatch_editor_request(&self, visual: &mut VisualTestContext) {
+        let request = self.entity.read_with(visual, |v, _| {
+            v.pane
+                .editing
+                .as_ref()
+                .unwrap()
+                .menu_facts()
+                .3
+                .borrow()
+                .clone()
+        });
+        visual.dispatch_action(RemindOnSelection { request });
     }
 }
