@@ -53,7 +53,12 @@ live credential is installed by this PR.
 
 ## Delivery and recovery
 
-The displayed revision hashes source identity, fields and response capability.
+The displayed revision hashes source identity, fields, response capability,
+provider turn, node, creation time, native request reference and question row ID.
+When upgrading, the bridge advances the Inbox cursor by one relative to the raw
+T3 sequence so an unchanged snapshot can publish the stronger revision. The
+journal still checks the raw sequence. Legacy replies lack proof of issuance
+and cannot be sent or reconciled automatically against the stronger revision.
 Native option values (including whitespace), single/multiple choices and custom
 text are preserved; combining custom text and options is rejected. The current
 pilot rejects optional questions and does not support answer attachments.
@@ -98,7 +103,12 @@ a snapshot is complete only with `hasMoreHistory: false` and an explicit null
 - The budget is per thread per poll. Each poll reads every thread and walks its
   history once; open operations (accepted ones stay open for good) reconcile
   against that observation. Only a reply about to be sent reads the source
-  again, without history, right before dispatch.
+  again, without history, before committing `uncertain` and after opening the
+  WebSocket. If the last read shows a replacement, the bridge publishes it and
+  rejects the old reply before recording an attempt or sending a frame. A
+  partial last read leaves the operation uncertain and unsent. Protocol 2
+  cannot condition dispatch on the expected issuance. A replacement after
+  the last read still requires a server-side precondition (#2344).
 - An unrecovered question is **held**: it is not re-observed, withdrawn or
   acknowledged, and its operations are left untouched. Inbox shows it as stale
   (`source_fresh: false`, "Reconnecting") and refuses new replies after 30 s.
@@ -111,7 +121,7 @@ a snapshot is complete only with `hasMoreHistory: false` and an explicit null
   ones the user consented to, the native answers are identical, and this journal
   committed a dispatch attempt for it. An identical answer given natively without
   our dispatch stays `uncertain` (`source_outcome_unconfirmed`). A changed
-  attempt is a different question identity and never receives the answer.
+  attempt is a different question identity and blocks dispatch when observed.
   Journals written before this change have no attempt rows, so their lost
   receipts stay `uncertain` for operator review instead of being acknowledged.
 - Queued operations seen in the first listing after a start, and operations of a
