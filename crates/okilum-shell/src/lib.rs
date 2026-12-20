@@ -1911,6 +1911,9 @@ pub use reader_reminder::fixture as reader_reminder_fixture;
 /// Fixture entry points of `tests/reader_settings_sync.rs` (#3981, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test), unix))]
 pub use reader_settings_sync::fixture as reader_settings_sync_fixture;
+/// Fixture entry points of `tests/reader_shortcuts.rs` (#4082, epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_shortcuts::fixture as reader_shortcuts_fixture;
 /// Fixture entry points of `tests/reader_split.rs` (#3988, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod reader_split_fixture;
