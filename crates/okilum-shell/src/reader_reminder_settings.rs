@@ -3,8 +3,6 @@
 use super::*;
 #[cfg(any(unix, windows))]
 pub(super) use okilum_shell_text::reader_reminder_settings::note_in_vault;
-#[cfg(test)]
-pub(super) use okilum_shell_text::reader_reminder_settings::DEFAULT_NOTE;
 pub(super) use okilum_shell_text::reader_reminder_settings::{
     load, save, step, valid_note, Preferences,
 };

@@ -6,7 +6,7 @@ use gpui_component::{
     native_menu::NativeMenu,
 };
 
-mod metadata;
+pub(crate) mod metadata;
 #[cfg(feature = "embed-native-harness")]
 pub(super) mod native_harness;
 mod source_hover;

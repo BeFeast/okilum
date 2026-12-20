@@ -593,6 +593,7 @@ impl Editing {
     }
 
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn menu_facts(&self) -> &reader_reminder::MenuFacts {
         &self.menu_facts
     }
