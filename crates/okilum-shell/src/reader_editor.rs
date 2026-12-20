@@ -58,7 +58,7 @@ pub(crate) fn edit_code_chrome() -> bool {
     EDIT_CODE_CHROME
 }
 
-#[cfg(any(test, feature = "reader-test-support"))]
+#[cfg(all(feature = "reader-test-support", not(test)))]
 pub(crate) fn set_edit_code_chrome_for_test(on: bool) {
     EDIT_CODE_CHROME_IN_TEST.with(|cell| cell.set(on));
 }

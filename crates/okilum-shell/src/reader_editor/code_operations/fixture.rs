@@ -31,9 +31,38 @@ pub use okilum_shell_viewers::reader_code_operations::indent_unit;
 
 pub const PREVIEW_BYTES: usize = super::PREVIEW_BYTES;
 pub const AUTOSAVE_PAUSE: std::time::Duration = crate::reader_editor::AUTOSAVE_PAUSE;
+pub const EDIT_CODE_CHROME: bool = crate::reader_editor::EDIT_CODE_CHROME;
 pub const FORMAT_CODE_KEY: &str = crate::FORMAT_CODE_KEY;
 pub const REPAIR_CODE_KEY: &str = crate::REPAIR_CODE_KEY;
 pub const VALIDATE_CODE_KEY: &str = crate::VALIDATE_CODE_KEY;
+
+pub use okilum_shell_text::code_comforts as text_code_comforts;
+
+pub fn take_source_work_bytes() -> usize {
+    super::super::block_entry::take_source_work_bytes()
+}
+
+/// Installs `UnitTestDefaults`, app test globals, and key bindings.
+pub fn unit_test_init(cx: &mut App) {
+    cx.set_global(crate::reader_window_state::UnitTestDefaults);
+    test_init(cx);
+}
+
+/// Opaque handle around a private `code_operations::Scope`.
+#[derive(Clone)]
+pub struct CodeScopeHandle {
+    scope: super::Scope,
+}
+
+impl CodeScopeHandle {
+    pub fn language(&self) -> &str {
+        &self.scope.language
+    }
+
+    pub fn stamp(&self) -> okilum_shell_editor::projection::SourceStamp {
+        self.scope.stamp
+    }
+}
 
 pub fn preview_excerpt(text: &str) -> &str {
     super::preview_excerpt(text)
@@ -587,5 +616,83 @@ impl CodeOpsReader {
             .read(cx)
             .render_calls
             .get()
+    }
+
+    pub fn save_source_in_background(&self, window: &mut Window, cx: &mut App) {
+        self.entity
+            .update(cx, |r, cx| r.save_source_in_background(window, cx));
+    }
+
+    pub fn save_source_for_close(&self, cx: &mut App) -> bool {
+        self.entity.update(cx, |r, cx| r.save_source_for_close(cx))
+    }
+
+    pub fn code_operation_target_key(&self, cx: &App) -> Option<(usize, String)> {
+        self.entity.read(cx).code_operation_target_key(cx)
+    }
+
+    pub fn operations_preview_proposed_and_readonly(&self, cx: &App) -> Option<(String, bool)> {
+        self.with_ops(cx, |ops| {
+            ops.preview.as_ref().map(|p| {
+                (
+                    p.proposed.clone(),
+                    !p.before.read(cx).is_editable() && !p.after.read(cx).is_editable(),
+                )
+            })
+        })
+    }
+
+    pub fn code_scope_handle(&self, cx: &App) -> Option<CodeScopeHandle> {
+        self.entity
+            .read(cx)
+            .code_scope(cx)
+            .map(|scope| CodeScopeHandle { scope })
+    }
+
+    pub fn code_target_language(&self, cx: &App) -> Option<String> {
+        self.entity.read(cx).code_target(cx).map(|t| t.language)
+    }
+
+    pub fn select_code_language(&self, scope: &CodeScopeHandle, language: &str, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.select_code_language(&scope.scope, language, cx)
+        });
+    }
+
+    pub fn operations_language(&self, cx: &App) -> Option<(usize, String)> {
+        self.with_ops(cx, |ops| ops.language.clone())
+    }
+
+    pub fn set_operations_language(&self, language: Option<(usize, String)>, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            r.pane.editing.as_mut().unwrap().operations.language = language;
+            cx.notify();
+        });
+    }
+
+    pub fn reset_and_schedule_code_inventory(&self, cx: &mut App) {
+        self.entity.update(cx, |r, cx| {
+            let state = &mut r.pane.editing.as_mut().unwrap().operations;
+            state.inventory = None;
+            state.inventory_requested = None;
+            r.schedule_code_inventory(cx);
+        });
+    }
+
+    pub fn operations_inventory_state(
+        &self,
+        cx: &App,
+    ) -> (
+        Option<okilum_shell_editor::projection::SourceStamp>,
+        bool,
+        bool,
+    ) {
+        self.with_ops(cx, |ops| {
+            (
+                ops.inventory_requested,
+                ops.inventory_task.is_some(),
+                ops.inventory.is_some(),
+            )
+        })
     }
 }

@@ -2,13 +2,13 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 124081,
+      "max_lines": 122579,
       "measured": {
-        "lines": 123081,
-        "commit": "Shell split: extract inline #[cfg(test)] suites from reader_editor/paste_jobs.rs, reader_deleted_note.rs, and reader_editor/code_comforts.rs (Fixes #4086, Refs #3241)",
+        "lines": 121579,
+        "commit": "Shell split: extract inline #[cfg(test)] suites from open_note_sync, code_operations, and tables/idle (Fixes #4096, Refs #3241)",
         "date": "2026-12-20",
-        "lowered_from": 127081,
-        "reason": "The inline #[cfg(test)] suites of src/reader_editor/paste_jobs.rs (attachment_refresh_tests, reader_drop_tests; 22 tests, ~1,189 lines), src/reader_deleted_note.rs (tests; 25 tests, ~988 lines), and src/reader_editor/code_comforts.rs (tests; 17 tests, ~920 lines) now run from tests/reader_editor_paste_jobs.rs, tests/reader_deleted_note.rs, and tests/reader_editor_code_comforts.rs against the reader-test-support library. On bf9ecfcca this branch measures 123,081 (-2,561 net from this slice), leaving 1,000 lines of headroom."
+        "lowered_from": 124081,
+        "reason": "The inline #[cfg(test)] suites of src/reader_editor/open_note_sync.rs (tests; 11 tests, ~833 lines), src/reader_editor/code_operations.rs (tests; 17 tests, ~769 lines), and src/reader_editor/tables/idle.rs (tests; 14 tests, ~718 lines) now run from tests/reader_editor_open_note_sync.rs, tests/reader_editor_code_operations.rs, and tests/reader_editor_tables_idle.rs against the reader-test-support library. On f928094c8 (123,085 lines) this branch measures 121,579 (-1,506 net from this slice), leaving 1,000 lines of headroom."
       },
       "raised": [
         {
