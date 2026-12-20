@@ -611,6 +611,21 @@ class TestRecordedFalseRedAudit(unittest.TestCase):
             lib.header_names_note(target_header + [{"text": "Search ⌘K"}], self.TARGET)
         )
 
+    def test_search_after_typing_on_build_48408(self) -> None:
+        for title in ("Search 96K", "state Search 96K"):
+            with self.subTest(title=title):
+                frame = f"{title}\ndaily-release\nFiles"
+                self.assertTrue(lib.quick_switcher_palette_visible(frame))
+                self.assertTrue(lib.quick_switcher_query_visible(frame, "daily-release"))
+        self.assertFalse(lib.quick_switcher_palette_visible("Search Grove..."))
+        self.assertFalse(lib.quick_switcher_palette_visible("Search 96KB"))
+
+    def test_obscured_header_on_build_48408(self) -> None:
+        self.assertEqual(lib.extract_note_header(["Search 96K"]), "")
+        self.assertFalse(lib.header_names_note(
+            ["state › dev › okilum › @index", "Search 96K"], self.TARGET
+        ))
+
     def test_palette_left_open_is_seen_in_header_not_sidebar(self) -> None:
         # Step 05 checked the sidebar crop for the palette, which never contains it.
         sidebar = ["E Tree © Now", "stat", "v Open / Drafts", "= Vault Index @", "1 4 ' state › dev"]

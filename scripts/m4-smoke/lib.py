@@ -416,8 +416,9 @@ def is_search_palette_ocr_line(raw: str) -> bool:
     low = text.casefold()
     if "quick open" in low:
         return True
+    # Vision can split the Command glyph into two digits (Search 96K).
     if re.search(r"\bsearch\b", low) and (
-        "⌘" in text or "cmd" in low or re.search(r"search\s*[89]k\b", low)
+        "⌘" in text or "cmd" in low or re.search(r"\bsearch\s*(?:[89]|96)k\b", low)
     ):
         return True
     return False
