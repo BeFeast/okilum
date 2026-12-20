@@ -227,6 +227,8 @@ pub(super) fn preview_frame(root: &Path, relative: &str) -> anyhow::Result<Arc<R
 }
 
 struct Poster {
+    #[cfg(target_os = "linux")]
+    frame_rate: backend::FrameRate,
     image: Arc<RenderImage>,
     display_size: Option<(u32, u32)>,
     codec: Option<String>,
@@ -239,6 +241,8 @@ impl Poster {
         codec: Option<String>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            frame_rate: backend::FrameRate::default(),
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             display_size,
             codec,
@@ -306,6 +310,8 @@ struct SessionHandle {
 
 #[derive(Clone)]
 struct SessionOptions {
+    #[cfg(target_os = "linux")]
+    frame_rate: Option<backend::FrameRate>,
     frame_size: Option<(u32, u32)>,
     #[cfg_attr(not(windows), allow(dead_code))]
     duration: Option<Duration>,
@@ -525,6 +531,8 @@ impl VideoPlayer {
         let frame_in_flight = Arc::new(AtomicBool::new(false));
         let frame_in_flight_ui = frame_in_flight.clone();
         let mut options = SessionOptions {
+            #[cfg(target_os = "linux")]
+            frame_rate: self.poster.as_ref().map(|poster| poster.frame_rate),
             // File playback fills the pane/fullscreen, so decode at native
             // (bounded) size; inline embeds stay at the poster size they
             // are displayed at.
