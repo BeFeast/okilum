@@ -274,6 +274,7 @@ impl Surface {
     /// Test-only: this surface is closed and a fresh one takes its place with
     /// the same generations, so only the pane identity tells them apart.
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code, reason = "called only by integration fixtures"))]
     pub(super) fn reopen_as_new_pane(&mut self) {
         self.id = PaneId::next();
     }
