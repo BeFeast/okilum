@@ -1401,7 +1401,10 @@ impl VideoPlayer {
         if controls.fullscreen {
             return deferred(
                 anchored().position(point(px(0.), px(0.))).child(
+                    // The anchored overlay has no remaining pane space to
+                    // distribute. Keep the explicit viewport dimensions.
                     stage
+                        .flex_none()
                         .w(window.viewport_size().width)
                         .h(window.viewport_size().height)
                         .rounded(px(0.))
