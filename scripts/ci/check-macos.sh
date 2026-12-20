@@ -178,9 +178,10 @@ run_tests okilum-shell --test=prepared_links prepared_links::tests::the_first_cl
 cargo_args=("${base_cargo_args[@]}")
 # #1248: the .stignore offer for a Syncthing vault (core detection and append, the offer, Settings).
 run_tests okilum-core --lib syncthing_ignore::
-run_tests okilum-shell --lib reader_stignore::
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader_settings reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
+run_tests okilum-shell --test=reader_stignore reader_stignore::tests::
+run_tests okilum-shell --test=reader_view_query_actions reader_view_query::actions::tests::
 run_tests okilum-shell --test=reader_instance reader_instance::tests::
 run_tests okilum-shell --test=reader_replay reader_replay::tests::
 cargo_args=("${base_cargo_args[@]}")

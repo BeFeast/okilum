@@ -602,6 +602,16 @@ name = "reader_replay"
 path = "tests/reader_replay.rs"
 required-features = ["reader-test-support"]
 
+[[test]]
+name = "reader_stignore"
+path = "tests/reader_stignore.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_view_query_actions"
+path = "tests/reader_view_query_actions.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]
