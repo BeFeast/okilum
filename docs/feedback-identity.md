@@ -62,3 +62,17 @@ These shortcuts are scoped to the description, so editing the name or attachment
 limits cannot submit a report. Active IME composition and the 500 ms commit-settle
 window consume Enter without sending or altering the candidate. Sending and
 attachment work retain the existing duplicate-submission guards.
+
+## Replaying a saved submission
+
+Every normal send, including a diagnostics-only report, first commits a draft.
+The private draft UUID becomes the multipart report_id. It is separate from the
+installation ID. Sprint submissions keep their own transport contract.
+
+The draft records the original system metadata and, for an included log, the
+byte boundary, size limit and digest of the selected region. A retry after an
+append uses the original region. Recovery never copies log text into the draft.
+If rotation, truncation or a tighter attachment limit prevents recovery, the
+sender stops before uploading. Check the tracker before changing attachments
+or starting another report. A changed payload can conflict with a receipt that
+was already issued for this draft. Recovery never sends anything automatically.

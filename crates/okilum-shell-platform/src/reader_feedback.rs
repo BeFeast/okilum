@@ -503,6 +503,8 @@ pub struct FeedbackView {
     pub video_error: Option<String>,
     pub include_log: bool,
     pub log_path: Option<PathBuf>,
+    log_selection: Option<model::LogSelection>,
+    original_meta: Option<Metadata>,
     live_logs: Entity<FeedbackLiveLogsView>,
     _live_logs: Subscription,
     pub state: SendState,
@@ -664,6 +666,8 @@ impl FeedbackView {
             video: None,
             video_error: None,
             include_log: true,
+            log_selection: None,
+            original_meta: None,
             log_path,
             live_logs,
             _live_logs: live_logs_subscription,
@@ -760,7 +764,9 @@ impl FeedbackView {
             }
         }
         if self.draft_store.is_none() {
-            if self.text.read(cx).value().is_empty()
+            // Sending even an empty, diagnostics-only report needs a retry ID.
+            if !matches!(self.state, SendState::Sending)
+                && self.text.read(cx).value().is_empty()
                 && self.images.is_empty()
                 && self.video.is_none()
             {
@@ -791,6 +797,8 @@ impl FeedbackView {
                 text: self.text.read(cx).value().to_string(),
                 feature: self.kind == Kind::Feature,
                 include_log: self.include_log,
+                log_selection: self.log_selection.clone(),
+                original_meta: self.original_meta.clone(),
                 video: self.video.clone(),
                 images: Vec::new(),
             },
@@ -929,6 +937,8 @@ impl FeedbackView {
             Kind::Bug
         };
         self.include_log = saved.contents.include_log;
+        self.log_selection = saved.contents.log_selection;
+        self.original_meta = saved.contents.original_meta;
         self.image_note = None;
         self.state = SendState::Failed(format!(
             "Reopened saved draft. {} Review the attachments and explicitly choose Retry.",
@@ -1106,6 +1116,31 @@ impl FeedbackView {
         }
         Ok(report)
     }
+    fn delivery_report(&mut self, cx: &App) -> anyhow::Result<Report> {
+        if sprint_enabled() {
+            return self.report(cx);
+        }
+        let mut report = self.report_without_log(cx);
+        if self.include_log {
+            let path = self.log_path.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Diagnostic log unavailable. Uncheck the log attachment to send without it."
+                )
+            })?;
+            let (text, selection) = model::read_log_selection(
+                path,
+                self.limits.log_bytes as usize,
+                self.log_selection.as_ref(),
+            )?;
+            report.log = Some(text);
+            self.log_selection = Some(selection);
+        }
+        report.meta = self
+            .original_meta
+            .get_or_insert_with(|| report.meta.clone())
+            .clone();
+        Ok(report)
+    }
     pub fn can_send(&self, cx: &App) -> bool {
         !self.busy()
             && !self.attaching
@@ -1127,7 +1162,7 @@ impl FeedbackView {
             return;
         }
         self._draft_checkpoint = None;
-        let report = match self.report(cx) {
+        let report = match self.delivery_report(cx) {
             Ok(report) => report,
             Err(error) => {
                 self.state = SendState::Failed(error.to_string());
@@ -2018,7 +2053,11 @@ impl Render for FeedbackView {
                     })),
             )
             .child(div().text_sm().text_color(p.text_muted).child(
-                "The log names your vault folder and opened files. Review it before sharing.",
+                if self.log_selection.is_some() && !sprint_enabled() {
+                    "Retry uses the original log selection and system details. New log lines are excluded."
+                } else {
+                    "The log names your vault folder and opened files. Review it before sharing."
+                },
             ));
         if let SendState::Failed(error) = &self.state {
             body = body.child(

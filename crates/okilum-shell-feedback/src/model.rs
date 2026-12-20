@@ -230,7 +230,7 @@ fn parse_units(input: &str, unit: u64) -> Result<u64> {
         .context("Attachment limit is too large")
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Metadata {
     pub version: String,
     pub build: String,
@@ -739,6 +739,24 @@ pub fn log_tail(path: &Path) -> Result<String> {
     log_tail_with_limit(path, MAX_LOG)
 }
 pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
+    read_log_selection(path, maximum, None).map(|(text, _)| text)
+}
+
+/// Store a bounded selection and its digest, never a second copy of the log.
+/// An append must not change what is sent after a lost response.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LogSelection {
+    end: u64,
+    limit: usize,
+    digest: [u8; 32],
+}
+
+pub fn read_log_selection(
+    path: &Path,
+    maximum: usize,
+    previous: Option<&LogSelection>,
+) -> Result<(String, LogSelection)> {
+    use sha2::{Digest, Sha256};
     ensure!(
         maximum > 0 && maximum <= MAX_LOG,
         "Invalid diagnostic log limit"
@@ -747,9 +765,25 @@ pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
         "Couldn't read the diagnostic log. Uncheck the log attachment to send without it.",
     )?;
     let length = file.metadata()?.len();
-    let start = length.saturating_sub(maximum as u64);
+    let (end, limit) = previous.map_or((length, maximum), |pin| (pin.end, pin.limit));
+    ensure!(
+        end <= length && limit > 0 && limit <= MAX_LOG,
+        "Original diagnostic log is unavailable. Check the tracker before changing attachments."
+    );
+    let start = end.saturating_sub(limit as u64);
     file.seek(SeekFrom::Start(start))?;
-    let bytes = bounded(file.take(length - start), maximum)?;
+    let bytes = bounded(file.take(end - start), limit)?;
+    ensure!(
+        bytes.len() as u64 == end - start,
+        "Diagnostic log changed while reading."
+    );
+    let digest = Sha256::digest(&bytes).into();
+    if let Some(pin) = previous {
+        ensure!(
+            pin.digest == digest,
+            "Original diagnostic log changed. Check the tracker before changing attachments."
+        );
+    }
     // A byte cap may split a UTF-8 character or a line. Discard that first
     // partial line, then keep at most 250 complete trailing lines.
     let bytes = if start > 0 {
@@ -763,7 +797,12 @@ pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
     let text =
         std::str::from_utf8(bytes).context("Diagnostic log isn't UTF-8; send without the log.")?;
     let lines = text.lines().collect::<Vec<_>>();
-    Ok(lines[lines.len().saturating_sub(250)..].join("\n"))
+    let text = lines[lines.len().saturating_sub(250)..].join("\n");
+    ensure!(
+        text.len() <= maximum,
+        "Original diagnostic log exceeds the current limit."
+    );
+    Ok((text, LogSelection { end, limit, digest }))
 }
 
 /// Accept user-selected PNG/JPEG, plus the BMP representation native
