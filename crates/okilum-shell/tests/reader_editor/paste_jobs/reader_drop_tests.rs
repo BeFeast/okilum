@@ -817,6 +817,26 @@ fn dropped_html_in_read_goes_before_the_block_as_markdown(cx: &mut TestAppContex
     });
 }
 
+/// #4111: AppKit delivers a drag directly after keyboard editing, without
+/// an ordinary mouse move in the destination. No fence or heading is needed.
+#[gpui::test]
+fn external_data_after_keyboard_in_live_preview(cx: &mut TestAppContext) {
+    let note = "First paragraph.\n\nSecond paragraph.\n";
+    let (reader, visual, _temp) = reader_on(cx, note);
+    visual.update(|window, cx| reader.open_live_preview(window, cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes("home");
+    let center = visual.update(|window, cx| {
+        assert!(reader.source_live_preview(cx));
+        assert!(window.last_input_was_keyboard());
+        reader.body_bounds_center(cx)
+    });
+    drop_data_at(visual, center, &[("public.utf8-plain-text", b"DropMarker")]);
+    let (source, line) = source_and_line(&reader, visual, "DropMarker");
+    assert!(line.is_some(), "missing external data: {source:?}");
+    assert_eq!(source.replacen("DropMarker", "", 1), note);
+}
+
 /// #1615: plain text dropped onto the editor goes in at the drop point
 /// like a paste; nothing else changes.
 #[gpui::test]

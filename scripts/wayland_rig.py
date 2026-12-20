@@ -124,6 +124,7 @@ class Rig:
         if floating:
             size = f', resize set {int(floating[0])} {int(floating[1])}' if isinstance(floating, (list, tuple)) else ''
             conf += f'for_window [app_id=".*"] floating enable, border csd{size}\n'
+        conf += 'for_window [title="^VerifyDragSource$"] floating enable, border none, move position 0 0\n'
         (root / 'sway.conf').write_text(conf)
         env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
         env.update(HOME=str(root / 'home'), XDG_CONFIG_HOME=str(cfg), XDG_RUNTIME_DIR=str(self.run),
@@ -239,6 +240,25 @@ class Rig:
         if holder:
             holder.wait(timeout=10)
         time.sleep(.6)
+
+    def external_text_drop(self, x, y, text):
+        """Start a real selection drag without a mouse move in the destination."""
+        source = Path(__file__).with_name('verify_drag_source.py')
+        proc = subprocess.Popen(['python3', source, text], env=dict(self.env, GDK_BACKEND='wayland'))
+        try:
+            for _ in range(50):
+                time.sleep(.1)
+                tree = subprocess.check_output(['swaymsg', '-t', 'get_tree'], env=self.env)
+                if b'VerifyDragSource' in tree:
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError('GTK drag source exited early')
+            else:
+                raise RuntimeError('GTK drag source did not map')
+            self.drag(120, 60, x, y, press_delay=.15)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
     def drag(self, x1, y1, x2, y2, *, press_delay=0):
         """Move with the left button held on one Wayland virtual pointer."""
