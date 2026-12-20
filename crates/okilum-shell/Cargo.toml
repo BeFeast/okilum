@@ -61,6 +61,11 @@ name = "reader_viewer_chrome"
 path = "tests/reader_viewer_chrome.rs"
 required-features = ["reader-test-support"]
 
+[[test]]
+name = "reader_workbench"
+path = "tests/reader_workbench.rs"
+required-features = ["reader-test-support"]
+
 # Data file Contents Reader tests (#3976, epic #3241).
 [[test]]
 name = "reader_file_outline"

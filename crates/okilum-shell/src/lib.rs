@@ -1945,6 +1945,9 @@ pub use reader_untitled::fixture as reader_untitled_fixture;
 /// `tests/issue2957_focus_kept.rs` (#3987, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub use reader_viewer_chrome::fixture as reader_file_viewer_fixture;
+/// Fixture entry points of `tests/reader_workbench.rs` (epic #3241).
+#[cfg(all(feature = "reader-test-support", not(test)))]
+pub use reader_workbench::fixture as reader_workbench_fixture;
 /// Editor allocation metering for `reader_editor_code_operations_large` and
 /// `reader_incremental` integration harnesses (#3982, #4000, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
