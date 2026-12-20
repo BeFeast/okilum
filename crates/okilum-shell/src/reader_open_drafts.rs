@@ -97,7 +97,11 @@ impl Render for OpenDraftsView {
         match rendered {
             Some((key, Some(element))) => {
                 self.last_key = Some(key);
-                div().size_full().child(element).into_any_element()
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(element)
+                    .into_any_element()
             }
             Some((key, None)) => {
                 self.last_key = Some(key);

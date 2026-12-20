@@ -164,14 +164,32 @@ pub fn start(trace: TraceEventSink) {
         trace("gpu_pipeline_warmup", skipped("already warm"));
         return;
     }
+    let pending = supervise(helper_command(env), trace, Duration::ZERO);
+    *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
+}
+
+fn helper_command(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
     // `/proc/self/exe` pins this process's own image: a package update that
     // replaces the installed file cannot make the helper a different build.
     let mut command = Command::new("/proc/self/exe");
     command
         .arg(CHILD_FLAG)
         .env(PARENT_ENV, std::process::id().to_string());
-    let pending = supervise(command, trace, Duration::ZERO);
-    *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
+    // Default warmup only targets Intel ANV. Loading unrelated Mesa ICDs
+    // (and their dependencies) delays the first window even when enumeration
+    // ultimately returns just Intel. Filter known non-Intel manifests only in
+    // the helper. Older loaders ignore this hint. Never change user filters,
+    // forced warmup on other GPUs, or the renderer's own adapter selection.
+    if env("OKILUM_GPU_WARMUP").is_none_or(|value| value != "1")
+        && env("VK_LOADER_DRIVERS_SELECT").is_none()
+        && env("VK_LOADER_DRIVERS_DISABLE").is_none()
+    {
+        command.env(
+            "VK_LOADER_DRIVERS_DISABLE",
+            "radeon_icd*,nouveau_icd*,asahi_icd*,lvp_icd*,gfxstream_vk_icd*,virtio_icd*",
+        );
+    }
+    command
 }
 
 /// Start the helper on a background thread so `Command::spawn()` (which waits
@@ -1833,6 +1851,28 @@ mod tests {
             disabled_reason(env(&[("ZED_DEVICE_ID", "0x9a49")])),
             Some("ZED_DEVICE_ID")
         );
+    }
+
+    #[test]
+    fn only_default_warmup_filters_unrelated_drivers() {
+        let filter = |setting: &str| {
+            let command = helper_command(|key| (key == setting).then(|| "1".into()));
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "VK_LOADER_DRIVERS_DISABLE")
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let default = filter("").unwrap();
+        assert!(default.contains("radeon_icd*"));
+        assert!(default.contains("lvp_icd*"));
+        assert!(!default.contains("intel"));
+        for setting in [
+            "OKILUM_GPU_WARMUP",
+            "VK_LOADER_DRIVERS_SELECT",
+            "VK_LOADER_DRIVERS_DISABLE",
+        ] {
+            assert_eq!(filter(setting), None, "{setting}");
+        }
     }
 
     #[test]
