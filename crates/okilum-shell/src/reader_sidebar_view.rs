@@ -485,12 +485,6 @@ impl Reader {
         .detach();
     }
 
-    /// Section rows; headers are mounted outside their content viewports (#434).
-    #[cfg(test)]
-    pub(super) fn sidebar_items(&self) -> Vec<SideItem> {
-        self.sidebar_items_named(&vault_name::folder_name(&self.vault_root))
-    }
-
     /// The left sidebar is the folder tree only (#1508): root folders and
     /// files sit directly under the sidebar header, with no Folders row that
     /// could fold the whole root away (#1512, #1474). Recent / Pinned live in
