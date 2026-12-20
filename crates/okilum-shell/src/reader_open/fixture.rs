@@ -868,3 +868,7 @@ mod daily_notes;
 mod notifications;
 #[cfg(any(unix, windows))]
 pub use notifications::{install_notifications, set_notification_time};
+
+mod deep_link;
+mod recent;
+pub use crate::reader_recent::fixture::{Switcher, HOLD_DELAY};

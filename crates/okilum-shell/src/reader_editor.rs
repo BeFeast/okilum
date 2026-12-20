@@ -598,6 +598,7 @@ impl Editing {
     }
 
     #[cfg(any(test, feature = "reader-test-support"))]
+    #[cfg_attr(test, allow(dead_code))]
     pub(super) fn test_input(&self) -> Entity<EditorState> {
         self.input.clone()
     }

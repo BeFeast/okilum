@@ -283,6 +283,16 @@ path = "tests/reader_reminder_notify.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_deep_link"
+path = "tests/reader_deep_link.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_recent"
+path = "tests/reader_recent.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_incremental"
 path = "tests/reader_incremental.rs"
 required-features = ["reader-test-support"]
