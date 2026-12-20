@@ -7,6 +7,7 @@ use okilum_core::remote_log::{
 
 #[gpui::test]
 fn deferred_source_requests_cannot_apply_in_a_new_logs_period(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let directory = tempfile::tempdir().unwrap();
     cx.update(crate::test_init);
     let window = cx.add_window(|window, cx| {
