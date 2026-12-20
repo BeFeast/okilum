@@ -207,6 +207,28 @@ impl PasteJobsReader {
             .viewport_bounds()
     }
 
+    pub fn live_point(&self, offset: usize, cx: &App) -> Point<Pixels> {
+        let editing = self.entity.read(cx).pane.editing.as_ref().unwrap();
+        assert!(editing.live_host_painted());
+        assert_eq!(editing.input().read(cx).cursor(), 0);
+        editing
+            .range_to_bounds(&(offset..offset), cx)
+            .expect("painted byte")
+            .center()
+    }
+
+    pub fn live_block_top(&self, offset: usize, cx: &App) -> Point<Pixels> {
+        let editing = self.entity.read(cx).pane.editing.as_ref().unwrap();
+        let bounds = editing
+            .range_to_bounds(&(offset..offset), cx)
+            .expect("painted block");
+        assert!(
+            bounds.size.height > gpui::px(30.),
+            "expected a collapsed block: {bounds:?}"
+        );
+        gpui::point(bounds.center().x, bounds.top() + gpui::px(4.))
+    }
+
     pub fn body_bounds_center(&self, cx: &App) -> Point<Pixels> {
         self.entity.read(cx).body_bounds.center()
     }

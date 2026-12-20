@@ -196,7 +196,10 @@ cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-core --lib note_move::case_rename_native_tests::
 # #1729: exercise the native NSFileManager Trash and Undo path for a real folder.
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::
-run_tests okilum-shell --lib reader_trash::tests::unlinked_folder_moves_without_dialog_and_undo_restores_contents --exact
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_trash reader_trash::tests::unlinked_folder_moves_without_dialog_and_undo_restores_contents --exact
+cargo_args=("${base_cargo_args[@]}")
 # #1110 (AGENTS 9a): first run → choose a vault → a window always exists; this
 # replaces the manual first-launch check on every PR. #1137: a reopen with no
 # window restores the last vault or the start screen.

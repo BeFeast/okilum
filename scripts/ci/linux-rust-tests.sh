@@ -91,7 +91,7 @@ suite source-presentation 120 cargo test --locked -p okilum-shell-text --lib sou
 suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --nocapture --test-threads=4
 suite input-anchor-tests 120 cargo test --locked -p okilum-shell-text --lib input_anchor_tests:: -- --nocapture
 suite reader-editor-tables-grid 120 cargo test --locked -p okilum-shell --lib reader_editor::tables::grid:: -- --nocapture
-suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --lib reader_editor::lists::key_tests:: -- --nocapture
+suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --features reader-test-support --test reader_editor_lists reader_editor::lists::key_tests:: -- --nocapture
 # #3517: the outline GPUI Reader tests run in their own integration harness.
 suite reader-outline-tests-draft-1320 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader_outline reader_outline::tests::draft_1320_ -- --nocapture
 # #2518: explicit non-empty real-socket/paint timing regression before shell-full.

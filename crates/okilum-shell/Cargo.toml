@@ -377,6 +377,16 @@ path = "tests/reader_view_query_set.rs"
 required-features = ["reader-test-support"]
 
 [[test]]
+name = "reader_editor_lists"
+path = "tests/reader_editor_lists.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_trash"
+path = "tests/reader_trash.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
 name = "reader_single_folder_watch"
 path = "tests/reader_single_folder_watch.rs"
 required-features = ["reader-test-support"]
