@@ -419,6 +419,8 @@ runtime_exec() {
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
     APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
 }
+# APPLY tests these functions in an if condition, so set -e does not
+# propagate errors from individual commands inside them.
 activate_unpacked_build_sh() {
     _aub_build=$1
     _aub_stage=$2
@@ -429,7 +431,7 @@ activate_unpacked_build_sh() {
     _aub_src="$_aub_stage/unpacked-next"
     _aub_dest="$parent/unpacked/$_aub_build"
     test ! -L "$_aub_src" && test -x "$_aub_src/usr/bin/okilum" || return 1
-    mkdir -p "$parent/unpacked"
+    mkdir -p "$parent/unpacked" || return 1
     if test -e "$_aub_dest"; then
         _aub_retire="$_aub_dest.retiring.$$"
         mv -- "$_aub_dest" "$_aub_retire" || return 1
@@ -441,15 +443,14 @@ activate_unpacked_build_sh() {
     else
         mv -- "$_aub_src" "$_aub_dest" || return 1
     fi
-    sync -- "$_aub_dest" "$parent/unpacked"
+    sync -- "$_aub_dest" "$parent/unpacked" || return 1
     (
         umask 077
         printf '%s\n' "$_aub_build" > "$parent/.unpacked-active.tmp"
-    )
-    sync -- "$parent/.unpacked-active.tmp"
-    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active"
+    ) || return 1
+    sync -- "$parent/.unpacked-active.tmp" || return 1
+    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active" || return 1
     sync -- "$parent/.unpacked-active" "$parent"
-    return 0
 }
 # `nice -n 19 ionice -c3` when available, like the Rust unpack (#4018).
 low_priority_sh() {
@@ -464,11 +465,11 @@ low_priority_sh() {
 unpack_target_into_stage_sh() {
     _uts_stage=$1
     _uts_appimage=$2
-    rm -rf "$_uts_stage/unpacked-next"
-    mkdir -p "$_uts_stage/unpacked-next"
+    rm -rf "$_uts_stage/unpacked-next" || return 1
+    mkdir -p "$_uts_stage/unpacked-next" || return 1
     (
         cd "$_uts_stage/unpacked-next" || exit 1
-        low_priority_sh "$_uts_appimage" --appimage-extract >/dev/null 2>&1
+        low_priority_sh "$_uts_appimage" --appimage-extract >/dev/null || exit 1
         promote_squashfs_extract_sh .
     ) || return 1
     test -x "$_uts_stage/unpacked-next/usr/bin/okilum"

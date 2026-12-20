@@ -901,6 +901,10 @@ fn helper_command(script: &str) -> Command {
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
         .env_remove("LD_LIBRARY_PATH");
+    // Synthetic probes exit immediately, including under a real user manager.
+    // Only tests with a fake dialog provider should reach a desktop.
+    #[cfg(test)]
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
     command
 }
 
@@ -1248,6 +1252,12 @@ remove_state() {
     fi
 }
 restore_previous_copy() {
+    if ! restore_verified_copy; then
+        echo 'Could not safely restore the previous AppImage' >&2
+        return 1
+    fi
+}
+restore_verified_copy() {
     test ! -L "$target" && test -f "$target" || return 1
     test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
     actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
@@ -1264,10 +1274,47 @@ restore_previous_copy() {
     restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
+# Any unexpected set -e exit after the rename (including fsync or probe
+# setup) must be visible. Never retry an unverified target from this trap.
+restart_failed() {
+    exec 9>&-
+    message="$1
+Open Okilum again to recover. Update log: $stage/apply.log"
+    printf '%s\n' "$message" >&2 || :
+    test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
+    if command -v zenity >/dev/null 2>&1 &&
+        zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
+        return 0
+    fi
+    if command -v kdialog >/dev/null 2>&1 &&
+        kdialog --title "Okilum update recovery" --sorry "$message"; then
+        return 0
+    fi
+    notify-send -u critical "Okilum update recovery" "$message" ||
+        xmessage -center "$message" || :
+}
+# A receipt is final. Observe only the immediate restart, without holding
+# the update lock or rolling back a confirmed build on a later session exit.
+check_restart() {
+    exec 9>&-
+    if child_alive "$1" "$2"; then sleep 2; fi
+    if ! child_alive "$1" "$2"; then
+        if test -n "${child_status:-}" && test "$1" = "$child"; then
+            rc=$child_status
+        else
+            wait "$1" && rc=0 || rc=$?
+        fi
+        restart_failed "$3 exited during restart (status $rc)."
+    fi
+    trap - EXIT
+}
 relaunch_previous() {
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
     OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@" </dev/null 9>&- &
+    restored=$!
+    info=$(proc_stat_info "$restored") || info="gone 0"
+    check_restart "$restored" "${info#* }" "The restored version of Okilum"
 }
 commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"
@@ -1282,6 +1329,7 @@ commit_transaction() {
     prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
     echo 'Startup confirmed; transaction committed and update lock released'
+    check_restart "$child" "$child_start" "The updated version of Okilum"
 }
 cleanup_unapplied() {
     if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
@@ -1307,6 +1355,17 @@ done
 # Revalidate both the original inode and the staged bytes immediately before rename.
 test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || { echo 'Unsafe link; refusing apply'; exit 1; }
 test "$target" -ef "$stage/previous.AppImage" || { echo 'Original changed; refusing apply'; exit 1; }
+# Only after the service gate. Keep the original log descriptor as tee's
+# stdout. GNU tee -p continues writing there if journald disconnects.
+if command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
+    mkfifo -m 600 "$stage/stderr.pipe" "$stage/journal.pipe"; then
+    (
+        rm -f -- "$stage/stderr.pipe" "$stage/journal.pipe"
+        exec systemd-cat -t okilum-appimage-update
+    ) 9>&- <"$stage/journal.pipe" &
+    tee -p "$stage/journal.pipe" 9>&- <"$stage/stderr.pipe" >&2 &
+    exec 2>"$stage/stderr.pipe"
+fi
 if test -e "$state" || test -L "$state"; then
     is_owned_regular_0600 "$state" || { echo 'Unsafe apply state; refusing apply'; exit 1; }
 fi
@@ -1320,23 +1379,25 @@ write_state applying 0 0
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
 mv -f -- "$stage/new.AppImage" "$target"
-trap - EXIT HUP INT TERM
+trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
 sync -- "$target" "$(dirname -- "$target")"
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then
     if looks_like_type2_appimage_sh "$target"; then
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
         case $expected_build in
             *[!0-9]*|'')
-                echo 'Invalid expected build for unpacked activation'
+                echo 'Invalid expected build for unpacked activation' >&2
                 restore_previous_copy || exit 1
-                exit 1
+                relaunch_previous "$@"
+                exit 0
                 ;;
         esac
         if ! unpack_target_into_stage_sh "$stage" "$target" ||
             ! activate_unpacked_build_sh "$expected_build" "$stage"; then
-            echo 'Unpacked activation failed; restoring previous AppImage'
+            echo 'Unpacked activation failed; restoring previous AppImage' >&2
             restore_previous_copy || exit 1
-            exit 1
+            relaunch_previous "$@"
+            exit 0
         fi
     fi
 fi
@@ -1388,6 +1449,9 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
                     fi
                 fi
             fi
+        elif child_alive "$child" "$child_start"; then
+            # The user chose to keep waiting for the live probe.
+            trap - EXIT
         fi
         exit 1
     }
@@ -1402,7 +1466,7 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
-echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage"
+echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage" >&2
 # Do not clobber another install/update made while the child was starting.
 restore_previous_copy || exit 1
 relaunch_previous "$@"
@@ -2181,6 +2245,8 @@ sync() {
         let output = Command::new("/bin/sh")
             .current_dir(dir.path())
             .env("SYNC_CALLS", stage.join("sync-calls"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .args([
                 "-c",
                 &format!("{FILE_SYNC_ONLY}\n{}", apply_script()),
@@ -2250,7 +2316,7 @@ sync() {
         }
         (
             fs::read(original).unwrap(),
-            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned(),
         )
     }
     #[test]
