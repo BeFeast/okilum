@@ -192,6 +192,8 @@ run_tests okilum-shell --lib reader_replay::native::tests::
 # #1462: use the platform NewNote shortcut after an external folder deletion.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_context_menu reader_context_menu::tests::
+run_tests okilum-shell --test=reader_external_changes reader_external_changes::tests::
 run_tests okilum-shell --test=reader_create reader_create::tests::deleted_folder_keyboard_creation_preserves_draft --exact
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.

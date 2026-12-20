@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use crate::prepared_links::fixture::markdown_plugins;
+#[cfg(any(unix, windows))]
+pub use crate::reader_external_changes::open_first_session;
 pub use open_fixture::{bind_keys, test_init, FirstDocumentRead, IndexBuildHook, Opts};
 
 /// The worker's in-memory search budget (`MAX_MEMORY_SEARCH_BYTES`).
@@ -267,6 +269,10 @@ impl std::fmt::Debug for Reader {
 }
 
 impl Reader {
+    pub fn show_settings(&self, cx: &mut App) {
+        crate::reader_settings::show(Some(self.0.downgrade()), cx);
+    }
+
     pub fn entity_id(&self) -> EntityId {
         self.0.entity_id()
     }
@@ -327,6 +333,16 @@ impl std::ops::DerefMut for ReaderCx<'_, '_> {
 
 /// Read access to one Reader's state.
 pub struct ReaderRef<'a>(&'a crate::Reader);
+
+impl ReaderRef<'_> {
+    pub fn reader_window(&self) -> gpui::AnyWindowHandle {
+        self.0.reader_window
+    }
+
+    pub fn quick_open_inventory(&self) -> &Option<Arc<Vec<okilum_core::vault::Note>>> {
+        &self.0.quick_open.inventory
+    }
+}
 
 /// One Reader inside its entity's update.
 pub struct ReaderMut<'a>(&'a mut crate::Reader);
