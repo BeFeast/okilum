@@ -3,4 +3,5 @@
 //! Run: `cargo test -p okilum-shell --features reader-test-support --test reader_document_menu`.
 mod reader_document_menu {
     mod reveal_tests;
+    mod tests;
 }
