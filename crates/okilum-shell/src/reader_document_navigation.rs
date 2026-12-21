@@ -262,6 +262,7 @@ impl Reader {
             && self.focus_handle.is_focused(window);
         // A new state owns this document's parse/list. An old document's list
         // can never satisfy heading/Back readiness while replacement parses.
+        let staged = prepared_content.is_some();
         self.pane.content = prepared_content.unwrap_or_else(|| {
             cx.new(|cx| {
                 let state = if self.pane.use_html {
@@ -455,7 +456,7 @@ impl Reader {
             self.pane.navigation.history_ix = index;
         }
         if let Some(position) = request.restore_position {
-            self.scroll_to_position(position, cx);
+            self.land_position(position, staged, cx);
         }
         if self.shared_session.is_some() {
             self.restore_ui_state(window, cx);

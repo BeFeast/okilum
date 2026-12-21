@@ -1658,6 +1658,49 @@ mod source_open_probe {
 }
 
 impl Reader {
+    fn stage_document_content(
+        &self,
+        rel: &str,
+        document: &prepared_links::PreparedDocument,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextViewState> {
+        let configured = reader_plugins(
+            self.vault_root.clone(),
+            TextView::markdown("prepared-reader-configuration", ""),
+            cx.entity().downgrade(),
+            self.sel_format,
+            Arc::default(),
+            &self.pane.link_identities,
+            !self.single_file
+                && reader_features::enabled(reader_features::Feature::Agents, cx)
+                && okilum_core::agent_imports::is_agent_document(rel),
+        );
+        let _phase = self.loading.as_ref().and_then(|load| {
+            load.opts
+                .diagnostics
+                .as_ref()
+                .map(|trace| trace.phase("text_state_stage"))
+        });
+        cx.new(|cx| {
+            let mut state = if self.pane.use_html {
+                TextViewState::html("", cx)
+            } else {
+                TextViewState::markdown("", cx)
+            }
+            .scrollable(true)
+            .selectable(true)
+            .selection_format(self.sel_format)
+            .retain_selection_on_layout(true);
+            configured.prepare_state(&mut state, cx);
+            state.set_text_with_source(
+                &document.source,
+                document.original.clone().map(SharedString::from),
+                cx,
+            );
+            state
+        })
+    }
+
     #[allow(clippy::too_many_arguments)] // One atomic document/inventory publication.
     fn stage_first_document(
         &mut self,
@@ -1684,41 +1727,7 @@ impl Reader {
             cx.notify();
             return;
         };
-        let configured = reader_plugins(
-            self.vault_root.clone(),
-            TextView::markdown("prepared-reader-configuration", ""),
-            cx.entity().downgrade(),
-            self.sel_format,
-            Arc::default(),
-            &self.pane.link_identities,
-            !self.single_file
-                && reader_features::enabled(reader_features::Feature::Agents, cx)
-                && okilum_core::agent_imports::is_agent_document(&rel),
-        );
-        let _phase = self.loading.as_ref().and_then(|load| {
-            load.opts
-                .diagnostics
-                .as_ref()
-                .map(|trace| trace.phase("text_state_stage"))
-        });
-        let content = cx.new(|cx| {
-            let mut state = if self.pane.use_html {
-                TextViewState::html("", cx)
-            } else {
-                TextViewState::markdown("", cx)
-            }
-            .scrollable(true)
-            .selectable(true)
-            .selection_format(self.sel_format)
-            .retain_selection_on_layout(true);
-            configured.prepare_state(&mut state, cx);
-            state.set_text_with_source(
-                &document.source,
-                document.original.clone().map(SharedString::from),
-                cx,
-            );
-            state
-        });
+        let content = self.stage_document_content(&rel, &document, cx);
         // The pending document belongs to this pane. While another pane is
         // active its parse progress waits; `resume_active_pane` publishes it
         // once this pane is active again.
@@ -2401,10 +2410,69 @@ impl Reader {
                         {
                             Ok(None)
                         } else {
+                            // An inventory update can resolve images while the user is
+                            // navigating the same note. Keep its outline available at
+                            // publication instead of briefly installing an empty one.
+                            if !html
+                                && document.canonical_source.is_some()
+                                && document.canonical_source == previous_canonical
+                            {
+                                document.outline = Some(
+                                    std::panic::catch_unwind(|| {
+                                        crate::note_outline(&document.source)
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        diagnostic_error!("Note outline preparation panicked");
+                                        Vec::new()
+                                    }),
+                                );
+                            }
                             Ok(Some(document))
                         }
                     })
                     .await;
+            // Keep the current list (and its scroll position) live until the
+            // presentation of the same source is ready. In particular, a
+            // heading clicked during preparation must win over the old top.
+            let replacement = result
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .filter(|doc| !html && doc.outline.is_some() && doc.canonical_source.is_some());
+            let staged = if let Some(document) = replacement {
+                let staged = this
+                    .update(cx, |this, cx| {
+                        if !this.pane.owns(navigation)
+                            || !this.pane.holds_navigation(navigation)
+                            || this.pane.note_canonical_source != document.canonical_source
+                            || this.pane.navigation.reconciliation_generation != reconciliation
+                            || this.pane.editing.is_some()
+                        {
+                            return None;
+                        }
+                        let content = this.stage_document_content(&rel, document, cx);
+                        let (signal, ready) = async_channel::bounded(1);
+                        let observer = cx.observe(&content, move |_, state, cx| {
+                            if state.read(cx).preparation_status().is_some() {
+                                let _ = signal.try_send(());
+                            }
+                        });
+                        let pending = content.read(cx).preparation_status().is_none();
+                        Some((content, observer, pending.then_some(ready)))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((content, _observer, ready)) = staged {
+                    if let Some(ready) = ready {
+                        let _ = ready.recv().await;
+                    }
+                    Some(content)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let _ = this.update_in_own_window(cx, move |this, window, cx| {
                 this.run_for_pane(navigation.pane(), window, cx, move |this, window, cx| {
                     if this.vault_root != root
@@ -2446,7 +2514,19 @@ impl Reader {
                     // A watcher refresh updates the retained document, not the
                     // user's project surface. Explicit note navigation still leaves the dashboard.
                     let dashboard_visible = this.project_navigation.dashboard_visible;
-                    this.accept_prepared_document(request, result, window, cx);
+                    if let Some(content) = staged {
+                        this.accept_prepared_document_using(
+                            request,
+                            result,
+                            Some(content),
+                            window,
+                            cx,
+                        );
+                        #[cfg(any(unix, windows))]
+                        this.refresh_agent_proposals(cx);
+                    } else {
+                        this.accept_prepared_document(request, result, window, cx);
+                    }
                     this.project_navigation.dashboard_visible = dashboard_visible;
                     if dashboard_visible {
                         // Its TextView is unmounted behind the dashboard. Keep the reading
