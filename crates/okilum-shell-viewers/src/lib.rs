@@ -43,6 +43,7 @@ pub mod reader_read_menu;
 pub mod reader_recent_gallery;
 pub mod reader_right_panel_file;
 pub mod reader_segmented;
+pub mod reader_shortcut;
 pub mod reader_split;
 pub mod reader_startup_data;
 pub mod reader_status_line;

@@ -19,6 +19,7 @@ impl Reader {
             && !reader_pdf::is_pdf(&preview.rel)
             && !reader_canvas::eligible(&preview.path)
             && !reader_url::eligible(&preview.rel)
+            && !reader_shortcut::eligible(&preview.rel)
         {
             return;
         }
@@ -128,6 +129,11 @@ impl Reader {
                     let path = preview.path.clone();
                     let details = preview.details.clone();
                     url.update(cx, |url, cx| url.reload(path, details, cx));
+                }
+                if let Some(shortcut) = &preview.shortcut {
+                    let path = preview.path.clone();
+                    let details = preview.details.clone();
+                    shortcut.update(cx, |view, cx| view.reload(path, details, cx));
                 }
                 #[cfg(target_os = "macos")]
                 if preview.thumbnail.is_some() {

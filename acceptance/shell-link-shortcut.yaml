@@ -1,0 +1,54 @@
+# Windows .lnk shortcuts (#4164): a shortcut to a Markdown note shows the
+# target note read-only under a "Windows shortcut" card; Edit does nothing and
+# the target is never written. A broken shortcut and a shortcut to a
+# program show a message and launch nothing. The .lnk fixtures come from
+# scripts/fixtures/make-shell-links.py (relative path .\archive\Plan.md, with
+# an absolute C:\Vault\… LinkInfo path that does not exist on Linux).
+vault: tests/fixtures/verify-vault-shell-link
+note: |
+  # Shortcut start
+
+  The shortcut acceptance fixture is ready.
+appearance: light
+preferences:
+  note_open_mode: read
+region: [260, 50, 1106, 680]
+ready_text: shortcut acceptance fixture is ready
+wait_for_vault: 20
+steps:
+  - id: find-plan-shortcut
+    keys: [k]
+    mods: [ctrl]
+  - id: search-plan-shortcut
+    type: Plan shortcut.lnk
+    wait: 1
+  - id: open-plan-shortcut
+    keys: [Return]
+    wait: 1.5
+    text_order: [Windows shortcut, Read-only, Quarterly plan, tangerinequartz]
+  - id: edit-refused
+    keys: [e]
+    mods: [ctrl]
+    wait: 1
+    text_order: [Windows shortcut, Read-only, Quarterly plan, tangerinequartz]
+  - id: open-search-broken
+    keys: [k]
+    mods: [ctrl]
+  - id: search-broken-shortcut
+    type: Broken shortcut.lnk
+    wait: 1
+  - id: open-broken-shortcut
+    keys: [Return]
+    wait: 1.5
+    text_order: [Windows shortcut, target is missing]
+    text_absent: [tangerinequartz]
+  - id: open-search-tool
+    keys: [k]
+    mods: [ctrl]
+  - id: search-tool-shortcut
+    type: Tool shortcut.lnk
+    wait: 1
+  - id: open-tool-shortcut
+    keys: [Return]
+    wait: 1.5
+    text_order: [Windows shortcut, never runs]

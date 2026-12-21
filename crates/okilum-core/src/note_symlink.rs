@@ -5,7 +5,8 @@
 //! a link. The edit is bound to the alias and the target file's identity for
 //! the whole save, undo, and recovery lifecycle. Outside targets are read-only.
 //! Directory symlinks and Windows junctions are not followed. A `.lnk` file is
-//! an ordinary file, not a symlink, and is not opened as its target.
+//! an ordinary file, not a symlink: it never becomes a note or an alias here.
+//! The Reader shows a `.lnk` to a Markdown note read-only (`shell_link`, #4164).
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};

@@ -52,6 +52,15 @@ pub fn shell_open(target: &Path) -> isize {
 /// «Open with default app» for a local file. On Windows the shell call gets an
 /// explicit working directory; GPUI's own `open_url` passes none (#3756).
 pub fn open_with_default_app(path: &Path, cx: &gpui::App) {
+    // A Windows shortcut can name a program; Okilum never launches one (#4164).
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+    {
+        log::warn!("Refused to open a Windows shortcut with the default app");
+        return;
+    }
     #[cfg(windows)]
     if shell_open(path) > 32 {
         return;
