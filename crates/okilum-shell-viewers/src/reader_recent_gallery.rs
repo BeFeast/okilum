@@ -578,6 +578,11 @@ impl Render for Gallery {
                     })
                     .hover(|row| row.bg(palette.selected))
                     .child(
+                        okilum_shell_kit::file_glyph::for_path(&entry.path)
+                            .small()
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -710,6 +715,7 @@ impl Render for Gallery {
                         h_flex()
                             .gap_2()
                             .min_w_0()
+                            .child(okilum_shell_kit::file_glyph::for_path(&entry.path).small().text_color(palette.text_muted))
                             .child(div().flex_1().min_w_0().text_sm().truncate().child(entry.label.clone()))
                             .when(entry.unsaved, |row| {
                                 row.child(
