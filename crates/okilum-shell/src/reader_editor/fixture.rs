@@ -1,15 +1,16 @@
 //! Fixture entry points for autosave, mode navigation, external block editing
 //! and rendered image metadata integration harnesses (#4093, #4113,
-//! epic #3241). Compiled only into the `reader-test-support` library;
-//! `Reader` and `Editing` stay private to the app and are reached through
-//! `EditorReader`.
+//! epic #3241). Also used by the layout, move picker, tree preview and
+//! encoding harnesses (#4138). Compiled only into the `reader-test-support`
+//! library; `Reader` and `Editing` stay private to the app and are reached
+//! through `EditorReader`.
 //!
 //! `test_init` installs `UnitTestDefaults` so Readers start with the same
 //! `cfg(test)` defaults as the former in-app suites.
 use super::*;
 use gpui::{Subscription, TestAppContext, VisualTestContext};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use crate::reader_image_actions::metadata::fixture as image_hover;
 use crate::reader_image_actions::{ImageCommand, Target, TargetExt};
@@ -33,6 +34,16 @@ pub fn test_init(cx: &mut App) {
 
 pub fn bind_keys(cx: &mut App) {
     crate::bind_keys(cx);
+}
+
+/// Installs the UI state store under `directory` with the Reader registry.
+pub fn install_ui_state(directory: &std::path::Path, cx: &mut App) {
+    crate::reader_ui_state::install(directory, cx);
+}
+
+/// The app's View menu.
+pub fn view_menu(cx: &App) -> gpui::Menu {
+    crate::view_menu(cx)
 }
 
 pub fn edit_error_text(error: &anyhow::Error) -> String {
@@ -604,6 +615,278 @@ impl EditorRef<'_> {
 impl EditorMut<'_, '_> {
     pub fn image_command(&mut self, action: &ImageCommand, window: &mut Window) {
         self.reader.image_command(action, window, self.cx);
+    }
+}
+
+impl EditorRef<'_> {
+    pub fn panels(&self) -> reader_layout::Panels {
+        self.reader.panels.clone()
+    }
+
+    pub fn panel_widths(&self) -> reader_layout::Widths {
+        self.reader.panel_widths.clone()
+    }
+
+    pub fn panels_maximized(&self) -> bool {
+        self.reader.panels.maximized()
+    }
+
+    pub fn panel_layout_widths(&self, available: f32) -> reader_layout::Widths {
+        self.reader
+            .panels
+            .widths(&self.reader.panel_widths, available)
+    }
+
+    pub fn editing_identity(
+        &self,
+    ) -> Option<(EntityId, okilum_shell_editor::projection::SourceStamp)> {
+        self.reader.pane.editing.as_ref().map(|editing| {
+            (
+                editing.input().entity_id(),
+                editing.input().read(self.cx).source_stamp(),
+            )
+        })
+    }
+
+    pub fn has_properties(&self) -> bool {
+        self.reader.has_properties()
+    }
+
+    pub fn document_ready(&self) -> bool {
+        self.reader.document_ready()
+    }
+
+    pub fn encoding_read_only(&self) -> bool {
+        self.reader.note_encoding.read_only()
+    }
+
+    pub fn encoding_repair_pending(&self) -> bool {
+        self.reader.encoding_repair_pending.is_some()
+    }
+
+    pub fn vault_entries_exclude(&self, path: &str) -> bool {
+        self.reader
+            .vault
+            .entries
+            .iter()
+            .all(|entry| entry.path != path)
+    }
+
+    pub fn tree_has_row(&self, path: &str) -> bool {
+        self.reader.tree.rows.iter().any(|row| row.path == path)
+    }
+
+    pub fn tree_rows_exclude(&self, path: &str) -> bool {
+        self.reader.tree.rows.iter().all(|row| row.path != path)
+    }
+
+    pub fn quick_open_excludes(&self, path: &str) -> bool {
+        self.reader
+            .quick_open
+            .inventory
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|note| note.path != path)
+    }
+
+    pub fn source_input(&self) -> Option<Entity<EditorState>> {
+        self.reader.source_input()
+    }
+
+    pub fn tree_preview_open(&self) -> bool {
+        self.reader.tree_preview.is_open()
+    }
+
+    pub fn tree_quick_look_shown(&self) -> bool {
+        self.reader.tree_quick_look_shown()
+    }
+
+    pub fn tree_preview_path(&self) -> Option<String> {
+        self.reader.tree_preview.preview_path()
+    }
+
+    pub fn tree_cursor(&self) -> Option<String> {
+        self.reader.tree.cursor.clone()
+    }
+
+    pub fn navigation_history(&self) -> Vec<String> {
+        self.reader.pane.navigation.history.clone()
+    }
+
+    pub fn notes_panel_visible(&self) -> bool {
+        self.reader.panels.visible(
+            reader_layout::Panel::Notes,
+            f32::from(self.reader.body_bounds.size.width),
+        )
+    }
+
+    pub fn tree_row_expanded(&self, path: &str) -> bool {
+        self.reader
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.path == path)
+            .unwrap()
+            .expanded
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn move_picker_folders(&self) -> Vec<String> {
+        self.reader
+            .move_picker
+            .active_picker()
+            .unwrap()
+            .read(self.cx)
+            .folders
+            .clone()
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn move_picker_active(&self) -> bool {
+        self.reader.move_picker.active_picker().is_some()
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn move_picker_first_match(&self) -> String {
+        self.reader
+            .move_picker
+            .active_picker()
+            .unwrap()
+            .read(self.cx)
+            .matches
+            .first()
+            .unwrap()
+            .clone()
+    }
+
+    pub fn vault_resolve_from(&self, target: &str, from_note: &str) -> Option<String> {
+        self.reader
+            .vault
+            .resolve_from(target, from_note)
+            .path()
+            .map(str::to_owned)
+    }
+
+    pub fn creation_active(&self) -> bool {
+        self.reader.creation.is_some()
+    }
+}
+
+impl EditorMut<'_, '_> {
+    pub fn open_panel(&mut self, panel: reader_layout::Panel) {
+        self.reader.panels.open(panel);
+    }
+
+    pub fn close_panel(&mut self, panel: reader_layout::Panel) {
+        self.reader.panels.close(panel);
+    }
+
+    pub fn set_panel_width(&mut self, panel: reader_layout::Panel, width: f32) {
+        self.reader.panel_widths.set(panel, width);
+    }
+
+    pub fn focus_document(&mut self, window: &mut Window) {
+        if let Some(editing) = &self.reader.pane.editing {
+            editing.input().focus_handle(self.cx).focus(window, self.cx);
+        } else {
+            self.reader
+                .pane
+                .content
+                .read(self.cx)
+                .focus_handle()
+                .clone()
+                .focus(window, self.cx);
+        }
+    }
+
+    pub fn editing_focused(&self, window: &Window) -> bool {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.input().focus_handle(self.cx).is_focused(window))
+    }
+
+    pub fn record_ui_state(&mut self, active: bool) {
+        self.reader.record_ui_state(active, self.cx);
+    }
+
+    pub fn set_tree_cursor(&mut self, rel: &str) {
+        self.reader.tree.cursor = Some(rel.into());
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn open_daily_note(&mut self, window: &mut Window) {
+        self.reader.open_daily_note(window, self.cx);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn choose_move_folder(&mut self, from: String, window: &mut Window) {
+        self.reader.choose_move_folder(from, None, window, self.cx);
+    }
+
+    pub fn set_note_move_pending(&mut self, pending: bool) {
+        self.reader.note_move_pending = pending;
+    }
+
+    pub fn clear_link_notice(&mut self) {
+        self.reader.link_notice = None;
+    }
+
+    pub fn begin_rename(&mut self, path: String, window: &mut Window) {
+        self.reader.begin_rename(path, window, self.cx);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn move_to_folder(
+        &mut self,
+        root: &Path,
+        from: &str,
+        folder: &str,
+        window: &mut Window,
+    ) -> anyhow::Result<()> {
+        self.reader
+            .move_to_folder(root, from, folder, None, window, self.cx)
+    }
+
+    pub fn open_timeline(&mut self, window: &mut Window) {
+        self.reader.open_timeline(window, self.cx);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn mount_move_arrow_picker(
+        &mut self,
+        root: PathBuf,
+        window: &mut Window,
+    ) -> Entity<okilum_shell_text::reader_move_picker::FolderPicker> {
+        let reader = self.reader_entity();
+        let picker = self.cx.new(|cx| {
+            okilum_shell_text::reader_move_picker::FolderPicker::new(
+                crate::reader_move_picker::picker_host(reader),
+                root,
+                okilum_shell_text::reader_move_picker::Purpose::Move("Source/Note.md".into(), None),
+                vec!["Target".into(), "Target alternate".into()],
+                0,
+                window,
+                cx,
+            )
+        });
+        self.reader
+            .move_picker
+            .set_active(picker.clone(), point(px(20.), px(60.)));
+        self.cx.notify();
+        picker
+    }
+
+    fn reader_entity(&self) -> WeakEntity<Reader> {
+        self.cx.weak_entity()
+    }
+}
+
+impl EditorMut<'_, '_> {
+    pub fn tree_focused_now(&self, window: &Window) -> bool {
+        self.reader.tree_focus.is_focused(window)
     }
 }
 

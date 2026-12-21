@@ -612,6 +612,21 @@ name = "reader_view_query_actions"
 path = "tests/reader_view_query_actions.rs"
 required-features = ["reader-test-support"]
 
+[[test]]
+name = "reader_layout"
+path = "tests/reader_layout.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_move_picker"
+path = "tests/reader_move_picker.rs"
+required-features = ["reader-test-support"]
+
+[[test]]
+name = "reader_encoding"
+path = "tests/reader_encoding.rs"
+required-features = ["reader-test-support"]
+
 [features]
 # Dedicated Linux development distribution; guarded by build.rs, never a release feature.
 linux-sprint = ["okilum-shell-platform/linux-sprint"]

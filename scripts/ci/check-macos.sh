@@ -184,6 +184,10 @@ run_tests okilum-shell --test=reader_stignore reader_stignore::tests::
 run_tests okilum-shell --test=reader_view_query_actions reader_view_query::actions::tests::
 run_tests okilum-shell --test=reader_instance reader_instance::tests::
 run_tests okilum-shell --test=reader_replay reader_replay::tests::
+run_tests okilum-shell --test=reader_layout reader_layout::tests::
+run_tests okilum-shell --test=reader_move_picker reader_move_picker::tests::
+run_tests okilum-shell --test=reader_tree_preview reader_tree_preview::tests::
+run_tests okilum-shell --test=reader_encoding reader_encoding::tests::
 cargo_args=("${base_cargo_args[@]}")
 # The shell has a single binary target; avoid example/test harnesses with zero matches.
 # #1510: dispatch unit tests run on hosted macOS; the real-NSApp fixture is
@@ -274,8 +278,11 @@ run_tests okilum-core --lib file_editor::raw_transaction::
 run_tests okilum-core --lib source_history::
 run_tests okilum-core --lib vault::preimage_visibility_tests::appledouble_is_excluded_before_lossy_utf8_inventory_and_display --exact
 run_tests okilum-shell-platform --lib network_write_qa::
-run_tests okilum-shell --lib reader_encoding::tests::repair_button_unlocks_edit_and_history_restores_the_original_bytes --exact
-run_tests okilum-shell --lib reader_encoding::tests::appledouble_does_not_enter_tree_or_offer_encoding_repair --exact
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
+run_tests okilum-shell --test=reader_encoding reader_encoding::tests::repair_button_unlocks_edit_and_history_restores_the_original_bytes --exact
+run_tests okilum-shell --test=reader_encoding reader_encoding::tests::appledouble_does_not_enter_tree_or_offer_encoding_repair --exact
+cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::unsupported_flags_trash_and_restore_files_and_folders_without_clobber --exact
 # Manager-authorized native mount gate only on the local M4 runner. Hosted Macs
 # have no corporate mount; never substitute local APFS for this acceptance.
