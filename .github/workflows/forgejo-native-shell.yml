@@ -119,12 +119,17 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $a = @('test', '--locked', '-p', 'okilum-shell', '--lib', $env:FILTER)
+        # The first-run Reader tests moved out of okilum-shell's lib (#4001)
+        # into reader_open, now a module of the one `reader` target (#4144);
+        # `--lib` matches none of them. The Sync pairing `guided_first_run_*`
+        # tests in the same target are not part of this lane.
+        $a = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader', $env:FILTER)
+        $skip = @('--skip', 'guided_first_run')
         # Positive control: a renamed test must not leave this lane running nothing.
-        $list = & cargo @a -- --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $list = & cargo @a -- @skip --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
         if (-not ($list | Select-String ': test$')) { Write-Error "No test matches $env:FILTER"; exit 1 }
-        & cargo @a -- --nocapture --test-threads=1; exit $LASTEXITCODE
+        & cargo @a -- @skip --nocapture --test-threads=1; exit $LASTEXITCODE
       name: Run native tests
     - shell: pwsh
       env:
