@@ -119,7 +119,9 @@ jobs:
       run: |
         $env:OKILUM_WINDOWS_ICON = Join-Path $env:GITHUB_WORKSPACE 'target/windows-dist/okilum.ico'
         rustup show active-toolchain; if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $a = @('test', '--locked', '-p', 'okilum-shell', '--lib', $env:FILTER)
+        # The first-run Reader tests live in the reader_open integration
+        # target since the shell split (#4001); `--lib` matches none of them.
+        $a = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader_open', $env:FILTER)
         # Positive control: a renamed test must not leave this lane running nothing.
         $list = & cargo @a -- --list; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $list
