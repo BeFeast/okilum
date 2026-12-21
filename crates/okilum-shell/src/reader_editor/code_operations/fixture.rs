@@ -1,7 +1,7 @@
 //! Fixture entry points for the code operations integration harnesses
-//! (`tests/reader_editor_file_chrome.rs`,
-//! `tests/reader_editor_code_operations_large.rs`, and
-//! `tests/reader_editor_row_layout.rs`, #3982, #3985, epic #3241).
+//! (`tests/reader.rs` (`reader_editor::code_operations::file_chrome`),
+//! `tests/reader.rs` (`reader_editor::code_operations`), and
+//! `tests/reader.rs` (`reader_editor::code_operations`), #3982, #3985, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` and
 //! `FileChrome` stay private to the app and are reached through borrowed views
 //! that expose what those tests assert.

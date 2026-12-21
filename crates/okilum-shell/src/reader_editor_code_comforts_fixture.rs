@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_editor_code_comforts.rs` (#4086, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_editor::code_comforts`) (#4086, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` stays private
 //! to the app and is reached through `CodeComfortsNote`.
 //!

@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_image_actions_save.rs` (#3999,
+//! Fixture entry points for `tests/reader.rs` (`reader_image_actions::save`) (#3999,
 //! epic #3241). Compiled only into the `reader-test-support` library; `Reader`
 //! stays private to the app and is reached through `ImageSaveReader`.
 use super::*;

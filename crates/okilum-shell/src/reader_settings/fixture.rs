@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_settings.rs` (#4005, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_settings`) (#4005, epic #3241).
 //! Compiled only into the `reader-test-support` library; Settings and Reader
 //! internals stay private to the app and are reached through the helpers below.
 use super::*;

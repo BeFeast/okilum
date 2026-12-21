@@ -1,5 +1,5 @@
 //! Fixture entry points for the Reader outline integration harness
-//! (`tests/reader_outline.rs`, #3517). Compiled only into the
+//! (`tests/reader.rs` (`reader_outline`), #3517). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through borrowed views that expose what the outline tests assert.
 use super::*;

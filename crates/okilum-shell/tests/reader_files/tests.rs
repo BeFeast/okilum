@@ -659,3 +659,6 @@ fn file_selection_stays_in_reader_and_copy_targets_the_file(cx: &mut TestAppCont
         "# Original note"
     );
 }
+
+// The «Open in terminal» Reader tests (#2837, #4004).
+mod terminal_tests;

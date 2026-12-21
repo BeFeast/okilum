@@ -93,9 +93,8 @@ jobs:
             cargo test --locked "$@" quote_2625_ -- --nocapture --test-threads=1
           }
           run_quote -p okilum-shell-editor --lib
-          for target in reader_editor_format reader_keymap; do
-            run_quote -p okilum-shell --features reader-test-support --test "$target"
-          done
+          # reader_editor::format and reader_keymap share the Reader harness (#4016).
+          run_quote -p okilum-shell --features reader-test-support --test reader
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/quote-check.py
           fi

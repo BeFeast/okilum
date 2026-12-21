@@ -1,5 +1,5 @@
 //! Fixture entry points for the title-bar navigation integration harness
-//! (`tests/reader_title_nav.rs`, #3980, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_title_nav`), #3980, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the accessors below.
 use super::*;

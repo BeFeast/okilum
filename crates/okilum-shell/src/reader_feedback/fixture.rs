@@ -1,5 +1,5 @@
 //! Fixture entry points for the Feedback window integration harness
-//! (`tests/reader_feedback.rs`, #3977, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_feedback`), #3977, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the window functions below.
 use super::*;

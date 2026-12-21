@@ -12,7 +12,7 @@ SHELL = ["-p", "okilum-shell", "--features", "reader-test-support"]
 # okilum-shell-text and the selection model in okilum-shell-kit.
 TARGETS = {
     "shell-lib": [*SHELL, "--lib"],
-    "shell-reader-batch": [*SHELL, "--test", "reader_batch"],
+    "shell-reader-batch": [*SHELL, "--test", "reader"],
     "text-lib": ["-p", "okilum-shell-text", "--lib"],
     "kit-lib": ["-p", "okilum-shell-kit", "--lib"],
 }

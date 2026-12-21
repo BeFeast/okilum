@@ -12,7 +12,7 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 use okilum_shell_text::reader_loading_ui as loading_ui;
 
-/// Fixture entry points of `tests/reader_loading.rs` (epic #3241).
+/// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;
 

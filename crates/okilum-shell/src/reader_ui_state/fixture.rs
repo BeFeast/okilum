@@ -1,4 +1,4 @@
-//! Reader access for `tests/reader_ui_state.rs` (#4104).
+//! Reader access for `tests/reader.rs` (`reader_ui_state`) (#4104).
 use crate::reader_open::fixture::{ReaderMut, ReaderView};
 use crate::{reader_layout, reader_ui_state};
 use gpui::{App, Pixels, Point, ScrollStrategy};

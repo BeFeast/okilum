@@ -298,8 +298,8 @@ Run the paired 5001-note root-event probe using the integration test executable
 printed by Cargo.
 
 ```sh
-probe=$(cargo test -p okilum-shell --features reader-test-support --test reader_replay \
-  --no-run --message-format=json | jq -r 'select(.target.name == "reader_replay" and .executable) | .executable')
+probe=$(cargo test -p okilum-shell --features reader-test-support --test reader \
+  --no-run --message-format=json | jq -r 'select(.target.name == "reader" and .executable) | .executable')
 OKILUM_SLOW_FS_PREFIX="$(python3 -c 'import tempfile; print(tempfile.gettempdir())')/okilum-replay-directory-" \
 OKILUM_SLOW_FS_MS=2 OKILUM_SLOW_FS_METADATA_US=100 \
 LD_PRELOAD="$PWD/target/slow-vault-fs.so" \

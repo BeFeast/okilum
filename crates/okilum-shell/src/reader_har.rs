@@ -1,5 +1,5 @@
 //! Reader glue for the HAR viewer (#2836, #3238). Its Reader-hosted tests
-//! run from `tests/reader_har.rs` (#3977, epic #3241).
+//! run from `tests/reader.rs` (`reader_har`) (#3977, epic #3241).
 use super::*;
 pub(crate) use okilum_shell_viewers::reader_har::bind_keys;
 pub(crate) use okilum_shell_viewers::reader_har::*;

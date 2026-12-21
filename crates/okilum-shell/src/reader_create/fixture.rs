@@ -1,5 +1,5 @@
 //! Fixture entry points for the inline creation and undo integration harness
-//! (`tests/reader_create.rs`, #4006, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_create`), #4006, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use super::CreatedUndo;

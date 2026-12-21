@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/contents-tree-controls'
 OUT.mkdir(parents=True, exist_ok=True)
 # The shell's Contents tests run from the reader-test-support integration
-# target tests/reader_file_outline.rs (#3976); the viewers' from its lib.
+# harness tests/reader.rs (#3976, #4016); the viewers' from its lib.
 BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '-p', 'okilum-shell-viewers',
-        '--lib', '--test', 'reader_file_outline',
+        '--lib', '--test', 'reader',
         '--features', 'okilum-shell/data-view-native-harness,okilum-shell/reader-test-support']
 if '--linux-sprint' in sys.argv:
     BASE[-1] += ',okilum-shell/linux-sprint'
@@ -104,7 +104,7 @@ VIEW_CONTROLS = [
  ('map-unchanged', 'contents2814_offsets_map_through_line_edits'),
 ]
 SUITES = {
-    'reader_file_outline': (['contents2814_', 'linked2885_'], CONTROLS),
+    'reader': (['contents2814_', 'linked2885_'], CONTROLS),
     'okilum_shell_viewers': (['contents2814_'], TREE_CONTROLS + VIEW_CONTROLS),
 }
 CONTROL_FN = """mod diagnostic_io;

@@ -1,5 +1,5 @@
 //! Fixture entry points for the missing note integration harness
-//! (`tests/reader_open.rs`, #4001, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_open`), #4001, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use crate::{bind_keys, reader_layout, reader_open, reader_ui_state, Opts, Reader};

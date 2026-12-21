@@ -1,6 +1,6 @@
 //! Reader fixture shared by the file viewer integration harnesses
-//! (`tests/reader_viewer_chrome.rs`, `tests/reader_delimited.rs` and
-//! `tests/reader_find_field.rs`, epic #3241): a vault with one file of each
+//! (`tests/reader.rs` (`reader_viewer_chrome`), `tests/reader.rs` (`reader_delimited`) and
+//! `tests/reader.rs` (`reader_find_field`), epic #3241): a vault with one file of each
 //! viewer kind, opened in a Reader window at 1100×800.
 use gpui::*;
 use okilum_shell::reader_file_viewer_fixture::{self as harness, FileReader, Launch};

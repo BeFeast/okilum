@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_keymap.rs` (#3999, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_keymap`) (#3999, epic #3241).
 //! Compiled only into the `reader-test-support` library; app keymap wiring and
 //! action types stay private to the app and are reached through the helpers
 //! below.

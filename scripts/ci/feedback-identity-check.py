@@ -9,8 +9,10 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 QA = Path("qa/feedback-identity-2683")
 SHELL = ["cargo", "test", "--locked", "-p", "okilum-shell", "--features", "reader-test-support"]
-HARNESS = [*SHELL, "--test", "reader_feedback"]
-RECOVERY = [*SHELL, "--test", "reader_feedback_recovery"]
+# Both Feedback suites run from the Reader integration harness (#4016).
+HARNESS = [*SHELL, "--test", "reader"]
+RECOVERY = HARNESS
+UI = "reader_feedback::ui_tests::"
 # The Feedback payload model lives below the app crate (epic #3241).
 MODEL = ["cargo", "test", "--locked", "-p", "okilum-shell-feedback", "--lib"]
 REGRESSION = "model::tests::feedback2683_identity_uses_private_parts_and_is_omitted_when_name_is_empty"
@@ -60,11 +62,11 @@ def main():
     QA.mkdir(parents=True, exist_ok=True)
     model = run("model-inventory", "model::", "--", "--list", base=MODEL)
     assert model.returncode == 0 and f"{REGRESSION}: test" in model.stdout.splitlines()
-    listed = run("inventory", "reader_feedback::", "--", "--list", base=HARNESS)
+    listed = run("inventory", UI, "--", "--list", base=HARNESS)
     assert listed.returncode == 0
     assert "reader_feedback::ui_tests::feedback2683_mounted_reporter_persists_privately_and_clears_without_changing_install: test" in listed.stdout.splitlines()
     assert sum(line.startswith(FAST_REPORTING) and line.endswith(": test") for line in listed.stdout.splitlines()) == 3
-    complete = run("complete", "reader_feedback::", "--", "--nocapture", "--test-threads=1", base=HARNESS)
+    complete = run("complete", UI, "--", "--nocapture", "--test-threads=1", base=HARNESS)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
     recovery = run("recovery-complete", "reader_feedback::recovery_mounted_tests::", "--",
                    "--nocapture", "--test-threads=1", base=RECOVERY)

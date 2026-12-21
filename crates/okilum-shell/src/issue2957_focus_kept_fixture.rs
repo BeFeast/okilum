@@ -1,5 +1,5 @@
 //! Fixture entry points for the #2957 focus integration harnesses
-//! (`tests/issue2957_focus_kept.rs` #3987, `tests/issue2957.rs` #3999,
+//! (`tests/reader.rs` (`issue2957_focus_kept_tests`) #3987, `tests/reader.rs` (`issue2957_tests`) #3999,
 //! epic #3241). Compiled only into the `reader-test-support` library;
 //! `Reader` stays private to the app and is reached through the narrow handle
 //! below.

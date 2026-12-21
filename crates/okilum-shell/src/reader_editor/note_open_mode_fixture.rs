@@ -1,5 +1,5 @@
 //! Fixture entry points for the note open mode integration harness
-//! (`tests/reader_editor_note_open_mode.rs`, #3981, epic #3241). Compiled only
+//! (`tests/reader.rs` (`reader_editor`), #3981, epic #3241). Compiled only
 //! into the `reader-test-support` library; `Reader` stays private to the app
 //! and is reached through `NoteOpenModeReader`.
 use crate::{reader_features, reader_layout, reader_ui_state, Opts, Reader};

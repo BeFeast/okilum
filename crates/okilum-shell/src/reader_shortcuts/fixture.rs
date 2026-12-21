@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_shortcuts.rs` (#4082, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_shortcuts`) (#4082, epic #3241).
 //! Compiled only into the `reader-test-support` library; the shortcut
 //! catalog, the Reader keymap installers and `Reader` stay private to the app
 //! and are reached through the helpers below. Action types and key constants

@@ -245,7 +245,7 @@ fn place(editing: &crate::reader_editor::Editing, line: u32, window: &mut Window
 #[cfg(test)]
 mod tests {
     // The GPUI Reader outline tests run in the separate integration harness
-    // tests/reader_outline.rs (#3517) through the `fixture` entry points.
+    // tests/reader.rs (reader_outline) (#3517) through the `fixture` entry points.
     use super::*;
     use ::core::prelude::v1::test;
 

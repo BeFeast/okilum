@@ -118,12 +118,12 @@ jobs:
               cargo test --locked -p okilum-shell --features reader-test-support --test "$target" "$filter" -- --nocapture --test-threads=1
             done
           }
-          run_reader_tests reader_open \
+          run_reader_tests reader \
             issue1414_identity_first_copy_write_failure_reopen_and_mismatch \
             single_file_copied_links_reopen_the_file_and_land \
             single_file_folders_are_not_known_vaults \
             a_renamed_vault_titles_its_windows_and_links_still_open
-          run_reader_tests reader_deep_link \
+          run_reader_tests reader \
             every_copy_names_the_file_in_a_single_file_view_and_the_vault_otherwise \
             copy_link_to_heading_names_the_heading_under_the_pointer
       - uses: actions/cache/save@v4

@@ -1,5 +1,5 @@
 //! Fixture entry points for the Sync settings integration harness
-//! (`tests/reader_settings_sync.rs`, #3981, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_settings_sync`), #3981, epic #3241). Compiled only into the
 //! `reader-test-support` library on Unix; `Reader` and app globals stay private
 //! and are reached through the functions below.
 use crate::{

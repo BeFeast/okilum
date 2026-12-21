@@ -2,7 +2,7 @@
 //!
 //! Pure draft storage, link-rewriting save, retype, archive, and discard live in
 //! `okilum_shell_platform::reader_untitled`. This module keeps the `Reader` UI
-//! glue, save prompts/toasts, and GPUI glue; its Reader tests run from `tests/reader_untitled.rs` (#4008).
+//! glue, save prompts/toasts, and GPUI glue; its Reader tests run from `tests/reader.rs` (`reader_untitled`) (#4008).
 use super::*;
 pub(super) use okilum_shell_platform::reader_untitled::{
     attachments, authoritative_document_name, content, create, create_typed, default_label,

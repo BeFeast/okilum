@@ -100,11 +100,11 @@ run_tests okilum-shell-kit --lib reader_features::tests::invalid_profile_is_pres
 # #2755/#2770: integrated caption, original-press dispatch, Close and ownership.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_settings reader_settings::tests::issue2755_
-run_tests okilum-shell --test=reader_settings issue2770_
-run_tests okilum-shell --test=reader_settings reader_settings::tests::window_chrome_settings_about_
-run_tests okilum-shell --test=reader_settings reader_settings::tests::about_keeps_each_reader_owner_and_reuses_only_its_own_window
-run_tests okilum-shell --test=reader_settings reader_settings::tests::owned_settings_center_reuse_escape_and_close_with_owner
+run_tests okilum-shell --test=reader reader_settings::tests::issue2755_
+run_tests okilum-shell --test=reader issue2770_
+run_tests okilum-shell --test=reader reader_settings::tests::window_chrome_settings_about_
+run_tests okilum-shell --test=reader reader_settings::tests::about_keeps_each_reader_owner_and_reuses_only_its_own_window
+run_tests okilum-shell --test=reader reader_settings::tests::owned_settings_center_reuse_escape_and_close_with_owner
 cargo_args=("${base_cargo_args[@]}")
 
 # #2518: run the real-paint, missing-snapshot and row-measurement controls as
@@ -127,7 +127,7 @@ run_tests okilum-shell --lib 'project::'
 # Project Reader integration tests run from the reader-test-support target (#3981).
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=project 'project::'
+run_tests okilum-shell --test=reader 'project::'
 cargo_args=("${base_cargo_args[@]}")
 
 # #2520: the shell gateway must execute on macOS without a WKWebView;
@@ -136,7 +136,7 @@ cargo_args=("${base_cargo_args[@]}")
 # run from the reader-test-support target.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_project_navigation reader_project_navigation::
+run_tests okilum-shell --test=reader reader_project_navigation::
 cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-t3 --lib session::
 run_tests okilum-t3 --lib board::
@@ -147,7 +147,7 @@ run_tests okilum-shell-sync --lib reader_settings_sync::
 # Sync settings Reader integration tests run from the reader-test-support target (#3981).
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_settings_sync reader_settings_sync::
+run_tests okilum-shell --test=reader reader_settings_sync::
 cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-sync-controller --test=first_computer ""
 run_tests okilum-sync-controller --lib direct::lan::tests::
@@ -165,29 +165,29 @@ done
 # #1120: one note that is not valid UTF-8 must not block links between readable notes.
 # The integration test is its own target; the positive control keeps a renamed test from
 # passing by running nothing.
-# SHARED=(--workspace) selects both okilum-core and okilum-shell's prepared_links
-# targets, and okilum-shell's target requires reader-test-support (#4016).
+# The okilum-shell tests below run from the Reader harness (`--test=reader`),
+# which requires reader-test-support under SHARED=(--workspace) (#4016).
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-core --test=prepared_links a_non_utf8_note_leaves_links_between_readable_notes_working --exact
 # The shell side runs from the reader-test-support integration targets (#3972, #4006).
-run_tests okilum-shell --test=document_link_landing document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes --exact
-run_tests okilum-shell --test=document_link_landing document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start --exact
+run_tests okilum-shell --test=reader document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes --exact
+run_tests okilum-shell --test=reader document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start --exact
 # #1234: the first click on a link after a word selection (press and release in one frame).
-run_tests okilum-shell --test=prepared_links prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection --exact
+run_tests okilum-shell --test=reader prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection --exact
 cargo_args=("${base_cargo_args[@]}")
 # #1248: the .stignore offer for a Syncthing vault (core detection and append, the offer, Settings).
 run_tests okilum-core --lib syncthing_ignore::
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_settings reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
-run_tests okilum-shell --test=reader_stignore reader_stignore::tests::
-run_tests okilum-shell --test=reader_view_query_actions reader_view_query::actions::tests::
-run_tests okilum-shell --test=reader_instance reader_instance::tests::
-run_tests okilum-shell --test=reader_replay reader_replay::tests::
-run_tests okilum-shell --test=reader_layout reader_layout::tests::
-run_tests okilum-shell --test=reader_move_picker reader_move_picker::tests::
-run_tests okilum-shell --test=reader_tree_preview reader_tree_preview::tests::
-run_tests okilum-shell --test=reader_encoding reader_encoding::tests::
+run_tests okilum-shell --test=reader reader_settings::tests::settings_files_shows_the_syncthing_ignore_state_and_its_button --exact
+run_tests okilum-shell --test=reader reader_stignore::tests::
+run_tests okilum-shell --test=reader reader_view_query::actions::tests::
+run_tests okilum-shell --test=reader reader_instance::tests::
+run_tests okilum-shell --test=reader reader_replay::tests::
+run_tests okilum-shell --test=reader reader_layout::tests::
+run_tests okilum-shell --test=reader reader_move_picker::tests::
+run_tests okilum-shell --test=reader reader_tree_preview::tests::
+run_tests okilum-shell --test=reader reader_encoding::tests::
 cargo_args=("${base_cargo_args[@]}")
 # The shell has a single binary target; avoid example/test harnesses with zero matches.
 # #1510: dispatch unit tests run on hosted macOS; the real-NSApp fixture is
@@ -197,9 +197,9 @@ run_tests okilum-shell --lib reader_replay::native::tests::
 # #1462: use the platform NewNote shortcut after an external folder deletion.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_context_menu reader_context_menu::tests::
-run_tests okilum-shell --test=reader_external_changes reader_external_changes::tests::
-run_tests okilum-shell --test=reader_create reader_create::tests::deleted_folder_keyboard_creation_preserves_draft --exact
+run_tests okilum-shell --test=reader reader_context_menu::tests::
+run_tests okilum-shell --test=reader reader_external_changes::tests::
+run_tests okilum-shell --test=reader reader_create::tests::deleted_folder_keyboard_creation_preserves_draft --exact
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.
 run_tests okilum-core --lib note_move::case_rename_native_tests::
@@ -207,7 +207,7 @@ run_tests okilum-core --lib note_move::case_rename_native_tests::
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_trash reader_trash::tests::unlinked_folder_moves_without_dialog_and_undo_restores_contents --exact
+run_tests okilum-shell --test=reader reader_trash::tests::unlinked_folder_moves_without_dialog_and_undo_restores_contents --exact
 cargo_args=("${base_cargo_args[@]}")
 # #1110 (AGENTS 9a): first run → choose a vault → a window always exists; this
 # replaces the manual first-launch check on every PR. #1137: a reopen with no
@@ -221,7 +221,7 @@ done
 # #912: Tasks labels keep letter descenders with macOS font metrics too.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_tasks reader_tasks::tests::task_labels_fit_descenders --exact
+run_tests okilum-shell --test=reader reader_tasks::tests::task_labels_fit_descenders --exact
 cargo_args=("${base_cargo_args[@]}")
 
 # #588: the managed-sidecar library is compiled into the shell, but its tests only ran on
@@ -280,8 +280,8 @@ run_tests okilum-core --lib vault::preimage_visibility_tests::appledouble_is_exc
 run_tests okilum-shell-platform --lib network_write_qa::
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_encoding reader_encoding::tests::repair_button_unlocks_edit_and_history_restores_the_original_bytes --exact
-run_tests okilum-shell --test=reader_encoding reader_encoding::tests::appledouble_does_not_enter_tree_or_offer_encoding_repair --exact
+run_tests okilum-shell --test=reader reader_encoding::tests::repair_button_unlocks_edit_and_history_restores_the_original_bytes --exact
+run_tests okilum-shell --test=reader reader_encoding::tests::appledouble_does_not_enter_tree_or_offer_encoding_repair --exact
 cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::unsupported_flags_trash_and_restore_files_and_folders_without_clobber --exact
 # Manager-authorized native mount gate only on the local M4 runner. Hosted Macs
@@ -308,7 +308,7 @@ run_tests okilum-sync-controller --lib sidecar::macos::preparation::
 # #2347: bounded folder watches and stale shallow-listing publication guards.
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
-run_tests okilum-shell --test=reader_single_folder_watch reader_files::single_folder_watch::tests::
+run_tests okilum-shell --test=reader reader_files::single_folder_watch::tests::
 cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-shell --lib reader_loading::quick_view_tests::quick_folder_
 

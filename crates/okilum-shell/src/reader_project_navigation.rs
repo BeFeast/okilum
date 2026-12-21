@@ -1,7 +1,7 @@
 //! Reader-coupled workspace/tree glue for
 //! `okilum_shell_project::reader_project_navigation` (#3401, epic #3241). Its
 //! Reader workspace, icon save and local-without-T3 tests run from
-//! `tests/reader_project_navigation.rs` (#3983, #4008).
+//! `tests/reader.rs` (`reader_project_navigation`) (#3983, #4008).
 use super::*;
 use gpui_component::menu::PopupMenu;
 use okilum_shell_project::reader_project_navigation::{

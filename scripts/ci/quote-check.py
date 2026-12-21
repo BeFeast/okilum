@@ -6,9 +6,9 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 SHELL = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support']
-FORMAT = SHELL + ['--test', 'reader_editor_format']
+FORMAT = SHELL + ['--test', 'reader']
 EDITOR = ['cargo', 'test', '--locked', '-p', 'okilum-shell-editor', '--lib']
-KEYMAP = SHELL + ['--test', 'reader_keymap']
+KEYMAP = SHELL + ['--test', 'reader']
 PREFIX = 'reader_editor::format::key_tests::quote_2625_'
 
 

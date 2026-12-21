@@ -1,5 +1,5 @@
 //! Fixture entry points for the prepared links integration harness
-//! (`tests/prepared_links.rs`, #4006, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`prepared_links`), #4006, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use crate::{bind_keys, handle_link, reader_layout, Opts, Reader};

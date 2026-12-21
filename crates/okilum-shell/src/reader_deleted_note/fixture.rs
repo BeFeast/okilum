@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_deleted_note.rs` (#3985, #4086, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_deleted_note`) (#3985, #4086, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` stays private
 //! to the app and is reached through `DeletedNoteReader`.
 use crate::{bind_keys, prepared_links, reader_features, reader_open, Opts, Reader};
