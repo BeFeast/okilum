@@ -31,6 +31,12 @@ pub(crate) fn run(action: FileAction, root: &Path, rel: &str, window: &mut Windo
                 None
             }
             FileAction::Open => {
+                // A shortcut can name a program: never hand it to the shell (#4164).
+                anyhow::ensure!(
+                    !okilum_core::shell_link::is_shell_link(&path),
+                    "Okilum doesn\u{2019}t launch Windows shortcuts. Use {} to see the target.",
+                    crate::platform::labels::Os::CURRENT.reveal()
+                );
                 cx.open_url(
                     url::Url::from_file_path(&path)
                         .map_err(|_| anyhow::anyhow!("Invalid file path"))?
@@ -211,6 +217,8 @@ pub(crate) struct FilePreview {
     pub virtual_log: Option<Entity<reader_log::virtual_sources::Panel>>,
     /// Rich preview card for `.url` Internet Shortcut files (#3288).
     pub url: Option<Entity<reader_url::UrlPreview>>,
+    /// Windows `.lnk` shortcut: target card, Markdown target read-only (#4164).
+    pub shortcut: Option<Entity<reader_shortcut::ShortcutPreview>>,
 }
 impl FilePreview {
     pub fn load(root: &Path, rel: &str) -> anyhow::Result<Self> {
@@ -232,6 +240,7 @@ impl FilePreview {
             log: None,
             virtual_log: None,
             url: None,
+            shortcut: None,
             text: None,
             unavailable: None,
             image_cache: None,
@@ -611,6 +620,13 @@ impl Reader {
                     let path = preview.path.clone();
                     let details = preview.details.clone();
                     preview.url = Some(cx.new(|cx| reader_url::UrlPreview::new(path, details, cx)));
+                } else if reader_shortcut::eligible(rel) {
+                    let path = preview.path.clone();
+                    let details = preview.details.clone();
+                    let reveal: reader_shortcut::RevealFn = Rc::new(reveal);
+                    preview.shortcut = Some(cx.new(|cx| {
+                        reader_shortcut::ShortcutPreview::new(path, details, reveal, cx)
+                    }));
                 } else if reader_code_file::eligible(rel) {
                     let (root, path) = (self.vault_root.clone(), preview.path.clone());
                     if !self.single_file && reader_html::eligible(rel) {
@@ -649,6 +665,7 @@ impl Reader {
                     && preview.code.is_none()
                     && preview.archive.is_none()
                     && preview.url.is_none()
+                    && preview.shortcut.is_none()
                     && preview.har.is_none()
                     && !reader_media::is_video(&preview.path)
                     && preview.audio.is_none()
@@ -809,6 +826,7 @@ impl Reader {
             || preview.har.as_ref().is_some_and(|_| preview.code.is_none())
             || preview.archive.is_some()
             || preview.url.is_some()
+            || preview.shortcut.is_some()
             || preview.canvas.is_some()
             || preview.text.is_some()
             || code.is_some()
@@ -855,10 +873,17 @@ impl Reader {
                     .archive
                     .as_ref()
                     .map(|view| view.clone().into_any_element()),
+                // A shortcut card uses the same scrolling card layout as `.url`.
                 url: preview
                     .url
                     .as_ref()
-                    .map(|view| view.clone().into_any_element()),
+                    .map(|view| view.clone().into_any_element())
+                    .or_else(|| {
+                        preview
+                            .shortcut
+                            .as_ref()
+                            .map(|view| view.clone().into_any_element())
+                    }),
                 canvas: preview
                     .canvas
                     .as_ref()
