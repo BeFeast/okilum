@@ -835,7 +835,9 @@ fn open_vault_dashboard_link(cx: &mut App) {
 }
 
 /// An `okilum://dashboard` link that arrived before any vault window was up
-/// (#4148): the next vault window to restore its state opens its Пульт.
+/// (#4148). It lives only while a launch or a loading vault window will take
+/// it: the first vault window to restore its state, an explicit open, or the
+/// end of a launch without a vault window clears it.
 #[derive(Default)]
 pub(crate) struct PendingDashboardLink(pub(crate) bool);
 impl Global for PendingDashboardLink {}
@@ -847,26 +849,66 @@ pub(crate) fn take_pending_dashboard_link(cx: &mut App) -> bool {
         && std::mem::take(&mut cx.global_mut::<PendingDashboardLink>().0)
 }
 
-/// What a dashboard link does when no vault window is open yet.
+pub(crate) fn clear_pending_dashboard_link(cx: &mut App) {
+    if cx.has_global::<PendingDashboardLink>() {
+        cx.global_mut::<PendingDashboardLink>().0 = false;
+    }
+}
+
+/// Clears a pending dashboard link that no vault window is coming for.
+pub(crate) fn drop_unclaimed_dashboard_link(cx: &mut App) {
+    if !vault_window_opening(cx) {
+        clear_pending_dashboard_link(cx);
+    }
+}
+
+/// A full-vault Reader window exists, published or still loading.
+fn vault_window_opening(cx: &App) -> bool {
+    cx.windows().into_iter().any(|handle| {
+        handle
+            .downcast::<Root>()
+            .and_then(|root| root.read(cx).ok())
+            .and_then(|root| root.view().clone().downcast::<super::Reader>().ok())
+            .is_some_and(|reader| !reader.read(cx).single_file)
+    })
+}
+
+/// What a dashboard link does when no published vault window can take it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ColdDashboard {
     /// Startup is still choosing the vault; its window takes the link.
     AwaitStartup,
-    /// The start screen is up: the vault the user picks there takes it.
-    ShowStart,
-    /// Another window (a vault still loading) is up; it takes the link.
+    /// A vault window is loading; it takes the link once it restores.
     AwaitWindow,
+    /// The start screen is up: bring it forward, nothing waits.
+    ShowStart,
+    /// Only other windows (a single file, logs, an error) are up: say so.
+    Refuse,
     /// Nothing is running: start like a plain launch (the last vault).
     Launch,
 }
 
-pub(crate) fn cold_dashboard(launching: bool, start_window: bool, windows: usize) -> ColdDashboard {
+impl ColdDashboard {
+    /// Whether a vault window will take the link later.
+    pub(crate) fn waits(&self) -> bool {
+        matches!(self, Self::AwaitStartup | Self::AwaitWindow | Self::Launch)
+    }
+}
+
+pub(crate) fn cold_dashboard(
+    launching: bool,
+    vault_opening: bool,
+    start_window: bool,
+    windows: usize,
+) -> ColdDashboard {
     if launching {
         ColdDashboard::AwaitStartup
+    } else if vault_opening {
+        ColdDashboard::AwaitWindow
     } else if start_window {
         ColdDashboard::ShowStart
     } else if windows > 0 {
-        ColdDashboard::AwaitWindow
+        ColdDashboard::Refuse
     } else {
         ColdDashboard::Launch
     }
@@ -876,38 +918,44 @@ pub(crate) fn cold_dashboard(launching: bool, start_window: bool, windows: usize
 /// Linux `%u` argument) opens the last vault and its Пульт, never an error
 /// window (#4148).
 fn defer_dashboard_link(cx: &mut App) {
-    cx.set_global(PendingDashboardLink(true));
     let startup = cx.try_global::<super::reader_startup::Startup>();
     let launching = startup.is_some_and(|startup| startup.launching());
     let entry = startup.and_then(|startup| startup.entry_window());
+    let base = cx
+        .try_global::<super::reader_startup::ReopenBase>()
+        .map(|base| base.0.clone());
+    let mut action = cold_dashboard(
+        launching,
+        vault_window_opening(cx),
+        entry.is_some(),
+        cx.windows().len(),
+    );
+    if action == ColdDashboard::Launch && base.is_none() {
+        action = ColdDashboard::Refuse;
+    }
     if let Some(trace) = super::reader_diagnostics::trace(cx) {
         trace.event(
             "dashboard_link_deferred",
-            serde_json::json!({ "launching": launching, "start_window": entry.is_some() }),
+            serde_json::json!({ "action": format!("{action:?}") }),
         );
     }
-    match cold_dashboard(launching, entry.is_some(), cx.windows().len()) {
+    cx.set_global(PendingDashboardLink(action.waits()));
+    match action {
         ColdDashboard::AwaitStartup | ColdDashboard::AwaitWindow => {}
         ColdDashboard::ShowStart => {
             if let Some(entry) = entry {
                 let _ = entry.update(cx, |_, window, _| window.activate_window());
             }
         }
+        ColdDashboard::Refuse => show_error(
+            anyhow::anyhow!("Open your vault in Okilum first; the link opens its Dashboard."),
+            cx,
+        ),
         ColdDashboard::Launch => {
-            let Some(base) = cx
-                .try_global::<super::reader_startup::ReopenBase>()
-                .map(|base| base.0.clone())
-            else {
-                cx.set_global(PendingDashboardLink(false));
-                return show_error(
-                    anyhow::anyhow!(
-                        "Open your vault in Okilum first; the link opens its Dashboard."
-                    ),
-                    cx,
-                );
-            };
             cx.set_global(super::reader_startup::Startup::default());
-            super::reader_startup::launch(base, cx);
+            if let Some(base) = base {
+                super::reader_startup::launch(base, cx);
+            }
         }
     }
 }
@@ -1707,7 +1755,7 @@ pub(crate) fn open_reader_window(
         let window = opened?;
         let handle: AnyWindowHandle = window.into();
         cx.update(|cx| {
-            super::reader_startup::supersede(cx);
+            super::reader_startup::retire(cx);
             match behind {
                 Some(front) => super::window_state::reveal_behind(handle, front, cx),
                 None => {

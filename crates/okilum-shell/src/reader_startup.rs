@@ -60,7 +60,17 @@ impl Startup {
 /// is created after a background step, and closing the last window ends the
 /// app on Linux and Windows (#1110); callers run this again once their window
 /// is up, which retires the start window then.
+///
+/// An explicit open also drops a cold `okilum://dashboard` link still waiting
+/// for a vault window (#4148): what the user asked for last wins.
 pub(crate) fn supersede(cx: &mut App) {
+    reader_open::clear_pending_dashboard_link(cx);
+    retire(cx);
+}
+
+/// [`supersede`] for a window that has just come up, whatever opened it.
+/// A launch's own vault window still takes a pending dashboard link.
+pub(crate) fn retire(cx: &mut App) {
     if cx.try_global::<Startup>().is_none() {
         return;
     }
@@ -147,6 +157,9 @@ pub(crate) fn launch_with_preloaded(
             if cx.has_global::<Startup>() {
                 cx.global_mut::<Startup>().launching = false;
             }
+            // Startup ended on the start screen or without a vault window:
+            // the dashboard link has no window left to open in (#4148).
+            reader_open::drop_unclaimed_dashboard_link(cx);
         });
     })
     .detach();

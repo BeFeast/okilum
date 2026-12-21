@@ -157,6 +157,8 @@ pub struct ReaderSnapshot {
     pub document_ready: bool,
     /// The vault's Пульт is the open view (#4148).
     pub vault_dashboard: bool,
+    /// The inline notice under the title bar, if any.
+    pub link_notice: Option<String>,
 }
 
 /// An `okilum://dashboard` link still waits for a vault window (#4148).
@@ -188,6 +190,10 @@ pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
                 single_file: reader.single_file,
                 document_ready: reader.document_ready(),
                 vault_dashboard: reader.project_navigation.t3.viewing_vault_dashboard(),
+                link_notice: reader
+                    .link_notice
+                    .as_ref()
+                    .map(|notice| notice.text.clone()),
             }
         })
         .collect()
