@@ -273,7 +273,7 @@ fn open_mounted_header(
         Ok("320") => 320.,
         _ => 560.,
     };
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -320,8 +320,10 @@ fn open_mounted_header(
             });
             cx.new(|cx| Root::new(reader, window, cx))
         },
-    )
-    .expect("mounted Manager fixture window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("mounted Manager fixture window"))
+        .detach();
 }
 
 #[cfg(feature = "project-ui-harness")]

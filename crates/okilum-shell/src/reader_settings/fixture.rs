@@ -194,7 +194,7 @@ pub fn logged_window_closed_origin(state: &Path, id: WindowId) -> Option<String>
 }
 
 #[cfg(all(target_os = "linux", feature = "settings-ui-harness"))]
-pub fn updater_channel() -> crate::updater::Channel {
+pub fn updater_channel() -> &'static str {
     crate::updater::channel()
 }
 

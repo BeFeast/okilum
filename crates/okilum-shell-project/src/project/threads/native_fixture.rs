@@ -8,11 +8,9 @@ struct NativeQaHost {
 }
 
 impl Render for NativeQaHost {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .child(self.view.clone())
-            .children(Root::render_dialog_layer(window, cx))
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // Kit 1.0 Root renders its dialog layer itself.
+        div().size_full().child(self.view.clone())
     }
 }
 
@@ -52,7 +50,7 @@ pub(in crate::project) fn open(cx: &mut App) -> bool {
             .with_access(access),
     );
     let binding = AreaBinding::parse(&format!("t3:\n  schema_version: 1\n  environment: draft-qa\n  manager: {{project_id: '{project}', thread_id: '{thread}', workspace_mode: local}}\n  executor: {{project_id: '{project}'}}\n  default_models:\n    manager: {{instanceId: codex, model: gpt-6.1-sol}}\n    executor: {{instanceId: codex, model: gpt-6.1-sol}}\n")).expect("QA binding");
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -77,7 +75,9 @@ pub(in crate::project) fn open(cx: &mut App) -> bool {
             let host = cx.new(|_| NativeQaHost { view });
             cx.new(|cx| Root::new(host, window, cx))
         },
-    )
-    .expect("native draft QA window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("native draft QA window"))
+        .detach();
     true
 }

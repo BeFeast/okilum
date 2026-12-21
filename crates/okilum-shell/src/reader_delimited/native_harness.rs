@@ -26,15 +26,16 @@ pub(crate) fn entry() -> bool {
             let mut windows = Vec::new();
             for name in ["large.csv", "large.json", "wide.csv"] {
                 let started = Instant::now();
-                let mut preview = None;
-                let mut code = None;
-                let handle = cx.update(|cx| cx.open_window(WindowOptions::default(), |window, cx| {
-                    let view = cx.new(|cx| reader_code_file::CodePreview::new(directory.clone(), name.into(), directory.join(name), window, cx));
-                    preview = view.read(cx).native_table();
-                    code = Some(view.clone());
+                // GPUI 0.3 opens windows asynchronously with a 'static builder.
+                let built = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
+                let (slot, dir) = (built.clone(), directory.clone());
+                let handle = cx.update(|cx| cx.open_window(WindowOptions::default(), move |window, cx| {
+                    let view = cx.new(|cx| reader_code_file::CodePreview::new(dir.clone(), name.into(), dir.join(name), window, cx));
+                    *slot.borrow_mut() = (view.read(cx).native_table(), Some(view.clone()));
                     let view: AnyView = view.into();
                     cx.new(|cx| Root::new(cx.new(|_| Surface(view)), window, cx))
-                })).unwrap();
+                })).await.unwrap();
+                let (mut preview, code) = std::mem::take(&mut *built.borrow_mut());
                 let mut previous = started;
                 let mut maximum = Duration::ZERO;
                 let mut ticks = 0;

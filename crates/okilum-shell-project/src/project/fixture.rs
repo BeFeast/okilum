@@ -459,7 +459,7 @@ pub fn open_with_mounted_header(
         open_mounted_header(state, gateway, cx);
         return true;
     }
-    cx.open_window(
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -481,8 +481,10 @@ pub fn open_with_mounted_header(
             });
             cx.new(|cx| Root::new(view, window, cx))
         },
-    )
-    .expect("Project fixture window");
+    );
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| opened.await.expect("Project fixture window"))
+        .detach();
     true
 }
 
