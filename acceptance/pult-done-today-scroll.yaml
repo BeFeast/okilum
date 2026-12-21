@@ -1,0 +1,107 @@
+# #4147: Grove «Сделано сегодня» with 24 rows across 6 projects (including
+# long wrapping multi-line titles/summaries and closed-unanswered questions)
+# alongside a tall «Проекты» card must let the user reach the last row without
+# getting trapped in a 230 px inner slit or scrolling past the card.
+# Synthetic fixture; ages are relative to now.
+note: '# Workspace entry'
+open: null
+appearance: light
+features:
+  agents: true
+preferences:
+  note_open_mode: read
+ready_text: AmberFirst
+rig:
+  persistent_pointer: true
+region: [0, 38, 1366, 730]
+generate:
+  - path: .okilum/vault.json
+    kind: text
+    text: '{"name":"Grove Desk","start":{"dashboard":true}}'
+  - {path: '@Index.md', kind: text, text: "# Workspace\n\nShared workspace."}
+  - path: '@views/out/control-plane.json'
+    kind: text
+    text: |
+      {
+        "schema": "control-plane-rollup/v1",
+        "generated": "{now-1m}",
+        "open": 18,
+        "blocking": 0,
+        "projects": {
+          "alpha": {"open": 1, "blocking": 0, "title": "Alpha"},
+          "beta": {"open": 1, "blocking": 0, "title": "Beta"},
+          "delta": {"open": 1, "blocking": 0, "title": "Delta"},
+          "epsilon": {"open": 1, "blocking": 0, "title": "Epsilon"},
+          "gamma": {"open": 1, "blocking": 0, "title": "Gamma"},
+          "zeta": {"open": 1, "blocking": 0, "title": "Zeta"},
+          "proj07": {"open": 1, "blocking": 0, "title": "Project Seven"},
+          "proj08": {"open": 1, "blocking": 0, "title": "Project Eight"},
+          "proj09": {"open": 1, "blocking": 0, "title": "Project Nine"},
+          "proj10": {"open": 1, "blocking": 0, "title": "Project Ten"},
+          "proj11": {"open": 1, "blocking": 0, "title": "Project Eleven"},
+          "proj12": {"open": 1, "blocking": 0, "title": "Project Twelve"},
+          "proj13": {"open": 1, "blocking": 0, "title": "Project Thirteen"},
+          "proj14": {"open": 1, "blocking": 0, "title": "Project Fourteen"},
+          "proj15": {"open": 1, "blocking": 0, "title": "Project Fifteen"},
+          "proj16": {"open": 1, "blocking": 0, "title": "Project Sixteen"},
+          "proj17": {"open": 1, "blocking": 0, "title": "Project Seventeen"},
+          "proj18": {"open": 1, "blocking": 0, "title": "Project Eighteen"}
+        }
+      }
+  - path: state/dev/alpha/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ101", "rev": 1, "at": "{now-1m}", "project": "alpha", "topic": {"id": "alpha/t-01", "title": "Alpha topic one with an intentionally long heading that wraps across two full lines inside the narrow dashboard card column"}, "kind": "result", "status": "resolved", "blocking": false, "title": "AmberFirst build installed and verified across all checks with a detailed two-line summary describing every step and artifact produced during the verification run", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ102", "rev": 1, "at": "{now-2m}", "project": "alpha", "topic": {"id": "alpha/t-02", "title": "Alpha topic two"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Beryl outcome recorded for release notes and changelog review with extra wrapping details that span across two lines in the card", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ103", "rev": 1, "at": "{now-3m}", "project": "alpha", "topic": {"id": "alpha/t-03", "title": "Alpha topic three"}, "kind": "question", "status": "resolved", "blocking": false, "title": "Cedar decision closed without answer during triage after waiting for confirmation on the release schedule and target host", "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-alpha"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ104", "rev": 1, "at": "{now-4m}", "project": "alpha", "topic": {"id": "alpha/t-04", "title": "Alpha topic four with extra words so the line wraps in the narrow card column"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Dahlia regression suite completed with zero failures across all platforms and published artifacts checked", "reply": {"kind": "none"}}
+  - path: state/dev/beta/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ201", "rev": 1, "at": "{now-5m}", "project": "beta", "topic": {"id": "beta/t-01", "title": "Beta topic one"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Ebony package uploaded and checksum verified against the manifest file with full two-line description text", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ202", "rev": 1, "at": "{now-6m}", "project": "beta", "topic": {"id": "beta/t-02", "title": "Beta topic two with a long wrapping heading for layout pressure"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Flint integration report written with latency measurements and cold start timings across builds", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ203", "rev": 1, "at": "{now-7m}", "project": "beta", "topic": {"id": "beta/t-03", "title": "Beta topic three"}, "kind": "result", "status": "open", "blocking": false, "title": "Garnet draft published for review", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ204", "rev": 1, "at": "{now-8m}", "project": "beta", "topic": {"id": "beta/t-04", "title": "Beta topic four"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Hazel migration dry run passed on staging", "reply": {"kind": "none"}}
+  - path: state/dev/delta/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ301", "rev": 1, "at": "{now-9m}", "project": "delta", "topic": {"id": "delta/t-01", "title": "Delta topic one with a long title that forces two wrapped lines"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Indigo parser benchmark finished with full throughput breakdown across large synthetic inputs", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ302", "rev": 1, "at": "{now-10m}", "project": "delta", "topic": {"id": "delta/t-02", "title": "Delta topic two"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Jasper lint cleanup merged", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ303", "rev": 1, "at": "{now-11m}", "project": "delta", "topic": {"id": "delta/t-03", "title": "Delta topic three"}, "kind": "question", "status": "resolved", "blocking": false, "title": "Kestrel approval closed without answer", "reply": {"kind": "t3_thread", "env": "local", "thread_id": "t-delta"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ304", "rev": 1, "at": "{now-12m}", "project": "delta", "topic": {"id": "delta/t-04", "title": "Delta topic four"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Linden telemetry check completed", "reply": {"kind": "none"}}
+  - path: state/dev/epsilon/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ401", "rev": 1, "at": "{now-13m}", "project": "epsilon", "topic": {"id": "epsilon/t-01", "title": "Epsilon topic one"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Maple cache eviction verified", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ402", "rev": 1, "at": "{now-14m}", "project": "epsilon", "topic": {"id": "epsilon/t-02", "title": "Epsilon topic two with extra detail for wrapping"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Nutmeg worker queue drained cleanly", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ403", "rev": 1, "at": "{now-15m}", "project": "epsilon", "topic": {"id": "epsilon/t-03", "title": "Epsilon topic three"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Opal nightly snapshot archived", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ404", "rev": 1, "at": "{now-16m}", "project": "epsilon", "topic": {"id": "epsilon/t-04", "title": "Epsilon topic four"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Poplar index rebuild finished", "reply": {"kind": "none"}}
+  - path: state/dev/gamma/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ501", "rev": 1, "at": "{now-17m}", "project": "gamma", "topic": {"id": "gamma/t-01", "title": "Gamma topic one"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Quartz release tag pushed", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ502", "rev": 1, "at": "{now-18m}", "project": "gamma", "topic": {"id": "gamma/t-02", "title": "Gamma topic two with a longer description that wraps in the card"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Redwood docs updated and checked", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ503", "rev": 1, "at": "{now-19m}", "project": "gamma", "topic": {"id": "gamma/t-03", "title": "Gamma topic three"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Spruce smoke suite green", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ504", "rev": 1, "at": "{now-20m}", "project": "gamma", "topic": {"id": "gamma/t-04", "title": "Gamma topic four"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Teak artifact checksums matched", "reply": {"kind": "none"}}
+  - path: state/dev/zeta/ops/items/2026-12.jsonl
+    kind: text
+    text: |
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ601", "rev": 1, "at": "{now-21m}", "project": "zeta", "topic": {"id": "zeta/t-01", "title": "Zeta topic one"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Umber telemetry report generated", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ602", "rev": 1, "at": "{now-22m}", "project": "zeta", "topic": {"id": "zeta/t-02", "title": "Zeta topic two"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Velvet signing check passed", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ603", "rev": 1, "at": "{now-23m}", "project": "zeta", "topic": {"id": "zeta/t-03", "title": "Zeta topic three"}, "kind": "result", "status": "resolved", "blocking": false, "title": "Willow rollout confirmed", "reply": {"kind": "none"}}
+      {"schema": "control-plane-items/v1", "id": "01MAC0ZQTCHMXXC3WNEVJWZ604", "rev": 1, "at": "{now-24m}", "project": "zeta", "topic": {"id": "zeta/t-04", "title": "Zeta topic four with final wrapping heading"}, "kind": "result", "status": "resolved", "blocking": false, "title": "ZirconFinal outcome verified across all targets", "reply": {"kind": "none"}}
+t3_projects:
+  projects:
+    - {id: grove, title: Grove Desk, workspaceRoot: '{vault}'}
+steps:
+  - id: initial
+    restart: session
+    text: [AmberFirst]
+  # Scroll the page (over the lower half of the «Сделано сегодня» card, where
+  # a tall «Проекты» card stretches «Сделано сегодня» down): on current main,
+  # the 230 px inner scroll slit leaves blank card space below it, so scrolling
+  # the page never reveals row 24 (ZirconFinal).
+  - id: page-scroll-to-end
+    scroll: [340, 620, 4000]
+    wait: 0.4
+    text: [ZirconFinal]
