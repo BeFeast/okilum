@@ -305,6 +305,11 @@ impl PaneReader {
         })
     }
 
+    pub fn recent_switcher_open(&self, visual: &mut VisualTestContext) -> bool {
+        self.entity
+            .read_with(visual, |r, _| r.recent_switcher.open())
+    }
+
     pub fn has_split(&self, visual: &mut VisualTestContext) -> bool {
         self.entity.read_with(visual, |r, _| r.split.is_some())
     }
