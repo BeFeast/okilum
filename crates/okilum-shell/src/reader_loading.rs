@@ -72,18 +72,12 @@ impl Drop for Loading {
 pub(crate) struct FirstReceiver {
     generation: u64,
     receive: async_channel::Receiver<Event>,
-    /// The document was ready before the window opened (#4107).
-    preloaded: bool,
 }
 
 /// How long a new window's first draw waits for its prepared note (#3563).
 /// The worker usually sends it a few milliseconds after the Reader starts;
 /// a slower preparation keeps the placeholder frame.
 const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// The same for a restored macOS window whose document is already prepared:
-/// only its parse and publication remain (#4107).
-const PRELOADED_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// Whether a warm publication should immediately schedule the delayed toolbar
 /// progress indicator (#3689). When a cached search index is already open,
@@ -3109,11 +3103,10 @@ impl Reader {
         let preload = (!refresh_worker)
             .then(|| opts.first_preload.take(&opts, &ui_notes, &saved_navigation))
             .flatten();
-        let preloaded = preload.as_ref().is_some_and(|preload| preload.finished());
         if let Some(trace) = &opts.diagnostics {
             trace.event(
                 "first_preload",
-                serde_json::json!({ "used": preload.is_some(), "ready": preloaded }),
+                serde_json::json!({ "used": preload.is_some(), "ready": preload.as_ref().is_some_and(|preload| preload.finished()) }),
             );
         }
         let live_navigation = refresh_worker.then(|| self.navigation_paths());
@@ -3315,7 +3308,6 @@ impl Reader {
         self.first_receiver = (!refresh_worker).then(|| FirstReceiver {
             generation,
             receive: receive.clone(),
-            preloaded,
         });
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = receive.recv().await {
@@ -3344,30 +3336,26 @@ impl Reader {
         let Some(FirstReceiver {
             generation,
             receive,
-            preloaded,
         }) = self.first_receiver.take()
         else {
             return;
         };
         // GPUI's test scheduler times out a blocking wait at random; tests
         // keep the asynchronous publication they were written against.
-        // Restored macOS windows draw while their documents are prepared,
-        // unless that finished before the window opened (#4107).
-        let restored = cfg!(target_os = "macos")
-            && self
-                .loading
-                .as_ref()
-                .is_some_and(|load| load.opts.frame_slot.is_some());
-        if super::reader_window_state::unit_test_defaults(cx) || (restored && !preloaded) {
+        // Restored macOS windows draw while their documents are prepared. Even a
+        // prepared note stays out of that draw: it made the first frame of a
+        // real vault 80 ms later on an M4 (#4107).
+        if super::reader_window_state::unit_test_defaults(cx)
+            || (cfg!(target_os = "macos")
+                && self
+                    .loading
+                    .as_ref()
+                    .is_some_and(|load| load.opts.frame_slot.is_some()))
+        {
             return;
         }
         let started = std::time::Instant::now();
-        let deadline = started
-            + if restored {
-                PRELOADED_DOCUMENT_WAIT
-            } else {
-                FIRST_DOCUMENT_WAIT
-            };
+        let deadline = started + FIRST_DOCUMENT_WAIT;
         let mut outcome = "timeout";
         self.first_draw_deadline = Some(deadline);
         loop {
