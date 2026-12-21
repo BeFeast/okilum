@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_tree_follow.rs` (#4000, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_tree_follow`) (#4000, epic #3241).
 pub use super::{AUTO_REVEAL_MAX_CHILDREN, TREE_WHEEL_QUIET};
 use crate::{
     bind_keys, reader_features, reader_history, reader_layout, reader_ui_state, Opts, Reader,

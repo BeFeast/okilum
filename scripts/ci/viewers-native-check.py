@@ -29,8 +29,8 @@ GROUPS = {
         "windows_media_foundation_decodes_poster_and_seeks",
         "windows_video_crop_keeps_the_padded_stride_and_row_order",
     ]),
-    # Integration target against the reader-test-support library (#3988).
-    "reader": ("okilum-shell", "reader_viewer", "reader_viewer_tests::", [
+    # Reader integration harness against the reader-test-support library (#3988, #4016).
+    "reader": ("okilum-shell", "reader", "reader_viewer_tests::", [
         "local_viewers_dispatch_inline_and_as_files_and_canvas_navigates_without_writes",
         "cold_start_canvas_opens_its_exact_note_before_another_document",
         "audio_file_preview_space_is_not_intercepted_by_quick_look",
@@ -50,7 +50,7 @@ GROUPS = {
     "heic": (
         [
             ("okilum-shell-platform", "--lib", "heic::tests"),
-            ("okilum-shell", "reader_files", "heic"),
+            ("okilum-shell", "reader", "heic"),
         ],
         [
             "issue2177_non_heif_bytes_never_reach_a_decoder",
@@ -75,7 +75,7 @@ GROUPS = {
 
 
 # okilum-shell integration targets that need the fixture library (#3241).
-READER_TEST_SUPPORT_TARGETS = {"reader_viewer", "reader_files"}
+READER_TEST_SUPPORT_TARGETS = {"reader", "reader_incremental"}
 
 
 def build_command(package, target, prefix):

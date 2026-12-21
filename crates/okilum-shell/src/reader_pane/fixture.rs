@@ -1,5 +1,5 @@
 //! Fixture entry points for the split-pane integration harness
-//! (`tests/reader_pane.rs`, #3980, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_pane`), #3980, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the accessors below.
 use super::*;

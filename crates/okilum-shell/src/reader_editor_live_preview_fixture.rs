@@ -1,5 +1,5 @@
 //! Fixture entry points for the Live Preview editor integration harness
-//! (`tests/reader_editor_live_preview.rs`, #4073, epic #3241). Compiled only
+//! (`tests/reader.rs` (`reader_editor::live_preview`), #4073, epic #3241). Compiled only
 //! into the `reader-test-support` library; `Reader`, `Opts` and `LivePreview`
 //! internals stay private to the app and are reached through `LivePreviewReader`.
 //!

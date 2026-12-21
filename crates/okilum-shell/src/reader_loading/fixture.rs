@@ -1,5 +1,5 @@
 //! Fixture entry points for the progressive loading integration harness
-//! (`tests/reader_loading.rs`, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_loading`), epic #3241). Compiled only into the
 //! `reader-test-support` library. The preparation workers and their `Event`
 //! stream are reached directly; `Reader` stays private to the app and is
 //! reached through the `Reader` handle, whose `ReaderRef`/`ReaderMut` views

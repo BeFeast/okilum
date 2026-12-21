@@ -44,7 +44,7 @@ print('FAKE_COMPILER_PROGRESS',flush=True)
 if os.environ.get('FIXTURE_MODE')=='hang-compile':
     signal.signal(signal.SIGTERM,signal.SIG_IGN)
     time.sleep(60)
-target = 'okilum_shell' if '--lib' in sys.argv else 'reader_editor_row_layout'
+target = 'okilum_shell' if '--lib' in sys.argv else 'reader'
 binary = root/('lib-test-binary' if target == 'okilum_shell' else 'test-binary')
 print(json.dumps({{'reason':'compiler-artifact','executable':str(binary),
                   'profile':{{'test':True}},'target':{{'name':target}}}}),flush=True)

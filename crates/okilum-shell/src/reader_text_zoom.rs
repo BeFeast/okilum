@@ -4,7 +4,7 @@
 //! `reader_ui_state::note_column_width`), and every change shows a small
 //! Typora-like overlay: "−  110%  +  Reset". Clicking the percentage takes an
 //! exact value; the overlay hides a few seconds after the last interaction.
-//! Its Reader tests run from `tests/reader_text_zoom.rs` (#4008).
+//! Its Reader tests run from `tests/reader.rs` (`reader_text_zoom`) (#4008).
 use super::*;
 use gpui::{DispatchPhase, InteractiveElement, PinchEvent};
 

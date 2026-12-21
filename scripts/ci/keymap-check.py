@@ -11,7 +11,7 @@ PREFIX = 'reader_keymap::tests::keymap_2626_'
 
 def run(package, name, *args):
     if package == 'okilum-shell':
-        target = ['--features', 'okilum-shell/reader-test-support', '--test', 'reader_keymap']
+        target = ['--features', 'okilum-shell/reader-test-support', '--test', 'reader']
     else:
         target = ['--lib']
     command = ['cargo', 'test', '--locked', '-p', package, *target, name, '--', *args]

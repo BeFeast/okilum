@@ -1,5 +1,5 @@
 //! Fixture entry points for the Now workbench integration harness
-//! (`tests/reader_workbench.rs`, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_workbench`), epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow `WorkbenchReader` handle below.
 //!

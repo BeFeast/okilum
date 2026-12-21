@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/windows_note_clipboard_reader.rs` (#3988,
+//! Fixture entry points for `tests/reader.rs` (`windows_note_clipboard_reader_tests`) (#3988,
 //! epic #3241). Compiled only into the `reader-test-support` library; `Reader`
 //! stays private to the app and is reached through `ClipboardReader`.
 use crate::{note_paste::PasteOutbox, reader_features, reader_layout, Opts, Reader};

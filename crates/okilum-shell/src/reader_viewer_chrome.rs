@@ -7,20 +7,20 @@ pub(crate) use okilum_shell_viewers::reader_viewer_chrome::*;
 pub mod fixture;
 
 // The «Open with» popup as built, for the app's tests and the file viewer
-// harness (tests/reader_viewer_chrome.rs).
+// harness (tests/reader.rs (reader_viewer_chrome)).
 #[cfg(any(test, feature = "reader-test-support"))]
 thread_local! {
     static OPEN_WITH_ITEMS: std::cell::RefCell<Option<(WeakEntity<PopupMenu>, Vec<SharedString>)>> = const { std::cell::RefCell::new(None) };
 }
 
 // Header slot instrumentation for the app's tests and the reader-test-support
-// harnesses (tests/reader_log.rs).
+// harnesses (tests/reader.rs (reader_log)).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
     static HEADER_RENDERS: std::cell::RefCell<std::collections::HashMap<EntityId, usize>> = Default::default();
 }
 
-// Only the log harness reads the rendered slot values (tests/reader_log.rs).
+// Only the log harness reads the rendered slot values (tests/reader.rs (reader_log)).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 thread_local! {
     static RENDERED_ACTIONS: std::cell::RefCell<std::collections::HashMap<EntityId, Vec<RenderedAction>>> = Default::default();

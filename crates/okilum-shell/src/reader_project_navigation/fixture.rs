@@ -1,5 +1,5 @@
 //! Fixture entry points for the Project workspace integration harness
-//! (`tests/reader_project_navigation.rs`, #3983, epic #3241). Compiled only
+//! (`tests/reader.rs` (`reader_project_navigation`), #3983, epic #3241). Compiled only
 //! into the `reader-test-support` library; `Reader` stays private to the app
 //! and is reached through the accessors below. The icon save and local
 //! Reader without T3 tests use them too (#4008).

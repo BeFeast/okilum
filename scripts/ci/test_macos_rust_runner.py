@@ -71,7 +71,7 @@ chmod +x "$2"
             for line in test_lines:
                 self.assertIn('--config profile.release.debug-assertions=true', line)
             self.assertNotIn('debug-assertions', production_build)
-            prepared_lines = [line for line in test_lines if '--test=prepared_links' in line]
+            prepared_lines = [line for line in test_lines if '--test=reader' in line]
             self.assertTrue(prepared_lines)
             for line in prepared_lines:
                 self.assertIn('--features okilum-shell/reader-test-support', line)

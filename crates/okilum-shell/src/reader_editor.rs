@@ -568,7 +568,7 @@ impl Editing {
         self.markdown
     }
 
-    /// Live Preview is on (`tests/reader_editor_context_menu.rs`, #4001).
+    /// Live Preview is on (`tests/reader.rs` (`reader_editor::context_menu`), #4001).
     #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn live_preview_enabled(&self) -> bool {
         self.live_preview.enabled
@@ -581,7 +581,7 @@ impl Editing {
                 && self.live_host.focus_handle(cx).is_focused(window))
     }
 
-    /// Live Preview accepted a worker publication (`tests/reader_editor_gutter.rs`, #4004).
+    /// Live Preview accepted a worker publication (`tests/reader.rs` (`reader_editor::live_preview`), #4004).
     #[cfg(all(feature = "reader-test-support", not(test)))]
     pub(crate) fn live_preview_accepted(&self) -> bool {
         self.live_preview.accepted.is_some()

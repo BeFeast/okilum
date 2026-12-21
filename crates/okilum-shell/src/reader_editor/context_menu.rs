@@ -21,7 +21,7 @@ pub(super) fn editor_menu(
     }
 }
 
-/// Entry points for `tests/reader_editor_context_menu.rs` (#4001, epic #3241).
+/// Entry points for `tests/reader.rs` (`reader_editor::context_menu`) (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture {
     /// The right-click Format submenu offered for this kind of editor.

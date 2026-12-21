@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_read_menu.rs` (#3985, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_read_menu`) (#3985, epic #3241).
 //! Compiled only into the `reader-test-support` library; `Reader` stays private
 //! to the app and is reached through a narrow handle.
 use crate::{bind_keys as shell_bind_keys, Opts, Reader};

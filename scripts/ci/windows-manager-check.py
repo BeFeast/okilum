@@ -13,7 +13,7 @@ def run(package, selected, *args):
     command = ["cargo", "test", "--locked", "-p", package]
     if package == "okilum-shell":
         if selected == REGRESSION:
-            command += ["--features", "reader-test-support", "--test", "project"]
+            command += ["--features", "reader-test-support", "--test", "reader"]
         else:
             command += ["--lib"]
     return subprocess.run([*command, selected, "--", *args], cwd=ROOT,

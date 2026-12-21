@@ -1,5 +1,5 @@
 //! Fixture entry points for the HAR viewer integration harness
-//! (`tests/reader_har.rs`, #3977, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_har`), #3977, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the accessors below.
 use super::*;

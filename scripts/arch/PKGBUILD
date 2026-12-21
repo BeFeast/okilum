@@ -25,7 +25,7 @@ build() {
     if [[ ${OKILUM_SETTINGS_UI_HARNESS:-0} == 1 ]]; then
         cargo test --release --locked -p okilum-shell \
             --features settings-ui-harness,reader-test-support \
-            --test reader_settings reader_settings::tests
+            --test reader reader_settings::tests
     fi
 }
 

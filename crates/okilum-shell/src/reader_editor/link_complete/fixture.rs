@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_editor_link_complete.rs` (#4079,
+//! Fixture entry points for `tests/reader.rs` (`reader_editor::link_complete`) (#4079,
 //! epic #3241). Compiled only into the `reader-test-support` library; `Reader`
 //! and the completion state stay private to the app and are reached through
 //! `LinkCompleteReader`.

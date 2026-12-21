@@ -1,4 +1,4 @@
-//! Reader access for `tests/reader_toast.rs` (#4104).
+//! Reader access for `tests/reader.rs` (`reader_toast`) (#4104).
 use super::Notice;
 use crate::reader_open::fixture::{ReaderMut, ReaderView};
 use gpui::{App, Window};

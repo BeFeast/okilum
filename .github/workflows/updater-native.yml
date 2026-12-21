@@ -142,9 +142,9 @@ jobs:
             grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
             cargo test --locked -p okilum-shell --lib "$filter" -- --nocapture --test-threads=1
           done
-          cargo test --locked -p okilum-shell --features reader-test-support --test reader_deleted_note reader_deleted_note::close_tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
+          cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --list | tee "$RUNNER_TEMP/updater-tests.txt"
           grep -q ': test$' "$RUNNER_TEMP/updater-tests.txt"
-          cargo test --locked -p okilum-shell --features reader-test-support --test reader_deleted_note reader_deleted_note::close_tests:: -- --nocapture --test-threads=1
+          cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_deleted_note::close_tests:: -- --nocapture --test-threads=1
           if [[ "$RUNNER_OS" = Windows ]]; then
             python3 scripts/ci/deleted-note-close-check.py
           fi

@@ -75,11 +75,11 @@ jobs:
           cargo test --locked -p $pkg --lib $test -- --nocapture --test-threads=1 --exact; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
         # The shell tests of #1120, #1188 (#3972) and #1234 (#4006) run from
-        # reader-test-support integration targets; list first, as above.
+        # the reader-test-support Reader harness (#4016); list first, as above.
         foreach ($entry in @(
-          @('document_link_landing', 'document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes'),
-          @('document_link_landing', 'document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start'),
-          @('prepared_links', 'prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection')
+          @('reader', 'document_link_landing_tests::one_non_utf8_note_does_not_block_links_between_readable_notes'),
+          @('reader', 'document_link_landing_tests::hover_and_navigation_agree_in_a_vault_with_a_non_utf8_note_also_on_a_warm_start'),
+          @('reader', 'prepared_links::tests::the_first_click_on_a_link_opens_it_after_a_word_selection')
         )) {
           $target = $entry[0]
           $test = $entry[1]
@@ -103,13 +103,13 @@ jobs:
           cargo test --locked -p $filter[0] $filter[1] $filter[2] -- --nocapture --test-threads=1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         }
         $watchFilter = 'reader_files::single_folder_watch::tests::'
-        $watchArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader_single_folder_watch', $watchFilter)
+        $watchArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader', $watchFilter)
         $found = & cargo @watchArgs -- --list 2>$null
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         if (-not ($found -match ': test$')) { throw "no test matches $watchFilter" }
         & cargo @watchArgs -- --nocapture --test-threads=1; if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $settingsFilter = 'reader_settings::tests::settings_files_shows_the_syncthing'
-        $settingsArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader_settings', $settingsFilter)
+        $settingsArgs = @('test', '--locked', '-p', 'okilum-shell', '--features', 'reader-test-support', '--test', 'reader', $settingsFilter)
         $found = & cargo @settingsArgs -- --list 2>$null
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         if (-not ($found -match ': test$')) { throw "no test matches $settingsFilter" }

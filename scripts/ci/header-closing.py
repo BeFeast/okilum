@@ -11,9 +11,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'target/header-closing-controls'
 OUT.mkdir(parents=True, exist_ok=True)
-# labels2813_ runs from the reader-test-support integration target
-# tests/reader_viewer_chrome.rs (#3976); altgr2813_ from the shell's lib.
-BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--test', 'reader_viewer_chrome',
+# labels2813_ runs from the reader-test-support integration harness
+# tests/reader.rs (#3976, #4016); altgr2813_ from the shell's lib.
+BASE = ['cargo', 'test', '--locked', '-p', 'okilum-shell', '--lib', '--test', 'reader',
         '--features', 'data-view-native-harness,reader-test-support']
 if '--release' in sys.argv:
     BASE.append('--release')
@@ -64,7 +64,7 @@ INJECT = ''.join('\n    #[cfg(test)]\n    if crate::close2813_control("%s") {\n'
                  % (control, chord.replace('\\', '\\\\')) for control, chord in INJECTED)
 TESTS = ['labels2813_', 'altgr2813_']
 # The test binary (cargo target name) of each prefix.
-TARGET = {'labels2813_': 'reader_viewer_chrome', 'altgr2813_': 'okilum_shell'}
+TARGET = {'labels2813_': 'reader', 'altgr2813_': 'okilum_shell'}
 CONTROL_FN = '''mod diagnostic_io;
 
 #[cfg(test)]

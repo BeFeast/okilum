@@ -1,5 +1,5 @@
 //! Fixture entry points for the startup and start-screen integration harness
-//! (`tests/reader_startup.rs`, #4047, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_startup`), #4047, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Startup` and `Entry` stay private to the app
 //! and are reached through the narrow helpers below.
 use super::*;

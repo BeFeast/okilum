@@ -13,6 +13,6 @@ pub(crate) fn resolve_explicit_path(
     })
 }
 
-/// Entry points for `tests/reader_open.rs` (#4001, epic #3241).
+/// Entry points for `tests/reader.rs` (`reader_open`) (#4001, epic #3241).
 #[cfg(all(feature = "reader-test-support", not(test)))]
 pub mod fixture;

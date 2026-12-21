@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_capture.rs` (#3988, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_capture`) (#3988, epic #3241).
 //! Compiled only into the `reader-test-support` library. The production menu
 //! item is mounted unmodified in a small host; `Reader` stays private and is
 //! reached through `CaptureReader`. The preparation hold below is the only

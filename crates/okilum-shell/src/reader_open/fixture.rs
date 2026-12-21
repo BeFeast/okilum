@@ -1,5 +1,5 @@
 //! Fixture entry points for the open/launch integration harness
-//! (`tests/reader_open.rs`, epic #3241). Compiled only into the
+//! (`tests/reader.rs` (`reader_open`), epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader`, `Opts` and the open globals stay
 //! private to the app and are reached through the narrow handles below.
 //!

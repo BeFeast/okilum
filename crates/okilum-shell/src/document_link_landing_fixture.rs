@@ -1,7 +1,7 @@
 //! Fixture entry points for the document link landing integration harness
-//! (`tests/document_link_landing.rs`, #3972), also used by
-//! `tests/reader_navigation.rs`, `tests/reader_scroll_geometry.rs`,
-//! `tests/brand_reader_style.rs` and `tests/reader_editor_context_menu.rs`
+//! (`tests/reader.rs` (`document_link_landing_tests`), #3972), also used by
+//! `tests/reader.rs` (`reader_navigation`), `tests/reader.rs` (`reader_scroll_geometry_tests`),
+//! `tests/reader.rs` (`brand_reader_style_tests`) and `tests/reader.rs` (`reader_editor::context_menu`)
 //! (#4001, epic #3241). Compiled only into the `reader-test-support` library;
 //! `Reader` stays private to the app and is reached through borrowed views
 //! that expose what those tests assert.

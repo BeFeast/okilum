@@ -1,5 +1,5 @@
 {
-  "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR.",
+  "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
       "max_lines": 108541,

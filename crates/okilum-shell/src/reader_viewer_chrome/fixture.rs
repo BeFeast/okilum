@@ -1,6 +1,6 @@
 //! Fixture entry points for the file viewer integration harnesses
-//! (`tests/reader_viewer_chrome.rs`, `tests/reader_file_outline.rs` and
-//! `tests/reader_code_file.rs`, #3976, #3987, epic #3241). Compiled only into
+//! (`tests/reader.rs` (`reader_viewer_chrome`), `tests/reader.rs` (`reader_file_outline`) and
+//! `tests/reader.rs` (`reader_code_file`), #3976, #3987, epic #3241). Compiled only into
 //! the `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through borrowed views that expose what those tests assert.
 use super::*;
@@ -59,12 +59,12 @@ pub fn open_with_record() -> Option<(WeakEntity<PopupMenu>, Vec<SharedString>)> 
     OPEN_WITH_ITEMS.with(|record| record.borrow().clone())
 }
 
-/// The Reader text zoom (`tests/reader_viewer.rs`, #3988).
+/// The Reader text zoom (`tests/reader.rs` (`reader_viewer_tests`), #3988).
 pub fn text_zoom(cx: &App) -> f32 {
     crate::reader_ui_state::text_zoom(cx)
 }
 
-/// Sets the Reader text zoom (`tests/reader_viewer.rs`, #3988).
+/// Sets the Reader text zoom (`tests/reader.rs` (`reader_viewer_tests`), #3988).
 pub fn set_text_zoom(zoom: f32, cx: &mut App) {
     crate::reader_ui_state::set_text_zoom(zoom, cx);
 }

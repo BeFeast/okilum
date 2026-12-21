@@ -1,4 +1,4 @@
-//! Fixture entry points for `tests/reader_document_menu.rs` (#4000, epic #3241).
+//! Fixture entry points for `tests/reader.rs` (`reader_document_menu`) (#4000, epic #3241).
 use crate::reader_open::fixture::{ReaderMut, ReaderView};
 use crate::{
     bind_keys, reader_features, reader_history, reader_layout, reader_ui_state, Opts, Reader,

@@ -1,6 +1,6 @@
 //! Fixture entry points for the agent language and agent imports integration
-//! harnesses (`tests/reader_agent_language.rs` #3987,
-//! `tests/reader_agent_imports.rs` #3999, epic #3241). Compiled only into the
+//! harnesses (`tests/reader.rs` (`reader_agent_language_tests`) #3987,
+//! `tests/reader.rs` (`reader_agent_imports_tests`) #3999, epic #3241). Compiled only into the
 //! `reader-test-support` library; `Reader` stays private to the app and is
 //! reached through the narrow handle below.
 use super::*;
