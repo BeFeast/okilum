@@ -492,6 +492,7 @@ struct Opts {
     /// Session restore: the frame slot this window had in recorded order, so
     /// windows reopened out of that order keep their own saved frames.
     frame_slot: Option<usize>,
+    first_preload: reader_loading::preload::FirstPreload,
     diagnostics: Option<reader_diagnostics::Trace>,
     /// Explicit manual refresh verifies canonical bytes even with unchanged revisions.
     force_source_read: bool,
@@ -624,6 +625,8 @@ struct Reader {
     loading: Option<reader_loading::Loading>,
     /// See [`Reader::stage_first_before_draw`].
     first_receiver: Option<reader_loading::FirstReceiver>,
+    /// Held until the first draw ends; see `release_first_publication`.
+    first_publication: Option<async_channel::Sender<()>>,
     /// Set while a new window waits for its first note before its first draw.
     first_draw_deadline: Option<std::time::Instant>,
     queued_edit_note: Option<String>,
@@ -737,6 +740,8 @@ struct Reader {
     /// vault Arc or the current document changes.
     tree: reader_tree::Tree,
     tree_source: Option<Arc<Vault>>,
+    /// The published vault's tree, sorted by its worker (#4107).
+    tree_listing: Option<(std::sync::Weak<Vault>, Box<reader_tree::Listing>)>,
     tree_rules_source: Option<(std::sync::Weak<Vault>, u64)>,
     tree_rules_running: bool,
     tree_revealed: String,
@@ -1263,6 +1268,7 @@ pub fn run() {
             .spawn(move || reader_startup::preload(preload_opts))
             .ok()
     } else {
+        reader_startup::preload_requested_vault(&opts);
         None
     };
 

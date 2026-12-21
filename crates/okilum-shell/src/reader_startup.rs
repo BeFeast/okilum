@@ -133,7 +133,49 @@ pub(crate) fn reopen(cx: &mut App) {
 pub(crate) fn preload(opts: Opts) -> Preloaded {
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
-    load_startup_data(directory, diagnostics)
+    let data = load_startup_data(directory, diagnostics);
+    // The window recorded last was in front and opens first (`restore_order`).
+    if let Some(((root, note), single_file)) = data.restorable.last().cloned() {
+        opts.first_preload.start(Opts {
+            vault: Some(root),
+            note,
+            single_file,
+            restore_workspace: true,
+            session_directory: data.directory.clone(),
+            ..opts.clone()
+        });
+    }
+    data
+}
+
+/// The same for a vault named on the command line (`--vault`).
+pub(crate) fn preload_requested_vault(opts: &Opts) {
+    if opts.vault.is_none()
+        || opts.open_path.is_some()
+        || opts.new_draft
+        || opts.read_only
+        || opts.link.is_some()
+        || !opts.restart_windows.is_empty()
+        || opts.brain_endpoint.is_some()
+        || opts.managed_workspace
+    {
+        return;
+    }
+    let opts = opts.clone();
+    let _ = std::thread::Builder::new()
+        .name("startup-vault".into())
+        .spawn(move || {
+            let directory = opts
+                .session_directory
+                .clone()
+                .or_else(|| reader_history::state_directory().ok());
+            if let Ok(resolved) = reader_open::resolve_sync(opts, directory.clone()) {
+                resolved.first_preload.clone().start(Opts {
+                    session_directory: directory,
+                    ..resolved
+                });
+            }
+        });
 }
 
 pub(crate) fn launch(opts: Opts, cx: &mut App) {
@@ -537,7 +579,7 @@ fn restore_session_windows(
 const RESTORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The Reader shown in this window.
-fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
+pub(crate) fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
     let root = handle.downcast::<Root>()?;
     root.read(cx)
         .ok()?

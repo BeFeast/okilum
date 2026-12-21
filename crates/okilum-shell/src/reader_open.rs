@@ -1755,6 +1755,9 @@ pub(crate) fn open_reader_window(
         let window = opened?;
         let handle: AnyWindowHandle = window.into();
         cx.update(|cx| {
+            if let Some(reader) = super::reader_startup::reader_in(handle, cx) {
+                reader.update(cx, |reader, _| reader.release_first_publication());
+            }
             super::reader_startup::retire(cx);
             match behind {
                 Some(front) => super::window_state::reveal_behind(handle, front, cx),
