@@ -1,6 +1,6 @@
 use super::*;
 use gpui_component::input::{Textarea, TextareaState};
-use okilum_core::control_plane::{view, Fold, FoldedItem, Item, Kind, Problem, Reply, Status};
+use okilum_core::control_plane::{view, Fold, FoldedItem, Item, Kind, Reply, Status};
 use okilum_t3::{
     actions::{topic_operation_id, DispatchMode, Intent, Journal, Record, State, TopicAnswer},
     stream::{NativeClient, StreamError},
@@ -586,6 +586,7 @@ pub(in crate::reader_project_navigation::t3_picker::dashboard) fn can_answer(
     item.status == Status::Open
         && !view::is_superseded(folded)
         && matches!(item.kind, Kind::Question | Kind::Decision)
+        && item.options_problem.is_none()
         && target(item).is_some()
 }
 
@@ -714,11 +715,25 @@ enum Outcome {
     Sent(Box<anyhow::Result<Record>>),
 }
 
-/// The logs cannot establish an item's current revision while any of them
-/// is unreadable or has an unreadable line: that line may be the newer
-/// revision (another device's answer, a revision, or a withdrawal).
-fn incomplete(problems: &[Problem]) -> Option<String> {
-    let problem = problems.first()?;
+/// The logs cannot establish an item's current revision while a line that
+/// may belong to it is unreadable: that line may be the newer revision
+/// (another device's answer, a revision, or a withdrawal). Only such lines
+/// hold the answer (#4146): a bad line of another item, or one without a
+/// readable id in another log folder, does not
+/// ([`okilum_core::control_plane::Problem::affects`]). When the item is not
+/// in the fold at all, any line without a readable id, or one of this item,
+/// may be it.
+fn incomplete(record: &Record, fold: &Fold) -> Option<String> {
+    let problem = match (record.topic_answer.as_ref(), latest(record, fold)) {
+        (_, Some(folded)) => fold.problems_for(folded).next(),
+        (Some(retained), None) => fold.problems.iter().find(|problem| {
+            problem
+                .item_id
+                .as_deref()
+                .is_none_or(|id| id == retained.item_id)
+        }),
+        (None, None) => fold.problems.first(),
+    }?;
     Some(format!(
         "Held: the item logs cannot be read completely ({}{}: {}); the answer is sent once they can.",
         problem.path,
@@ -789,8 +804,15 @@ fn deliver(
 /// latest revision of the item is still the one it was retained for, or, for
 /// an explicit resend of an unconfirmed answer, still the revision shown.
 fn check(record: &Record, fold: &Fold, confirmed: Option<u64>) -> Result<(), Outcome> {
-    if let Some(reason) = incomplete(&fold.problems) {
+    if let Some(reason) = incomplete(record, fold) {
         return Err(Outcome::Held(reason));
+    }
+    if let Some(reason) =
+        latest(record, fold).and_then(|folded| folded.item.options_problem.as_ref())
+    {
+        return Err(Outcome::Held(format!(
+            "Held: the item's options cannot be read safely ({reason}); answer it in T3."
+        )));
     }
     if dispatchable(record, fold).is_some() {
         return Ok(());
@@ -839,7 +861,7 @@ fn latest<'a>(record: &Record, fold: &'a Fold) -> Option<&'a FoldedItem> {
 /// The record's delivery state against `fold`, if it may be dispatched. An
 /// item missing from the fold (log unreadable, moved) holds its answer back.
 fn dispatchable(record: &Record, fold: &Fold) -> Option<Delivery> {
-    if !fold.problems.is_empty() {
+    if incomplete(record, fold).is_some() {
         return None;
     }
     let folded = latest(record, fold)?;
@@ -973,8 +995,8 @@ fn answer_intent(item: &Item, text: &str, operation_id: &str) -> Intent {
 #[cfg(test)]
 mod tests {
     use super::{
-        answer_intent, dispatchable, reconcile, topic_operation_id, Delivery, Environment, Item,
-        Journal, Path, Record, Status, TopicAnswer,
+        answer_intent, can_answer, dispatchable, reconcile, topic_operation_id, Delivery,
+        Environment, Item, Journal, Path, Record, Status, TopicAnswer,
     };
     use okilum_core::control_plane::{Answer, Via};
 
@@ -1476,6 +1498,7 @@ mod tests {
                 path: "state/dev/demo/ops/items/2027-01.jsonl".into(),
                 line: None,
                 message: "Permission denied".into(),
+                item_id: None,
             });
         let results = deliver(
             vec![queued.clone()],
@@ -1497,6 +1520,75 @@ mod tests {
         );
         assert!(matches!(results[0].1, Outcome::Sent(ref sent) if sent.is_ok()));
         assert_eq!(*sent.borrow(), 1);
+    }
+
+    /// #4146: a bad line of another item, or a line without a readable id in
+    /// another project's log folder, no longer holds every answer in the
+    /// vault; a keyless line of another item reads and holds nothing.
+    #[test]
+    fn answers4146_are_held_only_by_lines_that_may_be_their_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = Environment::new("fixture", "http://localhost:9999").unwrap();
+        let journal = Journal::topic_answers(dir.path(), &environment, Path::new("vault"));
+        let open = item(json!({"kind": "t3_thread", "env": "fixture", "thread_id": "manager"}));
+        let queued = queue(&journal, &open, "Release on Monday");
+        let sent = RefCell::new(0);
+        let send = |record: &Record| {
+            *sent.borrow_mut() += 1;
+            Ok(record.clone())
+        };
+        let own = ("state/dev/demo/ops/items/2026-12.jsonl", line(&open));
+        let keyless = r#"{"schema":"control-plane-items/v1","id":"01MA90ZG4SW4PWWDPY9AKSKY0K","rev":1,"at":"2026-12-20T06:07:15Z","project":"launchbay","topic":{"id":"launchbay/t-manager"},"kind":"question","status":"open","blocking":true,"title":"Pick a date","options":[{"label":"Today","recommended":true},{"label":"Tomorrow"}]}"#;
+        let other_item =
+            r#"{"schema":"control-plane-items/v1","id":"01MA90ZG4SW4PWWDPY9AKSKY0K","rev":2}"#;
+        for (others, problems) in [
+            (keyless.to_string(), 0),
+            (format!("{keyless}\n{other_item}"), 1),
+            (format!("{keyless}\nnot json"), 1),
+        ] {
+            let logs = fold(&[
+                own.clone(),
+                ("state/dev/launchbay/ops/items/2026-12.jsonl", others),
+            ]);
+            assert_eq!(logs.problems.len(), problems, "{:?}", logs.problems);
+            assert!(dispatchable(&queued, &logs).is_some());
+        }
+        let logs = fold(&[
+            own.clone(),
+            (
+                "state/dev/launchbay/ops/items/2026-12.jsonl",
+                format!("{keyless}\nnot json"),
+            ),
+        ]);
+        let results = deliver(
+            vec![queued.clone()],
+            &none(),
+            || logs.clone(),
+            |_| Ok(true),
+            guarded(send),
+        );
+        assert!(matches!(results[0].1, Outcome::Sent(ref sent) if sent.is_ok()));
+        assert_eq!(*sent.borrow(), 1);
+        // Control: the same bad line in this item's own folder still holds it.
+        let logs = fold(&[(own.0, format!("{}\nnot json", own.1))]);
+        assert!(dispatchable(&queued, &logs).is_none());
+    }
+
+    /// #4146: an item whose options cannot be keyed is read-only.
+    #[test]
+    fn answers4146_an_item_with_unkeyable_options_is_not_answerable() {
+        let open = item(json!({"kind": "t3_thread", "env": "fixture", "thread_id": "manager"}));
+        assert!(can_answer(fold_of(&open).items().next().unwrap()));
+        let mut value = serde_json::to_value(&open).unwrap();
+        value["options"] = json!([{"key": "b", "label": "One"}, {"label": "Two"}]);
+        let line = value.to_string();
+        let logs = okilum_core::control_plane::fold_logs([(
+            "state/dev/demo/ops/items/2026-12.jsonl",
+            line.as_bytes(),
+        )]);
+        let item = logs.items().next().unwrap();
+        assert!(item.item.options_problem.is_some());
+        assert!(!can_answer(item));
     }
 
     /// Finding 2: the logs are reloaded before every dispatch in a batch. An

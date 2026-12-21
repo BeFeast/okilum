@@ -594,7 +594,19 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
                 group.waiting_old.push(element);
             }
         }
-        for row in view::overview_done_today(fold, now.date_naive(), &chrono::Local) {
+        for row in view::done_today(fold, now.date_naive(), &chrono::Local) {
+            // #4147: a question the overseer closed without an answer is
+            // flagged here instead of vanishing from the first screen.
+            let (tag, title) = match row.unanswered.last() {
+                Some(item) => (
+                    pill("без ответа", Tone::Warning, cx),
+                    item.item.title.clone(),
+                ),
+                None => (
+                    pill("итог", Tone::Success, cx),
+                    row.latest.item.title.clone(),
+                ),
+            };
             groups
                 .entry(group_key(&row.latest.item.project))
                 .or_default()
@@ -602,9 +614,9 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
                 .push(
                     topic::topic_row::<H>(
                         format!("grove-done-{}", row.topic.id),
-                        pill("итог", Tone::Success, cx),
+                        tag,
                         view::topic_title(row.topic).to_owned(),
-                        row.latest.item.title.clone(),
+                        title,
                         &row.topic.id,
                         cx,
                     )
@@ -845,6 +857,10 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     // Old blockers before old questions; otherwise the first-screen order.
     waiting_old.sort_by_key(|(not_blocking, _)| *not_blocking);
     let waiting_old: Vec<_> = waiting_old.into_iter().map(|(_, rows)| rows).collect();
+    // #4146: unreadable log lines are named above the rows they cannot hide.
+    if let Some(row) = fold.and_then(|fold| topic::unreadable_row::<H>(fold, cx)) {
+        waiting.insert(0, row);
+    }
     let needs_me = activity_card::<H>(
         CARD_NEEDS_ME,
         waiting_counts,
