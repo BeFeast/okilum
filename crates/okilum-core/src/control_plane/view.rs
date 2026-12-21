@@ -286,55 +286,63 @@ pub fn in_progress_topics(fold: &Fold) -> Vec<InProgressTopic<'_>> {
 
 /// A topic row of «Done today»: results written on `today` (local date of
 /// `at` in `offset`), newest topic first. Superseded and withdrawn results
-/// are left out; the correction counts instead.
+/// are left out; the correction counts instead. A `resolved` result is listed:
+/// the overseer writes outcomes already resolved (#4147).
 pub struct DoneTopic<'a> {
     pub topic: &'a TopicFold,
     pub results: usize,
     pub latest: &'a FoldedItem,
+    /// Questions and decisions closed today without an answer
+    /// ([`is_closed_unanswered`]), newest last.
+    pub unanswered: Vec<&'a FoldedItem>,
 }
 
+/// A question or decision written `resolved` with no recorded answer (#4147):
+/// the writer's status and kind disagree, since both kinds wait for Oleg's
+/// answer. The status is kept as written (nothing is reopened), and the item
+/// is listed in «Done today» with a visible marker instead of disappearing.
+pub fn is_closed_unanswered(item: &FoldedItem) -> bool {
+    matches!(item.item.kind, Kind::Question | Kind::Decision)
+        && item.item.status == Status::Resolved
+        && item.item.answer.is_none()
+        && !is_superseded(item)
+}
+
+/// «Done today» for a project Пульт and the Grove overview alike, as the
+/// design note says: superseded and withdrawn results are left out.
 pub fn done_today<'a, Tz: chrono::TimeZone>(
     fold: &'a Fold,
     today: NaiveDate,
     tz: &Tz,
 ) -> Vec<DoneTopic<'a>> {
-    results_today(fold, today, tz, |item| {
-        !is_superseded(item) && item.item.status != Status::Withdrawn
-    })
-}
-
-/// Results visible on the Grove overview. The topic column retains history.
-pub fn overview_done_today<'a, Tz: chrono::TimeZone>(
-    fold: &'a Fold,
-    today: NaiveDate,
-    tz: &Tz,
-) -> Vec<DoneTopic<'a>> {
-    results_today(fold, today, tz, overview_visible)
-}
-
-fn results_today<'a, Tz: chrono::TimeZone>(
-    fold: &'a Fold,
-    today: NaiveDate,
-    tz: &Tz,
-    visible: impl Fn(&FoldedItem) -> bool,
-) -> Vec<DoneTopic<'a>> {
+    let on_today = |item: &FoldedItem| {
+        parse_at(&item.item.at).is_some_and(|at| at.with_timezone(tz).date_naive() == today)
+    };
     let mut rows: Vec<_> = topics(fold)
         .filter_map(|topic| {
-            let results: Vec<_> = topic
+            let listed: Vec<_> = topic
                 .items
                 .iter()
+                .filter(|item| on_today(item))
                 .filter(|item| {
-                    item.item.kind == Kind::Result
-                        && visible(item)
-                        && parse_at(&item.item.at)
-                            .is_some_and(|at| at.with_timezone(tz).date_naive() == today)
+                    (item.item.kind == Kind::Result
+                        && !is_superseded(item)
+                        && item.item.status != Status::Withdrawn)
+                        || is_closed_unanswered(item)
                 })
                 .collect();
-            let latest = *results.last()?;
+            let latest = *listed.last()?;
             Some(DoneTopic {
                 topic,
-                results: results.len(),
+                results: listed
+                    .iter()
+                    .filter(|item| item.item.kind == Kind::Result)
+                    .count(),
                 latest,
+                unanswered: listed
+                    .into_iter()
+                    .filter(|item| is_closed_unanswered(item))
+                    .collect(),
             })
         })
         .collect();
@@ -344,6 +352,23 @@ fn results_today<'a, Tz: chrono::TimeZone>(
             .then_with(|| a.topic.id.cmp(&b.topic.id))
     });
     rows
+}
+
+/// One line for the Пульт when item log lines cannot be read (#4146): how
+/// many, and where the first is. The healthy items are shown as usual; only
+/// the items such a line may belong to hold their answers.
+pub fn unreadable_summary(fold: &Fold) -> Option<String> {
+    let first = fold.problems.first()?;
+    Some(format!(
+        "Журнал Пульта: не прочитано записей — {}. Первая: {}{}: {}",
+        fold.problems.len(),
+        first.path,
+        first
+            .line
+            .map(|line| format!(":{line}"))
+            .unwrap_or_default(),
+        first.message
+    ))
 }
 
 /// Every topic, last activity first (the «Topics» card).
