@@ -846,3 +846,71 @@ fn start_screen_discard_moves_to_trash_and_undo_restores_draft(cx: &mut TestAppC
     );
     assert_eq!(entry.draft_labels(&visual), vec!["Important Draft"]);
 }
+
+/// #4148: `okilum://dashboard` that starts the app (the macOS open-URL event
+/// arrives right after launch begins; Linux passes it as `%u`) must not stop
+/// startup and show «Cannot open document». The last vault comes back and
+/// takes the link: its Dashboard opens in place of the saved note view.
+#[gpui::test]
+fn issue4148_cold_dashboard_link_opens_the_last_vault_not_an_error(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("notes");
+    let state = fixture.path().join("state");
+    std::fs::create_dir_all(root.join(".okilum")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+    std::fs::write(
+        okilum_core::vault_descriptor::path(&root),
+        r#"{"version":1,"start":{"dashboard":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("open-windows.json"),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "roots": [&root],
+            "notes": ["note.md"], "single_file": [false]}))
+        .unwrap(),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_open(cx);
+        harness::install_open_windows(state.clone(), cx);
+        harness::install_ui_state(&state, cx);
+        harness::launch_with_state(state.clone(), Some(state.join("cache")), cx);
+        okilum_shell::reader_open_fixture::open_deep_link("okilum://dashboard", cx);
+    });
+    for _ in 0..60 {
+        cx.run_until_parked();
+        if cx.update(|cx| {
+            harness::reader_snapshots(cx)
+                .iter()
+                .any(|reader| reader.document_ready && reader.vault_dashboard)
+        }) {
+            break;
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+    }
+    cx.update(|cx| {
+        let titles = harness::window_titles(cx);
+        assert!(
+            !titles.iter().any(|title| title.contains("Cannot open")),
+            "no error window: {titles:?}"
+        );
+        let readers = harness::reader_snapshots(cx);
+        assert_eq!(readers.len(), 1, "startup restored the last vault");
+        let reader = &readers[0];
+        assert!(reader.document_ready);
+        assert_eq!(reader.vault_root, root);
+        assert!(!reader.single_file);
+        assert!(
+            reader.vault_dashboard,
+            "the vault window opened its Dashboard"
+        );
+        assert!(
+            !harness::dashboard_link_pending(cx),
+            "the link was used once"
+        );
+    });
+}

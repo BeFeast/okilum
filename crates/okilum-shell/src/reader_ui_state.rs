@@ -118,6 +118,14 @@ impl Reader {
         };
         if !self.single_file {
             t3_picker::load_vault_dashboard_name(self, cx);
+            // An `okilum://dashboard` link that started the app (#4148): once
+            // this restore has queued the saved workspace, the link replaces
+            // it, exactly as it does in a window that was already open.
+            if crate::reader_open::take_pending_dashboard_link(cx) {
+                cx.defer_in(window, |reader, window, cx| {
+                    reader.open_vault_dashboard(window, cx)
+                });
+            }
         }
         let can_restore_workspace =
             !interacted && !self.single_file && self.pane.queued_open_note.is_none();
