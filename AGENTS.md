@@ -187,9 +187,10 @@ LanguageTool and OCR clicks (#3927):
   checks the recorded forms (`acceptance/spelling-languagetool-client.yaml`).
 - `state_text_absent: {<state file>: [strings]}` fails if a state file contains a string
   (a secret that must stay in the credential store or memory).
-- `click_word` also takes a mapping `{word, below, region, offset}`: the first OCR match
+- `click_word` also takes a mapping `{word, below, region, offset, count}`: the first OCR match
   after trimming border noise (`\_Check`), under the word `below` when given, for
   repeated labels. The string form keeps needing one exact, unique match.
+  `count: 2|3` sends a double/triple click on that pixel (`acceptance/edit-double-click-word.yaml`).
 
 Word geometry:
 

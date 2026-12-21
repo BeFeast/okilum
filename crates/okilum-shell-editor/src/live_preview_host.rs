@@ -753,6 +753,16 @@ impl LivePreviewHost {
         self.source_hit(at)
     }
 
+    /// The word (double click) or source line (triple click) around `at`.
+    fn multi_click_range(&self, at: usize, count: usize, cx: &App) -> Option<Range<usize>> {
+        let text = self.input.read(cx).text();
+        if count >= 3 {
+            let row = text.offset_to_point(at.min(text.len())).row;
+            return Some(text.line_start_offset(row)..text.line_end_offset(row));
+        }
+        text.word_range(at).filter(|range| !range.is_empty())
+    }
+
     fn source_at(&self, at: Point<Pixels>) -> Option<usize> {
         match self.source_hit(at)? {
             SourceHit::Text(offset) | SourceHit::Block(offset) => Some(offset),
@@ -2073,6 +2083,26 @@ impl Element for HostCanvas {
                 });
                 if this.pointer_hold.is_none() {
                     this.pointer_hold = Some(this.current_active(cx));
+                }
+                // Double click selects the word, triple click the source line,
+                // as the Source editor did before LivePreviewHost (#4162).
+                // Block presses (table cells, collapsed blocks) keep their
+                // exact-offset contract.
+                if event.click_count >= 2 && !event.modifiers.shift && block_press_offset.is_none()
+                {
+                    if let Some(SourceHit::Text(at)) = this.source_hit(event.position) {
+                        let stamp = this.input.read(cx).source_stamp();
+                        cx.emit(SourceClick {
+                            stamp,
+                            offset: SourceByte(at),
+                            event: event.clone(),
+                        });
+                        if let Some(range) = this.multi_click_range(at, event.click_count, cx) {
+                            this.dragging = false;
+                            this.set_selection_endpoints(range.start, range.end, cx);
+                            return;
+                        }
+                    }
                 }
                 this.dragging = true;
                 if let Some(at) = block_press_offset.or_else(|| this.source_at(event.position)) {

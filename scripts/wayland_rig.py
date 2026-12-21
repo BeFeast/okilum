@@ -230,13 +230,16 @@ class Rig:
         wayland_request(self.pointer, 4, 1, struct.pack('=IIIII', now, x, y, *self.output_size))
         wayland_request(self.pointer, 4, 4)  # frame
 
-    def click(self, x, y, hold=None):
-        """A left click at output pixel (x, y), optionally with a modifier held."""
+    def click(self, x, y, hold=None, count=1):
+        """A left click at output pixel (x, y), optionally with a modifier held.
+        `count` > 1 sends that many presses back to back without moving, so the
+        app sees one double/triple click (#4162)."""
         self.move_pointer(x, y)
         time.sleep(.3)
         holder = subprocess.Popen(['wtype', '-M', hold, '-s', '2500', '-m', hold], env=self.env) if hold else None
         time.sleep(.6 if hold else 0)
-        subprocess.run(['wlrctl', 'pointer', 'click', 'left'], env=self.env, check=True)
+        for _ in range(count):
+            subprocess.run(['wlrctl', 'pointer', 'click', 'left'], env=self.env, check=True)
         if holder:
             holder.wait(timeout=10)
         time.sleep(.6)

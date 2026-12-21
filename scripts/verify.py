@@ -1260,9 +1260,11 @@ def click_word(rig, spec, shot, default_region, right=False):
     the first OCR word box (plus `offset`) that matches after trimming border noise.
     `below` picks the first match under that word, for repeated labels. The string form
     (one exact, unique match) is unchanged. `hold` keeps a modifier (`ctrl`) pressed
-    during a left click, as for Ctrl+click on a link in the source editor (#3950)."""
-    require(set(spec) <= {'word', 'below', 'region', 'offset', 'hold'}, f'Unknown click_word keys: {spec}')
-    require(not (right and 'hold' in spec), 'hold is only for left clicks')
+    during a left click, as for Ctrl+click on a link in the source editor (#3950).
+    `count: 2|3` makes it a double/triple left click on the same pixel (#4162)."""
+    require(set(spec) <= {'word', 'below', 'region', 'offset', 'hold', 'count'}, f'Unknown click_word keys: {spec}')
+    require(not (right and ('hold' in spec or 'count' in spec)), 'hold and count are only for left clicks')
+    require(spec.get('count', 1) in (1, 2, 3), f'click_word count must be 1, 2 or 3: {spec}')
     subprocess.run(['grim', str(shot)], env=rig.env, check=True)
     found = words(shot, spec.get('region', default_region or [0, 0, 1366, 768]))
     def clean(text):
@@ -1280,7 +1282,7 @@ def click_word(rig, spec, shot, default_region, right=False):
     if right:
         rig.right_click(*point)
     else:
-        rig.click(*point, hold=spec.get('hold'))
+        rig.click(*point, hold=spec.get('hold'), count=spec.get('count', 1))
     return point
 
 
