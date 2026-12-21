@@ -3,10 +3,11 @@
 mod outbox;
 mod transport;
 
-pub use outbox::{discover, DeliveryState, Discovered, Draft, Outbox, RetryAfter};
-pub use transport::{
-    AttemptFailure, Kind, Receipt, Report, ReportId, Target, Video, MAX_IMAGE, MAX_LOG, MAX_VIDEO,
+pub use oklabs_feedback_wire::{
+    DeliveryState, Kind, Receipt, ReportId, RetryAfter, Target, MAX_IMAGE, MAX_LOG, MAX_VIDEO,
 };
+pub use outbox::{discover, Discovered, Draft, Outbox};
+pub use transport::{AttemptFailure, Report, Video};
 
 #[cfg(test)]
 mod tests;

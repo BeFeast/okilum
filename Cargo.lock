@@ -6832,6 +6832,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures-util",
+ "oklabs-feedback-wire",
  "reqwest",
  "serde",
  "serde_json",
@@ -6839,6 +6840,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "oklabs-feedback-wire"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 

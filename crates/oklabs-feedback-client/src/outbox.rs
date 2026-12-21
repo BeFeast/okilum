@@ -1,13 +1,12 @@
 //! Immutable draft revisions. Recovery never sends a report.
 mod retention;
-use crate::MAX_IMAGE;
+use crate::{DeliveryState, MAX_IMAGE};
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -272,58 +271,4 @@ pub fn discover<T: DeserializeOwned>(
     }
     result.sort_by(|a, b| a.0.directory.cmp(&b.0.directory));
     Ok((result, errors))
-}
-
-/// Persist an absolute time for HTTP-date and delta-seconds alike, so a
-/// restart does not reset a rate limit's delay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetryAfter(pub chrono::DateTime<chrono::Utc>);
-impl RetryAfter {
-    // A proxy may return a bogus date or an arbitrarily long decimal.
-    // Never block a manual retry for more than one hour.
-    const MAX_DELAY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
-    pub fn parse(value: &str) -> Option<Self> {
-        let value = value.trim();
-        let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
-        let time = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-            let seconds = value.parse::<i64>().unwrap_or(i64::MAX);
-            now + chrono::TimeDelta::seconds(seconds.min(Self::MAX_DELAY.num_seconds()))
-        } else {
-            chrono::DateTime::parse_from_rfc2822(value).ok()?.to_utc()
-        };
-        Some(Self(time.min(now + Self::MAX_DELAY)))
-    }
-}
-impl std::fmt::Display for RetryAfter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.format("%Y-%m-%d %H:%M:%S UTC"))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeliveryState {
-    #[default]
-    Draft,
-    Uncertain,
-    RateLimited(Option<RetryAfter>),
-}
-impl DeliveryState {
-    /// Check an explicit retry before preparing attachments. A missing or
-    /// expired deadline permits user action, never automatic resubmission.
-    pub fn check_retry(self) -> Result<()> {
-        if let Self::RateLimited(Some(deadline)) = self {
-            // Ignore impossible legacy deadlines. Re-clamping relative to
-            // each check would keep moving the deadline on every restart.
-            let now = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
-            ensure!(
-                deadline.0 <= now || deadline.0 > now + RetryAfter::MAX_DELAY,
-                "Feedback is rate limited. Retry after {deadline}."
-            );
-        }
-        Ok(())
-    }
-
-    fn is_draft(&self) -> bool {
-        *self == Self::Draft
-    }
 }

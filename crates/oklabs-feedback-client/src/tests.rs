@@ -667,3 +667,13 @@ fn checkpoint_and_restart_reuse_only_the_private_draft_id() {
     .multipart()
     .is_err());
 }
+
+#[test]
+fn receipt_rejects_numbers_outside_the_tracker_range() {
+    let number = i64::MAX as u64 + 1;
+    let body = serde_json::json!({
+        "issue_number":number,
+        "issue_url":format!("https://git.oklabs.uk/BeFeast/ok-player/issues/{number}"),
+    });
+    assert!(Receipt::parse(&serde_json::to_vec(&body).unwrap(), TARGET).is_err());
+}

@@ -56,6 +56,23 @@ def fast_reporting_controls():
     assert restored.returncode == 0 and "3 passed; 0 failed" in restored.stdout
 
 
+def missing_field_control():
+    path = Path("crates/oklabs-feedback-client/wire/src/lib.rs")
+    original = path.read_bytes()
+    field = b'fields.push(Field::Text("install_id", id.to_string()));'
+    assert original.count(field) == 1
+    try:
+        path.write_bytes(original.replace(field, b"let _ = id;"))
+        negative = run("missing-field-negative", REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1",
+                       base=MODEL)
+        assert negative.returncode != 0 and "running 1 test" in negative.stdout and "0 passed; 1 failed" in negative.stdout
+        assert "install_id" in negative.stdout, "missing-field assertion did not fire"
+    finally:
+        path.write_bytes(original)
+    restored = run("restored", REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1", base=MODEL)
+    assert restored.returncode == 0 and "1 passed; 0 failed" in restored.stdout
+
+
 def main():
     QA.mkdir(parents=True, exist_ok=True)
     model = run("model-inventory", "model::", "--", "--list", base=MODEL)
@@ -73,20 +90,7 @@ def main():
     assert f"{expected} passed; 0 failed" in recovery.stdout
     complete = run("model-complete", "--", "--nocapture", "--test-threads=1", base=MODEL)
     assert complete.returncode == 0 and "0 failed" in complete.stdout
-    path = Path("crates/oklabs-feedback-client/src/transport.rs")
-    original = path.read_bytes()
-    field = b'form = form.text("install_id", id.to_string());'
-    assert original.count(field) == 1
-    try:
-        path.write_bytes(original.replace(field, b"let _ = id;"))
-        negative = run("missing-field-negative", REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1",
-                       base=MODEL)
-        assert negative.returncode != 0 and "running 1 test" in negative.stdout and "0 passed; 1 failed" in negative.stdout
-        assert "install_id" in negative.stdout, "missing-field assertion did not fire"
-    finally:
-        path.write_bytes(original)
-    restored = run("restored", REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1", base=MODEL)
-    assert restored.returncode == 0 and "1 passed; 0 failed" in restored.stdout
+    missing_field_control()
     fast_reporting_controls()
 
 

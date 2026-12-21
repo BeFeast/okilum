@@ -76,3 +76,17 @@ If rotation, truncation or a tighter attachment limit prevents recovery, the
 sender stops before uploading. Check the tracker before changing attachments
 or starting another report. A changed payload can conflict with a receipt that
 was already issued for this draft. Recovery never sends anything automatically.
+
+## Shared native contract
+
+The MIT-licensed [oklabs-feedback-wire](../crates/oklabs-feedback-client/wire)
+crate is the source of truth for the v1 native contract. It validates private
+UUIDs, constructs ordered report fields, binds receipts to the configured issue
+tracker and persists retry deadlines as absolute times. Its version identifies
+the Rust contract. No additional version field goes to the intake service.
+
+Okilum uses the crate through the asynchronous feedback client. OK Player pins
+an identical copy for offline builds and uses its own HTTP encoder. Each app
+owns draft storage, video consent and streaming, and the decision to retry.
+Keep old drafts readable. When changing the contract, bump the crate version,
+update the consumer pin and replay a saved request across the upgrade.

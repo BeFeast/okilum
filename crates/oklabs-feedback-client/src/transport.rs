@@ -1,11 +1,11 @@
 use crate::{DeliveryState, RetryAfter};
 use anyhow::{ensure, Context, Result};
 use futures_util::TryStreamExt;
+use oklabs_feedback_wire::{Field, Kind, Receipt, ReportId, Target, MAX_VIDEO};
 use reqwest::{
     multipart::{Form, Part},
     Client, StatusCode,
 };
-use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fs::File,
@@ -15,87 +15,11 @@ use std::{
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
-pub const MAX_IMAGE: usize = 8 * 1024 * 1024;
-pub const MAX_LOG: usize = 256 * 1024;
-pub const MAX_VIDEO: u64 = 90_000_000;
-const MAX_META: usize = 16 * 1024;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Kind {
-    #[default]
-    Bug,
-    Feature,
-}
-impl Kind {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Bug => "bug",
-            Self::Feature => "fr",
-        }
-    }
-}
-
-/// An application-owned mapping from the pomoi slug to its Forgejo repository.
-#[derive(Clone, Copy)]
-pub struct Target<'a> {
-    pub app: &'a str,
-    /// Case-sensitive `owner/repository` on git.oklabs.uk.
-    pub repository: &'a str,
-}
-impl Target<'_> {
-    pub fn endpoint(self) -> Result<String> {
-        ensure!(
-            !self.app.is_empty()
-                && self
-                    .app
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "Invalid feedback app slug."
-        );
-        let (owner, repo) = self
-            .repository
-            .split_once('/')
-            .context("Missing feedback repository owner.")?;
-        ensure!(
-            [owner, repo].into_iter().all(|part| !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))),
-            "Invalid feedback repository."
-        );
-        Ok(format!("https://pomoi.co/api/feedback/{}", self.app))
-    }
-}
-
 /// A file positioned at the start. The app supplies a frozen, approved recording.
 pub struct Video<'a> {
     pub file: File,
     pub name: &'a str,
     pub mime: &'a str,
-}
-
-/// A private, per-draft retry key. Never include this in metadata or logs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ReportId(Uuid);
-
-impl ReportId {
-    pub fn parse(raw: &str) -> Result<Self> {
-        let id = Uuid::parse_str(raw).ok();
-        ensure!(
-            id.is_some_and(|v| v.get_version_num() == 4
-                && v.get_variant() == uuid::Variant::RFC4122
-                && v.to_string() == raw),
-            "Invalid Feedback draft ID."
-        );
-        Ok(Self(id.unwrap()))
-    }
-}
-impl std::fmt::Debug for ReportId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReportId([private])")
-    }
 }
 
 pub struct Report<'a> {
@@ -128,89 +52,31 @@ impl Report<'_> {
     }
 
     fn encode(self, attachment_error: Arc<Mutex<Option<String>>>) -> Result<Form> {
-        self.target.endpoint()?;
-        ensure!(
-            self.text.chars().count() <= 10_000 && !self.text.contains('\0'),
-            "Feedback must contain at most 10,000 characters and no NUL characters."
-        );
-        ensure!(
-            self.title.is_none_or(|s| s.chars().count() <= 256),
-            "Feedback title must be at most 256 characters."
-        );
-        ensure!(
-            self.meta.is_object(),
-            "Feedback metadata must be a JSON object."
-        );
-        ensure!(
-            !self.meta.as_object().is_some_and(|meta| meta
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("install_id")
-                    || key.eq_ignore_ascii_case("report_id")
-                    || key.eq_ignore_ascii_case("reporter_name"))),
-            "Feedback identity belongs in private multipart fields."
-        );
-        let meta = serde_json::to_string(&self.meta)?;
-        ensure!(
-            meta.len() <= MAX_META,
-            "Feedback metadata must be at most 16 KiB."
-        );
-        ensure!(
-            self.screenshot.is_none_or(|b| b.len() <= MAX_IMAGE),
-            "Screenshot must be at most 8 MB."
-        );
-        ensure!(
-            self.log.is_none_or(|s| s.len() <= MAX_LOG),
-            "Log must be at most 256 KB."
-        );
-        ensure!(
-            self.install_id.is_none_or(
-                |id| id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
-            ),
-            "Feedback installation ID must be a UUID v4."
-        );
-        ensure!(
-            self.reporter_name
-                .is_none_or(|s| s.chars().count() <= 128 && !s.chars().any(char::is_control)),
-            "Name or GitHub must contain at most 128 characters without line breaks."
-        );
-        let mut form = Form::new()
-            .text("text", self.text.to_owned())
-            .text("kind", self.kind.wire());
-        if let Some(id) = self.report_id {
-            ensure!(
-                Some(id.0) != self.install_id,
-                "Feedback requires a distinct draft ID."
-            );
-            form = form.text("report_id", id.0.to_string());
+        let fields = oklabs_feedback_wire::Report {
+            report_id: self.report_id,
+            target: self.target,
+            text: self.text,
+            title: self.title,
+            kind: self.kind,
+            meta: self.meta,
+            screenshot: self.screenshot,
+            log: self.log,
+            install_id: self.install_id,
+            reporter_name: self.reporter_name,
         }
-        if let Some(id) = self.install_id {
-            form = form.text("install_id", id.to_string());
-        }
-        form = form.text("meta", meta);
-        if let Some(name) = self.reporter_name.filter(|name| !name.is_empty()) {
-            ensure!(
-                self.install_id.is_some(),
-                "A reporter name requires a feedback installation ID."
-            );
-            form = form.text("reporter_name", name.to_owned());
-        }
-        if let Some(title) = self.title {
-            form = form.text("title", title.to_owned());
-        }
-        if let Some(bytes) = self.screenshot {
-            ensure!(
-                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-                "Screenshot must be PNG."
-            );
-            form = form.part(
-                "screenshot",
-                Part::bytes(bytes.to_vec())
-                    .file_name("screenshot.png")
-                    .mime_str("image/png")?,
-            );
-        }
-        if let Some(log) = self.log {
-            form = form.text("log", log.to_owned());
+        .fields()?;
+        let mut form = Form::new();
+        for field in fields {
+            form = match field {
+                Field::Text(name, text) => form.text(name, text),
+                Field::Screenshot(bytes) => form.part(
+                    "screenshot",
+                    Part::bytes(bytes.to_vec())
+                        .file_name("screenshot.png")
+                        .mime_str("image/png")?,
+                ),
+                Field::Log(log) => form.text("log", log.to_owned()),
+            };
         }
         if let Some(video) = self.video {
             let metadata = video.file.metadata()?;
@@ -354,33 +220,6 @@ impl std::fmt::Display for AttemptFailure {
             }
             Self::Receipt => f.write_str("The server accepted your feedback, but its issue link could not be confirmed. Check the tracker before retrying. Your draft is kept."),
         }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Receipt {
-    pub issue_number: u64,
-    pub issue_url: String,
-    /// Set locally, never taken from the response.
-    #[serde(skip)]
-    pub delivery_endpoint: Option<String>,
-}
-impl Receipt {
-    /// Validate the response body from HTTP 201 against the app's tracker.
-    pub fn parse(body: &[u8], target: Target<'_>) -> Result<Self> {
-        target.endpoint()?;
-        let receipt: Self = serde_json::from_slice(body)
-            .context("Couldn't confirm the created issue. Your draft is kept.")?;
-        ensure!(
-            receipt.issue_number > 0
-                && receipt.issue_url
-                    == format!(
-                        "https://git.oklabs.uk/{}/issues/{}",
-                        target.repository, receipt.issue_number
-                    ),
-            "Unexpected feedback issue link. Your draft is kept."
-        );
-        Ok(receipt)
     }
 }
 
