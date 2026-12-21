@@ -1514,7 +1514,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "note_visible_ms": metrics7.get("note_visible_ms"),
                     "wall_window_ms": metrics7.get("wall_window_ms"),
                 },
-                details={"launch_id": metrics7.get("launch_id"), "isolated_pid": active_proc.pid},
+                details={
+                    "launch_id": metrics7.get("launch_id"),
+                    "isolated_pid": active_proc.pid,
+                    "phases": metrics7.get("phases"),
+                },
             )
 
             # ------------------------------------------------------------------
