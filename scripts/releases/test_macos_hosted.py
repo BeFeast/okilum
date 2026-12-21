@@ -361,7 +361,10 @@ class ShippingPolicy(unittest.TestCase):
                 for b in shipped_bins:
                     (app_macos / b).write_text(binary_uuids[b])
                 for b, uuid in dsym_uuids.items():
-                    dwarf = rel_dir / f'{b}.dSYM/Contents/Resources/DWARF/{b}'
+                    # Cargo uplifts <bin>.dSYM with hyphens, while rustc/dsymutil
+                    # names the inner DWARF binary after the underscore crate name.
+                    dwarf_name = b.replace('-', '_')
+                    dwarf = rel_dir / f'{b}.dSYM/Contents/Resources/DWARF/{dwarf_name}'
                     dwarf.parent.mkdir(parents=True)
                     dwarf.write_text(uuid)
 
@@ -387,7 +390,10 @@ class ShippingPolicy(unittest.TestCase):
                     self.assertTrue(dsym_zip.is_file())
                     with zipfile.ZipFile(dsym_zip) as zf:
                         entries = set(zf.namelist())
-                    expected = {f'{b}.dSYM/Contents/Resources/DWARF/{b}' for b in dsym_uuids}
+                    expected = {
+                        f'{b}.dSYM/Contents/Resources/DWARF/{b.replace("-", "_")}'
+                        for b in dsym_uuids
+                    }
                     self.assertEqual(entries, expected)
                 else:
                     self.assertNotEqual(proc.returncode, 0, msg=f'expected failure for {name}')

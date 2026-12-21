@@ -224,7 +224,8 @@ for bin_name in "${DSYM_BINARIES[@]}"; do
         echo "missing shipped binary before dSYM packaging: $bin_path" >&2
         exit 1
     }
-    [[ -f "$dsym_path/Contents/Resources/DWARF/$bin_name" ]] || {
+    dwarf_name="${bin_name//-/_}"
+    [[ -f "$dsym_path/Contents/Resources/DWARF/$dwarf_name" || -f "$dsym_path/Contents/Resources/DWARF/$bin_name" ]] || {
         echo "missing $bin_name.dSYM after release build: $dsym_path" >&2
         exit 1
     }
