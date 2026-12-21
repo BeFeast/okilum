@@ -2152,6 +2152,162 @@ mod tests {
         assert_eq!(fs::read(&image).unwrap(), v1_script.as_bytes());
     }
 
+    // Exercise the actual post-rename paths, including the helper gate and lock.
+    fn apply_failure(payload: &[u8], build: Option<&[u8]>, fault: &str) -> tempfile::TempDir {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        executable(
+            &target,
+            b"#!/bin/sh\necho restored >&2\ntouch \"$OUT/launched\"\nexit 23\n",
+        );
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        executable(&stage.join("new.AppImage"), payload);
+        if let Some(build) = build {
+            crate::atomic_receipt(&stage.join("expected-build"), build).unwrap();
+        }
+        executable(
+            &root.join("zenity"),
+            b"#!/bin/sh\necho \"$*\" > \"$OUT/dialog\"\n",
+        );
+        executable(
+            &root.join("systemd-cat"),
+            br#"#!/bin/sh
+[ "$FAULT" != offline ] || exit 1
+cat > "$OUT/journal"
+touch "$OUT/drained"
+"#,
+        );
+        executable(
+            &root.join("sync"),
+            br#"#!/bin/sh
+case "$FAULT:$2" in
+    "sync:$OUT/Okilum.AppImage") exit 1 ;;
+    "activation:$OUT/.unpacked-active.tmp") touch "$OUT/activation-failed"; exit 1 ;;
+esac
+exec /usr/bin/sync "$@"
+"#,
+        );
+        if fault == "activation" {
+            // Supply just the type-2 magic for the executable shell fixture.
+            executable(
+                &root.join("dd"),
+                br#"#!/bin/sh
+case "$*" in
+    *skip=8*) printf 'AI\002' ;;
+    *) printf '\177ELF' ;;
+esac
+"#,
+            );
+        }
+        let lock = crate::update_lock(&target).unwrap();
+        let log = File::create(stage.join("apply.log")).unwrap();
+        let mut command = crate::helper_command(crate::apply_script());
+        command
+            .env("OUT", root)
+            .env("FAULT", fault)
+            .env("DISPLAY", ":test")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(crate::sha(&stage.join("new.AppImage")).unwrap())
+            .arg(crate::sha(&target).unwrap())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        helper.wait().unwrap();
+        assert!(!stage.join("new.AppImage").exists());
+        fs::rename(stage, root.join("result")).unwrap();
+        dir
+    }
+
+    const BROKEN_IMAGE: &[u8] = b"\x7fELF0000AI\x02";
+
+    #[test]
+    fn apply_failure_invalid_build_relaunches_previous() {
+        let dir = apply_failure(BROKEN_IMAGE, Some(b"bad"), "");
+        assert!(dir.path().join("launched").exists());
+    }
+
+    #[test]
+    fn apply_failure_unpack_relaunches_and_reports_failed_previous() {
+        let dir = apply_failure(BROKEN_IMAGE, Some(b"42"), "");
+        assert!(dir.path().join("launched").exists());
+        assert!(dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_failure_activation_does_not_start_unsynced_build() {
+        let dir = apply_failure(
+            br#"#!/bin/sh
+mkdir -p usr/bin
+printf '#!/bin/sh\ntouch "$OUT/unsafe-launch"\n' > usr/bin/okilum
+chmod +x usr/bin/okilum
+"#,
+            Some(b"42"),
+            "activation",
+        );
+        assert!(dir.path().join("activation-failed").exists());
+        assert!(!dir.path().join("unsafe-launch").exists());
+        assert!(dir.path().join("launched").exists());
+    }
+
+    #[test]
+    fn apply_failure_after_receipt_keeps_commit_and_warns() {
+        let dir = apply_failure(
+            b"#!/bin/sh\ntouch \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"\nsleep 1.2\nexit 42\n",
+            None,
+            "",
+        );
+        assert!(dir.path().join("result/completed").exists());
+        assert!(!dir.path().join("launched").exists());
+        assert!(dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_failure_unsafe_backup_warns_without_launching() {
+        let dir = apply_failure(
+            b"#!/bin/sh\nrm \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/previous.AppImage\"\nexit 42\n",
+            None,
+            "",
+        );
+        assert!(!dir.path().join("launched").exists());
+        assert!(dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_failure_sync_after_swap_warns() {
+        let dir = apply_failure(BROKEN_IMAGE, None, "sync");
+        assert_eq!(
+            fs::read(dir.path().join("Okilum.AppImage")).unwrap(),
+            BROKEN_IMAGE
+        );
+        assert!(dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_failure_journal_mirrors_stderr_and_survives_disconnect() {
+        for fault in ["", "offline"] {
+            let dir = apply_failure(b"#!/bin/sh\necho probe-error >&2\nexit 42\n", None, fault);
+            let root = dir.path();
+            let mut paths = vec![root.join("result/apply.log")];
+            if fault.is_empty() {
+                wait_for_file(&root.join("drained"), Duration::from_secs(3));
+                paths.push(root.join("journal"));
+            }
+            for path in paths {
+                let log = fs::read_to_string(path).unwrap();
+                for message in ["probe-error", "restoring previous AppImage", "restored"] {
+                    assert!(log.contains(message), "{message} missing from {log}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn apply_early_exit_restores_and_relaunches_previous_automatically() {
         let dir = tempfile::tempdir().unwrap();
