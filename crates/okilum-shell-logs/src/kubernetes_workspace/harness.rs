@@ -359,10 +359,14 @@ pub fn open(cx: &mut App) -> bool {
             .detach();
         cx.new(|cx| Root::new(workspace, window, cx))
     });
-    if opened.is_err() {
-        diagnostic_error!("kubernetes-ui-harness: window could not be opened");
-        std::process::exit(2);
-    }
+    // GPUI 0.3 opens the window asynchronously.
+    cx.spawn(async move |_| {
+        if opened.await.is_err() {
+            diagnostic_error!("kubernetes-ui-harness: window could not be opened");
+            std::process::exit(2);
+        }
+    })
+    .detach();
     cx.activate(true);
     true
 }

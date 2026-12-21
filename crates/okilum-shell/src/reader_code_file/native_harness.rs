@@ -1,5 +1,8 @@
 //! Non-shipping native event-loop and clipboard acceptance, without test-support.
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
 
 pub(crate) fn entry() -> bool {
     if super::toolbar_native::entry() {
@@ -24,13 +27,15 @@ pub(crate) fn entry() -> bool {
             let mut windows = Vec::new();
             for name in ["data.xml", "big.json", "big.xml", "big.txt"] {
                 let started = Instant::now();
-                let mut preview = None;
-                let handle = cx.update(|cx| cx.open_window(WindowOptions::default(), |window, cx| {
-                    let view = cx.new(|cx| CodePreview::new(directory.clone(), name.into(), directory.join(name), window, cx));
-                    preview = Some(view.clone());
+                // GPUI 0.3 opens windows asynchronously with a 'static builder.
+                let built = Rc::new(RefCell::new(None));
+                let (slot, dir) = (built.clone(), directory.clone());
+                let handle = cx.update(|cx| cx.open_window(WindowOptions::default(), move |window, cx| {
+                    let view = cx.new(|cx| CodePreview::new(dir.clone(), name.into(), dir.join(name), window, cx));
+                    *slot.borrow_mut() = Some(view.clone());
                     cx.new(|cx| Root::new(cx.new(|_| Surface(view)), window, cx))
-                })).unwrap();
-                let preview = preview.unwrap();
+                })).await.unwrap();
+                let preview = built.borrow_mut().take().unwrap();
                 let mut previous = started;
                 let mut maximum = Duration::ZERO;
                 let mut ticks = 0;

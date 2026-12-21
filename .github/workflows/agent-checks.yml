@@ -277,6 +277,9 @@ jobs:
       - name: Check release binaries without test features
         if: steps.pool.outputs.kind == 'verdict'
         run: bash scripts/ci/pool-phase.sh "Check release binaries without test features"
+      - name: Check okilum-shell harness feature combinations
+        if: steps.pool.outputs.kind == 'verdict'
+        run: bash scripts/ci/pool-phase.sh "Check okilum-shell harness feature combinations"
       # Every recorded phase, including phases without their own step above
       # and phases skipped after an earlier failure.
       - name: Verify every pre-merge phase passed

@@ -102,7 +102,12 @@ macOS jobs are unchanged. Who merges and when is the merge gate in
   `okilum-sync-launch` binaries the AppImage builds. Clippy over all targets
   turns on dev-dependency features such as gpui `test-support`, so a call to a
   test-only API passes it and still breaks the beta (#2916); the check builds
-  without dev-dependencies and catches that. No Rust test suites, no desktop
+  without dev-dependencies and catches that. `scripts/ci/shell-feature-combos.sh`
+  then runs `cargo check` for every okilum-shell feature combination that a
+  native control, workflow or package builds (`data-view-native-harness`
+  with and without `reader-test-support`, the UI harnesses, Sprint, and all
+  harnesses together); the workspace lint enables none of them, and on
+  2026-12-21 nine of thirteen no longer compiled (#4145). No Rust test suites, no desktop
   build, no Windows or macOS job. A pre-merge verdict never counts as a full one.
 - **Beta** is built hourly from the newest main as it is; no check gates it.
   If main does not build, that hour's beta is skipped and the offending PR is
