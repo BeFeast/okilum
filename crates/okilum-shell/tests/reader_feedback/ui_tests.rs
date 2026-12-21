@@ -1328,7 +1328,8 @@ fn feedback1502_capture_targets_only_the_owner_window(cx: &mut TestAppContext) {
             assert!(button.is_none(), "macOS and Linux stay attachment-only");
             return;
         }
-        let button = button.expect("Windows offers own-window capture");
+        assert!(button.is_some(), "Windows offers own-window capture");
+        let button = reveal_form_control(&mut feedback, "feedback-capture-window");
         feedback.simulate_click(button.center(), Modifiers::default());
         feedback.run_until_parked();
         // A TestPlatform window has no HWND: the click reaches the capture,
