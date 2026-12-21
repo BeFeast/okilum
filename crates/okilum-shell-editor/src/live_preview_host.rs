@@ -1069,6 +1069,34 @@ fn opaque_over(bg: Hsla, fg: Hsla) -> Hsla {
     }
 }
 
+/// Foreground colours for a run the projection marked with
+/// [`gpui_base::text::gradient_run_color`] (#4160): one range per letter in
+/// its step of the theme's bold gradient, as the Reader paints it. The colour
+/// is a paint-time override, so the bold font run and its shaping stay one.
+/// Without a gradient slot the run keeps the ordinary text colour: the
+/// sentinel is transparent and must never reach the canvas.
+fn push_gradient_letters(
+    markers: &mut Vec<(Range<usize>, Hsla)>,
+    run: &str,
+    rel_start: usize,
+    line_start: usize,
+    gradient: Option<gpui_base::text::Gradient>,
+    letters: &gpui_base::text::LetterGradient,
+    background_color: Hsla,
+) {
+    let Some(gradient) = gradient else {
+        return;
+    };
+    for (offset, ch) in run.char_indices() {
+        let start = rel_start + offset;
+        let t = letters.t_at(line_start + start).unwrap_or(0.);
+        markers.push((
+            start..start + ch.len_utf8(),
+            opaque_over(background_color, gradient.color_at(t)),
+        ));
+    }
+}
+
 /// The display lines of `projection`, read from its persistent Rope when it
 /// has one: a projection keeps its predecessor's nodes across an edit, and
 /// `text()` would copy the whole display into one string on every repaint.
@@ -1109,6 +1137,25 @@ fn build_display_items(
             &[]
         };
         let decorations = proj.decorations();
+        // Bold gradient (#3154, #4160): the projection gives eligible bold the
+        // transparent `gradient_run_color`, so the host colours those letters
+        // itself; blended over the canvas they would vanish.
+        let bold_spans: Vec<Range<usize>> = decorations
+            .map(|deco| deco.bold.iter().map(|r| r.start.0..r.end.0).collect())
+            .unwrap_or_default();
+        let bold_gradient = decorations.and_then(|deco| deco.slots.bold);
+        let projected_text;
+        let bold_letters = match proj.display_rope() {
+            Some(rope) => gpui_base::text::LetterGradient::from_rope(rope, &bold_spans),
+            None => {
+                projected_text = if bold_spans.is_empty() {
+                    String::new()
+                } else {
+                    proj.text().to_owned()
+                };
+                gpui_base::text::LetterGradient::new(&projected_text, &bold_spans)
+            }
+        };
 
         // Pre-map projection markers to projected byte ranges.
         let mut formatting_marks: Vec<(Range<usize>, Hsla)> = Vec::new();
@@ -1271,9 +1318,25 @@ fn build_display_items(
                         if style.font_family.is_some() {
                             mark = mark.code();
                         }
-                        if let Some(color) = style.color {
-                            markers
-                                .push((rel_start..rel_end, opaque_over(background_color, color)));
+                        match style.color {
+                            Some(color) if color == gpui_base::text::gradient_run_color() => {
+                                push_gradient_letters(
+                                    &mut markers,
+                                    &run,
+                                    rel_start,
+                                    line_start,
+                                    bold_gradient,
+                                    &bold_letters,
+                                    background_color,
+                                );
+                            }
+                            Some(color) => {
+                                markers.push((
+                                    rel_start..rel_end,
+                                    opaque_over(background_color, color),
+                                ));
+                            }
+                            None => {}
                         }
                         paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
                         pos = rel_end;
@@ -2870,5 +2933,54 @@ impl Render for LivePreviewHost {
         }
         let _ = input::InputEvent::Change;
         root
+    }
+}
+
+#[cfg(test)]
+mod bold_gradient_tests {
+    use super::*;
+    use gpui_base::text::{Gradient, LetterGradient};
+
+    /// #4160: letters marked with the transparent gradient sentinel get the
+    /// theme's gradient colours, never the canvas colour.
+    #[test]
+    fn gradient_letters_take_the_gradient_not_the_canvas() {
+        let canvas: Hsla = gpui::rgb(0x13111a).into();
+        let from: Hsla = gpui::rgb(0x87c2fd).into();
+        let to: Hsla = gpui::rgb(0xdcb9fc).into();
+        let gradient = Gradient::horizontal(from, to);
+        let line = "- Quokka bold tail";
+        let span = 2..13;
+        let spans = [span.clone()];
+        let letters = LetterGradient::new(line, &spans);
+
+        // Control: the sentinel blended over the canvas is the canvas colour,
+        // which is how the bold letters disappeared.
+        assert_eq!(
+            opaque_over(canvas, gpui_base::text::gradient_run_color()),
+            canvas
+        );
+
+        let mut markers = Vec::new();
+        let run = &line[span.clone()];
+        push_gradient_letters(
+            &mut markers,
+            run,
+            span.start,
+            0,
+            Some(gradient),
+            &letters,
+            canvas,
+        );
+        assert_eq!(markers.len(), run.chars().count());
+        assert_eq!(markers.first().map(|m| m.1), Some(from));
+        assert_eq!(markers.last().map(|m| m.1), Some(gradient.color_at(1.)));
+        assert!(markers.iter().all(|(_, color)| *color != canvas));
+        assert_eq!(markers.first().map(|m| m.0.clone()), Some(2..3));
+
+        // No gradient slot: no override, so the run keeps the text colour.
+        let mut plain = Vec::new();
+        push_gradient_letters(&mut plain, run, span.start, 0, None, &letters, canvas);
+        assert!(plain.is_empty());
     }
 }
