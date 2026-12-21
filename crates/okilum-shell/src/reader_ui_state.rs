@@ -121,6 +121,31 @@ impl Reader {
         }
         let can_restore_workspace =
             !interacted && !self.single_file && self.pane.queued_open_note.is_none();
+        let explicit = self.loading.as_ref().is_some_and(|load| {
+            load.opts.note.is_some()
+                || load
+                    .opts
+                    .open_path
+                    .as_ref()
+                    .is_some_and(|path| path.extension().is_some())
+        });
+        let replay = self
+            .loading
+            .as_ref()
+            .is_some_and(|load| load.opts.restore_workspace);
+        // An `okilum://dashboard` link that started the app (#4148): the first
+        // vault window takes it, and it replaces the saved workspace exactly
+        // as it does in a window that was already open. A note the user asked
+        // for wins over it, as it wins over the saved workspace.
+        if !self.single_file
+            && crate::reader_open::take_pending_dashboard_link(cx)
+            && can_restore_workspace
+            && (!explicit || replay)
+        {
+            cx.defer_in(window, |reader, window, cx| {
+                reader.open_vault_dashboard(window, cx)
+            });
+        }
         let Some((mut saved, known)) = layout(&self.vault_root, cx) else {
             if can_restore_workspace {
                 self.ui_state.now_page = self.queue_vault_start(cx);
@@ -164,18 +189,6 @@ impl Reader {
                 [0.; 2]
             });
         }
-        let explicit = self.loading.as_ref().is_some_and(|load| {
-            load.opts.note.is_some()
-                || load
-                    .opts
-                    .open_path
-                    .as_ref()
-                    .is_some_and(|path| path.extension().is_some())
-        });
-        let replay = self
-            .loading
-            .as_ref()
-            .is_some_and(|load| load.opts.restore_workspace);
         let restore_workspace = can_restore_workspace && (!explicit || replay);
         saved.tree_focused &= known && restore_workspace;
         self.ui_state.tree = Some(saved.clone());

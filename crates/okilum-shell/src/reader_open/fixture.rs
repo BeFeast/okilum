@@ -273,6 +273,11 @@ pub fn duplicate_window(
     open::duplicate_window(source.0, note, cx)
 }
 
+/// An explicit note open that reuses or opens a vault window (a note link).
+pub fn open_vault_note_reusing_window(root: PathBuf, note: Option<String>, cx: &mut App) {
+    open::open_vault_note_reusing_window(root, note, None, cx);
+}
+
 pub fn open_deep_link(link: &str, cx: &mut App) {
     open::open_deep_link(link, cx);
 }

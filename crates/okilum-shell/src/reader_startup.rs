@@ -38,9 +38,16 @@ fn load_startup_data(
 pub(crate) struct Startup {
     superseded: bool,
     entry: Option<AnyWindowHandle>,
+    /// A launch is reading history and opening its windows (#4148).
+    launching: bool,
 }
 impl Global for Startup {}
 impl Startup {
+    /// Startup has not yet opened its windows or the start screen.
+    pub(crate) fn launching(&self) -> bool {
+        self.launching
+    }
+
     /// The start window, while it is up.
     pub(crate) fn entry_window(&self) -> Option<AnyWindowHandle> {
         self.entry
@@ -53,7 +60,17 @@ impl Startup {
 /// is created after a background step, and closing the last window ends the
 /// app on Linux and Windows (#1110); callers run this again once their window
 /// is up, which retires the start window then.
+///
+/// An explicit open also drops a cold `okilum://dashboard` link still waiting
+/// for a vault window (#4148): what the user asked for last wins.
 pub(crate) fn supersede(cx: &mut App) {
+    reader_open::clear_pending_dashboard_link(cx);
+    retire(cx);
+}
+
+/// [`supersede`] for a window that has just come up, whatever opened it.
+/// A launch's own vault window still takes a pending dashboard link.
+pub(crate) fn retire(cx: &mut App) {
     if cx.try_global::<Startup>().is_none() {
         return;
     }
@@ -131,7 +148,31 @@ pub(crate) fn launch_with_preloaded(
     opts.restore_workspace = true;
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
+    if cx.has_global::<Startup>() {
+        cx.global_mut::<Startup>().launching = true;
+    }
     cx.spawn(async move |cx| {
+        launch_task(opts, preloaded, directory, diagnostics, cx).await;
+        cx.update(|cx| {
+            if cx.has_global::<Startup>() {
+                cx.global_mut::<Startup>().launching = false;
+            }
+            // Startup ended on the start screen or without a vault window:
+            // the dashboard link has no window left to open in (#4148).
+            reader_open::drop_unclaimed_dashboard_link(cx);
+        });
+    })
+    .detach();
+}
+
+async fn launch_task(
+    mut opts: Opts,
+    preloaded: Option<std::thread::JoinHandle<Preloaded>>,
+    directory: Option<PathBuf>,
+    diagnostics: Option<super::reader_diagnostics::Trace>,
+    cx: &mut AsyncApp,
+) {
+    {
         if let Some(trace) = &diagnostics {
             trace.event("startup_launch_task_start", serde_json::json!({}));
         }
@@ -287,8 +328,7 @@ pub(crate) fn launch_with_preloaded(
                 show_entry(roots, entry, cx);
             }
         });
-    })
-    .detach();
+    }
 }
 
 /// Reopen every recorded vault window, each on the note it showed (#1375),

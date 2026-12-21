@@ -155,6 +155,28 @@ pub struct ReaderSnapshot {
     pub current_rel: String,
     pub single_file: bool,
     pub document_ready: bool,
+    /// The vault's Пульт is the open view (#4148).
+    pub vault_dashboard: bool,
+    /// The inline notice under the title bar, if any.
+    pub link_notice: Option<String>,
+}
+
+/// An `okilum://dashboard` link still waits for a vault window (#4148).
+pub fn dashboard_link_pending(cx: &App) -> bool {
+    cx.try_global::<reader_open::PendingDashboardLink>()
+        .is_some_and(|pending| pending.0)
+}
+
+/// Every window's title, start screen and error windows included.
+pub fn window_titles(cx: &mut App) -> Vec<String> {
+    cx.windows()
+        .into_iter()
+        .map(|handle| {
+            handle
+                .update(cx, |_, window, _| window.window_title())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
@@ -167,6 +189,11 @@ pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
                 current_rel: reader.pane.current_rel.clone(),
                 single_file: reader.single_file,
                 document_ready: reader.document_ready(),
+                vault_dashboard: reader.project_navigation.t3.viewing_vault_dashboard(),
+                link_notice: reader
+                    .link_notice
+                    .as_ref()
+                    .map(|notice| notice.text.clone()),
             }
         })
         .collect()

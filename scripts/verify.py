@@ -2223,7 +2223,7 @@ def run_app(args, scenario, output, result):
             cursor_trace = any('cursor_shape' in step.get('window_drag', {})
                                for step in scenario['steps'])
             with (output / 'app.log').open('w') as log:
-                def launch(note, *, restore=False, cutover=False):
+                def launch(note, *, restore=False, cutover=False, url=None):
                     if app == 'okilum-pdf':
                         argv = [binary]
                         if note is not None:
@@ -2245,6 +2245,11 @@ def run_app(args, scenario, output, result):
                     if not restore:
                         # Extra launch flags, e.g. `--query` (#3771).
                         argv.extend(str(a) for a in scenario.get('launch_args', ()))
+                    if url is not None:
+                        # A cold start through a link, as the desktop file's `%u` passes it (#4148).
+                        require(restore and str(url).startswith('okilum://'),
+                                'restart_url needs restart: session and an okilum:// URL')
+                        argv.append(str(url))
                     launch_env = {**rig.env, **appimage_env, **slow_io_env}
                     if cursor_trace:
                         launch_env['WAYLAND_DEBUG'] = 'client'
@@ -2561,7 +2566,7 @@ def run_app(args, scenario, output, result):
                                 cutover = 'cutover' in step
                                 proc = launch(step.get('reopen'),
                                               restore=cutover or step.get('restart') == 'session',
-                                              cutover=cutover)
+                                              cutover=cutover, url=step.get('restart_url'))
                             if from_first_frame:
                                 first_frame, event = wait_first_frame(root, proc, previous_launches)
                                 check['first_frame_event'] = event

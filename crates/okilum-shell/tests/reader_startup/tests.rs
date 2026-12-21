@@ -846,3 +846,232 @@ fn start_screen_discard_moves_to_trash_and_undo_restores_draft(cx: &mut TestAppC
     );
     assert_eq!(entry.draft_labels(&visual), vec!["Important Draft"]);
 }
+
+/// #4148: `okilum://dashboard` that starts the app (the macOS open-URL event
+/// arrives right after launch begins; Linux passes it as `%u`) must not stop
+/// startup and show «Cannot open document». The last vault comes back and
+/// takes the link: its Dashboard opens in place of the saved note view.
+#[gpui::test]
+fn issue4148_cold_dashboard_link_opens_the_last_vault_not_an_error(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("notes");
+    let state = fixture.path().join("state");
+    std::fs::create_dir_all(root.join(".okilum")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+    std::fs::write(
+        okilum_core::vault_descriptor::path(&root),
+        r#"{"version":1,"start":{"dashboard":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        state.join("open-windows.json"),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "roots": [&root],
+            "notes": ["note.md"], "single_file": [false]}))
+        .unwrap(),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_open(cx);
+        harness::install_open_windows(state.clone(), cx);
+        harness::install_ui_state(&state, cx);
+        harness::launch_with_state(state.clone(), Some(state.join("cache")), cx);
+        okilum_shell::reader_open_fixture::open_deep_link("okilum://dashboard", cx);
+    });
+    for _ in 0..60 {
+        cx.run_until_parked();
+        if cx.update(|cx| {
+            harness::reader_snapshots(cx)
+                .iter()
+                .any(|reader| reader.document_ready && reader.vault_dashboard)
+        }) {
+            break;
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+    }
+    cx.update(|cx| {
+        let titles = harness::window_titles(cx);
+        assert!(
+            !titles.iter().any(|title| title.contains("Cannot open")),
+            "no error window: {titles:?}"
+        );
+        let readers = harness::reader_snapshots(cx);
+        assert_eq!(readers.len(), 1, "startup restored the last vault");
+        let reader = &readers[0];
+        assert!(reader.document_ready);
+        assert_eq!(reader.vault_root, root);
+        assert!(!reader.single_file);
+        assert!(
+            reader.vault_dashboard,
+            "the vault window opened its Dashboard"
+        );
+        assert!(
+            !harness::dashboard_link_pending(cx),
+            "the link was used once"
+        );
+    });
+}
+
+/// A vault with a Пульт (`start.dashboard`) and two notes, and a state
+/// directory that last showed `note.md` in one vault window.
+fn issue4148_vault(fixture: &std::path::Path) -> (PathBuf, PathBuf) {
+    let root = fixture.join("notes");
+    let state = fixture.join("state");
+    std::fs::create_dir_all(root.join(".okilum")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+    std::fs::write(root.join("other.md"), "# Other\n").unwrap();
+    std::fs::write(
+        okilum_core::vault_descriptor::path(&root),
+        r#"{"version":1,"start":{"dashboard":true}}"#,
+    )
+    .unwrap();
+    (root, state)
+}
+
+fn settle_until(cx: &mut TestAppContext, done: impl Fn(&App) -> bool) {
+    for _ in 0..60 {
+        cx.run_until_parked();
+        if cx.update(|cx| done(cx)) {
+            break;
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+    }
+    // The deferred Dashboard open and its descriptor read.
+    for _ in 0..5 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+}
+
+/// #4148 review: with only a non-vault window up (a single file), a
+/// dashboard link has no vault to open in. It must not stay armed and
+/// turn the next vault the user opens into its Dashboard.
+#[gpui::test]
+fn issue4148_dashboard_link_with_only_a_single_file_up_does_not_wait(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, state) = issue4148_vault(fixture.path());
+    // No Пульт here: a fresh vault with one opens on it by design, which
+    // would hide a hijack. A stale link shows «no Dashboard» instead.
+    std::fs::write(
+        okilum_core::vault_descriptor::path(&root),
+        r#"{"version":1}"#,
+    )
+    .unwrap();
+    let loose = fixture.path().join("loose");
+    std::fs::create_dir_all(&loose).unwrap();
+    std::fs::write(loose.join("file.md"), "# Loose\n").unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_open(cx);
+        harness::install_ui_state(&state, cx);
+        harness::set_test_session_directory(state.clone(), cx);
+        okilum_shell::reader_open_fixture::open_window(
+            okilum_shell::reader_open_fixture::Opts {
+                vault: Some(loose.clone()),
+                note: Some("file.md".into()),
+                single_file: true,
+                index_dir: Some(state.join("cache-loose")),
+                ..Default::default()
+            },
+            cx,
+        )
+        .unwrap();
+    });
+    settle_until(cx, |cx| {
+        harness::reader_snapshots(cx)
+            .iter()
+            .any(|reader| reader.document_ready)
+    });
+    cx.update(|cx| {
+        okilum_shell::reader_open_fixture::open_deep_link("okilum://dashboard", cx);
+        assert!(
+            !harness::dashboard_link_pending(cx),
+            "no vault window is coming for the link"
+        );
+        okilum_shell::reader_open_fixture::open_window(
+            okilum_shell::reader_open_fixture::Opts {
+                vault: Some(root.clone()),
+                index_dir: Some(state.join("cache")),
+                ..Default::default()
+            },
+            cx,
+        )
+        .unwrap();
+    });
+    settle_until(cx, |cx| {
+        harness::reader_snapshots(cx)
+            .iter()
+            .any(|reader| !reader.single_file && reader.document_ready)
+    });
+    cx.update(|cx| {
+        let readers = harness::reader_snapshots(cx);
+        let vault = readers
+            .iter()
+            .find(|reader| !reader.single_file)
+            .expect("positive control: the vault opened");
+        assert!(vault.document_ready);
+        assert!(
+            !vault.vault_dashboard && vault.link_notice.is_none(),
+            "a vault opened later is not sent to its Dashboard: {:?}",
+            vault.link_notice
+        );
+    });
+}
+
+/// #4148 review: a note the user opens after a cold dashboard link wins;
+/// the waiting link must not replace it with the Dashboard.
+#[gpui::test]
+fn issue4148_note_opened_after_a_cold_dashboard_link_wins(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let (root, state) = issue4148_vault(fixture.path());
+    std::fs::write(
+        state.join("open-windows.json"),
+        serde_json::to_vec(&serde_json::json!({"version": 1, "roots": [&root],
+            "notes": ["note.md"], "single_file": [false]}))
+        .unwrap(),
+    )
+    .unwrap();
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_open(cx);
+        harness::install_open_windows(state.clone(), cx);
+        harness::install_ui_state(&state, cx);
+        harness::set_test_session_directory(state.clone(), cx);
+        harness::launch_with_state(state.clone(), Some(state.join("cache")), cx);
+        okilum_shell::reader_open_fixture::open_deep_link("okilum://dashboard", cx);
+        assert!(
+            harness::dashboard_link_pending(cx),
+            "positive control: armed"
+        );
+        okilum_shell::reader_open_fixture::open_vault_note_reusing_window(
+            root.clone(),
+            Some("other.md".into()),
+            cx,
+        );
+    });
+    settle_until(cx, |cx| {
+        harness::reader_snapshots(cx)
+            .iter()
+            .any(|reader| reader.document_ready && reader.current_rel == "other.md")
+    });
+    cx.update(|cx| {
+        let readers = harness::reader_snapshots(cx);
+        let reader = readers
+            .iter()
+            .find(|reader| reader.current_rel == "other.md")
+            .expect("the note the user asked for opened");
+        assert!(reader.document_ready);
+        assert!(
+            !reader.vault_dashboard,
+            "the note wins over the waiting link"
+        );
+        assert!(!harness::dashboard_link_pending(cx));
+    });
+}
