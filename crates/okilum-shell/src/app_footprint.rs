@@ -431,7 +431,9 @@ fn drafts_stay_notice(drafts: &[PathBuf]) -> Option<String> {
 
 /// Every spelling the drafts folder has now (as named, resolved without and
 /// with following it), so a later reader still finds it when a link on the
-/// way is removed with a root.
+/// way is removed with a root. The order is kept: readers take the first
+/// spelling that exists, and the notice names that one, so the folder as
+/// Okilum spells it comes before the resolved `\\?\C:\…` form (#4016).
 #[cfg(any(windows, all(feature = "reader-test-support", not(test))))]
 fn draft_spellings(state: &Path) -> Vec<PathBuf> {
     let folder = state.join("editor-drafts");
@@ -439,11 +441,13 @@ fn draft_spellings(state: &Path) -> Vec<PathBuf> {
         resolve_final(&folder).ok(),
         std::fs::canonicalize(&folder).ok(),
     ];
-    std::iter::once(folder)
-        .chain(resolved.into_iter().flatten())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    let mut spellings = vec![folder];
+    for path in resolved.into_iter().flatten() {
+        if !spellings.contains(&path) {
+            spellings.push(path);
+        }
+    }
+    spellings
 }
 
 /// `okilum --uninstall-data [--yes]`: remove this user's Okilum data after
