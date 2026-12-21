@@ -1,0 +1,74 @@
+# State: Cedar and Meadow side by side, Meadow active, Harbor is the third recent note.
+# Action: hold Ctrl, press Tab twice (Harbor highlighted), click the left pane, release Ctrl.
+# Visible: the list closes at the click and both panes keep their notes. A new
+# gesture in the left pane still opens Harbor there.
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor notebook
+
+      Harbor crane schedule.
+  - path: Cedar.md
+    kind: text
+    text: |
+      # Cedar notebook
+
+      Cedar forest trail.
+  - path: Meadow.md
+    kind: text
+    text: |
+      # Meadow notebook
+
+      Meadow river crossing.
+open: Harbor.md
+rig: {persistent_pointer: true}
+appearance: light
+preferences:
+  note_open_mode: read
+region: [260, 85, 1070, 620]
+ready_text: Harbor crane schedule
+steps:
+  - id: find-cedar
+    keys: [k]
+    mods: [ctrl]
+  - id: type-cedar
+    type: Cedar
+  - id: open-cedar
+    keys: [Return]
+    wait: 1
+    text: Cedar forest trail
+  - id: split
+    keys: [backslash]
+    mods: [ctrl]
+    wait: 1
+  - id: find-meadow
+    keys: [k]
+    mods: [ctrl]
+  - id: type-meadow
+    type: Meadow
+  - id: open-meadow
+    keys: [Return]
+    wait: 1
+    text_order: [Cedar forest trail, Meadow river crossing]
+  - id: hold-control-on-harbor
+    key_sequence: [Tab, Tab, 9000]
+    mods: [ctrl]
+    wait: 0.5
+    text: Recent in this window
+  - id: click-left-pane-with-control-held
+    click: [420, 560]
+    text_absent: Recent in this window
+  # The active pane's toolbar puts its text lower, so OCR reads the inactive
+  # right pane first: this order also proves the left pane became active.
+  - id: release-keeps-both-notes
+    finish_key_sequence: true
+    wait: 1
+    text_order: [Meadow river crossing, Cedar forest trail]
+    text_absent: Harbor
+  - id: new-gesture-opens-harbor-on-the-left
+    keys: [Tab, Tab]
+    mods: [ctrl]
+    wait: 1
+    text_order: [Meadow river crossing, Harbor crane schedule]
+    text_absent: Cedar forest trail
