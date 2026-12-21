@@ -1363,13 +1363,11 @@ fn activity_card<H: Host>(
     let empty = groups.is_empty();
     card(title, counts, cx)
         .when(!empty, |card| {
-            card.child(
-                v_flex()
-                    .id(SharedString::from(title))
-                    .max_h(px(230.))
-                    .overflow_y_scroll()
-                    .children(groups),
-            )
+            // Let the list grow with its content inside the outer dashboard
+            // scroll container (#4147): a fixed `max_h` + nested
+            // `overflow_y_scroll` clips long lists and leaves blank card space
+            // when the adjacent grid card is taller.
+            card.child(v_flex().id(SharedString::from(title)).children(groups))
         })
         .when(empty, |card| {
             card.child(
@@ -1415,8 +1413,6 @@ fn activity_card<H: Host>(
                 card.child(
                     v_flex()
                         .id(SharedString::from(format!("{key}-list")))
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
                         .children(old.groups),
                 )
             })
