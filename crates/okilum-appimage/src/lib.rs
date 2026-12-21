@@ -1238,16 +1238,16 @@ write_state() {
         umask 077
         printf 'version=1\nstage=%s\nnew_sha256=%s\nold_sha256=%s\nphase=%s\nprobe_pid=%s\nprobe_start=%s\n' \
             "$stage_name" "$digest" "$original" "$1" "$2" "$3" > "$stage/apply-state.tmp"
-    )
-    sync -- "$stage/apply-state.tmp"
-    mv -f -- "$stage/apply-state.tmp" "$state"
-    sync -- "$parent"
+    ) || return 1
+    sync -- "$stage/apply-state.tmp" || return 1
+    mv -f -- "$stage/apply-state.tmp" "$state" || return 1
+    sync -- "$parent" || return 1
 }
 remove_state() {
     if test -e "$state" || test -L "$state"; then
         if is_owned_regular_0600 "$state"; then
             rm -f -- "$state"
-            sync -- "$parent"
+            sync -- "$parent" || :
         fi
     fi
 }
@@ -1332,12 +1332,27 @@ commit_transaction() {
     check_restart "$child" "$child_start" "The updated version of Okilum"
 }
 cleanup_unapplied() {
-    if test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
+    if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
         rm -f -- "$stage/previous.AppImage"
-        sync -- "$stage"
+        sync -- "$stage" || :
         clear_incoming_build_record_sh "$target"
-        remove_state
+        remove_state || :
     fi
+}
+refuse_before_swap() {
+    trap - EXIT
+    reason=$1
+    shift
+    printf '%s\n' "$reason" >&2 || :
+    cleanup_unapplied || :
+    if test ! -L "$target" && test -f "$target" && test -x "$target" &&
+        actual=$(sha256sum < "$target" 2>/dev/null) &&
+        test "${actual%% *}" = "$original"; then
+        relaunch_previous "$@"
+        exit 1
+    fi
+    restart_failed "$reason"
+    exit 1
 }
 trap cleanup_unapplied EXIT
 trap 'exit 1' HUP INT TERM
@@ -1353,11 +1368,11 @@ while kill -0 "$pid" 2>/dev/null; do
     sleep 1
 done
 # Revalidate both the original inode and the staged bytes immediately before rename.
-test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || { echo 'Unsafe link; refusing apply'; exit 1; }
-test "$target" -ef "$stage/previous.AppImage" || { echo 'Original changed; refusing apply'; exit 1; }
-# Only after the service gate. Keep the original log descriptor as tee's
-# stdout. GNU tee -p continues writing there if journald disconnects.
-if command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
+# Only after the service gate and shutdown wait. Keep the original log
+# descriptor as tee's stdout. GNU tee -p continues writing there if journald
+# disconnects. Mirror stdout too so every refusal and status line reaches the journal.
+if test ! -L "$stage" && test -d "$stage" &&
+    command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &&
     mkfifo -m 600 "$stage/stderr.pipe" "$stage/journal.pipe"; then
     (
         rm -f -- "$stage/stderr.pipe" "$stage/journal.pipe"
@@ -1365,20 +1380,27 @@ if command -v systemd-cat >/dev/null 2>&1 && tee -p </dev/null >/dev/null 2>&1 &
     ) 9>&- <"$stage/journal.pipe" &
     tee -p "$stage/journal.pipe" 9>&- <"$stage/stderr.pipe" >&2 &
     exec 2>"$stage/stderr.pipe"
+    exec 1>&2
 fi
+trap 'refuse_before_swap "Okilum could not apply the update before replacement." "$@"' EXIT
+test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap 'Unsafe link; refusing apply' "$@"
+test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap 'Original changed; refusing apply' "$@"
 if test -e "$state" || test -L "$state"; then
-    is_owned_regular_0600 "$state" || { echo 'Unsafe apply state; refusing apply'; exit 1; }
+    is_owned_regular_0600 "$state" || refuse_before_swap 'Unsafe apply state; refusing apply' "$@"
 fi
 # Hash stdin so checksum output never contains an escaped user pathname or a
 # newline-delimited checksum record built from one. Keep read/hash failures fatal.
-actual=$(sha256sum < "$stage/previous.AppImage"); actual=${actual%% *}
-test "$actual" = "$original" || exit 1
-actual=$(sha256sum < "$stage/new.AppImage"); actual=${actual%% *}
-test "$actual" = "$digest" || exit 1
-write_state applying 0 0
+actual=$(sha256sum < "$stage/previous.AppImage") || refuse_before_swap 'Could not verify original AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$original" || refuse_before_swap 'Original AppImage checksum mismatch; refusing apply' "$@"
+test -f "$stage/new.AppImage" || refuse_before_swap 'Staged AppImage missing; refusing apply' "$@"
+actual=$(sha256sum < "$stage/new.AppImage") || refuse_before_swap 'Could not verify staged AppImage; refusing apply' "$@"
+actual=${actual%% *}
+test "$actual" = "$digest" || refuse_before_swap 'Staged AppImage checksum mismatch; refusing apply' "$@"
+write_state applying 0 0 || refuse_before_swap 'Could not write apply state; refusing apply' "$@"
 # With explicit operands and no -f, coreutils sync uses fsync per file,
 # never syncfs of the entire busy filesystem. Persist the rename directory too.
-mv -f -- "$stage/new.AppImage" "$target"
+mv -f -- "$stage/new.AppImage" "$target" || refuse_before_swap 'Could not replace AppImage; refusing apply' "$@"
 trap 'restart_failed "Okilum could not finish the update or restart."' EXIT
 sync -- "$target" "$(dirname -- "$target")"
 if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expected-build"; then

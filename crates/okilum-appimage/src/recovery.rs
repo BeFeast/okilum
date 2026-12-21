@@ -2308,6 +2308,241 @@ chmod +x usr/bin/okilum
         }
     }
 
+    // Exercise pre-swap refusal paths (#4088) through the real APPLY script,
+    // gate, lock, and journal mirror.
+    fn apply_pre_swap_refusal(
+        current_image: &[u8],
+        fault: &str,
+        mutate: impl FnOnce(&Path, &Path),
+    ) -> (tempfile::TempDir, PathBuf) {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        executable(&target, current_image);
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+        executable(&stage.join("new.AppImage"), b"#!/bin/sh\nexit 0\n");
+        let new_sha = crate::sha(&stage.join("new.AppImage")).unwrap();
+        let old_sha = crate::sha(&target).unwrap();
+        executable(
+            &root.join("zenity"),
+            b"#!/bin/sh\necho \"$*\" > \"$OUT/dialog\"\n",
+        );
+        executable(
+            &root.join("systemd-cat"),
+            br#"#!/bin/sh
+printf '%s\n' "$*" > "$OUT/journal-args"
+cat > "$OUT/journal"
+touch "$OUT/drained"
+"#,
+        );
+        executable(
+            &root.join("sync"),
+            br#"#!/bin/sh
+case "$FAULT:$2" in
+    "state-sync:"*/apply-state.tmp) exit 1 ;;
+esac
+exec /usr/bin/sync "$@"
+"#,
+        );
+        executable(
+            &root.join("mv"),
+            br#"#!/bin/sh
+if [ "$FAULT" = mv ]; then
+    for arg do
+        case $arg in
+            "$OUT/Okilum.AppImage") exit 1 ;;
+        esac
+    done
+fi
+exec /usr/bin/mv "$@"
+"#,
+        );
+        mutate(root, &stage);
+        let lock = crate::update_lock(&target).unwrap();
+        let log = File::create(stage.join("apply.log")).unwrap();
+        let mut command = crate::helper_command(crate::apply_script());
+        command
+            .env("OUT", root)
+            .env("FAULT", fault)
+            .env("DISPLAY", ":test")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(&new_sha)
+            .arg(&old_sha)
+            .args(["--vault", "path with spaces"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        let status = helper.wait().unwrap();
+        assert!(!status.success(), "pre-swap refusal must exit non-zero");
+        wait_for_file(&root.join("drained"), Duration::from_secs(3));
+        (dir, stage)
+    }
+
+    const HEALTHY_CURRENT_IMAGE: &[u8] = br#"#!/bin/sh
+fd9=closed
+if test -e /proc/$$/fd/9; then fd9=present; fi
+printf '%s|%s|%s|%s\n' "${OKILUM_APPIMAGE_ROLLED_BACK:-}" "$fd9" "$1" "$2" > "$OUT/launched"
+exec >/dev/null 2>&1
+sleep 3
+"#;
+
+    fn assert_pre_swap_relaunched_and_logged(dir: &Path, stage: &Path, expected_reason: &str) {
+        let target = dir.join("Okilum.AppImage");
+        assert_eq!(fs::read(&target).unwrap(), HEALTHY_CURRENT_IMAGE);
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
+        assert!(!stage.join("previous.AppImage").exists());
+        assert!(
+            !dir.join("dialog").exists(),
+            "healthy relaunch must not warn"
+        );
+        let launched = fs::read_to_string(dir.join("launched")).unwrap();
+        assert_eq!(
+            launched,
+            format!("{}|closed|--vault|path with spaces\n", stage.display())
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("journal-args")).unwrap().trim(),
+            "-t okilum-appimage-update"
+        );
+        for path in [stage.join("apply.log"), dir.join("journal")] {
+            let log = fs::read_to_string(&path).unwrap();
+            assert!(
+                log.contains(expected_reason),
+                "{expected_reason:?} missing from {}: {log}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_new_checksum_mismatch_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |_root, stage| {
+            fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(
+            dir.path(),
+            &stage,
+            "Staged AppImage checksum mismatch",
+        );
+    }
+
+    #[test]
+    fn apply_pre_swap_missing_staged_image_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |_root, stage| {
+            fs::remove_file(stage.join("new.AppImage")).unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Staged AppImage missing");
+    }
+
+    #[test]
+    fn apply_pre_swap_state_write_failure_relaunches_current_and_logs() {
+        let (dir, stage) =
+            apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "state-sync", |_root, _stage| {});
+        assert!(!apply_state_path(&dir.path().join("Okilum.AppImage"))
+            .unwrap()
+            .exists());
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Could not write apply state");
+    }
+
+    #[test]
+    fn apply_pre_swap_mv_failure_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "mv", |_root, _stage| {});
+        assert!(!apply_state_path(&dir.path().join("Okilum.AppImage"))
+            .unwrap()
+            .exists());
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Could not replace AppImage");
+    }
+
+    #[test]
+    fn apply_pre_swap_unsafe_apply_state_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+            let state = apply_state_path(&root.join("Okilum.AppImage")).unwrap();
+            fs::write(&state, b"foreign").unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
+        });
+        let state = apply_state_path(&dir.path().join("Okilum.AppImage")).unwrap();
+        assert_eq!(fs::read(&state).unwrap(), b"foreign");
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Unsafe apply state");
+    }
+
+    #[test]
+    fn apply_pre_swap_unsafe_staged_link_relaunches_current_and_logs() {
+        let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, stage| {
+            let other = root.join("other.AppImage");
+            executable(&other, b"#!/bin/sh\nexit 0\n");
+            fs::remove_file(stage.join("new.AppImage")).unwrap();
+            std::os::unix::fs::symlink(&other, stage.join("new.AppImage")).unwrap();
+        });
+        assert_pre_swap_relaunched_and_logged(dir.path(), &stage, "Unsafe link");
+    }
+
+    #[test]
+    fn apply_pre_swap_original_changed_warns_without_launching_and_logs() {
+        for (same_inode, expected_reason) in [
+            (false, "Original changed"),
+            (true, "Original AppImage checksum mismatch"),
+        ] {
+            let (dir, stage) = apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+                let target = root.join("Okilum.AppImage");
+                let external = b"#!/bin/sh\ntouch \"$OUT/launched\"\n";
+                if same_inode {
+                    fs::write(&target, external).unwrap();
+                } else {
+                    let replacement = root.join("external.AppImage");
+                    executable(&replacement, external);
+                    fs::rename(&replacement, &target).unwrap();
+                }
+            });
+            let root = dir.path();
+            assert!(!root.join("launched").exists());
+            assert!(root.join("dialog").exists());
+            assert_eq!(
+                fs::read_to_string(root.join("journal-args"))
+                    .unwrap()
+                    .trim(),
+                "-t okilum-appimage-update"
+            );
+            for path in [stage.join("apply.log"), root.join("journal")] {
+                let log = fs::read_to_string(&path).unwrap();
+                assert!(
+                    log.contains(expected_reason),
+                    "{expected_reason:?} missing from {}: {log}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_refusal_shows_dialog_if_relaunch_exits() {
+        let failing_current = b"#!/bin/sh\ntouch \"$OUT/launched\"\nexit 23\n";
+        let (dir, stage) = apply_pre_swap_refusal(failing_current, "", |_root, stage| {
+            fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+        });
+        let root = dir.path();
+        assert!(root.join("launched").exists());
+        assert!(root.join("dialog").exists());
+        for path in [stage.join("apply.log"), root.join("journal")] {
+            let log = fs::read_to_string(&path).unwrap();
+            assert!(
+                log.contains("Staged AppImage checksum mismatch"),
+                "reason missing from {}: {log}",
+                path.display()
+            );
+            assert!(
+                log.contains("exited during restart (status 23)"),
+                "exit notice missing from {}: {log}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn apply_early_exit_restores_and_relaunches_previous_automatically() {
         let dir = tempfile::tempdir().unwrap();
