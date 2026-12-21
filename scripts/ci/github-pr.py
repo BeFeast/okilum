@@ -79,7 +79,7 @@ def main():
         workflow = f'.github/workflows/forgejo-{lane}.yml'
         # #844: None for release producers and the shared fast ref.
         receipt = transport.Receipt.open(branch, sha, workflow)
-        transport.push_head(branch, sha, token)
+        transport.push_head(branch, sha, token, api=api if lane != 'fast' else None)
         pushed = True
         if lane == 'fast':
             result, message = fast_evidence.wait(api, branch, sha, timeout=max(1, 540 - (time.monotonic() - started)))
