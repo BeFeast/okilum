@@ -918,10 +918,10 @@ pub fn render_hint_line(text: String, muted: Hsla) -> AnyElement {
 
 pub fn render_note_row(row: Stateful<Div>, entry: &NavEntry, muted: Hsla) -> Stateful<Div> {
     row.child(
-        Icon::new(if entry.folder {
-            IconName::Folder
+        (if entry.folder {
+            Icon::new(IconName::Folder)
         } else {
-            IconName::FileText
+            crate::file_glyph::for_path(&entry.path)
         })
         .small()
         .text_color(muted),

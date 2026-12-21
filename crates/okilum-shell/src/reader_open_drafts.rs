@@ -629,6 +629,7 @@ impl Reader {
                     let close_reader = reader.clone();
                     let root = vault_root.clone();
                     okilum_shell_kit::reader_open_drafts_ui::OpenDraftRowView {
+                        glyph: okilum_shell_kit::file_glyph::for_path(&key),
                         key,
                         label: row.label,
                         suffix: row.suffix,
