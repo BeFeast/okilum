@@ -184,10 +184,28 @@ PUSH_ATTEMPTS = 3
 PUSH_RETRY_SECONDS = 15
 
 
-def push_head(branch, sha, token, *, sleep=time.sleep):
+def has_commit(api, sha):
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return False
+    try:
+        commit = api.request("git/commits/" + sha)
+    except Unavailable:
+        return False
+    return isinstance(commit, dict) and commit.get("sha") == sha
+
+
+def push_head(branch, sha, token, *, sleep=time.sleep, api=None):
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if actual != sha:
         raise ValueError("Checkout is not the requested PR head")
+    if api is not None:
+        try:
+            api.request("git/refs", "POST", {"ref": "refs/heads/" + branch, "sha": sha})
+            return
+        except RateLimitExhausted:
+            raise
+        except Unavailable:
+            pass
     with tempfile.TemporaryDirectory(prefix="okilum-github-") as directory:
         askpass = Path(directory) / "askpass"
         askpass.write_text('#!/usr/bin/env python3\nimport os,sys\n'
@@ -461,8 +479,14 @@ class Receipt:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["run", "cleanup"])
+    parser.add_argument("command", choices=["run", "cleanup", "has-commit"])
     args = parser.parse_args()
+    if args.command == "has-commit":
+        try:
+            api = GitHub()
+            raise SystemExit(0 if has_commit(api, os.environ.get("PR_HEAD_SHA", "")) else 1)
+        except Unavailable:
+            raise SystemExit(1)
     if args.command == "cleanup":
         api = GitHub()
         api.log_quota()
