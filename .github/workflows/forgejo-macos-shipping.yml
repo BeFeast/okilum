@@ -156,9 +156,21 @@ jobs:
           if-no-files-found: error
           # macos-release.yml waits up to 100 minutes for this hosted artifact and fetches it for beta.
           retention-days: 3
+      - name: Detect macOS dSYM symbols archive
+        id: dsym
+        if: inputs.verify_only != 'true'
+        shell: bash
+        # hashFiles() over the dSYM archives timed out after 120 s (run 50797320459) and failed the job;
+        # a plain existence check is enough to decide whether to upload.
+        run: |
+          if compgen -G 'dist/macos-dsym/*' > /dev/null; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Upload macOS dSYM symbols artifact
         # Older product sources/scripts predate package-dsym; skip cleanly when no dSYM archive was produced.
-        if: inputs.verify_only != 'true' && hashFiles('dist/macos-dsym/*') != ''
+        if: inputs.verify_only != 'true' && steps.dsym.outputs.present == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: macos-dsym-${{ inputs.source }}-${{ inputs.build }}

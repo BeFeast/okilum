@@ -195,6 +195,10 @@ class ShippingPolicy(unittest.TestCase):
         self.assertIn("path: dist/macos-dsym/*", gh)
         self.assertLess(gh.index("path: dist/macos-dsym/*"),
                         gh.index("- name: Remove ephemeral signing material"))
+        # hashFiles() over the dSYM archives timed out after 120 s on the hosted runner and failed
+        # shipping (run 50797320459); the upload must be gated by a cheap existence check instead.
+        self.assertNotIn("hashFiles('dist/macos-dsym", gh)
+        self.assertIn("steps.dsym.outputs.present == 'true'", gh)
 
     def test_macos_release_strips_and_splits_dsym_before_signing_without_changing_other_platforms(self):
         root = Path(__file__).resolve().parents[2]
