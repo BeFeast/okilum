@@ -59,7 +59,7 @@ mod reader_note_share;
 mod reader_spellcheck;
 use okilum_shell_viewers::{
     reader_audio, reader_canvas, reader_drawing, reader_html, reader_image, reader_media,
-    reader_plain_text, reader_segmented, reader_status_line, reader_url,
+    reader_plain_text, reader_segmented, reader_shortcut, reader_status_line, reader_url,
 };
 mod reader_archive;
 mod reader_archive_vault;

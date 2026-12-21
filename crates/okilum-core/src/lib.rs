@@ -98,6 +98,7 @@ pub mod render;
 pub mod search;
 pub mod search_snippet;
 pub mod shell_integration;
+pub mod shell_link;
 #[cfg(all(unix, feature = "brain"))]
 pub mod source;
 pub mod source_classifier;
