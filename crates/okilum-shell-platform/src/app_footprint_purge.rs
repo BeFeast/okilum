@@ -1263,10 +1263,12 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().to_path_buf();
-            let state = base.join("state/okilum");
-            let note = base.join("Notes/edited.md");
+            // Native separators: the notice names the journal as the purge
+            // found it on disk, and Windows spells that with `\` (#4016).
+            let state = base.join("state").join("okilum");
+            let note = base.join("Notes").join("edited.md");
             write(&note, "saved text");
-            let journal = state.join("editor-drafts/k1.json");
+            let journal = state.join("editor-drafts").join("k1.json");
             let journal_text =
                 serde_json::json!({"path": note, "base": "saved text", "text": "only copy"})
                     .to_string();
