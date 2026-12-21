@@ -169,6 +169,8 @@ pub mod reader_open {
     }
 }
 
+// The shell's `reader_sync_conflicts` module is Linux-only (lib.rs).
+#[cfg(target_os = "linux")]
 pub mod reader_sync_conflicts {
     pub fn recover_before_open(opts: &super::Opts) -> Vec<String> {
         crate::reader_sync_conflicts::recover_before_open(&super::opts(opts))
