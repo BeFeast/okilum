@@ -514,13 +514,11 @@ class AppActivityTests(unittest.TestCase):
     def idle(self, seconds):
         return subprocess.CompletedProcess([], 0, f' | "HIDIdleTime" = {int(seconds * 1_000_000_000)}\n')
 
-    def test_other_foreground_apps_need_no_global_idle_probe(self):
+    def test_an_app_in_the_background_reports_the_idle_time_of_the_whole_mac(self):
         with patch.object(MODULE['subprocess'], 'run', side_effect=[
-                self.identity('com.example.t3'), self.identity('com.example.browser')]) as run:
-            self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'background 0')
-            self.assertEqual(run.call_count, 2)
+                self.identity('com.example.t3'), self.idle(7), self.identity('com.example.browser')]) as run:
+            self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'background 7')
             for call in run.call_args_list:
-                self.assertEqual(call.args[0][:3], ['osascript', '-l', 'JavaScript'])
                 self.assertEqual(call.kwargs['timeout'], 3)
         source = MODULE['FRONTMOST_IDENTITY']
         self.assertIn('NSWorkspace.sharedWorkspace.frontmostApplication', source)
@@ -536,12 +534,12 @@ class AppActivityTests(unittest.TestCase):
                 self.assertEqual(run.call_args_list[1].args[0], ['ioreg', '-c', 'IOHIDSystem'])
 
     def test_switching_into_okilum_or_changing_its_pid_cannot_inherit_idle(self):
-        for replies in ([self.identity('com.example.t3'), self.identity()],
+        for replies in ([self.identity('com.example.t3'), self.idle(120), self.identity()],
                         [self.identity(), self.idle(120), self.identity(pid=601)]):
             with self.subTest(replies=replies), patch.object(MODULE['subprocess'], 'run', side_effect=replies):
                 self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'unknown 0')
 
-    def test_switching_out_of_okilum_allows_other_app_activity(self):
+    def test_switching_out_of_okilum_is_background(self):
         with patch.object(MODULE['subprocess'], 'run', side_effect=[
                 self.identity(), self.idle(0), self.identity('com.example.t3')]):
             self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'background 0')
@@ -557,7 +555,8 @@ class AppActivityTests(unittest.TestCase):
         for replies in ([self.identity(), subprocess.TimeoutExpired('ioreg', 3)],
                         [self.identity(), subprocess.CompletedProcess([], 0, 'missing idle')],
                         [self.identity(), self.idle(120), subprocess.TimeoutExpired('osascript', 3)],
-                        [self.identity('com.example.t3'), subprocess.CompletedProcess([], 0, '{}')]):
+                        [self.identity('com.example.t3'), self.idle(120), subprocess.CompletedProcess([], 0, '{}')],
+                        [self.identity('com.example.t3'), subprocess.TimeoutExpired('ioreg', 3)]):
             with self.subTest(replies=replies), patch.object(MODULE['subprocess'], 'run', side_effect=replies):
                 self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'unknown 0')
 
@@ -648,6 +647,7 @@ def quit_block():
 
 class SprintQuitTests(unittest.TestCase):
     '''App-use protection, identity-bound signals, no SIGKILL and helper restart.'''
+    REOPEN = 'open -g /Applications/Okilum.app'
     START = 'Fri Nov 13 15:56:48 2026'
     APP = '501 UID Sat Nov 14 08:00:00 2026 /Applications/Okilum.app/Contents/MacOS/okilum\n'
     HELPER = '502 UID Fri Nov 13 15:56:48 2026 /Applications/Okilum.app/Contents/MacOS/okilum-sync-supervisor\n'
@@ -656,7 +656,7 @@ class SprintQuitTests(unittest.TestCase):
               'Okilum.app/Contents/MacOS/okilum\n')
     OTHER_USER = '505 0 Sat Nov 14 08:00:00 2026 /Applications/Okilum.app/Contents/MacOS/okilum\n'
 
-    def run_call(self, processes, call='stop_installed_app', quit='ignore', idle='120', stops_on='', env_extra=None, **mock):
+    def run_call(self, processes, call='stop_installed_app', quit='ignore', idle='900', stops_on='', env_extra=None, **mock):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             (state / 'processes').write_text(processes)
@@ -674,7 +674,7 @@ class SprintQuitTests(unittest.TestCase):
             if env_extra:
                 env.update(env_extra)
             command = ('set -Eeuo pipefail\nreporter="$MOCK_STATE/reporter.py"\n' + QUIT_MOCKS + quit_block() +
-                       '\nstatus=0; ' + call + ' || status=$?; echo RESULT=$status\n')
+                       '\nstatus=0; ' + call + ' || status=$?; echo RESULT=$status\nreopen_closed_app\n')
             result = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True, timeout=60)
             read = lambda name: (state / name).read_text().split('\n') if (state / name).exists() else []
             self.assertEqual(sorted(p.name for p in state.glob('okilum-launchctl.*')), [], 'temp file removed')
@@ -684,7 +684,7 @@ class SprintQuitTests(unittest.TestCase):
     def signals(self, calls):
         return [c for c in calls if c.startswith('-')]
 
-    # Finding 1: nothing, not even Quit, before >= 60 s idle; idle re-read before the replacement.
+    # Finding 1: nothing, not even Quit, before 10 idle minutes of the whole Mac; idle re-read before the replacement.
     def test_active_user_gets_no_quit_and_no_signal_and_the_sprint_defers(self):
         result, calls, sleeps, processes, events = self.run_call(self.APP, idle='0', stops_on='TERM KILL')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
@@ -695,19 +695,19 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(processes, self.APP)
 
     def test_quit_is_sent_only_once_the_user_is_idle(self):
-        result, calls, sleeps, _, _ = self.run_call(self.APP, quit='cancel-then-exit', idle='5 5 61', exit_after=2)
+        result, calls, sleeps, _, _ = self.run_call(self.APP, quit='cancel-then-exit', idle='5 5 601', exit_after=2)
         self.assertIn('RESULT=0', result.stdout, result.stderr)
         self.assertEqual(sleeps[:2], ['5', '5'])
-        self.assertIn('foreground, idle 61s; asking Okilum to quit', result.stdout)
-        self.assertEqual(calls, ['quit'])
+        self.assertIn('foreground, idle 601s; asking Okilum to quit', result.stdout)
+        self.assertEqual(calls, ['quit', self.REOPEN])
 
     def test_self_exit_after_quit_still_rechecks_idle_before_replacement(self):
         # -128, then Okilum exits by itself 20 s later; the user is back at the replacement.
         result, calls, sleeps, _, _ = self.run_call(
-            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='120 0')
+            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=20, idle='900 0')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertIn('right before the replacement; the previous Okilum is still installed.', result.stdout)
-        self.assertEqual(calls, ['quit'])
+        self.assertEqual(calls, ['quit', self.REOPEN], 'the previous Okilum is open again')
         self.assertEqual(sleeps, ['1'] * 20)
 
     def test_self_exit_after_20_s_with_idle_user_proceeds_without_signal(self):
@@ -716,7 +716,7 @@ class SprintQuitTests(unittest.TestCase):
             stops_on='TERM KILL')
         self.assertIn('RESULT=0', result.stdout, result.stderr)
         self.assertIn('User canceled. (-128)', result.stdout)
-        self.assertEqual(calls, ['quit'])
+        self.assertEqual(calls, ['quit', self.REOPEN])
         self.assertEqual(sleeps, ['1'] * 20)
         self.assertEqual(processes, self.HELPER)
 
@@ -736,69 +736,72 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(self.signals(calls), ['-TERM 501'])
 
     def test_user_back_before_sigterm_gets_no_signal(self):
-        result, calls, _, processes, _ = self.run_call(self.APP, idle='120 0', stops_on='TERM')
+        result, calls, _, processes, _ = self.run_call(self.APP, idle='900 0', stops_on='TERM')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertIn('idle 0s < 60s); Okilum was not sent SIGTERM', result.stdout)
+        self.assertIn('idle 0s < 600s); Okilum was not sent SIGTERM', result.stdout)
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, self.APP)
 
     def test_the_signal_logs_the_idle_read_that_allowed_it(self):
-        result, _, _, _, _ = self.run_call(self.APP, idle='61 75', stops_on='TERM')
-        self.assertIn('SIGTERM pid 501 (activity foreground, idle 75s)', result.stdout)
+        result, _, _, _, _ = self.run_call(self.APP, idle='601 675', stops_on='TERM')
+        self.assertIn('SIGTERM pid 501 (activity foreground, idle 675s)', result.stdout)
 
-    def test_other_foreground_app_allows_quit_and_replacement_even_with_zero_global_idle(self):
-        result, calls, _, processes, _ = self.run_call(
-            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
-            idle='0', foreground='t3')
-        self.assertIn('RESULT=0', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit'])
-        self.assertEqual(processes, '')
-        self.assertIn('activity: background', result.stdout)
-
-    def test_no_launch_defers_when_okilum_is_frontmost_without_quit_or_sigterm(self):
-        # #3585: in windowless mode, a frontmost Okilum must never be quit (even if idle >= 60s).
-        for idle in ('0', '120'):
+    def test_an_open_okilum_behind_another_app_is_left_alone_while_the_mac_is_in_use(self):
+        # 22.12: the Sprint closed an Okilum that was open behind another app and left it closed.
+        for idle in ('0', '599'):
             with self.subTest(idle=idle):
+                result, calls, _, processes, events = self.run_call(
+                    self.APP, call='close_for_replacement', idle=idle, foreground='t3', stops_on='TERM')
+                self.assertIn('RESULT=75', result.stdout, result.stderr)
+                self.assertIn('the Mac is in use', result.stdout)
+                self.assertEqual((calls, events, processes), ([], '', self.APP))
+
+    def test_an_unattended_mac_gets_the_new_build_and_okilum_opens_again(self):
+        for foreground in ('t3', 'okilum'):
+            with self.subTest(foreground=foreground):
+                result, calls, _, _, _ = self.run_call(
+                    self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2, foreground=foreground)
+                self.assertIn('RESULT=0', result.stdout, result.stderr)
+                self.assertEqual(calls, ['quit', self.REOPEN])
+                self.assertIn('is open again', result.stdout)
+
+    def test_a_closed_okilum_is_not_opened(self):
+        result, calls, _, _, _ = self.run_call(self.HELPER, call='close_for_replacement', idle='0', foreground='t3')
+        self.assertIn('RESULT=0', result.stdout, result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_no_launch_never_closes_an_open_okilum(self):
+        # #3585: a windowless install may not open Okilum again, so it may not close it.
+        for foreground in ('okilum', 't3'):
+            with self.subTest(foreground=foreground):
                 result, calls, sleeps, processes, events = self.run_call(
-                    self.APP, call='close_for_replacement', idle=idle, foreground='okilum',
+                    self.APP, call='close_for_replacement', foreground=foreground,
                     stops_on='TERM', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})
                 self.assertIn('RESULT=75', result.stdout, result.stderr)
-                self.assertEqual(events, '', 'no AppleEvent when frontmost in NO_LAUNCH mode')
-                self.assertEqual(calls, [], 'no Quit or SIGTERM when frontmost in NO_LAUNCH mode')
-                self.assertEqual(sleeps, [], 'defer immediately instead of waiting 120s')
-                self.assertEqual(processes, self.APP)
-        # Background Okilum in NO_LAUNCH mode still quits cleanly so the swap can proceed.
-        result, calls, _, processes, _ = self.run_call(
-            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
-            idle='0', foreground='t3', env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})
-        self.assertIn('RESULT=0', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit'])
-        self.assertEqual(processes, '')
+                self.assertEqual((calls, sleeps, events, processes), ([], [], '', self.APP))
 
-    def test_return_to_active_okilum_before_sigterm_blocks_signal(self):
-        result, calls, _, processes, _ = self.run_call(
-            self.APP, idle='0', foreground='t3 t3 okilum okilum', stops_on='TERM')
+    def test_input_before_sigterm_blocks_the_signal(self):
+        result, calls, _, processes, _ = self.run_call(self.APP, idle='900 0', foreground='t3', stops_on='TERM')
         self.assertIn('RESULT=75', result.stdout, result.stderr)
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, self.APP)
 
-    def test_return_to_active_okilum_before_replacement_leaves_old_bundle_installed(self):
-        result, calls, _, _, _ = self.run_call(
-            self.APP, call='close_for_replacement', quit='cancel-then-exit', exit_after=2,
-            idle='0', foreground='t3 t3 okilum okilum')
-        self.assertIn('RESULT=75', result.stdout, result.stderr)
-        self.assertEqual(calls, ['quit'])
+    def test_every_exit_of_the_sprint_opens_okilum_again(self):
+        trap = SCRIPT.read_text().split('sprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT', 1)[0]
+        tail = trap.rsplit('\n    fi\n', 1)[-1]
+        self.assertIn('reopen_closed_app', tail, 'outside the deferral and failure branches')
+        self.assertLess(trap.index('restore_sprint_app'), trap.index('reopen_closed_app'))
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
                  dict(foreground='t3 t3 unknown', expected=['quit']),
                  dict(foreground='t3 t3 unknown', call='close_for_replacement',
                       quit='cancel-then-exit', exit_after=2,
-                      expected=['quit'])]
+                      expected=['quit', self.REOPEN])]
         for case in cases:
             expected = case.pop('expected')
             with self.subTest(case=case):
-                result, calls, _, _, _ = self.run_call(self.APP, idle='0', **case)
+                result, calls, _, _, _ = self.run_call(self.APP, **case)
                 self.assertIn('RESULT=75', result.stdout, result.stderr)
                 self.assertIn('probe unavailable', result.stdout)
                 self.assertEqual(calls, expected)
@@ -954,7 +957,7 @@ class SprintQuitTests(unittest.TestCase):
                 env = dict(os.environ, OKILUM_SPRINT_QUIT_WAIT='1', OKILUM_SPRINT_IDLE_WAIT='0',
                            OKILUM_SPRINT_TERM_GRACE='5')
                 command = ('set -Eeuo pipefail\napp="$1"\n' + quit_block() +
-                           '\nread_app_activity() { APP_ACTIVITY=background; APP_IDLE=0; }\n'
+                           '\nread_app_activity() { APP_ACTIVITY=background; APP_IDLE=900; }\n'
                            '\nprintf "pids=%s\\n" "$(installed_app_pids | tr "\\n" " ")"'
                            '\nstatus=0; stop_installed_app || status=$?; echo RESULT=$status\n')
                 result = subprocess.run(['/bin/bash', '-c', command, 'native', str(app)], env=env,
