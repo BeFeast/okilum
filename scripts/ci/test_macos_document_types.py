@@ -73,6 +73,19 @@ class DocumentTypesTests(unittest.TestCase):
         self.assertEqual(info['CFBundleShortVersionString'], '0.1.28469')
         # #3769: the updater refuses a higher-numbered beta of these commits.
         self.assertEqual(info['OkilumSourceAncestors'], older)
+        self.assertIn('SUFeedURL', info)
+
+    def test_a_shared_sprint_build_offers_no_update(self):
+        source = (ROOT / 'scripts/dev/okilum-sprint.sh').read_text()
+        program = source.split('python3 - "$bundle_stage" "$sha" "$build" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            (stage / 'Contents').mkdir()
+            subprocess.run(['python3', '-', str(stage), 'test-source', '28469'], input=program, text=True, cwd=ROOT,
+                           check=True, env={**os.environ, 'OKILUM_SPRINT_HOLD_UPDATES': '1'})
+            info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
+        self.assertNotIn('SUFeedURL', info)
+        self.assertEqual(info['CFBundleIdentifier'], 'com.befeast.okilum')
 
 
 if __name__ == '__main__':

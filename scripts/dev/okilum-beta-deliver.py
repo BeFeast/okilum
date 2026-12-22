@@ -1129,6 +1129,30 @@ def note_once(settings, key, text):
 
 # ------------------------------------------------------------------- main
 
+def held(settings):
+    """Until when betas wait, or None.
+
+    A shared local build carries fixes that main does not have yet, and a beta
+    would take them away. Whoever installs such builds keeps the hold: line one
+    is a deadline with an offset, counted for at most 7 days from the last
+    write, so a forgotten hold ends by itself. An unreadable one holds for a day.
+    """
+    path = settings.own_state / 'hold'
+    try:
+        written = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+        first = path.read_text(errors='replace').partition('\n')[0].strip()
+    except FileNotFoundError:
+        return None
+    try:
+        until = datetime.datetime.fromisoformat(first.replace('Z', '+00:00'))
+        if until.tzinfo is None:
+            raise ValueError('no offset')
+        until = min(until, written + datetime.timedelta(days=7))
+    except ValueError:
+        until = written + datetime.timedelta(days=1)
+    return until if until > now() else None
+
+
 def deliver(settings, proc='/proc'):
     if not settings.image.is_file():
         return 'no managed Okilum AppImage'
@@ -1139,6 +1163,9 @@ def deliver(settings, proc='/proc'):
     note_check(settings, feed=build, installed=current)
     if current is not None and current >= build:
         return f'up to date ({current})'
+    if until := held(settings):
+        note_once(settings, f'held-{build}', f'build {build} waits: a shared build with unmerged fixes is installed ({settings.own_state / "hold"})')
+        return f'held until {until.astimezone():%d.%m %H:%M}'
     if failures(settings, build) >= settings.max_failures:
         note_once(settings, f'gave-up-{build}', f'skipped build {build}: {settings.max_failures} failed attempts')
         return 'gave up on this build'
