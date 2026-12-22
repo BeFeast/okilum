@@ -377,11 +377,16 @@ struct FeedbackWindow {
     _state: Subscription,
 }
 impl Render for FeedbackWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view.clone();
         let p = brand::palette(cx);
+        // A tiling compositor decorates the window itself but may draw no
+        // border, and the form has its owner's background color (#4172).
+        let own_frame = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), gpui::Decorations::Server);
         v_flex()
             .size_full()
+            .when(own_frame, |view| view.border_1().border_color(p.border))
             .bg(p.surface)
             .text_color(p.text)
             .key_context("OkilumFeedbackWindow")
