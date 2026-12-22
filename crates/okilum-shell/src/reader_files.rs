@@ -681,6 +681,9 @@ impl Reader {
                     .audio
                     .as_ref()
                     .map(|audio| audio.read(cx).focus_handle().clone());
+                // The link under the pointer goes away with the note, so its
+                // hover card gets no leave event (#4171).
+                self.clear_hover(cx);
                 self.pane.file_preview = Some(preview);
                 self.resolve_json_viewer(tree_had_focus, window, cx);
                 // The notes linking here are this file's, never the last note's (#2885).
