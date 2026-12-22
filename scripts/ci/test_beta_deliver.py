@@ -608,6 +608,44 @@ class Delivery(unittest.TestCase):
         (self.settings.own_state / 'hold').unlink()
         self.assertEqual(self.deliver(), 'installed 7760')
 
+    def test_a_hold_set_during_the_idle_wait_keeps_the_app_open(self):
+        self.open_window()
+        self.on_wait = lambda: self.hold('')
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [], []))
+
+    def test_a_hold_set_after_the_quit_reopens_the_shared_build(self):
+        self.open_window()
+        self.on_quit = lambda: self.hold('')
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.signals, self.launches), (self.old, [[51058]], [(self.old, None)]))
+        self.assertEqual(self.stages(), [])
+        self.assertIn('build 7760 waits', self.log())
+        self.assertIn('reopened', self.log())
+
+    def test_a_hold_set_before_the_locks_keeps_a_closed_app_closed(self):
+        locks = D.install_locks
+
+        def late(*args):
+            self.hold('')
+            return locks(*args)
+        self.patch('install_locks', late)
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual((self.image.read_bytes(), self.launches, self.stages()), (self.old, [], []))
+
+    def test_hold_deadline_forms(self):
+        utc = datetime.datetime.now(datetime.timezone.utc)
+        later = (utc + datetime.timedelta(days=3)).replace(microsecond=0, tzinfo=None).isoformat()
+        for text, days in ((later + 'Z', 3), (later, 1)):       # without an offset: one day
+            with self.subTest(text=text):
+                self.hold(text)
+                self.assertAlmostEqual((D.held(self.settings) - utc).total_seconds(), days * 86400, delta=60)
+
+    def test_an_unreadable_hold_lasts_a_day(self):
+        (self.settings.own_state / 'hold').mkdir(parents=True)
+        self.assertRegex(self.deliver(), r'^held until ')
+        self.assertEqual(self.image.read_bytes(), self.old)
+
     def test_a_hold_ends_by_itself(self):
         at = lambda days: (datetime.datetime.now().astimezone() + datetime.timedelta(days=days)).isoformat()
         for text, age in ((at(-1), 2), (at(30), 8), ('not a date', 2)):

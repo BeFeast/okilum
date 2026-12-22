@@ -1140,9 +1140,14 @@ def held(settings):
     path = settings.own_state / 'hold'
     try:
         written = datetime.datetime.fromtimestamp(path.stat().st_mtime, datetime.timezone.utc)
+    except FileNotFoundError:
+        return None
+    try:
         first = path.read_text(errors='replace').partition('\n')[0].strip()
     except FileNotFoundError:
         return None
+    except OSError:
+        first = ''
     try:
         until = datetime.datetime.fromisoformat(first.replace('Z', '+00:00'))
         if until.tzinfo is None:
@@ -1151,6 +1156,12 @@ def held(settings):
     except ValueError:
         until = written + datetime.timedelta(days=1)
     return until if until > now() else None
+
+
+def wait_for_hold(settings, build, until, reopened=''):
+    note_once(settings, f'held-{build}', f'build {build} waits: a shared build with unmerged fixes is installed'
+              f' ({settings.own_state / "hold"}){reopened}')
+    return f'held until {until.astimezone():%d.%m %H:%M}'
 
 
 def deliver(settings, proc='/proc'):
@@ -1164,8 +1175,7 @@ def deliver(settings, proc='/proc'):
     if current is not None and current >= build:
         return f'up to date ({current})'
     if until := held(settings):
-        note_once(settings, f'held-{build}', f'build {build} waits: a shared build with unmerged fixes is installed ({settings.own_state / "hold"})')
-        return f'held until {until.astimezone():%d.%m %H:%M}'
+        return wait_for_hold(settings, build, until)
     if failures(settings, build) >= settings.max_failures:
         note_once(settings, f'gave-up-{build}', f'skipped build {build}: {settings.max_failures} failed attempts')
         return 'gave up on this build'
@@ -1203,6 +1213,9 @@ def deliver(settings, proc='/proc'):
                 current = installed_build(settings.image, release)
                 if current is not None and current >= build:
                     return f'up to date ({current})'
+                # So may a shared build.
+                if until := held(settings):
+                    return wait_for_hold(settings, build, until)
                 quit_how = quit_app(proc, lock, settings.image, watch, settings.term_wait)
         if not idle:
             note_once(settings, f'busy-{build}', f'build {build} waits: user active for {settings.idle_wait:.0f} s')
@@ -1236,7 +1249,7 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
     lock = lock or str(settings.app_state / INSTANCE_LOCK)
     summary = (f'build {build} source {release["source"][:9]} · beta published {clock(published)}'
                f' · seen {clock(seen)} · {idle_wait} · quit {quit_how}')
-    restored, newer = False, None
+    restored, newer, until = False, None, None
     with install_locks(settings.image, settings.lock_wait) as release_install:
         # Under both locks: an in-app update made while this run waited is never
         # replaced by an older or equal build.
@@ -1247,6 +1260,8 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
         elif running:
             # Opened (or restarted) after the quit: installing now would leave it on
             # the old build with nobody to reopen it. The next idle quit takes it.
+            pass
+        elif until := held(settings):
             pass
         else:
             stage, previous_build = apply(settings, release, payload)
@@ -1284,6 +1299,8 @@ def install(settings, release, payload, windows, published, seen, idle_wait, qui
         reopened = f', reopened (unit {launch(settings.image)})' if windows else ''
         log_line(settings, f'build {build} not installed: build {newer} is already installed{reopened}')
         return f'up to date ({newer})'
+    if until:
+        return wait_for_hold(settings, build, until, f', reopened (unit {launch(settings.image)})' if windows else '')
     reopened = launch(settings.image)
     log_line(settings, f'FAILED {summary} · exited before confirming its start ({unit}); '
              + ('previous AppImage restored' if restored else 'AppImage changed meanwhile, left as is')
