@@ -53,6 +53,14 @@ impl FrameRate {
         Self(fps.min(60.))
     }
 
+    /// The first filter of every decoder. Without `start_time` a decoder that
+    /// starts inside a gap of a variable-rate clip moves the next frame up to
+    /// the start, and the rest of the picture runs ahead of the sound.
+    fn filter(self, from: Duration) -> String {
+        let start = if from.is_zero() { "" } else { ":start_time=0" };
+        format!("fps={}{start}", self.0)
+    }
+
     fn pts(self, index: u64) -> Duration {
         Duration::from_secs_f64(index as f64 / self.0)
     }
@@ -86,7 +94,7 @@ impl Turn {
 
     /// FFmpeg filters that scale on the GPU, then download and turn the small
     /// frame. `size` is the displayed size, after the turn.
-    fn gpu_filter(self, fps: f64, (width, height): (u32, u32)) -> String {
+    fn gpu_filter(self, fps: &str, (width, height): (u32, u32)) -> String {
         let (w, h, turn) = match self {
             Self::None => (width, height, ""),
             Self::Clockwise => (height, width, "transpose=clock,"),
@@ -94,7 +102,7 @@ impl Turn {
             Self::Counterclockwise => (height, width, "transpose=cclock,"),
         };
         format!(
-            "fps={fps},scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,{turn}scale={width}:{height},setsar=1"
+            "{fps},scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,{turn}scale={width}:{height},setsar=1"
         )
     }
 }
@@ -852,6 +860,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
     let mut codec = None;
     let mut display_size = None;
     let mut turn = None;
+    let mut source_rate = FrameRate::default().0;
     // The mapped stream, which need not be the first stream when cover art exists.
     if let Some(stream_id) = input
         .split("Stream mapping:")
@@ -889,15 +898,19 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
                     )
                 });
                 frame_rate = FrameRate::from_stream(line);
+                // Every source frame is decoded, also above the playback cap.
+                source_rate = line
+                    .split(',')
+                    .find_map(|part| part.trim().strip_suffix(" fps")?.parse().ok())
+                    .unwrap_or(frame_rate.0);
                 codec = name.map(super::codec_label);
                 break;
             }
         }
     }
     let gpu_turn = turn.filter(|_| {
-        display_size.is_some_and(|(w, h)| {
-            f64::from(w) * f64::from(h) * frame_rate.0 > GPU_DECODE_PIXEL_RATE
-        })
+        display_size
+            .is_some_and(|(w, h)| f64::from(w) * f64::from(h) * source_rate > GPU_DECODE_PIXEL_RATE)
     });
     // Without stream mapping, the first input video stream is the only
     // source-size report left; playback needs it to avoid the poster cap.
@@ -1264,7 +1277,7 @@ fn decode_video(
 ) -> anyhow::Result<()> {
     let mut sent = 0;
     if let Some(((helper, turn), size)) = output.gpu.as_ref().zip(output.frame_size) {
-        let filter = turn.gpu_filter(output.frame_rate.0, size);
+        let filter = turn.gpu_filter(&output.frame_rate.filter(from), size);
         // A second open file, so the software fallback starts with its own offset.
         let gpu_file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         let mut command = Command::new(helper);
@@ -1281,14 +1294,14 @@ fn decode_video(
     }
     let threads =
         video_decode_threads(thread::available_parallelism().ok().map(usize::from)).to_string();
-    let fps = output.frame_rate.0;
+    let from = from + output.frame_rate.pts(sent);
+    let fps = output.frame_rate.filter(from);
     let filter = output.frame_size.map_or_else(
         || format!(
-            "fps={fps},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
+            "{fps},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
         ),
-        |(width, height)| format!("fps={fps},scale={width}:{height},setsar=1"),
+        |(width, height)| format!("{fps},scale={width}:{height},setsar=1"),
     );
-    let from = from + output.frame_rate.pts(sent);
     decode_with(
         ffmpeg_command(),
         &threads,
@@ -1525,10 +1538,10 @@ Output #0, rawvideo, to 'pipe:1':
 
     #[test]
     fn heavy_camera_clips_decode_on_the_gpu_at_display_size() {
-        let poster = |size: &str, rotation: &str| {
+        let poster = |size: &str, rotation: &str, fps: u32| {
             let diagnostics = format!(
                 "\
-  Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le(tv), {size}, 49227 kb/s, 30 fps, 30 tbr
+  Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le(tv), {size}, 49227 kb/s, {fps} fps, {fps} tbr
     Side data:
       Display Matrix: rotation of {rotation} degrees
 Stream mapping:
@@ -1538,17 +1551,24 @@ Output #0, rawvideo, to 'pipe:1':
             );
             poster_from_output(vec![0; 2 * 4 * 4], &diagnostics).unwrap()
         };
-        let phone = poster("3840x2160", "-90.00");
+        let phone = poster("3840x2160", "-90.00", 30);
         assert_eq!(phone.gpu_turn, Some(Turn::Clockwise));
         let size = super::super::fit_display(phone.playback_frame_size(), Some((3840, 2160)));
         assert_eq!(size, (1216, 2160));
         assert_eq!(
-            Turn::Clockwise.gpu_filter(30., size),
+            Turn::Clockwise.gpu_filter("fps=30", size),
             "fps=30,scale_vaapi=w=2160:h=1216:format=nv12,hwdownload,format=nv12,transpose=clock,scale=1216:2160,setsar=1"
         );
         // Smaller clips and unusual rotations stay on the CPU decoder.
-        assert_eq!(poster("1920x1080", "-90.00").gpu_turn, None);
-        assert_eq!(poster("3840x2160", "12.00").gpu_turn, None);
+        assert_eq!(poster("1920x1080", "-90.00", 60).gpu_turn, None);
+        assert_eq!(poster("3840x2160", "12.00", 30).gpu_turn, None);
+        // Slow-motion clips play at 60 FPS but decode every source frame.
+        let slow_motion = poster("1920x1080", "0.00", 120);
+        assert_eq!(slow_motion.frame_rate, FrameRate(60.));
+        assert_eq!(slow_motion.gpu_turn, Some(Turn::None));
+        // Wayland bounds use the integer output scale, X11 bounds the exact one.
+        assert_eq!(super::super::display_scale("Wayland", 1.5), 2.);
+        assert_eq!(super::super::display_scale("X11", 1.5), 1.5);
         // Never scaled up, and unlimited while the display is unknown.
         assert_eq!(
             super::super::fit_display((640, 360), Some((3840, 2160))),
@@ -2028,13 +2048,13 @@ Output #0, rawvideo, to 'pipe:1':
             .status()
             .unwrap();
         assert!(status.success());
-        let decode = |script: &str| {
+        let decode = |path: &Path, script: &str| {
             let helper = dir.path().join("gpu-helper");
             std::fs::write(&helper, script).unwrap();
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
             let (frame_tx, frame_rx) = async_channel::bounded(64);
             decode_video(
-                File::open(&path).unwrap(),
+                File::open(path).unwrap(),
                 VideoContainer::Mp4,
                 VideoOutput {
                     frame_size: Some((64, 36)),
@@ -2052,16 +2072,35 @@ Output #0, rawvideo, to 'pipe:1':
         let green = |frame: &DecodedFrame| frame.pixels[1] > 200 && frame.pixels[2] < 60;
 
         // No driver at all: the CPU decodes the whole clip.
-        let frames = decode("#!/bin/sh\nexit 1\n");
+        let frames = decode(&path, "#!/bin/sh\nexit 1\n");
         assert_eq!(frames.len(), 20);
         assert!(!green(&frames[0]) && green(&frames[19]));
 
         // Ten black frames, then a failure: no frame is lost, repeated or late.
-        let frames = decode("#!/bin/sh\nhead -c 92160 /dev/zero\nexit 1\n");
+        let frames = decode(&path, "#!/bin/sh\nhead -c 92160 /dev/zero\nexit 1\n");
         let indices: Vec<_> = frames.iter().map(|frame| frame.index).collect();
         assert_eq!(indices, (0..20).collect::<Vec<_>>());
         assert!(frames[9].pixels.iter().all(|byte| *byte == 0));
         assert!(frames[10..].iter().all(green));
+
+        // The switch falls into a gap of a variable-rate clip (frames 10-14
+        // missing): the picture stays on the original timeline.
+        let gap = dir.path().join("gap.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-nostdin", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=64x36:r=10:d=4"])
+            .args(["-vf", "select='not(between(n,10,14))'", "-fps_mode"])
+            .args(["passthrough", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&gap)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let whole = decode(&gap, "#!/bin/sh\nexit 1\n");
+        let switched = decode(&gap, "#!/bin/sh\nhead -c 92160 /dev/zero\nexit 1\n");
+        assert_eq!((whole.len(), switched.len()), (40, 40));
+        for (whole, switched) in whole.iter().zip(&switched).skip(15) {
+            assert!(whole.pixels == switched.pixels, "frame {}", whole.index);
+        }
     }
 
     #[test]

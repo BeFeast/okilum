@@ -217,11 +217,24 @@ fn bounded_native_frame_size((width, height): (u32, u32)) -> (u32, u32) {
 #[cfg(target_os = "linux")]
 fn display_pixels(window: &Window, cx: &App) -> Option<(u32, u32)> {
     let size = window.display(cx)?.bounds().size;
-    // Wayland reports display bounds divided by the output's integer scale,
-    // which is the window's (possibly fractional) scale rounded up.
-    let scale = (window.scale_factor() / window.ui_scale()).ceil();
+    let scale = display_scale(
+        cx.compositor_name(),
+        window.scale_factor() / window.ui_scale(),
+    );
     let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
     Some((pixels(size.width), pixels(size.height)))
+}
+
+/// The scale the platform divided the display bounds by. Wayland uses the
+/// output's integer scale, the window's fractional scale rounded up; X11 uses
+/// the window's scale itself.
+#[cfg(target_os = "linux")]
+fn display_scale(compositor: &str, window_scale: f32) -> f32 {
+    if compositor == "Wayland" {
+        window_scale.ceil()
+    } else {
+        window_scale
+    }
 }
 
 /// `size` scaled down to fit the display, never up.
