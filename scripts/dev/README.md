@@ -52,8 +52,9 @@ What it does:
    behind another app: the whole Mac must have had no keyboard/mouse input for
    10 minutes (waits up to 2 min, `OKILUM_SPRINT_IDLE_NEEDED`). An Okilum that
    the Sprint closed is opened again with `open -g` on every way out, whichever
-   bundle is installed by then. It is not reopened while Oleg works, because the
-   app takes the focus when it starts (#3585). A closed Okilum is replaced at
+   bundle is installed by then, even if someone came back meanwhile: the app
+   then takes the focus once (#3585), which is why an Okilum in use is never
+   closed in the first place. A closed Okilum is replaced at
    once and stays closed. With `OKILUM_SPRINT_NO_LAUNCH=1` an open Okilum is
    never closed. The guard reads only foreground app identity
    through AppKit `NSWorkspace`/JXA, without Accessibility, System Events,

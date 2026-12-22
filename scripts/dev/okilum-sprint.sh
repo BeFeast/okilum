@@ -345,13 +345,11 @@ def app_activity(bundle_id):
             raise ValueError('unknown input idle time')
         idle = int(match[1]) // 1_000_000_000
         after = frontmost_identity()
-        if after[0] != bundle_id:
-            return f'background {idle}'
-        # Returning to Okilum during the probe, or a different instance, must
-        # not inherit a stale idle sample. The next delivery tick can retry.
+        # A switch between any two apps during the probe means someone is there:
+        # the idle sample is stale. The next delivery tick can retry.
         if before != after:
             return 'unknown 0'
-        return f'foreground {idle}'
+        return f'{"foreground" if after[0] == bundle_id else "background"} {idle}'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return 'unknown 0'
 
@@ -1464,10 +1462,22 @@ app_is_idle() {
     # Windowless mode may not open Okilum again, so it never closes one either.
     ! sprint_no_launch && [[ $APP_ACTIVITY != unknown ]] && ((APP_IDLE >= IDLE_NEEDED))
 }
-# Runs on every exit of the Sprint, with whichever bundle is installed by then.
+# Runs on every exit of the Sprint, with whichever bundle is installed by then
+# and while the target lock is still held. It does not ask whether the user is
+# back: an app that an install closed and left closed is worse than one that
+# comes to the front once.
 reopen_closed_app() {
-    ((CLOSED_BY_SPRINT)) || return 0
-    if [[ -n $(bundle_processes okilum || true) ]]; then return 0; fi
+    local running attempt
+    ((CLOSED_BY_SPRINT)) && ! sprint_no_launch || return 0
+    for ((attempt=1; ; attempt++)); do
+        if running=$(bundle_processes okilum); then break; fi
+        if ((attempt == 3)); then
+            echo 'WARNING: process list unavailable; Okilum was asked to quit and was not opened again.' >&2
+            return 0
+        fi
+        sleep 1
+    done
+    [[ -z $running ]] || return 0
     if open -g "$app"; then
         echo 'Okilum was open before the Sprint and is open again.'
     else
@@ -1653,9 +1663,10 @@ sprint_exit() {
         fi
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
+    # Before the locks go: another Sprint must not replace the bundle as it opens.
+    reopen_closed_app || true
     if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner"; rmdir "$app_work_dir/target.lock" || true; fi
     if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
-    reopen_closed_app || true
     rm -rf "$bootstrap"
     exit "$result"
 }

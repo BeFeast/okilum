@@ -516,7 +516,7 @@ class AppActivityTests(unittest.TestCase):
 
     def test_an_app_in_the_background_reports_the_idle_time_of_the_whole_mac(self):
         with patch.object(MODULE['subprocess'], 'run', side_effect=[
-                self.identity('com.example.t3'), self.idle(7), self.identity('com.example.browser')]) as run:
+                self.identity('com.example.t3'), self.idle(7), self.identity('com.example.t3')]) as run:
             self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'background 7')
             for call in run.call_args_list:
                 self.assertEqual(call.kwargs['timeout'], 3)
@@ -534,15 +534,12 @@ class AppActivityTests(unittest.TestCase):
                 self.assertEqual(run.call_args_list[1].args[0], ['ioreg', '-c', 'IOHIDSystem'])
 
     def test_switching_into_okilum_or_changing_its_pid_cannot_inherit_idle(self):
-        for replies in ([self.identity('com.example.t3'), self.idle(120), self.identity()],
+        for replies in ([self.identity('com.example.t3'), self.idle(900), self.identity()],
+                        [self.identity(), self.idle(900), self.identity('com.example.t3')],
+                        [self.identity('com.example.t3'), self.idle(900), self.identity('com.example.browser')],
                         [self.identity(), self.idle(120), self.identity(pid=601)]):
             with self.subTest(replies=replies), patch.object(MODULE['subprocess'], 'run', side_effect=replies):
                 self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'unknown 0')
-
-    def test_switching_out_of_okilum_is_background(self):
-        with patch.object(MODULE['subprocess'], 'run', side_effect=[
-                self.identity(), self.idle(0), self.identity('com.example.t3')]):
-            self.assertEqual(MODULE['app_activity'](self.BUNDLE), 'background 0')
 
     def test_failed_or_unknown_probes_fail_safe(self):
         bad = [subprocess.TimeoutExpired('osascript', 3), OSError('probe unavailable'),
@@ -786,11 +783,50 @@ class SprintQuitTests(unittest.TestCase):
         self.assertEqual(calls, ['quit'])
         self.assertEqual(processes, self.APP)
 
-    def test_every_exit_of_the_sprint_opens_okilum_again(self):
-        trap = SCRIPT.read_text().split('sprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT', 1)[0]
-        tail = trap.rsplit('\n    fi\n', 1)[-1]
-        self.assertIn('reopen_closed_app', tail, 'outside the deferral and failure branches')
-        self.assertLess(trap.index('restore_sprint_app'), trap.index('reopen_closed_app'))
+    def run_exit(self, result, setup='', closed=1, processes='', env_extra=None):
+        # The real exit trap, with only the steps around it replaced.
+        script = SCRIPT.read_text()
+        trap = 'sprint_exit() {' + script.split('\nsprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / 'processes').write_text(processes)
+            for lock in ('build.lock', 'work/target.lock'):
+                (state / lock).mkdir(parents=True)
+            command = ('set -Eeuo pipefail\nreporter=/dev/null\n' + QUIT_MOCKS + quit_block() + '\n' + trap + f"""
+finish_heavy_build() {{ :; }}; unregister() {{ :; }}; write_context() {{ :; }}; python3() {{ :; }}
+restore_sprint_app() {{ echo restored >> "$state/calls"; }}
+root=$state app_work_dir=$state/work bootstrap=$state/none stage=test context= bundle_stage= staged_next=
+staged_next_owned=0 swap_state=none lock_owned=1 target_lock_owned=1 CLOSED_BY_SPRINT={closed}
+open() {{ [[ -d $app_work_dir/target.lock ]] && echo "open $* locked" >> "$state/calls"; return ${{MOCK_OPEN_RC:-0}}; }}
+{setup}
+trap sprint_exit EXIT
+exit {result}
+""")
+            env = dict(os.environ, MOCK_STATE=str(state), MOCK_STOPS_ON='', MOCK_QUIT='', **(env_extra or {}))
+            done = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True, timeout=30)
+            calls = (state / 'calls').read_text().split('\n')[:-1] if (state / 'calls').exists() else []
+            self.assertEqual(done.returncode, result, done.stderr)
+            self.assertFalse((state / 'work/target.lock').exists(), 'lock released')
+            return calls, done.stdout + done.stderr
+
+    def test_every_exit_opens_the_closed_okilum_again_under_the_target_lock(self):
+        opened = self.REOPEN + ' locked'
+        self.assertEqual(self.run_exit(0)[0], [opened])
+        self.assertEqual(self.run_exit(75)[0], [opened])
+        self.assertEqual(self.run_exit(1)[0], ['restored', opened], 'the restored bundle is the one that opens')
+
+    def test_exit_leaves_okilum_as_it_is_when_there_is_nothing_to_reopen(self):
+        self.assertEqual(self.run_exit(0, closed=0)[0], [], 'it was not open before')
+        self.assertEqual(self.run_exit(75, processes=self.APP)[0], [], 'it never quit')
+        self.assertEqual(self.run_exit(0, env_extra={'OKILUM_SPRINT_NO_LAUNCH': '1'})[0], [])
+
+    def test_exit_reports_an_okilum_that_could_not_be_reopened(self):
+        calls, output = self.run_exit(0, setup='ps() { return 1; }')
+        self.assertEqual(calls, [])
+        self.assertIn('process list unavailable', output)
+        calls, output = self.run_exit(0, setup='tries=0; ps() { [[ -e $state/again ]] && return 0; touch "$state/again"; return 1; }')
+        self.assertEqual(calls, [self.REOPEN + ' locked'], 'one failed listing is retried')
+        self.assertIn('could not be opened again', self.run_exit(0, env_extra={'MOCK_OPEN_RC': '1'})[1])
 
     def test_unknown_probe_at_each_boundary_defers_without_further_action(self):
         cases = [dict(foreground='unknown', expected=[]),
