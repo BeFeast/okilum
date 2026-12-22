@@ -63,6 +63,7 @@ use okilum_shell_viewers::{
 };
 mod reader_archive;
 mod reader_archive_vault;
+mod reader_areas;
 mod reader_capture;
 mod reader_code_file;
 #[cfg(any(unix, windows))]
@@ -755,6 +756,9 @@ struct Reader {
     tree_focus: FocusHandle,
     now_feed_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
+    areas_scroll: ScrollHandle,
+    /// Areas from the file inventory until the first index is published.
+    areas_first: Option<(Arc<Vault>, okilum_core::records::areas::Areas)>,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
     sidebar: reader_sidebar::State,

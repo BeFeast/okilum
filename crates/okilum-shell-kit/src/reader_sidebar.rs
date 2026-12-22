@@ -100,6 +100,24 @@ pub struct State {
     /// The contextual Sync offer was answered for this vault folder.
     #[serde(default)]
     pub sync_offer_answered: bool,
+    /// «All files» was chosen: the file tree replaces the areas.
+    #[serde(default)]
+    pub all_files: bool,
+    /// The tree shows only until the window closes: a folder was revealed.
+    #[serde(skip)]
+    pub files_revealed: bool,
+    /// The one area open in the sidebar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_area: Option<String>,
+    /// Every topic of the open area is listed.
+    #[serde(skip)]
+    pub all_topics: bool,
+    /// The note whose area was opened last, so that it opens only once.
+    #[serde(skip)]
+    pub area_followed: String,
+    /// Last published areas: they show in the first frame, before the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areas: Option<okilum_core::records::areas::Areas>,
     #[serde(default)]
     pub now_collapsed: BTreeSet<String>,
     #[serde(default)]

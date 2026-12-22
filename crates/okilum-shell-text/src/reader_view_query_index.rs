@@ -2,7 +2,7 @@
 //! from `okilum-shell::reader_view_query::index` (epic #3241).
 use anyhow::Context as _;
 use okilum_core::{
-    records::{area_home, FieldSchema, Projection},
+    records::{area_home, areas::Areas, FieldSchema, Projection},
     vault::warm::{incremental::Batch, Snapshot},
     Changes, Vault,
 };
@@ -14,6 +14,8 @@ pub type Index = Arc<Published>;
 pub struct Published {
     pub projection: Result<Arc<Projection>, String>,
     home_fallback: Option<Arc<Projection>>,
+    /// The sidebar's areas; none without a lifecycle layout.
+    pub areas: Option<Arc<Areas>>,
 }
 
 impl Published {
@@ -22,6 +24,10 @@ impl Published {
             .as_deref()
             .or_else(|error| self.home_fallback.as_deref().ok_or(error.as_str()))
     }
+}
+
+fn areas(vault: &Vault, snapshot: &Snapshot) -> Option<Arc<Areas>> {
+    Some(Arc::new(Areas::build(vault.folders().layout()?, snapshot)))
 }
 
 /// The same accepted Markdown source bank used by the Reader and Now.
@@ -37,6 +43,7 @@ pub fn load(vault: &Vault, snapshot: &Snapshot) -> Index {
     Arc::new(Published {
         projection,
         home_fallback,
+        areas: areas(vault, snapshot),
     })
 }
 
@@ -61,5 +68,6 @@ pub fn update(
     } else if let Some(projection) = &mut published.home_fallback {
         Arc::make_mut(projection).apply_snapshot(snapshot, batch);
     }
+    published.areas = areas(vault, snapshot);
     index
 }

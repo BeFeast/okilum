@@ -637,6 +637,7 @@ impl Reader {
         self.tree.clear_selection();
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        self.sidebar.files_revealed = true;
         self.panels.open(reader_layout::Panel::Notes);
         if self.panels.auto_hide_left {
             self.panels.reveal_panel(reader_layout::DockPanelId::Vault);
@@ -800,6 +801,7 @@ impl Reader {
         }
         self.resizing_panel = None;
         self.sidebar.left_mode = reader_sidebar::LeftMode::Tree;
+        self.sidebar.files_revealed = true;
         self.panels.open(reader_layout::Panel::Notes);
         if self
             .sidebar
@@ -977,9 +979,12 @@ impl Reader {
             okilum_shell_kit::project_avatar::project_avatar(project, SIDEBAR_AVATAR, cx)
                 .into_any_element()
         });
-        let modes_visible = !self.single_file && project.is_none();
+        let areas = self.shows_areas();
+        let modes_visible = !self.single_file && project.is_none() && !areas;
         let modes_inline = modes_visible && width >= 260.;
-        let actions = if self.read_only {
+        let actions = if areas {
+            &SidebarAction::ALL[..0]
+        } else if self.read_only {
             &SidebarAction::ALL[3..]
         } else if project.is_none() {
             &SidebarAction::ALL[..0]
@@ -1182,10 +1187,16 @@ impl Reader {
         if !self.shows_notes_sidebar() {
             return div().into_any_element();
         }
+        let content = if self.shows_areas() {
+            self.render_areas(window, cx)
+        } else {
+            let tree = self.render_tree(window, cx);
+            self.with_areas_footer(tree, cx)
+        };
         okilum_shell_kit::reader_sidebar_shell_ui::render_sidebar_shell(
             self.contextual_offer_slot(cx),
             None,
-            self.render_tree(window, cx),
+            content,
             self.render_sync_offer(cx),
             self.render_contextual_offer(cx),
         )
