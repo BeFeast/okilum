@@ -3369,16 +3369,8 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|load| !load.opts.single_file)
         {
-            let note_first = std::env::var_os("OKILUM_3797_NOTE_FIRST").is_some();
-            if note_first
-                && self
-                    .first_receiver
-                    .as_ref()
-                    .is_some_and(|first| first.preloaded)
-            {
-                self.stage_first_within(PRELOADED_DOCUMENT_WAIT, window, cx);
-                return;
-            }
+            // Even a prepared note stays out of this draw and follows in the
+            // next one: drawing it first made both later on an M4 (#4107).
             self.first_receiver = self.first_receiver.take().filter(|first| first.preloaded);
             return;
         }
