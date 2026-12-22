@@ -345,61 +345,16 @@ impl Tree {
     }
 
     fn replace_entries(&mut self, entries: &[VaultEntry]) {
-        self.children.clear();
-        self.kinds.clear();
-        // Hidden items are kept and filtered at flatten time, so a reveal or
-        // the Show hidden toggle can bring them back without a rescan.
-        let mut rejected = Vec::new();
-        for entry in entries {
-            if okilum_core::vault::service_path(Path::new(&entry.path)) {
-                continue;
-            }
-            // The root itself, a leading slash or an empty segment would make
-            // "" its own child and the traversal endless (#922).
-            if !tree_path(&entry.path) {
-                rejected.push(entry.path.as_str());
-                continue;
-            }
-            self.kinds.insert(entry.path.clone(), entry.kind);
-            let parent = parent(&entry.path).unwrap_or_default();
-            self.children
-                .entry(parent.to_string())
-                .or_default()
-                .push(entry.clone());
-        }
-        // Refresh runs per inventory change; keep one bounded line per refresh.
-        if let Some(examples) = rejected
-            .get(..rejected.len().min(3))
-            .filter(|e| !e.is_empty())
-        {
-            diagnostic_error!(
-                "File tree ignored {} entries with invalid vault paths, e.g. {examples:?}",
-                rejected.len()
-            );
-        }
-        // A progressive inventory can contain only one known note. Its path
-        // supplies ancestry, but never implies that unknown siblings are absent.
-        let mut ancestors = BTreeSet::new();
-        for entry in entries.iter().filter(|entry| tree_path(&entry.path)) {
-            let mut next = parent(&entry.path);
-            while let Some(path) = next {
-                if !self.kinds.contains_key(path) {
-                    ancestors.insert(path.to_string());
-                }
-                next = parent(path);
-            }
-        }
-        for path in ancestors {
-            self.kinds.insert(path.clone(), EntryKind::Directory);
-            self.children
-                .entry(parent(&path).unwrap_or_default().to_string())
-                .or_default()
-                .push(VaultEntry {
-                    path,
-                    kind: EntryKind::Directory,
-                });
-        }
-        self.sort_children();
+        self.install(Listing::with_labels(
+            entries,
+            self.note_titles,
+            &self.titles,
+        ));
+    }
+
+    fn install(&mut self, listing: Listing) {
+        self.children = listing.children;
+        self.kinds = listing.kinds;
         self.expanded
             .retain(|p| self.kinds.get(p) == Some(&EntryKind::Directory));
         if self
@@ -412,12 +367,21 @@ impl Tree {
         self.flatten();
     }
 
-    pub fn refresh_from_vault(&mut self, root: &Path, vault: &okilum_core::Vault) {
+    /// `listing` is this vault's [`Listing`] when a worker already built it.
+    pub fn refresh_from_vault(
+        &mut self,
+        root: &Path,
+        vault: &okilum_core::Vault,
+        listing: Option<Listing>,
+    ) {
         self.set_root(root);
         self.folders = vault.folders().clone();
         self.nested_boundaries = vault.nested_boundaries().clone();
         if self.nested_listings.is_empty() {
-            self.replace_entries(&vault.entries);
+            match listing.filter(|_| self.titles.is_empty()) {
+                Some(listing) => self.install(listing),
+                None => self.replace_entries(&vault.entries),
+            }
             return;
         }
         let visible_boundaries: Vec<_> = vault
@@ -496,29 +460,7 @@ impl Tree {
     }
 
     fn sort_children(&mut self) {
-        let titles = &self.titles;
-        let note_titles = self.note_titles;
-        for children in self.children.values_mut() {
-            // The folder's index note leads its folder, above subfolders (#1512).
-            let index = match index_among(children.iter()) {
-                FolderIndex::One(path) => Some(path),
-                _ => None,
-            };
-            // Labels compare without letter case, as file managers list them:
-            // byte order put every lowercase name after all uppercase ones
-            // (#2773). The exact label, then the unique path, keep the order
-            // total and deterministic.
-            children.sort_by_cached_key(|entry| {
-                let label = tree_label(&entry.path, entry.kind, note_titles, titles);
-                (
-                    index.as_deref() != Some(entry.path.as_str()),
-                    entry.kind != EntryKind::Directory,
-                    label.to_lowercase(),
-                    label,
-                    entry.path.clone(),
-                )
-            });
-        }
+        sort_children(&mut self.children, self.note_titles, &self.titles);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -949,6 +891,112 @@ impl Tree {
                 .map(str::to_string)
                 .or(self.cursor.clone());
         }
+    }
+}
+
+fn sort_children(
+    all: &mut BTreeMap<String, Vec<VaultEntry>>,
+    note_titles: bool,
+    titles: &HashMap<String, String>,
+) {
+    for children in all.values_mut() {
+        // The folder's index note leads its folder, above subfolders (#1512).
+        let index = match index_among(children.iter()) {
+            FolderIndex::One(path) => Some(path),
+            _ => None,
+        };
+        // Labels compare without letter case, as file managers list them:
+        // byte order put every lowercase name after all uppercase ones
+        // (#2773). The exact label, then the unique path, keep the order
+        // total and deterministic.
+        children.sort_by_cached_key(|entry| {
+            let label = tree_label(&entry.path, entry.kind, note_titles, titles);
+            (
+                index.as_deref() != Some(entry.path.as_str()),
+                entry.kind != EntryKind::Directory,
+                label.to_lowercase(),
+                label,
+                entry.path.clone(),
+            )
+        });
+    }
+}
+
+/// The sorted children of every folder: the part of a refresh that grows with
+/// the vault. It reads no preference, so a worker can build it (#4107).
+pub struct Listing {
+    children: BTreeMap<String, Vec<VaultEntry>>,
+    kinds: BTreeMap<String, EntryKind>,
+}
+
+impl Listing {
+    /// A new vault's listing. No note has a title yet, so every label is its
+    /// file name, whether titles are shown or not.
+    pub fn new(entries: &[VaultEntry]) -> Self {
+        Self::with_labels(entries, false, &HashMap::new())
+    }
+
+    fn with_labels(
+        entries: &[VaultEntry],
+        note_titles: bool,
+        titles: &HashMap<String, String>,
+    ) -> Self {
+        let mut children: BTreeMap<String, Vec<VaultEntry>> = BTreeMap::new();
+        let mut kinds = BTreeMap::new();
+        // Hidden items are kept and filtered at flatten time, so a reveal or
+        // the Show hidden toggle can bring them back without a rescan.
+        let mut rejected = Vec::new();
+        for entry in entries {
+            if okilum_core::vault::service_path(Path::new(&entry.path)) {
+                continue;
+            }
+            // The root itself, a leading slash or an empty segment would make
+            // "" its own child and the traversal endless (#922).
+            if !tree_path(&entry.path) {
+                rejected.push(entry.path.as_str());
+                continue;
+            }
+            kinds.insert(entry.path.clone(), entry.kind);
+            let parent = parent(&entry.path).unwrap_or_default();
+            children
+                .entry(parent.to_string())
+                .or_default()
+                .push(entry.clone());
+        }
+        // Refresh runs per inventory change; keep one bounded line per refresh.
+        if let Some(examples) = rejected
+            .get(..rejected.len().min(3))
+            .filter(|e| !e.is_empty())
+        {
+            diagnostic_error!(
+                "File tree ignored {} entries with invalid vault paths, e.g. {examples:?}",
+                rejected.len()
+            );
+        }
+        // A progressive inventory can contain only one known note. Its path
+        // supplies ancestry, but never implies that unknown siblings are absent.
+        let mut ancestors = BTreeSet::new();
+        for entry in entries.iter().filter(|entry| tree_path(&entry.path)) {
+            let mut next = parent(&entry.path);
+            while let Some(path) = next {
+                if !kinds.contains_key(path) {
+                    ancestors.insert(path.to_string());
+                }
+                next = parent(path);
+            }
+        }
+        for path in ancestors {
+            kinds.insert(path.clone(), EntryKind::Directory);
+            children
+                .entry(parent(&path).unwrap_or_default().to_string())
+                .or_default()
+                .push(VaultEntry {
+                    path,
+                    kind: EntryKind::Directory,
+                });
+        }
+        sort_children(&mut children, note_titles, titles);
+        Self { children, kinds }
     }
 }
 
@@ -1703,6 +1751,39 @@ mod tests {
         tree.expanded.insert("notes".into());
         tree.flatten();
         assert_eq!(tree.rows.len(), 2);
+    }
+
+    #[test]
+    fn a_listing_built_by_a_worker_gives_the_same_tree() {
+        use EntryKind::*;
+        let mut vault = okilum_core::Vault::from_note_paths([
+            "b/Zeta.md".to_owned(),
+            "b/alpha.md".into(),
+            "b/@index.md".into(),
+            "a.md".into(),
+        ]);
+        vault.entries = vec![
+            entry("b", Directory),
+            entry("b/Zeta.md", Markdown),
+            entry("b/alpha.md", Markdown),
+            entry("b/@index.md", Markdown),
+            entry("a.md", Markdown),
+        ];
+        for note_titles in [false, true] {
+            let rows = |listing| {
+                let mut tree = Tree::default();
+                tree.set_note_titles(note_titles);
+                tree.refresh_from_vault(Path::new("/vault"), &vault, listing);
+                tree.toggle("b");
+                tree.rows
+                    .iter()
+                    .map(|row| (row.path.clone(), row.label.clone(), row.depth))
+                    .collect::<Vec<_>>()
+            };
+            let expected = rows(None);
+            assert_eq!(expected.len(), 5);
+            assert_eq!(rows(Some(Listing::new(&vault.entries))), expected);
+        }
     }
 
     #[test]

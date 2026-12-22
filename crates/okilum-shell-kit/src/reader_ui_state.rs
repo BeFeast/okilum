@@ -704,6 +704,35 @@ pub fn persisted_notes(directory: &Path) -> BTreeMap<PathBuf, String> {
         .unwrap_or_default()
 }
 
+/// The paths each saved vault layout can navigate to: its note, then its history.
+pub fn navigation(cx: &App) -> BTreeMap<PathBuf, Vec<String>> {
+    cx.try_global::<Store>()
+        .map(|store| layout_navigation(&store.saved))
+        .unwrap_or_default()
+}
+
+/// [`notes`] and [`navigation`] as saved on disk, before the store exists.
+pub fn persisted_session(
+    directory: &Path,
+) -> (BTreeMap<PathBuf, String>, BTreeMap<PathBuf, Vec<String>>) {
+    read(&directory.join("reader-ui.json"))
+        .map(|saved| (layout_notes(&saved), layout_navigation(&saved)))
+        .unwrap_or_default()
+}
+
+fn layout_navigation(saved: &Saved) -> BTreeMap<PathBuf, Vec<String>> {
+    saved
+        .vaults
+        .iter()
+        .filter(|(_, layout)| valid_note(&layout.note))
+        .map(|(root, layout)| {
+            let paths =
+                std::iter::once(&layout.note).chain(layout.history.iter().map(|visit| &visit.note));
+            (root.clone(), paths.cloned().collect())
+        })
+        .collect()
+}
+
 fn layout_notes(saved: &Saved) -> BTreeMap<PathBuf, String> {
     saved
         .vaults
