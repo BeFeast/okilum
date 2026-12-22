@@ -3,8 +3,14 @@
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
 #import <Sparkle/Sparkle.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static NSString *const TSBetaKey = @"OkilumReceiveBetaBuilds";
 
@@ -435,7 +441,7 @@ static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
                          appropriateForURL:nil create:NO error:nil];
     if (!caches || !host.bundleIdentifier) return nil;
-    NSURL *root = [[caches URLByAppendingPathComponent:host.bundleIdentifier]
+    NSURL *root = [[caches.URLByResolvingSymlinksInPath URLByAppendingPathComponent:host.bundleIdentifier]
         URLByAppendingPathComponent:@"org.sparkle-project.Sparkle/Installation"];
     // Installation/<random>/<random>/Okilum.app
     NSArray<NSURL *> *level = @[root];
@@ -447,7 +453,8 @@ static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
         level = next;
     }
     for (NSURL *candidate in level) {
-        if (![candidate.pathExtension isEqualToString:@"app"]) continue;
+        if (![candidate.pathExtension isEqualToString:@"app"]
+            || ![candidate.URLByResolvingSymlinksInPath.path isEqualToString:candidate.path]) continue;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
             [candidate URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
         if ([info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
@@ -455,54 +462,94 @@ static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     }
     return nil;
 }
-// Only code this app would accept as its own update: the running app's
-// designated requirement (identifier and Developer ID team).
-static BOOL TSSignedLikeHost(NSURL *bundle) {
+// The running app's designated requirement: its identifier and Developer ID team.
+static SecRequirementRef TSCopyHostRequirement(void) {
     SecCodeRef host = NULL;
-    SecStaticCodeRef hostFile = NULL, staged = NULL;
+    SecStaticCodeRef file = NULL;
     SecRequirementRef requirement = NULL;
-    BOOL valid = SecCodeCopySelf(kSecCSDefaultFlags, &host) == errSecSuccess
-        && SecCodeCopyStaticCode(host, kSecCSDefaultFlags, &hostFile) == errSecSuccess
-        && SecCodeCopyDesignatedRequirement(hostFile, kSecCSDefaultFlags, &requirement) == errSecSuccess
-        && SecStaticCodeCreateWithPath((__bridge CFURLRef)bundle, kSecCSDefaultFlags, &staged) == errSecSuccess
-        && SecStaticCodeCheckValidity(staged, kSecCSDefaultFlags, requirement) == errSecSuccess;
-    if (staged) CFRelease(staged);
-    if (requirement) CFRelease(requirement);
-    if (hostFile) CFRelease(hostFile);
+    if (SecCodeCopySelf(kSecCSDefaultFlags, &host) == errSecSuccess
+        && SecCodeCopyStaticCode(host, kSecCSDefaultFlags, &file) == errSecSuccess)
+        SecCodeCopyDesignatedRequirement(file, kSecCSDefaultFlags, &requirement);
+    if (file) CFRelease(file);
     if (host) CFRelease(host);
+    return requirement;
+}
+// The check is on the process, before its first instruction, so nothing can
+// replace the file between the check and the run.
+static BOOL TSProcessSatisfies(pid_t pid, SecRequirementRef requirement) {
+    SecCodeRef code = NULL;
+    NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid : @(pid)};
+    BOOL valid = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code) == errSecSuccess
+        && SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
+    if (code) CFRelease(code);
     return valid;
 }
+static pid_t TSSpawnSuspended(NSString *executable, NSURL *state) {
+    // `--build-info` prints and exits: no window, no AppKit. With its own state
+    // directory, and none of this process's OKILUM_ overrides, it neither reads
+    // nor writes this profile.
+    NSMutableArray<NSString *> *environment = [NSMutableArray array];
+    [NSProcessInfo.processInfo.environment enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
+        if (![key hasPrefix:@"OKILUM_"] && ![key hasPrefix:@"DYLD_"])
+            [environment addObject:[NSString stringWithFormat:@"%@=%@", key, value]];
+    }];
+    [environment addObject:[@"OKILUM_STATE_DIR=" stringByAppendingString:state.path]];
+    char **variables = calloc(environment.count + 1, sizeof(char *));
+    if (!variables) return -1;
+    for (NSUInteger i = 0; i < environment.count; i++) variables[i] = (char *)environment[i].UTF8String;
+    char *arguments[] = {(char *)executable.fileSystemRepresentation, "--build-info", NULL};
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t files;
+    posix_spawnattr_init(&attributes);
+    posix_spawn_file_actions_init(&files);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid = -1;
+    if (posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
+    posix_spawn_file_actions_destroy(&files);
+    posix_spawnattr_destroy(&attributes);
+    free(variables);
+    return pid;
+}
+static void TSRunOnce(NSURL *bundle, NSString *executable, NSString *version) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+        URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    SecRequirementRef requirement = TSCopyHostRequirement();
+    if (requirement && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
+        NSDate *started = NSDate.date;
+        pid_t pid = TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
+            [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state);
+        if (pid > 0) {
+            BOOL trusted = TSProcessSatisfies(pid, requirement);
+            kill(pid, trusted ? SIGCONT : SIGKILL);
+            int status = 0;
+            pid_t reaped = 0;
+            while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
+                if (-started.timeIntervalSinceNow > 30) kill(pid, SIGKILL);
+                usleep(20000);
+            }
+            NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
+                trusted ? @"ran once" : @"was not run (signature)", -started.timeIntervalSinceNow * 1000);
+        }
+    }
+    if (requirement) CFRelease(requirement);
+    [files removeItemAtURL:state error:nil];
+}
 static void TSWarmStagedUpdate(NSString *version) {
+    NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
     NSBundle *host = TSUpdater.hostBundle;
+    NSString *executable = host.executableURL.lastPathComponent;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSURL *bundle = TSStagedBundle(host, version);
-        if (!bundle || !TSSignedLikeHost(bundle)) return;
-        NSFileManager *files = NSFileManager.defaultManager;
-        NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
-            URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
-        if (![files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) return;
-        // `--build-info` prints and exits: no window, no AppKit, and with its
-        // own state directory nothing of this profile is read or written.
-        NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
-        environment[@"OKILUM_STATE_DIR"] = state.path;
-        NSTask *task = [NSTask new];
-        task.executableURL = [bundle URLByAppendingPathComponent:
-            [@"Contents/MacOS" stringByAppendingPathComponent:host.executableURL.lastPathComponent]];
-        task.arguments = @[@"--build-info"];
-        task.environment = environment;
-        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-        task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
-        task.standardError = NSFileHandle.fileHandleWithNullDevice;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        task.terminationHandler = ^(NSTask *finished) { dispatch_semaphore_signal(done); };
-        NSDate *started = NSDate.date;
-        if ([task launchAndReturnError:nil]) {
-            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0)
-                [task terminate];
-            else
-                NSLog(@"Okilum update %@ ran once before install: %.0f ms", version, -started.timeIntervalSinceNow * 1000);
-        }
-        [files removeItemAtURL:state error:nil];
+        if (!bundle || !executable) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Cancelled or abandoned meanwhile: this update is not wanted.
+            if (!TSRetainsInstallation() || TSPreparingAbandoned || TSCancelledCycle) return;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ TSRunOnce(bundle, executable, version); });
+        });
     });
 }
 
@@ -671,7 +718,6 @@ static TSTerminationDelegate *TSTermination;
         // and let cycle completion release a pending Quit or start a fresh Retry.
         [self cancel]; return;
     }
-    TSWarmStagedUpdate(self.item.versionString);
     self.verifying = YES;
     NSUInteger generation = ++self.generation;
     TSSend(4, nil);
@@ -683,6 +729,7 @@ static TSTerminationDelegate *TSTermination;
         driver.preparing = NO;
         if (!current) { [driver cancelForReplacement:reply error:error]; return; }
         driver.restartReply = reply;
+        TSWarmStagedUpdate(driver.item.versionString);
         if (driver.quitReply) {
             driver.verifiedRestart = YES;
             TSGuardRequested = YES;
