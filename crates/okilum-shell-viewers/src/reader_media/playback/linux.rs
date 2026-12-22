@@ -954,7 +954,7 @@ pub(super) fn run_session(
                 VideoOutput {
                     frame_size: options.frame_size,
                     frame_rate,
-                    gpu_turn: options.gpu_turn,
+                    gpu: bundled_helper("ffmpeg-vaapi").zip(options.gpu_turn),
                 },
                 options.from,
                 frame_tx,
@@ -1249,7 +1249,8 @@ fn wait_command(
 struct VideoOutput {
     frame_size: Option<(u32, u32)>,
     frame_rate: FrameRate,
-    gpu_turn: Option<Turn>,
+    /// The GPU decoder and the turn it must apply, for clips the CPU cannot keep up with.
+    gpu: Option<(PathBuf, Turn)>,
 }
 
 fn decode_video(
@@ -1262,17 +1263,8 @@ fn decode_video(
     stopped: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let mut sent = 0;
-    if let Some((helper, filter)) =
-        output
-            .gpu_turn
-            .zip(output.frame_size)
-            .and_then(|(turn, size)| {
-                Some((
-                    bundled_helper("ffmpeg-vaapi")?,
-                    turn.gpu_filter(output.frame_rate.0, size),
-                ))
-            })
-    {
+    if let Some(((helper, turn), size)) = output.gpu.as_ref().zip(output.frame_size) {
+        let filter = turn.gpu_filter(output.frame_rate.0, size);
         // A second open file, so the software fallback starts with its own offset.
         let gpu_file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         let mut command = Command::new(helper);
@@ -1385,6 +1377,10 @@ fn decode_with(
                 anyhow::anyhow!("Could not start FFmpeg.")
             }
         })?;
+
+    // The command keeps our copy of the writing end; the reader sees the end of
+    // the video only once it is closed.
+    drop(command);
 
     let mut stderr = child.stderr.take().expect("FFmpeg stderr is piped");
     let diagnostics = thread::spawn(move || {
@@ -1990,7 +1986,7 @@ Output #0, rawvideo, to 'pipe:1':
                 VideoOutput {
                     frame_size: Some(size),
                     frame_rate: poster.frame_rate,
-                    gpu_turn: None,
+                    gpu: None,
                 },
                 Duration::ZERO,
                 frame_tx,
@@ -2005,6 +2001,67 @@ Output #0, rawvideo, to 'pipe:1':
         stopped.store(true, Ordering::Release);
         drop(frame_rx);
         handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn cpu_decoder_continues_where_the_gpu_decoder_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ffmpeg_ok {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-halves.mp4");
+        // Red for one second, then green: 10 + 10 frames.
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-nostdin", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "color=c=red:s=64x36:r=10:d=1"])
+            .args(["-f", "lavfi", "-i", "color=c=lime:s=64x36:r=10:d=1"])
+            .args(["-filter_complex", "concat=n=2:v=1", "-c:v", "libx264"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let decode = |script: &str| {
+            let helper = dir.path().join("gpu-helper");
+            std::fs::write(&helper, script).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (frame_tx, frame_rx) = async_channel::bounded(64);
+            decode_video(
+                File::open(&path).unwrap(),
+                VideoContainer::Mp4,
+                VideoOutput {
+                    frame_size: Some((64, 36)),
+                    frame_rate: FrameRate(10.),
+                    gpu: Some((helper, Turn::None)),
+                },
+                Duration::ZERO,
+                frame_tx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            std::iter::from_fn(|| frame_rx.try_recv().ok()).collect::<Vec<_>>()
+        };
+        let green = |frame: &DecodedFrame| frame.pixels[1] > 200 && frame.pixels[2] < 60;
+
+        // No driver at all: the CPU decodes the whole clip.
+        let frames = decode("#!/bin/sh\nexit 1\n");
+        assert_eq!(frames.len(), 20);
+        assert!(!green(&frames[0]) && green(&frames[19]));
+
+        // Ten black frames, then a failure: no frame is lost, repeated or late.
+        let frames = decode("#!/bin/sh\nhead -c 92160 /dev/zero\nexit 1\n");
+        let indices: Vec<_> = frames.iter().map(|frame| frame.index).collect();
+        assert_eq!(indices, (0..20).collect::<Vec<_>>());
+        assert!(frames[9].pixels.iter().all(|byte| *byte == 0));
+        assert!(frames[10..].iter().all(green));
     }
 
     #[test]
