@@ -58,6 +58,47 @@ impl FrameRate {
     }
 }
 
+/// Above this many source pixels per second (1080p60) the CPU cannot decode a
+/// 10-bit HEVC camera clip in real time on a laptop (#4128).
+const GPU_DECODE_PIXEL_RATE: f64 = 1920. * 1080. * 60.;
+
+/// The display rotation of a clip. FFmpeg rotates software frames by itself,
+/// but leaves frames that are still in GPU memory alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Turn {
+    None,
+    Clockwise,
+    Half,
+    Counterclockwise,
+}
+
+impl Turn {
+    /// `rotation` is counterclockwise, as FFmpeg reports the display matrix.
+    fn from_rotation(rotation: f64) -> Option<Self> {
+        match rotation.round() as i32 {
+            0 => Some(Self::None),
+            -90 | 270 => Some(Self::Clockwise),
+            -180 | 180 => Some(Self::Half),
+            90 | -270 => Some(Self::Counterclockwise),
+            _ => None,
+        }
+    }
+
+    /// FFmpeg filters that scale on the GPU, then download and turn the small
+    /// frame. `size` is the displayed size, after the turn.
+    fn gpu_filter(self, fps: f64, (width, height): (u32, u32)) -> String {
+        let (w, h, turn) = match self {
+            Self::None => (width, height, ""),
+            Self::Clockwise => (height, width, "transpose=clock,"),
+            Self::Half => (width, height, "hflip,vflip,"),
+            Self::Counterclockwise => (height, width, "transpose=cclock,"),
+        };
+        format!(
+            "fps={fps},scale_vaapi=w={w}:h={h}:format=nv12,hwdownload,format=nv12,{turn}scale={width}:{height},setsar=1"
+        )
+    }
+}
+
 #[cfg(test)]
 const FRAME_BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 const FRAME_QUEUE_CAP: usize = 4;
@@ -77,16 +118,16 @@ fn video_decode_threads(available: Option<usize>) -> usize {
     available.unwrap_or(2).clamp(2, 4)
 }
 
-fn ffmpeg_command() -> Command {
+fn bundled_helper(name: &str) -> Option<PathBuf> {
     // Resolve relative to the running executable so AppImage mounts and
     // extract-and-run work without adding private helpers to PATH.
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("libexec/okilum/ffmpeg")));
-    match bundled.filter(|path| path.is_file()) {
-        Some(path) => Command::new(path),
-        None => Command::new("ffmpeg"),
-    }
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.parent()?.join("libexec/okilum").join(name);
+    path.is_file().then_some(path)
+}
+
+fn ffmpeg_command() -> Command {
+    Command::new(bundled_helper("ffmpeg").unwrap_or_else(|| "ffmpeg".into()))
 }
 
 impl VideoContainer {
@@ -810,6 +851,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
     let mut frame_rate = FrameRate::default();
     let mut codec = None;
     let mut display_size = None;
+    let mut turn = None;
     // The mapped stream, which need not be the first stream when cover art exists.
     if let Some(stream_id) = input
         .split("Stream mapping:")
@@ -838,6 +880,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
                             .ok()
                     })
                     .unwrap_or(0.);
+                turn = Turn::from_rotation(rotation);
                 display_size = size(line).map(|(w, h)| {
                     let (sin, cos) = rotation.to_radians().sin_cos();
                     (
@@ -851,6 +894,11 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
             }
         }
     }
+    let gpu_turn = turn.filter(|_| {
+        display_size.is_some_and(|(w, h)| {
+            f64::from(w) * f64::from(h) * frame_rate.0 > GPU_DECODE_PIXEL_RATE
+        })
+    });
     // Without stream mapping, the first input video stream is the only
     // source-size report left; playback needs it to avoid the poster cap.
     if display_size.is_none() {
@@ -863,6 +911,7 @@ fn poster_from_output(pixels: Vec<u8>, diagnostics: &str) -> anyhow::Result<Post
         .ok_or_else(|| anyhow::anyhow!("FFmpeg returned an incomplete video poster."))?;
     Ok(Poster {
         frame_rate,
+        gpu_turn,
         ..Poster::new(frame, display_size, codec)
     })
 }
@@ -905,6 +954,7 @@ pub(super) fn run_session(
                 VideoOutput {
                     frame_size: options.frame_size,
                     frame_rate,
+                    gpu_turn: options.gpu_turn,
                 },
                 options.from,
                 frame_tx,
@@ -1199,6 +1249,7 @@ fn wait_command(
 struct VideoOutput {
     frame_size: Option<(u32, u32)>,
     frame_rate: FrameRate,
+    gpu_turn: Option<Turn>,
 }
 
 fn decode_video(
@@ -1210,23 +1261,79 @@ fn decode_video(
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let (mut reader, writer) = UnixStream::pair()?;
-    reader.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let decode_threads =
+    let mut sent = 0;
+    if let Some((helper, filter)) =
+        output
+            .gpu_turn
+            .zip(output.frame_size)
+            .and_then(|(turn, size)| {
+                Some((
+                    bundled_helper("ffmpeg-vaapi")?,
+                    turn.gpu_filter(output.frame_rate.0, size),
+                ))
+            })
+    {
+        // A second open file, so the software fallback starts with its own offset.
+        let gpu_file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        let mut command = Command::new(helper);
+        command.args(["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]);
+        let result = decode_with(
+            command, "1", &filter, gpu_file, container, &output, from, &mut sent, &frame_tx,
+            &paused, &stopped,
+        );
+        if result.is_ok() {
+            return result;
+        }
+        // No usable driver, or it gave up: continue on the CPU from the next frame.
+        log::info!("GPU video decoding stopped after {sent} frames; using the CPU");
+    }
+    let threads =
         video_decode_threads(thread::available_parallelism().ok().map(usize::from)).to_string();
-    let frame_size = output.frame_size;
     let fps = output.frame_rate.0;
-    let filter = frame_size.map_or_else(
+    let filter = output.frame_size.map_or_else(
         || format!(
             "fps={fps},scale=w='max(2,trunc(min({WIDTH},{HEIGHT}*dar)/2)*2)':h='max(2,trunc(min({HEIGHT},{WIDTH}/dar)/2)*2)',setsar=1,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
         ),
         |(width, height)| format!("fps={fps},scale={width}:{height},setsar=1"),
     );
-    let (width, height) = frame_size.unwrap_or((WIDTH, HEIGHT));
+    let from = from + output.frame_rate.pts(sent);
+    decode_with(
+        ffmpeg_command(),
+        &threads,
+        &filter,
+        file,
+        container,
+        &output,
+        from,
+        &mut sent,
+        &frame_tx,
+        &paused,
+        &stopped,
+    )
+}
+
+/// Runs one FFmpeg decoder and counts the frames it delivered in `sent`.
+#[allow(clippy::too_many_arguments)]
+fn decode_with(
+    mut command: Command,
+    decode_threads: &str,
+    filter: &str,
+    file: File,
+    container: VideoContainer,
+    output: &VideoOutput,
+    from: Duration,
+    sent: &mut u64,
+    frame_tx: &Sender<DecodedFrame>,
+    paused: &Arc<AtomicBool>,
+    stopped: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let (width, height) = output.frame_size.unwrap_or((WIDTH, HEIGHT));
     // Pass the already checked, seekable file as stdin. A file protocol and
     // container-specific demuxer whitelist keeps playlists and remote inputs out of this path.
     let seek = from.as_secs_f64().to_string();
-    let mut child = ffmpeg_command()
+    let mut child = command
         .args([
             "-nostdin",
             "-loglevel",
@@ -1245,7 +1352,7 @@ fn decode_video(
         )
         .args([
             "-threads",
-            &decode_threads,
+            decode_threads,
             "-i",
             "/proc/self/fd/0",
             "-map",
@@ -1256,7 +1363,7 @@ fn decode_video(
             "-filter_threads",
             "1",
             "-vf",
-            &filter,
+            filter,
             "-c:v",
             "rawvideo",
             "-threads",
@@ -1290,10 +1397,11 @@ fn decode_video(
     let result = (|| {
         let has_frame = read_frames(
             &mut reader,
-            &frame_tx,
-            &paused,
-            &stopped,
+            frame_tx,
+            paused,
+            stopped,
             (width * height * 4) as usize,
+            sent,
         )?;
         if stopped.load(Ordering::Acquire) || frame_tx.is_closed() {
             return Ok(true);
@@ -1330,10 +1438,10 @@ fn read_frames(
     paused: &Arc<AtomicBool>,
     stopped: &Arc<AtomicBool>,
     frame_bytes: usize,
+    sent: &mut u64,
 ) -> anyhow::Result<bool> {
     let mut pixels = vec![0; frame_bytes];
     let mut offset = 0;
-    let mut frame_index = 0u64;
     let mut has_frame = false;
     let mut last_progress = Instant::now();
 
@@ -1368,16 +1476,16 @@ fn read_frames(
             offset = 0;
             has_frame = true;
             let mut frame = DecodedFrame {
-                index: frame_index,
+                index: *sent,
                 pixels,
             };
-            frame_index += 1;
             loop {
                 if stopped.load(Ordering::Acquire) {
                     return Ok(has_frame);
                 }
                 match frame_tx.try_send(frame) {
                     Ok(()) => {
+                        *sent += 1;
                         last_progress = Instant::now();
                         break;
                     }
@@ -1417,6 +1525,40 @@ Output #0, rawvideo, to 'pipe:1':
         assert_eq!(poster.frame_size(), (2, 4));
         assert_eq!(poster.display_size, Some((1080, 1920)));
         assert_eq!(poster.codec.as_deref(), Some("H.264"));
+    }
+
+    #[test]
+    fn heavy_camera_clips_decode_on_the_gpu_at_display_size() {
+        let poster = |size: &str, rotation: &str| {
+            let diagnostics = format!(
+                "\
+  Stream #0:0[0x1](und): Video: hevc (Main 10), yuv420p10le(tv), {size}, 49227 kb/s, 30 fps, 30 tbr
+    Side data:
+      Display Matrix: rotation of {rotation} degrees
+Stream mapping:
+  Stream #0:0 -> #0:0 (hevc (native) -> rawvideo (native))
+Output #0, rawvideo, to 'pipe:1':
+  Stream #0:0: Video: rawvideo, bgra, 2x4, 30 fps"
+            );
+            poster_from_output(vec![0; 2 * 4 * 4], &diagnostics).unwrap()
+        };
+        let phone = poster("3840x2160", "-90.00");
+        assert_eq!(phone.gpu_turn, Some(Turn::Clockwise));
+        let size = super::super::fit_display(phone.playback_frame_size(), Some((3840, 2160)));
+        assert_eq!(size, (1216, 2160));
+        assert_eq!(
+            Turn::Clockwise.gpu_filter(30., size),
+            "fps=30,scale_vaapi=w=2160:h=1216:format=nv12,hwdownload,format=nv12,transpose=clock,scale=1216:2160,setsar=1"
+        );
+        // Smaller clips and unusual rotations stay on the CPU decoder.
+        assert_eq!(poster("1920x1080", "-90.00").gpu_turn, None);
+        assert_eq!(poster("3840x2160", "12.00").gpu_turn, None);
+        // Never scaled up, and unlimited while the display is unknown.
+        assert_eq!(
+            super::super::fit_display((640, 360), Some((3840, 2160))),
+            (640, 360)
+        );
+        assert_eq!(super::super::fit_display((3840, 2160), None), (3840, 2160));
     }
 
     #[test]
@@ -1848,6 +1990,7 @@ Output #0, rawvideo, to 'pipe:1':
                 VideoOutput {
                     frame_size: Some(size),
                     frame_rate: poster.frame_rate,
+                    gpu_turn: None,
                 },
                 Duration::ZERO,
                 frame_tx,

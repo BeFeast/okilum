@@ -213,6 +213,32 @@ fn bounded_native_frame_size((width, height): (u32, u32)) -> (u32, u32) {
     (even(width), even(height))
 }
 
+/// The window's display in device pixels, for the size fullscreen can reach.
+#[cfg(target_os = "linux")]
+fn display_pixels(window: &Window, cx: &App) -> Option<(u32, u32)> {
+    let size = window.display(cx)?.bounds().size;
+    // Wayland reports display bounds divided by the output's integer scale,
+    // which is the window's (possibly fractional) scale rounded up.
+    let scale = (window.scale_factor() / window.ui_scale()).ceil();
+    let pixels = |length: Pixels| (f32::from(length) * scale).round() as u32;
+    Some((pixels(size.width), pixels(size.height)))
+}
+
+/// `size` scaled down to fit the display, never up.
+#[cfg(target_os = "linux")]
+fn fit_display((width, height): (u32, u32), display: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((display_width, display_height)) = display.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return (width, height);
+    };
+    let scale = (f64::from(display_width) / f64::from(width))
+        .min(f64::from(display_height) / f64::from(height));
+    if scale >= 1. {
+        return (width, height);
+    }
+    let even = |value: u32| ((f64::from(value) * scale / 2.).round() as u32 * 2).max(2);
+    (even(width), even(height))
+}
+
 fn codec_label(name: &str) -> String {
     match name {
         "h264" | "avc1" => "H.264".into(),
@@ -229,6 +255,9 @@ pub(super) fn preview_frame(root: &Path, relative: &str) -> anyhow::Result<Arc<R
 struct Poster {
     #[cfg(target_os = "linux")]
     frame_rate: backend::FrameRate,
+    /// Set when the clip is too heavy for the CPU; the turn it needs.
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     image: Arc<RenderImage>,
     display_size: Option<(u32, u32)>,
     codec: Option<String>,
@@ -243,6 +272,8 @@ impl Poster {
         Self {
             #[cfg(target_os = "linux")]
             frame_rate: backend::FrameRate::default(),
+            #[cfg(target_os = "linux")]
+            gpu_turn: None,
             image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
             display_size,
             codec,
@@ -312,6 +343,8 @@ struct SessionHandle {
 struct SessionOptions {
     #[cfg(target_os = "linux")]
     frame_rate: Option<backend::FrameRate>,
+    #[cfg(target_os = "linux")]
+    gpu_turn: Option<backend::Turn>,
     frame_size: Option<(u32, u32)>,
     #[cfg_attr(not(windows), allow(dead_code))]
     duration: Option<Duration>,
@@ -533,12 +566,19 @@ impl VideoPlayer {
         let mut options = SessionOptions {
             #[cfg(target_os = "linux")]
             frame_rate: self.poster.as_ref().map(|poster| poster.frame_rate),
+            #[cfg(target_os = "linux")]
+            gpu_turn: self.poster.as_ref().and_then(|poster| poster.gpu_turn),
             // File playback fills the pane/fullscreen, so decode at native
             // (bounded) size; inline embeds stay at the poster size they
             // are displayed at.
             frame_size: self.poster.as_ref().map(|poster| {
                 if self.controls.is_some() {
-                    poster.playback_frame_size()
+                    let size = poster.playback_frame_size();
+                    // Every frame is copied to the window on the CPU: send no
+                    // more pixels than the screen can show (#4128).
+                    #[cfg(target_os = "linux")]
+                    let size = fit_display(size, display_pixels(window, cx));
+                    size
                 } else {
                     poster.frame_size()
                 }
