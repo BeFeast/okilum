@@ -246,7 +246,7 @@ fn prepare_first_with_ui_notes(
         ..
     } = &mut event
     {
-        if !intent.single_file && vault.inventory_scanned {
+        if !intent.single_file && vault.inventory_scanned && tree.is_none() {
             *tree = Some(Box::new(reader_tree::Listing::new(&vault.entries)));
         }
         *notice = recovery_notice;
@@ -502,13 +502,29 @@ fn prepare_first_existing_document(
     if let (Some(trace), Some(root)) = (&opts.diagnostics, &candidate_root) {
         scoped_opts.diagnostics = Some(trace.for_root(root.clone()));
     }
+    let warm = candidate_root
+        .as_ref()
+        .and_then(|root| preload::take(root, &reader_open::cache_path_for(root, opts).ok()?));
+    if let Some(trace) = &opts.diagnostics {
+        trace.event(
+            "startup_vault_taken",
+            serde_json::json!({ "used": warm.is_some() }),
+        );
+    }
+    let (warm, warm_vault) = match warm {
+        Some(warm) => {
+            scoped_opts.cache_lease = warm.lease;
+            (Some(warm.snapshot), Some((warm.vault, warm.tree)))
+        }
+        None => (None, None),
+    };
     if opts.index_dir.is_none() {
         if let Some(root) = &candidate_root {
-            scoped_opts.cache_lease = acquire_cache_lease(root, opts);
+            scoped_opts.cache_lease = acquire_cache_lease(root, &scoped_opts);
         }
     }
     let opts = &scoped_opts;
-    let snapshot = candidate_root.as_ref().and_then(|root| {
+    let snapshot = warm.or_else(|| candidate_root.as_ref().and_then(|root| {
         let base = reader_open::cache_path_for(root, opts)
             .ok()?;
         validate_external_cache(&base, root).ok()?;
@@ -518,7 +534,7 @@ fn prepare_first_existing_document(
             trace.event("warm_cache", serde_json::json!({ "found": result.is_ok(), "reason": result.as_ref().err().map(|error| format!("{error:#}")), "startup_bytes": std::fs::metadata(base.join("reader-startup.json")).ok().map(|m| m.len()), "source_bank_bytes": std::fs::metadata(base.join(okilum_core::vault::warm::SNAPSHOT_FILE)).ok().map(|m| m.len()) }));
         }
         result.ok()
-    });
+    }));
     let cached_primary = candidate_root
         .as_ref()
         .and_then(|root| {
@@ -625,9 +641,9 @@ fn prepare_first_existing_document(
         .diagnostics
         .as_ref()
         .map(|trace| trace.phase("cached_inventory_construct"));
-    let mut vault = snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.vault())
+    let (warm_vault, tree) = warm_vault.unzip();
+    let mut vault = warm_vault
+        .or_else(|| snapshot.as_ref().map(|snapshot| snapshot.vault()))
         .unwrap_or_else(|| {
             Vault::from_note_paths(selected.iter().filter(|rel| !rel.is_empty()).cloned())
         });
@@ -716,7 +732,7 @@ fn prepare_first_existing_document(
         published: None,
         recovery_notice: None,
         path_moves: Default::default(),
-        tree: None,
+        tree,
         log: None,
     })
 }
@@ -3105,17 +3121,19 @@ impl Reader {
         let panel_revision = self.panel_widths_revision;
         let recovery_startup = self.pane.recovery_startup;
         let ui_notes = reader_ui_state::notes(cx);
-        let saved_navigation = reader_ui_state::navigation(cx);
-        let preload = (!refresh_worker)
-            .then(|| opts.first_preload.take(&opts, &ui_notes, &saved_navigation))
-            .flatten();
-        let preloaded = preload.as_ref().is_some_and(|preload| preload.finished());
-        if let Some(trace) = &opts.diagnostics {
-            trace.event(
-                "first_preload",
-                serde_json::json!({ "used": preload.is_some(), "ready": preloaded }),
-            );
-        }
+        let saved_navigation = ui_notes
+            .keys()
+            .filter_map(|root| {
+                let (layout, true) = reader_ui_state::layout(root, cx)? else {
+                    return None;
+                };
+                let paths = std::iter::once(layout.note)
+                    .chain(layout.history.into_iter().map(|visit| visit.note))
+                    .collect();
+                Some((root.clone(), paths))
+            })
+            .collect();
+        let preloaded = !refresh_worker && preload::ready(&opts);
         let live_navigation = refresh_worker.then(|| self.navigation_paths());
         let archive_cutover = refresh
             .as_ref()
@@ -3151,11 +3169,7 @@ impl Reader {
                                 }),
                             )?;
                         }
-                        let mut first = match preload.and_then(|preload| preload.join()) {
-                            Some(first) => first,
-                            None => prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)?,
-                        };
-                        cancel.check()?;
+                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)?;
                         if let Event::First { document, intent, .. } = &first {
                             opts.note = document.as_ref().map(|(path, _)| path.clone())
                                 .filter(|path| !path.is_empty()).or_else(|| intent.note.clone());
@@ -3347,15 +3361,24 @@ impl Reader {
             self.first_receiver = None;
             return;
         }
-        // Restored macOS windows draw while their documents are prepared. Even a
-        // prepared note stays out of that draw: it made the first frame of a
-        // real vault 80 ms later on an M4. It follows in the next one (#4107).
+        // A vault still loading outlasts this wait on macOS: a link's window
+        // stood 100 ms longer and drew its placeholder anyway (#3797).
         if cfg!(target_os = "macos")
             && self
                 .loading
                 .as_ref()
-                .is_some_and(|load| load.opts.frame_slot.is_some())
+                .is_some_and(|load| !load.opts.single_file)
         {
+            let note_first = std::env::var_os("OKILUM_3797_NOTE_FIRST").is_some();
+            if note_first
+                && self
+                    .first_receiver
+                    .as_ref()
+                    .is_some_and(|first| first.preloaded)
+            {
+                self.stage_first_within(PRELOADED_DOCUMENT_WAIT, window, cx);
+                return;
+            }
             self.first_receiver = self.first_receiver.take().filter(|first| first.preloaded);
             return;
         }

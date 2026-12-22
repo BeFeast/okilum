@@ -492,7 +492,6 @@ struct Opts {
     /// Session restore: the frame slot this window had in recorded order, so
     /// windows reopened out of that order keep their own saved frames.
     frame_slot: Option<usize>,
-    first_preload: reader_loading::preload::FirstPreload,
     diagnostics: Option<reader_diagnostics::Trace>,
     /// Explicit manual refresh verifies canonical bytes even with unchanged revisions.
     force_source_read: bool,
@@ -1268,7 +1267,9 @@ pub fn run() {
             .spawn(move || reader_startup::preload(preload_opts))
             .ok()
     } else {
-        reader_startup::preload_requested_vault(&opts);
+        if let Some(root) = opts.vault.as_deref().filter(|_| !opts.single_file) {
+            reader_loading::preload::start(root, &opts);
+        }
         None
     };
 

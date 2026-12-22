@@ -230,7 +230,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
         executable = work / 'Freshness'
         run('xcrun', 'clang', '-fobjc-arc', '-fblocks', '-Wall', '-Werror',
             '-Wno-unused-parameter',
-            '-F', FRAMEWORK, '-framework', 'Sparkle', '-framework', 'AppKit',
+            '-F', FRAMEWORK, '-framework', 'Sparkle', '-framework', 'AppKit', '-framework', 'Security',
             '-Wl,-rpath,@executable_path/../Frameworks',
             ROOT / 'scripts/ci/sparkle-freshness/host.m', guard, '-liconv', '-o', executable)
         rotation_scenarios = ('rotation-phase-standard-foreground', 'rotation-phase-suite-foreground',

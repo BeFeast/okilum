@@ -1,6 +1,7 @@
 // Sparkle owns selection, validation and installation. Okilum owns all update
 // presentation through Rust About; neither updater creates standard windows.
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <Sparkle/Sparkle.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -424,6 +425,87 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 }
 @end
 
+// The first run of a build this Mac has never run spends 1.1-1.4 s before
+// main(): macOS checks every page of the new executable, and Sparkle's own
+// Gatekeeper scan does not cover it (#3797). The person sees an app that does
+// not open. Run the verified, unpacked update once while this version is still
+// in use; the result stays with the files when Sparkle swaps them in.
+static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
+                         appropriateForURL:nil create:NO error:nil];
+    if (!caches || !host.bundleIdentifier) return nil;
+    NSURL *root = [[caches URLByAppendingPathComponent:host.bundleIdentifier]
+        URLByAppendingPathComponent:@"org.sparkle-project.Sparkle/Installation"];
+    // Installation/<random>/<random>/Okilum.app
+    NSArray<NSURL *> *level = @[root];
+    for (int depth = 0; depth < 3; depth++) {
+        NSMutableArray<NSURL *> *next = [NSMutableArray array];
+        for (NSURL *directory in level)
+            [next addObjectsFromArray:[files contentsOfDirectoryAtURL:directory includingPropertiesForKeys:nil
+                options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]];
+        level = next;
+    }
+    for (NSURL *candidate in level) {
+        if (![candidate.pathExtension isEqualToString:@"app"]) continue;
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
+            [candidate URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
+        if ([info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
+            && [info[@"CFBundleVersion"] isEqual:version]) return candidate;
+    }
+    return nil;
+}
+// Only code this app would accept as its own update: the running app's
+// designated requirement (identifier and Developer ID team).
+static BOOL TSSignedLikeHost(NSURL *bundle) {
+    SecCodeRef host = NULL;
+    SecStaticCodeRef hostFile = NULL, staged = NULL;
+    SecRequirementRef requirement = NULL;
+    BOOL valid = SecCodeCopySelf(kSecCSDefaultFlags, &host) == errSecSuccess
+        && SecCodeCopyStaticCode(host, kSecCSDefaultFlags, &hostFile) == errSecSuccess
+        && SecCodeCopyDesignatedRequirement(hostFile, kSecCSDefaultFlags, &requirement) == errSecSuccess
+        && SecStaticCodeCreateWithPath((__bridge CFURLRef)bundle, kSecCSDefaultFlags, &staged) == errSecSuccess
+        && SecStaticCodeCheckValidity(staged, kSecCSDefaultFlags, requirement) == errSecSuccess;
+    if (staged) CFRelease(staged);
+    if (requirement) CFRelease(requirement);
+    if (hostFile) CFRelease(hostFile);
+    if (host) CFRelease(host);
+    return valid;
+}
+static void TSWarmStagedUpdate(NSString *version) {
+    NSBundle *host = TSUpdater.hostBundle;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *bundle = TSStagedBundle(host, version);
+        if (!bundle || !TSSignedLikeHost(bundle)) return;
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+            URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        if (![files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) return;
+        // `--build-info` prints and exits: no window, no AppKit, and with its
+        // own state directory nothing of this profile is read or written.
+        NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+        environment[@"OKILUM_STATE_DIR"] = state.path;
+        NSTask *task = [NSTask new];
+        task.executableURL = [bundle URLByAppendingPathComponent:
+            [@"Contents/MacOS" stringByAppendingPathComponent:host.executableURL.lastPathComponent]];
+        task.arguments = @[@"--build-info"];
+        task.environment = environment;
+        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        task.terminationHandler = ^(NSTask *finished) { dispatch_semaphore_signal(done); };
+        NSDate *started = NSDate.date;
+        if ([task launchAndReturnError:nil]) {
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0)
+                [task terminate];
+            else
+                NSLog(@"Okilum update %@ ran once before install: %.0f ms", version, -started.timeIntervalSinceNow * 1000);
+        }
+        [files removeItemAtURL:state error:nil];
+    });
+}
+
 @interface TSTerminationDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, strong) id<NSApplicationDelegate> original;
 @property(nonatomic) BOOL verifiedQuit;
@@ -589,6 +671,7 @@ static TSTerminationDelegate *TSTermination;
         // and let cycle completion release a pending Quit or start a fresh Retry.
         [self cancel]; return;
     }
+    TSWarmStagedUpdate(self.item.versionString);
     self.verifying = YES;
     NSUInteger generation = ++self.generation;
     TSSend(4, nil);

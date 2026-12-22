@@ -1,91 +1,111 @@
-//! The first window's document, prepared while the platform starts (#4107).
+//! The first window's vault, read while the platform starts (#4107, #3797).
 //!
-//! A large vault's startup snapshot takes tens of milliseconds to load. The
-//! platform starts for longer than that before any window can exist, so the
-//! work runs then instead of after the window opened. The Reader takes the
-//! result only when it would have prepared exactly the same thing.
+//! A large vault's startup snapshot and file tree take about 100 ms to load.
+//! AppKit starts for longer than that before any window can exist, so the work
+//! runs then instead of after the window opened. It holds no note: whatever
+//! asks for the first window (the saved session, `--vault`, or a link that
+//! arrives from the system) picks its own note from the prepared vault.
 use super::*;
-use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// Shared by every copy of the launch options; the first Reader consumes it.
-#[derive(Clone, Default)]
-pub(crate) struct FirstPreload(Arc<Mutex<Option<Preloading>>>);
+/// A vault read this long ago is dropped: the window that wants it was not
+/// part of the launch, and newer derived data may exist.
+const FRESH: Duration = Duration::from_secs(10);
 
-pub(super) struct Preloading {
-    opts: Opts,
-    notes: BTreeMap<PathBuf, String>,
-    navigation: BTreeMap<PathBuf, Vec<String>>,
-    worker: std::thread::JoinHandle<Result<Event>>,
+pub(super) struct Warm {
+    pub(super) snapshot: okilum_core::vault::warm::StartupSnapshot,
+    pub(super) vault: Vault,
+    pub(super) tree: Box<reader_tree::Listing>,
+    pub(super) lease: Option<Arc<reader_cache::Lease>>,
 }
 
-impl FirstPreload {
-    /// Prepare `opts` on its own thread. Its state directory must be set.
-    pub(crate) fn start(&self, opts: Opts) {
-        let Some(directory) = opts.session_directory.clone() else {
-            return;
-        };
-        let (notes, navigation) = reader_ui_state::persisted_session(&directory);
-        let work = (opts.clone(), notes.clone(), navigation.clone());
-        let worker = std::thread::Builder::new()
-            .name("startup-document".into())
-            .spawn(move || {
-                let (opts, notes, navigation) = work;
-                // The Reader's own worker shows a download's progress.
-                #[cfg(target_os = "macos")]
-                reader_icloud::prepare_explicit_open(
-                    &mut opts.open_path.clone(),
-                    opts.vault.as_deref(),
-                    opts.note.as_deref(),
-                    |path| reader_icloud::materialize(path, || bail!("The document is in iCloud")),
-                )?;
-                prepare_first_with_ui_notes(&opts, &Cancellation::default(), &notes, &navigation)
-            });
-        if let (Ok(worker), Ok(mut slot)) = (worker, self.0.lock()) {
-            *slot = Some(Preloading {
-                opts,
-                notes,
-                navigation,
-                worker,
-            });
+struct Slot {
+    root: PathBuf,
+    base: PathBuf,
+    started: Instant,
+    worker: std::thread::JoinHandle<Option<Warm>>,
+}
+
+/// Filled at most once per launch; the first vault window empties it.
+static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
+
+/// Read the vault at `root` on its own thread.
+pub(crate) fn start(root: &Path, opts: &Opts) {
+    if let Some(slot) = spawn(root, opts) {
+        if let Ok(mut current) = SLOT.lock() {
+            *current = Some(slot);
         }
     }
+}
 
-    /// The preparation for `opts`; one for anything else is dropped.
-    pub(super) fn take(
-        &self,
-        opts: &Opts,
-        notes: &BTreeMap<PathBuf, String>,
-        navigation: &BTreeMap<PathBuf, Vec<String>>,
-    ) -> Option<Preloading> {
-        self.0.lock().ok()?.take().filter(|preload| {
-            inputs(&preload.opts) == inputs(opts)
-                && preload.notes == *notes
-                && preload.navigation == *navigation
+fn spawn(root: &Path, opts: &Opts) -> Option<Slot> {
+    let root = okilum_core::vault::canonical_root(root).ok()?;
+    let base = reader_open::cache_path_for(&root, opts).ok()?;
+    let (work_root, work_base, opts) = (root.clone(), base.clone(), opts.clone());
+    let worker = std::thread::Builder::new()
+        .name("startup-vault".into())
+        .spawn(move || {
+            let _phase = opts
+                .diagnostics
+                .as_ref()
+                .map(|trace| trace.phase("startup_vault_preload"));
+            validate_external_cache(&work_base, &work_root).ok()?;
+            let lease = opts
+                .index_dir
+                .is_none()
+                .then(|| acquire_cache_lease(&work_root, &opts))
+                .flatten();
+            let snapshot =
+                okilum_core::vault::warm::StartupSnapshot::load(&work_base, &work_root).ok()?;
+            let vault = snapshot.vault();
+            let tree = Box::new(reader_tree::Listing::new(&vault.entries));
+            Some(Warm {
+                snapshot,
+                vault,
+                tree,
+                lease,
+            })
         })
+        .ok()?;
+    Some(Slot {
+        root,
+        base,
+        started: Instant::now(),
+        worker,
+    })
+}
+
+impl Slot {
+    fn serves(&self, root: &Path, base: &Path) -> bool {
+        self.root == root && self.base == base && self.started.elapsed() < FRESH
+    }
+
+    /// Waits for a read still running: it started earlier than a new one.
+    fn finish(self, root: &Path, base: &Path) -> Option<Warm> {
+        self.serves(root, base)
+            .then(|| self.worker.join().ok().flatten())
+            .flatten()
     }
 }
 
-impl Preloading {
-    pub(super) fn finished(&self) -> bool {
-        self.worker.is_finished()
-    }
-
-    /// The prepared event, or `None` when it failed: the caller then prepares
-    /// again and reports its own error.
-    pub(super) fn join(self) -> Option<Event> {
-        self.worker.join().ok()?.ok()
-    }
+/// Whether the vault a window opens is already in memory.
+pub(super) fn ready(opts: &Opts) -> bool {
+    let Some(root) = opts.vault.as_deref().filter(|_| !opts.single_file) else {
+        return false;
+    };
+    SLOT.lock().is_ok_and(|slot| {
+        slot.as_ref().is_some_and(|slot| {
+            slot.root == root && slot.started.elapsed() < FRESH && slot.worker.is_finished()
+        })
+    })
 }
 
-/// Every option that decides the first document.
-fn inputs(opts: &Opts) -> impl PartialEq + '_ {
-    (
-        (&opts.vault, &opts.note, &opts.open_path, opts.single_file),
-        (&opts.session_directory, &opts.index_dir),
-        (&opts.reusable_roots, opts.created_note, opts.use_html),
-        (opts.exact_restore, opts.restore_workspace),
-    )
+/// The prepared vault for `root` and its cache at `base`; one for anything
+/// else is dropped.
+pub(super) fn take(root: &Path, base: &Path) -> Option<Warm> {
+    let slot = SLOT.lock().ok()?.take()?;
+    slot.finish(root, base)
 }
 
 #[cfg(test)]
@@ -94,37 +114,21 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn a_preload_is_taken_only_for_the_document_it_prepared() {
+    fn a_prepared_vault_serves_only_its_own_root_and_cache() {
         let fixture = tempfile::tempdir().unwrap();
         let vault = fixture.path().canonicalize().unwrap().join("vault");
         std::fs::create_dir(&vault).unwrap();
         std::fs::write(vault.join("a.md"), "# A").unwrap();
-        std::fs::write(vault.join("b.md"), "# B").unwrap();
-        let state = fixture.path().join("state");
-        std::fs::create_dir(&state).unwrap();
-        let opts = |note: &str| Opts {
-            vault: Some(vault.clone()),
-            note: Some(note.into()),
-            session_directory: Some(state.clone()),
+        let opts = Opts {
             cache_base_override: Some(fixture.path().join("cache")),
             ..Default::default()
         };
-        let none = (BTreeMap::new(), BTreeMap::new());
-
-        let preload = FirstPreload::default();
-        preload.start(opts("a.md"));
-        let taken = preload.take(&opts("a.md"), &none.0, &none.1).unwrap();
-        let Some(Event::First { document, .. }) = taken.join() else {
-            panic!("the document was not prepared");
-        };
-        assert_eq!(document.unwrap().0, "a.md");
-        assert!(preload.take(&opts("a.md"), &none.0, &none.1).is_none());
-
-        preload.start(opts("a.md"));
-        assert!(preload.take(&opts("b.md"), &none.0, &none.1).is_none());
-
-        preload.start(opts("a.md"));
-        let notes = BTreeMap::from([(vault.clone(), "b.md".to_owned())]);
-        assert!(preload.take(&opts("a.md"), &notes, &none.1).is_none());
+        let base = reader_open::cache_path_for(&vault, &opts).unwrap();
+        let slot = spawn(&vault, &opts).unwrap();
+        assert!(slot.serves(&vault, &base));
+        assert!(!slot.serves(fixture.path(), &base));
+        assert!(!slot.serves(&vault, fixture.path()));
+        // No saved snapshot yet: the window prepares the vault itself.
+        assert!(slot.finish(&vault, &base).is_none());
     }
 }
