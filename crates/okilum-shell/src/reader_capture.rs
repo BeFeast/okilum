@@ -1,7 +1,7 @@
 //! Local capture composer and explicit menu entrypoint; all draft/save IO is serial
 //! on the background executor. No reader or Brain protocol is extended.
 use super::*;
-use gpui_component::{menu::PopupMenuItem, WindowExt as _};
+use gpui_component::WindowExt as _;
 use okilum_shell_platform::reader_capture::{
     composer::{self, CaptureClosed, CaptureHost, EntryKey},
     namespace::{Binding, PreparedNamespace, Snapshot},
@@ -104,17 +104,17 @@ fn capture_host(owner: WeakEntity<Reader>) -> CaptureHost {
 
 /// Parent's only menu hook. Snapshot the actual Reader/root/session at MENU OPEN.
 /// Namespace provisioning and composer publication require the explicit click.
-pub(crate) fn menu_item(
+pub(crate) fn command(
     reader: WeakEntity<Reader>,
     captured_root: PathBuf,
     cx: &App,
-) -> PopupMenuItem {
+) -> impl Fn(&mut Window, &mut App) + 'static {
     let snapshot = reader
         .upgrade()
         .ok_or_else(|| anyhow::anyhow!("The captured Reader was closed"))
         .and_then(|entity| Snapshot::capture(captured_root, &binding(entity.read(cx))))
         .map_err(|error| format!("{error:#}"));
-    PopupMenuItem::new("Quick capture…").on_click(move |_, window, cx| {
+    move |window, cx| {
         let snapshot = match &snapshot {
             Ok(snapshot) => snapshot.clone(),
             Err(error) => {
@@ -307,5 +307,5 @@ pub(crate) fn menu_item(
                 }
             }
         });
-    })
+    }
 }

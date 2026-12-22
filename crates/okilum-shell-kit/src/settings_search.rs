@@ -1,0 +1,167 @@
+//! Search over every Settings page (#3107): one entry per setting, so a query
+//! finds the page and the row without opening pages first.
+use crate::{prelude::*, reader_settings::Section};
+use gpui_component::{Icon, IconName};
+
+pub struct Entry {
+    pub section: Section,
+    /// The row's own label; a found row with this label is highlighted.
+    pub label: &'static str,
+    /// Other words people use for it.
+    pub words: &'static str,
+}
+
+const fn entry(section: Section, label: &'static str, words: &'static str) -> Entry {
+    Entry {
+        section,
+        label,
+        words,
+    }
+}
+
+#[rustfmt::skip]
+const ENTRIES: &[Entry] = &[
+    entry(Section::Appearance, "Mode", "theme dark light system night"),
+    entry(Section::Appearance, "Text size", "font zoom bigger smaller"),
+    entry(Section::Appearance, "Normal note width", "column line length wide"),
+    entry(Section::Appearance, "UI zoom step", "scale interface size"),
+    entry(Section::Appearance, "Color theme", "colour palette nord paper graphite"),
+    entry(Section::Appearance, "Fonts", "font typeface typography code"),
+    entry(Section::Sidebar, "File tree labels", "file name title sidebar"),
+    entry(Section::Sidebar, "Show the open note in the file tree", "reveal sidebar follow select"),
+    entry(Section::Sidebar, "Show hidden files", "dotfiles tree sidebar"),
+    entry(Section::Sidebar, "Show labels on toolbar buttons", "icons names"),
+    entry(Section::Sidebar, "Show previews in Recent", "thumbnails switcher everywhere"),
+    entry(Section::Editor, "Open notes in", "read edit mode default live preview source"),
+    entry(Section::Editor, "Reading density", "line spacing paragraph compact"),
+    entry(Section::Editor, "Archive closed scratch drafts", "untitled days"),
+    entry(Section::Editor, "Close brackets and quotes", "auto pair"),
+    entry(Section::Editor, "Close Markdown marks", "auto pair bold italic"),
+    entry(Section::Editor, "Close code fences", "backticks"),
+    entry(Section::Files, "Convert images to WebP", "compress paste picture"),
+    entry(Section::Files, "Image quality", "compress webp picture"),
+    entry(Section::Files, "Keep original images", "webp picture"),
+    entry(Section::Files, "Ask before copying files larger than", "paste drop big size limit"),
+    entry(Section::Files, "Upload pasted and dropped files to pomoi.co", "share link image"),
+    entry(Section::Files, "pomoi.co token", "upload share key"),
+    entry(Section::Spelling, "Check spelling with LanguageTool", "grammar spellcheck"),
+    entry(Section::Spelling, "Server", "languagetool url language"),
+    entry(Section::Spelling, "Username and API key", "languagetool premium"),
+    entry(Section::Vaults, "Now", "feed sidebar activity"),
+    entry(Section::Vaults, "Vault colour", "color accent dot"),
+    entry(Section::Vaults, "Custom colour", "color hex accent"),
+    entry(Section::Vaults, "Tint title bar", "color colour window"),
+    entry(Section::Vaults, "Templates folder", "new note"),
+    entry(Section::Vaults, "Attachments folder", "images files paste"),
+    entry(Section::Vaults, "Rename vault", "name"),
+    entry(Section::AllVaults, "Open another vault", "window switch"),
+    entry(Section::AllVaults, "Other vaults", "list default remove folder"),
+    entry(Section::Daily, "Daily notes folder", "today journal"),
+    entry(Section::Daily, "Daily note name", "today date format journal"),
+    entry(Section::Daily, "Daily note template", "today journal"),
+    entry(Section::Daily, "Later entries", "today time heading"),
+    entry(Section::Daily, "Reminder time", "notification hour"),
+    entry(Section::Daily, "Reminders note", "remind me tasks"),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    entry(Section::Sync, "Sync", "share computer pair device syncthing vault"),
+    entry(Section::Agents, "Agent write folders", "permission mcp allow"),
+    entry(Section::Agents, "T3", "manager connection sign in projects"),
+    entry(Section::Logs, "Open log source links in", "editor vs code cursor zed jetbrains"),
+    entry(Section::Logs, "Log source paths", "build checkout stack"),
+    entry(Section::Logs, "Remote log sources", "kibana https regex"),
+    entry(Section::Keyboard, "Keyboard shortcuts", "keys hotkey keymap bindings"),
+    entry(Section::Features, "Agents", "module enable projects manager t3"),
+    entry(Section::Features, "Second brain", "module enable workspace"),
+    entry(Section::Features, "Sync", "module enable turn on"),
+    entry(Section::Features, "Logs", "module enable kibana remote"),
+    entry(Section::Features, "Inbox", "phone capture"),
+    entry(Section::About, "Updates", "check version beta stable channel upgrade download"),
+    entry(Section::About, "Fallback DNS for updates", "network"),
+    entry(Section::About, "About", "version build licence license"),
+];
+
+/// Entries where every typed word starts a word of the label, the page, the
+/// group or the aliases. Label matches come first.
+pub fn find(query: &str) -> Vec<&'static Entry> {
+    let query = query.to_lowercase();
+    let typed: Vec<_> = query.split_whitespace().collect();
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    let has = |text: &str, word: &str| {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|part| part.starts_with(word))
+    };
+    let mut found: Vec<_> = ENTRIES
+        .iter()
+        .filter(|entry| entry.label != "Fallback DNS for updates" || cfg!(target_os = "linux"))
+        .filter(|entry| {
+            typed.iter().all(|word| {
+                has(entry.label, word)
+                    || has(entry.words, word)
+                    || has(entry.section.label(), word)
+                    || has(entry.section.group(), word)
+            })
+        })
+        .collect();
+    found.sort_by_key(|entry| !typed.iter().all(|word| has(entry.label, word)));
+    found
+}
+
+pub fn results(
+    query: &str,
+    selected: usize,
+    on_open: Rc<dyn Fn(&'static Entry, &mut Window, &mut App)>,
+    cx: &App,
+) -> AnyElement {
+    let p = brand::palette(cx);
+    let hover = cx.theme().list_hover;
+    let found = find(query);
+    v_flex()
+        .gap_1()
+        .debug_selector(|| "settings-search-results".into())
+        .child(
+            div()
+                .pb_2()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Search results"),
+        )
+        .when(found.is_empty(), |list| {
+            list.child(
+                div()
+                    .text_color(p.text_muted)
+                    .child(format!("No settings match “{}”.", query.trim())),
+            )
+        })
+        .children(found.into_iter().enumerate().map(|(index, entry)| {
+            let on_open = on_open.clone();
+            h_flex()
+                .id(("settings-search-result", index))
+                .debug_selector(move || format!("settings-search-result-{index}"))
+                .w_full()
+                .gap_3()
+                .px_2()
+                .py_1p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(index == selected, |row| row.bg(p.selected))
+                .hover(move |row| row.bg(hover))
+                .child(entry.section.icon().size_4().text_color(p.text_muted))
+                .child(v_flex().flex_1().min_w_0().child(entry.label).child(
+                    div().text_sm().text_color(p.text_muted).child(format!(
+                        "{} › {}",
+                        entry.section.group(),
+                        entry.section.label()
+                    )),
+                ))
+                .child(
+                    Icon::new(IconName::ChevronRight)
+                        .small()
+                        .text_color(p.text_muted),
+                )
+                .on_click(move |_, window, cx| on_open(entry, window, cx))
+        }))
+        .into_any_element()
+}

@@ -1,0 +1,52 @@
+# #3107: Settings lists its pages in named groups, and one search finds a row on
+# any page, opens that page and scrolls to the row.
+appearance: light
+rig:
+  persistent_pointer: true
+preferences:
+  note_open_mode: read
+  settings_section: appearance
+note: |
+  # Garden ledger
+
+  Seed orders and planting dates.
+region: [282, 60, 800, 660]
+ready_text: Garden ledger
+steps:
+  - id: grouped-pages
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    region: [282, 60, 200, 660]
+    text: [Look, Connections, Reading and editing, This vault, Modules, Updates and About]
+  - id: focus-search
+    keys: [f]
+    mods: [ctrl]
+    wait: 0.3
+  - id: search-fences
+    type: fences
+    wait: 0.6
+    text: [Search results, Close code fences]
+    text_absent: Color theme
+  - id: open-found-row
+    keys: [Return]
+    wait: 1
+    text: [Close code fences, Close Markdown marks]
+    text_absent: Search results
+  - id: focus-search-again
+    keys: [f]
+    mods: [ctrl]
+    wait: 0.3
+  - id: nothing-found
+    type: zebra
+    wait: 0.6
+    text: No settings match
+  - id: escape-clears
+    keys: [Escape]
+    wait: 0.6
+    text: Close code fences
+    text_absent: No settings match
+  - id: escape-closes
+    keys: [Escape]
+    wait: 0.8
+    text: planting dates

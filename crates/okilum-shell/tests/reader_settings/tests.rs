@@ -28,7 +28,7 @@ fn issue2798_settings_navigation_fits_every_label_at_default_and_minimum_width(
         let content = visual.debug_bounds("settings-content").unwrap();
         assert!(navigation.right() <= content.left());
         assert!(content.size.width > px(0.));
-        for section in Section::NAVIGATION {
+        for section in Section::all() {
             let label = visual
                 .debug_bounds(format!("settings-label-{}", section.key()).leak())
                 .expect("every Settings navigation label is rendered");
@@ -37,7 +37,7 @@ fn issue2798_settings_navigation_fits_every_label_at_default_and_minimum_width(
                 .unwrap();
             let (intrinsic, padding) = visual.update(|window, _| {
                 (
-                    navigation_label_width(*section, window),
+                    navigation_label_width(section, window),
                     window.rem_size() * 0.625,
                 )
             });
@@ -74,7 +74,6 @@ fn feature_switches_apply_on_click_and_hide_disabled_module_settings(cx: &mut Te
     let (_, visual) = fixture::add_settings_window_view(None, Some(Section::Features), cx);
     visual.simulate_resize(size(px(820.), px(650.)));
     visual.run_until_parked();
-    assert!(visual.debug_bounds("settings-section-T3").is_none());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     assert!(visual.debug_bounds("settings-section-Sync").is_some());
     // Now guidance is shown with every module off and writes nothing (#3513).
@@ -101,13 +100,11 @@ fn feature_switches_apply_on_click_and_hide_disabled_module_settings(cx: &mut Te
             )
         });
     }
-    assert!(visual.debug_bounds("settings-section-T3").is_some());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     assert!(visual.debug_bounds("settings-section-Sync").is_some());
     let toggle = visual.debug_bounds("settings-feature-agents").unwrap();
     visual.simulate_click(toggle.center(), Modifiers::default());
     visual.run_until_parked();
-    assert!(visual.debug_bounds("settings-section-T3").is_none());
     visual.update(|_, cx| {
         fixture::features_install(temp.path(), cx);
         assert!(!fixture::feature_enabled(Feature::Agents, cx));
@@ -181,7 +178,7 @@ fn file_tree_label_setting_updates_folder_and_vault_live(cx: &mut TestAppContext
         reader_visual.run_until_parked();
     }
     let (_, visual) =
-        fixture::add_settings_window_view(Some(&readers[0].1), Some(Section::Appearance), cx);
+        fixture::add_settings_window_view(Some(&readers[0].1), Some(Section::Sidebar), cx);
     visual.simulate_resize(size(px(1400.), px(1000.)));
     visual.run_until_parked();
     assert!(
@@ -299,7 +296,7 @@ fn first_open_defaults_to_about_and_last_pane_survives_restart(cx: &mut TestAppC
     // remembered pane stays the one the user picked.
     for (entry, expected) in [
         (fixture::show_about as fn(&mut App), Section::About),
-        (fixture::show_updates, Section::Updates),
+        (fixture::show_updates, Section::About),
         (fixture::show_vault, Section::Vaults),
     ] {
         cx.update(entry);
@@ -452,7 +449,7 @@ fn reading_controls_update_the_shared_store(cx: &mut TestAppContext) {
         fixture::test_init(cx);
         ui_state::install(directory.path(), cx);
     });
-    let (_, visual) = fixture::add_settings_window_view(None, Some(Section::Appearance), cx);
+    let (settings, visual) = fixture::add_settings_window_view(None, Some(Section::Sidebar), cx);
     visual.run_until_parked();
     let labels = visual
         .debug_bounds("settings-toolbar-labels-control")
@@ -461,6 +458,8 @@ fn reading_controls_update_the_shared_store(cx: &mut TestAppContext) {
     visual.simulate_click(labels.center(), Modifiers::default());
     visual.run_until_parked();
     assert!(visual.update(|_, cx| ui_state::toolbar_labels(cx)));
+    visual.update(|_, cx| settings.set_section(Section::Appearance, cx));
+    visual.run_until_parked();
     // UI zoom step (#3228): 5% by default, a click picks another size.
     assert_eq!(visual.update(|_, cx| ui_state::ui_zoom_step(cx)), 5);
     for (selector, step) in [
@@ -528,7 +527,7 @@ fn reminders_note_follows_moves_and_a_missing_note_is_said(cx: &mut TestAppConte
         cx,
     );
     cx.run_until_parked();
-    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Vaults), cx);
+    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Daily), cx);
     let note = |visual: &mut VisualTestContext| visual.read(|cx| reader.reminder_note(cx));
     let missing = |visual: &mut VisualTestContext| {
         visual.update(|window, _| window.refresh());
@@ -584,7 +583,7 @@ fn reminder_rows_step_the_time_inside_waking_hours_and_persist(cx: &mut TestAppC
         cx,
     );
     cx.run_until_parked();
-    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Vaults), cx);
+    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Daily), cx);
     visual.run_until_parked();
     let at = |h, m| Time::from_hms(h, m, 0).unwrap();
     let current = |visual: &mut VisualTestContext| visual.read(|cx| reader.reminder_notify_at(cx));
@@ -660,7 +659,7 @@ fn setting_help_wraps_instead_of_being_cut_off(cx: &mut TestAppContext) {
         cx,
     );
     cx.run_until_parked();
-    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Vaults), cx);
+    let (_, visual) = fixture::add_settings_window_view(Some(&reader), Some(Section::Daily), cx);
     let mut measure = |width: f32| {
         visual.simulate_resize(size(px(width), px(768.)));
         visual.run_until_parked();
@@ -740,7 +739,7 @@ fn issue2572_current_vault_card_and_named_log_sources_are_separate(cx: &mut Test
         visual.debug_bounds(selector).is_some()
     };
     assert!(shown(visual, "Vault colour"), "positive control");
-    assert!(visual.debug_bounds("settings-section-Vaults").is_some());
+    assert!(visual.debug_bounds("settings-section-This vault").is_some());
     assert!(visual.debug_bounds("settings-section-Vault").is_none());
     assert!(visual.debug_bounds("settings-current-vault").is_some());
     assert!(visual
@@ -750,14 +749,6 @@ fn issue2572_current_vault_card_and_named_log_sources_are_separate(cx: &mut Test
     assert!(visual
         .debug_bounds("settings-vault-default-badge")
         .is_some());
-    assert!(
-        visual.debug_bounds("settings-vault-row-0").is_none(),
-        "current vault is not duplicated in Other vaults"
-    );
-    assert!(
-        visual.debug_bounds("settings-vault-row-1").is_some(),
-        "other vault remains listed"
-    );
     assert!(shown(visual, "Templates folder"));
     assert!(!shown(visual, "Open log source links in"));
     assert!(!shown(visual, "Log source paths"));
@@ -767,6 +758,16 @@ fn issue2572_current_vault_card_and_named_log_sources_are_separate(cx: &mut Test
             "@Schema/Templates is not in the vault"
         );
     });
+    visual.update(|_, cx| settings.set_section(Section::AllVaults, cx));
+    assert!(shown(visual, "Open another vault"));
+    assert!(
+        visual.debug_bounds("settings-vault-row-0").is_none(),
+        "current vault is not duplicated in Other vaults"
+    );
+    assert!(
+        visual.debug_bounds("settings-vault-row-1").is_some(),
+        "other vault remains listed"
+    );
     visual.update(|_, cx| settings.set_section(Section::Logs, cx));
     assert!(shown(visual, "Open log source links in"));
     assert!(shown(visual, "Log source paths"));
@@ -809,7 +810,9 @@ fn issue2572_legacy_vault_sections_open_unified_vaults(cx: &mut TestAppContext) 
         let (settings, visual) = fixture::add_settings_window_view(None, None, cx);
         visual.read(|cx| assert!(settings.section(cx) == Section::Vaults));
         visual.run_until_parked();
-        assert!(visual.debug_bounds("settings-section-Vaults").is_some());
+        assert!(visual.debug_bounds("settings-section-This vault").is_some());
+        visual.update(|_, cx| settings.set_section(Section::AllVaults, cx));
+        visual.run_until_parked();
         assert!(visual.debug_bounds("settings-vaults-list").is_some());
         assert!(visual.debug_bounds("settings-section-Vault").is_none());
     }
@@ -886,7 +889,7 @@ fn about_copies_one_line_version_info_and_says_so_inline(cx: &mut TestAppContext
     let (_, visual) = fixture::add_settings_window_view(None, None, cx);
     visual.run_until_parked();
     let about = visual
-        .debug_bounds("settings-section-About")
+        .debug_bounds("settings-section-Updates and About")
         .expect("About section");
     visual.simulate_click(about.center(), Modifiers::default());
     visual.run_until_parked();
@@ -924,11 +927,10 @@ fn sections_switch_and_appearance_changes_without_a_vault(cx: &mut TestAppContex
     visual.run_until_parked();
     assert!(visual.debug_bounds("settings-section-Vault").is_none());
     for (section, selector) in [
-        (Section::Vaults, "settings-section-Vaults"),
+        (Section::Vaults, "settings-section-This vault"),
         (Section::Logs, "settings-section-Logs"),
-        (Section::Updates, "settings-section-Updates"),
-        (Section::About, "settings-section-About"),
-        (Section::Inbox, "settings-section-Inbox"),
+        (Section::About, "settings-section-Updates and About"),
+        (Section::Sidebar, "settings-section-Sidebar and toolbar"),
         (Section::Appearance, "settings-section-Appearance"),
     ] {
         let bounds = visual
@@ -1365,7 +1367,7 @@ fn hidden_files_setting_uses_the_reader_toggle(cx: &mut TestAppContext) {
     });
     visual.update(|_, cx| {
         settings.set_reader(Some(&reader), cx);
-        settings.set_section(Section::Vaults, cx);
+        settings.set_section(Section::Sidebar, cx);
     });
     visual.run_until_parked();
     visual.read(|cx| assert!(!reader.show_hidden_state(cx).0));

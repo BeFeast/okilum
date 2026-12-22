@@ -3,42 +3,42 @@
 use crate::brain::app_quit::Quit;
 #[cfg(not(all(unix, feature = "brain")))]
 use crate::reader_app_menu::Quit;
-use gpui::prelude::FluentBuilder;
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use okilum_shell_kit::command_menu::{Command, Row};
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 const UPDATE_NOTICE: &str = "Updates come with system updates";
 #[cfg(windows)]
 const UPDATE_NOTICE: &str = "Windows updates are not available yet — download the new ZIP";
 
-pub(super) fn append(menu: PopupMenu) -> PopupMenu {
-    menu.separator()
-        .item(
-            PopupMenuItem::new("About Okilum").on_click(|_, window, cx| {
-                show_about(window, cx);
-            }),
-        )
-        .item(
-            PopupMenuItem::new("Copy version info").on_click(|_, window, cx| {
-                crate::version_info::copy(cx);
-                crate::reader_toast::transient("Version info copied", window, cx);
-            }),
-        )
-        .map(|menu| {
-            #[cfg(windows)]
-            let menu = if crate::updater::available() {
-                menu.item(
-                    PopupMenuItem::new(crate::updater::action_label())
-                        .on_click(|_, _, cx| crate::updater::activate(cx)),
-                )
-            } else {
-                menu.label(UPDATE_NOTICE)
-            };
-            #[cfg(all(not(windows), not(target_os = "macos")))]
-            let menu = menu.label(UPDATE_NOTICE);
-            menu
+pub(super) fn append(rows: &mut Vec<Row>) {
+    rows.extend([
+        Command::new("About Okilum", show_about)
+            .words("version")
+            .into(),
+        Command::new("Copy version info", |window, cx| {
+            crate::version_info::copy(cx);
+            crate::reader_toast::transient("Version info copied", window, cx);
         })
-        .menu("Quit Okilum", Box::new(Quit))
+        .words("build")
+        .into(),
+    ]);
+    #[cfg(windows)]
+    rows.push(if crate::updater::available() {
+        Command::new(crate::updater::action_label(), |_, cx| {
+            crate::updater::activate(cx)
+        })
+        .words("update")
+        .into()
+    } else {
+        Row::Note(UPDATE_NOTICE.into())
+    });
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    rows.push(Row::Note(UPDATE_NOTICE.into()));
+    rows.push(
+        Command::action("Quit Okilum", Quit)
+            .words("exit close")
+            .into(),
+    );
 }
 
 use crate::about::show_about;
@@ -82,7 +82,7 @@ mod tests {
         visual.run_until_parked();
         let menu_active = |visual: &mut VisualTestContext| {
             visual.update(|window, cx| {
-                window.is_action_available(&gpui_base::actions::SelectDown, cx)
+                window.is_action_available(&okilum_shell_kit::command_menu::MenuDismiss, cx)
             })
         };
         assert!(!menu_active(visual), "Closed-state positive control");
@@ -146,8 +146,8 @@ mod tests {
         );
         visual.simulate_click(trigger.center(), Modifiers::default());
         settle(visual);
-        assert!(visual
-            .update(|window, cx| window.is_action_available(&gpui_base::actions::SelectDown, cx)));
+        assert!(visual.update(|window, cx| window
+            .is_action_available(&okilum_shell_kit::command_menu::MenuDismiss, cx)));
         assert!(
             visual.debug_bounds("menu-tooltip").is_none(),
             "Open menu removes existing tooltip"

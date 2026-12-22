@@ -1,11 +1,13 @@
 //! Settings window section body below the app crate (epic #3241).
 #![allow(clippy::type_complexity)]
-use crate::reader_settings::{Section, INBOX_HELP};
+use crate::reader_features;
+use crate::reader_settings::Section;
 use crate::reader_settings_ui::{
-    appearance_section, editor_section, features_section, logs_section,
+    appearance_section, editor_section, features_section, files_section, logs_section,
+    open_vault_setting, sidebar_section, HiddenFiles,
 };
 use crate::reader_settings_updates_ui as updates_ui;
-use crate::{brand, reader_features};
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{v_flex, ThemeMode};
 use std::path::PathBuf;
@@ -40,8 +42,10 @@ pub struct SettingsBody {
     pub spelling: Vec<AnyElement>,
     pub upload: AnyElement,
     pub appearance: AppearanceBody,
+    pub hidden_files: Option<HiddenFiles>,
     pub vaults_card: AnyElement,
     pub vaults_list: Vec<AnyElement>,
+    pub daily: Vec<AnyElement>,
     pub agents: Vec<AnyElement>,
     pub logs: LogsBody,
     pub updates: updates_ui::UpdatesSection,
@@ -51,13 +55,19 @@ pub struct SettingsBody {
 }
 
 pub fn settings_body(body: SettingsBody, window: &mut Window, cx: &mut App) -> AnyElement {
-    let p = brand::palette(cx);
     let content = v_flex().gap_4().child(
         div()
             .text_xl()
             .font_weight(FontWeight::SEMIBOLD)
             .child(body.section.label()),
     );
+    let heading = |label: &'static str| {
+        div()
+            .pt_4()
+            .text_lg()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(label)
+    };
     match body.section {
         Section::Features => features_section(content, body.on_set_feature, cx),
         Section::Appearance => {
@@ -79,15 +89,23 @@ pub fn settings_body(body: SettingsBody, window: &mut Window, cx: &mut App) -> A
                 cx,
             )
         }
-        Section::Reader => ui::reader_section(content, cx),
+        Section::Sidebar => sidebar_section(content, body.hidden_files, cx),
         Section::Keyboard => content.children(body.keyboard).into_any_element(),
         Section::Spelling => content.children(body.spelling).into_any_element(),
-        Section::Editor => editor_section(content, body.upload, cx),
-        Section::Vaults => content
-            .child(body.vaults_card)
+        Section::Editor => editor_section(content, cx),
+        Section::Files => files_section(content, body.upload, cx),
+        Section::Vaults => content.child(body.vaults_card).into_any_element(),
+        Section::AllVaults => content
+            .child(open_vault_setting(cx))
             .children(body.vaults_list)
             .into_any_element(),
-        Section::Agents => content.children(body.agents).into_any_element(),
+        Section::Daily => content.children(body.daily).into_any_element(),
+        Section::Agents => content
+            .children(body.agents)
+            .when(!body.t3.is_empty(), |content| {
+                content.child(heading("T3")).children(body.t3)
+            })
+            .into_any_element(),
         Section::Logs => {
             let LogsBody {
                 log_editor,
@@ -110,21 +128,19 @@ pub fn settings_body(body: SettingsBody, window: &mut Window, cx: &mut App) -> A
                 cx,
             )
         }
-        Section::Updates => updates_ui::updates_section(content, body.updates, cx),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Section::Sync => div()
             .size_full()
             .children(body.sync_panel.unwrap_or_default())
             .into_any_element(),
-        Section::T3 => content.children(body.t3).into_any_element(),
-        Section::About => content.child(body.about).into_any_element(),
-        Section::Inbox => content
-            .child("Not connected")
-            .child(div().text_sm().text_color(p.text_muted).child(INBOX_HELP))
+        Section::About => content
+            .child(updates_ui::updates_section(
+                v_flex().gap_4(),
+                body.updates,
+                cx,
+            ))
+            .child(heading("About"))
+            .child(body.about)
             .into_any_element(),
     }
-}
-
-mod ui {
-    pub use crate::reader_settings_ui::reader_section;
 }
