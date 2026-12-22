@@ -4,6 +4,8 @@
 #import <Security/Security.h>
 #import <Sparkle/Sparkle.h>
 #include <errno.h>
+#include <pthread.h>
+#include <time.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -500,56 +502,90 @@ static pid_t TSSpawnSuspended(NSString *executable, NSURL *state) {
     char *arguments[] = {(char *)executable.fileSystemRepresentation, "--build-info", NULL};
     posix_spawnattr_t attributes;
     posix_spawn_file_actions_t files;
-    posix_spawnattr_init(&attributes);
-    posix_spawn_file_actions_init(&files);
-    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT);
-    posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     pid_t pid = -1;
-    if (posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
-    posix_spawn_file_actions_destroy(&files);
-    posix_spawnattr_destroy(&attributes);
+    // Unless every step succeeds the child could start unchecked: spawn nothing.
+    if (posix_spawnattr_init(&attributes) == 0) {
+        if (posix_spawn_file_actions_init(&files) == 0) {
+            if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT) != 0
+                || posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0
+                || posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0
+                || posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0
+                || posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
+            posix_spawn_file_actions_destroy(&files);
+        }
+        posix_spawnattr_destroy(&attributes);
+    }
     free(variables);
     return pid;
 }
-static void TSRunOnce(NSURL *bundle, NSString *executable, NSString *version) {
+// One run belongs to one Ready update. The lock covers the spawn, so ending
+// that update (cancel, a new cycle, Quit) always finds a child that has not
+// started yet and kills it: it never runs and never outlives this process
+// suspended. A child already running is left to print and exit.
+static pthread_mutex_t TSWarmLock = PTHREAD_MUTEX_INITIALIZER;
+static NSUInteger TSWarmTicket;
+static pid_t TSWarmSuspended;
+static NSUInteger TSEndWarmRun(void) {
+    pthread_mutex_lock(&TSWarmLock);
+    if (TSWarmSuspended > 0) kill(TSWarmSuspended, SIGKILL);
+    TSWarmSuspended = 0;
+    NSUInteger ticket = ++TSWarmTicket;
+    pthread_mutex_unlock(&TSWarmLock);
+    return ticket;
+}
+static pid_t TSStartWarmRun(NSUInteger ticket, NSString *executable, NSURL *state) {
+    pthread_mutex_lock(&TSWarmLock);
+    pid_t pid = ticket == TSWarmTicket ? TSSpawnSuspended(executable, state) : -1;
+    if (pid > 0) TSWarmSuspended = pid;
+    pthread_mutex_unlock(&TSWarmLock);
+    return pid;
+}
+static BOOL TSResumeWarmRun(pid_t pid, BOOL trusted) {
+    pthread_mutex_lock(&TSWarmLock);
+    BOOL resumed = NO;
+    if (TSWarmSuspended == pid) {       // otherwise already killed above
+        TSWarmSuspended = 0;
+        resumed = trusted && kill(pid, SIGCONT) == 0;
+        if (!resumed) kill(pid, SIGKILL);
+    }
+    pthread_mutex_unlock(&TSWarmLock);
+    return resumed;
+}
+static double TSUptimeMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
+static void TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NSString *version) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
         URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     SecRequirementRef requirement = TSCopyHostRequirement();
     if (requirement && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
-        NSDate *started = NSDate.date;
-        pid_t pid = TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
+        double started = TSUptimeMs();
+        pid_t pid = TSStartWarmRun(ticket, [bundle.path stringByAppendingPathComponent:
             [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state);
         if (pid > 0) {
-            BOOL trusted = TSProcessSatisfies(pid, requirement);
-            kill(pid, trusted ? SIGCONT : SIGKILL);
+            BOOL resumed = TSResumeWarmRun(pid, TSProcessSatisfies(pid, requirement));
+            double running = TSUptimeMs();
             int status = 0;
             pid_t reaped = 0;
             while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
-                if (-started.timeIntervalSinceNow > 30) kill(pid, SIGKILL);
+                if (TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
                 usleep(20000);
             }
+            BOOL finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
             NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
-                trusted ? @"ran once" : @"was not run (signature)", -started.timeIntervalSinceNow * 1000);
+                finished ? @"ran once" : @"did not run", TSUptimeMs() - started);
         }
     }
     if (requirement) CFRelease(requirement);
     [files removeItemAtURL:state error:nil];
 }
 static void TSWarmStagedUpdate(NSString *version) {
-    NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
+    NSCAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
     NSBundle *host = TSUpdater.hostBundle;
     NSString *executable = host.executableURL.lastPathComponent;
+    NSUInteger ticket = TSEndWarmRun();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSURL *bundle = TSStagedBundle(host, version);
-        if (!bundle || !executable) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            // Cancelled or abandoned meanwhile: this update is not wanted.
-            if (!TSRetainsInstallation() || TSPreparingAbandoned || TSCancelledCycle) return;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ TSRunOnce(bundle, executable, version); });
-        });
+        if (bundle && executable) TSRunOnce(ticket, bundle, executable, version);
     });
 }
 
@@ -621,6 +657,7 @@ static TSTerminationDelegate *TSTermination;
     void (^cancellation)(void) = self.cancellation;
     void (^ready)(SPUUserUpdateChoice) = self.restartReply;
     if (!cancellation && !ready) return;
+    TSEndWarmRun();
     TSCancelledCycle = YES;
     TSInstallRequested = NO;
     TSRestartAfterCycle = NO;
@@ -685,6 +722,7 @@ static TSTerminationDelegate *TSTermination;
     TSGuardRequested = NO;
     TSInstallOnQuitArmed = NO;
     if (self.quitReply) { void (^quit)(BOOL) = self.quitReply; self.quitReply = nil; quit(NO); }
+    TSEndWarmRun();
     TSRestartAfterCycle = error == nil;
     TSReplacementForeground = self.foreground;
     self.replacing = error == nil;
@@ -873,6 +911,7 @@ static TSTerminationDelegate *TSTermination;
 }
 - (void)dismissUpdateInstallation {
     NSAssert(NSThread.isMainThread, @"Sparkle is main-thread only");
+    TSEndWarmRun();
     TSClearAdmission();
     self.cancellation = nil;
     self.retryTermination = nil;
@@ -903,6 +942,7 @@ static TSTerminationDelegate *TSTermination;
     // GPUI reads its original delegate's native ivar after NSApp.run returns.
     // Restore that exact object before forwarding shutdown; never impersonate
     // or copy GPUI's private native state into this adapter.
+    TSEndWarmRun();
     if (!TSQuittingForInstall) [TSDriver dismissUpdateInstallation];
     NSApp.delegate = self.original;
     if ([self.original respondsToSelector:_cmd]) [self.original applicationWillTerminate:notification];
@@ -1061,6 +1101,7 @@ bool okilum_updater_install_authorized(void) {
 static void TSAbandonPreparing(void) {
     if (!TSDriver || (!TSDriver.preparing && !TSDriver.verifying)) return;
     if (okilum_updater_install_authorized()) return;
+    TSEndWarmRun();
     TSPreparingAbandoned = YES;
     // Only set TSCancelledCycle when a Ready installer is being skipped below;
     // during stuck extraction there is no installer armed on Quit, so Cmd+Q
