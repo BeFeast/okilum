@@ -48,12 +48,18 @@ What it does:
    Sync to its new location by itself once the old helper file is gone and no
    helper runs (same signing identity; device identity, peers and vaults
    kept). A copy whose helper still exists keeps Sync, with a warning.
-   Activity in T3 Code or another foreground app does not block this path.
-   When Okilum is frontmost, keyboard/mouse input must have been idle for at
-   least 60 s (waits up to 2 min). The guard reads only foreground app identity
+   An open Okilum is left alone while anyone uses the Mac, also when it is
+   behind another app: the whole Mac must have had no keyboard/mouse input for
+   10 minutes (waits up to 2 min, `OKILUM_SPRINT_IDLE_NEEDED`). An Okilum that
+   the Sprint closed is opened again with `open -g` on every way out, whichever
+   bundle is installed by then, even if someone came back meanwhile: the app
+   then takes the focus once (#3585), which is why an Okilum in use is never
+   closed in the first place. A closed Okilum is replaced at
+   once and stays closed. With `OKILUM_SPRINT_NO_LAUNCH=1` an open Okilum is
+   never closed. The guard reads only foreground app identity
    through AppKit `NSWorkspace`/JXA, without Accessibility, System Events,
-   or window/content inspection. `HIDIdleTime` is sampled only for frontmost
-   Okilum, with another identity check to reject a switch back into Okilum or
+   or window/content inspection. `HIDIdleTime` is sampled
+   on every check, with another identity check to reject a switch back into Okilum or
    a changed process inheriting a stale sample. Unknown or timed-out probes
    defer safely. Fresh activity checks run before Quit, SIGTERM and replacement.
    First Quit, then up to 60 s for Okilum to quit by itself: «User canceled.
@@ -62,11 +68,10 @@ What it does:
    saves like Quit. Signals go only to the processes found at the start (pid,
    start time, exact installed `Okilum.app` executable, your uid),
    checked again right before the signal. **No SIGKILL:** if Okilum is still
-   open 30 s after SIGTERM, it keeps running. If frontmost Okilum is active,
-   a probe is unknown, or Okilum stays open, the build is kept and the Sprint
+   open 30 s after SIGTERM, it keeps running. If the Mac is in use, a probe is unknown, or Okilum stays open, the build is kept and the Sprint
    exits 75 with `Sprint DEFERRED` and no report; the next run retries. If the
    guard blocks replacement after Sprint closed Okilum, the previous app stays
-   installed. Sprint leaves opening the live profile to the user. The previous app is
+   installed and opens again. The previous app is
    kept in `…/sprint/staging.noindex/previous-Okilum.app`. If bundle replacement
    or verification fails, the previous one is put back. The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets

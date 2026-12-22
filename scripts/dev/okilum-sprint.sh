@@ -332,25 +332,24 @@ def frontmost_identity():
 
 
 def app_activity(bundle_id):
-    """Fresh app-use decision, not a system-wide idle requirement (Oleg 15.11)."""
+    """Which app is in front and how long the whole Mac has had no input.
+
+    An open Okilum behind another app is still in use, so its idle time counts too.
+    """
     try:
         before = frontmost_identity()
-        idle = 0
-        if before[0] == bundle_id:
-            result = subprocess.run(['ioreg', '-c', 'IOHIDSystem'], check=True,
-                                    capture_output=True, text=True, timeout=3)
-            match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)\s*$', result.stdout, re.M)
-            if not match:
-                raise ValueError('unknown input idle time')
-            idle = int(match[1]) // 1_000_000_000
+        result = subprocess.run(['ioreg', '-c', 'IOHIDSystem'], check=True,
+                                capture_output=True, text=True, timeout=3)
+        match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)\s*$', result.stdout, re.M)
+        if not match:
+            raise ValueError('unknown input idle time')
+        idle = int(match[1]) // 1_000_000_000
         after = frontmost_identity()
-        if after[0] != bundle_id:
-            return 'background 0'
-        # Returning to Okilum during the probe, or a different instance, must
-        # not inherit a stale idle sample. The next delivery tick can retry.
+        # A switch between any two apps during the probe means someone is there:
+        # the idle sample is stale. The next delivery tick can retry.
         if before != after:
             return 'unknown 0'
-        return f'foreground {idle}'
+        return f'{"foreground" if after[0] == bundle_id else "background"} {idle}'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         return 'unknown 0'
 
@@ -1377,9 +1376,13 @@ sprint_bundle_tool() {
 }
 # Close the installed app before its bundle is replaced (Oleg, 14.11), the same
 # way as the Linux beta delivery (scripts/dev/okilum-beta-deliver.py):
-# - when Okilum is frontmost, nothing is sent, not even Quit, until input has
-#   been idle >= 60 s. Activity in other foreground apps does not block it
-#   (Oleg, 15.11). Unknown probes defer; recheck before each step/replacement;
+# - an open Okilum is left alone while anyone uses the Mac: nothing is sent, not
+#   even Quit, until the whole Mac has had no input for 10 minutes (22.12). An
+#   Okilum behind another app counts as in use. Reopening it right away is no
+#   alternative, because the app takes the focus when it starts (#3585).
+#   Unknown probes defer; recheck before each step/replacement;
+# - an Okilum that the Sprint closed is opened again on every way out: after the
+#   replacement, a deferral or a failure. It restores its own windows;
 # - only the processes captured at the start are signalled, re-validated by
 #   pid + start time + exact executable path + uid right before each signal;
 # - no SIGKILL: Okilum shows no "everything is saved" state while it runs, so
@@ -1395,12 +1398,12 @@ sprint_bundle_tool() {
 SPRINT_DEFERRED=75
 QUIT_WAIT=${OKILUM_SPRINT_QUIT_WAIT:-60}
 IDLE_WAIT=${OKILUM_SPRINT_IDLE_WAIT:-120}
-IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-60}
+IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-600}
 TERM_GRACE=${OKILUM_SPRINT_TERM_GRACE:-30}
 SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
-CLOSED_BY_SPRINT=0
+CLOSED_BY_SPRINT=0    # stays 1 to the end: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
 sprint_no_launch() {
@@ -1456,13 +1459,30 @@ read_app_activity() {
 }
 app_is_idle() {
     read_app_activity
-    if sprint_no_launch; then
-        [[ $APP_ACTIVITY == background ]]
-        return
+    # Windowless mode may not open Okilum again, so it never closes one either.
+    ! sprint_no_launch && [[ $APP_ACTIVITY != unknown ]] && ((APP_IDLE >= IDLE_NEEDED))
+}
+# Runs on every exit of the Sprint, with whichever bundle is installed by then
+# and while the target lock is still held. It does not ask whether the user is
+# back: an app that an install closed and left closed is worse than one that
+# comes to the front once.
+reopen_closed_app() {
+    local running attempt
+    ((CLOSED_BY_SPRINT)) && ! sprint_no_launch || return 0
+    for ((attempt=1; ; attempt++)); do
+        if running=$(bundle_processes okilum); then break; fi
+        if ((attempt == 3)); then
+            echo 'WARNING: process list unavailable; Okilum was asked to quit and was not opened again.' >&2
+            return 0
+        fi
+        sleep 1
+    done
+    [[ -z $running ]] || return 0
+    if open -g "$app"; then
+        echo 'Okilum was open before the Sprint and is open again.'
+    else
+        echo 'WARNING: Okilum was open before the Sprint and could not be opened again.' >&2
     fi
-    [[ $APP_ACTIVITY == background ]] || {
-        [[ $APP_ACTIVITY == foreground ]] && ((APP_IDLE >= IDLE_NEEDED))
-    }
 }
 # Wait up to $3 s until none of the identities $1 of executable $2 is alive.
 wait_for_identities() {
@@ -1478,9 +1498,9 @@ defer_for_user() {
     if [[ $APP_ACTIVITY == unknown ]]; then
         printf 'Sprint deferred: foreground/activity probe unavailable; Okilum was not sent %s.\n' "$2"
     elif sprint_no_launch; then
-        printf 'Sprint deferred: Okilum is frontmost (OKILUM_SPRINT_NO_LAUNCH=1, idle %ss); Okilum was not sent %s.\n' "$1" "$2"
+        printf 'Sprint deferred: Okilum is open and may not be reopened (OKILUM_SPRINT_NO_LAUNCH=1); Okilum was not sent %s.\n' "$2"
     else
-        printf 'Sprint deferred: Okilum active (idle %ss < %ss); Okilum was not sent %s.\n' "$1" "$IDLE_NEEDED" "$2"
+        printf 'Sprint deferred: Okilum is open and the Mac is in use (idle %ss < %ss); Okilum was not sent %s.\n' "$1" "$IDLE_NEEDED" "$2"
     fi
     return "$SPRINT_DEFERRED"
 }
@@ -1492,10 +1512,10 @@ stop_installed_app() {
     fi
     [[ -n $captured ]] || return 0
     if sprint_no_launch; then
-        printf 'Okilum runs (pid %s); checking foreground state before windowless install (OKILUM_SPRINT_NO_LAUNCH=1).\n' \
+        printf 'Okilum runs (pid %s); a windowless install leaves it open (OKILUM_SPRINT_NO_LAUNCH=1).\n' \
             "$(identity_pids "$captured")"
     else
-        printf 'Okilum runs (pid %s); waiting up to %ss until it is not frontmost or input has been idle %ss.\n' \
+        printf 'Okilum runs (pid %s); waiting up to %ss until the Mac has had no input for %ss.\n' \
             "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
     fi
     for ((attempt=0; ; attempt+=5)); do
@@ -1544,11 +1564,11 @@ close_for_replacement() {
     CLOSED_BY_SPRINT=0
     stop_installed_app || status=$?
     ((status == 0)) || return "$status"
-    if ! app_is_idle; then
+    # A closed Okilum can be replaced at any time. One that the Sprint closed is
+    # put back into use as soon as someone returns.
+    if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
         defer_for_user "$APP_IDLE" replacement || true
-        if ((CLOSED_BY_SPRINT)); then
-            echo 'Blocked right before the replacement; the previous Okilum is still installed.'
-        fi
+        echo 'Blocked right before the replacement; the previous Okilum is still installed.'
         return "$SPRINT_DEFERRED"
     fi
     if ! remaining=$(bundle_processes okilum); then
@@ -1643,6 +1663,8 @@ sprint_exit() {
         fi
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
+    # Before the locks go: another Sprint must not replace the bundle as it opens.
+    reopen_closed_app || true
     if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner"; rmdir "$app_work_dir/target.lock" || true; fi
     if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
     rm -rf "$bootstrap"
