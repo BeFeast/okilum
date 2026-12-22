@@ -10,6 +10,17 @@ plus AAC, Opus, Vorbis and signed 16-bit PCM audio decoders. FFmpeg applies
 the file's display rotation before fitting the frame into the viewer.
 Container extensions alone do not identify the codecs in a file.
 
+### GPU decoding
+
+A clip above 1080p60 worth of pixels per second (for example 4K30 from a
+phone) is decoded by `usr/libexec/okilum/ffmpeg-vaapi` through VA-API. It
+scales the frame on the GPU before copying it back: an i7-1185G7 decodes a
+10-bit 4K30 HEVC iPhone clip at about 15 FPS on the CPU and above 100 FPS this
+way (#4128). This second executable is the same FFmpeg source linked to the
+system's `libva.so.2`. Without that library, a render device or a driver for
+the codec, playback continues with the CPU decoder. Smaller clips always use
+the CPU decoder. Frames are never larger than the display.
+
 ## Source and notices
 
 `scripts/appimage/build-ffmpeg.sh` builds FFmpeg 8.1.4 on the Ubuntu 22.04
@@ -18,7 +29,7 @@ AppImage baseline. The script pins the SHA-256 of the unmodified
 disables GPL, version 3 and nonfree components, and disables detection of
 external codec libraries. FFmpeg's own libraries are statically linked into
 its standalone CLI. The build keeps FFmpeg's x86 assembly (`nasm` is a build
-prerequisite): without it, 4K30 and 1080p60 HEVC camera clips decode at about
+prerequisite, with `libva-dev` and `pkg-config`): without it, 4K30 and 1080p60 HEVC camera clips decode at about
 half real time on an i7-1185G7, so the picture falls behind the sound
 (#3583). The viewer decodes with two to four threads, depending on the cores
 available.
