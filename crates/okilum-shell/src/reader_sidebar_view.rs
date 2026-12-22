@@ -979,7 +979,7 @@ impl Reader {
             okilum_shell_kit::project_avatar::project_avatar(project, SIDEBAR_AVATAR, cx)
                 .into_any_element()
         });
-        let areas = self.shows_areas();
+        let areas = self.shows_areas() || self.sidebar_undecided();
         let modes_visible = !self.single_file && project.is_none() && !areas;
         let modes_inline = modes_visible && width >= 260.;
         let actions = if areas {
@@ -1189,6 +1189,8 @@ impl Reader {
         }
         let content = if self.shows_areas() {
             self.render_areas(window, cx)
+        } else if self.sidebar_undecided() {
+            div().into_any_element()
         } else {
             let tree = self.render_tree(window, cx);
             self.with_areas_footer(tree, cx)

@@ -8,15 +8,27 @@ impl Reader {
     fn has_areas(&self) -> bool {
         !self.single_file
             && self.project_navigation.active.is_none()
-            && self
-                .vault
-                .folders()
-                .layout()
-                .is_some_and(|layout| !layout.domains.is_empty())
+            && match self.vault.folders().layout() {
+                Some(layout) => !layout.domains.is_empty(),
+                // The window can paint before the descriptor was read.
+                None => !self.vault.inventory_scanned && self.sidebar.areas.is_some(),
+            }
     }
 
     pub(super) fn shows_areas(&self) -> bool {
         self.has_areas() && !self.sidebar.all_files && !self.sidebar.files_revealed
+    }
+
+    /// The window painted before anything of the vault was read, so whether it
+    /// has areas or a tree is not known yet: the sidebar stays blank.
+    pub(super) fn sidebar_undecided(&self) -> bool {
+        !self.single_file
+            && self.project_navigation.active.is_none()
+            && self.loading.as_ref().is_some_and(|load| load.active)
+            && !self.vault.inventory_scanned
+            && self.vault.entries.is_empty()
+            && self.selected_file().is_empty()
+            && !self.shows_areas()
     }
 
     /// Kept with the sidebar state, so the next start shows them at once.
@@ -79,14 +91,12 @@ impl Reader {
     }
 
     pub(super) fn render_areas(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(layout) = self.vault.folders().layout().cloned() else {
-            return div().into_any_element();
-        };
+        let layout = self.vault.folders().layout().cloned();
         let selected = self.selected_file().to_owned();
-        let current = locate(&layout, &selected);
+        let current = layout.as_ref().and_then(|layout| locate(layout, &selected));
         // A note opened from anywhere opens its area once; closing it by hand
         // then holds until another note opens.
-        if self.sidebar.area_followed != selected {
+        if layout.is_some() && self.sidebar.area_followed != selected {
             if let Some((id, _)) = current {
                 if self.sidebar.open_area.as_deref() != Some(id) {
                     self.sidebar.open_area = Some(id.to_owned());
@@ -95,14 +105,16 @@ impl Reader {
             }
             self.sidebar.area_followed = selected.clone();
         }
-        if self.sidebar.areas.is_none()
-            && !self
-                .areas_first
-                .as_ref()
-                .is_some_and(|(vault, _)| Arc::ptr_eq(vault, &self.vault))
-        {
-            let areas = Areas::from_inventory(&layout, &self.vault);
-            self.areas_first = Some((self.vault.clone(), areas));
+        if let Some(layout) = &layout {
+            if self.sidebar.areas.is_none()
+                && !self
+                    .areas_first
+                    .as_ref()
+                    .is_some_and(|(vault, _)| Arc::ptr_eq(vault, &self.vault))
+            {
+                let areas = Areas::from_inventory(layout, &self.vault);
+                self.areas_first = Some((self.vault.clone(), areas));
+            }
         }
         let Some(areas) = self
             .sidebar

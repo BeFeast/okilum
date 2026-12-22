@@ -609,7 +609,10 @@ fn prepare_first_existing_document(
         .as_ref()
         .map(|snapshot| snapshot.vault())
         .unwrap_or_else(|| {
-            Vault::from_note_paths(selected.iter().filter(|rel| !rel.is_empty()).cloned())
+            Vault::before_inventory(
+                &intent.root,
+                selected.iter().filter(|rel| !rel.is_empty()).cloned(),
+            )
         });
     vault.root = intent.root.clone();
     drop(inventory_phase);

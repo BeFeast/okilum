@@ -1370,7 +1370,21 @@ impl Vault {
 
     /// Build only note identity from an already accepted inventory; performs no I/O.
     pub fn from_note_paths(paths: impl IntoIterator<Item = String>) -> Self {
-        let folders = crate::vault_conventions::defaults().clone();
+        Self::from_paths_with(paths, crate::vault_conventions::defaults().clone())
+    }
+
+    /// The vault at `root` before its inventory: only the given notes, but with
+    /// the layout its descriptor declares. Reads that one file.
+    pub fn before_inventory(root: &Path, paths: impl IntoIterator<Item = String>) -> Self {
+        let mut vault = Self::from_paths_with(paths, crate::vault_conventions::Folders::load(root));
+        vault.root = root.to_owned();
+        vault
+    }
+
+    fn from_paths_with(
+        paths: impl IntoIterator<Item = String>,
+        folders: std::sync::Arc<crate::vault_conventions::Folders>,
+    ) -> Self {
         Self::from_markdown_entries(
             paths.into_iter().map(|path| {
                 let kind = if folders.asset_content(&path) {
