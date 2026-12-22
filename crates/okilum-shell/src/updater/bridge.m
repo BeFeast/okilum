@@ -433,11 +433,12 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 }
 @end
 
-// The first run of a build this Mac has never run spends 1.1-1.4 s before
-// main(): macOS checks every page of the new executable, and Sparkle's own
-// Gatekeeper scan does not cover it (#3797). The person sees an app that does
-// not open. Run the verified, unpacked update once while this version is still
-// in use; the result stays with the files when Sparkle swaps them in.
+// The first run of a published (notarized) build on a Mac waits 1.1-1.4 s
+// before main() for a system policy check (#3797). The person sees an app that
+// does not open. Sparkle's own Gatekeeper scan does not cover it, and a build
+// signed on the same Mac does not show it. Run the verified, unpacked update
+// once while this version is still in use; the result stays with the files
+// when Sparkle swaps them in.
 static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
