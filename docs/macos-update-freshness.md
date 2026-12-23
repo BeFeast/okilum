@@ -322,7 +322,7 @@ the bridge starts the unpacked update once with `--build-info`, so that wait
 passes while the person still works in the old version. The run needs the running
 app's designated requirement, checked on the suspended process. It gets its own
 state directory and none of the parent's `OKILUM_` variables. Two unpacked builds
-of the same version are ambiguous, and neither runs. The update shares a process
+of the same version, or an entry that cannot be read, are ambiguous: nothing runs. The update shares a process
 group with a small guard that kills the group when Okilum closes its pipe or
 exits, so cancel, a new cycle, Quit and a crash all end the run without waiting.
 

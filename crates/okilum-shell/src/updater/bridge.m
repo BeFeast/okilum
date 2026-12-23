@@ -11,6 +11,7 @@
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -440,8 +441,8 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 // once while this version is still in use; the result stays with the files
 // when Sparkle swaps them in.
 // At Ready the payload Sparkle verified is always unpacked here, so a single
-// match is that payload. With a second build of the same version there is no
-// telling which one it is: run neither.
+// match is that payload. With a second build of the same version, or anything
+// here that cannot be read, there is no telling which one it is: run neither.
 static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
@@ -453,17 +454,24 @@ static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     NSArray<NSURL *> *level = @[root];
     for (int depth = 0; depth < 3; depth++) {
         NSMutableArray<NSURL *> *next = [NSMutableArray array];
-        for (NSURL *directory in level)
-            [next addObjectsFromArray:[files contentsOfDirectoryAtURL:directory includingPropertiesForKeys:nil
-                options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]];
+        for (NSURL *directory in level) {
+            NSNumber *isDirectory = nil;
+            if (![directory getResourceValue:&isDirectory forKey:NSURLIsDirectoryKey error:nil]) return nil;
+            if (!isDirectory.boolValue) continue;
+            NSArray<NSURL *> *entries = [files contentsOfDirectoryAtURL:directory
+                includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:nil];
+            if (!entries) return nil;
+            [next addObjectsFromArray:entries];
+        }
         level = next;
     }
     NSURL *match = nil;
     for (NSURL *candidate in level) {
-        if (![candidate.pathExtension isEqualToString:@"app"]
-            || ![candidate.URLByResolvingSymlinksInPath.path isEqualToString:candidate.path]) continue;
+        if (![candidate.pathExtension isEqualToString:@"app"]) continue;
+        if (![candidate.URLByResolvingSymlinksInPath.path isEqualToString:candidate.path]) return nil;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
             [candidate URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
+        if (!info) return nil;
         if (![info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
             || ![info[@"CFBundleVersion"] isEqual:version]) continue;
         if (match) return nil;
@@ -552,11 +560,22 @@ static BOOL TSWarmRunCurrent(NSUInteger ticket) {
     pthread_mutex_unlock(&TSWarmLock);
     return current;
 }
-static pid_t TSStartWarmGuard(NSUInteger ticket) {
+// A fifo, because pipe() cannot make its ends close-on-exec in one step: a
+// process started elsewhere in between would keep the guard waiting.
+static BOOL TSOpenWarmPipe(NSURL *state, int ends[2]) {
+    const char *path = [state URLByAppendingPathComponent:@"guard"].fileSystemRepresentation;
+    if (mkfifo(path, 0600) != 0) return NO;
+    ends[0] = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    ends[1] = ends[0] >= 0 ? open(path, O_WRONLY | O_CLOEXEC) : -1;
+    unlink(path);
+    if (ends[1] >= 0 && fcntl(ends[0], F_SETFL, 0) == 0) return YES;    // the guard's read blocks
+    if (ends[0] >= 0) close(ends[0]);
+    if (ends[1] >= 0) close(ends[1]);
+    return NO;
+}
+static pid_t TSStartWarmGuard(NSUInteger ticket, NSURL *state) {
     int ends[2];
-    if (pipe(ends) != 0) return -1;
-    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
-    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    if (!TSOpenWarmPipe(state, ends)) return -1;
     char *arguments[] = {"/bin/sh", "-c", "read _; kill -9 0", NULL};
     char *variables[] = {NULL};
     pid_t guard = TSSpawn(arguments, variables, ends[0], 0, 0);
@@ -583,7 +602,7 @@ static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NS
     BOOL finished = NO;
     if (requirement && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
         double started = TSUptimeMs();
-        pid_t guard = TSStartWarmGuard(ticket);
+        pid_t guard = TSStartWarmGuard(ticket, state);
         pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
             [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
         if (pid > 0) {

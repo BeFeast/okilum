@@ -155,7 +155,7 @@ def main():
             subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', signed_as, '--requirements',
                             f'=designated => identifier "{signed_as}"', str(app)], check=True, capture_output=True)
 
-        def run(case, binary, updates):
+        def run(case, binary, updates, prepare=lambda: None):
             """The host's records, and what the update wrote if it ran."""
             shutil.rmtree(caches, ignore_errors=True)
             ran.unlink(missing_ok=True)
@@ -164,6 +164,7 @@ def main():
             bundle(app, binary, '1')
             for number, options in enumerate(updates):
                 bundle(installation / f'a{number}/b/WarmRun.app', binary, '2', **options)
+            prepare()
             environment = {k: v for k, v in os.environ.items() if k != 'DYLD_FRAMEWORK_PATH'}
             environment |= {'OKILUM_STATE_DIR': str(parent_state), 'OKILUM_FIXTURE_PARENT': '1'}
             result = subprocess.run([str(app / 'Contents/MacOS/WarmRun'), case], env=environment,
@@ -175,7 +176,7 @@ def main():
 
         def check(case, updates, trusted, ran_first=False, finished=False):
             records, wrote = run(case, fixed, updates)
-            assert records['staged'] == 1 and trusted in (None, records['trusted']), records
+            assert records['staged'] == 1 and (trusted is None or records['trusted'] == trusted), records
             assert gone(records['update']) and gone(records['guard']), records
             assert (wrote is not None) == (ran_first or finished), (records, wrote)
             if wrote:
@@ -195,6 +196,15 @@ def main():
             check('foreign', [{'signed_as': 'uk.oklabs.other'}], trusted=0)
             records, wrote = run('ambiguous', fixed, [{}, {'note': 'repacked'}])
             assert records == {'staged': 0} and wrote is None, (records, wrote)
+            # One match does not count when something beside it cannot be read.
+            second = installation / 'a1/b'
+            for case, spoil in (('broken-plist', lambda: (second / 'WarmRun.app/Contents/Info.plist').write_text('?')),
+                                ('locked-directory', lambda: second.chmod(0))):
+                try:
+                    records, wrote = run(case, fixed, [{}, {}], prepare=spoil)
+                finally:
+                    second.chmod(0o755)
+                assert records == {'staged': 0} and wrote is None, (case, records, wrote)
             check('cancel-check', [{}], trusted=1)
             check('cancel-spawn', [{}], trusted=None)  # it may be killed before or during the check
             check('cancel-stalled', [{'stall': True}], trusted=1, ran_first=True)
