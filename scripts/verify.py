@@ -2086,7 +2086,7 @@ def run_app(args, scenario, output, result):
                 target.write_text(spec['text'], encoding='utf-8')
         apply_mtimes(state, scenario.get('state_mtime', {}), result, 'state_mtimes')
         rig_options = scenario.get('rig', {})
-        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink'},
+        require(set(rig_options) <= {'output_scale', 'floating', 'persistent_pointer', 'audio_sink', 'bare_floating'},
                 f'Unknown rig keys: {rig_options}')
         rig = Rig(root, 1366, input_methods=None, **rig_options)
         rig.env['OKILUM_STATE_DIR'] = str(state)
