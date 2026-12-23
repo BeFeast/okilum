@@ -98,7 +98,9 @@ What it does:
    further Quit for 30 minutes. The Sprint holds both locks while it waits;
    another Sprint exits 75 without a report. To replace the waiting build with
    a newer one, send SIGTERM to the pid in `build.lock/owner`: the Sprint exits
-   143, files no report and leaves the installed app as it is.
+   143, files no report and leaves the installed app as it is. If a Sparkle
+   installer runs at that moment, the Sprint waits up to 10 minutes for it
+   before it opens an Okilum that it closed.
    The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
    SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`

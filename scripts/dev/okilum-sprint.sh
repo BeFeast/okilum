@@ -1478,9 +1478,10 @@ acquire_lock() {
 }
 # A Sprint that only waits for Okilum to close is no failure of this one.
 acquire_sprint_lock() {
+    local waiting
     if acquire_lock "$1"; then return 0; fi
-    [[ -e $1/waiting ]] || return 1
-    printf 'Sprint deferred: %s waits for Okilum to close.\n' "$(cat "$1/waiting" 2>/dev/null)" >&2
+    waiting=$(cat "$1/waiting" 2>/dev/null) || return 1
+    printf 'Sprint deferred: %s waits for Okilum to close.\n' "$waiting" >&2
     return "$SPRINT_DEFERRED"
 }
 # The script runs from origin/main against any branch (README): a branch from
@@ -1528,7 +1529,8 @@ QUIT_WAIT=${OKILUM_SPRINT_QUIT_WAIT:-60}
 IDLE_WAIT=${OKILUM_SPRINT_IDLE_WAIT:-120}
 IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-600}
 TERM_GRACE=${OKILUM_SPRINT_TERM_GRACE:-30}
-WAIT_FOR_CLOSE=$((${OKILUM_SPRINT_WAIT_FOR_CLOSE:-0} == 1))
+WAIT_FOR_CLOSE=0
+if [[ ${OKILUM_SPRINT_WAIT_FOR_CLOSE:-0} == 1 ]]; then WAIT_FOR_CLOSE=1; fi
 QUIT_RETRY=1800       # after a Quit that led to no replacement, leave Okilum open this long
 quit_not_before=0
 SYNC_HELPER=okilum-sync-supervisor
@@ -1550,6 +1552,17 @@ remember_sparkle_installer() {
             return "$SPRINT_DEFERRED"
             ;;
     esac
+}
+# A stopped wait may leave Sparkle replacing the closed Okilum. Let it finish
+# before Okilum opens again; a hung installer does not keep it closed for good.
+await_sparkle_exit() {
+    local attempt status
+    for ((attempt=0; attempt<600; attempt++)); do
+        status=0; python3 "$reporter" --sparkle-quiet "$app" || status=$?
+        ((status == 1)) || return 0
+        sleep 1
+    done
+    echo 'WARNING: the Sparkle installer still runs after 10 minutes.' >&2
 }
 sprint_no_launch() {
     [[ ${OKILUM_SPRINT_NO_LAUNCH:-0} == 1 ]]
@@ -1873,6 +1886,7 @@ sprint_exit() {
         fi
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     fi
+    if (( ${waiting_for_close:-0} && CLOSED_BY_SPRINT )); then await_sparkle_exit || true; fi
     # Before the locks go: another Sprint must not replace the bundle as it opens.
     reopen_closed_app || true
     if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner" "$app_work_dir/target.lock/waiting"; rmdir "$app_work_dir/target.lock" || true; fi
@@ -2178,6 +2192,7 @@ prepare_replacement() {
     # the bundle, even if it installs a beta with a higher build number.
     if ! python3 "$reporter" --wait-for-sparkle "$app" "$sparkle_seen"; then
         echo 'Sprint deferred: Sparkle installer is active or the installed signature is unavailable after 120s.'
+        remember_sparkle_installer || true
         return "$SPRINT_DEFERRED"
     fi
     if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
@@ -2222,8 +2237,12 @@ while :; do
     ((ready == SPRINT_DEFERRED && WAIT_FOR_CLOSE)) || break
     # Do not close Okilum over and over when something else blocks the swap.
     if ((CLOSED_BY_SPRINT)); then quit_not_before=$((SECONDS + QUIT_RETRY)); fi
-    # An open Okilum could stop a running Sparkle installer: open it afterwards.
-    if python3 "$reporter" --sparkle-quiet "$app"; then reopen_closed_app; fi
+    if running=$(bundle_processes okilum) && [[ -n $running ]]; then
+        CLOSED_BY_SPRINT=0    # it never quit; a later quit is the user's
+    elif python3 "$reporter" --sparkle-quiet "$app"; then
+        # Never while a Sparkle installer replaces the bundle.
+        reopen_closed_app
+    fi
     sleep 5
 done
 ((ready == 0)) || exit "$ready"
