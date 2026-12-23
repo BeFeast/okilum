@@ -140,6 +140,65 @@ mod tests {
         assert!(visual.debug_bounds("reader-more-menu").is_none());
     }
 
+    /// #3107: in a low window (UI zoom 200%) the selected command of a group
+    /// stays inside the window, and so do the last rows of the menu.
+    #[gpui::test]
+    fn more_menu_keeps_the_selection_visible_in_a_low_window(cx: &mut TestAppContext) {
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| Reader::new(Opts::default(), window, cx));
+            let tooltip = cx.new(|_| gpui_base::TooltipOverlay::new());
+            let menu = cx.new(|_| MoreMenuHarness { reader, tooltip });
+            Root::new(menu, window, cx)
+        });
+        visual.simulate_resize(size(px(900.), px(240.)));
+        visual.run_until_parked();
+        let trigger = visual.debug_bounds("reader-more").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        let settle = |visual: &mut VisualTestContext| {
+            for _ in 0..3 {
+                visual.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                visual.run_until_parked();
+            }
+        };
+        let bottom = |visual: &mut VisualTestContext, selector: &'static str| {
+            visual.debug_bounds(selector).unwrap().bottom()
+        };
+        // View › Dark, the last command of the longest group.
+        visual.simulate_keystrokes("down down down down");
+        settle(visual);
+        visual.simulate_keystrokes("right");
+        settle(visual);
+        assert!(
+            bottom(visual, "reader-more-View-8") > px(240.),
+            "positive control: the group does not fit"
+        );
+        visual.simulate_keystrokes("up");
+        settle(visual);
+        assert!(bottom(visual, "reader-more-View-8") <= px(240.));
+        // Quit Okilum, the last row of the menu itself.
+        visual.simulate_keystrokes("left");
+        visual.simulate_keystrokes("up up up up");
+        settle(visual);
+        let quit = more_menu_last_row(visual);
+        assert!(quit.bottom() <= px(240.), "{quit:?}");
+    }
+
+    /// The menu wraps from its first row to its last.
+    fn more_menu_last_row(visual: &mut VisualTestContext) -> Bounds<Pixels> {
+        (0..30)
+            .rev()
+            .find_map(|index| {
+                let selector: &'static str = format!("reader-more-item-{index}").leak();
+                visual.debug_bounds(selector)
+            })
+            .unwrap()
+    }
+
     struct TooltipSentinel;
 
     impl Render for TooltipSentinel {

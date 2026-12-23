@@ -161,6 +161,8 @@ pub struct CommandMenu {
     menu_top: Rc<Cell<Pixels>>,
     trigger: Rc<Cell<Bounds<Pixels>>>,
     previous_focus: Option<FocusHandle>,
+    /// Replaced, not rewound, when the rows change: a new handle also drops a
+    /// scroll request that has not been painted yet.
     scroll: ScrollHandle,
     group_scroll: ScrollHandle,
     /// Held while open: tooltips and hovers behind the menu stay quiet.
@@ -236,7 +238,7 @@ impl CommandMenu {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.scroll.set_offset(Point::default());
+                    this.scroll = ScrollHandle::new();
                     this.selected = (!this.query(cx).is_empty()).then_some(0);
                     this.group = None;
                     this.inner = None;
@@ -285,7 +287,7 @@ impl CommandMenu {
             let rows = build(window, cx);
             let _ = menu.update(cx, |this, cx| {
                 this.rows = Some(rows);
-                this.scroll.set_offset(Point::default());
+                this.scroll = ScrollHandle::new();
                 gpui_base::GlobalState::init(cx);
                 this.layer = Some(gpui_base::GlobalState::register_deferred_popover(cx));
                 this.selected = None;
@@ -358,7 +360,7 @@ impl CommandMenu {
         let Some(index) = self.selected else { return };
         if let Some(Row::Group { rows, .. }) = self.rows.as_ref().and_then(|rows| rows.get(index)) {
             self.inner = step(rows, None, 1);
-            self.group_scroll.set_offset(Point::default());
+            self.group_scroll = ScrollHandle::new();
             self.group = Some(index);
             cx.notify();
         }
@@ -577,7 +579,7 @@ impl CommandMenu {
                         .then_some(index);
                     if this.selected != Some(index) || this.group != group {
                         if this.group != group {
-                            this.group_scroll.set_offset(Point::default());
+                            this.group_scroll = ScrollHandle::new();
                         }
                         this.selected = Some(index);
                         this.group = group;
@@ -672,12 +674,16 @@ impl CommandMenu {
                 _ => None,
             })
             .map(|(label, rows)| {
+                // Beside its row, but moved up when it would leave the window.
+                let top = (self.group_top.get() - self.menu_top.get())
+                    .min(height - group_height(rows).min(height))
+                    .max(px(0.));
                 let mut panel = self
                     .panel(id_of(id, label), 236., cx)
                     .max_h(height)
                     .track_scroll(&self.group_scroll)
                     .overflow_y_scroll()
-                    .mt((self.group_top.get() - self.menu_top.get()).max(px(0.)));
+                    .mt(top);
                 for (index, row) in rows.iter().enumerate() {
                     panel = match row {
                         Row::Command(command) => panel.child(
@@ -731,6 +737,19 @@ impl CommandMenu {
             .children(group)
             .child(main)
     }
+}
+
+/// The painted height of a group panel, never less than the real one.
+fn group_height(rows: &[Row]) -> Pixels {
+    let rows: f32 = rows
+        .iter()
+        .map(|row| match row {
+            Row::Separator => 9.,
+            Row::Note(_) => 32.,
+            _ => 27.,
+        })
+        .sum();
+    px(rows + 10.)
 }
 
 fn id_of(id: &str, part: &str) -> SharedString {
