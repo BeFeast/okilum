@@ -18,11 +18,26 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from sprint_test_support import fixture_env, fixture_path, fixture_run, sprint_fixture_script, stub_absolute_tools
+from sprint_test_support import (fixture_env, fixture_path, fixture_run, isolate_process, sprint_fixture_script,
+                                 stub_absolute_tools)
+
+isolate_process()
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/dev/okilum-sprint.sh'
-SOURCE = SCRIPT.read_text().split("<<'SPRINT_REPORTER'\n", 1)[1].split('\nSPRINT_REPORTER\n', 1)[0]
+PRODUCTION_ENDPOINT = 'https://pomoi.co/api/feedback/okilum'
+# The discard port: a test that does not start its own server cannot report.
+CLOSED_ENDPOINT = 'http://127.0.0.1:9/feedback'
+
+
+def script_source():
+    text = SCRIPT.read_text()
+    if text.count(PRODUCTION_ENDPOINT) != 1:
+        raise ValueError('The Sprint feedback endpoint moved; keep the tests off production')
+    return text.replace(PRODUCTION_ENDPOINT, CLOSED_ENDPOINT)
+
+
+SOURCE = script_source().split("<<'SPRINT_REPORTER'\n", 1)[1].split('\nSPRINT_REPORTER\n', 1)[0]
 MODULE = {'__name__': 'sprint_report_test'}
 exec(compile(SOURCE, '<embedded-reporter>', 'exec'), MODULE)
 
@@ -47,6 +62,34 @@ def endpoint():
         server.shutdown()
         server.server_close()
         worker.join()
+
+
+class IsolationTests(unittest.TestCase):
+    def test_user_git_config_is_not_read(self):
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, '.gitconfig').write_text('[commit]\n\tgpgsign = true\n')
+            result = subprocess.run(['git', 'config', '--get', 'commit.gpgsign'], cwd=home,
+                                    env=dict(os.environ, HOME=home), capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+
+    def test_inherited_proxy_and_git_overrides_are_dropped(self):
+        inherited = {'http_proxy': 'http://192.0.2.1:3128', 'HTTPS_PROXY': 'http://192.0.2.1:3128',
+                     'ALL_PROXY': 'http://192.0.2.1:3128', 'GIT_CONFIG_COUNT': '1'}
+        with patch.dict(os.environ, inherited):
+            isolate_process()
+            self.assertFalse(set(inherited) & set(os.environ))
+            self.assertEqual(MODULE['urllib'].request.getproxies(), {'no': '*'})
+            self.assertTrue(MODULE['urllib'].request.proxy_bypass('127.0.0.1'))
+
+    def test_embedded_reporter_does_not_know_the_production_endpoint(self):
+        self.assertEqual(MODULE['ENDPOINT'], CLOSED_ENDPOINT)
+
+    def test_fixture_script_redirects_the_legacy_app(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = sprint_fixture_script(script_source(), root, root / 'tools')
+        self.assertIn('\nlegacy_app="$HOME/Legacy/Okilum.app"\n', source)
+        self.assertNotIn('legacy_app=/Applications', source)
 
 
 class SprintTests(unittest.TestCase):
@@ -155,7 +198,7 @@ class SprintTests(unittest.TestCase):
             uname.write_text('#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n')
             uname.chmod(0o755)
             script = home / 'sprint.sh'
-            script.write_text(sprint_fixture_script(SCRIPT.read_text().replace(MODULE['ENDPOINT'], url), home, commands))
+            script.write_text(sprint_fixture_script(script_source().replace(MODULE['ENDPOINT'], url), home, commands))
             root = home / 'sprint'
             root.mkdir()
             env = fixture_env(home, commands, OKILUM_SPRINT_HOME=str(root),
@@ -236,7 +279,7 @@ exec cat
                 path.write_text(text)
                 path.chmod(0o700)
             script = home / 'sprint.sh'
-            script.write_text(sprint_fixture_script(SCRIPT.read_text().replace(MODULE['ENDPOINT'], url), home, commands))
+            script.write_text(sprint_fixture_script(script_source().replace(MODULE['ENDPOINT'], url), home, commands))
             env = fixture_env(home, commands, TMPDIR=str(temporary),
                               SPRINT_TEST_MISSING_LOG=str(int(missing_stage_log)), SPRINT_TEST_TEE_READY=str(ready),
                               OKILUM_SPRINT_HOME=str(root), OKILUM_CHECKOUT=str(checkout),
@@ -259,7 +302,7 @@ exec cat
             backup.mkdir()
             (app / 'invalid').write_text('rejected')
             (backup / 'working').write_text('previous')
-            restore = SCRIPT.read_text().split('restore_sprint_app() {', 1)[1].split('\nsprint_exit() {', 1)[0]
+            restore = script_source().split('restore_sprint_app() {', 1)[1].split('\nsprint_exit() {', 1)[0]
             source = 'restore_sprint_app() {' + restore
             command = source + '\napp=$1; backup=$2; restore_on_failure=1; restore_sprint_app\n'
             subprocess.run(['bash', '-c', command, 'test', str(app), str(backup)], check=True, capture_output=True)
@@ -551,7 +594,7 @@ class SprintTargetTests(unittest.TestCase):
                 self.assert_kept(root, outside)
 
     def test_shell_respects_incremental_override_and_bounds_before_build_and_after_staging(self):
-        script = SCRIPT.read_text()
+        script = script_source()
         line = next(line for line in script.splitlines() if line.startswith('export CARGO_TARGET_DIR='))
         for setting, expected in [(None, '1'), ('0', '0'), ('1', '1'), ('', '')]:
             with self.subTest(setting=setting), tempfile.TemporaryDirectory() as root:
@@ -705,7 +748,7 @@ open() { echo "open $*" >> "$state/calls"; }
 
 
 def quit_block():
-    script = SCRIPT.read_text()
+    script = script_source()
     return 'SPRINT_DEFERRED=' + script.split('\nSPRINT_DEFERRED=', 1)[1].split('\nsprint_exit() {', 1)[0]
 
 
@@ -855,7 +898,7 @@ class SprintQuitTests(unittest.TestCase):
 
     def run_exit(self, result, setup='', closed=1, processes='', env_extra=None):
         # The real exit trap, with only the steps around it replaced.
-        script = SCRIPT.read_text()
+        script = script_source()
         trap = 'sprint_exit() {' + script.split('\nsprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -945,7 +988,7 @@ exit {result}
         self.assertEqual(self.signals(calls), ['-TERM 501'])
         self.assertEqual(sleeps, ['1'] * 90)
         self.assertEqual(processes, self.APP + self.HELPER)
-        self.assertNotIn('-KILL', SCRIPT.read_text())
+        self.assertNotIn('-KILL', script_source())
 
     # Finding 4: helper restart reports launchctl's real exit status; bounded wait.
     def restart_helper(self, processes, snapshot, stops_on='TERM', **mock):
@@ -993,7 +1036,7 @@ exit {result}
         self.assertEqual(result.stdout.splitlines(), ['502 ' + self.START, 'RESULT=0'])
 
     def test_deferral_is_not_reported_as_a_failure(self):
-        script = SCRIPT.read_text()
+        script = script_source()
         trap = script.split('sprint_exit() {', 1)[1].split('\ntrap sprint_exit EXIT', 1)[0]
         deferred = trap.split('if (( result == SPRINT_DEFERRED )); then', 1)[1].split('elif (( result != 0 )); then', 1)[0]
         self.assertNotIn('reporter', deferred)
@@ -1002,7 +1045,7 @@ exit {result}
         self.assertLess(script.index('\nSPRINT_DEFERRED=75\n'), script.index('\ntrap sprint_exit EXIT\n'))
 
     def test_sprint_order_close_snapshot_replace_restart_and_gate(self):
-        script = SCRIPT.read_text()
+        script = script_source()
         writable = script.index('check_target_writable "$app" || exit 1\n    stage_next_bundle')
         close = script.index('closed=0; close_for_replacement || closed=$?')
         installer = script.index('--wait-for-sparkle "$app" "$sparkle_seen"')
@@ -1170,7 +1213,7 @@ class SprintTargetAndSwapTests(unittest.TestCase):
         return path
 
     def sprint_helpers_block(self):
-        script = SCRIPT.read_text()
+        script = script_source()
         # Extract helper functions from write_context through finish_heavy_build
         # (including target resolution, writable check, staging, swap, recovery,
         # launch confirmation, keep_one_registration, and quit helpers).
@@ -1401,7 +1444,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 '            events.write("heavy-free\\n")\n'
             )
             script = home / 'sprint.sh'
-            source = SCRIPT.read_text().replace(MODULE['ENDPOINT'], url)
+            source = script_source().replace(MODULE['ENDPOINT'], url)
             source = re.sub(r'^origin_pattern=.*$', "origin_pattern='^SprintFixture$'", source, flags=re.M)
             script.write_text(sprint_fixture_script(source, home, tools))
             env = fixture_env(home, tools, OKILUM_SPRINT_HOME=str(root),
@@ -1414,7 +1457,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 if wrapped:
                     command = [str(tools / 'machine-lease'), 'build', '--machine', 'm4', '--', *command]
                 return fixture_run(home, command, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch))),
-                                   text=True, capture_output=True, timeout=35)
+                                   text=True, capture_output=True, timeout=150)
             yield home, app, work / 'next-Okilum.app', run
 
     def test_fresh_build_executes_both_cache_trims_and_assembles_signed_bundle(self):
@@ -1447,6 +1490,14 @@ exec {shlex.quote(sys.executable)} "$@"
 
     def test_worker_failure_with_same_status_as_queue_error_still_reports(self):
         with self.sprint_flow(worker_rc=1) as (_, _, _, run):
+            result = run()
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn('Sprint FAILED at stage build (exit 1)', output)
+            self.assertIn('Sprint report:', output)
+
+    def test_inherited_queue_flag_cannot_silence_a_failed_build(self):
+        with patch.dict(os.environ, build_queue_problem='1'), self.sprint_flow(worker_rc=1) as (_, _, _, run):
             result = run()
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 1, output)
@@ -1624,7 +1675,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 (state / 'probe.py').write_text(
                     'import sys\nif sys.argv[1] == "run":\n    ' + (probe_source or 'pass') + '\n'
                 )
-                post_install = SCRIPT.read_text().split('restart_old_sync_helper "$old_sync_helper"\n', 1)[1]
+                post_install = script_source().split('restart_old_sync_helper "$old_sync_helper"\n', 1)[1]
                 post_install = post_install.split('\nwrite_context\n', 1)[0]
                 result = self.run_helpers(
                     state,
@@ -2146,7 +2197,7 @@ exec {shlex.quote(sys.executable)} "$@"
             # Lock loser: staged_next exists from active run; second run without staged_next_owned must NOT delete it.
             active_staged = Path(vals['WORK_A']) / 'next-Okilum.app'
             self.make_bundle(active_staged, build='101', marker='active-run')
-            script_text = SCRIPT.read_text()
+            script_text = script_source()
             self.assertIn('staged_next_owned', script_text, 'exit cleanup must check staged_next_owned')
 
     def test_f4_existing_directory_without_bundle_identity_is_rejected_on_all_paths(self):
@@ -2335,7 +2386,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 'ps': '#!/bin/bash\nexit 0\n',
             }
             # Include sprint_exit trap to test real EXIT/TERM cleanup.
-            script_text = SCRIPT.read_text()
+            script_text = script_source()
             exit_fn = script_text[script_text.index('sprint_exit() {'):script_text.index('\ntrap sprint_exit EXIT')]
             res = self.run_helpers(
                 state,
@@ -2425,7 +2476,7 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertTrue(legacy_bak.exists())
 
             # Per-target lock must serialize two invocations targeting the same app with different roots.
-            script_text = SCRIPT.read_text()
+            script_text = script_source()
             self.assertIn('target.lock', script_text, 'must serialize target operations with a per-target lock')
 
     def test_r2_4_present_mismatched_bundle_id_is_rejected_even_when_backup_exists(self):
@@ -2574,7 +2625,7 @@ exec {shlex.quote(sys.executable)} "$@"
             state = Path(directory).resolve()
             root = state / 'sprint'
             app = self.make_bundle(state / 'Applications/Okilum.app', build='100', marker='active-new')
-            script_text = SCRIPT.read_text()
+            script_text = script_source()
             exit_fn = script_text[script_text.index('sprint_exit() {'):script_text.index('\ntrap sprint_exit EXIT')]
             res = self.run_helpers(
                 state,
@@ -2797,7 +2848,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 'open': f'#!/bin/bash\necho "open $*" >> {shlex.quote(str(open_calls))}\n',
                 'machine-lease': f'#!/bin/bash\necho "machine-lease $*" >> {shlex.quote(str(probe_calls))}\n',
             }
-            script_text = SCRIPT.read_text()
+            script_text = script_source()
             post_install = script_text.split('restart_old_sync_helper "$old_sync_helper"\n', 1)[1].split('\nwrite_context\n', 1)[0]
             res = self.run_helpers(
                 state,

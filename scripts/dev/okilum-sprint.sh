@@ -14,6 +14,8 @@ stage_started=$started
 lock_owned=0
 target_lock_owned=0
 heavy_build_active=0
+# Never inherited: a set value would silence the report and the rollback.
+build_queue_problem=0
 restore_on_failure=0
 swap_state=none
 swap_started_by_this_run=0

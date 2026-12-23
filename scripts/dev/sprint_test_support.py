@@ -22,6 +22,19 @@ for argument in sys.argv[2:]:
 """
 
 
+def isolate_process():
+    """Drop the user's Git setup and proxies for this process and its children.
+
+    Commit signing can open a password dialog, and a proxy carries even a
+    loopback upload to another machine. NO_PROXY=* also keeps Python from
+    reading the macOS system proxy settings.
+    """
+    for name in list(os.environ):
+        if name.startswith('GIT_') or name.lower().endswith('_proxy'):
+            del os.environ[name]
+    os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', NO_PROXY='*', no_proxy='*')
+
+
 def fixture_path(root, path):
     path = Path(path)
     if not path.is_absolute() or not path.resolve().is_relative_to(root.resolve()):

@@ -22,7 +22,9 @@ LINUX = ROOT / 'scripts/dev/okilum-dev-linux.sh'
 
 
 sys.path.insert(0, str(ROOT / 'scripts/dev'))
-from sprint_test_support import fixture_env, fixture_run, sprint_fixture_script
+from sprint_test_support import fixture_env, fixture_run, isolate_process, sprint_fixture_script
+
+isolate_process()
 
 
 def embedded(script, marker):
