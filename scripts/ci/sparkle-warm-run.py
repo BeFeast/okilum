@@ -39,16 +39,24 @@ static const char *Case;
 static pid_t Update;
 static int Verdict = -1;
 static double EndMs = -1;
+static dispatch_semaphore_t Ended;
+static NSString *Staged;
 static BOOL Is(const char *name) { return strcmp(Case, name) == 0; }
 static void End(void) {
     double started = TSUptimeMs();
     TSEndWarmRun();
     EndMs = TSUptimeMs() - started;
+    dispatch_semaphore_signal(Ended);
 }
 static void Record(const char *key, long value) { printf("%s=%ld\n", key, value); fflush(stdout); }
 static int FixtureSpawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *files,
                         const posix_spawnattr_t *attributes, char *const arguments[], char *const variables[]) {
     BOOL update = strcmp(path, "/bin/sh") != 0;
+    // Another build of the same team takes the selected one's place.
+    if (update && Is("replaced")) {
+        if (rename(Staged.fileSystemRepresentation, [Staged stringByAppendingString:@".old"].fileSystemRepresentation) != 0
+            || rename(getenv("REPLACEMENT"), Staged.fileSystemRepresentation) != 0) _exit(93);
+    }
     int result = posix_spawn(pid, path, files, attributes, arguments, variables);
     if (result == 0) {
         if (update) Update = *pid;
@@ -77,11 +85,13 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
         Case = argv[1];
+        Ended = dispatch_semaphore_create(0);
         NSString *ran = [bundle objectForInfoDictionaryKey:@"Ran"];
         NSUInteger ticket = TSEndWarmRun();
         NSURL *staged = TSStagedBundle(bundle, @"2");
         Record("staged", staged != nil);
         if (!staged) return 0;
+        Staged = staged.path;
         if (Is("cancel-stalled") || Is("exit-stalled"))
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                 while (![NSFileManager.defaultManager fileExistsAtPath:ran]) usleep(10000);
@@ -90,6 +100,8 @@ int main(int argc, const char *argv[]) {
             });
         BOOL finished = TSRunOnce(ticket, staged, bundle.executableURL.lastPathComponent, @"2");
         Record("finished", finished);
+        if (strncmp(Case, "cancel-", 7) == 0
+            && dispatch_semaphore_wait(Ended, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) return 94;
         Record("end-us", (long)(EndMs * 1000));
         // Reaped here, so nothing is left even as a zombie.
         errno = 0;
@@ -144,7 +156,7 @@ def main():
                             str(host), '-o', str(binary)], check=True, timeout=120)
             return binary
 
-        def bundle(app, binary, version, signed_as=identifier, stall=False, note=''):
+        def bundle(app, binary, version='2', signed_as=identifier, stall=False, note=''):
             (app / 'Contents/MacOS').mkdir(parents=True)
             shutil.copy2(binary, app / 'Contents/MacOS/WarmRun')
             subprocess.run(['ditto', str(framework / 'Sparkle.framework'),
@@ -163,13 +175,17 @@ def main():
             shutil.rmtree(app.parent, ignore_errors=True)
             bundle(app, binary, '1')
             for number, options in enumerate(updates):
-                bundle(installation / f'a{number}/b/WarmRun.app', binary, '2', **options)
+                bundle(installation / f'a{number}/b/WarmRun.app', binary, **options)
             prepare()
             environment = {k: v for k, v in os.environ.items() if k != 'DYLD_FRAMEWORK_PATH'}
-            environment |= {'OKILUM_STATE_DIR': str(parent_state), 'OKILUM_FIXTURE_PARENT': '1'}
+            environment |= {'OKILUM_STATE_DIR': str(parent_state), 'OKILUM_FIXTURE_PARENT': '1',
+                            'REPLACEMENT': str(work / 'replacement/WarmRun.app')}
+            started = time.monotonic()
             result = subprocess.run([str(app / 'Contents/MacOS/WarmRun'), case], env=environment,
                                     capture_output=True, text=True, timeout=60)
             assert result.returncode == 0, (case, result.returncode, result.stdout, result.stderr)
+            # The bridge's own 30 s limit must not be what ended a stalled update.
+            assert time.monotonic() - started < 20, (case, result.stdout)
             records = {k: int(v) for k, v in (line.split('=') for line in result.stdout.splitlines())}
             print(case, records, flush=True)
             return records, ran.read_text().split() if ran.exists() else None
@@ -181,7 +197,9 @@ def main():
             assert (wrote is not None) == (ran_first or finished), (records, wrote)
             if wrote:
                 assert int(wrote[0]) == records['update'], (records, wrote)
-            if not case.startswith('exit-'):
+            if case.startswith('exit-'):
+                assert 'finished' not in records, records
+            else:
                 assert records['finished'] == finished and records['reaped'] == 1, records
             if case.startswith('cancel-'):
                 assert 0 <= records['end-us'] < 100_000, records
@@ -196,6 +214,12 @@ def main():
             check('foreign', [{'signed_as': 'uk.oklabs.other'}], trusted=0)
             records, wrote = run('ambiguous', fixed, [{}, {'note': 'repacked'}])
             assert records == {'staged': 0} and wrote is None, (records, wrote)
+            records, wrote = run('missing', fixed, [{'version': '3'}])
+            assert records == {'staged': 0} and wrote is None, (records, wrote)
+            for replacement in ({'note': 'repacked'}, {'version': '3'}):
+                shutil.rmtree(work / 'replacement', ignore_errors=True)
+                bundle(work / 'replacement/WarmRun.app', fixed, **replacement)
+                check('replaced', [{}], trusted=1)
             # One match does not count when something beside it cannot be read.
             second = installation / 'a1/b'
             for case, spoil in (('broken-plist', lambda: (second / 'WarmRun.app/Contents/Info.plist').write_text('?')),

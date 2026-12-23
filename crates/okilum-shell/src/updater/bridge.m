@@ -491,13 +491,34 @@ static SecRequirementRef TSCopyHostRequirement(void) {
     if (host) CFRelease(host);
     return requirement;
 }
-// The check is on the process, before its first instruction, so nothing can
-// replace the file between the check and the run.
-static BOOL TSProcessSatisfies(pid_t pid, SecRequirementRef requirement) {
+static NSDictionary *TSCodeInformation(SecStaticCodeRef code) {
+    CFDictionaryRef information = NULL;
+    if (SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &information) != errSecSuccess) return nil;
+    return CFBridgingRelease(information);
+}
+// The code directory hash that names this exact build.
+static NSData *TSBundleIdentity(NSURL *bundle) {
+    SecStaticCodeRef code = NULL;
+    if (SecStaticCodeCreateWithPath((__bridge CFURLRef)bundle, kSecCSDefaultFlags, &code) != errSecSuccess) return nil;
+    NSData *identity = TSCodeInformation(code)[(__bridge NSString *)kSecCodeInfoUnique];
+    CFRelease(code);
+    return identity;
+}
+// The check is on the process, before its first instruction: validly signed by
+// this app's team, the very build that was selected, and of the offered version.
+// So a file replaced after the selection does not run. Whoever can write to this
+// folder already runs as this user; only builds this team signed get this far.
+static BOOL TSProcessSatisfies(pid_t pid, SecRequirementRef requirement, NSData *identity, NSString *version) {
     SecCodeRef code = NULL;
     NSDictionary *attributes = @{(__bridge NSString *)kSecGuestAttributePid : @(pid)};
     BOOL valid = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attributes, kSecCSDefaultFlags, &code) == errSecSuccess
         && SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
+    if (valid) {
+        NSDictionary *information = TSCodeInformation((SecStaticCodeRef)code);
+        NSDictionary *info = information[(__bridge NSString *)kSecCodeInfoPList];
+        valid = [information[(__bridge NSString *)kSecCodeInfoUnique] isEqual:identity]
+            && [info[@"CFBundleVersion"] isEqual:version];
+    }
     if (code) CFRelease(code);
     return valid;
 }
@@ -599,14 +620,15 @@ static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NS
     NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
         URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     SecRequirementRef requirement = TSCopyHostRequirement();
+    NSData *identity = TSBundleIdentity(bundle);
     BOOL finished = NO;
-    if (requirement && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
+    if (requirement && identity && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
         double started = TSUptimeMs();
         pid_t guard = TSStartWarmGuard(ticket, state);
         pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
             [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
         if (pid > 0) {
-            BOOL resumed = TSProcessSatisfies(pid, requirement) && TSResumeWarmRun(ticket, pid);
+            BOOL resumed = TSProcessSatisfies(pid, requirement, identity, version) && TSResumeWarmRun(ticket, pid);
             if (!resumed) kill(pid, SIGKILL);
             double running = TSUptimeMs();
             int status = 0;
