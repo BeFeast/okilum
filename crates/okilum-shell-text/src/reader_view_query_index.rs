@@ -2,11 +2,7 @@
 //! from `okilum-shell::reader_view_query::index` (epic #3241).
 use anyhow::Context as _;
 use okilum_core::{
-    records::{
-        area_home,
-        areas::{locate, Areas},
-        FieldSchema, Projection,
-    },
+    records::{area_home, areas::Areas, FieldSchema, Projection},
     vault::warm::{incremental::Batch, Snapshot},
     Changes, Vault,
 };
@@ -32,23 +28,6 @@ impl Published {
 
 fn areas(vault: &Vault, snapshot: &Snapshot) -> Option<Arc<Areas>> {
     Some(Arc::new(Areas::build(vault.folders().layout()?, snapshot)))
-}
-
-/// Whether a batch touches the areas: a note of an area, its log or the inbox.
-fn areas_changed(areas: Option<&Areas>, vault: &Vault, batch: &Batch) -> bool {
-    let Some(layout) = vault.folders().layout() else {
-        return areas.is_some();
-    };
-    let inbox = |path: &str| {
-        path.strip_prefix(layout.roots.inbox.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    areas.is_none_or(|areas| !areas.matches(layout))
-        || batch
-            .changed
-            .iter()
-            .chain(&batch.removed)
-            .any(|path| inbox(path) || locate(layout, path).is_some())
 }
 
 /// The same accepted Markdown source bank used by the Reader and Now.
@@ -89,8 +68,6 @@ pub fn update(
     } else if let Some(projection) = &mut published.home_fallback {
         Arc::make_mut(projection).apply_snapshot(snapshot, batch);
     }
-    if areas_changed(published.areas.as_deref(), vault, batch) {
-        published.areas = areas(vault, snapshot);
-    }
+    published.areas = areas(vault, snapshot);
     index
 }
