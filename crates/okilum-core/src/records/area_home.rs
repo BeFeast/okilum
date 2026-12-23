@@ -171,6 +171,73 @@ fn parse(body: &str) -> Block<'_> {
     block
 }
 
+/// How many entries the home note's Waiting section lists.
+pub(super) fn waiting_count(source: &str) -> usize {
+    parse(render::without_frontmatter(source)).sections[0].map_or(0, |text| {
+        text.lines().filter(|line| line.starts_with("- ")).count()
+    })
+}
+
+/// Notes in one list block. The reader lays out whole blocks, so a topic with
+/// hundreds of notes is several lists: a new bullet marker starts the next one.
+const NOTES_PER_LIST: usize = 50;
+
+/// Every note of a topic, newest first: its state and log notes and the
+/// knowledge related to its home note.
+fn all_notes(
+    projection: &Projection,
+    vault: &Vault,
+    scope: &Scope<'_>,
+    home: &str,
+) -> Option<String> {
+    let context = scope.context?;
+    let zone = projection.schema().timezone;
+    let mut notes: Vec<_> = projection
+        .notes()
+        .filter(|note| {
+            if note.path == home {
+                return false;
+            }
+            if suffix(&note.path, &scope.layout.roots.knowledge).is_some() {
+                return related_to(note, vault, home);
+            }
+            super::areas::locate(scope.layout, &note.path)
+                == Some((scope.domain.id.as_str(), Some(context)))
+        })
+        .map(|note| {
+            let day = |key| date(&note.fields, key, zone);
+            (Reverse(day("updated").or_else(|| day("date"))), note)
+        })
+        .collect();
+    notes.sort_by_key(|(date, note)| (*date, &note.path));
+    let mut out = String::new();
+    for (index, list) in notes.chunks(NOTES_PER_LIST).enumerate() {
+        let start = out.len();
+        for (_, note) in list {
+            note_link(&mut out, note, None);
+        }
+        if index % 2 == 1 {
+            let other = out.split_off(start);
+            for line in other.lines() {
+                writeln!(out, "*{}", &line[1..]).unwrap();
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn related_to(note: &NoteRecord, vault: &Vault, home: &str) -> bool {
+    let related = match note.fields.get("related_to") {
+        Some(Value::List(values)) => values.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    };
+    related.iter().any(|value| {
+        matches!(value, Value::Link(link)
+            if matches!(link.resolve(vault, &note.path), Resolution::Resolved { path } if path == home))
+    })
+}
+
 fn label<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
     match fields.get(key)? {
         Value::String(text) => Some(text),
@@ -225,16 +292,8 @@ fn live(
         let fields = &note.fields;
         let layer = label(fields, "layer");
         if suffix(&note.path, &scope.layout.roots.knowledge).is_some() {
-            let related = match fields.get("related_to") {
-                Some(Value::List(values)) => values.as_slice(),
-                Some(value) => std::slice::from_ref(value),
-                None => &[],
-            };
             let matches = if scope.context.is_some() {
-                authored_knowledge.contains(&note.path) || related.iter().any(|value| {
-                    matches!(value, Value::Link(link)
-                        if matches!(link.resolve(vault, &note.path), Resolution::Resolved { path } if path == home))
-                })
+                authored_knowledge.contains(&note.path) || related_to(note, vault, home)
             } else {
                 label(fields, "area") == Some(scope.domain.name.as_str())
             };
@@ -369,6 +428,10 @@ pub fn document(
             .or_else(|| fallback.as_ref().map(|sections| sections[index].as_str()))
             .unwrap_or_default()
             .trim_matches(['\n', '\r']);
+        // A live section with nothing in it is left out, not shown as a bare heading.
+        if text.trim().is_empty() {
+            continue;
+        }
         writeln!(markdown, "\n## {heading}\n\n{text}").unwrap();
     }
     markdown.push('\n');
@@ -379,6 +442,12 @@ pub fn document(
         rest.replace_range(range, "");
     }
     rest.insert_str(insert_at, &markdown);
+    if let Some(notes) = projection
+        .ok()
+        .and_then(|projection| all_notes(projection, vault, scope, home))
+    {
+        write!(rest, "\n\n## All notes\n\n{notes}").unwrap();
+    }
     let frontmatter = &source[..source.len() - body.len()];
     let document =
         render::reader_document_from_source(vault, home, &format!("{frontmatter}{rest}"));
@@ -580,7 +649,38 @@ related_to: '[[state/health/sleep/@index]]'
             .markdown
             .contains("generated home block is malformed"));
         assert!(presentation.markdown.contains("Pack earplugs"));
-        assert!(presentation.markdown.ends_with("Original text.\n"));
+        let (body, notes) = presentation.markdown.split_once("## All notes").unwrap();
+        assert!(body.trim_end().ends_with("Original text."));
+        for title in ["Review sleep", "New routine", "Quiet room"] {
+            assert!(notes.contains(title), "{notes}");
+        }
+        assert!(!notes.contains("Outside context"));
         assert_eq!(presentation.original_body, malformed);
+
+        // Every note is listed, the oldest related knowledge included.
+        let many: Vec<_> = (0..320)
+            .map(|index| format!("state/health/sleep/many-{index}.md"))
+            .collect();
+        let old =
+            "---\nrelated_to: '[[state/health/sleep/@index]]'\nupdated: 2020-01-01\n---\n# Oldest";
+        let large = Projection::build(
+            Arc::new(FieldSchema::for_area_home(layout).unwrap()),
+            many.iter()
+                .map(|path| (path.as_str(), "# Many"))
+                .chain([("knowledge/guides/oldest.md", old)])
+                .map(|(path, source)| Source {
+                    path,
+                    bytes: source.as_bytes(),
+                    mtime: Some(
+                        chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z").unwrap(),
+                    ),
+                }),
+        );
+        let listed = all_notes(&large, &vault, &scope, home).unwrap();
+        assert_eq!(listed.lines().count(), 321);
+        assert!(listed.lines().last().unwrap().contains("Oldest"));
+        let arena = Arena::new();
+        let lists = parse_document(&arena, &listed, &render::comrak_options());
+        assert_eq!(lists.children().count(), 7, "lists the reader can skip");
     }
 }

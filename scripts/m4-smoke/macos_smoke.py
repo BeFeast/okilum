@@ -903,6 +903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             activate_pid(active_proc.pid)
             png2 = out_dir / "02-open-grove-files.png"
             cap2_ok, win2, cap2_err, ocr2 = snap_ocr(png2)
+            opened_from_areas = False
             if ax_ok:
                 files_btn = lib.find_header_files_button(ocr2)
                 if files_btn is not None:
@@ -913,8 +914,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                         png2, lambda o: lib.find_header_files_button(o) is None, 5.0
                     )
                 tree_tab = lib.find_sidebar_tree_tab(ocr2)
-                if tree_tab is None:
+                all_files = lib.find_sidebar_all_files(ocr2)
+                if tree_tab is None and all_files is None:
                     send_key_code_pid(active_proc.pid, 42, ["command", "shift"])
+                    _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
+                        png2,
+                        lambda o: lib.find_sidebar_tree_tab(o) is not None
+                        or lib.find_sidebar_all_files(o) is not None,
+                        5.0,
+                    )
+                    tree_tab = lib.find_sidebar_tree_tab(ocr2)
+                    all_files = lib.find_sidebar_all_files(ocr2)
+                if tree_tab is None and all_files is not None:
+                    # A lifecycle vault opens on its areas. Choose All files as a
+                    # user does: that choice, unlike a reveal, survives the
+                    # restart that step 08c checks.
+                    opened_from_areas = helper.click_window_norm(win2, *all_files)
                     _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
                         png2, lambda o: lib.find_sidebar_tree_tab(o) is not None, 5.0
                     )
@@ -959,6 +974,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "in_project_mode": in_proj2,
                     "tree_populated": tree_populated,
                     "sidebar_visible": sidebar_visible2,
+                    "opened_from_areas": opened_from_areas,
                     "ocr_lines": len(ocr2),
                 },
             )

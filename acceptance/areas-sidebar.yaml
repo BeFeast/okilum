@@ -1,0 +1,51 @@
+# A lifecycle vault opens on its areas. No tabs above them; an area
+# opens in place, a topic opens its page, All files and Areas switch views.
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/Bedside checklist.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 40, 806, 650]
+ready_text: Prepare the room
+wait_for_vault: 20
+generate:
+  - path: state/health/sleep/Bedside checklist.md
+    kind: text
+    text: |
+      # Bedside checklist
+
+      Prepare the room
+  - path: log/health/exercise/reports/Walk.md
+    kind: text
+    text: |
+      # Evening walk report
+  - path: state/health/exercise/@index.md
+    kind: text
+    text: |
+      # Exercise routine
+
+      Original exercise notes.
+mtime:
+  log/health/exercise/reports/Walk.md: 1
+steps:
+  - id: areas-are-the-default
+    region: [0, 40, 278, 700]
+    text_order: [Health, sleep, exercise, Inbox, All files]
+    text_absent: [Tree, knowledge, sources]
+  - id: topic-opens-its-page
+    click_word: {word: exercise, region: [0, 40, 278, 700]}
+    wait: 3
+    text_order: [Exercise routine, All notes, Evening walk report]
+  - id: all-files
+    click_word: {word: files, region: [0, 40, 278, 700]}
+    wait: 1
+    region: [0, 40, 278, 700]
+    text_order: [inbox, knowledge, log, sources, state, Areas]
+  - id: back-to-areas
+    click_word: {word: Areas, region: [0, 40, 278, 700]}
+    wait: 1
+    region: [0, 40, 278, 700]
+    text_order: [Health, exercise, Inbox]
+    text_absent: [knowledge, sources]

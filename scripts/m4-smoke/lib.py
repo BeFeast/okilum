@@ -369,6 +369,17 @@ def find_sidebar_tree_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple
     return None
 
 
+def find_sidebar_all_files(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Locate the «All files» row under the areas of a lifecycle vault."""
+    for line in ocr_lines:
+        x, y = float(line.get("x", 1.0)), float(line.get("y", 0.0))
+        w, h = float(line.get("w", 0.0)), float(line.get("h", 0.0))
+        label = _extract_line_text(line).strip().lower()
+        if x < 0.18 and y > 0.5 and re.search(r"\ball files$", label):
+            return (x + w * 0.5, y + h * 0.5)
+    return None
+
+
 def normalize_sidebar_tree_label(raw: str) -> str:
     """Strip Vision OCR bullets/chevrons from a Tree sidebar row label."""
     text = raw.strip()
