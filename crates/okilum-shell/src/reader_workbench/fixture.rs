@@ -172,6 +172,11 @@ impl WorkbenchMut<'_, '_> {
         self.reader.vault = Arc::new(Vault::before_inventory(&self.reader.vault_root, notes));
     }
 
+    /// Publishes areas as an accepted source index does.
+    pub fn publish_areas(&mut self, areas: okilum_core::records::areas::Areas) {
+        self.reader.publish_areas(Some(&Arc::new(areas)), self.cx);
+    }
+
     pub fn current_rel(&self) -> String {
         self.reader.pane.current_rel.clone()
     }
