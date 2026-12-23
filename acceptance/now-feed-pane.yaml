@@ -100,7 +100,7 @@ steps:
     click_word: {word: files, region: [0, 40, 278, 700]}
     wait: 1
     region: [150, 52, 119, 34]
-    text_order: [Tree, Now]
+    text_order: [Now, Tree]
   - id: tree-of-files
     region: [0, 90, 270, 550]
     text_order: [inbox, state]

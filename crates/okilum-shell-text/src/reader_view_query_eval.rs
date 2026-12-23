@@ -47,7 +47,8 @@ impl Content {
         source: &[HeadingEntry],
         position: ListOffset,
     ) -> Result<ListOffset, &'static str> {
-        landing(source, &self.headings, position, |text| {
+        let home = self.home_links.is_some();
+        landing(source, &self.headings, position, home, |text| {
             self.heading_label(text)
         })
     }
@@ -87,6 +88,7 @@ fn landing<'a>(
     source: &'a [HeadingEntry],
     generated: &[HeadingEntry],
     position: ListOffset,
+    home: bool,
     label: impl Fn(&'a str) -> &'a str,
 ) -> Result<ListOffset, &'static str> {
     if position.item_ix == 0 {
@@ -110,8 +112,11 @@ fn landing<'a>(
             })
             .ok_or("This heading has no unique match in the query view.");
     }
-    // A saved reading place can be any block of the source, and the generated
-    // document has no such block: open its section instead of reporting it.
+    if !home {
+        return Err("This source position has no heading in the query view.");
+    }
+    // A saved reading place can be any block of a home note, and its page has
+    // no such block: open its section instead of reporting it.
     let section = source
         .iter()
         .filter(|heading| heading.target.block < position.item_ix)
@@ -160,6 +165,8 @@ pub struct Cache {
 pub struct Next {
     pub content: Content,
     pub parsed: gpui::Subscription,
+    /// Runs while the page waits for a selection in the shown one to go.
+    pub waiting: Option<Task<()>>,
 }
 
 pub struct Evaluated {
@@ -291,7 +298,7 @@ mod tests {
                 item_ix,
                 offset_in_item: px(12.),
             };
-            landing(&source, &generated, position, |text| match text {
+            landing(&source, &generated, position, true, |text| match text {
                 "Ждёт" => "Waiting",
                 text => text,
             })
@@ -303,5 +310,11 @@ mod tests {
         assert_eq!(land(1), Ok((0, px(0.))), "above every heading");
         assert_eq!(land(11), Ok((0, px(0.))), "in a section that is not shown");
         assert!(land(9).is_err(), "a link to a missing heading is reported");
+        let between = ListOffset {
+            item_ix: 4,
+            offset_in_item: px(0.),
+        };
+        let view = landing(&source, &generated, between, false, |text| text);
+        assert!(view.is_err(), "an ordinary view still reports it");
     }
 }
