@@ -318,7 +318,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else 'armed' if scenario == 'cancel-armed' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
                 'TSImmediateQuit': scenario == 'cancel-ready-immediate',
                 'TSTrace': str(trace), 'TSReceipt': str(receipt),
-                'TSWarmRun': str(warm_run), 'TSWaitForWarmRun': scenario == 'warm-run',
+                'TSWarmRun': str(case / 'warm-run'), 'TSWaitForWarmRun': scenario == 'warm-run',
                 'TSPendingFeed': str(case / 'pending.xml'), 'TSFeedPath': str(case / 'appcast.xml'),
                 'TSBeta': scenario != 'stable', 'TSRefuse': scenario in ('guard-refusal', 'quit-guard-refusal', 'restart-refusal'),
                 'TSEditor': str(case / 'editor'), 'TSProtectedEditor': str(case / 'protected-editor'),
