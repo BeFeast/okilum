@@ -23,6 +23,8 @@ pub struct Areas {
 pub struct Area {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub path: String,
     pub home: Option<String>,
     /// Entries in the Waiting section of the area's home note.
     pub waiting: usize,
@@ -84,8 +86,11 @@ impl Areas {
     pub fn matches(&self, layout: &Layout) -> bool {
         self.areas
             .iter()
-            .map(|area| (&area.id, &area.name))
-            .eq(layout.domains.iter().map(|area| (&area.id, &area.name)))
+            .map(|area| (&area.id, &area.name, &area.path))
+            .eq(layout
+                .domains
+                .iter()
+                .map(|domain| (&domain.id, &domain.name, &domain.path)))
     }
 
     fn declared(layout: &Layout) -> Self {
@@ -96,6 +101,7 @@ impl Areas {
                 .map(|domain| Area {
                     id: domain.id.clone(),
                     name: domain.name.clone(),
+                    path: domain.path.clone(),
                     ..Area::default()
                 })
                 .collect(),
@@ -229,6 +235,9 @@ mod tests {
         assert!(areas.matches(&renamed));
         renamed.domains[0].name = "Code".into();
         assert!(!areas.matches(&renamed));
+        let mut moved = layout();
+        moved.domains[0].path = "state/elsewhere".into();
+        assert!(!areas.matches(&moved));
     }
 
     #[test]

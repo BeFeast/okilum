@@ -24,6 +24,8 @@ pub struct Navigation {
 #[derive(Clone)]
 pub struct Content {
     pub text: Entity<TextViewState>,
+    /// The generated Markdown of a home page.
+    pub markdown: Arc<str>,
     pub headings: Arc<[HeadingEntry]>,
     pub heading_labels: Arc<BTreeMap<String, String>>,
     pub actions: Arc<Blocks>,
@@ -149,9 +151,15 @@ pub struct Cache {
     pub request: Option<Request>,
     pub fallback: bool,
     pub content: Option<Content>,
-    /// A newer page that waits because text is selected in the shown one.
-    pub held: Option<(Vec<HeadingEntry>, Evaluated)>,
+    /// The next version of a home page, prepared apart from the shown one.
+    pub next: Option<Next>,
     pub task: Option<Task<()>>,
+}
+
+/// A page that replaces the shown one in a single step once it is parsed.
+pub struct Next {
+    pub content: Content,
+    pub parsed: gpui::Subscription,
 }
 
 pub struct Evaluated {
