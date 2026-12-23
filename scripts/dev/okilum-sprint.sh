@@ -260,9 +260,7 @@ def read_swap_state_file(state_file, target):
     return data
 
 
-def inside_build_lease(pid):
-    # The build supervisor starts a new session and sets no marker in the
-    # environment. Follow parents across the session boundary to the caller.
+def process_ancestors(pid):
     processes = subprocess.check_output(['ps', '-ww', '-axo', 'pid=,ppid=,command='], text=True)
     parents = {}
     for line in processes.splitlines():
@@ -270,14 +268,26 @@ def inside_build_lease(pid):
         if len(fields) == 3:
             child, parent, command = fields
             parents[int(child)] = int(parent), command
-    while pid in parents:
+    while pid > 1:
+        if pid not in parents:
+            raise ValueError(f'PID {pid} is missing from the process list')
         parent, command = parents[pid]
-        if re.match(r'^(?:(?:\S*/)?(?:python[\d.]*|bash)\s+)?(?:\S*/)?machine-lease\s+build(?:\s|$)', command):
-            return True
-        if parent <= 1 or parent == pid:
-            break
+        yield pid, command
+        if parent == pid:
+            raise ValueError(f'PID {pid} is its own parent')
         pid = parent
-    return False
+
+
+def inside_build_lease(pid):
+    # The build supervisor starts a new session without an environment marker.
+    # Match the script and subcommand. macOS may display the framework Python
+    # executable, and the build supervisor uses --keep-fds only for build.
+    tool = r'(?:\S*/)?machine-lease'
+    installed = shutil.which('machine-lease')
+    if installed:
+        tool = rf'(?:{tool}|{re.escape(installed)}|{re.escape(os.path.realpath(installed))})'
+    pattern = rf'^(?:\S+\s+)?{tool}\s+(?:build|_child\s+--keep-fds)(?:\s|$)'
+    return any(re.match(pattern, command) for _, command in process_ancestors(pid))
 
 
 def sparkle_installing(app, timeout):
@@ -293,15 +303,18 @@ def sparkle_installing(app, timeout):
     return False
 
 
-def wait_for_sparkle(app, require_signature):
+def wait_for_sparkle(app, installer_seen):
     # A Sparkle update can temporarily replace or remove the installed bundle.
-    # Look for the installer again after checking the signature.
+    # Require a valid installed signature only if an installer was seen. An
+    # already-damaged bundle stays replaceable by Sprint.
     deadline = time.monotonic() + 120
     while (remaining := deadline - time.monotonic()) > 0:
         try:
-            if not sparkle_installing(app, remaining):
-                if not require_signature and not os.path.lexists(app):
-                    return True
+            if sparkle_installing(app, remaining):
+                installer_seen = True
+            elif not installer_seen:
+                return True
+            else:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -316,6 +329,25 @@ def wait_for_sparkle(app, require_signature):
         if remaining > 0:
             time.sleep(min(1, remaining))
     return False
+
+
+def record_startup_probe(result_file, probe, app, build, threshold):
+    summary = ''
+    failed = False
+    early_exit = re.compile(rf'^Sprint startup: build {re.escape(build)} exited -?[0-9]+ before first frame$')
+    with subprocess.Popen([sys.executable, probe, 'run', app, build, threshold, '--prewarm-appkit'],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+        for line in process.stdout:
+            print(line, end='', flush=True)
+            line = line.rstrip('\n')
+            if re.match(r'^start .* ms · START ', line):
+                summary = line
+            elif early_exit.fullmatch(line):
+                failed = True
+    if process.returncode == 0 and summary:
+        # Publish a completed result only from inside the leased command.
+        # An interrupted probe or a lease that never starts it leaves no result.
+        Path(result_file).write_text(('failed' if failed else 'measured') + '\n' + summary + '\n')
 
 
 def atomic_swap(first, second):
@@ -487,8 +519,8 @@ def repair_cache(root):
     print('Sprint cache: invalidated stale build-script outputs: ' + (', '.join(removed) or 'none'))
 
 
-def trim_target(root):
-    """Bound only the dedicated Mac Sprint profile while its parent owns the lock."""
+def trim_target(root, lock_pid=None):
+    """Bound only the dedicated Mac Sprint profile while its owner is an ancestor."""
     root = Path(root)
     if not root.is_absolute() or root == Path('/') or root == Path.home():
         raise ValueError('Sprint cache requires an absolute dedicated root')
@@ -500,8 +532,13 @@ def trim_target(root):
                  profile / 'incremental', lock, owner]:
         if path.is_symlink():
             raise ValueError(f'Refusing Sprint cache symlink: {path}')
-    if owner.read_text().split(maxsplit=1)[0] != str(os.getppid()):
-        raise ValueError('Sprint cache cleanup requires the parent build.lock')
+    pid, _, since = owner.read_text().strip().partition(' ')
+    if lock_pid is None:
+        lock_pid = os.getppid()
+    if (pid != str(lock_pid) or not since or
+            not any(ancestor == lock_pid for ancestor, _ in process_ancestors(os.getppid())) or
+            subprocess.check_output(['ps', '-o', 'lstart=', '-p', pid], text=True).strip() != since):
+        raise ValueError('Sprint cache cleanup requires an ancestor that owns build.lock')
     try:
         cap = Decimal(os.environ.get('OKILUM_SPRINT_TARGET_CAP_GIB', '20'))
         if not cap.is_finite() or cap <= 0 or cap * 1024**2 < 1:
@@ -614,6 +651,7 @@ def main():
     parser.add_argument('--app-log')
     parser.add_argument('--repair-cache')
     parser.add_argument('--trim-target')
+    parser.add_argument('--build-lock-owner', type=int)
     parser.add_argument('--next-build', action='store_true', help='appcast on stdin')
     parser.add_argument('--minimum-build', type=int, default=1)
     parser.add_argument('--source-ancestors', metavar='SHA', help='main commits the build contains')
@@ -629,10 +667,12 @@ def main():
     parser.add_argument('--legacy-backup-matches', nargs=2, metavar=('ROOT', 'TARGET'))
     parser.add_argument('--verify-bundle-id', nargs=2, metavar=('APP', 'BUNDLE_ID'))
     parser.add_argument('--inside-build-lease', type=int, metavar='PID')
-    parser.add_argument('--wait-for-sparkle', nargs=2, metavar=('APP', 'REQUIRE_SIGNATURE'))
+    parser.add_argument('--wait-for-sparkle', nargs=2, metavar=('APP', 'INSTALLER_SEEN'))
     parser.add_argument('--sparkle-quiet', metavar='APP')
     parser.add_argument('--verify-staged-build', nargs=3, metavar=('APP', 'BUILD', 'SOURCE'))
     parser.add_argument('--atomic-swap', nargs=2, metavar=('FIRST', 'SECOND'))
+    parser.add_argument('--record-startup-probe', nargs=5,
+                        metavar=('RESULT', 'PROBE', 'APP', 'BUILD', 'LIMIT'))
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
     args = parser.parse_args()
@@ -680,11 +720,11 @@ def main():
             print(f'Cannot inspect the Sprint process ancestry: {error}', file=sys.stderr)
             raise SystemExit(2)
     if args.wait_for_sparkle:
-        app, require_signature = args.wait_for_sparkle
-        raise SystemExit(0 if wait_for_sparkle(app, require_signature == '1') else 75)
+        app, installer_seen = args.wait_for_sparkle
+        raise SystemExit(0 if wait_for_sparkle(app, installer_seen == '1') else 75)
     if args.sparkle_quiet:
         try:
-            raise SystemExit(75 if sparkle_installing(args.sparkle_quiet, 5) else 0)
+            raise SystemExit(1 if sparkle_installing(args.sparkle_quiet, 5) else 0)
         except (OSError, subprocess.SubprocessError):
             raise SystemExit(75)
     if args.verify_staged_build:
@@ -712,6 +752,9 @@ def main():
                 raise SystemExit(2)
             print(f'atomic swap failed: {error}', file=sys.stderr)
             raise SystemExit(1)
+    if args.record_startup_probe:
+        record_startup_probe(*args.record_startup_probe)
+        return
     if args.confirm_launch:
         ok, message = confirm_launch(*args.confirm_launch)
         if not ok:
@@ -719,7 +762,7 @@ def main():
             raise SystemExit(1)
         return
     if args.trim_target:
-        trim_target(args.trim_target)
+        trim_target(args.trim_target, args.build_lock_owner)
         return
     if args.repair_cache:
         repair_cache(args.repair_cache)
@@ -1478,6 +1521,20 @@ SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
 CLOSED_BY_SPRINT=0    # stays 1 to the end: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
+sparkle_seen=0
+remember_sparkle_installer() {
+    local status=0
+    ((sparkle_seen == 0)) || return 0
+    python3 "$reporter" --sparkle-quiet "$app" || status=$?
+    case $status in
+        0) ;;
+        1) sparkle_seen=1 ;;
+        *)
+            echo 'Sprint deferred: process list unavailable while checking for Sparkle.'
+            return "$SPRINT_DEFERRED"
+            ;;
+    esac
+}
 sprint_no_launch() {
     [[ ${OKILUM_SPRINT_NO_LAUNCH:-0} == 1 ]]
 }
@@ -1591,6 +1648,7 @@ stop_installed_app() {
             "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
     fi
     for ((attempt=0; ; attempt+=5)); do
+        remember_sparkle_installer || return $?
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
             return "$SPRINT_DEFERRED"
@@ -1612,6 +1670,7 @@ stop_installed_app() {
     fi
     printf 'Waiting up to %ss for Okilum to quit by itself.\n' "$QUIT_WAIT"
     wait_for_identities "$captured" okilum "$QUIT_WAIT" && { echo 'Okilum quit.'; return 0; }
+    remember_sparkle_installer || return $?
     app_is_idle || { defer_for_user "$APP_IDLE" SIGTERM; return; }
     # Re-validated immediately before the signal: a reused pid is never signalled.
     if ! live=$(live_identities "$captured" okilum); then
@@ -1711,6 +1770,7 @@ finish_heavy_build() {
 }
 run_sprint_build() {
     local worker="$bootstrap/build-sprint.sh" ancestry_rc=0 build_rc=0
+    local build_lock_owner=$$
     local command=(bash "$worker")
     if command -v machine-lease >/dev/null; then
         python3 "$reporter" --inside-build-lease "$$" || ancestry_rc=$?
@@ -1728,7 +1788,7 @@ run_sprint_build() {
         echo 'set -Eeuo pipefail'
         declare -p app root STAGE_DIR bootstrap reporter context log run_log \
             stage stage_started started branch sha build previous_plist heavy_build lsregister \
-            sprint_manifest SPRINT_BUNDLE_ID
+            sprint_manifest SPRINT_BUNDLE_ID build_lock_owner
         declare -f write_context set_stage record_sprint_bundle is_sprint_recorded_bundle \
             unregister sprint_bundle_tool finish_heavy_build build_sprint_bundle
         echo 'staged_next_owned=0; heavy_build_active=0; trap finish_heavy_build EXIT'
@@ -1826,8 +1886,7 @@ lock_owned=1
 mkdir -p "$app_work_dir"
 acquire_lock "$app_work_dir/target.lock" || exit 1
 target_lock_owned=1
-had_installed_bundle=0
-if [[ -e $app ]] || has_validated_recovery_backup "$app"; then had_installed_bundle=1; fi
+remember_sparkle_installer
 rec_rc=0; recover_interrupted_swap || rec_rc=$?
 if ((rec_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
 ((rec_rc == 0)) || exit "$rec_rc"
@@ -1934,7 +1993,7 @@ archive="$root/Sparkle.tar.xz"
 if [[ ! -f $archive ]]; then python3 scripts/updater/sparkle.py fetch "$archive"; fi
 python3 scripts/updater/sparkle.py prepare --archive "$archive" --destination vendor/sparkle
 set_stage build
-python3 "$reporter" --trim-target "$root"
+python3 "$reporter" --trim-target "$root" --build-lock-owner "$build_lock_owner"
 if ! cargo build --locked --profile sprint --target aarch64-apple-darwin -p okilum-shell 2>&1 | tee "$log"; then
     echo "Sprint compile failed; first compiler error (full log: $log):" >&2
     awk '/^error/ {print; n=8} n>0 {if ($0 !~ /^error/) print; n--}' "$log" | head -25 >&2 || true
@@ -2021,7 +2080,7 @@ codesign --force --options runtime --sign "$SPRINT_IDENTITY" "$bundle_stage"
 codesign --verify --deep --strict "$bundle_stage"
 # Cargo is finished and every executable is staged. Keep the completed build
 # under the same cap too, without deleting a binary still needed for assembly.
-python3 "$reporter" --trim-target "$root"
+python3 "$reporter" --trim-target "$root" --build-lock-owner "$build_lock_owner"
 finish_heavy_build
 unregister "$bundle_stage"
 write_context
@@ -2065,7 +2124,7 @@ if [[ -d $app ]]; then
 fi
 # A prepared Sparkle update installs on quit. Let it finish before exchanging
 # the bundle, even if it installs a beta with a higher build number.
-if ! python3 "$reporter" --wait-for-sparkle "$app" "$had_installed_bundle"; then
+if ! python3 "$reporter" --wait-for-sparkle "$app" "$sparkle_seen"; then
     echo 'Sprint deferred: Sparkle installer is active or the installed signature is unavailable after 120s.'
     exit "$SPRINT_DEFERRED"
 fi
@@ -2114,31 +2173,22 @@ else
     elif ! command -v machine-lease >/dev/null; then
         echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
     else
-        # The lease uses 3–7 for refusal, contention, no prompt, stop or loss.
-        # Normalize a probe's own nonzero status so it cannot look like a lease result.
-        startup_rc=0
-        machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
-            --minutes 3 --need focus -- bash -c 'python3 "$@" 2>&1 || exit 1' _ \
-            "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
-            tee "$bootstrap/start-result" || startup_rc=$?
-        case $startup_rc in
-            0)
-                measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
-                if [[ -n $measured ]]; then start_result=$measured; fi
-                if startup_measurement_is_confirmed "$measured"; then
-                    launch_outcome=confirmed
-                elif grep -Eq '^Sprint startup: build [0-9]+ exited -?[0-9]+ before first frame$' "$bootstrap/start-result"; then
-                    launch_outcome=failed
-                fi
-                ;;
-            3|4|5|6|7)
-                printf 'Sprint startup: screen lease unavailable or ended (exit %s); check deferred.\n' "$startup_rc"
-                ;;
-            *)
-                echo 'Sprint startup: probe failed.'
+        if machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
+                --minutes 3 --need focus -- python3 "$reporter" --record-startup-probe \
+                "$bootstrap/start-result" "$start_probe" "$app" "$build" "$threshold" &&
+                [[ -f $bootstrap/start-result ]]; then
+            {
+                read -r probe_outcome
+                read -r start_result
+            } < "$bootstrap/start-result"
+            if [[ $probe_outcome == failed ]]; then
                 launch_outcome=failed
-                ;;
-        esac
+            elif startup_measurement_is_confirmed "$start_result"; then
+                launch_outcome=confirmed
+            fi
+        else
+            echo 'Sprint startup: screen lease or probe ended without a result; check deferred.'
+        fi
     fi
     finalize_sprint_launch "$launch_outcome"
 fi

@@ -79,11 +79,13 @@ What it does:
    signed staging bundle after checking the reserved build number, source
    commit, update feed, Sparkle public key, and bundle signature. A new
    source commit discards the staged build and compiles again.
-   After Okilum quits, Sprint gives Sparkle up to 120 s to finish installing a
-   downloaded update and leave a bundle with a valid signature. If that check
-   times out, Sprint exits 75. The staged build can replace a higher-numbered
-   beta after Sparkle finishes. If the guard blocks replacement after Sprint
-   closed Okilum, the current app opens again. If replacement or startup
+   If a Sparkle installer was seen during the run, Sprint gives it up to 120 s
+   after Okilum quits to finish and leave a bundle with a valid signature. If
+   that check times out, Sprint exits 75. With no installer active during the
+   run, Sprint can repair a bundle with a broken signature. The staged build
+   can replace a higher-numbered beta after Sparkle finishes. If the guard
+   blocks replacement after Sprint closed Okilum, the current app opens again.
+   If replacement or startup
    verification fails, Sprint restores the bundle installed immediately before
    the swap from the adjacent `.noindex` directory.
    The old bundle's Sync helper
@@ -119,10 +121,10 @@ What it does:
    (`start <first>/<repeat> ms`). If either launch exceeds the limit
    (including observed wall time), the receipt says `START SLOW`. The limit
    defaults to 300 ms and can be set with `OKILUM_SPRINT_MAX_START_MS`.
-   Missing evidence or a refused or busy screen lease defers confirmation and
-   keeps the install. A probe failure rolls back to the immediately previous
-   bundle. The install receipt carries the result
-   into m4tick's decisions log. Only `START OK` qualifies for a try notice.
+   An unavailable, refused, busy, or interrupted screen lease defers
+   confirmation and keeps the install. A completed probe that reports failure
+   triggers rollback to the immediately previous bundle. The install receipt
+   carries the result into m4tick's decisions log. Only `START OK` qualifies for a try notice.
    Gatekeeper cache reuse on a normal LaunchServices launch requires separate
    unified-log verification.
 
