@@ -54,33 +54,54 @@ impl Content {
     }
 }
 
-/// Where a reading place of a page is in its newer version. The blocks between
-/// two headings keep their distance from the first one, so a longer list
-/// elsewhere does not move the text being read.
+/// Where a reading place of a page is in its newer version. Each page is its
+/// headings and its number of blocks. A place keeps its distance from the
+/// heading above it. Under the title, where generated sections are inserted
+/// before the authored text, it keeps the distance from the next heading.
 pub fn carry_position(
-    old: &[HeadingEntry],
-    new: &[HeadingEntry],
+    old: (&[HeadingEntry], usize),
+    new: (&[HeadingEntry], usize),
     position: ListOffset,
 ) -> ListOffset {
-    let Some(heading) = old
+    let find = |heading: &HeadingEntry| {
+        let same =
+            |entry: &&HeadingEntry| entry.text == heading.text && entry.level == heading.level;
+        let nth = old
+            .0
+            .iter()
+            .filter(same)
+            .position(|entry| entry.target.block == heading.target.block)?;
+        Some(new.0.iter().filter(same).nth(nth)?.target.block)
+    };
+    let above = old
+        .0
         .iter()
         .filter(|heading| heading.target.block <= position.item_ix)
-        .max_by_key(|heading| heading.target.block)
-    else {
-        return position;
-    };
-    let same = |entry: &&HeadingEntry| entry.text == heading.text && entry.level == heading.level;
-    let nth = old
+        .max_by_key(|heading| heading.target.block);
+    let below = old
+        .0
         .iter()
-        .filter(same)
-        .position(|entry| entry.target.block == heading.target.block)
-        .unwrap_or_default();
-    match new.iter().filter(same).nth(nth) {
-        Some(target) => ListOffset {
-            item_ix: target.target.block + position.item_ix - heading.target.block,
-            ..position
-        },
-        None => position,
+        .filter(|heading| heading.target.block > position.item_ix)
+        .min_by_key(|heading| heading.target.block);
+    // The start and the end of a page count as headings that are in both.
+    let start = above.map_or(Some((0, 0)), |heading| {
+        Some((heading.target.block, find(heading)?))
+    });
+    let end = below.map_or(Some((old.1, new.1)), |heading| {
+        Some((heading.target.block, find(heading)?))
+    });
+    let under_title = above.is_none_or(|heading| heading.level == 1);
+    let item_ix = match (start, end) {
+        (Some((from, to)), _) if position.item_ix == from || !under_title => {
+            to + position.item_ix - from
+        }
+        (_, Some((next, moved))) => moved.saturating_sub(next.saturating_sub(position.item_ix)),
+        (Some((from, to)), None) => to + position.item_ix - from,
+        (None, None) => position.item_ix,
+    };
+    ListOffset {
+        item_ix,
+        ..position
     }
 }
 
@@ -274,7 +295,7 @@ mod tests {
                 item_ix,
                 offset_in_item: px(7.),
             };
-            let carried = carry_position(&old, &new, position);
+            let carried = carry_position((&old, 12), (&new, 14), position);
             assert_eq!(carried.offset_in_item, px(7.));
             carried.item_ix
         };
@@ -286,7 +307,30 @@ mod tests {
             item_ix: 6,
             offset_in_item: px(0.),
         };
-        assert_eq!(carry_position(&old, &[], gone).item_ix, 6);
+        assert_eq!(carry_position((&old, 12), (&[], 12), gone).item_ix, 6);
+
+        // Sections generated under the title move the text that follows it.
+        let mut topic = heading("Topic", 0);
+        topic.level = 1;
+        let title = [topic.clone(), heading("Plan", 6)];
+        let filled = [
+            topic,
+            heading("Waiting", 1),
+            heading("Today", 3),
+            heading("Plan", 10),
+        ];
+        let intro = |item_ix, old: &[HeadingEntry], new: &[HeadingEntry]| {
+            let place = ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            };
+            carry_position((old, 9), (new, 13), place).item_ix
+        };
+        assert_eq!(intro(0, &title, &filled), 0, "the title itself");
+        assert_eq!(intro(4, &title, &filled), 8);
+        assert_eq!(intro(7, &title, &filled), 11);
+        // The same without any authored heading below the title.
+        assert_eq!(intro(4, &title[..1], &filled[..3]), 8);
     }
 
     #[test]

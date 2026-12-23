@@ -155,8 +155,13 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
-    let finding = reader.pane.find_open;
-    cache.update(cx, |cache, cx| show_next(cache, finding, window, cx));
+    let find = reader.pane.find_open.then(|| {
+        (
+            reader.pane.find_input.read(cx).value().trim().to_owned(),
+            reader_ui_state::find_case_sensitive(cx),
+        )
+    });
+    cache.update(cx, |cache, cx| show_next(cache, find, window, cx));
     let cached = cache.read(cx);
     if cached.fallback {
         return None;
@@ -420,13 +425,19 @@ fn prepare_next(cache: &mut Cache, content: Content, cx: &mut Context<Cache>) {
 /// Replace the shown page by its parsed next version, unless text in it is
 /// selected or Find is open: a new search starts from the first match and
 /// scrolls to it. The place being read and the focus move over in the same
-/// step, so no scroll, jump or selection can fall in between.
-fn show_next(cache: &mut Cache, finding: bool, window: &mut Window, cx: &mut Context<Cache>) {
+/// step, so no scroll, jump or selection can fall in between. The first page
+/// takes over a search made in the note that was shown before it.
+fn show_next(
+    cache: &mut Cache,
+    find: Option<(String, bool)>,
+    window: &mut Window,
+    cx: &mut Context<Cache>,
+) {
     let ready = cache
         .next
         .as_ref()
         .is_some_and(|next| next.content.text.read(cx).preparation_status().is_some());
-    if !ready || (finding && cache.content.is_some()) {
+    if !ready || (find.is_some() && cache.content.is_some()) {
         return;
     }
     if cache
@@ -466,16 +477,26 @@ fn show_next(cache: &mut Cache, finding: bool, window: &mut Window, cx: &mut Con
         return;
     };
     if let Some(shown) = &cache.content {
-        let place = shown.text.read(cx).list_state().logical_scroll_top();
-        let place = carry_position(&shown.headings, &content.headings, place);
+        let list = shown.text.read(cx).list_state();
+        let (place, blocks) = (list.logical_scroll_top(), list.item_count());
         let focused = shown.text.read(cx).focus_handle().is_focused(window);
         content.text.update(cx, |state, cx| {
+            // The first call gives the list its number of blocks.
+            state.scroll_to_prepared_position(ListOffset::default(), cx);
+            let count = state.list_state().item_count();
+            let place =
+                carry_position((&shown.headings, blocks), (&content.headings, count), place);
             state.scroll_to_prepared_position(place, cx);
         });
         if focused {
             let focus = content.text.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
         }
+    } else if let Some((term, sensitive)) = find {
+        content.text.update(cx, |state, cx| {
+            state.set_search_case_sensitive(sensitive, cx);
+            state.set_search_query(term, cx);
+        });
     }
     cache.content = Some(content);
 }
@@ -529,7 +550,7 @@ mod tests {
         let shown = cx.update(|_, cx| content(&early, cx));
         cx.run_until_parked();
         let show = |cx: &mut gpui::VisualTestContext| {
-            cache.update_in(cx, |cache, window, cx| show_next(cache, false, window, cx));
+            cache.update_in(cx, |cache, window, cx| show_next(cache, None, window, cx));
         };
         let current = |cx: &mut gpui::VisualTestContext| {
             cache.read_with(cx, |cache, _| cache.content.clone().unwrap().text)
@@ -578,7 +599,9 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(frames.get(), 1);
         drop(asked);
-        cache.update_in(cx, |cache, window, cx| show_next(cache, true, window, cx));
+        cache.update_in(cx, |cache, window, cx| {
+            show_next(cache, Some(("Part".into(), false)), window, cx)
+        });
         assert_eq!(current(cx), shown.text, "held while Find is open");
         show(cx);
         let text = current(cx);
@@ -589,5 +612,21 @@ mod tests {
             assert_eq!(top.offset_in_item, px(5.));
         });
         assert!(cache.read_with(cx, |cache, _| cache.next.is_none()));
+
+        // The first page appears with Find open and searches for its term.
+        let first = cx.new(|_| Cache::default());
+        first.update(cx, |cache, cx| {
+            let next = content(&early, cx);
+            prepare_next(cache, next, cx);
+        });
+        cx.run_until_parked();
+        first.update_in(cx, |cache, window, cx| {
+            show_next(cache, Some(("Paragraph 77 of".into(), false)), window, cx)
+        });
+        cx.run_until_parked();
+        first.read_with(cx, |cache, cx| {
+            let text = &cache.content.as_ref().unwrap().text;
+            assert_eq!(text.read(cx).search_status().1, 1);
+        });
     }
 }
