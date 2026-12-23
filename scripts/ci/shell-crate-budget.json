@@ -2,7 +2,7 @@
   "note": "Line budget per crate source directory, checked by shell-crate-budget.py in the pre-merge gate (#3232, epic #3241). Each okilum-shell split PR lowers max_lines; raise it only with the reason in the PR. A split PR that moves tests out of the shell adds their modules to the Reader harness crates/okilum-shell/tests/reader.rs, keeping the module paths, and adds no new [[test]] target: every okilum-shell test binary links the whole shell (~1.2 GB with debug info), and ~115 separate targets filled the CI runner disk (#4016). Only a suite that needs its own global allocator or other process-wide setup gets its own binary (tests/reader_incremental.rs).",
   "crates": {
     "crates/okilum-shell/src": {
-      "max_lines": 108541,
+      "max_lines": 108900,
       "measured": {
         "lines": 107541,
         "commit": "Shell split: extract layout, move picker, tree preview and encoding tests (Fixes #4138, Refs #3241)",
@@ -143,6 +143,13 @@
           "pr": "#3806",
           "date": "2026-12-11",
           "reason": "Unblock main after the direct push of #3806 (+60 over budget); hover wiring to move into okilum-shell-text (epic #3241)."
+        },
+        {
+          "to": 108900,
+          "from": 108541,
+          "pr": "#4194",
+          "date": "2026-12-23",
+          "reason": "Red main after #4188: main 044e82d36 measures 108,791. Startup and update work (#4186) and grouped Settings (#3107) had already put main at 108,607, and #4188 adds +184 net lines, 155 of them reader_areas.rs, which reads Reader state. Its branch was checked against an older main, so the gate did not show it. The areas UI itself is in okilum-shell-kit. Leaves 109 lines of headroom; moving the Reader part of the areas out is follow-up work for epic #3241."
         }
       ]
     }
