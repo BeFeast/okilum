@@ -29,7 +29,7 @@ preferences:
 languagetool_mock:
   username: verify-user@example.org
   api_key: verify-key-3928
-region: [292, 100, 782, 560]
+region: [292, 40, 782, 665]
 ready_text: Spelling read
 steps:
   - id: note-visible
@@ -46,7 +46,7 @@ steps:
       - Read mode
       - Highlight mistakes while reading
   - id: focus-endpoint
-    click: [790, 397]
+    click: [790, 337]
     wait: 0.3
   - id: type-mock-endpoint
     keys: [a]
@@ -54,11 +54,11 @@ steps:
     type: '{languagetool_endpoint}'
     wait: 0.3
   - id: save-endpoint
-    click: [1030, 397]
+    click: [1030, 337]
     wait: 0.5
     text_absent: Use https, or http only
   - id: read-highlight-on
-    click: [1033, 533]
+    click: [1033, 473]
     wait: 0.5
     state_json_timeout: 10
     state_json:
@@ -109,7 +109,7 @@ steps:
     mods: [ctrl]
     wait: 1.2
   - id: toggle-read-highlight-off
-    click: [1033, 533]
+    click: [1033, 473]
     wait: 0.5
     state_json:
       reader-ui.json:

@@ -4254,7 +4254,7 @@ impl Render for BrainView {
                 .child("Second brain is off.")
                 .child(
                     gpui_component::button::Button::new("brain-features")
-                        .label("Settings → Features")
+                        .label("Settings → Modules")
                         .on_click(|_, _, cx| crate::hooks::show_features(cx)),
                 )
                 .into_any_element();

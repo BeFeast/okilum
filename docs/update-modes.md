@@ -1,6 +1,6 @@
 # Update modes (#2467)
 
-Settings → Updates stores one application-wide `update-mode` preference beside
+Settings → Updates and About stores one application-wide `update-mode` preference beside
 application state, outside vaults and deletable indexes. Missing or legacy values
 migrate to Background. Saving is an atomic file replacement; failure leaves the
 previous in-memory choice and reports an inline error. Channels remain separate.

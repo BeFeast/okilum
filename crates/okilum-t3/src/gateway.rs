@@ -65,7 +65,7 @@ impl std::fmt::Display for GatewayError {
             ),
             GatewayError::Expired => write!(
                 f,
-                "the T3 sign-in has expired; choose Sign in in Settings › T3"
+                "the T3 sign-in has expired; choose Sign in in Settings › Agents and T3"
             ),
             GatewayError::Revoked => write!(f, "T3 refused the token; it was revoked"),
             GatewayError::InvalidCredential => write!(f, "T3 rejected the saved MCP credential; sign in again"),

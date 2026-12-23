@@ -569,7 +569,7 @@ pub fn append_entry(
             let catalog = Catalog::load_with_folder(root, Some(&folder))?;
             ensure!(
                 catalog.files.iter().any(|name| name == &file),
-                "The entry template «{}» is not in this vault. Choose it in Settings → Vault",
+                "The entry template «{}» is not in this vault. Choose it in Settings → Daily notes",
                 settings.entry
             );
             catalog.source(root, Some(&file), title, now)?
@@ -739,7 +739,7 @@ fn create_at(
             Catalog::load_with_folder(root, Some(&folder)).and_then(|catalog| {
                 ensure!(
                 catalog.files.iter().any(|name| name == &file),
-                "The daily note template «{}» is not in this vault. Choose it in Settings → Vault",
+                "The daily note template «{}» is not in this vault. Choose it in Settings → Daily notes",
                 settings.template
             );
                 Ok((catalog, Some(file)))

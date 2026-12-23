@@ -103,7 +103,9 @@ pub fn settings_body(body: SettingsBody, window: &mut Window, cx: &mut App) -> A
         Section::Agents => content
             .children(body.agents)
             .when(!body.t3.is_empty(), |content| {
-                content.child(heading("T3")).children(body.t3)
+                content
+                    .child(heading("T3").debug_selector(|| "settings-agents-t3".into()))
+                    .children(body.t3)
             })
             .into_any_element(),
         Section::Logs => {

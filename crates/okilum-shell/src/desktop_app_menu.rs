@@ -98,6 +98,48 @@ mod tests {
         assert!(!menu_active(visual), "Escape must dismiss the menu");
     }
 
+    /// #3107: groups open with the arrows; typing finds a command in any
+    /// group and Enter runs it and closes the menu.
+    #[gpui::test]
+    fn more_menu_opens_groups_and_runs_a_found_command(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            reader_ui_state::install(state.path(), cx);
+        });
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| Reader::new(Opts::default(), window, cx));
+            let tooltip = cx.new(|_| gpui_base::TooltipOverlay::new());
+            let menu = cx.new(|_| MoreMenuHarness { reader, tooltip });
+            Root::new(menu, window, cx)
+        });
+        visual.run_until_parked();
+        let trigger = visual.debug_bounds("reader-more").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        for group in ["New", "Open", "Go to", "View", "Recover"] {
+            let selector: &'static str = format!("reader-more-group-{group}").leak();
+            assert!(visual.debug_bounds(selector).is_some(), "{group}");
+        }
+        assert!(visual.debug_bounds("reader-more-New").is_none());
+        visual.simulate_keystrokes("down right");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("reader-more-New").is_some());
+        visual.simulate_keystrokes("left");
+        visual.simulate_input("wrap long");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("reader-more-result-0").is_some());
+        assert!(visual.debug_bounds("reader-more-result-1").is_none());
+        let before = visual.update(|_, cx| reader_ui_state::code_soft_wrap(cx));
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| reader_ui_state::code_soft_wrap(cx)),
+            !before
+        );
+        assert!(visual.debug_bounds("reader-more-menu").is_none());
+    }
+
     struct TooltipSentinel;
 
     impl Render for TooltipSentinel {

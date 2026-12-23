@@ -236,7 +236,7 @@ impl Reader {
             return;
         }
         reader_toast::error(
-            "Ask AI requires the Second brain module in Settings → Features.",
+            "Ask AI requires the Second brain module in Settings → Modules.",
             window,
             cx,
         );

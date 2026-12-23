@@ -88,7 +88,7 @@ pub fn list(root: &Path, folder: &str) -> Result<Vec<PathBuf>> {
     let folder = root
         .join(folder)
         .canonicalize()
-        .context("Templates folder is missing. Choose it in Settings → Vault")?;
+        .context("Templates folder is missing. Choose it in Settings → This vault")?;
     anyhow::ensure!(
         folder.starts_with(&root),
         "Templates folder is outside the vault"
@@ -106,7 +106,7 @@ pub fn list(root: &Path, folder: &str) -> Result<Vec<PathBuf>> {
         }
     }
     templates.sort();
-    anyhow::ensure!(!templates.is_empty(), "No Markdown templates in this folder. Add a .md template or choose another folder in Settings → Vault");
+    anyhow::ensure!(!templates.is_empty(), "No Markdown templates in this folder. Add a .md template or choose another folder in Settings → This vault");
     Ok(templates)
 }
 

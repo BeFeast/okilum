@@ -19,19 +19,19 @@ steps:
     region: [0, 700, 300, 68]
     text: Turn on Logs
   - id: turn-on-logs
-    click: [176, 752]
+    click: [179, 719]
     hover: [700, 400]
     wait: 1
     text: Ferries leave at nine
     text_absent: Turn on Logs
   - id: logs-entry
     click: [1312, 22]
-    hover: [700, 400]
+    type: logs
     wait: 0.8
     region: [900, 30, 466, 600]
-    text_order: [Inbox, Logs]
+    text_order: [Logs, Go to]
   - id: close-menu
-    keys: [Escape]
+    keys: [Escape, Escape]
   - id: restart
     restart: true
     wait: 2
@@ -39,7 +39,7 @@ steps:
     text_absent: Turn on Logs
   - id: logs-entry-persists
     click: [1312, 22]
-    hover: [700, 400]
+    type: logs
     wait: 0.8
     region: [900, 30, 466, 600]
-    text_order: [Inbox, Logs]
+    text_order: [Logs, Go to]

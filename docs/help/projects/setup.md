@@ -1,6 +1,6 @@
 # Open and switch projects
 
-Turn on **Agents** in **Settings → Features**. In **Settings → T3**, sign in
+Turn on **Agents** in **Settings → Modules**. In **Settings → Agents and T3**, sign in
 to receive live project updates.
 
 ## Find a project
@@ -27,4 +27,4 @@ project in T3** to include it in the picker.
 ## If the list is missing or out of date
 
 Read the connection message at the top of Projects. Okilum keeps the last list
-it received when T3 goes offline. Check the connection in **Settings → T3**.
+it received when T3 goes offline. Check the connection in **Settings → Agents and T3**.

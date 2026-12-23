@@ -165,3 +165,38 @@ pub fn results(
         }))
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn labels(query: &str) -> Vec<&'static str> {
+        find(query).into_iter().map(|entry| entry.label).collect()
+    }
+
+    #[test]
+    fn issue3107_finds_settings_by_name_alias_and_page() {
+        assert_eq!(labels("fences"), ["Close code fences"]);
+        assert!(labels("dark").contains(&"Mode"), "alias");
+        assert!(labels("daily template").contains(&"Daily note template"));
+        assert!(
+            labels("look sidebar").contains(&"File tree labels"),
+            "group and page"
+        );
+        assert_eq!(labels("text size")[0], "Text size", "names come first");
+        assert!(labels("zebra").is_empty());
+        assert!(labels("  ").is_empty());
+    }
+
+    #[test]
+    fn issue3107_every_page_can_be_found() {
+        for section in Section::all() {
+            assert!(
+                ENTRIES.iter().any(|entry| entry.section == section),
+                "{} has no search entry",
+                section.label()
+            );
+        }
+    }
+}

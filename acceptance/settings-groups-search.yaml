@@ -33,6 +33,13 @@ steps:
     wait: 1
     text: [Close code fences, Close Markdown marks]
     text_absent: Search results
+  - id: search-low-row
+    keys: [f]
+    mods: [ctrl]
+    type: pomoi token
+    keys_after_type: [Return]
+    wait: 1
+    text: [pomoi.co token, No token saved]
   - id: focus-search-again
     keys: [f]
     mods: [ctrl]
@@ -44,7 +51,7 @@ steps:
   - id: escape-clears
     keys: [Escape]
     wait: 0.6
-    text: Close code fences
+    text: pomoi.co token
     text_absent: No settings match
   - id: escape-closes
     keys: [Escape]

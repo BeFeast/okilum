@@ -1898,7 +1898,7 @@ pub fn status_note(status: &GatewayStatus) -> Option<&'static str> {
     match status {
         GatewayStatus::Connected { .. } => None,
         GatewayStatus::NotConnected => {
-            Some("Sign in once in Settings › T3 to use every project in this app.")
+            Some("Sign in once in Settings › Agents and T3 to use every project in this app.")
         }
         GatewayStatus::ExpiresSoon { .. } => {
             Some("Your T3 connection expires within three days. Choose Renew to sign in again.")
@@ -2177,7 +2177,7 @@ impl ProjectView {
                                 .debug_selector(move || if renew { "project-renew".into() } else { "project-sign-in-again".into() })
                                 .ghost()
                                 .label(if renew { "Renew in Settings" } else { "Sign in to T3" })
-                                .tooltip("Use the shared connection in Settings › T3")
+                                .tooltip("Use the shared connection in Settings › Agents and T3")
                                 .disabled(self.busy || self.model_busy)
                                 .on_click(cx.listener(|this, _, window, cx| this.connect_mode(true, window, cx))),
                         ),
@@ -2189,7 +2189,7 @@ impl ProjectView {
                 .on_click(cx.listener(|this, _, _, cx| { this.connection_details = false; cx.notify(); }))))
             .when(self.binding.is_some() && browser_help && legacy_controls, |view| {
                 view.child(v_flex().gap_1()
-                    .child(div().w_full().min_w_0().whitespace_normal().child("Settings › T3 shows the shared sign-in state and can accept a browser callback URL."))
+                    .child(div().w_full().min_w_0().whitespace_normal().child("Settings › Agents and T3 shows the shared sign-in state and can accept a browser callback URL."))
                     .child(Button::new("project-browser-sign-in").debug_selector(|| "project-browser-sign-in".into()).ghost().label("Open T3 in browser")
                         .disabled(browser_origin.is_none())
                         .on_click(move |_, _, cx| { if let Some(origin) = &browser_origin { cx.open_url(origin); } })))

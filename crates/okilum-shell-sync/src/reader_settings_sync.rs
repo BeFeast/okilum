@@ -1740,7 +1740,7 @@ fn user_error(error: &anyhow::Error) -> String {
     }
     let text = format!("{error:#}").to_lowercase();
     if text.contains("sync is disabled") {
-        "Sync is disabled. Enable Sync in Settings → Features, then try Add computer again.".into()
+        "Sync is disabled. Enable Sync in Settings → Modules, then try Add computer again.".into()
     } else if cfg!(windows)
         && (text.contains("authenticode")
             || text.contains("signed build")

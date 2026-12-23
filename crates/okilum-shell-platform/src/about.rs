@@ -2,9 +2,9 @@
 use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex, IconName, Sizable as _,
+    h_flex, v_flex, Sizable as _,
 };
-use okilum_shell_kit::{brand, reader_chrome::reader_icon_button};
+use okilum_shell_kit::brand;
 
 pub const PROJECT_URL: &str = "https://git.oklabs.uk/BeFeast/okilum";
 const TAGLINE: &str = "Your notes. Clearly connected.";
@@ -25,10 +25,6 @@ pub struct AboutProps {
     pub channel: String,
     pub platform: String,
     pub copy_version: fn(&mut App),
-    pub updater_available: bool,
-    pub updater_action_label: &'static str,
-    pub updater_activate: fn(&mut App),
-    pub update_status_row: Option<AnyElement>,
     pub uninstall_available: bool,
     pub uninstall: fn(&mut Window, &mut App),
     pub show_whats_new: fn(&mut Window, &mut App),
@@ -106,7 +102,6 @@ pub fn content(props: AboutProps, cx: &mut App) -> impl IntoElement {
             .label("What's new in this build")
             .on_click(move |_, window, cx| show_whats_new(window, cx)),
     );
-    let updater_activate = props.updater_activate;
     let uninstall = props.uninstall;
     v_flex()
         .debug_selector(|| "desktop-about".into())
@@ -158,21 +153,8 @@ pub fn content(props: AboutProps, cx: &mut App) -> impl IntoElement {
                             props.platform,
                         )),
                 )
-                .child(copy_version_button(props.copy_version))
-                .when(props.updater_available, |row| {
-                    row.child(
-                        reader_icon_button(
-                            "about-check-updates",
-                            IconName::RotateCw,
-                            props.updater_action_label,
-                            cx,
-                        )
-                        .accessibility_label(props.updater_action_label)
-                        .on_click(move |_, _, cx| updater_activate(cx)),
-                    )
-                }),
+                .child(copy_version_button(props.copy_version)),
         )
-        .children(props.update_status_row)
         .when(props.uninstall_available, |view| {
             view.child(
                 h_flex().child(

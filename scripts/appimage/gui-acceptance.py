@@ -96,16 +96,16 @@ def main(old, new, fixture, fingerprint, evidence):
         assert state['channel'] == 'Stable'
         command('settings')
         wait_until(lambda: visible('Okilum Settings'), 'native Settings')
-        wait_until(lambda: command('snapshot')['settings_section'] == 'Updates', 'actual Settings Updates section')
+        wait_until(lambda: command('snapshot')['settings_section'] == 'Updates and About', 'actual Settings Updates section')
         assert command('channel', beta=True)['channel'] == 'Beta'
         assert (work / 'state/appimage-update-channel').read_text() == 'beta'
         assert command('channel', beta=False)['channel'] == 'Stable'
         assert (work / 'state/appimage-update-channel').read_text() == 'stable'
         assert command('channel', beta=True)['channel'] == 'Beta'
         command('about')
-        wait_until(lambda: command('snapshot')['settings_section'] == 'About', 'actual About section')
+        wait_until(lambda: command('snapshot')['settings_section'] == 'Updates and About', 'actual About section')
         command('settings')
-        wait_until(lambda: command('snapshot')['settings_section'] == 'Updates', 'return to native Updates')
+        wait_until(lambda: command('snapshot')['settings_section'] == 'Updates and About', 'return to native Updates')
         command('open', vault=str(vaults[1]), note='note-2.md')
         before = wait_until(lambda: (s if len((s := command('snapshot'))['windows']) == 2 and all(w['ready'] for w in s['windows']) else None), 'two actual Readers')
         command('edit', text='first unsaved draft')

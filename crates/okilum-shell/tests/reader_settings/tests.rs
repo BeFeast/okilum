@@ -1762,3 +1762,65 @@ fn owned_settings_center_reuse_escape_and_close_with_owner(cx: &mut TestAppConte
         );
     });
 }
+
+/// #3107: a search result opens its page, Escape clears the search before it
+/// closes Settings, and finding Sync does not turn Sync on.
+#[gpui::test]
+fn issue3107_search_opens_the_page_of_a_setting(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install(cx);
+        // The test default has every module on.
+        fixture::set_feature_enabled(Feature::Sync, false, cx);
+    });
+    let (settings, visual) = fixture::add_settings_window_view(None, Some(Section::Appearance), cx);
+    visual.run_until_parked();
+    let search = |visual: &mut VisualTestContext, text: &str| {
+        let input = visual.debug_bounds("settings-search").unwrap();
+        visual.simulate_click(input.center(), Modifiers::default());
+        visual.simulate_input(text);
+        visual.run_until_parked();
+    };
+    search(visual, "fences");
+    assert!(visual.debug_bounds("settings-search-result-0").is_some());
+    assert!(visual.debug_bounds("settings-search-result-1").is_none());
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.read(|cx| assert!(settings.section(cx) == Section::Editor));
+    assert!(visual.debug_bounds("settings-search-results").is_none());
+    assert!(visual
+        .debug_bounds("setting-help-Close code fences")
+        .is_some());
+
+    search(visual, "zebra");
+    assert!(visual.debug_bounds("settings-search-results").is_some());
+    assert!(visual.debug_bounds("settings-search-result-0").is_none());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-search-results").is_none());
+    visual.update(|_, cx| assert_eq!(cx.windows().len(), 1));
+    visual.read(|cx| assert!(settings.section(cx) == Section::Editor));
+
+    search(visual, "syncthing");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.read(|cx| {
+        assert!(settings.section(cx) == Section::Features);
+        assert!(!fixture::feature_enabled(Feature::Sync, cx));
+    });
+}
+
+/// #3107: T3 is part of Agents and T3 and shows while the module is on.
+#[gpui::test]
+fn issue3107_agents_page_shows_t3_only_with_the_module(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::set_feature_enabled(Feature::Agents, false, cx);
+    });
+    let (_, visual) = fixture::add_settings_window_view(None, Some(Section::Agents), cx);
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-agents-t3").is_none());
+    visual.update(|_, cx| fixture::set_feature_enabled(Feature::Agents, true, cx));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-agents-t3").is_some());
+}

@@ -34,12 +34,13 @@ steps:
     text: Filed
   - id: inbox-menu
     click: [1312, 22]
+    type: inbox
     hover: [700, 400]
     wait: 2.5
     region: [900, 30, 466, 600]
     text: Inbox
   - id: capture-is-pending
-    click: [1126, 74]
+    keys: [Return]
     wait: 3
     region: [550, 85, 265, 140]
     text: Field capture

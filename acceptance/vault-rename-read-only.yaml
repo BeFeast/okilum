@@ -20,25 +20,25 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 2
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text: Settings
   - id: vaults
-    hover: [350, 306]
-    click: [350, 306]
+    hover: [350, 349]
+    click: [350, 349]
     wait: 2
-    region: [490, 220, 560, 60]
+    region: [490, 160, 560, 60]
     text_order: [Old Brain, Rename]
   - id: rename-explained
-    hover: [960, 255]
-    click: [960, 255]
+    hover: [960, 195]
+    click: [960, 195]
     wait: 1.5
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text_order: [Rename vault, read-only]
   - id: rename-attempt
     type: Renamed vault
     keys: [Return]
     wait: 1.5
-    region: [292, 100, 782, 545]
+    region: [292, 40, 782, 665]
     text_order: [Rename vault, read-only, not changed]
   - id: name-unchanged
     region: [0, 50, 280, 40]

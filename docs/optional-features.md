@@ -1,6 +1,6 @@
 # Optional features (#2091, #2092)
 
-Okilum starts as a Markdown editor/viewer. Settings → Features contains Agents
+Okilum starts as a Markdown editor/viewer. Settings → Modules contains Agents
 (Projects/Board/Manager/T3), Second brain, Sync and Logs. A new profile starts with all
 four off, including profiles with old connection records but no feature choices.
 Logs (#3598) covers the remote log sources of the ⋯ → Logs section (Kibana, HTTPS
@@ -27,7 +27,7 @@ credentials, pairing records, project manifests, retained messages or drafts.
 
 Second brain controls the existing managed Workspace on supported builds. Now is
 not a module: it is an opt-in sidebar view chosen beside Tree and remembered per
-vault in sidebar state, independent of the Second brain switch. Settings → Features
+vault in sidebar state, independent of the Second brain switch. Settings → Modules
 ends with a Now row that says so and names that route (#3513,
 `acceptance/features-now-discovery.yaml`); it has no switch and writes nothing.
 Modules not shipped on a platform have a disabled
@@ -87,7 +87,7 @@ not repeated (`acceptance/agents-offer-t3-return.yaml`).
 
 The offer occupies a fixed footer slot in the sidebar, so its arrival and dismissal
 do not move the tree. “Not now” persists for the opened folder using its existing
-sidebar state key; older snapshots cannot undo that answer. Settings → Features
+sidebar state key; older snapshots cannot undo that answer. Settings → Modules
 remains available after declining.
 
 “Enable” persists Agents on, reveals Projects in the title bar and keeps the

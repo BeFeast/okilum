@@ -152,7 +152,7 @@ fn run(arguments: &[String], enable_saved_sync: fn(&Path) -> anyhow::Result<()>)
         }
         if !matches!(request.verb, Verb::Status | Verb::Cancel) {
             // Like an opened pairing link: the next app start keeps serving.
-            enable_saved_sync(&directory).context("turn on Sync in Settings → Features")?;
+            enable_saved_sync(&directory).context("turn on Sync in Settings → Modules")?;
         }
         execute(request.verb, Session::default())
     })();

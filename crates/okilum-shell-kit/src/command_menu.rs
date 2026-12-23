@@ -763,3 +763,55 @@ impl Render for CommandMenu {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn rows() -> Vec<Row> {
+        let command = |label: &'static str| Command::new(label, |_, _| {});
+        vec![
+            Row::Separator,
+            Row::Group {
+                label: "New",
+                icon: Icon::new(IconName::Plus),
+                rows: vec![
+                    command("Note…").full("New note…").words("create").into(),
+                    Row::Separator,
+                    command("Window").full("New window").into(),
+                ],
+            },
+            Row::Note("Nothing to run".into()),
+            command("Settings…").words("preferences note").into(),
+        ]
+    }
+
+    #[test]
+    fn issue3107_search_covers_groups_and_aliases_names_first() {
+        let names = |query: &str| {
+            find(&rows(), query)
+                .into_iter()
+                .map(|(command, group)| (command.full.to_string(), group))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("note"),
+            [("New note…".into(), "New"), ("Settings…".into(), "")]
+        );
+        assert_eq!(names("create"), [("New note…".to_string(), "New")]);
+        assert_eq!(names("new").len(), 2, "a group name finds its commands");
+        assert!(names("nothing").is_empty(), "notes are not commands");
+        assert!(names("").is_empty());
+    }
+
+    #[test]
+    fn issue3107_arrows_skip_separators_and_notes_and_wrap() {
+        let rows = rows();
+        assert_eq!(step(&rows, None, 1), Some(1));
+        assert_eq!(step(&rows, Some(1), 1), Some(3));
+        assert_eq!(step(&rows, Some(3), 1), Some(1));
+        assert_eq!(step(&rows, None, -1), Some(3));
+        assert_eq!(step(&[Row::Separator], None, 1), None);
+    }
+}
