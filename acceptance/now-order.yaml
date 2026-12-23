@@ -129,6 +129,7 @@ steps:
   - id: other-expanded
     click_word: OTHER
     click_region: [280, 40, 1060, 705]
+    hover: [900, 640]
     wait: 0.7
     region: [280, 40, 1060, 705]
     text_order: [alder, OTHER, birch, cedar]

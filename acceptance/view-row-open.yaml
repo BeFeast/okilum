@@ -43,7 +43,7 @@ steps:
     wait: 1.0
     text: Notes in state and knowledge
   - id: open-log-entry
-    click: [470, 344]
+    click: [470, 369]
     wait: 1.0
     text: normalize
     text_absent: Notes in state and knowledge

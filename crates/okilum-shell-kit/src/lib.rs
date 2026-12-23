@@ -50,6 +50,7 @@ pub mod quick_open_results_ui;
 pub mod reader_actions;
 pub mod reader_agent_search;
 pub mod reader_archive_vault;
+pub mod reader_areas_ui;
 pub mod reader_chrome;
 pub mod reader_diagnostics;
 pub mod reader_features;

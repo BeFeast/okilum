@@ -1,6 +1,6 @@
-# #3723: a layout vault shows the plain file tree and puts the note toolbar at
-# the top of the note pane. There is no Areas | Files tab bar, no Now / Inbox
-# rows, and no where-am-i / Purpose strip above the breadcrumb. Before the fix
+# #3723: a layout vault puts the note toolbar at the top of the note pane, with
+# no where-am-i / Purpose strip above the breadcrumb. The sidebar shows areas
+# without a tab bar above them, and the file tree under All files. Before the fix
 # the strip read "Health › sleep › Now  Purpose: Set up the room before dusk"
 # and pushed the breadcrumb below the sidebar header.
 vault: tests/fixtures/lifecycle-vault
@@ -30,12 +30,15 @@ steps:
     wait: 2
     text: Prepare the room
     text_absent: ['Purpose:', Set up the room before dusk]
-  - id: toolbar-aligned-with-sidebar-header
-    region: [0, 40, 1086, 40]
-    text_order: [Tree, Now, Bedside]
-    layout:
-      - {a: Tree, b: Bedside, min: -6, max: 6}
-  - id: sidebar-is-the-file-tree
-    region: [0, 40, 278, 400]
-    text_order: [Tree, Now, inbox, knowledge, log, sources, state]
-    text_absent: [Areas, Files, Inbox]
+  - id: toolbar-aligned-with-first-area
+    region: [280, 40, 806, 60]
+    text: Bedside checklist
+  - id: sidebar-has-no-tabs
+    region: [0, 40, 278, 700]
+    text_order: [Health, sleep, All files]
+    text_absent: [Tree, Purpose]
+  - id: the-tree-is-one-row-away
+    click_word: {word: files, region: [0, 40, 278, 700]}
+    wait: 1
+    region: [0, 40, 278, 700]
+    text_order: [Tree, inbox, knowledge, log, sources, state, Areas]

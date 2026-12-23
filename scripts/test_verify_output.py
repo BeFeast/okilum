@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 VERIFY_PATH = Path(__file__).resolve().parent / 'verify.py'
@@ -16,6 +17,20 @@ spec.loader.exec_module(verify_mod)
 
 
 class VerifyOutputTests(unittest.TestCase):
+    def test_pool_memory_reservation_default_and_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(scenario='reader-basic', output=Path(tmp),
+                                   measure_incremental=False, live_cutover=False)
+            for env, expected in [({}, '4'), ({'OKILUM_VERIFY_MEM_GB': '5'}, '5')]:
+                with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(verify_mod, 'capture', return_value='deadbeef'), \
+                     mock.patch.object(verify_mod.subprocess, 'run',
+                                       return_value=SimpleNamespace(returncode=0)) as run, \
+                     redirect_stdout(io.StringIO()):
+                    self.assertEqual(verify_mod.run_in_pool(args), 0)
+                    cmd = run.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index('--mem') + 1], expected)
+
     def test_pool_verify_redirects_to_log_and_caps_stdout_at_4kib(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

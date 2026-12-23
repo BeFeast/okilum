@@ -1,5 +1,5 @@
-# A fresh layout vault starts on Now with the file tree beside it (#3723: no
-# Areas tab). Restart restores the feed, then restores a note opened from it.
+# A fresh layout vault starts on Now with its areas beside it and the file tree
+# under All files. Restart restores the feed, then restores a note opened from it.
 # Explicit note opens win.
 open: null
 note: |
@@ -91,12 +91,17 @@ region: [280, 40, 800, 705]
 ready_text: Ship patch
 wait_for_vault: 20
 steps:
-  - id: tree-and-now-controls
+  - id: areas-at-start
     hover: [400, 39]
+    region: [0, 40, 278, 700]
+    text_order: [Health, All files]
+    text_absent: [Tree, Ship patch]
+  - id: tree-and-now-controls
+    click_word: {word: files, region: [0, 40, 278, 700]}
+    wait: 1
     region: [150, 52, 119, 34]
-    text_order: [Tree, Now]
-    text_absent: Areas
-  - id: tree-at-start
+    text_order: [Now, Tree]
+  - id: tree-of-files
     region: [0, 90, 270, 550]
     text_order: [inbox, state]
     text_absent: [Ship patch, Inbox 1]
