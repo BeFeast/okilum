@@ -85,7 +85,27 @@ class DocumentTypesTests(unittest.TestCase):
                            check=True, env={**os.environ, 'OKILUM_SPRINT_HOLD_UPDATES': '1'})
             info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['SUFeedURL'], 'https://updates.befeast.com/okilum/appcast.xml')
+        self.assertEqual(info['SUPublicEDKey'], 'TH/Jc6vRfSSFtR3R2rLqBGBnFylMUWdKJ6dr18Ys8CY=')
         self.assertEqual(info['CFBundleIdentifier'], 'com.befeast.okilum')
+
+    def test_a_sprint_build_without_updates_fails(self):
+        source = (ROOT / 'scripts/dev/okilum-sprint.sh').read_text()
+        program = source.split('python3 - "$bundle_stage" "$sha" "$build" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
+        template = (ROOT / 'scripts/build-macos-ci.sh').read_text()
+        for key in ('SUFeedURL', 'SUPublicEDKey'):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'scripts').mkdir()
+                (root / 'Contents').mkdir()
+                lines = template.splitlines(keepends=True)
+                kept = [line for line in lines if f'<key>{key}</key>' not in line]
+                self.assertEqual(len(kept), len(lines) - 1)
+                (root / 'scripts/build-macos-ci.sh').write_text(''.join(kept))
+                result = subprocess.run(['python3', '-', str(root), 'test-source', '28469'], input=program,
+                                        text=True, cwd=root, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'no working updates: {key}', result.stderr)
+                self.assertFalse((root / 'Contents/Info.plist').exists())
 
 
 if __name__ == '__main__':
