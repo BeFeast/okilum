@@ -8,9 +8,9 @@ if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
 fi
 # Bootstrap diagnostics before fetch: this one downloaded file is sufficient.
 umask 077
-started=$SECONDS
+started=$(date +%s)
 stage=preflight
-stage_started=$SECONDS
+stage_started=$started
 lock_owned=0
 target_lock_owned=0
 heavy_build_active=0
@@ -18,6 +18,7 @@ restore_on_failure=0
 swap_state=none
 swap_started_by_this_run=0
 staged_next_owned=0
+SPRINT_BUNDLE_ID=com.befeast.okilum
 bootstrap=$(mktemp -d "${TMPDIR:-/tmp}/okilum-sprint.XXXXXX")
 reporter="$bootstrap/sprint-report.py"
 context="$bootstrap/sprint-context.json"
@@ -257,6 +258,64 @@ def read_swap_state_file(state_file, target):
     if data.get('target') != canonical_target(target):
         return {'phase': 'none'}
     return data
+
+
+def inside_build_lease(pid):
+    # The build supervisor starts a new session and sets no marker in the
+    # environment. Follow parents across the session boundary to the caller.
+    processes = subprocess.check_output(['ps', '-ww', '-axo', 'pid=,ppid=,command='], text=True)
+    parents = {}
+    for line in processes.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:
+            child, parent, command = fields
+            parents[int(child)] = int(parent), command
+    while pid in parents:
+        parent, command = parents[pid]
+        if re.match(r'^(?:(?:\S*/)?(?:python[\d.]*|bash)\s+)?(?:\S*/)?machine-lease\s+build(?:\s|$)', command):
+            return True
+        if parent <= 1 or parent == pid:
+            break
+        pid = parent
+    return False
+
+
+def sparkle_installing(app, timeout):
+    processes = subprocess.run(['ps', '-ww', '-axo', 'command='], capture_output=True,
+                               text=True, check=True, timeout=timeout).stdout
+    for line in processes.splitlines():
+        autoupdate = re.match(r'^\s*/.*/Autoupdate\s+(.*)', line)
+        updater = re.match(r'^\s*/.*/Updater\.app/Contents/MacOS/Updater\s+(.*)', line)
+        if autoupdate and re.search(r'(?<!\S)com\.befeast\.okilum(?!\S)', autoupdate[1]):
+            return True
+        if updater and re.search(r'(?:^|[\s"\'])' + re.escape(app) + r'(?=$|[\s"\'])', updater[1]):
+            return True
+    return False
+
+
+def wait_for_sparkle(app, require_signature):
+    # A Sparkle update can temporarily replace or remove the installed bundle.
+    # Look for the installer again after checking the signature.
+    deadline = time.monotonic() + 120
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            if not sparkle_installing(app, remaining):
+                if not require_signature and not os.path.lexists(app):
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                result = subprocess.run(['codesign', '--verify', '--deep', '--strict', app],
+                                        capture_output=True, timeout=remaining)
+                remaining = deadline - time.monotonic()
+                if result.returncode == 0 and remaining > 0 and not sparkle_installing(app, remaining):
+                    return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
+    return False
 
 
 def atomic_swap(first, second):
@@ -569,6 +628,10 @@ def main():
     parser.add_argument('--bundle-id-status', nargs=2, metavar=('APP', 'BUNDLE_ID'))
     parser.add_argument('--legacy-backup-matches', nargs=2, metavar=('ROOT', 'TARGET'))
     parser.add_argument('--verify-bundle-id', nargs=2, metavar=('APP', 'BUNDLE_ID'))
+    parser.add_argument('--inside-build-lease', type=int, metavar='PID')
+    parser.add_argument('--wait-for-sparkle', nargs=2, metavar=('APP', 'REQUIRE_SIGNATURE'))
+    parser.add_argument('--sparkle-quiet', metavar='APP')
+    parser.add_argument('--verify-staged-build', nargs=3, metavar=('APP', 'BUILD', 'SOURCE'))
     parser.add_argument('--atomic-swap', nargs=2, metavar=('FIRST', 'SECOND'))
     parser.add_argument('--confirm-launch', nargs=2, metavar=('APP', 'BUILD'))
     parser.add_argument('--app-activity', metavar='BUNDLE_ID')
@@ -610,6 +673,32 @@ def main():
         raise SystemExit(0 if legacy_backup_matches_target(*args.legacy_backup_matches) else 1)
     if args.verify_bundle_id:
         raise SystemExit(0 if verify_bundle_id(*args.verify_bundle_id) else 1)
+    if args.inside_build_lease:
+        try:
+            raise SystemExit(0 if inside_build_lease(args.inside_build_lease) else 1)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            print(f'Cannot inspect the Sprint process ancestry: {error}', file=sys.stderr)
+            raise SystemExit(2)
+    if args.wait_for_sparkle:
+        app, require_signature = args.wait_for_sparkle
+        raise SystemExit(0 if wait_for_sparkle(app, require_signature == '1') else 75)
+    if args.sparkle_quiet:
+        try:
+            raise SystemExit(75 if sparkle_installing(args.sparkle_quiet, 5) else 0)
+        except (OSError, subprocess.SubprocessError):
+            raise SystemExit(75)
+    if args.verify_staged_build:
+        app, build, sha = args.verify_staged_build
+        try:
+            info = plistlib.loads((Path(app) / 'Contents/Info.plist').read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            raise SystemExit(1)
+        raise SystemExit(0 if isinstance(info, dict) and all(info.get(key) == value for key, value in {
+            'CFBundleVersion': build,
+            'OkilumSourceCommit': sha,
+            'SUFeedURL': 'https://updates.befeast.com/okilum/appcast.xml',
+            'SUPublicEDKey': 'TH/Jc6vRfSSFtR3R2rLqBGBnFylMUWdKJ6dr18Ys8CY=',
+        }.items()) else 1)
     if args.atomic_swap:
         try:
             atomic_swap(*args.atomic_swap)
@@ -678,7 +767,9 @@ if __name__ == '__main__':
     main()
 SPRINT_REPORTER
 write_context() {
-    python3 - "$context" "$root" "$app" "$branch" "$sha" "$stage" "$((SECONDS - started))" "$((SECONDS - stage_started))" "$log" "$run_log" <<'CONTEXT'
+    local now
+    now=$(date +%s)
+    python3 - "$context" "$root" "$app" "$branch" "$sha" "$stage" "$((now - started))" "$((now - stage_started))" "$log" "$run_log" <<'CONTEXT'
 import json, pathlib, sys
 path, root, app, branch, sha, stage, total, elapsed, log, run_log = sys.argv[1:]
 p = pathlib.Path(path)
@@ -693,7 +784,7 @@ CONTEXT
 set_stage() {
     write_context
     stage=$1
-    stage_started=$SECONDS
+    stage_started=$(date +%s)
     write_context
     printf '\nSprint stage: %s\n' "$stage"
 }
@@ -792,8 +883,8 @@ reconcile_exchanging_state() {
     [[ -n ${swap_state_file:-} && -f $swap_state_file && -n ${reporter:-} && -f $reporter ]] || return 0
     state_line=$(python3 "$reporter" --swap-state read "$swap_state_file" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
     IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
-    if [[ $phase == exchanging && -n $prev_ino ]]; then
-        if [[ -n ${staged_next:-} && -e $staged_next ]]; then
+    if [[ ( $phase == exchanging || $phase == moving_to_backup ) && -n $prev_ino ]]; then
+        if [[ $phase == exchanging && -n ${staged_next:-} && -e $staged_next ]]; then
             cur_staged_ino=$(python3 "$reporter" --inode "$staged_next" 2>/dev/null || true)
             if [[ $cur_staged_ino == "$prev_ino" ]]; then
                 swap_state=exchanged
@@ -815,7 +906,8 @@ reconcile_exchanging_state() {
                 return 0
             fi
         fi
-        # Also handle TERM arriving right after `mv "$staged_next" "$backup"` and before `swap_state=swapped`.
+        # TERM can arrive after moving the previous bundle but before updating
+        # the in-memory state in either swap path.
         if [[ -n ${backup:-} && -e $backup ]]; then
             cur_backup_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
             if [[ $cur_backup_ino == "$prev_ino" ]]; then
@@ -1076,18 +1168,22 @@ restore_bundle_from_path() {
     printf 'Recovered interrupted Sprint swap (%s): restored %s from %s\n' "$reason" "$app" "$src"
 }
 recover_interrupted_swap() {
-    local state_line phase prev_ino conf_ino _ app_ino cur_staged_ino cur_bak_ino found_backup='' has_confirmed=0 running_target
+    local state_line phase prev_ino conf_ino _ app_ino cur_staged_ino cur_bak_ino='' found_backup='' has_confirmed=0 running_target
     verify_target_bundle_path "$app" || return 1
     state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
     IFS=$'\t' read -r phase _ prev_ino _ conf_ino <<< "$state_line"
-    if [[ -n $conf_ino && -n ${backup:-} && -e $backup ]]; then
+    if [[ -n ${backup:-} && -e $backup ]]; then
         cur_bak_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
-        if [[ $cur_bak_ino == "$conf_ino" ]] && bundle_is_valid "$backup"; then
+        if [[ -n $conf_ino && $cur_bak_ino == "$conf_ino" ]] && bundle_is_valid "$backup"; then
             has_confirmed=1
         fi
     fi
-    # Never replace an installed target while it is running or ps is unavailable.
+    # Recover only when neither the app nor Sparkle can be changing the target.
     ensure_target_not_running() {
+        if ! python3 "$reporter" --sparkle-quiet "$app"; then
+            echo 'Sprint deferred: Sparkle installer is active or process list is unavailable.'
+            return "$SPRINT_DEFERRED"
+        fi
         if [[ -e $app ]]; then
             if ! running_target=$(bundle_processes okilum); then
                 echo 'Sprint deferred: process list unavailable before recovery.'
@@ -1112,6 +1208,11 @@ recover_interrupted_swap() {
                     clear_swap_state || return 1
                 fi
                 return 0
+            elif [[ -n $prev_ino && $cur_bak_ino == "$prev_ino" ]] && bundle_is_valid "$backup"; then
+                ensure_target_not_running || return $?
+                restore_bundle_from_path "$backup" "interrupted after saving the exchanged bundle" || return 1
+                clear_swap_state || return 1
+                return 0
             elif [[ -n $prev_ino && $app_ino == "$prev_ino" ]] && bundle_is_valid "$app"; then
                 rm -rf "$staged_next" || return 1
                 if ((has_confirmed)); then
@@ -1123,7 +1224,8 @@ recover_interrupted_swap() {
             fi
             ;;
         moving_to_backup|unconfirmed)
-            if bundle_is_valid "${backup:-}"; then
+            if bundle_is_valid "${backup:-}" &&
+                [[ -z $prev_ino || $(python3 "$reporter" --inode "$backup") == "$prev_ino" ]]; then
                 ensure_target_not_running || return $?
                 restore_bundle_from_path "$backup" "interrupted before confirmation ($phase)" || return 1
                 clear_swap_state || return 1
@@ -1165,25 +1267,11 @@ stage_next_bundle() {
     unregister "$staged_next"
 }
 swap_sprint_bundle() {
-    local swap_rc=0 state_line phase conf_ino _ cur_bak_ino preserve_confirmed=0 unconfirmed_aside
-    verify_target_bundle_path "$app" || return 1
-    recover_interrupted_swap || return $?
+    local swap_rc=0
     verify_target_bundle_path "$app" || return 1
     if ! bundle_is_valid "$staged_next"; then
         printf 'Staged Sprint bundle is missing or incomplete: %s\n' "$staged_next" >&2
         return 1
-    fi
-    state_line=$(python3 "$reporter" --swap-state read "${swap_state_file:-}" "$app" 2>/dev/null || printf 'none\t0\t\t\t')
-    IFS=$'\t' read -r phase _ _ _ conf_ino <<< "$state_line"
-    if [[ -n $conf_ino && -n ${backup:-} && -e $backup ]]; then
-        cur_bak_ino=$(python3 "$reporter" --inode "$backup" 2>/dev/null || true)
-        if [[ $cur_bak_ino == "$conf_ino" ]] && bundle_is_valid "$backup"; then
-            preserve_confirmed=1
-        fi
-    elif [[ $phase == deferred_launch_confirm ]] && bundle_is_valid "${backup:-}"; then
-        # Persist the verified backup inode before transitioning phase.
-        write_swap_state deferred_launch_confirm 1
-        preserve_confirmed=1
     fi
     swap_state=none
     restore_on_failure=0
@@ -1199,45 +1287,29 @@ swap_sprint_bundle() {
             # Atomic swap succeeded: $app is now the new bundle and $staged_next holds the previous bundle.
             swap_state=exchanged
             restore_on_failure=1
-            if ((preserve_confirmed)); then
-                rm -rf "$staged_next"
-            else
-                rm -rf "$backup"
-                mv "$staged_next" "$backup"
-                record_sprint_bundle "$backup"
-            fi
+            # The rollback source is what was installed at the exchange.
+            rm -rf "$backup"
+            mv "$staged_next" "$backup"
+            record_sprint_bundle "$backup"
             swap_state=swapped
             write_swap_state unconfirmed 1
             unregister "$backup"
         elif ((swap_rc == 2)); then
             # Fallback: same-volume rename window (no copy while target is absent).
             swap_started_by_this_run=1
+            rm -rf "$backup"
             write_swap_state moving_to_backup 1
-            if ((preserve_confirmed)); then
-                unconfirmed_aside="$app_work_dir/unconfirmed-Okilum.app.$$"
-                mv "$app" "$unconfirmed_aside"
-                swap_state=moved_to_backup
-                restore_on_failure=1
-                mv "$staged_next" "$app"
-                rm -rf "$unconfirmed_aside"
-            else
-                rm -rf "$backup"
-                mv "$app" "$backup"
-                swap_state=moved_to_backup
-                restore_on_failure=1
-                record_sprint_bundle "$backup"
-                mv "$staged_next" "$app"
-            fi
+            mv "$app" "$backup"
+            swap_state=moved_to_backup
+            restore_on_failure=1
+            record_sprint_bundle "$backup"
+            mv "$staged_next" "$app"
             swap_state=swapped
             write_swap_state unconfirmed 1
             unregister "$backup"
         else
             # Atomic exchange failed without moving $app: keep working bundle untouched.
-            if ((preserve_confirmed)); then
-                write_swap_state deferred_launch_confirm 1 || true
-            else
-                clear_swap_state || true
-            fi
+            clear_swap_state || true
             swap_state=none
             restore_on_failure=0
             swap_started_by_this_run=0
@@ -1634,7 +1706,45 @@ finish_heavy_build() {
         heavy_build_active=0
         python3 "$heavy_build" --project okilum --label "$build_label" end ||
             echo 'WARNING: could not write the build end event.' >&2
+        exec 9>&-
     fi
+}
+run_sprint_build() {
+    local worker="$bootstrap/build-sprint.sh" ancestry_rc=0 build_rc=0
+    local command=(bash "$worker")
+    if command -v machine-lease >/dev/null; then
+        python3 "$reporter" --inside-build-lease "$$" || ancestry_rc=$?
+        case $ancestry_rc in
+            0) echo 'Using the outer machine build lease.' ;;
+            1) command=(machine-lease build --machine m4 --project okilum --what "Sprint build $build"
+                        --minutes "${OKILUM_SPRINT_BUILD_MINUTES:-10}" -- bash "$worker") ;;
+            *) return "$ancestry_rc" ;;
+        esac
+    fi
+    set_stage queue-build
+    # Use a private worker script since the entry point can be bash <(git show ...).
+    # This shell continues owning both Sprint locks while the worker runs.
+    {
+        echo 'set -Eeuo pipefail'
+        declare -p app root STAGE_DIR bootstrap reporter context log run_log \
+            stage stage_started started branch sha build previous_plist heavy_build lsregister \
+            sprint_manifest SPRINT_BUNDLE_ID
+        declare -f write_context set_stage record_sprint_bundle is_sprint_recorded_bundle \
+            unregister sprint_bundle_tool finish_heavy_build build_sprint_bundle
+        echo 'staged_next_owned=0; heavy_build_active=0; trap finish_heavy_build EXIT'
+        echo 'build_sprint_bundle'
+    } > "$worker"
+    "${command[@]}" || build_rc=$?
+    if ((build_rc != 0)); then
+        # Preserve the worker's stage for the failure report.
+        stage=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "$context") || stage=build
+    else
+        stage='stage-bundle'
+        stage_started=$(date +%s)
+        write_context
+        printf '\nSprint stage: %s\n' "$stage"
+    fi
+    return "$build_rc"
 }
 sprint_exit() {
     result=$?
@@ -1643,12 +1753,6 @@ sprint_exit() {
     if (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
-        if (( staged_next_owned )) && [[ -n ${staged_next:-} && -e $staged_next && $swap_state != exchanged ]] &&
-              ! staged_next_holds_previous_bundle; then
-            unregister "$staged_next" || true
-            rm -rf "$staged_next" || true
-        fi
-        if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
     elif (( result != 0 )); then
         # Visible even when the caller pipes into tee, which reports tee's status.
         printf '\nSprint FAILED at stage %s (exit %s)\n' "$stage" "$result" >&2
@@ -1678,10 +1782,6 @@ exec > >(tee -a "$run_log") 2>&1
 if [[ -f $HOME/.cargo/env ]]; then
     # shellcheck disable=SC1091
     source "$HOME/.cargo/env"
-fi
-if ! command -v cargo >/dev/null; then
-    echo "Install Rust, then rerun: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
-    exit 1
 fi
 # One repository (Oleg, 2026-11-05): the build runs in a git worktree of his
 # own checkout, never in a separate clone. Its origin is the Forgejo SSH remote;
@@ -1726,6 +1826,8 @@ lock_owned=1
 mkdir -p "$app_work_dir"
 acquire_lock "$app_work_dir/target.lock" || exit 1
 target_lock_owned=1
+had_installed_bundle=0
+if [[ -e $app ]] || has_validated_recovery_backup "$app"; then had_installed_bundle=1; fi
 rec_rc=0; recover_interrupted_swap || rec_rc=$?
 if ((rec_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
 ((rec_rc == 0)) || exit "$rec_rc"
@@ -1764,10 +1866,6 @@ git archive refs/remotes/origin/main scripts/dev/mac-heavy-build.py scripts/m4-s
     scripts/m4-smoke/sprint_start.py | tar -x -C "$bootstrap"
 heavy_build="$bootstrap/scripts/dev/mac-heavy-build.py"
 start_probe="$bootstrap/scripts/m4-smoke/sprint_start.py"
-export CC=/usr/bin/clang CXX=/usr/bin/clang++
-SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
-export SDKROOT
-export CARGO_TARGET_DIR="$root/target" CARGO_INCREMENTAL="${CARGO_INCREMENTAL-1}"
 previous_plist="$app/Contents/Info.plist"
 if [[ ! -f $previous_plist ]]; then previous_plist="$legacy_app/Contents/Info.plist"; fi
 installed_build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$previous_plist" 2>/dev/null) || installed_build=0
@@ -1778,26 +1876,34 @@ if [[ -f $last_file ]]; then
     read -r last_build < "$last_file"
     [[ $last_build =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid Sprint build counter.' >&2; exit 1; }
 fi
-minimum=$((1 + (installed_build > last_build ? installed_build : last_build)))
-# A stale appcast can assign the same number to consecutive local builds.
-# Reserve under the build lock so retries and consecutive branches increase.
-if [[ -n ${OKILUM_SPRINT_BUILD:-} ]]; then
-    [[ $OKILUM_SPRINT_BUILD =~ ^[1-9][0-9]*$ ]] || { echo 'OKILUM_SPRINT_BUILD must be a number.' >&2; exit 1; }
-    build=$OKILUM_SPRINT_BUILD
-    if ((build < minimum)); then
-        printf 'OKILUM_SPRINT_BUILD must be at least %s (installed %s, last reserved %s).\n' "$minimum" "$installed_build" "$last_build" >&2
-        exit 1
+reserve_build_number() {
+    minimum=$((1 + (installed_build > last_build ? installed_build : last_build)))
+    # A stale appcast can assign the same number to consecutive local builds.
+    # Reserve under the build lock so retries and consecutive branches increase.
+    if [[ -n ${OKILUM_SPRINT_BUILD:-} ]]; then
+        [[ $OKILUM_SPRINT_BUILD =~ ^[1-9][0-9]*$ ]] || { echo 'OKILUM_SPRINT_BUILD must be a number.' >&2; exit 1; }
+        build=$OKILUM_SPRINT_BUILD
+        if ((build < minimum)); then
+            printf 'OKILUM_SPRINT_BUILD must be at least %s (installed %s, last reserved %s).\n' "$minimum" "$installed_build" "$last_build" >&2
+            exit 1
+        fi
+        printf 'Build %s (OKILUM_SPRINT_BUILD)\n' "$build"
+    else
+        appcast=$(curl -fsSL -A curl --max-time 30 https://updates.befeast.com/okilum/appcast.xml) || {
+            echo 'Cannot read the Mac update feed; set OKILUM_SPRINT_BUILD to a number above the newest beta and rerun.' >&2; exit 1; }
+        versions=$(printf '%s' "$appcast" | python3 "$reporter" --next-build --minimum-build "$minimum")
+        read -r build newest newest_beta <<< "$versions"
+        printf 'Build %s (newest published %s, newest beta %s, installed %s, last reserved %s).\n' "$build" "$newest" "$newest_beta" "$installed_build" "$last_build"
     fi
-    printf 'Build %s (OKILUM_SPRINT_BUILD)\n' "$build"
-else
-    appcast=$(curl -fsSL -A curl --max-time 30 https://updates.befeast.com/okilum/appcast.xml) || {
-        echo 'Cannot read the Mac update feed; set OKILUM_SPRINT_BUILD to a number above the newest beta and rerun.' >&2; exit 1; }
-    versions=$(printf '%s' "$appcast" | python3 "$reporter" --next-build --minimum-build "$minimum")
-    read -r build newest newest_beta <<< "$versions"
-    printf 'Build %s (newest published %s, newest beta %s, installed %s, last reserved %s).\n' "$build" "$newest" "$newest_beta" "$installed_build" "$last_build"
-fi
-printf '%s\n' "$build" > "$last_file.new"
-mv -f "$last_file.new" "$last_file"
+    printf '%s\n' "$build" > "$last_file.new"
+    mv -f "$last_file.new" "$last_file"
+}
+
+build_sprint_bundle() {
+export CC=/usr/bin/clang CXX=/usr/bin/clang++
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+export SDKROOT
+export CARGO_TARGET_DIR="$root/target" CARGO_INCREMENTAL="${CARGO_INCREMENTAL-1}"
 export OKILUM_SOURCE_COMMIT="$sha" OKILUM_BUILD_VERSION="$build"
 export OKILUM_RELEASE_VERSION="0.1.$build"
 export OKILUM_LOCAL_NOTES=1
@@ -1807,7 +1913,6 @@ if previous_source=$(/usr/libexec/PlistBuddy -c 'Print :OkilumSourceCommit' "$pr
 fi
 # Sync needs the Developer ID-signed helper and the bundled Syncthing runtime;
 # the app compiles this team and bundle into its helper policy (#2589).
-SPRINT_BUNDLE_ID=com.befeast.okilum
 SPRINT_IDENTITY="${OKILUM_SIGNING_IDENTITY:-Developer ID Application: Oleg Kossoy (LA9V2K2376)}"
 source scripts/ci/supervisor-bundle.sh
 SPRINT_TEAM_ID=$(supervisor_team_id "$SPRINT_IDENTITY")
@@ -1919,9 +2024,35 @@ codesign --verify --deep --strict "$bundle_stage"
 python3 "$reporter" --trim-target "$root"
 finish_heavy_build
 unregister "$bundle_stage"
-# Preflight write access and stage next to target BEFORE stopping any running app (#3311, #3312).
+write_context
+}
+
+bundle_stage="$root/$STAGE_DIR/Okilum.app"
 check_target_writable "$app" || exit 1
-stage_next_bundle
+if bundle_is_valid "$staged_next" &&
+        [[ $last_build != 0 && ${OKILUM_SPRINT_BUILD:-$last_build} == "$last_build" ]] &&
+        python3 "$reporter" --verify-staged-build "$staged_next" "$last_build" "$sha" &&
+        codesign --verify --deep --strict "$staged_next"; then
+    build=$last_build
+    printf 'Reusing verified staged Sprint build %s (source %s).\n' "$build" "$sha"
+else
+    if [[ -e $staged_next || -L $staged_next ]]; then
+        if staged_next_holds_previous_bundle; then
+            echo 'Sprint deferred: staged path still holds a rollback bundle.'
+            exit "$SPRINT_DEFERRED"
+        fi
+        rm -rf "$staged_next"
+    fi
+    if ! command -v cargo >/dev/null; then
+        echo "Install Rust, then rerun: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+        exit 1
+    fi
+    reserve_build_number
+    run_sprint_build
+    check_target_writable "$app" || exit 1
+    stage_next_bundle
+fi
+set_stage wait-for-install
 # Recheck for any other running Okilum instance (including a relocated copy started during the build).
 other_rc=0; check_no_other_running_instances || other_rc=$?
 if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
@@ -1932,6 +2063,20 @@ if [[ -d $app ]]; then
     if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
     ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
 fi
+# A prepared Sparkle update installs on quit. Let it finish before exchanging
+# the bundle, even if it installs a beta with a higher build number.
+if ! python3 "$reporter" --wait-for-sparkle "$app" "$had_installed_bundle"; then
+    echo 'Sprint deferred: Sparkle installer is active or the installed signature is unavailable after 120s.'
+    exit "$SPRINT_DEFERRED"
+fi
+if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
+    defer_for_user "$APP_IDLE" replacement || true
+    exit "$SPRINT_DEFERRED"
+fi
+if ! remaining=$(bundle_processes okilum) || [[ -n $remaining ]]; then
+    echo 'Sprint deferred: Okilum started or process state changed during the installer wait.'
+    exit "$SPRINT_DEFERRED"
+fi
 # Recheck ambiguity right after quit wait and before replacement.
 other_rc=0; check_no_other_running_instances || other_rc=$?
 if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
@@ -1939,6 +2084,10 @@ if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
 # Snapshot the running Sync helper before publishing the atomic swap.
 if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then
     echo 'Sprint deferred: process list unavailable before Sync helper snapshot.'
+    exit "$SPRINT_DEFERRED"
+fi
+if ! python3 "$reporter" --sparkle-quiet "$app"; then
+    echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'
     exit "$SPRINT_DEFERRED"
 fi
 swap_sprint_bundle
@@ -1964,24 +2113,36 @@ else
         echo 'Sprint startup: HID idle below 600 s or unknown; isolated launches skipped.'
     elif ! command -v machine-lease >/dev/null; then
         echo 'Sprint startup: machine-lease is unavailable; isolated launches skipped.'
-    elif machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
-            --minutes 3 --need focus -- python3 "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
-            tee "$bootstrap/start-result"; then
-        measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
-        if [[ -n $measured ]]; then
-            start_result=$measured
-            if startup_measurement_is_confirmed "$measured"; then
-                launch_outcome=confirmed
-            fi
-        fi
     else
-        echo 'Sprint startup: lease or probe failed.'
-        launch_outcome=failed
+        # The lease uses 3–7 for refusal, contention, no prompt, stop or loss.
+        # Normalize a probe's own nonzero status so it cannot look like a lease result.
+        startup_rc=0
+        machine-lease run --machine m4 --project okilum --what 'Sprint startup measurements' \
+            --minutes 3 --need focus -- bash -c 'python3 "$@" 2>&1 || exit 1' _ \
+            "$start_probe" run "$app" "$build" "$threshold" --prewarm-appkit |
+            tee "$bootstrap/start-result" || startup_rc=$?
+        case $startup_rc in
+            0)
+                measured=$(sed -n '/^start .* ms · START /p' "$bootstrap/start-result")
+                if [[ -n $measured ]]; then start_result=$measured; fi
+                if startup_measurement_is_confirmed "$measured"; then
+                    launch_outcome=confirmed
+                elif grep -Eq '^Sprint startup: build [0-9]+ exited -?[0-9]+ before first frame$' "$bootstrap/start-result"; then
+                    launch_outcome=failed
+                fi
+                ;;
+            3|4|5|6|7)
+                printf 'Sprint startup: screen lease unavailable or ended (exit %s); check deferred.\n' "$startup_rc"
+                ;;
+            *)
+                echo 'Sprint startup: probe failed.'
+                launch_outcome=failed
+                ;;
+        esac
     fi
     finalize_sprint_launch "$launch_outcome"
 fi
-exec 9>&-
 write_context
 cp "$context" "$root/sprint-context.json"
 printf 'Sprint ready: %s %s · Okilum 0.1.%s (build %s) · %ss · %s · %s\n' \
-    "$branch" "$sha" "$build" "$build" "$((SECONDS - started))" "$start_result" "$app"
+    "$branch" "$sha" "$build" "$build" "$(($(date +%s) - started))" "$start_result" "$app"
