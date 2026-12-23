@@ -78,7 +78,11 @@ pub(crate) fn content(cx: &mut App) -> impl IntoElement {
         package_part: crate::version_info::package_part(),
         build_version: env!("OKILUM_BUILD_VERSION"),
         channel: about_channel(),
-        platform: crate::version_info::platform(),
+        platform: format!(
+            "{}{}",
+            crate::version_info::platform(),
+            crate::version_info::test_build_part()
+        ),
         copy_version: crate::version_info::copy,
         updater_available: updater::available(),
         updater_action_label: updater::action_label(),

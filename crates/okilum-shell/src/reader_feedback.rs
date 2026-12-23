@@ -15,6 +15,7 @@ fn hooks() -> okilum_shell_platform::reader_feedback::FeedbackUiHooks {
         build_version: env!("OKILUM_BUILD_VERSION"),
         source_commit: env!("OKILUM_SOURCE_COMMIT"),
         channel: updater::channel,
+        test_build: version_info::test_build,
         os_version: version_info::os,
         network_failure: crate::reader_diagnostics::network_failure,
         feedback_delivery: crate::reader_diagnostics::feedback_delivery,

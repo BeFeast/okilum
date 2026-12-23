@@ -1102,6 +1102,7 @@ impl Settings {
             },
             updates: updates_ui::UpdatesSection {
                 version_line,
+                test_build: crate::version_info::test_build(),
                 controls,
                 repair,
                 on_retry_repair: Rc::new(|cx| {

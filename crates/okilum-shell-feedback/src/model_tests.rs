@@ -6,6 +6,7 @@ pub(super) fn meta() -> Metadata {
         version: "0.1.123".into(),
         build: "123".into(),
         channel: "beta".into(),
+        test_build: None,
         source: "a".repeat(40),
         os: "linux".into(),
         os_version: "Linux".into(),
