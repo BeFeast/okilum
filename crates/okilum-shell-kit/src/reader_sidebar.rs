@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many notes the title-bar Recent menu lists before «Show all» (#1517).
 pub const RECENT_SHOWN: usize = 6;
@@ -20,6 +20,16 @@ pub const RECENT_KEPT: usize = 40;
 pub const INBOX_WINDOW_SECS: u64 = 14 * 24 * 60 * 60;
 /// `first_seen` marker for notes that existed when the baseline was taken.
 const PRESENT_AT_BASELINE: u64 = 0;
+
+/// The newest `all_files_at` read or issued by this process. Its windows share
+/// it, so a later choice gets a later stamp even when the clock moves back.
+static NEWEST_ALL_FILES_AT: Mutex<u64> = Mutex::new(0);
+
+fn newest_all_files_at() -> MutexGuard<'static, u64> {
+    NEWEST_ALL_FILES_AT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -104,8 +114,9 @@ pub struct State {
     /// «All files» was chosen: the file tree replaces the areas.
     #[serde(default)]
     all_files: bool,
-    /// When that was chosen, in unix milliseconds: several windows of a vault
-    /// save this state, and the newest choice wins.
+    /// When that was chosen, in unix milliseconds, or just after the newest
+    /// known choice if the clock is behind it: several windows of a vault save
+    /// this state, and the newest choice wins.
     #[serde(default)]
     all_files_at: u64,
     /// The tree shows only until the window closes: a folder was revealed.
@@ -232,6 +243,8 @@ impl State {
                 if legacy_choice {
                     state.now_enabled = Some(true);
                 }
+                let mut newest = newest_all_files_at();
+                *newest = state.all_files_at.max(*newest);
                 Some(state)
             })
             .unwrap_or_default()
@@ -272,7 +285,9 @@ impl State {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as u64);
-        self.all_files_at = now.max(self.all_files_at + 1);
+        let mut newest = newest_all_files_at();
+        *newest = now.max(newest.saturating_add(1));
+        self.all_files_at = *newest;
     }
 
     pub fn legacy_now(&self) -> bool {
@@ -529,6 +544,29 @@ mod tests {
         second.save(&path).unwrap();
         first.save(&path).unwrap();
         assert!(!State::load(&path).all_files());
+    }
+
+    #[test]
+    fn a_later_all_files_choice_wins_after_the_clock_moves_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sidebar.json");
+        // The other window opened before the first one chose, and that choice
+        // was made while the clock was ahead (2100-01-01).
+        let mut second = State::default();
+        std::fs::write(&path, r#"{"all_files":true,"all_files_at":4102444800000}"#).unwrap();
+        let mut first = State::load(&path);
+        assert!(first.all_files());
+
+        second.choose_all_files(false);
+        second.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "the later Areas choice");
+        first.save(&path).unwrap();
+        assert!(!State::load(&path).all_files(), "a stale window saved");
+
+        first.choose_all_files(true);
+        first.save(&path).unwrap();
+        second.save(&path).unwrap();
+        assert!(State::load(&path).all_files(), "the later All files choice");
     }
 
     #[test]
