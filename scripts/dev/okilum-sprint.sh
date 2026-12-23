@@ -16,6 +16,7 @@ target_lock_owned=0
 heavy_build_active=0
 # Never inherited: a set value would silence the report and the rollback.
 build_queue_problem=0
+waiting_for_close=0
 restore_on_failure=0
 swap_state=none
 swap_started_by_this_run=0
@@ -1475,6 +1476,13 @@ acquire_lock() {
     mkdir "$lock" 2>/dev/null || { echo "Another build took $lock." >&2; return 1; }
     printf '%s %s\n' "$$" "$(process_start $$)" > "$lock/owner"
 }
+# A Sprint that only waits for Okilum to close is no failure of this one.
+acquire_sprint_lock() {
+    if acquire_lock "$1"; then return 0; fi
+    [[ -e $1/waiting ]] || return 1
+    printf 'Sprint deferred: %s waits for Okilum to close.\n' "$(cat "$1/waiting" 2>/dev/null)" >&2
+    return "$SPRINT_DEFERRED"
+}
 # The script runs from origin/main against any branch (README): a branch from
 # before okilum-macos-bundle-tools (#2880) still has the old examples, which
 # link dev-dependencies but produce the same bytes. Prints the cargo argv.
@@ -1505,7 +1513,10 @@ sprint_bundle_tool() {
 # - no SIGKILL: Okilum shows no "everything is saved" state while it runs, so
 #   if it is still open 30 s after SIGTERM it keeps running;
 # - whenever a step cannot run, the Sprint exits SPRINT_DEFERRED (75) with the
-#   build ready, and the next delivery tick retries.
+#   build ready, and the next delivery tick retries;
+# - with OKILUM_SPRINT_WAIT_FOR_CLOSE=1 it does not exit then: it keeps the
+#   finished build and both locks and tries again, without a time limit, until
+#   Okilum is closed or the Mac is idle. SIGTERM ends that wait cleanly.
 # Quit may be answered "User canceled. (-128)" although nobody declined: while
 # Sparkle holds a prepared update, applicationShouldTerminate
 # (crates/okilum-shell/src/updater/bridge.m) cancels the first Quit, runs the
@@ -1517,10 +1528,13 @@ QUIT_WAIT=${OKILUM_SPRINT_QUIT_WAIT:-60}
 IDLE_WAIT=${OKILUM_SPRINT_IDLE_WAIT:-120}
 IDLE_NEEDED=${OKILUM_SPRINT_IDLE_NEEDED:-600}
 TERM_GRACE=${OKILUM_SPRINT_TERM_GRACE:-30}
+WAIT_FOR_CLOSE=$((${OKILUM_SPRINT_WAIT_FOR_CLOSE:-0} == 1))
+QUIT_RETRY=1800       # after a Quit that led to no replacement, leave Okilum open this long
+quit_not_before=0
 SYNC_HELPER=okilum-sync-supervisor
 SYNC_HELPER_LABEL=com.befeast.okilum.sync
 SYNC_HELPER_WAIT=${OKILUM_SPRINT_SYNC_HELPER_WAIT:-15}
-CLOSED_BY_SPRINT=0    # stays 1 to the end: reopen_closed_app
+CLOSED_BY_SPRINT=0    # stays 1 until Okilum is open again: reopen_closed_app
 APP_ACTIVITY=unknown
 APP_IDLE=0
 sparkle_seen=0
@@ -1608,8 +1622,9 @@ reopen_closed_app() {
         fi
         sleep 1
     done
-    [[ -z $running ]] || return 0
+    if [[ -n $running ]]; then CLOSED_BY_SPRINT=0; return 0; fi
     if open -g "$app"; then
+        CLOSED_BY_SPRINT=0
         echo 'Okilum was open before the Sprint and is open again.'
     else
         echo 'WARNING: Okilum was open before the Sprint and could not be opened again.' >&2
@@ -1636,7 +1651,7 @@ defer_for_user() {
     return "$SPRINT_DEFERRED"
 }
 stop_installed_app() {
-    local captured live reply attempt
+    local captured live reply attempt step=5
     if ! captured=$(bundle_processes okilum); then
         echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
         return "$SPRINT_DEFERRED"
@@ -1645,22 +1660,30 @@ stop_installed_app() {
     if sprint_no_launch; then
         printf 'Okilum runs (pid %s); a windowless install leaves it open (OKILUM_SPRINT_NO_LAUNCH=1).\n' \
             "$(identity_pids "$captured")"
+    elif ((WAIT_FOR_CLOSE)); then
+        printf 'Okilum runs (pid %s); waiting until it is closed or the Mac has had no input for %ss.\n' \
+            "$(identity_pids "$captured")" "$IDLE_NEEDED"
     else
         printf 'Okilum runs (pid %s); waiting up to %ss until the Mac has had no input for %ss.\n' \
             "$(identity_pids "$captured")" "$IDLE_WAIT" "$IDLE_NEEDED"
     fi
-    for ((attempt=0; ; attempt+=5)); do
-        remember_sparkle_installer || return $?
+    # Someone who restarts Okilum closes it only briefly: look every second then.
+    if ((WAIT_FOR_CLOSE)); then step=1; fi
+    for ((attempt=0; ; attempt+=step)); do
+        if ((attempt % 5 == 0)); then remember_sparkle_installer || return $?; fi
         if ! live=$(live_identities "$captured" okilum); then
             echo 'Sprint deferred: process list unavailable; Okilum was not sent Quit.'
             return "$SPRINT_DEFERRED"
         fi
         [[ -n $live ]] || { echo 'Okilum quit by itself.'; return 0; }
-        app_is_idle && break
-        if [[ $APP_ACTIVITY == unknown ]] || sprint_no_launch || ((attempt >= IDLE_WAIT)); then
-            defer_for_user "$APP_IDLE" Quit; return
+        if ((attempt % 5 == 0 && SECONDS >= quit_not_before)); then
+            app_is_idle && break
+            if ((! WAIT_FOR_CLOSE)) &&
+                    { [[ $APP_ACTIVITY == unknown ]] || sprint_no_launch || ((attempt >= IDLE_WAIT)); }; then
+                defer_for_user "$APP_IDLE" Quit; return
+            fi
         fi
-        sleep 5
+        sleep "$step"
     done
     printf 'Okilum activity: %s, idle %ss; asking Okilum to quit.\n' "$APP_ACTIVITY" "$APP_IDLE"
     CLOSED_BY_SPRINT=1
@@ -1694,7 +1717,6 @@ stop_installed_app() {
 # before replacing the bundle.
 close_for_replacement() {
     local status=0 remaining
-    CLOSED_BY_SPRINT=0
     stop_installed_app || status=$?
     ((status == 0)) || return "$status"
     # A closed Okilum can be replaced at any time. One that the Sprint closed is
@@ -1830,6 +1852,10 @@ sprint_exit() {
     if (( result != 0 && ${build_queue_problem:-0} )); then
         printf '\nSprint build queue ended before completion (exit %s).\n' "$result" >&2
         if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
+    elif (( ${waiting_for_close:-0} )) && [[ $result == 130 || $result == 143 ]]; then
+        # Not a failure either: someone replaced this build with a newer one.
+        printf '\nSprint wait stopped (exit %s): build %s stays staged, the installed Okilum is unchanged\n' \
+            "$result" "${build:-unknown}" >&2
     elif (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
@@ -1849,8 +1875,8 @@ sprint_exit() {
     fi
     # Before the locks go: another Sprint must not replace the bundle as it opens.
     reopen_closed_app || true
-    if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner"; rmdir "$app_work_dir/target.lock" || true; fi
-    if (( lock_owned )); then rm -f "$root/build.lock/owner"; rmdir "$root/build.lock" || true; fi
+    if (( target_lock_owned )); then rm -f "$app_work_dir/target.lock/owner" "$app_work_dir/target.lock/waiting"; rmdir "$app_work_dir/target.lock" || true; fi
+    if (( lock_owned )); then rm -f "$root/build.lock/owner" "$root/build.lock/waiting"; rmdir "$root/build.lock" || true; fi
     rm -rf "$bootstrap"
     exit "$result"
 }
@@ -1901,10 +1927,10 @@ for legacy in "$HOME/Developer/personal/okilum-sprint" "$HOME/okilum-sprint"; do
     printf 'Removed old Sprint clone %s; warm cache moved to %s\n' "$legacy" "$root"
 done
 mkdir -p "$root"
-acquire_lock "$root/build.lock" || exit 1
+acquire_sprint_lock "$root/build.lock" || exit $?
 lock_owned=1
 mkdir -p "$app_work_dir"
-acquire_lock "$app_work_dir/target.lock" || exit 1
+acquire_sprint_lock "$app_work_dir/target.lock" || exit $?
 target_lock_owned=1
 remember_sparkle_installer
 rec_rc=0; recover_interrupted_swap || rec_rc=$?
@@ -2133,44 +2159,75 @@ else
     check_target_writable "$app" || exit 1
     stage_next_bundle
 fi
+# Everything between the finished build and the swap. Returns SPRINT_DEFERRED
+# when Okilum cannot be replaced now. Called with ||, so set -e is off inside:
+# every step checks its own status.
+prepare_replacement() {
+    local other_rc closed remaining
+    # Recheck for any other running Okilum instance (including a relocated copy started during the build).
+    other_rc=0; check_no_other_running_instances || other_rc=$?
+    if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
+    ((other_rc == 0)) || return "$other_rc"
+    # Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
+    if [[ -d $app ]]; then
+        closed=0; close_for_replacement || closed=$?
+        if ((closed == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
+        ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; return 1; }
+    fi
+    # A prepared Sparkle update installs on quit. Let it finish before exchanging
+    # the bundle, even if it installs a beta with a higher build number.
+    if ! python3 "$reporter" --wait-for-sparkle "$app" "$sparkle_seen"; then
+        echo 'Sprint deferred: Sparkle installer is active or the installed signature is unavailable after 120s.'
+        return "$SPRINT_DEFERRED"
+    fi
+    if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
+        defer_for_user "$APP_IDLE" replacement || true
+        return "$SPRINT_DEFERRED"
+    fi
+    if ! remaining=$(bundle_processes okilum) || [[ -n $remaining ]]; then
+        echo 'Sprint deferred: Okilum started or process state changed during the installer wait.'
+        return "$SPRINT_DEFERRED"
+    fi
+    # Recheck ambiguity right after quit wait and before replacement.
+    other_rc=0; check_no_other_running_instances || other_rc=$?
+    if ((other_rc == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi
+    ((other_rc == 0)) || return "$other_rc"
+    # Snapshot the running Sync helper before publishing the atomic swap.
+    if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then
+        echo 'Sprint deferred: process list unavailable before Sync helper snapshot.'
+        return "$SPRINT_DEFERRED"
+    fi
+    if ! python3 "$reporter" --sparkle-quiet "$app"; then
+        echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'
+        return "$SPRINT_DEFERRED"
+    fi
+}
+# Other Sprints read the marker in both locks and defer instead of failing.
+mark_waiting() {
+    local lock
+    for lock in "$root/build.lock" "$app_work_dir/target.lock"; do
+        if (($1)); then printf 'build %s (%s)\n' "$build" "$sha" > "$lock/waiting"; else rm -f "$lock/waiting"; fi
+    done
+    waiting_for_close=$1
+}
 set_stage wait-for-install
-# Recheck for any other running Okilum instance (including a relocated copy started during the build).
-other_rc=0; check_no_other_running_instances || other_rc=$?
-if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
-((other_rc == 0)) || exit "$other_rc"
-# Target only the Sprint bundle ID. Quit must finish before replacing its bundle.
-if [[ -d $app ]]; then
-    closed=0; close_for_replacement || closed=$?
-    if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
-    ((closed == 0)) || { echo 'Okilum could not be closed; app was not replaced.' >&2; exit 1; }
+if ((WAIT_FOR_CLOSE)); then
+    mark_waiting 1
+    if ! running=$(bundle_processes okilum) || [[ -n $running ]]; then
+        printf 'Sprint waiting: build %s source %s is ready and installs once Okilum is closed.\n' "$build" "$sha"
+    fi
 fi
-# A prepared Sparkle update installs on quit. Let it finish before exchanging
-# the bundle, even if it installs a beta with a higher build number.
-if ! python3 "$reporter" --wait-for-sparkle "$app" "$sparkle_seen"; then
-    echo 'Sprint deferred: Sparkle installer is active or the installed signature is unavailable after 120s.'
-    exit "$SPRINT_DEFERRED"
-fi
-if ((CLOSED_BY_SPRINT)) && ! app_is_idle; then
-    defer_for_user "$APP_IDLE" replacement || true
-    exit "$SPRINT_DEFERRED"
-fi
-if ! remaining=$(bundle_processes okilum) || [[ -n $remaining ]]; then
-    echo 'Sprint deferred: Okilum started or process state changed during the installer wait.'
-    exit "$SPRINT_DEFERRED"
-fi
-# Recheck ambiguity right after quit wait and before replacement.
-other_rc=0; check_no_other_running_instances || other_rc=$?
-if ((other_rc == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi
-((other_rc == 0)) || exit "$other_rc"
-# Snapshot the running Sync helper before publishing the atomic swap.
-if ! old_sync_helper=$(bundle_processes "$SYNC_HELPER"); then
-    echo 'Sprint deferred: process list unavailable before Sync helper snapshot.'
-    exit "$SPRINT_DEFERRED"
-fi
-if ! python3 "$reporter" --sparkle-quiet "$app"; then
-    echo 'Sprint deferred: Sparkle installer appeared before the swap or process list is unavailable.'
-    exit "$SPRINT_DEFERRED"
-fi
+while :; do
+    ready=0; prepare_replacement || ready=$?
+    ((ready == SPRINT_DEFERRED && WAIT_FOR_CLOSE)) || break
+    # Do not close Okilum over and over when something else blocks the swap.
+    if ((CLOSED_BY_SPRINT)); then quit_not_before=$((SECONDS + QUIT_RETRY)); fi
+    # An open Okilum could stop a running Sparkle installer: open it afterwards.
+    if python3 "$reporter" --sparkle-quiet "$app"; then reopen_closed_app; fi
+    sleep 5
+done
+((ready == 0)) || exit "$ready"
+if ((WAIT_FOR_CLOSE)); then mark_waiting 0; fi
 swap_sprint_bundle
 printf 'Installed Sprint app: %s (source %s)\n' "$app" "$sha"
 if [[ $legacy_app != "$app" && -e $legacy_app/Contents/MacOS/$SYNC_HELPER ]]; then

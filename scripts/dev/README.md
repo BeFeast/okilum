@@ -88,6 +88,17 @@ What it does:
    If replacement or startup
    verification fails, Sprint restores the bundle installed immediately before
    the swap from the adjacent `.noindex` directory.
+   With `OKILUM_SPRINT_WAIT_FOR_CLOSE=1` the Sprint does not exit 75 at this
+   point. It releases the build queue as usual, prints `Sprint waiting: build N
+   source SHA is ready` if Okilum is open, and waits without a time limit until
+   Okilum is closed or the Mac has been idle for 10 minutes. It checks every
+   second, so a short restart is enough. A prepared Sparkle update installs
+   first. If something still blocks the swap after the Sprint closed Okilum,
+   Okilum opens again once no Sparkle installer runs, and the Sprint sends no
+   further Quit for 30 minutes. The Sprint holds both locks while it waits;
+   another Sprint exits 75 without a report. To replace the waiting build with
+   a newer one, send SIGTERM to the pid in `build.lock/owner`: the Sprint exits
+   143, files no report and leaves the installed app as it is.
    The old bundle's Sync helper
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
    SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`

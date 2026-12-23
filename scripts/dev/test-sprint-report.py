@@ -11,10 +11,12 @@ import re
 import shlex
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -880,6 +882,32 @@ class SprintQuitTests(unittest.TestCase):
         self.assertIn('RESULT=0', result.stdout, result.stderr)
         self.assertEqual(calls, [])
 
+    def test_waiting_for_close_never_gives_up_on_an_open_okilum_in_use(self):
+        # Far past IDLE_WAIT, through unknown probes too; the user's own quit ends the wait.
+        for foreground in ('okilum', 't3', 'unknown'):
+            with self.subTest(foreground=foreground):
+                result, calls, sleeps, _, events = self.run_call(
+                    self.APP, call='close_for_replacement', idle='0', foreground=foreground, exit_at=30,
+                    env_extra={'OKILUM_SPRINT_WAIT_FOR_CLOSE': '1', 'OKILUM_SPRINT_IDLE_WAIT': '5'})
+                self.assertIn('RESULT=0', result.stdout, result.stderr)
+                self.assertIn('Okilum quit by itself', result.stdout)
+                self.assertEqual((calls, events), ([], ''), 'no Quit, no signal, not opened again')
+                self.assertEqual(sleeps, ['1'] * 30, 'a short restart is noticed')
+
+    def test_waiting_for_close_still_quits_an_idle_okilum_and_opens_it_again(self):
+        result, calls, _, _, _ = self.run_call(
+            self.APP, call='close_for_replacement', quit='cancel-then-exit', idle='5 5 601', exit_after=2,
+            env_extra={'OKILUM_SPRINT_WAIT_FOR_CLOSE': '1'})
+        self.assertIn('RESULT=0', result.stdout, result.stderr)
+        self.assertEqual(calls, ['quit', self.REOPEN])
+
+    def test_waiting_for_close_does_not_quit_again_right_after_a_fruitless_quit(self):
+        result, calls, sleeps, _, _ = self.run_call(
+            self.APP, call='quit_not_before=$((SECONDS + 1800)); close_for_replacement', exit_at=30,
+            env_extra={'OKILUM_SPRINT_WAIT_FOR_CLOSE': '1'})
+        self.assertIn('RESULT=0', result.stdout, result.stderr)
+        self.assertEqual((calls, len(sleeps)), ([], 30))
+
     def test_no_launch_never_closes_an_open_okilum(self):
         # #3585: a windowless install may not open Okilum again, so it may not close it.
         for foreground in ('okilum', 't3'):
@@ -1041,7 +1069,8 @@ exit {result}
         deferred = trap.split('if (( result == SPRINT_DEFERRED )); then', 1)[1].split('elif (( result != 0 )); then', 1)[0]
         self.assertNotIn('reporter', deferred)
         self.assertNotIn('FAILED', deferred)
-        self.assertIn('if ((closed == SPRINT_DEFERRED)); then exit "$SPRINT_DEFERRED"; fi', script)
+        self.assertIn('if ((closed == SPRINT_DEFERRED)); then return "$SPRINT_DEFERRED"; fi', script)
+        self.assertIn('((ready == 0)) || exit "$ready"', script)
         self.assertLess(script.index('\nSPRINT_DEFERRED=75\n'), script.index('\ntrap sprint_exit EXIT\n'))
 
     def test_sprint_order_close_snapshot_replace_restart_and_gate(self):
@@ -1304,6 +1333,8 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 'wait.__globals__["time"] = SimpleNamespace(monotonic=lambda: now, sleep=sleep)\n'
                 'if not wait(app, seen == "1"):\n'
                 '    with (Path.home() / "events").open("a") as log: log.write("sparkle-timeout\\n")\n'
+                '    if (Path.home() / "installer-ends-later").exists():\n'
+                '        (Path.home() / "installer-stuck").unlink()\n'
                 '    sys.exit(75)\n'
             )
             commands = {
@@ -1417,6 +1448,7 @@ fi
 if [[ ${{2:-}} == --app-activity ]]; then
     test ! -e "$HOME/queue-held" && echo queue-free >> "$HOME/events"
     /usr/bin/env {shlex.quote(sys.executable)} "$HOME/check-locks.py"
+    if [[ -e $HOME/user-quits ]]; then rm -f "$HOME/app-open"; fi
     if [[ -e $HOME/allow-quit ]]; then echo 'background 600'; else echo 'foreground 0'; fi
     exit 0
 fi
@@ -1452,12 +1484,13 @@ exec {shlex.quote(sys.executable)} "$@"
                        OKILUM_SIGNING_IDENTITY='Developer ID Application: Sprint Fixture (TESTTEAM01)',
                        OKILUM_SPRINT_IDLE_WAIT='0', SPRINT_TEST_LEASE_RC=str(lease_rc or ''),
                        SPRINT_TEST_WORKER_RC=str(worker_rc or ''))
-            def run(wrapped=False, no_launch=False):
+            def run(wrapped=False, no_launch=False, wait=False, start=fixture_run, **options):
                 command = ['bash', str(script), 'fix/test']
                 if wrapped:
                     command = [str(tools / 'machine-lease'), 'build', '--machine', 'm4', '--', *command]
-                return fixture_run(home, command, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch))),
-                                   text=True, capture_output=True, timeout=150)
+                options = options or dict(capture_output=True, timeout=150)
+                return start(home, command, text=True, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch)),
+                                                                OKILUM_SPRINT_WAIT_FOR_CLOSE=str(int(wait))), **options)
             yield home, app, work / 'next-Okilum.app', run
 
     def test_fresh_build_executes_both_cache_trims_and_assembles_signed_bundle(self):
@@ -1622,6 +1655,64 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertLess(events.index('sparkle-timeout'), events.index('reopen'), events)
             self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
             self.assertEqual((next_app / 'Contents/marker').read_text(), 'built-101')
+
+    def test_waiting_sprint_installs_when_the_user_quits(self):
+        with self.sprint_flow() as (home, app, next_app, run):
+            (home / 'user-quits').touch()
+            result = run(wait=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(f'Sprint waiting: build 101 source {"a" * 40} is ready', output)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
+            self.assertEqual((next_app.parent / 'previous-Okilum.app/Contents/marker').read_text(), 'installed-100')
+            events = (home / 'events').read_text().splitlines()
+            self.assertNotIn('quit', events)
+            self.assertNotIn('reopen', events)
+            self.assertFalse((home / 'sprint/build.lock').exists())
+            self.assertFalse((next_app.parent / 'target.lock').exists())
+
+    def test_waiting_sprint_outlasts_a_slow_sparkle_installer_before_it_opens_okilum(self):
+        with self.sprint_flow() as (home, app, _, run):
+            for flag in ('allow-quit', 'installer-stuck', 'installer-ends-later'):
+                (home / flag).touch()
+            result = run(wait=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            events = (home / 'events').read_text().splitlines()
+            self.assertEqual((events.count('quit'), events.count('sparkle-timeout'), events.count('reopen')), (1, 1, 1), events)
+            self.assertLess(events.index('sparkle-timeout'), events.index('reopen'), events)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
+
+    def test_another_sprint_defers_to_a_waiting_one_which_stops_cleanly(self):
+        with self.sprint_flow() as (home, app, next_app, run):
+            log = home / 'waiting.log'
+            with log.open('w') as output:
+                waiting = run(wait=True, start=lambda root, command, **kwargs: subprocess.Popen(command, cwd=root, **kwargs),
+                              stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    deadline = time.monotonic() + 120
+                    while 'Sprint waiting: build 101' not in log.read_text():
+                        self.assertIsNone(waiting.poll(), log.read_text())
+                        self.assertLess(time.monotonic(), deadline, log.read_text())
+                        time.sleep(.1)
+                    other = run()
+                    self.assertEqual(other.returncode, 75, other.stdout + other.stderr)
+                    self.assertIn('build 101 (' + 'a' * 40 + ') waits for Okilum to close', other.stdout + other.stderr)
+                    self.assertNotIn('Sprint report:', other.stdout + other.stderr)
+                    os.kill(waiting.pid, signal.SIGTERM)
+                    self.assertEqual(waiting.wait(timeout=60), 143, log.read_text())
+                finally:
+                    if waiting.poll() is None:
+                        os.killpg(waiting.pid, signal.SIGKILL)
+                        waiting.wait()
+            text = log.read_text()
+            self.assertIn('Sprint wait stopped (exit 143): build 101 stays staged', text)
+            self.assertNotIn('Sprint FAILED', text)
+            self.assertNotIn('Sprint report:', text)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+            self.assertEqual((next_app / 'Contents/marker').read_text(), 'built-101')
+            self.assertFalse((home / 'sprint/build.lock').exists())
+            self.assertFalse((next_app.parent / 'target.lock').exists())
+            self.assertFalse((home / 'unexpected-sprint-tools').exists())
 
     def test_repairs_bad_installed_signature_only_after_idle_without_sparkle(self):
         with self.sprint_flow() as (home, app, next_app, run):
@@ -2892,7 +2983,7 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertFalse(binary_calls.exists(), 'collect(launch) must not run okilum binary under NO_LAUNCH=1')
 
 
-def run_in_parts(count=4):
+def run_in_parts(count=6):
     """Run every test once in separate processes: most of the time is spent waiting for shell scripts."""
     def names(suite):
         for test in suite:
