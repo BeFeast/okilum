@@ -386,23 +386,18 @@ fn live(
     [pending, active, key, recent]
 }
 
-/// `projection` is `None` while the vault's records are still being read: the
-/// page then has its generated sections and says that the list is on its way.
 pub fn document(
     vault: &Vault,
     home: &str,
     scope: &Scope<'_>,
     source: &str,
-    projection: Option<Result<&Projection, &str>>,
+    projection: Result<&Projection, &str>,
 ) -> Presentation {
-    let pending = projection.is_none();
-    let failed = matches!(projection, Some(Err(_)));
-    let projection = projection.and_then(Result::ok);
     let body = render::without_frontmatter(source);
     let block = parse(body);
     let missing = block.sections.iter().any(Option::is_none);
     let fallback = if missing {
-        projection.map(|projection| {
+        projection.ok().map(|projection| {
             let authored_knowledge = if scope.context.is_some() && block.finding.is_none() {
                 key_knowledge_links(body, home, scope.layout, &IndexedResolver::new(vault))
             } else {
@@ -424,7 +419,7 @@ pub fn document(
     if let Some(finding) = block.finding {
         writeln!(markdown, "\n> {finding}").unwrap();
     }
-    if missing && failed {
+    if missing && projection.is_err() {
         markdown
             .push_str("\n> Live home sections are unavailable. Check the vault field contract.\n");
     }
@@ -447,12 +442,10 @@ pub fn document(
         rest.replace_range(range, "");
     }
     rest.insert_str(insert_at, &markdown);
-    let notes = if pending {
-        scope.context.map(|_| "Preparing the list…\n".to_owned())
-    } else {
-        projection.and_then(|projection| all_notes(projection, vault, scope, home))
-    };
-    if let Some(notes) = notes {
+    if let Some(notes) = projection
+        .ok()
+        .and_then(|projection| all_notes(projection, vault, scope, home))
+    {
         write!(rest, "\n\n## All notes\n\n{notes}").unwrap();
     }
     let frontmatter = &source[..source.len() - body.len()];
@@ -651,7 +644,7 @@ related_to: '[[state/health/sleep/@index]]'
         assert!(!changed.contains("Outside context"));
 
         let malformed = HOME.replace("## Сегодня", "## Ждёт");
-        let presentation = document(&vault, home, &scope, &malformed, Some(Ok(&projection)));
+        let presentation = document(&vault, home, &scope, &malformed, Ok(&projection));
         assert!(presentation
             .markdown
             .contains("generated home block is malformed"));
@@ -689,16 +682,5 @@ related_to: '[[state/health/sleep/@index]]'
         let arena = Arena::new();
         let lists = parse_document(&arena, &listed, &render::comrak_options());
         assert_eq!(lists.children().count(), 7, "lists the reader can skip");
-
-        // Before the records are ready the page has the same English sections,
-        // so only the list below them changes later.
-        let early = document(&vault, home, &scope, HOME, None);
-        let ready = document(&vault, home, &scope, HOME, Some(Ok(&projection)));
-        let (early_body, early_notes) = early.markdown.split_once("## All notes").unwrap();
-        let (ready_body, _) = ready.markdown.split_once("## All notes").unwrap();
-        assert_eq!(early_body, ready_body);
-        assert!(early_body.contains("## Waiting") && !early_body.contains("## Ждёт"));
-        assert!(early_notes.contains("Preparing the list"));
-        assert!(!early.markdown.contains("unavailable"));
     }
 }

@@ -49,7 +49,7 @@ pub(super) fn render(
         Some(source) => source,
         None => reader.pane.note_canonical_source.clone()?,
     };
-    if is_area_home(reader) {
+    if reader.view_query_index.is_some() && is_area_home(reader) {
         return reader_view_query::render(reader, source, true, window, cx);
     }
     let preferences = reader_ui_state::typed_views(cx);
