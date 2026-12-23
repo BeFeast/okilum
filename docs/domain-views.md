@@ -1,8 +1,7 @@
 # Domain views
 
-The Reader's sidebar is the file tree. The Areas tab that listed layout
-domains and opened their domain views was removed in #3723; domain views are
-used through saved instances such as the one below.
+Domain views are used through saved instances such as the one below. The
+[areas in the sidebar](now-sidebar.md) open home notes, not domain views.
 
 A vault file at `@views/domain.md` overrides the built-in template.
 

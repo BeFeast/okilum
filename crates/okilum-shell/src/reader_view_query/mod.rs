@@ -74,11 +74,13 @@ pub(super) fn render(
                 })
         }),
     };
-    let Some(index) = &reader.view_query_index else {
+    // An area or topic page shows its written sections before the index is
+    // ready, so nothing but its list changes later.
+    if reader.view_query_index.is_none() && !home {
         return Some(loading(reader, cx));
-    };
+    }
     if cache.read(cx).request.as_ref() != Some(&request) {
-        let index = index.clone();
+        let index = reader.view_query_index.clone();
         let vault = reader.vault.clone();
         let searcher = reader.searcher.clone();
         let lease = reader.cache_lease.clone();
@@ -99,7 +101,14 @@ pub(super) fn render(
         let input = request.clone();
         let worker = cx.background_executor().spawn(async move {
             let _lease = lease;
-            evaluate(&input_path, &input, &index, &vault, searcher.as_deref()).map(|evaluated| {
+            evaluate(
+                &input_path,
+                &input,
+                index.as_ref(),
+                &vault,
+                searcher.as_deref(),
+            )
+            .map(|evaluated| {
                 let markdown = evaluated
                     .home
                     .as_ref()

@@ -370,3 +370,28 @@ pub fn with_return(tree: AnyElement, dispatch: Dispatch, cx: &App) -> AnyElement
         )))
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_open_topic_stays_listed_below_the_newest_ones() {
+        let topics: Vec<Topic> = (0..9)
+            .map(|index| Topic {
+                name: format!("topic-{index}"),
+                ..Topic::default()
+            })
+            .collect();
+        let names = |all, current| -> Vec<&str> {
+            shown(&topics, all, current)
+                .into_iter()
+                .map(|topic| topic.name.as_str())
+                .collect()
+        };
+        assert_eq!(names(false, None).len(), TOPICS_SHOWN);
+        assert_eq!(names(false, Some("topic-1")).len(), TOPICS_SHOWN);
+        assert_eq!(names(false, Some("topic-8")).last(), Some(&"topic-8"));
+        assert_eq!(names(true, None).len(), topics.len());
+    }
+}

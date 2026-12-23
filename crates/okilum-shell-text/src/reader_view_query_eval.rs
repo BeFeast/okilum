@@ -45,26 +45,50 @@ impl Content {
         source: &[HeadingEntry],
         position: ListOffset,
     ) -> Result<ListOffset, &'static str> {
-        if position.item_ix == 0 {
-            return Ok(position);
-        }
-        let Some(heading) = source.iter().find(|h| h.target.block == position.item_ix) else {
-            return Err("This source position has no heading in the query view.");
-        };
-        let label = self.heading_label(&heading.text);
-        let mut matches = self
-            .headings
-            .iter()
-            .filter(|entry| entry.text == label && entry.level == heading.level);
-        let first = matches.next();
-        match (first, matches.next()) {
-            (Some(target), None) => Ok(ListOffset {
-                item_ix: target.target.block,
-                ..position
-            }),
-            _ => Err("This heading has no unique match in the query view."),
-        }
+        landing(source, &self.headings, position, |text| {
+            self.heading_label(text)
+        })
     }
+}
+
+fn landing<'a>(
+    source: &'a [HeadingEntry],
+    generated: &[HeadingEntry],
+    position: ListOffset,
+    label: impl Fn(&'a str) -> &'a str,
+) -> Result<ListOffset, &'static str> {
+    if position.item_ix == 0 {
+        return Ok(position);
+    }
+    let block = |heading: &'a HeadingEntry| {
+        let text = label(&heading.text);
+        let mut matches = generated
+            .iter()
+            .filter(|entry| entry.text == text && entry.level == heading.level);
+        match (matches.next(), matches.next()) {
+            (Some(target), None) => Some(target.target.block),
+            _ => None,
+        }
+    };
+    if let Some(heading) = source.iter().find(|h| h.target.block == position.item_ix) {
+        return block(heading)
+            .map(|item_ix| ListOffset {
+                item_ix,
+                ..position
+            })
+            .ok_or("This heading has no unique match in the query view.");
+    }
+    // A saved reading place can be any block of the source, and the generated
+    // document has no such block: open its section instead of reporting it.
+    let section = source
+        .iter()
+        .filter(|heading| heading.target.block < position.item_ix)
+        .max_by_key(|heading| heading.target.block)
+        .and_then(block);
+    Ok(ListOffset {
+        item_ix: section.unwrap_or_default(),
+        offset_in_item: gpui::px(0.),
+    })
 }
 
 #[derive(Clone)]
@@ -108,7 +132,7 @@ pub struct Evaluated {
 pub fn evaluate(
     path: &str,
     request: &Request,
-    index: &Index,
+    index: Option<&Index>,
     vault: &Vault,
     searcher: Option<&Searcher>,
 ) -> Result<Evaluated, String> {
@@ -122,7 +146,7 @@ pub fn evaluate(
             path,
             &scope,
             &request.source,
-            index.home_projection(),
+            index.map(|index| index.home_projection()),
         );
         return Ok(Evaluated {
             markdown: String::new(),
@@ -138,6 +162,9 @@ pub fn evaluate(
             .collect::<Vec<_>>()
             .join(" ")
     })?;
+    let Some(index) = index else {
+        return Err("The view index is not ready.".into());
+    };
     let projection = match &index.projection {
         Ok(projection) => projection,
         Err(error) => {
@@ -161,4 +188,44 @@ pub fn evaluate(
         blocks,
         home: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::px;
+    use okilum_core::document_links::HeadingTarget;
+
+    #[test]
+    fn a_saved_place_between_headings_opens_its_section() {
+        let heading = |text: &str, block| HeadingEntry {
+            text: text.into(),
+            level: 2,
+            target: HeadingTarget {
+                block,
+                offset: 0,
+                setext: false,
+            },
+            supported_container: true,
+        };
+        let source = [heading("Ждёт", 2), heading("Plan", 5), heading("Gone", 9)];
+        let generated = [heading("Waiting", 1), heading("Plan", 7)];
+        let land = |item_ix| {
+            let position = ListOffset {
+                item_ix,
+                offset_in_item: px(12.),
+            };
+            landing(&source, &generated, position, |text| match text {
+                "Ждёт" => "Waiting",
+                text => text,
+            })
+            .map(|place| (place.item_ix, place.offset_in_item))
+        };
+        assert_eq!(land(5), Ok((7, px(12.))), "a heading keeps its offset");
+        assert_eq!(land(4), Ok((1, px(0.))));
+        assert_eq!(land(8), Ok((7, px(0.))));
+        assert_eq!(land(1), Ok((0, px(0.))), "above every heading");
+        assert_eq!(land(11), Ok((0, px(0.))), "in a section that is not shown");
+        assert!(land(9).is_err(), "a link to a missing heading is reported");
+    }
 }

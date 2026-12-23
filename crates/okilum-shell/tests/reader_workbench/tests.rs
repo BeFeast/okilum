@@ -642,3 +642,65 @@ fn a_waiting_row_opens_only_its_current_manager_binding(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui::test]
+fn a_lifecycle_vault_shows_areas_over_a_saved_tree_and_remembers_all_files(
+    cx: &mut TestAppContext,
+) {
+    let (reader, visual, temp) = WorkbenchReader::open(cx);
+    let vault = temp.path().join("vault");
+    std::fs::create_dir_all(vault.join(".okilum")).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault/.okilum/vault.json"),
+        vault.join(".okilum/vault.json"),
+    )
+    .unwrap();
+    let mut saved = reader_sidebar::State::default();
+    saved.initialize_now();
+    saved.select_left_mode(LeftMode::Tree);
+    reader.update(visual, |r| {
+        r.set_now_page(false);
+        r.set_sidebar(saved);
+        r.set_layout_vault([
+            "state/health/sleep/plan.md".into(),
+            "log/health/visits/first.md".into(),
+        ]);
+        r.set_current_rel("state/health/sleep/plan.md");
+        r.notify();
+    });
+    visual.run_until_parked();
+    let click = |visual: &mut VisualTestContext, id: &'static str| {
+        let bounds = visual.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+        visual.simulate_click(bounds.center(), Modifiers::default());
+        visual.run_until_parked();
+    };
+    // No tabs and no tree, and the open note's area is open with its topics.
+    assert!(visual.debug_bounds("sidebar-areas").is_some());
+    assert!(visual.debug_bounds("left-mode-tree").is_none());
+    assert!(visual.debug_bounds("sidebar-tree-body").is_none());
+    assert!(visual.debug_bounds("topic-sleep").is_some());
+    assert!(visual.debug_bounds("topic-visits").is_some());
+    // Closing it by hand holds while the same note stays open.
+    click(visual, "area-health");
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+
+    click(visual, "areas-all-files");
+    assert!(visual.debug_bounds("sidebar-tree-body").is_some());
+    assert!(visual.debug_bounds("sidebar-areas").is_none());
+    let path = reader_sidebar::State::path(&temp.path().join("state"), &vault);
+    let reopened = reader_sidebar::State::load(&path);
+    assert!(reopened.all_files, "the choice survives a restart");
+    click(visual, "tree-areas");
+    assert!(visual.debug_bounds("sidebar-areas").is_some());
+    assert!(!reader_sidebar::State::load(&path).all_files);
+}
+
+#[gpui::test]
+fn a_vault_without_a_layout_keeps_its_tree_and_tabs(cx: &mut TestAppContext) {
+    let (_reader, visual, _temp) = WorkbenchReader::open(cx);
+    assert!(visual.debug_bounds("sidebar-tree-body").is_some());
+    assert!(visual.debug_bounds("left-mode-tree").is_some());
+    assert!(visual.debug_bounds("sidebar-areas").is_none());
+    assert!(visual.debug_bounds("tree-areas").is_none());
+}

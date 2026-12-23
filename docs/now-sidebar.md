@@ -6,10 +6,25 @@ destinations. With Agents enabled, a configured `start.dashboard` takes
 precedence over the default Now page. Single-file windows keep their existing
 document-only experience.
 
-Every vault's sidebar is the file tree, with **Tree | Now** controls in its
-header; the tree stays visible alongside the feed. Switching preserves the
-tree's expanded folders, cursor and scroll. The Areas tab (with its Now and
-Inbox rows) was removed in #3723: a saved `areas` tab reopens as the tree.
+The sidebar is the file tree, with **Tree | Now** controls in its header; the
+tree stays visible alongside the feed. Switching preserves the tree's expanded
+folders, cursor and scroll.
+
+A vault with a lifecycle layout opens on its **areas** instead, without tabs
+above them, whatever tab was saved:
+
+- An area opens in place, one at a time, and opens by itself for the note that
+  is open. Its topics join `state/<area>/<topic>` and `log/<area>/<topic>`, the
+  most recently edited first. The count is the number of entries in the Waiting
+  section of the area's home note; clicking it opens that note.
+- A topic opens its page. It ends with **All notes**: the topic's state and log
+  notes and the knowledge related to it.
+- **All files** at the bottom switches to the tree and is remembered. **Areas**
+  under the tree switches back. Files and revealing a folder show the tree only
+  until the window closes. **Now** is a row there when Now is enabled.
+- The areas are saved with the sidebar state for the first frame of the next
+  start. The first launch lists topics from the file inventory; dates and
+  counts follow with the index.
 
 A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
 `sidebar_tab` fall back to the per-vault preference and then the default.

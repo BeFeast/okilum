@@ -80,6 +80,9 @@ steps:
     text_absent: Cedar sample
   - id: close-search
     keys: [Escape, Escape]
+  - id: all-files
+    click_word: {word: files, region: [0, 40, 278, 700]}
+    wait: 1
   - id: nested-folders
     region: [0, 92, 265, 330]
     text_order: [Amber Vault, Birch Vault, Cedar Unit]

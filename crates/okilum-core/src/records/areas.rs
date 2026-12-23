@@ -159,3 +159,75 @@ impl Areas {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault_descriptor::LayoutState;
+
+    fn layout() -> Layout {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault");
+        let LayoutState::Managed(layout) = LayoutState::load(&root) else {
+            panic!("the fixture declares a layout");
+        };
+        *layout
+    }
+
+    #[test]
+    fn topics_join_state_and_log_with_the_newest_edit_first() {
+        let home = "# Health\n\n<!-- okilum:home:start -->\n## Ждёт\n\n- one\n- two\n\n\
+            ## Сегодня\n\n- not waiting\n\n## Ключевые знания\n\n-\n\n\
+            ## Изменилось за 7 дней\n\n-\n<!-- okilum:home:end -->\n";
+        let areas = Areas::from_notes(
+            &layout(),
+            [
+                ("inbox/Capture.md", 9),
+                ("state/health/@index.md", 9),
+                ("state/health/sleep/@index.md", 90),
+                ("state/health/sleep/plan.md", 10),
+                ("log/health/sleep/decisions/late.md", 30),
+                ("state/health/fitness/run.md", 20),
+                ("log/health/visits/first.md", 40),
+                ("state/health/.agents/tool.md", 50),
+                ("log/unknown/topic/note.md", 60),
+                ("knowledge/quiet-room.md", 70),
+            ]
+            .into_iter(),
+            |path| (path == "state/health/@index.md").then(|| home.to_owned()),
+        );
+        assert_eq!(areas.inbox, 1);
+        let health = areas.areas.iter().find(|area| area.id == "health").unwrap();
+        assert_eq!(health.waiting, 2);
+        assert_eq!(health.home.as_deref(), Some("state/health/@index.md"));
+        let topics: Vec<_> = health
+            .topics
+            .iter()
+            .map(|topic| (topic.name.as_str(), topic.modified, topic.target().unwrap()))
+            .collect();
+        assert_eq!(
+            topics,
+            [
+                ("visits", 40, "log/health/visits/first.md"),
+                // The nightly rewrite of the home note is not an edit.
+                ("sleep", 30, "state/health/sleep/@index.md"),
+                ("fitness", 20, "state/health/fitness/run.md"),
+            ]
+        );
+        assert!(areas.areas.iter().any(|area| area.topics.is_empty()));
+    }
+
+    #[test]
+    fn a_note_is_located_by_its_state_or_log_folder() {
+        let layout = layout();
+        for (path, expected) in [
+            ("state/health/sleep/a/b.md", Some(("health", Some("sleep")))),
+            ("log/health/sleep/a.md", Some(("health", Some("sleep")))),
+            ("state/health/@index.md", Some(("health", None))),
+            ("log/unknown/sleep/a.md", None),
+            ("knowledge/quiet-room.md", None),
+        ] {
+            assert_eq!(locate(&layout, path), expected, "{path}");
+        }
+    }
+}

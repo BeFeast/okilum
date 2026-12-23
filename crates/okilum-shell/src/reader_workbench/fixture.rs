@@ -167,6 +167,11 @@ impl WorkbenchMut<'_, '_> {
         self.reader.vault = Arc::new(Vault::from_note_paths(notes));
     }
 
+    /// A vault whose descriptor was read and whose inventory has these notes.
+    pub fn set_layout_vault(&mut self, notes: impl IntoIterator<Item = String>) {
+        self.reader.vault = Arc::new(Vault::before_inventory(&self.reader.vault_root, notes));
+    }
+
     pub fn current_rel(&self) -> String {
         self.reader.pane.current_rel.clone()
     }
