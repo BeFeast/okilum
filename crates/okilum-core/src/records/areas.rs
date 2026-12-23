@@ -93,7 +93,8 @@ impl Areas {
                 .map(|domain| (&domain.id, &domain.name, &domain.path)))
     }
 
-    fn declared(layout: &Layout) -> Self {
+    /// The areas `layout` names, before any topic is known.
+    pub fn declared(layout: &Layout) -> Self {
         Self {
             areas: layout
                 .domains

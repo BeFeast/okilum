@@ -763,7 +763,7 @@ struct Reader {
     tree_scroll: UniformListScrollHandle,
     areas_scroll: ScrollHandle,
     /// Areas from the file inventory until the first index is published.
-    areas_first: Option<(Arc<Vault>, okilum_core::records::areas::Areas)>,
+    areas_first: Option<reader_areas::First>,
     /// Recent / Pinned stores and the tree's collapse for this root (#369,
     /// #1508), app state.
     sidebar: reader_sidebar::State,

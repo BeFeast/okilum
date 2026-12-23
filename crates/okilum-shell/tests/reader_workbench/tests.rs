@@ -696,6 +696,135 @@ fn a_lifecycle_vault_shows_areas_over_a_saved_tree_and_remembers_all_files(
     assert!(!reader_sidebar::State::load(&path).all_files());
 }
 
+/// A reader on the layout of the lifecycle fixture, with no saved areas.
+fn first_launch(r: &mut WorkbenchMut<'_, '_>, notes: &[&str]) {
+    let root = r.vault_root();
+    std::fs::create_dir_all(root.join(".okilum")).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault/.okilum/vault.json"),
+        root.join(".okilum/vault.json"),
+    )
+    .unwrap();
+    r.set_now_page(false);
+    r.set_layout_vault(notes.iter().map(|note| note.to_string()));
+    r.set_current_rel("state/health/@index.md");
+    r.notify();
+}
+
+/// #4191: the frame before the worker ran has the declared areas and no
+/// topics, so the render itself did not walk the inventory.
+#[gpui::test]
+fn first_launch_paints_areas_before_a_worker_lists_their_topics(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = WorkbenchReader::open(cx);
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/sleep/plan.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-sleep").is_some());
+
+    // A refresh of the same vault keeps its topics until the new ones are read.
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/exercise/plan.md"]);
+    });
+    assert!(visual.debug_bounds("topic-sleep").is_some());
+    assert!(visual.debug_bounds("topic-exercise").is_none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    assert!(visual.debug_bounds("topic-exercise").is_some());
+}
+
+#[gpui::test]
+fn first_launch_topics_of_a_replaced_vault_are_dropped(cx: &mut TestAppContext) {
+    let (reader, visual, temp) = WorkbenchReader::open(cx);
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/sleep/plan.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    // The first load is still pending when another vault is published.
+    reader.update(visual, |r| {
+        r.set_vault_root(temp.path().join("other"));
+        first_launch(r, &["state/health/exercise/plan.md"]);
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-exercise").is_some());
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+
+    // Loaded topics of one vault never stand in for another's either.
+    reader.update(visual, |r| {
+        r.set_vault_root(temp.path().join("third"));
+        first_launch(r, &["state/health/visits/first.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    assert!(visual.debug_bounds("topic-exercise").is_none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-visits").is_some());
+}
+
+/// Hidden areas do not render, so nothing replaces the pending load when the
+/// same vault is refreshed; its late topics must not be listed afterwards.
+#[gpui::test]
+fn first_launch_topics_read_while_areas_are_hidden_are_dropped_after_a_refresh(
+    cx: &mut TestAppContext,
+) {
+    let (reader, visual, _temp) = WorkbenchReader::open(cx);
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/sleep/plan.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    // The first load is still pending when the refresh arrives.
+    reader.update(visual, |r| {
+        r.sidebar_mut().choose_all_files(true);
+        first_launch(r, &["state/health/exercise/plan.md"]);
+    });
+    assert!(visual.debug_bounds("sidebar-areas").is_none());
+    visual.run_until_parked();
+
+    reader.update(visual, |r| {
+        assert!(r.has_first_areas(), "the replaced load was not cancelled");
+        r.sidebar_mut().choose_all_files(false);
+        r.notify();
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    assert!(visual.debug_bounds("topic-exercise").is_none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    assert!(visual.debug_bounds("topic-exercise").is_some());
+}
+
+#[gpui::test]
+fn first_launch_topics_do_not_replace_published_areas(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = WorkbenchReader::open(cx);
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/sleep/plan.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    reader.update(visual, |r| {
+        let layout = okilum_core::vault_descriptor::LayoutState::load(&r.vault_root());
+        let okilum_core::vault_descriptor::LayoutState::Managed(layout) = layout else {
+            panic!("the fixture declares a layout");
+        };
+        let mut areas = okilum_core::records::areas::Areas::declared(&layout);
+        let health = areas.areas.iter_mut().find(|area| area.id == "health");
+        health
+            .unwrap()
+            .topics
+            .push(okilum_core::records::areas::Topic {
+                name: "exercise".into(),
+                ..Default::default()
+            });
+        assert!(r.has_first_areas(), "the load is pending");
+        r.publish_areas(areas);
+        assert!(!r.has_first_areas(), "publishing cancels the load");
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-exercise").is_some());
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+}
+
 #[gpui::test]
 fn a_vault_without_a_layout_keeps_its_tree_and_tabs(cx: &mut TestAppContext) {
     let (_reader, visual, _temp) = WorkbenchReader::open(cx);

@@ -2,7 +2,17 @@
 //! with the file tree one row away.
 use super::*;
 use okilum_core::records::areas::{locate, Areas};
+use okilum_core::vault_descriptor::Layout;
 use okilum_shell_kit::reader_areas_ui::{self as ui, Op};
+
+/// Areas of one published vault until its first index: the declared ones at
+/// once, their topics when the worker has read the inventory. Replacing or
+/// clearing this cancels the load.
+pub(super) struct First {
+    vault: Arc<Vault>,
+    areas: Areas,
+    _load: Task<()>,
+}
 
 impl Reader {
     fn has_areas(&self) -> bool {
@@ -43,6 +53,46 @@ impl Reader {
             self.save_sidebar(cx);
             cx.notify();
         }
+    }
+
+    /// Reads the topics off the UI thread (#4191), once per published vault.
+    fn load_first_areas(&mut self, layout: &Layout, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let current = self.areas_first.as_ref();
+        if current.is_some_and(|first| Arc::ptr_eq(&first.vault, &vault)) {
+            return;
+        }
+        // A refresh of the same vault keeps the listed topics meanwhile.
+        let areas = self
+            .areas_first
+            .take()
+            .filter(|first| first.vault.root == vault.root && first.areas.matches(layout))
+            .map_or_else(|| Areas::declared(layout), |first| first.areas);
+        let source = vault.clone();
+        let read = cx.background_executor().spawn(async move {
+            let layout = source.folders().layout()?;
+            Some(Areas::from_inventory(layout, &source))
+        });
+        let accepted = vault.clone();
+        let load = cx.spawn(async move |this, cx| {
+            let Some(areas) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                // Hidden areas keep this load after a newer vault is published.
+                if let Some(first) = &mut this.areas_first {
+                    if Arc::ptr_eq(&this.vault, &accepted) {
+                        first.areas = areas;
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.areas_first = Some(First {
+            vault,
+            areas,
+            _load: load,
+        });
     }
 
     fn areas_dispatch(&self, cx: &mut Context<Self>) -> ui::Dispatch {
@@ -114,19 +164,13 @@ impl Reader {
             .clone()
             .filter(|areas| layout.is_none_or(|layout| areas.matches(layout)));
         if let Some(layout) = layout {
-            if saved.is_none()
-                && !self
-                    .areas_first
-                    .as_ref()
-                    .is_some_and(|(vault, _)| Arc::ptr_eq(vault, &self.vault))
-            {
-                let areas = Areas::from_inventory(layout, &self.vault);
-                self.areas_first = Some((self.vault.clone(), areas));
+            if saved.is_none() {
+                self.load_first_areas(layout, cx);
             }
         }
         let Some(areas) = saved
             .as_deref()
-            .or(self.areas_first.as_ref().map(|(_, areas)| areas))
+            .or(self.areas_first.as_ref().map(|first| &first.areas))
         else {
             return div().into_any_element();
         };
