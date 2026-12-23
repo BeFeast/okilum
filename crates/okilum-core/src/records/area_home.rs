@@ -4,12 +4,18 @@ use super::{FieldSchema, Fields, NoteRecord, Projection, Value};
 use crate::{
     document_links::{self, IndexedResolver},
     render,
-    vault::warm::Snapshot,
+    vault::{warm::Snapshot, EntryKind},
     vault_descriptor::{suffix, Domain, Layout},
     Resolution, Vault,
 };
 use comrak::{nodes::NodeValue, parse_document, Arena};
-use std::{cmp::Reverse, collections::BTreeMap, fmt::Write, ops::Range, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    ops::Range,
+    sync::Arc,
+};
 use time::{Date, Duration};
 
 const START: &str = "<!-- okilum:home:start -->";
@@ -224,6 +230,35 @@ fn all_notes(
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// How many of the topic's notes `@Schema/fields.yaml` keeps out of
+/// [`all_notes`]. They have no records, so knowledge is matched by its
+/// `related_to` links in the vault's link graph.
+fn hidden_notes(schema: &FieldSchema, vault: &Vault, scope: &Scope<'_>, home: &str) -> usize {
+    let Some(context) = scope.context else {
+        return 0;
+    };
+    let backlinks = vault.backlinks(home);
+    let related: BTreeSet<_> = backlinks
+        .iter()
+        .filter(|link| !link.ambiguous && link.property.as_deref() == Some("related_to"))
+        .map(|link| link.path.as_str())
+        .collect();
+    vault
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Markdown && entry.path != home)
+        .map(|entry| entry.path.as_str())
+        .filter(|path| {
+            if suffix(path, &scope.layout.roots.knowledge).is_some() {
+                return related.contains(path);
+            }
+            super::areas::locate(scope.layout, path)
+                == Some((scope.domain.id.as_str(), Some(context)))
+        })
+        .filter(|path| schema.scope_excludes(path))
+        .count()
 }
 
 fn related_to(note: &NoteRecord, vault: &Vault, home: &str) -> bool {
@@ -442,11 +477,17 @@ pub fn document(
         rest.replace_range(range, "");
     }
     rest.insert_str(insert_at, &markdown);
-    if let Some(notes) = projection
-        .ok()
-        .and_then(|projection| all_notes(projection, vault, scope, home))
-    {
-        write!(rest, "\n\n## All notes\n\n{notes}").unwrap();
+    if let Ok(projection) = projection {
+        let notes = all_notes(projection, vault, scope, home);
+        let hidden = hidden_notes(projection.schema(), vault, scope, home);
+        if notes.is_some() || hidden > 0 {
+            rest.push_str("\n\n## All notes\n\n");
+        }
+        if hidden > 0 {
+            let noun = if hidden == 1 { "note" } else { "notes" };
+            write!(rest, "> {hidden} {noun} hidden by @Schema/fields.yaml\n\n").unwrap();
+        }
+        rest.push_str(&notes.unwrap_or_default());
     }
     let frontmatter = &source[..source.len() - body.len()];
     let document =
@@ -682,5 +723,110 @@ related_to: '[[state/health/sleep/@index]]'
         let arena = Arena::new();
         let lists = parse_document(&arena, &listed, &render::comrak_options());
         assert_eq!(lists.children().count(), 7, "lists the reader can skip");
+    }
+
+    /// The sleep topic's All notes section under a contract with these
+    /// `scope.exclude` globs.
+    fn all_notes_section(exclude: &str) -> String {
+        use crate::records::Source;
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/lifecycle-vault");
+        let home = "state/health/sleep/@index.md";
+        let related = "---\nrelated_to: '[[state/health/sleep/@index]]'\n---\n";
+        let notes = [
+            (home, "# Sleep\n".to_owned()),
+            ("state/health/sleep/plan.md", "# Plan\n".to_owned()),
+            ("state/health/sleep/old/a.md", "# Old state\n".to_owned()),
+            ("log/health/sleep/old/b.md", "# Old log\n".to_owned()),
+            (
+                "state/health/fitness/old/c.md",
+                "# Other topic\n".to_owned(),
+            ),
+            ("knowledge/old/d.md", format!("{related}# Old knowledge\n")),
+            (
+                "knowledge/old/e.md",
+                "# Only mentions\n\n[[state/health/sleep/@index]]\n".to_owned(),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join(".okilum")).unwrap();
+        std::fs::copy(
+            fixture.join(".okilum/vault.json"),
+            root.join(".okilum/vault.json"),
+        )
+        .unwrap();
+        for (path, source) in &notes {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        std::fs::create_dir(root.join("@Schema")).unwrap();
+        for name in ["fields.yaml", "frontmatter-schema.yaml", "tags.yaml"] {
+            let text = std::fs::read_to_string(fixture.join("@Schema").join(name)).unwrap();
+            let text = text.replace("exclude: []", &format!("exclude: {exclude}"));
+            std::fs::write(root.join("@Schema").join(name), text).unwrap();
+        }
+        let vault = Vault::scan(root).unwrap();
+        let projection = Projection::build(
+            Arc::new(FieldSchema::load(root).unwrap()),
+            notes.iter().map(|(path, source)| Source {
+                path,
+                bytes: source.as_bytes(),
+                mtime: None,
+            }),
+        );
+        let scope = Scope::for_path(vault.folders().layout().unwrap(), home).unwrap();
+        let page = document(&vault, home, &scope, &notes[0].1, Ok(&projection));
+        let (_, section) = page.markdown.split_once("## All notes").unwrap();
+        section.to_owned()
+    }
+
+    #[test]
+    fn all_notes_says_nothing_when_the_contract_hides_none_of_the_topic() {
+        for exclude in ["[]", "['state/health/fitness/**', 'knowledge/old/e.md']"] {
+            let section = all_notes_section(exclude);
+            assert!(!section.contains("hidden by"), "{section}");
+            for path in ["plan.md", "old/a.md", "old/b.md", "old/d.md"] {
+                assert!(section.contains(path), "{path}: {section}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_notes_counts_the_notes_the_contract_hides() {
+        for (exclude, caption, listed, hidden) in [
+            (
+                "['state/health/sleep/old/**']",
+                "> 1 note hidden by @Schema/fields.yaml\n",
+                &["plan.md", "old/b.md", "old/d.md"][..],
+                &["old/a.md"][..],
+            ),
+            // Another topic's note and knowledge that only mentions the topic
+            // are excluded too, but were never part of this list.
+            (
+                "['**/old/**']",
+                "> 3 notes hidden by @Schema/fields.yaml\n",
+                &["plan.md"],
+                &["old/a.md", "old/b.md", "old/c.md", "old/d.md", "old/e.md"],
+            ),
+            // The caption stands alone when nothing is left to list.
+            (
+                "['**/old/**', '**/plan.md']",
+                "> 4 notes hidden by @Schema/fields.yaml\n",
+                &[],
+                &["plan.md", "old/a.md"],
+            ),
+        ] {
+            let section = all_notes_section(exclude);
+            assert!(section.contains(caption), "{section}");
+            for path in listed {
+                assert!(section.contains(path), "{path}: {section}");
+            }
+            for path in hidden {
+                assert!(!section.contains(path), "{path}: {section}");
+            }
+        }
     }
 }

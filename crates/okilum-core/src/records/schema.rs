@@ -194,6 +194,8 @@ pub struct FieldSchema {
     pub jsonl_fields: BTreeMap<String, BTreeMap<String, Field>>,
     include: GlobSet,
     exclude: GlobSet,
+    /// Only the contract's own `scope.exclude`, without the implied exclusions.
+    scope_exclude: GlobSet,
     pub(super) layout: Layout,
 }
 
@@ -266,6 +268,7 @@ impl FieldSchema {
         let ignore = strings(&refs.resolve("frontmatter-schema.yaml#ignore_globs")?)?;
         let views_root = descriptor.map_or("@views", |layout| &layout.roots.views);
         let generated = format!("{}/out/**", globset::escape(views_root));
+        let scope_exclude = globset(schema.scope.exclude.iter().cloned())?;
         let exclude = globset(
             schema
                 .scope
@@ -303,6 +306,7 @@ impl FieldSchema {
                 .collect::<Result<_>>()?,
             include,
             exclude,
+            scope_exclude,
             layout,
         })
     }
@@ -329,6 +333,11 @@ impl FieldSchema {
 
     pub(crate) fn excludes(&self, path: &str) -> bool {
         self.exclude.is_match(path)
+    }
+
+    /// Whether `scope.exclude` in `@Schema/fields.yaml` itself names the note.
+    pub(crate) fn scope_excludes(&self, path: &str) -> bool {
+        self.scope_exclude.is_match(path)
     }
 
     pub fn note_field(&self, name: &str) -> Option<&Field> {
