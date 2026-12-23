@@ -3183,7 +3183,7 @@ def run_in_pool(args):
            '--label', f'verify-{args.scenario}', '--require-host',
            os.environ.get('OKILUM_VERIFY_HOST', 'okilum-dev'),
            '--env', f'OKILUM_SOURCE_COMMIT={revision}',
-           '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '6'),
+           '--mem', os.environ.get('OKILUM_VERIFY_MEM_GB', '4'),
            *incremental_env(),
            '--source-dir', str(ROOT), '--receipt', str(args.output / 'slot.json'),
            '--', 'python3', 'scripts/verify.py', args.scenario,
