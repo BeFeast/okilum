@@ -45,3 +45,36 @@ pub fn summary(base: Option<&str>, subjects: &str) -> String {
     }
     parts.join(" + ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "5fb49b5e2221919641eaf5144fb7c084cf8bf5ee";
+
+    #[test]
+    fn a_shared_build_names_its_base_and_repairs_in_merge_order() {
+        let subjects = "Combine okilum#4179\nCombine card:32\nCombine okilum#3107\n";
+        assert_eq!(
+            summary(Some(BASE), subjects),
+            "main 5fb49b5e + #3107 + card 32 + #4179"
+        );
+        let log = format!("a Combine card:32\nb Combine okilum#3107\n{BASE} Merge pull request\n");
+        assert_eq!(combined_base(&log), Some(BASE));
+    }
+
+    #[test]
+    fn other_commits_are_counted_and_have_no_combined_base() {
+        assert_eq!(summary(Some(BASE), "fix\n"), "main 5fb49b5e + 1 commit");
+        assert_eq!(
+            summary(Some(BASE), "Combine the panes\nCombine okilum#7\nfix\n"),
+            "main 5fb49b5e + #7 + 2 other commits"
+        );
+        assert_eq!(
+            combined_base(&format!("a Combine the panes\n{BASE} x\n")),
+            None
+        );
+        assert_eq!(combined_base(""), None);
+        assert_eq!(summary(None, ""), "unknown base");
+    }
+}
