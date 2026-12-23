@@ -53,7 +53,8 @@ class Rig:
     """Headless sway + a virtual keyboard + fcitx5 with the input methods."""
 
     def __init__(self, root, width, input_methods=(), path_prefix=None, output_scale=None,
-                 floating=False, persistent_pointer=False, audio_sink=False):
+                 floating=False, persistent_pointer=False, audio_sink=False,
+                 bare_floating=False):
         """output_scale: a (fractional) output scale such as 1.3; floating: every
         window floats with client-side decorations (sway's `border csd`, as on
         GNOME, which has no server decorations), so sway follows the client's
@@ -121,6 +122,9 @@ class Rig:
         conf = f'output HEADLESS-1 resolution {width}x768\ndefault_border none\n'
         if output_scale is not None:
             conf += f'output HEADLESS-1 scale {float(output_scale)}\n'
+        if bare_floating:
+            # Server-decorated floating windows without any compositor border.
+            conf += 'default_floating_border none\n'
         if floating:
             size = f', resize set {int(floating[0])} {int(floating[1])}' if isinstance(floating, (list, tuple)) else ''
             conf += f'for_window [app_id=".*"] floating enable, border csd{size}\n'
