@@ -27,8 +27,8 @@ short=$(printf '%s' "$sha" | cut -c1-12)
 # critical ticket (every PR run) skips the --host preference delay, so a
 # preference placed shards by capability alone: base reached slava, which
 # lists docker but cannot open the socket, and both Rust shards met on
-# okilum-dev. The pins keep each host within its memory budget (baldr 4+3 of
-# 13, okilum-dev 7+4 of 12, slava 7 of 8, okilum-build-nas 7 of 14).
+# okilum-dev. The pins keep the two Rust shards apart and base and admission
+# on baldr. The desktop shard needs nothing of one host, so the queue picks it.
 # Managed admission's Syncthing fixtures are fsync- and timing-bound under an
 # unchanged 600 s deadline: on okilum-build-nas (ZFS) next to the desktop
 # compile, remaining-1 overran it (run 44902434687), so sync runs on ext4
@@ -47,7 +47,7 @@ case $mode in
             "rust-a 7 userbus,dbus slava 30 1"
             "rust-b 7 userbus,dbus okilum-dev 25 1"
             "sync 4 - okilum-dev 25 -"
-            "desktop 7 dbus okilum-build-nas 25 -"
+            "desktop 7 dbus - 25 -"
         )
         ;;
     *) echo "unknown pool mode: $mode" >&2; exit 64 ;;
