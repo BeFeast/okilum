@@ -328,7 +328,8 @@ exits, so cancel, a new cycle, Quit and a crash all end the run without waiting.
 
 Hosted regressions: `warm-run` requires exactly one such run of version 2 before
 Restart, then installs it; its negative control removes the call. Every other
-scenario requires that no update ran. `scripts/ci/sparkle-warm-run.py` holds the
+scenario requires that no update ran: their ad-hoc signatures do not satisfy the
+requirement. `scripts/ci/sparkle-warm-run.py` holds the
 process at fixed points and checks each outcome by process id: a trusted run, a
 foreign signature, two matching builds, cancel during the spawn and during the
 check, a stalled update, and Okilum exiting around a stalled or suspended one.

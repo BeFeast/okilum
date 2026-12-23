@@ -356,7 +356,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 # install (#3797). A shared identifier stands in for the team a
                 # published update shares with it.
                 requirement = (['--requirements', f'=designated => identifier "{identifier}"']
-                               if scenario in ('warm-run', 'cancel-ready') else [])
+                               if scenario == 'warm-run' else [])
                 run('codesign', '--force', '--sign', '-', *requirement, destination, stdout=subprocess.DEVNULL)
 
             (case / 'editor').write_text('saved before verification')
@@ -773,8 +773,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     remove_case(case)
                     assert 'window probe positive control detected standard Sparkle check' in trace.read_text(), trace.read_text()
                     assert 'unexpected updater window' not in trace.read_text(), trace.read_text()
-                    # A foreign signature or a cancelled update never runs (#3797);
-                    # scripts/ci/sparkle-warm-run.py proves why, process by process.
+                    # An update with a foreign signature never runs (#3797). Cancel is
+                    # in scripts/ci/sparkle-warm-run.py: here the run may win the race.
                     assert scenario == 'warm-run' or not ran_before_install, ran_before_install
 
         summary = {'expectations': rotation_expectations, 'scenarios': rotation_results,
