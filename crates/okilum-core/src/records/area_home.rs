@@ -1,6 +1,6 @@
 //! Read-only presentation of lifecycle area and context homes.
 
-use super::{FieldSchema, Fields, NoteRecord, Projection, Value};
+use super::{FieldSchema, Fields, NoteRecord, Projection, Source, Value};
 use crate::{
     document_links::{self, IndexedResolver},
     render,
@@ -232,17 +232,18 @@ fn all_notes(
     (!out.is_empty()).then_some(out)
 }
 
-/// How many of the topic's notes `@Schema/fields.yaml` keeps out of
-/// [`all_notes`]. They have no records, so knowledge is matched by its
-/// `related_to` links in the vault's link graph.
+/// How many notes [`all_notes`] would also list without `scope.exclude` in
+/// `@Schema/fields.yaml`. They have no records, and the link graph reads
+/// `related_to` more loosely than a record does (it finds links inside prose),
+/// so it only narrows down which excluded knowledge to project and check.
 fn hidden_notes(schema: &FieldSchema, vault: &Vault, scope: &Scope<'_>, home: &str) -> usize {
     let Some(context) = scope.context else {
         return 0;
     };
     let backlinks = vault.backlinks(home);
-    let related: BTreeSet<_> = backlinks
+    let linked: BTreeSet<_> = backlinks
         .iter()
-        .filter(|link| !link.ambiguous && link.property.as_deref() == Some("related_to"))
+        .filter(|link| link.property.is_some())
         .map(|link| link.path.as_str())
         .collect();
     vault
@@ -250,14 +251,22 @@ fn hidden_notes(schema: &FieldSchema, vault: &Vault, scope: &Scope<'_>, home: &s
         .iter()
         .filter(|entry| entry.kind == EntryKind::Markdown && entry.path != home)
         .map(|entry| entry.path.as_str())
+        .filter(|path| schema.hidden_by_scope_exclude(path))
         .filter(|path| {
             if suffix(path, &scope.layout.roots.knowledge).is_some() {
-                return related.contains(path);
+                return linked.contains(path)
+                    && vault.read_note(path).is_ok_and(|text| {
+                        let source = Source {
+                            path,
+                            bytes: text.as_bytes(),
+                            mtime: None,
+                        };
+                        related_to(&super::note::project(schema, source), vault, home)
+                    });
             }
             super::areas::locate(scope.layout, path)
                 == Some((scope.domain.id.as_str(), Some(context)))
         })
-        .filter(|path| schema.scope_excludes(path))
         .count()
 }
 
@@ -728,8 +737,10 @@ related_to: '[[state/health/sleep/@index]]'
     /// The sleep topic's All notes section under a contract with these
     /// `scope.exclude` globs.
     fn all_notes_section(exclude: &str) -> String {
-        use crate::records::Source;
+        all_notes_section_in("**/*.md", exclude, "[]")
+    }
 
+    fn all_notes_section_in(include: &str, exclude: &str, ignore: &str) -> String {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/lifecycle-vault");
         let home = "state/health/sleep/@index.md";
@@ -748,6 +759,10 @@ related_to: '[[state/health/sleep/@index]]'
                 "knowledge/old/e.md",
                 "# Only mentions\n\n[[state/health/sleep/@index]]\n".to_owned(),
             ),
+            (
+                "knowledge/prose/f.md",
+                "---\nrelated_to: 'See [[state/health/sleep/@index]]'\n---\n# Prose\n".to_owned(),
+            ),
         ];
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -765,7 +780,10 @@ related_to: '[[state/health/sleep/@index]]'
         std::fs::create_dir(root.join("@Schema")).unwrap();
         for name in ["fields.yaml", "frontmatter-schema.yaml", "tags.yaml"] {
             let text = std::fs::read_to_string(fixture.join("@Schema").join(name)).unwrap();
-            let text = text.replace("exclude: []", &format!("exclude: {exclude}"));
+            let text = text
+                .replace("include: '**/*.md'", &format!("include: '{include}'"))
+                .replace("exclude: []", &format!("exclude: {exclude}"))
+                .replace("ignore_globs: []", &format!("ignore_globs: {ignore}"));
             std::fs::write(root.join("@Schema").join(name), text).unwrap();
         }
         let vault = Vault::scan(root).unwrap();
@@ -792,6 +810,42 @@ related_to: '[[state/health/sleep/@index]]'
                 assert!(section.contains(path), "{path}: {section}");
             }
         }
+    }
+
+    #[test]
+    fn all_notes_counts_only_what_scope_exclude_alone_hides() {
+        // The log notes are outside `scope.include` with or without the exclusion.
+        let section = all_notes_section_in("state/**/*.md", "['log/**']", "[]");
+        assert!(!section.contains("hidden by"), "{section}");
+        assert!(section.contains("plan.md"), "{section}");
+        assert!(!section.contains("old/b.md"), "{section}");
+
+        for (include, ignore) in [
+            ("state/**/*.md", "[]"),
+            ("**/*.md", "['log/**', 'knowledge/**']"),
+        ] {
+            let section = all_notes_section_in(include, "['**/old/**']", ignore);
+            assert!(
+                section.contains("> 1 note hidden by @Schema/fields.yaml\n"),
+                "{include} {ignore}: {section}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_notes_does_not_count_knowledge_with_a_link_inside_related_to_prose() {
+        // The link graph has it as a `related_to` backlink; the list never does.
+        for exclude in ["[]", "['knowledge/prose/**']"] {
+            let section = all_notes_section(exclude);
+            assert!(!section.contains("hidden by"), "{exclude}: {section}");
+            assert!(!section.contains("prose/f.md"), "{exclude}: {section}");
+        }
+        // The same exclusion does count knowledge whose `related_to` is a link.
+        let section = all_notes_section("['knowledge/**']");
+        assert!(
+            section.contains("> 1 note hidden by @Schema/fields.yaml\n"),
+            "{section}"
+        );
     }
 
     #[test]
