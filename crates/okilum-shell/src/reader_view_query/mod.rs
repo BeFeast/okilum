@@ -155,13 +155,16 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
-    let find = reader.pane.find_open.then(|| {
-        (
-            reader.pane.find_input.read(cx).value().trim().to_owned(),
-            reader_ui_state::find_case_sensitive(cx),
-        )
-    });
-    cache.update(cx, |cache, cx| show_next(cache, find, window, cx));
+    if cache.read(cx).next.is_some() {
+        let find = reader.pane.find_open.then(|| {
+            (
+                reader.pane.find_input.read(cx).value().trim().to_owned(),
+                reader_ui_state::find_case_sensitive(cx),
+            )
+        });
+        let note = (reader.pane.content.clone(), reader.pane.outline.clone());
+        cache.update(cx, |cache, cx| show_next(cache, &note, find, window, cx));
+    }
     let cached = cache.read(cx);
     if cached.fallback {
         return None;
@@ -335,9 +338,9 @@ fn open_view_link(
     }
 }
 
-fn selecting(content: &Content, cx: &App) -> bool {
+fn selecting(text: &Entity<TextViewState>, cx: &App) -> bool {
     // Not `is_selecting`: a plain click sets it and nothing resets it.
-    !content.text.read(cx).selected_text().is_empty()
+    !text.read(cx).selected_text().is_empty()
 }
 
 /// Accept an evaluated page. A view replaces its text in place. A home page is
@@ -426,9 +429,10 @@ fn prepare_next(cache: &mut Cache, content: Content, cx: &mut Context<Cache>) {
 /// selected or Find is open: a new search starts from the first match and
 /// scrolls to it. The place being read and the focus move over in the same
 /// step, so no scroll, jump or selection can fall in between. The first page
-/// takes over a search made in the note that was shown before it.
+/// replaces `note`, with its outline, and takes over its place and search.
 fn show_next(
     cache: &mut Cache,
+    (note, outline): &(Entity<TextViewState>, Vec<HeadingEntry>),
     find: Option<(String, bool)>,
     window: &mut Window,
     cx: &mut Context<Cache>,
@@ -440,11 +444,11 @@ fn show_next(
     if !ready || (find.is_some() && cache.content.is_some()) {
         return;
     }
-    if cache
+    let shown = cache
         .content
         .as_ref()
-        .is_some_and(|content| selecting(content, cx))
-    {
+        .map_or_else(|| note.clone(), |content| content.text.clone());
+    if selecting(&shown, cx) {
         // A selection goes while the window paints, after this check, and
         // nothing asks for another frame then.
         if let Some(next) = cache.next.as_mut().filter(|next| next.waiting.is_none()) {
@@ -453,10 +457,7 @@ fn show_next(
                     .timer(Duration::from_millis(100))
                     .await;
                 let waiting = cache.update(cx, |cache, cx| {
-                    let selected = cache
-                        .content
-                        .as_ref()
-                        .is_some_and(|content| selecting(content, cx));
+                    let selected = selecting(&shown, cx);
                     if !selected {
                         // A selection made before that frame waits again.
                         if let Some(next) = &mut cache.next {
@@ -492,10 +493,17 @@ fn show_next(
             let focus = content.text.read(cx).focus_handle().clone();
             window.focus(&focus, cx);
         }
-    } else if let Some((term, sensitive)) = find {
+    } else {
+        let place = note.read(cx).list_state().logical_scroll_top();
+        let place = content.landing(outline, place).unwrap_or_default();
+        let (current, _) = note.read(cx).search_status();
         content.text.update(cx, |state, cx| {
-            state.set_search_case_sensitive(sensitive, cx);
-            state.set_search_query(term, cx);
+            state.scroll_to_prepared_position(place, cx);
+            if let Some((term, sensitive)) = find {
+                state.set_search_case_sensitive(sensitive, cx);
+                state.set_search_query(term, cx);
+                state.step_search_match(current as isize, cx);
+            }
         });
     }
     cache.content = Some(content);
@@ -549,8 +557,13 @@ mod tests {
         let cache = cx.new(|_| Cache::default());
         let shown = cx.update(|_, cx| content(&early, cx));
         cx.run_until_parked();
+        let note = cx.update(|_, cx| content(&early, cx)).text;
+        let note = (note, note_outline(&early));
+        cx.run_until_parked();
         let show = |cx: &mut gpui::VisualTestContext| {
-            cache.update_in(cx, |cache, window, cx| show_next(cache, None, window, cx));
+            cache.update_in(cx, |cache, window, cx| {
+                show_next(cache, &note, None, window, cx)
+            });
         };
         let current = |cx: &mut gpui::VisualTestContext| {
             cache.read_with(cx, |cache, _| cache.content.clone().unwrap().text)
@@ -600,7 +613,7 @@ mod tests {
         assert_eq!(frames.get(), 1);
         drop(asked);
         cache.update_in(cx, |cache, window, cx| {
-            show_next(cache, Some(("Part".into(), false)), window, cx)
+            show_next(cache, &note, Some(("Part".into(), false)), window, cx)
         });
         assert_eq!(current(cx), shown.text, "held while Find is open");
         show(cx);
@@ -620,13 +633,28 @@ mod tests {
             prepare_next(cache, next, cx);
         });
         cx.run_until_parked();
-        first.update_in(cx, |cache, window, cx| {
-            show_next(cache, Some(("Paragraph 77 of".into(), false)), window, cx)
+        let term = "of this topic";
+        note.0.update(cx, |state, cx| {
+            state.set_search_query(term, cx);
+            state.step_search_match(3, cx);
+            state.select_all(cx);
         });
+        let take_over = |cx: &mut gpui::VisualTestContext| {
+            first.update_in(cx, |cache, window, cx| {
+                show_next(cache, &note, Some((term.into(), false)), window, cx)
+            });
+        };
+        take_over(cx);
+        assert!(
+            first.read_with(cx, |cache, _| cache.content.is_none()),
+            "the note stays while text in it is selected"
+        );
+        note.0.update(cx, |state, cx| state.clear_selection(cx));
+        take_over(cx);
         cx.run_until_parked();
         first.read_with(cx, |cache, cx| {
             let text = &cache.content.as_ref().unwrap().text;
-            assert_eq!(text.read(cx).search_status().1, 1);
+            assert_eq!(text.read(cx).search_status(), (3, 200));
         });
     }
 }

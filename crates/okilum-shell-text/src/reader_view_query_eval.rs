@@ -66,12 +66,15 @@ pub fn carry_position(
     let find = |heading: &HeadingEntry| {
         let same =
             |entry: &&HeadingEntry| entry.text == heading.text && entry.level == heading.level;
+        // Counted from the end: a generated section goes above an authored
+        // one of the same name.
         let nth = old
             .0
             .iter()
+            .rev()
             .filter(same)
             .position(|entry| entry.target.block == heading.target.block)?;
-        Some(new.0.iter().filter(same).nth(nth)?.target.block)
+        Some(new.0.iter().rev().filter(same).nth(nth)?.target.block)
     };
     let above = old
         .0
@@ -329,6 +332,11 @@ mod tests {
         assert_eq!(intro(0, &title, &filled), 0, "the title itself");
         assert_eq!(intro(4, &title, &filled), 8);
         assert_eq!(intro(7, &title, &filled), 11);
+        // An authored section named like the one generated above it.
+        let authored = [title[0].clone(), heading("Today", 6)];
+        let both = [title[0].clone(), heading("Today", 1), heading("Today", 10)];
+        assert_eq!(intro(4, &authored, &both), 8);
+        assert_eq!(intro(7, &authored, &both), 11);
         // The same without any authored heading below the title.
         assert_eq!(intro(4, &title[..1], &filled[..3]), 8);
     }
