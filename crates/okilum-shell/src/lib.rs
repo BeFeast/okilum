@@ -740,6 +740,8 @@ struct Reader {
     /// vault Arc or the current document changes.
     tree: reader_tree::Tree,
     tree_source: Option<Arc<Vault>>,
+    /// The published vault's tree, sorted by its worker (#4107).
+    tree_listing: Option<(std::sync::Weak<Vault>, Box<reader_tree::Listing>)>,
     tree_rules_source: Option<(std::sync::Weak<Vault>, u64)>,
     tree_rules_running: bool,
     tree_revealed: String,
@@ -1266,6 +1268,9 @@ pub fn run() {
             .spawn(move || reader_startup::preload(preload_opts))
             .ok()
     } else {
+        if let Some(root) = opts.vault.as_deref().filter(|_| !opts.single_file) {
+            reader_loading::preload::start(root, &opts);
+        }
         None
     };
 

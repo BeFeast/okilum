@@ -259,6 +259,7 @@ impl Reader {
             draft_outline: Default::default(),
             tree: reader_tree::Tree::default(),
             tree_source: None,
+            tree_listing: None,
             tree_rules_source: None,
             tree_rules_running: false,
             tree_revealed: String::new(),

@@ -34,6 +34,25 @@ def older_source_control(bridge, evidence):
     print('PASS negative control: pre-#3769 bridge downloaded a beta of an older source over a newer Sprint build', flush=True)
 
 
+def warm_run_control(bridge, original, evidence):
+    """#3797: without the run before install, the first launch after an update waits for macOS."""
+    call = b'        TSWarmStagedUpdate(driver.item.versionString);\n'
+    assert original.count(call) == 1, 'The reviewed run before install changed'
+    bridge.write_bytes(original.replace(call, b'        (void)TSWarmStagedUpdate;\n'))
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('run.py')), sys.argv[1]],
+                            env={**os.environ, 'SPARKLE_SCENARIOS': 'warm-run'}, cwd=ROOT,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (evidence / 'warm-run-baseline-runner.log').write_text(result.stdout)
+    assert result.returncode != 0, 'An update that never ran before install was accepted'
+    trace = (evidence / 'warm-run.trace').read_text()
+    for marker in ('verified-ready 2', 'update did not run before restart'):
+        assert marker in trace, trace
+    for path in list(evidence.iterdir()):
+        if not path.name.startswith('negative-control-'):
+            path.rename(path.with_name('negative-control-3797-' + path.name))
+    print('PASS negative control: without its run before install the update reached Restart unrun', flush=True)
+
+
 def main():
     bridge = ROOT / 'crates/okilum-shell/src/updater/bridge.m'
     original = bridge.read_bytes()
@@ -58,6 +77,7 @@ def main():
             path.rename(path.with_name('negative-control-' + path.name))
         print('PASS negative control: real Sparkle Ready-verification click was silently discarded before #2586', flush=True)
         older_source_control(bridge, evidence)
+        warm_run_control(bridge, original, evidence)
     finally:
         bridge.write_bytes(original)
 

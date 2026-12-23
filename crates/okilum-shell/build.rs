@@ -267,6 +267,7 @@ fn main() {
     println!("cargo:rustc-link-search=framework={}", framework.display());
     println!("cargo:rustc-link-lib=framework=Sparkle");
     println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Security");
     println!("cargo:rustc-link-lib=framework=Quartz");
     println!("cargo:rustc-link-lib=framework=QuickLookThumbnailing");
     // With a library target Cargo attaches rustc-link-lib to that target only.
@@ -274,7 +275,13 @@ fn main() {
     // the new shared component library. Preserve its native links explicitly,
     // including the binary's libtest harness, without changing main.rs.
     println!("cargo:rustc-link-arg-bin=okilum=-lokilum_updater");
-    for name in ["Sparkle", "AppKit", "Quartz", "QuickLookThumbnailing"] {
+    for name in [
+        "Sparkle",
+        "AppKit",
+        "Security",
+        "Quartz",
+        "QuickLookThumbnailing",
+    ] {
         println!("cargo:rustc-link-arg-bin=okilum=-Wl,-framework,{name}");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");

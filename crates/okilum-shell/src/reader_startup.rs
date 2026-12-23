@@ -133,7 +133,22 @@ pub(crate) fn reopen(cx: &mut App) {
 pub(crate) fn preload(opts: Opts) -> Preloaded {
     let directory = opts.session_directory.clone();
     let diagnostics = opts.diagnostics.clone();
-    load_startup_data(directory, diagnostics)
+    let data = load_startup_data(directory, diagnostics);
+    // The window recorded last was in front and opens first (`restore_order`);
+    // a link that starts the app usually opens a note of the same vault.
+    let last = match data.restorable.last() {
+        Some(((root, _), single_file)) => (!single_file).then(|| root.clone()),
+        None => data.fallback.as_ref().and_then(|fallback| {
+            let (_, _, restore) = fallback.history.as_ref().ok()?;
+            let (_, intent) = restore.as_ref()?;
+            let intent = intent.as_ref().ok()?;
+            (!intent.single_file).then(|| intent.root.clone())
+        }),
+    };
+    if let Some(root) = last {
+        super::reader_loading::preload::start(&root, &opts);
+    }
+    data
 }
 
 pub(crate) fn launch(opts: Opts, cx: &mut App) {
@@ -537,7 +552,7 @@ fn restore_session_windows(
 const RESTORE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The Reader shown in this window.
-fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
+pub(crate) fn reader_in(handle: AnyWindowHandle, cx: &App) -> Option<Entity<super::Reader>> {
     let root = handle.downcast::<Root>()?;
     root.read(cx)
         .ok()?

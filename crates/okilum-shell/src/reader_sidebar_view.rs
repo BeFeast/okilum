@@ -536,7 +536,11 @@ impl Reader {
                 .tree_source
                 .as_ref()
                 .is_some_and(|source| source.root == self.vault.root);
-            self.tree.refresh_from_vault(&self.vault_root, &self.vault);
+            let listing = self.tree_listing.take().and_then(|(source, listing)| {
+                std::ptr::eq(source.as_ptr(), Arc::as_ptr(&self.vault)).then_some(*listing)
+            });
+            self.tree
+                .refresh_from_vault(&self.vault_root, &self.vault, listing);
             self.tree_sticky.clear();
             self.tree_earlier_roots.clear();
             self.tree_source = Some(self.vault.clone());

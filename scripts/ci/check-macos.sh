@@ -35,6 +35,7 @@ export DYLD_FRAMEWORK_PATH="$PWD/vendor/sparkle"
 # #1603: only the hosted lane runs the isolated signed update/relaunch fixture.
 # Local/corporate runners must not execute it.
 if [[ "$mode" != tests && "${GITHUB_ACTIONS:-}" == true && "${GITHUB_SERVER_URL:-}" == https://github.com ]]; then
+    python3 scripts/ci/sparkle-warm-run.py
     python3 scripts/ci/sparkle-freshness/negative_control.py "$archive"
     python3 scripts/ci/sparkle-freshness/run.py "$archive"
 fi

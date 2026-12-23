@@ -74,7 +74,7 @@ int main(int argc, const char *argv[]) {{
             subprocess.run([
                 'xcrun', 'clang', '-fobjc-arc', '-fblocks', '-Wall', '-Werror',
                 '-Wno-unused-parameter', '-F', str(framework), '-framework', 'Sparkle',
-                '-framework', 'AppKit', '-Wl,-rpath,@executable_path/../Frameworks',
+                '-framework', 'AppKit', '-framework', 'Security', '-Wl,-rpath,@executable_path/../Frameworks',
                 str(host), '-o', str(binary),
             ], check=True, timeout=120)
             subprocess.run(['ditto', str(framework / 'Sparkle.framework'),
