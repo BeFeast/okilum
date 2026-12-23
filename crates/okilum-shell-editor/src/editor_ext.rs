@@ -57,8 +57,7 @@ fn replay(text: &SourceText, edits: &[(InputEdit, Rope)]) -> Option<SourceText> 
 
 /// Keep one `SourceText` per revision of `input`, with edit ancestry.
 ///
-/// Idempotent per editor. The entry is dropped with the editor, so a later
-/// state allocated at the same address starts without a stale revision.
+/// Idempotent per editor. The entry is dropped with the editor.
 pub fn track_source_lineage(input: &Entity<EditorState>, cx: &mut App) {
     let document = editor_document_id(input.read(cx));
     let fresh = LINEAGES.with(|lineages| {
@@ -107,9 +106,12 @@ pub fn track_source_lineage(input: &Entity<EditorState>, cx: &mut App) {
     .detach();
 }
 
-/// Stable document identity for an `EditorState` (heap-allocated inside GPUI's `EntityMap`).
+/// Document identity of an `EditorState`, never reused within the process.
+///
+/// Not the state's address: an editor opened after another one is released can
+/// get the same memory, and its stamps would match the old note's (#4178).
 pub fn editor_document_id(editor: &EditorState) -> u64 {
-    std::ptr::from_ref(editor) as usize as u64
+    editor.document_id()
 }
 
 pub const fn host_os() -> gpui::OperatingSystem {
