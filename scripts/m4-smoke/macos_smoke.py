@@ -904,7 +904,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             png2 = out_dir / "02-open-grove-files.png"
             cap2_ok, win2, cap2_err, ocr2 = snap_ocr(png2)
             opened_from_areas = False
-            has_layout = (vault_path / ".okilum" / "vault.json").is_file()
+            has_areas = lib.vault_has_areas(vault_path)
             if ax_ok:
                 files_btn = lib.find_header_files_button(ocr2)
                 if files_btn is not None:
@@ -926,7 +926,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     tree_tab = lib.find_sidebar_tree_tab(ocr2)
                     all_files = lib.find_sidebar_all_files(ocr2)
-                if has_layout and tree_tab is not None:
+                if has_areas and tree_tab is not None:
                     # Files or the shortcut only reveals the tree until the window
                     # closes. Return to the areas to choose All files from there.
                     _, cap2_ok, win2, cap2_err, ocr2 = snap_until(
@@ -973,7 +973,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 or vault_path.name.lower() in text2.lower()
             )
             # Without that choice step 08c fails later for a reason of its own.
-            all_files_chosen = opened_from_areas or not has_layout or not ax_ok
+            all_files_chosen = opened_from_areas or not has_areas or not ax_ok
             step2_ok = (
                 cap2_ok
                 and vault_open

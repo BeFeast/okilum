@@ -494,7 +494,8 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "Other areas", "x": 0.03, "y": 0.90, "w": 0.06, "h": 0.02},
         ]
         self.assertIsNone(lib.find_sidebar_areas(others))
-        x, y = lib.find_sidebar_areas([*others, row])
+        folder = {**row, "text": "› Areas", "y": 0.70}
+        x, y = lib.find_sidebar_areas([*others, row, folder])
         self.assertAlmostEqual(x, 0.04)
         self.assertAlmostEqual(y, 0.91)
 
@@ -503,6 +504,22 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             lib.quick_switcher_palette_visible("@index\nT3 unavailable - Choose a T3 connection in Settings")
         )
         self.assertTrue(lib.quick_switcher_palette_visible("100+ files - Open - Tab Next section - Esc Clear"))
+        self.assertFalse(lib.quick_switcher_palette_visible("How to choose a T3 connection"))
+
+    def test_areas_are_expected_only_with_layout_domains(self) -> None:
+        layout = {"schema_version": 1, "domains": [{"id": "dev"}]}
+        cases = [
+            ({"name": "Named only"}, False),
+            ({"layout": {**layout, "domains": []}}, False),
+            ({"layout": layout}, True),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            vault = Path(directory)
+            self.assertFalse(lib.vault_has_areas(vault))
+            (vault / ".okilum").mkdir()
+            for descriptor, expected in cases:
+                (vault / ".okilum" / "vault.json").write_text(json.dumps(descriptor), "utf-8")
+                self.assertEqual(lib.vault_has_areas(vault), expected, descriptor)
 
     def test_project_mode_ocr_detects_header_files_button(self) -> None:
         ocr = [
