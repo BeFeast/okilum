@@ -1,8 +1,6 @@
 //! Pure Settings window widgets, navigation sections, and layout helpers below
 //! the okilum app crate (epic #3241). Nothing here knows `Reader`.
-use crate::{
-    brand, reader_features, reader_ui_state, settings_row::setting_row, ui_zoom, vault_name,
-};
+use crate::{brand, reader_ui_state, settings_row::setting_row, ui_zoom, vault_name};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
@@ -294,135 +292,149 @@ pub fn log_sources_heading(root: Option<&Path>, cx: &App) -> String {
 pub const INBOX_HELP: &str =
     "Inbox brings in notes you send from your phone or other apps. Connecting to it will come later.";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    Features,
-    /// The T3 server of the open project's Manager (#1507).
-    T3,
     Appearance,
-    Reader,
-    /// Editing notes: pasting and dropping files (#1611).
+    /// File tree, toolbar and Recent (#3107).
+    Sidebar,
+    /// Reading and editing notes.
     Editor,
+    /// Pasting, dropping, images and uploads (#1611, #1073).
+    Files,
     /// Third-party spellcheck service and its Read/Edit switches (#3926).
     Spelling,
-    Keyboard,
-    /// Current vault settings and the other known vaults (#2572).
+    /// The open vault (#2572).
     Vaults,
-    /// Vault-level agent write permissions (Settings -> Agents, #3963).
+    /// The other known vaults and how they open.
+    AllVaults,
+    /// Daily notes and reminders of the open vault.
+    Daily,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    Sync,
+    /// Agent write permissions (#3963) and the T3 connection (#1507).
     Agents,
     /// Log source links: for logs of software you build (#1355).
     Logs,
-    Updates,
+    Keyboard,
+    /// Optional modules.
+    Features,
+    /// Version, channel and update mode.
     About,
-    Inbox,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    Sync,
 }
 
-impl Section {
-    pub const NAVIGATION: &'static [Self] = &[
-        Self::Features,
-        Self::Appearance,
-        Self::Reader,
-        Self::Editor,
-        Self::Spelling,
-        Self::Keyboard,
-        Self::Vaults,
-        Self::Agents,
-        Self::T3,
-        Self::Updates,
-        Self::Inbox,
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        Self::Sync,
-        // Developer options sit low (#1355); About comes last (#995).
-        Self::Logs,
-        Self::About,
-    ];
+/// The named groups of the Settings list, in order (#3107).
+pub const GROUPS: &[(&str, &[Section])] = &[
+    ("Look", &[Section::Appearance, Section::Sidebar]),
+    (
+        "Notes",
+        &[Section::Editor, Section::Files, Section::Spelling],
+    ),
+    (
+        "Vaults",
+        &[Section::Vaults, Section::AllVaults, Section::Daily],
+    ),
+    (
+        "Connections",
+        &[
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Section::Sync,
+            Section::Agents,
+            Section::Logs,
+        ],
+    ),
+    (
+        "Okilum",
+        &[Section::Keyboard, Section::Features, Section::About],
+    ),
+];
 
-    pub fn available(self, cx: &App) -> bool {
-        match self {
-            Self::T3 => reader_features::enabled(reader_features::Feature::Agents, cx),
-            _ => true,
-        }
+impl Section {
+    pub fn all() -> impl Iterator<Item = Self> {
+        GROUPS
+            .iter()
+            .flat_map(|(_, sections)| sections.iter().copied())
+    }
+
+    pub fn group(self) -> &'static str {
+        GROUPS
+            .iter()
+            .find(|(_, sections)| sections.contains(&self))
+            .map_or("", |(group, _)| group)
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::Features => "features",
-            Self::T3 => "t3",
-            Self::Editor => "editor",
-            Self::Spelling => "spelling",
-            Self::Keyboard => "keyboard",
             Self::Appearance => "appearance",
-            Self::Reader => "reader",
+            Self::Sidebar => "sidebar",
+            Self::Editor => "editor",
+            Self::Files => "files",
+            Self::Spelling => "spelling",
             Self::Vaults => "vaults",
-            Self::Agents => "agents",
-            Self::Logs => "logs",
-            Self::Updates => "updates",
-            Self::About => "about",
-            Self::Inbox => "inbox",
+            Self::AllVaults => "all-vaults",
+            Self::Daily => "daily",
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Sync => "sync",
+            Self::Agents => "agents",
+            Self::Logs => "logs",
+            Self::Keyboard => "keyboard",
+            Self::Features => "features",
+            Self::About => "about",
         }
     }
 
     pub fn remembered(cx: &App) -> Self {
-        match reader_ui_state::settings_section(cx) {
-            Some("features") => Self::Features,
-            Some("t3") => Self::T3,
-            Some("editor") => Self::Editor,
-            Some("spelling") => Self::Spelling,
-            Some("keyboard") => Self::Keyboard,
-            Some("appearance") => Self::Appearance,
-            Some("reader") => Self::Reader,
-            Some("vaults") => Self::Vaults,
-            Some("agents") => Self::Agents,
-            Some("logs") => Self::Logs,
-            Some("updates") => Self::Updates,
-            Some("inbox") => Self::Inbox,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            Some("sync") => Self::Sync,
-            _ => Self::About,
+        let Some(key) = reader_ui_state::settings_section(cx) else {
+            return Self::About;
+        };
+        // Pages that moved into another one (#3107).
+        match key {
+            "reader" => Self::Editor,
+            "t3" => Self::Agents,
+            "inbox" => Self::Features,
+            "updates" => Self::About,
+            key => Self::all()
+                .find(|section| section.key() == key)
+                .unwrap_or(Self::About),
         }
     }
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::Features => Icon::new(IconName::Settings),
-            Self::T3 => Icon::new(IconName::SquareTerminal),
             Self::Appearance => Icon::new(IconName::Palette),
-            Self::Reader => Icon::new(IconName::BookOpen),
-            Self::Editor => Icon::new(IconName::FileText),
+            Self::Sidebar => Icon::new(IconName::PanelLeft),
+            Self::Editor => Icon::new(IconName::BookOpen),
+            Self::Files => Icon::new(IconName::FileText),
             Self::Spelling => Icon::default().path("icons/spell-check.svg"),
-            Self::Keyboard => Icon::new(IconName::Settings),
-            Self::Vaults => Icon::new(IconName::Folder),
-            Self::Agents => Icon::new(IconName::SquareTerminal),
-            Self::Logs => Icon::new(IconName::SquareTerminal),
-            Self::Updates => Icon::default().path("icons/arrow-down-circle.svg"),
-            Self::About => Icon::new(IconName::Info),
-            Self::Inbox => Icon::new(IconName::Inbox),
+            Self::Vaults => Icon::default().path(brand::READER_VAULT_ICON),
+            Self::AllVaults => Icon::new(IconName::Folder),
+            Self::Daily => Icon::new(IconName::Calendar),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Sync => Icon::new(IconName::RotateCw),
+            Self::Agents => Icon::new(IconName::Bot),
+            Self::Logs => Icon::new(IconName::SquareTerminal),
+            Self::Keyboard => Icon::new(IconName::Settings2),
+            Self::Features => Icon::new(IconName::Settings),
+            Self::About => Icon::new(IconName::Info),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Features => "Features",
-            Self::T3 => "T3",
             Self::Appearance => "Appearance",
-            Self::Reader => "Reader",
-            Self::Editor => "Editor",
+            Self::Sidebar => "Sidebar and toolbar",
+            Self::Editor => "Reading and editing",
+            Self::Files => "Files and images",
             Self::Spelling => "Spelling",
-            Self::Keyboard => "Keyboard Shortcuts",
-            Self::Vaults => "Vaults",
-            Self::Agents => "Agents",
-            Self::Logs => "Logs",
-            Self::Updates => "Updates",
-            Self::About => "About",
-            Self::Inbox => "Inbox",
+            Self::Vaults => "This vault",
+            Self::AllVaults => "All vaults",
+            Self::Daily => "Daily notes",
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Sync => "Sync",
+            Self::Agents => "Agents and T3",
+            Self::Logs => "Logs",
+            Self::Keyboard => "Shortcuts",
+            Self::Features => "Modules",
+            Self::About => "Updates and About",
         }
     }
 }
@@ -452,9 +464,8 @@ pub fn navigation_label_width(section: Section, window: &Window) -> Pixels {
 /// gap_2; two pixels cover button borders and fractional font rounding. The
 /// column grows for the actual shaped font instead of clipping to 176px.
 pub fn navigation_width(window: &Window) -> Pixels {
-    let widest = Section::NAVIGATION
-        .iter()
-        .map(|section| navigation_label_width(*section, window).as_f32())
+    let widest = Section::all()
+        .map(|section| navigation_label_width(section, window).as_f32())
         .fold(0., f32::max);
     px((widest + window.rem_size().as_f32() * 4.25 + 2.)
         .ceil()

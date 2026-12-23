@@ -32,10 +32,10 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 1
-    region: [420, 120, 720, 320]
+    region: [420, 60, 720, 380]
     text: Show a toast for keyboard shortcuts
   - id: enable-shortcut-toast
-    click: [1033, 306]
+    click: [1033, 246]
     wait: 0.3
   - id: close-settings
     keys: [Escape]

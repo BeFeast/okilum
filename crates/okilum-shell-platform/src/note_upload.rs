@@ -60,10 +60,10 @@ impl UploadError {
     pub fn user_text(&self, provider: &str) -> String {
         match self {
             Self::NoToken => format!(
-                "Upload to {provider} is on, but no token is saved. Add one in Settings → Editor."
+                "Upload to {provider} is on, but no token is saved. Add one in Settings → Files and images."
             ),
             Self::Unauthorized => {
-                format!("{provider} refused the saved token. Replace it in Settings → Editor.")
+                format!("{provider} refused the saved token. Replace it in Settings → Files and images.")
             }
             Self::TooLarge => format!("The file is larger than {provider} accepts."),
             Self::Read(reason) => format!("The file couldn’t be read for upload: {reason}"),
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn upload_errors_name_the_fix_and_never_the_token() {
         let text = UploadError::NoToken.user_text("pomoi.co");
-        assert!(text.contains("Settings → Editor"));
+        assert!(text.contains("Settings → Files and images"));
         assert_eq!(status_error(401), UploadError::Unauthorized);
         assert_eq!(status_error(413), UploadError::TooLarge);
         assert_eq!(status_error(500), UploadError::Status(500));

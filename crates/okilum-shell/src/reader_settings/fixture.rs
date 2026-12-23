@@ -262,7 +262,7 @@ pub fn add_settings_preview_updates_view(
     let (root, visual) = cx.add_window_view(|window, cx| {
         let view = cx.new(|cx| {
             let mut s = Settings::new(None, cx);
-            s.section = Section::Updates;
+            s.section = Section::About;
             s.preview_beta = Some(false);
             s
         });

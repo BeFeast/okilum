@@ -84,11 +84,6 @@ pub(crate) fn content(cx: &mut App) -> impl IntoElement {
             crate::version_info::test_build_part()
         ),
         copy_version: crate::version_info::copy,
-        updater_available: updater::available(),
-        updater_action_label: updater::action_label(),
-        updater_activate: updater::activate,
-        update_status_row: reader_settings::update_status_row("about", cx)
-            .map(IntoElement::into_any_element),
         uninstall_available: crate::app_footprint::settings_uninstall_available(),
         uninstall: uninstall_from_settings,
         show_whats_new: updater::whats_new::show_current,

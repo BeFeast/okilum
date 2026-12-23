@@ -1,5 +1,5 @@
 # Logs is an optional module (#3598, epic #2091). A new profile has Logs off:
-# the ⋯ menu lists Reader and Inbox but no Logs. Settings → Features shows a
+# the ⋯ menu finds no Logs. Settings → Modules shows a
 # Logs switch; turning it on reveals ⋯ → Logs at once, and that entry opens
 # the Logs section (remote log sources).
 note: |
@@ -18,13 +18,12 @@ ready_text: Ferries leave at nine
 steps:
   - id: menu-without-logs
     click: [1312, 22]
-    hover: [700, 400]
+    type: logs
     wait: 0.8
     region: [900, 30, 466, 600]
-    text: Inbox
-    text_absent: Logs
+    text: No commands match
   - id: close-menu
-    keys: [Escape]
+    keys: [Escape, Escape]
     wait: 0.5
   - id: features-logs-row
     keys: [comma]
@@ -32,8 +31,8 @@ steps:
     wait: 1.2
     text: Remote log sources
   - id: turn-on-logs
-    # The Logs switch (fourth row of the Features pane, fixed layout).
-    click: [1033, 510]
+    # The Logs switch (fourth row of the Modules page, fixed layout).
+    click: [1033, 470]
     wait: 0.8
     text: Remote log sources
   - id: close-settings
@@ -41,12 +40,11 @@ steps:
     wait: 0.8
   - id: menu-with-logs
     click: [1312, 22]
+    type: logs
     wait: 0.8
-    hover: [700, 400]
-    region: [900, 30, 466, 600]
-    text_order: [Inbox, Logs]
+    region: [1020, 66, 100, 34]
+    text: Logs
   - id: logs-section
-    click_word: Logs
-    click_region: [900, 30, 466, 600]
+    keys: [Return]
     wait: 1
     text: Kibana

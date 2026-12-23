@@ -108,7 +108,7 @@ steps:
     click_word:
       word: Inbox
       below: Folders
-      region: [420, 390, 700, 200]
+      region: [420, 330, 700, 300]
     wait: 0.8
     text:
       - Inbox

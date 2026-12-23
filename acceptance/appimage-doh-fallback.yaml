@@ -23,7 +23,7 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 2
-    region: [470, 165, 580, 420]
+    region: [470, 105, 580, 540]
     text: About
   - id: resolved-via-fallback-dns
     wait: 12

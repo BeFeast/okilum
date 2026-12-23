@@ -276,7 +276,7 @@ Oleg, 2026-11-17: the Notes sidebar toggles with ⇧⌘\\ (Ctrl+Shift+\\ on
 Linux and Windows; Ctrl+| where the layout reports the bar itself). ⌘\\ /
 Ctrl+\\ is reserved for split view. Now / Tree,
 which used ⇧⌘\\ before, keeps its View menu item and toolbar button and has no
-default shortcut; Settings → Keyboard Shortcuts can assign one.
+default shortcut; Settings → Shortcuts can assign one.
 
 ## File code operations
 

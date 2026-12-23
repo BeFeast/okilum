@@ -5,7 +5,7 @@ focuses its existing window (a folder that is not yet a vault opens as a folder
 view, #3098). Canonical directory identity includes symlink aliases.
 A pending opening reserves that identity before inventory preparation. Opening a
 Markdown file inside an open full vault navigates that window, preserving #560.
-For a different vault, Settings → Appearance → Open another vault offers In this
+For a different vault, Settings → All vaults → Open another vault offers In this
 window, In a new window, and Ask every time (the default). The choice applies to
 folder selection, Recent, the vault menu, external links and native open intents.
 The prompt has Remember my choice; Settings can change it later. Cancel leaves
@@ -76,10 +76,10 @@ existing history remains readable without migration. Successfully opening/using
 that vault again lists it as recent. A state-write error leaves the entry visible.
 Application-wide list management is described in slice 2 below.
 
-## Settings → Vaults (#2002, slice 2)
+## Settings → All vaults (#2002, slice 2)
 
-Vaults is an application-wide Settings section, separate from the open vault's
-name, appearance and file settings in Vault. It uses the same known-vault list
+All vaults is an application-wide Settings page, separate from the open vault's
+name, appearance and file settings in This vault. It uses the same known-vault list
 as the name menu. Each row shows its name, full path, availability, current/default
 markers and last successful opening time. Older records show Not recorded rather
 than an inferred timestamp; opening time advances on a usable vault publication,

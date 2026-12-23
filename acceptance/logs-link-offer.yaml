@@ -48,12 +48,12 @@ steps:
   - id: rows-from-server
     text: Synthetic investigation event
     wait: 1
-  - id: settings-features-logs-on
+  - id: settings-modules-logs-on
     keys: [comma]
     mods: [ctrl]
     wait: 1.2
     region: [180, 40, 1150, 460]
-    text: [Features, Logs]
+    text: [Modules, Logs]
     pixels:
       region: [1255, 365, 60, 44]
       expression: "r<0.25 && g>0.25 && g<0.60 && b>0.75 ? 1 : 0"

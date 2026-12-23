@@ -3,42 +3,42 @@
 use crate::brain::app_quit::Quit;
 #[cfg(not(all(unix, feature = "brain")))]
 use crate::reader_app_menu::Quit;
-use gpui::prelude::FluentBuilder;
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use okilum_shell_kit::command_menu::{Command, Row};
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 const UPDATE_NOTICE: &str = "Updates come with system updates";
 #[cfg(windows)]
 const UPDATE_NOTICE: &str = "Windows updates are not available yet — download the new ZIP";
 
-pub(super) fn append(menu: PopupMenu) -> PopupMenu {
-    menu.separator()
-        .item(
-            PopupMenuItem::new("About Okilum").on_click(|_, window, cx| {
-                show_about(window, cx);
-            }),
-        )
-        .item(
-            PopupMenuItem::new("Copy version info").on_click(|_, window, cx| {
-                crate::version_info::copy(cx);
-                crate::reader_toast::transient("Version info copied", window, cx);
-            }),
-        )
-        .map(|menu| {
-            #[cfg(windows)]
-            let menu = if crate::updater::available() {
-                menu.item(
-                    PopupMenuItem::new(crate::updater::action_label())
-                        .on_click(|_, _, cx| crate::updater::activate(cx)),
-                )
-            } else {
-                menu.label(UPDATE_NOTICE)
-            };
-            #[cfg(all(not(windows), not(target_os = "macos")))]
-            let menu = menu.label(UPDATE_NOTICE);
-            menu
+pub(super) fn append(rows: &mut Vec<Row>) {
+    rows.extend([
+        Command::new("About Okilum", show_about)
+            .words("version")
+            .into(),
+        Command::new("Copy version info", |window, cx| {
+            crate::version_info::copy(cx);
+            crate::reader_toast::transient("Version info copied", window, cx);
         })
-        .menu("Quit Okilum", Box::new(Quit))
+        .words("build")
+        .into(),
+    ]);
+    #[cfg(windows)]
+    rows.push(if crate::updater::available() {
+        Command::new(crate::updater::action_label(), |_, cx| {
+            crate::updater::activate(cx)
+        })
+        .words("update")
+        .into()
+    } else {
+        Row::Note(UPDATE_NOTICE.into())
+    });
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    rows.push(Row::Note(UPDATE_NOTICE.into()));
+    rows.push(
+        Command::action("Quit Okilum", Quit)
+            .words("exit close")
+            .into(),
+    );
 }
 
 use crate::about::show_about;
@@ -82,7 +82,7 @@ mod tests {
         visual.run_until_parked();
         let menu_active = |visual: &mut VisualTestContext| {
             visual.update(|window, cx| {
-                window.is_action_available(&gpui_base::actions::SelectDown, cx)
+                window.is_action_available(&okilum_shell_kit::command_menu::MenuDismiss, cx)
             })
         };
         assert!(!menu_active(visual), "Closed-state positive control");
@@ -96,6 +96,107 @@ mod tests {
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
         assert!(!menu_active(visual), "Escape must dismiss the menu");
+    }
+
+    /// #3107: groups open with the arrows; typing finds a command in any
+    /// group and Enter runs it and closes the menu.
+    #[gpui::test]
+    fn more_menu_opens_groups_and_runs_a_found_command(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            reader_ui_state::install(state.path(), cx);
+        });
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| Reader::new(Opts::default(), window, cx));
+            let tooltip = cx.new(|_| gpui_base::TooltipOverlay::new());
+            let menu = cx.new(|_| MoreMenuHarness { reader, tooltip });
+            Root::new(menu, window, cx)
+        });
+        visual.run_until_parked();
+        let trigger = visual.debug_bounds("reader-more").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        for group in ["New", "Open", "Go to", "View", "Recover"] {
+            let selector: &'static str = format!("reader-more-group-{group}").leak();
+            assert!(visual.debug_bounds(selector).is_some(), "{group}");
+        }
+        assert!(visual.debug_bounds("reader-more-New").is_none());
+        visual.simulate_keystrokes("down right");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("reader-more-New").is_some());
+        visual.simulate_keystrokes("left");
+        visual.simulate_input("wrap long");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("reader-more-result-0").is_some());
+        assert!(visual.debug_bounds("reader-more-result-1").is_none());
+        let before = visual.update(|_, cx| reader_ui_state::code_soft_wrap(cx));
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(
+            visual.update(|_, cx| reader_ui_state::code_soft_wrap(cx)),
+            !before
+        );
+        assert!(visual.debug_bounds("reader-more-menu").is_none());
+    }
+
+    /// #3107: in a low window (UI zoom 200%) the selected command of a group
+    /// stays inside the window, and so do the last rows of the menu.
+    #[gpui::test]
+    fn more_menu_keeps_the_selection_visible_in_a_low_window(cx: &mut TestAppContext) {
+        cx.update(crate::test_init);
+        let (_, visual) = cx.add_window_view(|window, cx| {
+            let reader = cx.new(|cx| Reader::new(Opts::default(), window, cx));
+            let tooltip = cx.new(|_| gpui_base::TooltipOverlay::new());
+            let menu = cx.new(|_| MoreMenuHarness { reader, tooltip });
+            Root::new(menu, window, cx)
+        });
+        visual.simulate_resize(size(px(900.), px(240.)));
+        visual.run_until_parked();
+        let trigger = visual.debug_bounds("reader-more").unwrap();
+        visual.simulate_click(trigger.center(), Modifiers::default());
+        visual.run_until_parked();
+        let settle = |visual: &mut VisualTestContext| {
+            for _ in 0..3 {
+                visual.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                visual.run_until_parked();
+            }
+        };
+        let bottom = |visual: &mut VisualTestContext, selector: &'static str| {
+            visual.debug_bounds(selector).unwrap().bottom()
+        };
+        // View › Dark, the last command of the longest group.
+        visual.simulate_keystrokes("down down down down");
+        settle(visual);
+        visual.simulate_keystrokes("right");
+        settle(visual);
+        assert!(
+            bottom(visual, "reader-more-View-8") > px(240.),
+            "positive control: the group does not fit"
+        );
+        visual.simulate_keystrokes("up");
+        settle(visual);
+        assert!(bottom(visual, "reader-more-View-8") <= px(240.));
+        // Quit Okilum, the last row of the menu itself.
+        visual.simulate_keystrokes("left");
+        visual.simulate_keystrokes("up up up up");
+        settle(visual);
+        let quit = more_menu_last_row(visual);
+        assert!(quit.bottom() <= px(240.), "{quit:?}");
+    }
+
+    /// The menu wraps from its first row to its last.
+    fn more_menu_last_row(visual: &mut VisualTestContext) -> Bounds<Pixels> {
+        (0..30)
+            .rev()
+            .find_map(|index| {
+                let selector: &'static str = format!("reader-more-item-{index}").leak();
+                visual.debug_bounds(selector)
+            })
+            .unwrap()
     }
 
     struct TooltipSentinel;
@@ -146,8 +247,8 @@ mod tests {
         );
         visual.simulate_click(trigger.center(), Modifiers::default());
         settle(visual);
-        assert!(visual
-            .update(|window, cx| window.is_action_available(&gpui_base::actions::SelectDown, cx)));
+        assert!(visual.update(|window, cx| window
+            .is_action_available(&okilum_shell_kit::command_menu::MenuDismiss, cx)));
         assert!(
             visual.debug_bounds("menu-tooltip").is_none(),
             "Open menu removes existing tooltip"

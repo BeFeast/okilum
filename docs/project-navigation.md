@@ -102,7 +102,7 @@ environment identity. Details go to diagnostics, and this state does not retry
 the incompatible bundle. A changed T3 address starts a fresh capability check;
 supported engines retain the embedded page and its existing cookie store.
 
-Settings → T3 owns the address field and app-wide connection. The
+Settings → Agents and T3 owns the address field and app-wide connection. The
 Manager panel retains the native webview without an extra header; when disconnected it shows a
 plain explanation and Open T3 settings button. Pairing stays inside T3.
 The Settings address field submits with Enter or the app-styled Connect button. Names
@@ -159,7 +159,7 @@ normal behavior. Pointer diagnostics are not included.
 
 ### One authenticated connection per app (#1758)
 
-Settings → T3 distinguishes a saved server address from an authenticated connection.
+Settings → Agents and T3 distinguishes a saved server address from an authenticated connection.
 Sign in checks and reuses an origin-bound credential before asking for approval.
 The resulting OS-keychain token serves every project alias on that origin;
 explicit project overrides keep their own origin. Existing native panels reload
