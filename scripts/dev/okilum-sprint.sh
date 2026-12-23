@@ -1925,7 +1925,9 @@ set_stage fetch
     echo "Okilum checkout not found: $checkout. Clone it once over SSH (git clone ssh://git@10.10.0.27:2222/BeFeast/okilum.git $checkout) or set OKILUM_CHECKOUT." >&2; exit 1; }
 origin=$(git -C "$checkout" remote get-url origin)
 [[ $origin =~ $origin_pattern ]] || { echo "Unexpected origin in $checkout: $origin" >&2; exit 1; }
-git -C "$checkout" fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+# main too: the "Test build" mark names the main commit this build is made of (#4182).
+git -C "$checkout" fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch" \
+    "+refs/heads/main:refs/remotes/origin/main"
 if [[ ! -e $root/src ]]; then
     git -C "$checkout" worktree prune
     git -C "$checkout" worktree add --detach "$root/src" "refs/remotes/origin/$branch"

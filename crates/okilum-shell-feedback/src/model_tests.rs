@@ -6,6 +6,7 @@ pub(super) fn meta() -> Metadata {
         version: "0.1.123".into(),
         build: "123".into(),
         channel: "beta".into(),
+        test_build: None,
         source: "a".repeat(40),
         os: "linux".into(),
         os_version: "Linux".into(),
@@ -309,6 +310,23 @@ fn payload_character_limits_and_metadata_are_explicit() {
         .meta
         .summary()
         .contains("Ubuntu 26.04.1 · wayland · GNOME"));
+}
+#[test]
+fn only_a_test_build_names_its_contents_in_the_report() {
+    let published = meta();
+    let sent = serde_json::to_value(&published).unwrap();
+    assert!(sent.get("test_build").is_none());
+    assert!(!published.summary().contains("test build"));
+    let shared = Metadata {
+        test_build: Some("main 5fb49b5e + #3107".into()),
+        ..published
+    };
+    let sent = serde_json::to_value(&shared).unwrap();
+    assert_eq!(sent["test_build"], "main 5fb49b5e + #3107");
+    assert_eq!(sent["channel"], "beta");
+    assert!(shared
+        .summary()
+        .contains("beta · test build: main 5fb49b5e + #3107"));
 }
 #[test]
 fn png_jpeg_and_clipboard_bmp_have_real_png_payloads_and_removable_previews() {

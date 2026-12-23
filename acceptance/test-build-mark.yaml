@@ -1,0 +1,25 @@
+# #4182: a shared build of main plus repairs says so where its version is shown.
+appearance: light
+build_test_build: 'main 5fb49b5e + #3107 + card 32 + #3797 + #4179'
+preferences:
+  note_open_mode: read
+  settings_section: updates
+note: |
+  # Garden ledger
+
+  Seed orders and planting dates.
+region: [282, 60, 800, 600]
+ready_text: Garden ledger
+steps:
+  - id: updates-name-the-test-build
+    keys: [comma]
+    mods: [ctrl]
+    wait: 1.2
+    # OCR does not always read the small tag; its amber fill is counted instead
+    # (about 1100 pixels with the tag, under 60 without it).
+    text: ['#3107', card 32, '#4179']
+    pixels:
+      region: [485, 155, 580, 400]
+      expression: 'r>0.85 && r<0.96 && r-b>0.03 && r-b<0.12 && r>g && g>b && abs(r-g)<0.05 ? 1 : 0'
+      min: 700
+      max: 3000

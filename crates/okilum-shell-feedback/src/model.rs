@@ -235,6 +235,9 @@ pub struct Metadata {
     pub version: String,
     pub build: String,
     pub channel: String,
+    /// What a test build is made of; absent in a published build (#4182).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_build: Option<String>,
     pub source: String,
     pub os: String,
     pub os_version: String,
@@ -261,10 +264,14 @@ impl Metadata {
         .collect::<Vec<_>>()
         .join(" · ");
         format!(
-            "{} · Build {} · {} · {} · {} · {} · {}×{} @{}× · {}{}",
+            "{} · Build {} · {}{} · {} · {} · {} · {}×{} @{}× · {}{}",
             self.version,
             self.build,
             self.channel,
+            self.test_build
+                .as_ref()
+                .map(|mark| format!(" · test build: {mark}"))
+                .unwrap_or_default(),
             self.source,
             self.os_version,
             self.arch,

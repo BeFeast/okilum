@@ -6,6 +6,18 @@ use gpui::{App, ClipboardItem, Menu, MenuItem};
 
 gpui::actions!(okilum, [CopyVersionInfo]);
 
+/// What a test build is made of, `main 5fb49b5e + #3107` (#4182): a local build
+/// of main plus repairs that are not in it yet. `None` in a published build.
+/// It says nothing about updates: the channel and the feed stay as they are.
+pub(crate) fn test_build() -> Option<&'static str> {
+    Some(env!("OKILUM_TEST_BUILD")).filter(|mark| !mark.is_empty())
+}
+
+/// ` · Test build` for the visible one-line forms, else nothing.
+pub(crate) fn test_build_part() -> &'static str {
+    test_build().map_or("", |_| " · Test build")
+}
+
 pub(crate) fn install(cx: &mut App) {
     crate::reader_feedback::install(cx);
     cx.on_action(|_: &CopyVersionInfo, cx| copy(cx));
@@ -56,7 +68,7 @@ pub(crate) fn report_with(package: Option<&str>, channel_name: &str) -> String {
     #[cfg(target_os = "linux")]
     let channel_name = display_channel(channel_name);
     format!(
-        "Okilum {} ({}) — {} {} — {} — source {}",
+        "Okilum {} ({}) — {} {} — {} — source {}{}",
         env!("OKILUM_RELEASE_VERSION"),
         build_part(
             env!("OKILUM_BUILD_VERSION"),
@@ -68,6 +80,9 @@ pub(crate) fn report_with(package: Option<&str>, channel_name: &str) -> String {
         arch(),
         install,
         source(env!("OKILUM_SOURCE_COMMIT")),
+        test_build()
+            .map(|mark| format!(" — test build: {mark}"))
+            .unwrap_or_default(),
     )
 }
 

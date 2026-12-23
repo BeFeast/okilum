@@ -33,6 +33,9 @@ mod desktop_app_menu;
 mod draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
+#[cfg(test)]
+#[path = "../build/test_build.rs"]
+mod test_build;
 use okilum_shell_kit::headless_probe;
 use okilum_shell_logs::{kubernetes_workspace, reader_log_kubernetes, reader_log_sftp};
 #[cfg(target_os = "linux")]

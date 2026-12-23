@@ -40,11 +40,43 @@ pub struct UpdateControls {
 
 pub struct UpdatesSection {
     pub version_line: String,
+    /// What a test build is made of; `None` in a published build.
+    pub test_build: Option<&'static str>,
     /// `None` when updates are not available in this build.
     pub controls: Option<UpdateControls>,
     /// Only read when `controls` is `None`.
     pub repair: Option<String>,
     pub on_retry_repair: Action,
+}
+
+/// The "Test build" tag over what the build is made of (#4182), worded and
+/// coloured as in OK Player.
+fn test_build_mark(mark: &'static str, cx: &App) -> impl IntoElement {
+    let p = brand::palette(cx);
+    v_flex()
+        .debug_selector(|| "settings-test-build".into())
+        .gap_1()
+        .items_start()
+        .child(
+            div()
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(p.warning.opacity(0.45))
+                .bg(p.warning.opacity(0.14))
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.warning)
+                .child("Test build"),
+        )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(12.))
+                .text_color(p.text_muted)
+                .child(mark),
+        )
 }
 
 pub fn updates_section(content: Div, section: UpdatesSection, cx: &App) -> AnyElement {
@@ -55,6 +87,7 @@ pub fn updates_section(content: Div, section: UpdatesSection, cx: &App) -> AnyEl
             .text_color(p.text_muted)
             .child(section.version_line),
     );
+    let content = content.children(section.test_build.map(|mark| test_build_mark(mark, cx)));
     if let Some(controls) = section.controls {
         let UpdateControls {
             beta,

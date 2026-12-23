@@ -95,9 +95,10 @@ impl WelcomeEntry for Entry {
 
     fn version_line() -> String {
         format!(
-            "Version {} · {}",
+            "Version {} · {}{}",
             env!("OKILUM_RELEASE_VERSION"),
-            crate::updater::channel()
+            crate::updater::channel(),
+            crate::version_info::test_build_part()
         )
     }
 

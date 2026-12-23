@@ -1862,6 +1862,8 @@ def run_app(args, scenario, output, result):
             build_env['OKILUM_BUILD_VERSION'] = str(version)
         if 'build_change_history' in scenario:
             build_env['OKILUM_CHANGE_HISTORY'] = scenario['build_change_history']
+        if 'build_test_build' in scenario:
+            build_env['OKILUM_TEST_BUILD'] = scenario['build_test_build']
         if app == 'okilum-pdf':
             command('cargo', 'build', '-p', 'okilum-pdf-app', '--bin', 'okilum-pdf', cwd=ROOT)
             result['build_seconds'] = round(time.monotonic() - start, 3)

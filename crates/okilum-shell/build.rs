@@ -2,6 +2,8 @@ use std::{env, path::PathBuf, process::Command};
 
 #[path = "build/change_history.rs"]
 mod change_history;
+#[path = "build/test_build.rs"]
+mod test_build;
 
 fn run(command: &mut Command) {
     assert!(
@@ -51,6 +53,64 @@ fn embed_change_history() {
     std::fs::write(path, history).expect("cannot embed build change history");
 }
 
+/// Marks a local build of anything but main as a test build (#4182). Only the
+/// dev build scripts set `OKILUM_LOCAL_NOTES`, so a published build never is.
+fn embed_test_build() {
+    println!("cargo:rerun-if-changed=build/test_build.rs");
+    println!("cargo:rerun-if-env-changed=OKILUM_TEST_BUILD");
+    // The acceptance rig builds without a clone and names the mark itself.
+    let mark = match env::var("OKILUM_TEST_BUILD") {
+        Ok(mark) => mark,
+        Err(_) if env::var("OKILUM_LOCAL_NOTES").as_deref() == Ok("1") => {
+            test_build_mark().unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    };
+    println!("cargo:rustc-env=OKILUM_TEST_BUILD={mark}");
+}
+
+fn test_build_mark() -> Option<String> {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    };
+    // Not HEAD: Cargo reruns this script when the variable changes, not a ref.
+    let Ok(source) = env::var("OKILUM_SOURCE_COMMIT") else {
+        return Some(test_build::summary(None, ""));
+    };
+    let log = git(&[
+        "log",
+        "--first-parent",
+        "--format=%H %s",
+        "-n",
+        "200",
+        &source,
+        "--",
+    ])
+    .unwrap_or_default();
+    // The clone's origin/main can be older than the main this build is made of.
+    let base = match test_build::combined_base(&log) {
+        Some(base) => Some(base.to_owned()),
+        None => git(&["merge-base", &source, "refs/remotes/origin/main"])
+            .map(|base| base.trim().to_owned()),
+    };
+    let Some(base) = base else {
+        return Some(test_build::summary(None, ""));
+    };
+    let subjects = git(&[
+        "log",
+        "--first-parent",
+        "--format=%s",
+        &format!("{base}..{source}"),
+        "--",
+    ])?;
+    (!subjects.is_empty()).then(|| test_build::summary(Some(&base), &subjects))
+}
+
 /// Compiles the Sparkle bridge and links the vendored stock Sparkle.framework.
 fn main() {
     // All desktop platforms mount the same retained native Manager session.
@@ -89,6 +149,7 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build/change_history.rs");
     embed_change_history();
+    embed_test_build();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-env-changed=OKILUM_WINDOWS_ICON");
         let icon = env::var("OKILUM_WINDOWS_ICON")
