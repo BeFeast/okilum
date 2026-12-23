@@ -1823,7 +1823,7 @@ set_stage vendor
 python3 "$reporter" --repair-cache "$root"
 bash scripts/vendor-setup.sh
 bash scripts/vendor-setup.sh --verify
-# The binary links Sparkle, but this app has no feed or updater controller.
+# The binary links Sparkle, which also updates this build from the beta feed.
 # Reuse the release lane's pinned framework loader, not a new download URL.
 archive="$root/Sparkle.tar.xz"
 if [[ ! -f $archive ]]; then python3 scripts/updater/sparkle.py fetch "$archive"; fi
@@ -1882,10 +1882,12 @@ for key, value in {'BUNDLE_ID':'com.befeast.okilum', 'DISPLAY_VERSION':'0.1.' + 
 info = plistlib.loads(template.encode())
 # The updater refuses a newer-numbered beta of these older commits (#3769).
 info['OkilumSourceAncestors'] = ancestors
-# A shared build carries fixes that main does not have yet. Without a feed the
-# app starts no updater, so no beta replaces it at the next Quit.
-if os.environ.get('OKILUM_SPRINT_HOLD_UPDATES') == '1':
-    info.pop('SUFeedURL', None)
+# Without the feed or its key the app starts no updater and Settings offers no
+# updates at all (#4179). The template comes from the built branch, so check it.
+for key, expected in {'SUFeedURL': 'https://updates.befeast.com/okilum/appcast.xml',
+                      'SUPublicEDKey': 'TH/Jc6vRfSSFtR3R2rLqBGBnFylMUWdKJ6dr18Ys8CY='}.items():
+    if info.get(key) != expected:
+        sys.exit(f'Sprint build has no working updates: {key} is {info.get(key)!r}, expected {expected!r}')
 (stage / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
 PY
 # No LaunchServices environment injection; the launcher sets process env.

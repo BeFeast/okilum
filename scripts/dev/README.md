@@ -294,9 +294,9 @@ Log, one line per action: `~/.local/state/okilum-deliver.log`, for example
 Each check also writes `~/.local/state/okilum-deliver/last-check.json` (feed
 build, installed build, time). `~/.local/state/okilum-deliver/hold` makes betas
 wait while a shared local build with unmerged fixes is installed: line one is a
-deadline with an offset, at most 7 days from the last write. On the Mac the
-same build is made with `OKILUM_SPRINT_HOLD_UPDATES=1`, which leaves out the
-update feed, so no downloaded beta is installed at Quit.
+deadline with an offset, at most 7 days from the last write. The Mac has no
+such hold: every Sprint build keeps the update feed (#4179), so a newer beta can
+replace a shared build at Quit; build and install the shared build again then.
 `okilum-beta-deliver --check` prints the feed
 and installed build and changes nothing.
 
