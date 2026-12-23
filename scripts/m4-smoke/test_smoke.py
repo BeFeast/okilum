@@ -479,11 +479,30 @@ class TestSummaryAndDailyLog(unittest.TestCase):
             {"text": "All files", "x": 0.40, "y": 0.92, "w": 0.04, "h": 0.02},
             {"text": "All files", "x": 0.03, "y": 0.02, "w": 0.04, "h": 0.02},
             {"text": "All files moved", "x": 0.03, "y": 0.92, "w": 0.06, "h": 0.02},
+            {"text": "Browse all files", "x": 0.03, "y": 0.92, "w": 0.06, "h": 0.02},
         ]
         self.assertIsNone(lib.find_sidebar_all_files(others))
         x, y = lib.find_sidebar_all_files([*others, {**row, "text": "© All files"}])
         self.assertAlmostEqual(x, 0.055)
         self.assertAlmostEqual(y, 0.93)
+
+    def test_areas_is_found_only_as_the_row_under_the_tree(self) -> None:
+        row = {"text": "88 Areas", "x": 0.02, "y": 0.90, "w": 0.04, "h": 0.02}
+        others = [
+            {"text": "Areas", "x": 0.03, "y": 0.13, "w": 0.04, "h": 0.02},
+            {"text": "Areas", "x": 0.40, "y": 0.90, "w": 0.04, "h": 0.02},
+            {"text": "Other areas", "x": 0.03, "y": 0.90, "w": 0.06, "h": 0.02},
+        ]
+        self.assertIsNone(lib.find_sidebar_areas(others))
+        x, y = lib.find_sidebar_areas([*others, row])
+        self.assertAlmostEqual(x, 0.04)
+        self.assertAlmostEqual(y, 0.91)
+
+    def test_search_palette_is_seen_without_its_title(self) -> None:
+        self.assertTrue(
+            lib.quick_switcher_palette_visible("@index\nT3 unavailable - Choose a T3 connection in Settings")
+        )
+        self.assertTrue(lib.quick_switcher_palette_visible("100+ files - Open - Tab Next section - Esc Clear"))
 
     def test_project_mode_ocr_detects_header_files_button(self) -> None:
         ocr = [

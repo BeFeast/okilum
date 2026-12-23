@@ -103,6 +103,7 @@ steps:
   # A window saved with the retired Areas tab (#3723) keeps the All files choice.
   - id: restore-retired-areas-tab
     restart: session
+    hover: [400, 39]
     state_replace:
       path: reader-ui.json
       before: '"sidebar_tab":"tree"'
