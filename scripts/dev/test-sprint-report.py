@@ -18,6 +18,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from sprint_test_support import fixture_env, fixture_path, fixture_run, sprint_fixture_script, stub_absolute_tools
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/dev/okilum-sprint.sh'
 SOURCE = SCRIPT.read_text().split("<<'SPRINT_REPORTER'\n", 1)[1].split('\nSPRINT_REPORTER\n', 1)[0]
@@ -142,6 +144,39 @@ class SprintTests(unittest.TestCase):
             MODULE['repair_cache'](root.resolve())
             self.assertEqual(output.read_text(), expected)
 
+    def test_sprint_fixture_rejects_external_app_store_and_lock_paths(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as other, \
+                endpoint() as (url, requests):
+            home = Path(directory).resolve()
+            outside = Path(other).resolve()
+            commands = home / 'bin'
+            commands.mkdir()
+            uname = commands / 'uname'
+            uname.write_text('#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n')
+            uname.chmod(0o755)
+            script = home / 'sprint.sh'
+            script.write_text(sprint_fixture_script(SCRIPT.read_text().replace(MODULE['ENDPOINT'], url), home, commands))
+            root = home / 'sprint'
+            root.mkdir()
+            env = fixture_env(home, commands, OKILUM_SPRINT_HOME=str(root),
+                              OKILUM_CHECKOUT=str(home / 'checkout'),
+                              OKILUM_SPRINT_APP=str(home / 'Applications/Okilum.app'))
+            for name, path in (('OKILUM_SPRINT_APP', outside / 'Okilum.app'),
+                               ('MACHINE_LEASE_STORE', outside / 'leases')):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, 'escapes the fixture'):
+                        fixture_env(home, commands, **{name: str(path)})
+                    result = fixture_run(home, ['bash', str(script), 'fix/test'], env=dict(env, **{name: str(path)}),
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 98, result.stdout + result.stderr)
+            (root / 'build.lock').symlink_to(outside, target_is_directory=True)
+            result = fixture_run(home, ['bash', str(script), 'fix/test'], env=env,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 98, result.stdout + result.stderr)
+            self.assertIn('build.lock', result.stdout + result.stderr)
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(requests, [])
+
     def test_fetch_failure_trap_uploads_once_without_checkout_helper(self):
         self.fetch_failure_trap()
 
@@ -165,6 +200,8 @@ class SprintTests(unittest.TestCase):
             mocks = {
                 'uname': '#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n',
                 'cargo': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'log': '#!/bin/bash\nexit 0\n',
                 'git': f'''#!/bin/bash
 if [[ $1 == -C ]]; then shift 2; fi
 case "$1 $2" in
@@ -199,9 +236,13 @@ exec cat
                 path.write_text(text)
                 path.chmod(0o700)
             script = home / 'sprint.sh'
-            script.write_text(SCRIPT.read_text().replace(MODULE['ENDPOINT'], url))
-            env = dict(os.environ, HOME=str(home), TMPDIR=str(temporary), SPRINT_TEST_MISSING_LOG=str(int(missing_stage_log)), SPRINT_TEST_TEE_READY=str(ready), OKILUM_SPRINT_HOME=str(root), OKILUM_CHECKOUT=str(checkout), PATH=str(commands) + os.pathsep + os.environ['PATH'])
-            result = subprocess.run(['bash', str(script), 'fix/test'], env=env, capture_output=True, text=True, timeout=40)
+            script.write_text(sprint_fixture_script(SCRIPT.read_text().replace(MODULE['ENDPOINT'], url), home, commands))
+            env = fixture_env(home, commands, TMPDIR=str(temporary),
+                              SPRINT_TEST_MISSING_LOG=str(int(missing_stage_log)), SPRINT_TEST_TEE_READY=str(ready),
+                              OKILUM_SPRINT_HOME=str(root), OKILUM_CHECKOUT=str(checkout),
+                              OKILUM_SPRINT_APP=str(home / 'Applications/Okilum.app'))
+            result = fixture_run(home, ['bash', str(script), 'fix/test'], env=env,
+                                 capture_output=True, text=True, timeout=40)
             self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
             self.assertEqual(len(requests), 1)
             self.assertIn('fetch FAILED', requests[0].decode())
@@ -686,19 +727,22 @@ class SprintQuitTests(unittest.TestCase):
             (state / 'reporter.py').write_text(SOURCE)
             tools = state / 'bin'
             tools.mkdir()
+            ps_tool = tools / 'ps'
+            ps_tool.write_text('#!/bin/bash\nexit 0\n')
+            ps_tool.chmod(0o755)
             for tool in ['osascript', 'ioreg']:
                 executable = tools / tool
                 executable.write_text('#!/bin/bash\n' + QUIT_MOCKS + '\n' + tool + ' "$@"\n')
                 executable.chmod(0o700)
-            env = dict(os.environ, MOCK_STATE=str(state), MOCK_QUIT=quit, MOCK_IDLE=idle, MOCK_STOPS_ON=stops_on,
-                       MOCK_FOREGROUND='okilum', PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                       MOCK_EXIT_AFTER=str(mock.pop('exit_after', 3)), TMPDIR=str(state))
-            env.update({'MOCK_' + key.upper(): str(value) for key, value in mock.items()})
-            if env_extra:
-                env.update(env_extra)
+            overrides = dict(MOCK_STATE=str(state), MOCK_QUIT=quit, MOCK_IDLE=idle, MOCK_STOPS_ON=stops_on,
+                             MOCK_FOREGROUND='okilum', MOCK_EXIT_AFTER=str(mock.pop('exit_after', 3)))
+            overrides.update({'MOCK_' + key.upper(): str(value) for key, value in mock.items()})
+            overrides.update(env_extra or {})
+            env = fixture_env(state, tools, **overrides)
             command = ('set -Eeuo pipefail\nreporter="$MOCK_STATE/reporter.py"\n' + QUIT_MOCKS + quit_block() +
                        '\nstatus=0; ' + call + ' || status=$?; echo RESULT=$status\nreopen_closed_app\n')
-            result = subprocess.run(['bash', '-c', command], env=env, capture_output=True, text=True, timeout=60)
+            result = fixture_run(state, ['bash', '-c', command], env=env,
+                                 capture_output=True, text=True, timeout=60)
             read = lambda name: (state / name).read_text().split('\n') if (state / name).exists() else []
             self.assertEqual(sorted(p.name for p in state.glob('okilum-launchctl.*')), [], 'temp file removed')
             return (result, [c for c in read('calls') if c], [s for s in read('sleeps') if s],
@@ -992,94 +1036,111 @@ exit {result}
             setup.exchange(first, second)
             self.assertEqual(((first / 'f').read_text(), (second / 'f').read_text()), ('2', '1'))
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ps/AppleScript semantics')
-    def test_native_mac_finds_and_stops_only_the_exact_bundle_executable(self):
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-                return True
-            except ProcessLookupError:
-                return False
-
-        with tempfile.TemporaryDirectory() as directory:
-            app = Path(directory) / 'Okilum.app'
-            qa = Path(directory) / 'QA/Okilum.app'
-            pids = []
-            for executable in (app / 'Contents/MacOS/okilum', app / 'Contents/MacOS/okilum-sync-supervisor',
-                               qa / 'Contents/MacOS/okilum'):
-                executable.parent.mkdir(parents=True, exist_ok=True)
-                # copy, not copy2: /bin/sleep carries SIP flags that chflags refuses.
-                shutil.copy('/bin/sleep', executable)
-                # Orphaned to launchd, which reaps it: no zombie left in ps.
-                started = subprocess.run(['/bin/bash', '-c', '"$0" 120 >/dev/null 2>&1 & echo $!', str(executable)],
-                                         check=True, capture_output=True, text=True)
-                pids.append(int(started.stdout))
-            target, helper, copy = pids
-            try:
-                # This native test isolates process identity. App-use decisions
-                # are covered above without depending on the runner's desktop.
-                env = dict(os.environ, OKILUM_SPRINT_QUIT_WAIT='1', OKILUM_SPRINT_IDLE_WAIT='0',
-                           OKILUM_SPRINT_TERM_GRACE='5')
-                command = ('set -Eeuo pipefail\napp="$1"\n' + quit_block() +
-                           '\nread_app_activity() { APP_ACTIVITY=background; APP_IDLE=900; }\n'
-                           '\nprintf "pids=%s\\n" "$(installed_app_pids | tr "\\n" " ")"'
-                           '\nstatus=0; stop_installed_app || status=$?; echo RESULT=$status\n')
-                result = subprocess.run(['/bin/bash', '-c', command, 'native', str(app)], env=env,
-                                        capture_output=True, text=True, timeout=60)
-                self.assertIn(f'pids={target} \n', result.stdout, result.stderr)
-                self.assertIn('RESULT=0', result.stdout, result.stderr)
-                self.assertIn('SIGTERM', result.stdout)
-                self.assertFalse(alive(target))
-                self.assertTrue(alive(helper), 'the Sync helper keeps running')
-                self.assertTrue(alive(copy), 'a copy elsewhere keeps running')
-            finally:
-                for pid in pids:
-                    if alive(pid):
-                        os.kill(pid, 9)
-
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ps semantics')
-    def test_native_mac_restarts_only_the_snapshotted_sync_helper(self):
-        def alive(pid):
-            try:
-                os.kill(pid, 0)
-                return True
-            except ProcessLookupError:
-                return False
+    @contextlib.contextmanager
+    def native_processes(self, state):
+        # Use the compiler inside the selected developer directory. Invoking
+        # the /usr/bin shim on a Mac without tools can open the installer UI.
+        env = fixture_env(state, state / 'bin')
+        selected = fixture_run(state, ['/usr/bin/xcode-select', '-p'], env=env,
+                               capture_output=True, text=True, timeout=10)
+        if selected.returncode != 0:
+            self.skipTest('macOS process fixtures require an installed clang and macOS SDK')
+        developer = Path(selected.stdout.strip())
+        candidates = (
+            (developer / 'Toolchains/XcodeDefault.xctoolchain/usr/bin/clang',
+             developer / 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'),
+            (developer / 'usr/bin/clang', developer / 'SDKs/MacOSX.sdk'),
+        )
+        for clang, sdk in candidates:
+            if clang.is_file() and os.access(clang, os.X_OK) and sdk.is_dir():
+                break
+        else:
+            self.skipTest('No clang and macOS SDK found in the selected developer directory')
+        source = state / 'sleeper.c'
+        source.write_text('#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n')
+        binary = state / 'sleeper'
+        compiled = fixture_run(state, [str(clang), '-isysroot', str(sdk), str(source), '-o', str(binary)],
+                               env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        processes = []
 
         def start(executable):
-            # Orphaned to launchd, which reaps it: no zombie left in ps.
-            started = subprocess.run(['/bin/bash', '-c', '"$0" 120 >/dev/null 2>&1 & echo $!', str(executable)],
-                                     check=True, capture_output=True, text=True)
-            return int(started.stdout)
+            fixture_path(state, executable)
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            if not executable.exists():
+                shutil.copyfile(binary, executable)
+                executable.chmod(0o755)
+            process = subprocess.Popen([str(executable)], cwd=state, env=env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Reap before ps can mistake a terminated child for a live helper.
+            waiter = threading.Thread(target=process.wait)
+            waiter.start()
+            processes.append((process, waiter))
+            return process
 
+        try:
+            yield start
+        finally:
+            for process, waiter in processes:
+                if process.poll() is None:
+                    process.terminate()
+                waiter.join(timeout=5)
+                if waiter.is_alive():
+                    process.kill()
+                    waiter.join()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native macOS ps semantics')
+    def test_native_mac_finds_and_stops_only_the_exact_bundle_executable(self):
         with tempfile.TemporaryDirectory() as directory:
-            app = Path(directory) / 'Okilum.app'
-            helper = app / 'Contents/MacOS/okilum-sync-supervisor'
-            helper.parent.mkdir(parents=True)
-            # copy, not copy2: /bin/sleep carries SIP flags that chflags refuses.
-            shutil.copy('/bin/sleep', helper)
-            old = start(helper)
-            pids = [old]
-            try:
-                block = quit_block()
-                snapshot = subprocess.run(['/bin/bash', '-c', 'set -Eeuo pipefail\napp="$1"\n' + block +
-                                           '\nbundle_processes okilum-sync-supervisor', 'native', str(app)],
-                                          check=True, capture_output=True, text=True).stdout
-                self.assertRegex(snapshot, rf'^{old} \w{{3}} \w{{3}} +\d+ \d\d:\d\d:\d\d \d{{4}}\n$')
-                new = start(helper)  # e.g. launchd already started the new bundle's helper
-                pids.append(new)
-                env = dict(os.environ, OKILUM_SPRINT_SYNC_HELPER_WAIT='5')
-                result = subprocess.run(['/bin/bash', '-c', 'set -Eeuo pipefail\napp="$1"\n' + block +
-                                         '\nrestart_old_sync_helper "$2"; echo RESULT=$?', 'native', str(app), snapshot],
-                                        env=env, capture_output=True, text=True, timeout=60)
+            state = Path(directory).resolve()
+            app = state / 'Okilum.app'
+            qa = state / 'QA/Okilum.app'
+            with self.native_processes(state) as start:
+                target = start(app / 'Contents/MacOS/okilum')
+                helper = start(app / 'Contents/MacOS/okilum-sync-supervisor')
+                copy = start(qa / 'Contents/MacOS/okilum')
+                env = fixture_env(state, state / 'bin', OKILUM_SPRINT_APP=str(app),
+                                  OKILUM_SPRINT_QUIT_WAIT='1', OKILUM_SPRINT_IDLE_WAIT='0',
+                                  OKILUM_SPRINT_TERM_GRACE='5')
+                command = ('set -Eeuo pipefail\napp="$OKILUM_SPRINT_APP"\n' + quit_block() +
+                           '\nread_app_activity() { APP_ACTIVITY=background; APP_IDLE=900; }\n'
+                           'remember_sparkle_installer() { :; }\n'
+                           'osascript() { echo quit > "$HOME/native-quit-calls"; }\n'
+                           'printf "pids=%s\\n" "$(installed_app_pids | tr "\\n" " ")"\n'
+                           'status=0; stop_installed_app || status=$?; echo RESULT=$status\n')
+                result = fixture_run(state, ['/bin/bash', '-c', command], env=env,
+                                     capture_output=True, text=True, timeout=60)
+                self.assertIn(f'pids={target.pid} \n', result.stdout, result.stderr)
                 self.assertIn('RESULT=0', result.stdout, result.stderr)
-                self.assertIn(f'(pid {old})', result.stdout)
-                self.assertFalse(alive(old))
-                self.assertTrue(alive(new), 'a helper started after the snapshot is not signalled')
-            finally:
-                for pid in pids:
-                    if alive(pid):
-                        os.kill(pid, 9)
+                self.assertEqual((state / 'native-quit-calls').read_text(), 'quit\n')
+                self.assertIn('SIGTERM', result.stdout)
+                self.assertEqual(target.wait(timeout=5), -15)
+                self.assertIsNone(helper.poll(), 'the Sync helper keeps running')
+                self.assertIsNone(copy.poll(), 'a copy elsewhere keeps running')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native macOS ps semantics')
+    def test_native_mac_restarts_only_the_snapshotted_sync_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            app = state / 'Okilum.app'
+            helper = app / 'Contents/MacOS/okilum-sync-supervisor'
+            with self.native_processes(state) as start:
+                old = start(helper)
+                env = fixture_env(state, state / 'bin', OKILUM_SPRINT_APP=str(app), OKILUM_SPRINT_SYNC_HELPER_WAIT='5')
+                block = ('set -Eeuo pipefail\napp="$OKILUM_SPRINT_APP"\n' + quit_block() +
+                         '\nlaunchctl() { echo "$*" > "$HOME/native-launchctl-calls"; }\n')
+                snapshot = fixture_run(state, ['/bin/bash', '-c', block + 'bundle_processes okilum-sync-supervisor'],
+                                       env=env, check=True, capture_output=True, text=True, timeout=20).stdout
+                self.assertRegex(snapshot, rf'^{old.pid} \w{{3}} \w{{3}} +\d+ \d\d:\d\d:\d\d \d{{4}}\n$')
+                new = start(helper)
+                result = fixture_run(state, ['/bin/bash', '-c', block +
+                                               'restart_old_sync_helper "$1"; echo RESULT=$?', 'native', snapshot],
+                                     env=env, capture_output=True, text=True, timeout=60)
+                self.assertIn('RESULT=0', result.stdout, result.stderr)
+                self.assertIn(f'(pid {old.pid})', result.stdout)
+                self.assertIn('kickstart gui/', (state / 'native-launchctl-calls').read_text())
+                self.assertEqual(old.wait(timeout=5), -15)
+                self.assertIsNone(new.poll(), 'a helper started after the snapshot is not signalled')
 
 
 class SprintTargetAndSwapTests(unittest.TestCase):
@@ -1118,16 +1179,18 @@ class SprintTargetAndSwapTests(unittest.TestCase):
         return script[start:end]
 
     def run_helpers(self, state, body, env=None, mocks=None):
-        (state / 'reporter.py').write_text(SOURCE)
         tools = state / 'bin'
         tools.mkdir(exist_ok=True)
-        for name, content in (mocks or {}).items():
+        (state / 'reporter.py').write_text(stub_absolute_tools(SOURCE, state, tools))
+        mocks = {
+            'ps': '#!/bin/bash\ncase "$*" in -axo*|"-ww -axo command=") exit 0;; esac\nexec /bin/ps "$@"\n',
+            **(mocks or {}),
+        }
+        for name, content in mocks.items():
             tool = tools / name
             tool.write_text(content)
             tool.chmod(0o755)
-        run_env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], TMPDIR=str(state))
-        if env:
-            run_env.update(env)
+        run_env = fixture_env(state, tools, **(env or {}))
         script = (
             'set -Eeuo pipefail\n'
             f'reporter={shlex.quote(str(state / "reporter.py"))}\n'
@@ -1135,15 +1198,16 @@ class SprintTargetAndSwapTests(unittest.TestCase):
             'SPRINT_BUNDLE_ID=com.befeast.okilum\n'
             'restore_on_failure=0\n'
             'lsregister=""\n'
+            'legacy_app="$HOME/Legacy/Okilum.app"\n'
             + self.sprint_helpers_block()
             + '\n'
             + body
             + '\n'
         )
-        return subprocess.run(['bash', '-c', script], env=run_env, capture_output=True, text=True, timeout=30)
+        return fixture_run(state, ['bash', '-c', script], env=run_env, capture_output=True, text=True, timeout=30)
 
     @contextlib.contextmanager
-    def sprint_flow(self):
+    def sprint_flow(self, lease_rc=None, worker_rc=None):
         # Execute the actual entry point while modeling the signed build and Mac commands.
         with tempfile.TemporaryDirectory() as directory, endpoint() as (url, _):
             home = Path(directory).resolve()
@@ -1179,8 +1243,15 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 f'<rss xmlns:sparkle="{MODULE["SPARKLE"][1:-1]}">'
                 '<channel><item><sparkle:version>100</sparkle:version></item></channel></rss>'
             )
-            subprocess.run(['tar', '-cf', str(home / 'tools.tar'), 'scripts/dev/mac-heavy-build.py',
-                            'scripts/m4-smoke/sprint_start.py', 'scripts/m4-smoke/lib.py'], cwd=ROOT, check=True)
+            tools = home / 'bin'
+            tools.mkdir()
+            archive_root = home / 'archive'
+            archived = ('scripts/dev/mac-heavy-build.py', 'scripts/m4-smoke/sprint_start.py', 'scripts/m4-smoke/lib.py')
+            for name in archived:
+                destination = archive_root / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(stub_absolute_tools((ROOT / name).read_text(), home, tools))
+            subprocess.run(['tar', '-cf', str(home / 'tools.tar'), *archived], cwd=archive_root, check=True)
             (home / 'fast-sparkle.py').write_text(
                 'import runpy, sys\nfrom pathlib import Path\nfrom types import SimpleNamespace\n'
                 'reporter, _, app, seen = sys.argv[1:]\n'
@@ -1192,8 +1263,6 @@ class SprintTargetAndSwapTests(unittest.TestCase):
                 '    with (Path.home() / "events").open("a") as log: log.write("sparkle-timeout\\n")\n'
                 '    sys.exit(75)\n'
             )
-            tools = home / 'bin'
-            tools.mkdir()
             commands = {
                 'uname': 'if [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi',
                 'security': r'''printf '"%s"\n' "$OKILUM_SIGNING_IDENTITY"''',
@@ -1203,6 +1272,7 @@ profile="$CARGO_TARGET_DIR/aarch64-apple-darwin/sprint"
 mkdir -p "$profile"
 case "$*" in
     'build '*'-p okilum-shell')
+        if [[ -n $SPRINT_TEST_WORKER_RC ]]; then exit "$SPRINT_TEST_WORKER_RC"; fi
         echo compile >> "$HOME/events"
         read -r owner _ < "$HOME/sprint/build.lock/owner"
         echo "build-owner $owner" >> "$HOME/events"
@@ -1219,6 +1289,29 @@ esac
                 'curl': 'cat "$HOME/appcast"',
                 'xcrun': 'echo test-sdk',
                 'ditto': 'cp -R "$1" "$2"',
+                'lsregister': f'''
+case "$1" in
+    -dump) exit 0 ;;
+    -f|-u)
+        {shlex.quote(sys.executable)} -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).resolve().is_relative_to(pathlib.Path.home())' "$2" || exit 98
+        printf '%s %s\\n' "$1" "$2" >> "$HOME/lsregister-calls" ;;
+    *) exit 99 ;;
+esac
+''',
+                'PlistBuddy': f'''exec {shlex.quote(sys.executable)} -c '
+import pathlib, plistlib, sys
+path = pathlib.Path(sys.argv[2]).resolve()
+assert path.is_relative_to(pathlib.Path.home())
+if not path.is_file():
+    sys.exit(1)
+value = plistlib.loads(path.read_bytes()).get(sys.argv[1].split(":")[-1])
+if value is None:
+    sys.exit(1)
+print(value)
+' "$2" "$3"''',
+                'spctl': 'exit 0',
+                'log': 'exit 0',
+                'ioreg': "exit 1",
                 'plutil': 'exit 0',
                 'osascript': 'rm "$HOME/app-open"; echo quit >> "$HOME/events"',
                 'open': 'echo reopen >> "$HOME/events"',
@@ -1242,8 +1335,11 @@ while [[ $1 != -- ]]; do shift; done
 shift
 touch "$HOME/queue-held"
 echo lease-start >> "$HOME/events"
+case $SPRINT_TEST_LEASE_RC in
+    1|4) rm "$HOME/queue-held"; exit "$SPRINT_TEST_LEASE_RC" ;;
+esac
 "$@"
-rc=$?
+rc=${SPRINT_TEST_LEASE_RC:-$?}
 echo lease-end >> "$HOME/events"
 rm "$HOME/queue-held"
 for lock in "$HOME"/sprint/build.lock "$HOME"/Applications/.okilum-sprint-*.noindex/target.lock; do
@@ -1307,17 +1403,18 @@ exec {shlex.quote(sys.executable)} "$@"
             script = home / 'sprint.sh'
             source = SCRIPT.read_text().replace(MODULE['ENDPOINT'], url)
             source = re.sub(r'^origin_pattern=.*$', "origin_pattern='^SprintFixture$'", source, flags=re.M)
-            script.write_text(source)
-            env = dict(os.environ, HOME=str(home), TMPDIR=directory, OKILUM_SPRINT_HOME=str(root),
+            script.write_text(sprint_fixture_script(source, home, tools))
+            env = fixture_env(home, tools, OKILUM_SPRINT_HOME=str(root),
                        OKILUM_CHECKOUT=str(home / 'checkout'), OKILUM_SPRINT_APP=str(app),
                        OKILUM_SIGNING_IDENTITY='Developer ID Application: Sprint Fixture (TESTTEAM01)',
-                       OKILUM_SPRINT_IDLE_WAIT='0', PATH=str(tools) + os.pathsep + os.environ['PATH'])
+                       OKILUM_SPRINT_IDLE_WAIT='0', SPRINT_TEST_LEASE_RC=str(lease_rc or ''),
+                       SPRINT_TEST_WORKER_RC=str(worker_rc or ''))
             def run(wrapped=False, no_launch=False):
                 command = ['bash', str(script), 'fix/test']
                 if wrapped:
                     command = [str(tools / 'machine-lease'), 'build', '--machine', 'm4', '--', *command]
-                return subprocess.run(command, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch))),
-                                      text=True, capture_output=True, timeout=20)
+                return fixture_run(home, command, env=dict(env, OKILUM_SPRINT_NO_LAUNCH=str(int(no_launch))),
+                                   text=True, capture_output=True, timeout=35)
             yield home, app, work / 'next-Okilum.app', run
 
     def test_fresh_build_executes_both_cache_trims_and_assembles_signed_bundle(self):
@@ -1331,6 +1428,30 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertTrue((app / 'Contents/Resources/Okilum.icns').is_file())
             self.assertTrue((app / 'Contents/Frameworks/libpdfium.dylib').is_file())
             self.assertTrue((app / 'Contents/Library/LaunchAgents/sync.plist').is_file())
+            self.assertIn(f'-f {app}', (home / 'lsregister-calls').read_text().splitlines())
+            self.assertNotRegex((home / 'sprint.sh').read_text(), r'/System/[^\n]*LaunchServices[^\n]*lsregister')
+
+    def test_build_queue_failures_keep_lease_status_without_filing_build_report(self):
+        for status in (1, 4, 6, 7):
+            with self.subTest(status=status), self.sprint_flow(lease_rc=status) as (home, app, next_app, run):
+                result = run()
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, status, output)
+                self.assertIn(f'Sprint build queue ended before completion (exit {status})', output)
+                self.assertNotIn('Sprint FAILED', output)
+                self.assertNotIn('Sprint report:', output)
+                self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+                self.assertFalse(next_app.exists())
+                self.assertFalse((home / 'sprint/build.lock').exists())
+                self.assertFalse((next_app.parent / 'target.lock').exists())
+
+    def test_worker_failure_with_same_status_as_queue_error_still_reports(self):
+        with self.sprint_flow(worker_rc=1) as (_, _, _, run):
+            result = run()
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn('Sprint FAILED at stage build (exit 1)', output)
+            self.assertIn('Sprint report:', output)
 
     def test_build_queue_and_heavy_lock_release_before_idle_wait_with_sprint_locks_held(self):
         with self.sprint_flow() as (home, _, _, run):
@@ -1626,7 +1747,7 @@ exec {shlex.quote(sys.executable)} "$@"
             ok = self.run_helpers(
                 state,
                 f'HOME={shlex.quote(str(home))}\nroot={shlex.quote(str(root))}\n'
-                'legacy_app=/nonexistent/Okilum.app\nresolve_target_app\nprintf "APP=%s\\n" "$app"\n',
+                'legacy_app="$HOME/Legacy/Okilum.app"\nresolve_target_app\nprintf "APP=%s\\n" "$app"\n',
                 env={'OKILUM_SPRINT_APP': str(custom)},
                 mocks={'ps': ps_mock},
             )
@@ -1636,7 +1757,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 res = self.run_helpers(
                     state,
                     f'HOME={shlex.quote(str(home))}\nroot={shlex.quote(str(root))}\n'
-                    'legacy_app=/nonexistent/Okilum.app\nresolve_target_app\n',
+                    'legacy_app="$HOME/Legacy/Okilum.app"\nresolve_target_app\n',
                     env={'OKILUM_SPRINT_APP': str(bad)},
                     mocks={'ps': ps_mock},
                 )
@@ -2044,7 +2165,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 state,
                 f'HOME={shlex.quote(str(home))}\n'
                 f'root={shlex.quote(str(root))}\n'
-                'legacy_app=/nonexistent/Okilum.app\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
                 'resolve_target_app\n',
                 mocks={'ps': ps_mock},
             )
@@ -2055,7 +2176,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 state,
                 f'HOME={shlex.quote(str(home))}\n'
                 f'root={shlex.quote(str(root))}\n'
-                'legacy_app=/nonexistent/Okilum.app\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
                 'resolve_target_app\n',
                 env={'OKILUM_SPRINT_APP': str(bogus)},
                 mocks={'ps': ps_mock},
@@ -2074,7 +2195,7 @@ exec {shlex.quote(sys.executable)} "$@"
                 state,
                 f'HOME={shlex.quote(str(home))}\n'
                 f'root={shlex.quote(str(root))}\n'
-                'legacy_app=/nonexistent/Okilum.app\n'
+                'legacy_app="$HOME/Legacy/Okilum.app"\n'
                 'resolve_target_app\n',
                 mocks={'ps': '#!/bin/bash\nexit 1\n'},
             )
@@ -2713,7 +2834,8 @@ exec {shlex.quote(sys.executable)} "$@"
 
             # Embedded reporter collect() must also never execute Contents/MacOS/okilum when NO_LAUNCH=1.
             ctx = {'root': str(root), 'app': str(app), 'build_log': str(state / 'b.log'), 'stage_log': str(state / 's.log')}
-            with patch.dict(os.environ, {'OKILUM_SPRINT_NO_LAUNCH': '1'}):
+            with patch.dict(os.environ, {'OKILUM_SPRINT_NO_LAUNCH': '1', 'HOME': str(state)}), \
+                    patch.dict(MODULE, {'run': lambda *_args, **_kwargs: 'stubbed diagnostics'}):
                 report = MODULE['collect'](ctx, 'launch')
             self.assertNotIn('Direct binary execution', report)
             self.assertFalse(binary_calls.exists(), 'collect(launch) must not run okilum binary under NO_LAUNCH=1')

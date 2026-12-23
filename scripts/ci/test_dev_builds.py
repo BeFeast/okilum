@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +19,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 MAC = ROOT / 'scripts/dev/okilum-sprint.sh'
 LINUX = ROOT / 'scripts/dev/okilum-dev-linux.sh'
+
+
+sys.path.insert(0, str(ROOT / 'scripts/dev'))
+from sprint_test_support import fixture_env, fixture_run, sprint_fixture_script
 
 
 def embedded(script, marker):
@@ -282,6 +287,8 @@ class MacSprintFlow(unittest.TestCase):
             mocks = {
                 'uname': '#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n',
                 'cargo': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'log': '#!/bin/bash\nexit 0\n',
                 'git': '''#!/bin/bash
 if [[ $1 == -C ]]; then shift 2; fi
 case "$1 $2" in
@@ -296,11 +303,11 @@ esac
                 path.write_text(text)
                 path.chmod(0o700)
             script = home / 'sprint.sh'
-            script.write_text(MAC.read_text().replace(MAC_HELPER['ENDPOINT'], url))
-            env = dict(os.environ, HOME=str(home), TMPDIR=directory, OKILUM_SPRINT_HOME=str(root),
-                       OKILUM_CHECKOUT=str(checkout), PATH=str(commands) + os.pathsep + os.environ['PATH'])
-            result = subprocess.run(['bash', str(script), 'fix/test'], env=env, capture_output=True,
-                                    text=True, timeout=60)
+            script.write_text(sprint_fixture_script(MAC.read_text().replace(MAC_HELPER['ENDPOINT'], url), home, commands))
+            env = fixture_env(home, commands, OKILUM_SPRINT_HOME=str(root),
+                              OKILUM_CHECKOUT=str(checkout), OKILUM_SPRINT_APP=str(home / 'Applications/Okilum.app'))
+            result = fixture_run(home, ['bash', str(script), 'fix/test'], env=env, capture_output=True,
+                                 text=True, timeout=60)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 42, output)
             self.assertEqual(output.count('Removed a stale build lock'), 2, output)
@@ -365,6 +372,8 @@ class MacSprintBundleTools(unittest.TestCase):
             mocks = {
                 'uname': '#!/bin/bash\nif [[ $1 == -s ]]; then echo Darwin; else echo arm64; fi\n',
                 'cargo': '#!/bin/bash\nexit 0\n',
+                'codesign': '#!/bin/bash\nexit 0\n',
+                'log': '#!/bin/bash\nexit 0\n',
                 'git': '#!/bin/bash\nif [[ $1 == -C ]]; then shift 2; fi\n'
                        'case "$1 $2" in\n \'remote get-url\') echo ssh://git@10.10.0.27:2222/BeFeast/okilum.git;;\n'
                        ' \'fetch origin\') exit 42;;\n *) exit 0;;\nesac\n',
@@ -373,12 +382,13 @@ class MacSprintBundleTools(unittest.TestCase):
                 (commands / name).write_text(text)
                 (commands / name).chmod(0o700)
             script = home / 'sprint.sh'
-            script.write_text(MAC.read_text().replace(MAC_HELPER['ENDPOINT'], url))
-            env = dict(os.environ, HOME=str(home), TMPDIR=directory, OKILUM_SPRINT_HOME=str(root),
-                       OKILUM_CHECKOUT=str(checkout), PATH=str(commands) + os.pathsep + os.environ['PATH'])
+            script.write_text(sprint_fixture_script(MAC.read_text().replace(MAC_HELPER['ENDPOINT'], url), home, commands))
+            env = fixture_env(home, commands, OKILUM_SPRINT_HOME=str(root),
+                              OKILUM_CHECKOUT=str(checkout), OKILUM_SPRINT_APP=str(home / 'Applications/Okilum.app'))
             log = home / 'sprint.log'
-            runbook = f'bash {script} fix/test 2>&1 | tee {log}; echo "pipeline=$? sprint=${{PIPESTATUS[0]}}"'
-            result = subprocess.run(['bash', '-c', runbook], env=env, capture_output=True, text=True, timeout=60)
+            runbook = 'bash "$1" fix/test 2>&1 | tee "$2"; echo "pipeline=$? sprint=${PIPESTATUS[0]}"'
+            result = fixture_run(home, ['bash', '-c', runbook, 'test', str(script), str(log)], env=env,
+                                 capture_output=True, text=True, timeout=60)
             self.assertIn('pipeline=0 sprint=42', result.stdout, result.stdout + result.stderr)
             self.assertIn('Sprint FAILED at stage fetch (exit 42)', log.read_text())
 
@@ -435,6 +445,7 @@ class LinuxInstall(unittest.TestCase):
         return subprocess.run(['bash', '-c', command, 'test', str(home), str(new)],
                               capture_output=True, text=True, env=dict(os.environ, **(env or {})), timeout=30)
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'native Linux flock')
     def test_install_replaces_atomically_and_keeps_the_previous_file(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / 'share/okilum'
@@ -454,6 +465,7 @@ class LinuxInstall(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in target.iterdir()),
                              ['.Okilum.AppImage.update-lock', '.install-lock', 'Okilum.AppImage', 'Okilum.AppImage.previous'])
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'native Linux flock')
     def test_an_active_update_blocks_the_install(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / 'share/okilum'
@@ -522,6 +534,7 @@ class LinuxRestart(unittest.TestCase):
                'WAYLAND_DISPLAY': 'wayland-1', 'HOME': '/home/u'}
         self.assertEqual(LINUX_HELPER['launch_env'](env), {'WAYLAND_DISPLAY': 'wayland-1', 'HOME': '/home/u'})
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'native Linux /proc')
     def test_quit_and_relaunch_a_running_window(self):
         with tempfile.TemporaryDirectory() as directory:
             # /proc shows resolved paths; TMPDIR may contain a symlink.

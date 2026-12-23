@@ -1768,17 +1768,24 @@ finish_heavy_build() {
         exec 9>&-
     fi
 }
+record_sprint_build_exit() {
+    local status=$?
+    finish_heavy_build
+    printf '%s\n' "$status" > "$bootstrap/build-result"
+}
 run_sprint_build() {
-    local worker="$bootstrap/build-sprint.sh" ancestry_rc=0 build_rc=0
+    local worker="$bootstrap/build-sprint.sh" ancestry_rc=0 build_rc=0 worker_rc=
+    local queued=0
     local build_lock_owner=$$
     local command=(bash "$worker")
     if command -v machine-lease >/dev/null; then
         python3 "$reporter" --inside-build-lease "$$" || ancestry_rc=$?
         case $ancestry_rc in
             0) echo 'Using the outer machine build lease.' ;;
-            1) command=(machine-lease build --machine m4 --project okilum --what "Sprint build $build"
+            1) queued=1
+               command=(machine-lease build --machine m4 --project okilum --what "Sprint build $build"
                         --minutes "${OKILUM_SPRINT_BUILD_MINUTES:-10}" -- bash "$worker") ;;
-            *) return "$ancestry_rc" ;;
+            *) build_queue_problem=1; return "$ancestry_rc" ;;
         esac
     fi
     set_stage queue-build
@@ -1790,12 +1797,20 @@ run_sprint_build() {
             stage stage_started started branch sha build previous_plist heavy_build lsregister \
             sprint_manifest SPRINT_BUNDLE_ID build_lock_owner
         declare -f write_context set_stage record_sprint_bundle is_sprint_recorded_bundle \
-            unregister sprint_bundle_tool finish_heavy_build build_sprint_bundle
-        echo 'staged_next_owned=0; heavy_build_active=0; trap finish_heavy_build EXIT'
+            unregister sprint_bundle_tool finish_heavy_build record_sprint_build_exit build_sprint_bundle
+        echo 'staged_next_owned=0; heavy_build_active=0; trap record_sprint_build_exit EXIT'
         echo 'build_sprint_bundle'
     } > "$worker"
     "${command[@]}" || build_rc=$?
     if ((build_rc != 0)); then
+        # Lease statuses can overlap with the worker's own exit codes.
+        if [[ -f $bootstrap/build-result ]]; then
+            read -r worker_rc < "$bootstrap/build-result" || true
+        fi
+        if ((queued)) && [[ $worker_rc != "$build_rc" ]]; then
+            build_queue_problem=1
+            return "$build_rc"
+        fi
         # Preserve the worker's stage for the failure report.
         stage=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "$context") || stage=build
     else
@@ -1810,7 +1825,10 @@ sprint_exit() {
     result=$?
     trap - EXIT INT TERM
     finish_heavy_build
-    if (( result == SPRINT_DEFERRED )); then
+    if (( result != 0 && ${build_queue_problem:-0} )); then
+        printf '\nSprint build queue ended before completion (exit %s).\n' "$result" >&2
+        if (( lock_owned )) && [[ -n $bundle_stage ]]; then unregister "$bundle_stage" || true; fi
+    elif (( result == SPRINT_DEFERRED )); then
         # Not a failure: no report; the next delivery tick retries.
         printf '\nSprint DEFERRED at stage %s (exit %s): app not ready for replacement\n' "$stage" "$result" >&2
     elif (( result != 0 )); then
