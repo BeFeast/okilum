@@ -2209,11 +2209,7 @@ impl Reader {
             trace.event("document_published", serde_json::json!({ "notes": self.vault.notes.len(), "warm": warm, "unreadable": self.vault.unreadable.len() }));
         }
         if let Some(published) = pending.published {
-            if self.first_draw_deadline.is_some() {
-                self.first_publication = Some(published);
-            } else {
-                let _ = published.try_send(());
-            }
+            let _ = published.try_send(());
         }
     }
 
@@ -3382,7 +3378,6 @@ impl Reader {
     /// callbacks: AppKit still orders the window in and activates the app
     /// then, and queued tasks wait ~90 ms for it (#4107).
     pub(crate) fn stage_first_after_draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.release_first_publication();
         if self.first_receiver.is_none() {
             return;
         }
@@ -3390,7 +3385,6 @@ impl Reader {
         window.on_next_frame(move |window, cx| {
             let _ = reader.update(cx, |reader, cx| {
                 reader.stage_first_within(PRELOADED_DOCUMENT_WAIT, window, cx);
-                reader.release_first_publication();
             });
         });
     }
@@ -3451,14 +3445,6 @@ impl Reader {
                     "published": self.document_ready(),
                 }),
             );
-        }
-    }
-
-    /// The window's first draw is done: let the worker go on to reconcile the
-    /// vault. Started before, its reads compete with that draw (#4107).
-    fn release_first_publication(&mut self) {
-        if let Some(published) = self.first_publication.take() {
-            let _ = published.try_send(());
         }
     }
 

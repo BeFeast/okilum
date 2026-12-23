@@ -624,8 +624,6 @@ struct Reader {
     loading: Option<reader_loading::Loading>,
     /// See [`Reader::stage_first_before_draw`].
     first_receiver: Option<reader_loading::FirstReceiver>,
-    /// Held until the first draw ends; see `release_first_publication`.
-    first_publication: Option<async_channel::Sender<()>>,
     /// Set while a new window waits for its first note before its first draw.
     first_draw_deadline: Option<std::time::Instant>,
     queued_edit_note: Option<String>,

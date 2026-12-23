@@ -116,7 +116,6 @@ impl Reader {
             ui_state: Default::default(),
             loading: None,
             first_receiver: None,
-            first_publication: None,
             first_draw_deadline: None,
             queued_edit_note: None,
             pending_link_edit: None,
