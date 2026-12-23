@@ -21,11 +21,10 @@ steps:
     region: [292, 40, 782, 665]
     text: Modules
   - id: sync-settings
-    click_word: Sync
-    click_region: [300, 435, 160, 40]
+    click: [346, 455]
     wait: 2
     region: [292, 40, 782, 665]
-    text: Add computer
+    text: Local vaults
   - id: sync-scrolled
     scroll: [770, 500, 2000]
     wait: 1

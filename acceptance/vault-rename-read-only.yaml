@@ -41,5 +41,5 @@ steps:
     region: [292, 40, 782, 665]
     text_order: [Rename vault, read-only, not changed]
   - id: name-unchanged
-    region: [0, 50, 280, 40]
+    region: [60, 5, 90, 34]
     text: Old Brain

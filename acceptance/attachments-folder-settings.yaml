@@ -35,10 +35,13 @@ steps:
     click_word: Default
     click_region: [750, 90, 320, 600]
     wait: 0.5
-    text: Vault folder
+    region: [900, 590, 180, 120]
+    text: Same folder as note
   - id: pick-vault-folder
-    click_word: Vault
-    click_region: [700, 90, 360, 600]
+    click: [964, 632]
+    wait: 0.5
+  - id: scroll-to-folder-field
+    scroll: [750, 420, 300]
     wait: 0.5
     text: Choose a folder inside this vault
   - id: save-media-folder
@@ -57,7 +60,7 @@ steps:
     wait: 0.5
     text: Copy image
   - id: copy-image
-    click: [495, 476]
+    click: [495, 460]
     wait: 0.6
   - id: focus-reader
     click: [933, 89]

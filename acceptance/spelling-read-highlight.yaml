@@ -41,6 +41,7 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 1.2
+    region: [475, 40, 599, 665]
     text: [Check spelling with LanguageTool]
     text_order:
       - Read mode

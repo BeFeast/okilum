@@ -109,12 +109,9 @@ pub fn find(query: &str) -> Vec<&'static Entry> {
     found
 }
 
-pub fn results(
-    query: &str,
-    selected: usize,
-    on_open: Rc<dyn Fn(&'static Entry, &mut Window, &mut App)>,
-    cx: &App,
-) -> AnyElement {
+pub type OpenEntry = Rc<dyn Fn(&'static Entry, &mut Window, &mut App)>;
+
+pub fn results(query: &str, selected: usize, on_open: OpenEntry, cx: &App) -> AnyElement {
     let p = brand::palette(cx);
     let hover = cx.theme().list_hover;
     let found = find(query);

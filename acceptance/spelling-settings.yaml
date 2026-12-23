@@ -18,6 +18,7 @@ steps:
     keys: [comma]
     mods: [ctrl]
     wait: 1.2
+    region: [475, 40, 599, 665]
     text: [Check spelling with LanguageTool, Okilum sends no note text anywhere]
     text_order:
       - Spelling

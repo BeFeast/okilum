@@ -184,7 +184,11 @@ fn more_menu_rows(
         );
     }
 
-    let group = |label, icon: Icon, rows| Row::Group { label, icon, rows };
+    let group = |label, icon: Icon, rows| Row::Group {
+        label,
+        icon: Box::new(icon),
+        rows,
+    };
     let mut rows = vec![
         group("New", Icon::new(IconName::Plus), new),
         group("Open", Icon::new(IconName::FolderOpen), open),

@@ -83,7 +83,7 @@ pub enum Row {
     Command(Command),
     Group {
         label: &'static str,
-        icon: Icon,
+        icon: Box<Icon>,
         rows: Vec<Row>,
     },
     Separator,
@@ -574,7 +574,7 @@ impl CommandMenu {
                             self.face(
                                 format!("{id}-group-{label}"),
                                 (*label).into(),
-                                Some(icon.clone()),
+                                Some((**icon).clone()),
                                 selected || open,
                                 cx,
                             )
@@ -775,7 +775,7 @@ mod tests {
             Row::Separator,
             Row::Group {
                 label: "New",
-                icon: Icon::new(IconName::Plus),
+                icon: Box::new(Icon::new(IconName::Plus)),
                 rows: vec![
                     command("Note…").full("New note…").words("create").into(),
                     Row::Separator,
