@@ -11,12 +11,16 @@ impl Reader {
             && match self.vault.folders().layout() {
                 Some(layout) => !layout.domains.is_empty(),
                 // The window can paint before the descriptor was read.
-                None => !self.vault.inventory_scanned && self.sidebar.areas.is_some(),
+                None => {
+                    !self.vault.inventory_scanned
+                        && self.vault.entries.is_empty()
+                        && self.sidebar.areas.is_some()
+                }
             }
     }
 
     pub(super) fn shows_areas(&self) -> bool {
-        self.has_areas() && !self.sidebar.all_files && !self.sidebar.files_revealed
+        self.has_areas() && !self.sidebar.all_files() && !self.sidebar.files_revealed
     }
 
     /// The window painted before anything of the vault was read, so whether it
@@ -32,7 +36,7 @@ impl Reader {
     }
 
     /// Kept with the sidebar state, so the next start shows them at once.
-    pub(super) fn publish_areas(&mut self, areas: Option<&Areas>, cx: &mut Context<Self>) {
+    pub(super) fn publish_areas(&mut self, areas: Option<&Arc<Areas>>, cx: &mut Context<Self>) {
         if self.sidebar.areas.as_ref() != areas {
             self.sidebar.areas = areas.cloned();
             self.areas_first = None;
@@ -80,20 +84,18 @@ impl Reader {
                 }
                 return;
             }
-            Op::AllFiles => self.sidebar.all_files = true,
-            Op::Areas => {
-                self.sidebar.all_files = false;
-                self.sidebar.files_revealed = false;
-            }
+            Op::AllFiles => self.sidebar.choose_all_files(true),
+            Op::Areas => self.sidebar.choose_all_files(false),
         }
         self.save_sidebar(cx);
         cx.notify();
     }
 
     pub(super) fn render_areas(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let layout = self.vault.folders().layout().cloned();
+        let folders = self.vault.folders().clone();
+        let layout = folders.layout();
         let selected = self.selected_file().to_owned();
-        let current = layout.as_ref().and_then(|layout| locate(layout, &selected));
+        let current = layout.and_then(|layout| locate(layout, &selected));
         // A note opened from anywhere opens its area once; closing it by hand
         // then holds until another note opens.
         if layout.is_some() && self.sidebar.area_followed != selected {
@@ -105,8 +107,14 @@ impl Reader {
             }
             self.sidebar.area_followed = selected.clone();
         }
-        if let Some(layout) = &layout {
-            if self.sidebar.areas.is_none()
+        // Saved areas can be older than the descriptor.
+        let saved = self
+            .sidebar
+            .areas
+            .clone()
+            .filter(|areas| layout.is_none_or(|layout| areas.matches(layout)));
+        if let Some(layout) = layout {
+            if saved.is_none()
                 && !self
                     .areas_first
                     .as_ref()
@@ -116,10 +124,8 @@ impl Reader {
                 self.areas_first = Some((self.vault.clone(), areas));
             }
         }
-        let Some(areas) = self
-            .sidebar
-            .areas
-            .as_ref()
+        let Some(areas) = saved
+            .as_deref()
             .or(self.areas_first.as_ref().map(|(_, areas)| areas))
         else {
             return div().into_any_element();

@@ -51,6 +51,36 @@ impl Content {
     }
 }
 
+/// Where a reading place of a page is in its newer version. The blocks between
+/// two headings keep their distance from the first one, so a longer list
+/// elsewhere does not move the text being read.
+pub fn carry_position(
+    old: &[HeadingEntry],
+    new: &[HeadingEntry],
+    position: ListOffset,
+) -> ListOffset {
+    let Some(heading) = old
+        .iter()
+        .filter(|heading| heading.target.block <= position.item_ix)
+        .max_by_key(|heading| heading.target.block)
+    else {
+        return position;
+    };
+    let same = |entry: &&HeadingEntry| entry.text == heading.text && entry.level == heading.level;
+    let nth = old
+        .iter()
+        .filter(same)
+        .position(|entry| entry.target.block == heading.target.block)
+        .unwrap_or_default();
+    match new.iter().filter(same).nth(nth) {
+        Some(target) => ListOffset {
+            item_ix: target.target.block + position.item_ix - heading.target.block,
+            ..position
+        },
+        None => position,
+    }
+}
+
 fn landing<'a>(
     source: &'a [HeadingEntry],
     generated: &[HeadingEntry],
@@ -119,6 +149,8 @@ pub struct Cache {
     pub request: Option<Request>,
     pub fallback: bool,
     pub content: Option<Content>,
+    /// A newer page that waits because text is selected in the shown one.
+    pub held: Option<(Vec<HeadingEntry>, Evaluated)>,
     pub task: Option<Task<()>>,
 }
 
@@ -196,9 +228,8 @@ mod tests {
     use gpui::px;
     use okilum_core::document_links::HeadingTarget;
 
-    #[test]
-    fn a_saved_place_between_headings_opens_its_section() {
-        let heading = |text: &str, block| HeadingEntry {
+    fn heading(text: &str, block: usize) -> HeadingEntry {
+        HeadingEntry {
             text: text.into(),
             level: 2,
             target: HeadingTarget {
@@ -207,7 +238,44 @@ mod tests {
                 setext: false,
             },
             supported_container: true,
+        }
+    }
+
+    #[test]
+    fn a_reading_place_follows_its_section_into_a_newer_page() {
+        let old = [
+            heading("Waiting", 1),
+            heading("Plan", 3),
+            heading("Plan", 8),
+        ];
+        let new = [
+            heading("Waiting", 1),
+            heading("Today", 3),
+            heading("Plan", 5),
+            heading("Plan", 10),
+        ];
+        let carry = |item_ix| {
+            let position = ListOffset {
+                item_ix,
+                offset_in_item: px(7.),
+            };
+            let carried = carry_position(&old, &new, position);
+            assert_eq!(carried.offset_in_item, px(7.));
+            carried.item_ix
         };
+        assert_eq!(carry(0), 0);
+        assert_eq!(carry(2), 2);
+        assert_eq!(carry(6), 8);
+        assert_eq!(carry(9), 11, "the second heading of the same name");
+        let gone = ListOffset {
+            item_ix: 6,
+            offset_in_item: px(0.),
+        };
+        assert_eq!(carry_position(&old, &[], gone).item_ix, 6);
+    }
+
+    #[test]
+    fn a_saved_place_between_headings_opens_its_section() {
         let source = [heading("Ждёт", 2), heading("Plan", 5), heading("Gone", 9)];
         let generated = [heading("Waiting", 1), heading("Plan", 7)];
         let land = |item_ix| {

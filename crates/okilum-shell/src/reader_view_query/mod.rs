@@ -1,7 +1,10 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
-use okilum_shell_text::reader_view_query_eval::{evaluate, Cache, Request};
+use okilum_core::document_links::HeadingEntry;
+use okilum_shell_text::reader_view_query_eval::{
+    carry_position, evaluate, Cache, Evaluated, Request,
+};
 pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
 
 mod actions;
@@ -21,7 +24,7 @@ impl Reader {
     }
 
     pub(super) fn publish_view_query(&mut self, index: Index, cx: &mut Context<Self>) {
-        self.publish_areas(index.areas.as_deref(), cx);
+        self.publish_areas(index.areas.as_ref(), cx);
         let retired = self.view_query_index.replace(index);
         self.view_query_generation = self.view_query_generation.wrapping_add(1);
         cx.background_executor()
@@ -94,6 +97,7 @@ pub(super) fn render(
                 .is_none_or(|previous| previous.source != request.source)
             {
                 cache.content = None;
+                cache.held = None;
                 cache.fallback = false;
             }
             cache.request = Some(request.clone());
@@ -129,46 +133,18 @@ pub(super) fn render(
                     match output {
                         Ok((headings, evaluated)) => {
                             cache.fallback = false;
-                            let content = cache.content.get_or_insert_with(|| Content {
-                                text: cx.new(|cx| {
-                                    TextViewState::markdown("", cx)
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        .retain_selection_on_layout(true)
-                                }),
-                                headings: Arc::default(),
-                                heading_labels: Arc::default(),
-                                actions: Arc::new(actions::Blocks::new()),
-                                tree_expansion: actions::Expansion::default(),
-                                home_links: None,
-                            });
-                            content.headings = headings.into();
-                            content.heading_labels = Arc::new(evaluated.labels);
-                            content.actions = Arc::new(evaluated.blocks);
-                            if let Some(home) = evaluated.home {
-                                let links: Arc<[_]> = home.identities.into();
-                                let configured = reader_plugins(
-                                    reader.vault_root.clone(),
-                                    TextView::new(&content.text),
-                                    reader_handle,
-                                    reader.sel_format,
-                                    reader.pane.link_presentations.clone(),
-                                    &links,
-                                    false,
-                                );
-                                content.text.update(cx, |state, cx| {
-                                    configured.prepare_state(state, cx);
-                                    state.set_text_with_source(
-                                        &home.markdown,
-                                        Some(home.original_body.into()),
-                                        cx,
-                                    );
-                                });
-                                content.home_links = Some(links);
+                            // A page someone is selecting text in is replaced
+                            // when the selection is gone.
+                            let selecting = home
+                                && cache
+                                    .content
+                                    .as_ref()
+                                    .is_some_and(|content| selecting(content, cx));
+                            if selecting {
+                                cache.held = Some((headings, evaluated));
                             } else {
-                                content.text.update(cx, |state, cx| {
-                                    state.set_text(&evaluated.markdown, cx)
-                                });
+                                cache.held = None;
+                                publish(cache, headings, evaluated, reader, reader_handle, cx);
                             }
                         }
                         Err(reason) => {
@@ -181,6 +157,7 @@ pub(super) fn render(
                             }
                             cache.fallback = true;
                             cache.content = None;
+                            cache.held = None;
                         }
                     }
                 });
@@ -190,11 +167,31 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
+    if cache.read(cx).held.is_some()
+        && !cache
+            .read(cx)
+            .content
+            .as_ref()
+            .is_some_and(|content| selecting(content, cx))
+    {
+        let reader_handle = cx.weak_entity();
+        cache.update(cx, |cache, cx| {
+            if let Some((headings, evaluated)) = cache.held.take() {
+                publish(cache, headings, evaluated, reader, reader_handle, cx);
+            }
+        });
+    }
     let cached = cache.read(cx);
     if cached.fallback {
         return None;
     }
     let Some(content) = cached.content.clone() else {
+        if home {
+            // The note itself is ready: show it for the moment its page takes,
+            // and let a landing wait for the page.
+            reader.pane.query_navigation.pending.set(true);
+            return None;
+        }
         return Some(loading(reader, cx));
     };
     if reader
@@ -357,6 +354,104 @@ fn open_view_link(
     }
 }
 
+fn selecting(content: &Content, cx: &App) -> bool {
+    let text = content.text.read(cx);
+    text.is_selecting() || !text.selected_text().is_empty()
+}
+
+/// Show an evaluated page, keeping the place that is being read.
+fn publish(
+    cache: &mut Cache,
+    headings: Vec<HeadingEntry>,
+    evaluated: Evaluated,
+    reader: &Reader,
+    reader_handle: WeakEntity<Reader>,
+    cx: &mut Context<Cache>,
+) {
+    let content = cache.content.get_or_insert_with(|| Content {
+        text: cx.new(|cx| {
+            TextViewState::markdown("", cx)
+                .scrollable(true)
+                .selectable(true)
+                .retain_selection_on_layout(true)
+        }),
+        headings: Arc::default(),
+        heading_labels: Arc::default(),
+        actions: Arc::new(actions::Blocks::new()),
+        tree_expansion: actions::Expansion::default(),
+        home_links: None,
+    });
+    let place = content.text.read(cx).list_state().logical_scroll_top();
+    let previous = std::mem::replace(&mut content.headings, headings.into());
+    content.heading_labels = Arc::new(evaluated.labels);
+    content.actions = Arc::new(evaluated.blocks);
+    let Some(home) = evaluated.home else {
+        content
+            .text
+            .update(cx, |state, cx| state.set_text(&evaluated.markdown, cx));
+        return;
+    };
+    let links: Arc<[_]> = home.identities.into();
+    let configured = reader_plugins(
+        reader.vault_root.clone(),
+        TextView::new(&content.text),
+        reader_handle,
+        reader.sel_format,
+        reader.pane.link_presentations.clone(),
+        &links,
+        false,
+    );
+    content.text.update(cx, |state, cx| {
+        configured.prepare_state(state, cx);
+        state.set_text_with_source(&home.markdown, Some(home.original_body.into()), cx);
+    });
+    content.home_links = Some(links);
+    if !previous.is_empty() && reader.pane.navigation.pending_landing.is_none() {
+        let headings = content.headings.clone();
+        keep_place(content.text.downgrade(), previous, headings, place, cx);
+    }
+}
+
+/// Replacing the text scrolls its list to the top once the new blocks are laid
+/// out. Put the reading place back as soon as they are prepared; until then
+/// the old page is shown and can still be scrolled.
+fn keep_place(
+    text: WeakEntity<TextViewState>,
+    old: Arc<[HeadingEntry]>,
+    new: Arc<[HeadingEntry]>,
+    mut place: ListOffset,
+    cx: &mut Context<Cache>,
+) {
+    let restore = move |state: &mut TextViewState, place, cx: &mut Context<TextViewState>| {
+        state.scroll_to_prepared_position(carry_position(&old, &new, place), cx)
+    };
+    if text
+        .update(cx, |state, cx| restore(state, place, cx))
+        .unwrap_or(true)
+    {
+        return;
+    }
+    cx.spawn(async move |_, cx| loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(8))
+            .await;
+        let done = text
+            .update(cx, |state, cx| match state.preparation_status() {
+                None => {
+                    place = state.list_state().logical_scroll_top();
+                    false
+                }
+                Some(Ok(())) => restore(state, place, cx),
+                Some(Err(_)) => true,
+            })
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+    })
+    .detach();
+}
+
 fn loading(reader: &Reader, cx: &App) -> AnyElement {
     reader.pane.query_navigation.pending.set(true);
     div()
@@ -365,4 +460,69 @@ fn loading(reader: &Reader, cx: &App) -> AnyElement {
         .text_color(cx.theme().muted_foreground)
         .child("Loading view…")
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[gpui::test]
+    fn a_newer_page_keeps_the_reading_place_and_waits_for_a_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let page = |lead: &str| {
+            let body: String = (0..200)
+                .map(|part| format!("## Part {part}\n\nParagraph {part} of this topic.\n\n"))
+                .collect();
+            format!("# Topic\n\n{lead}{body}")
+        };
+        let early = page("");
+        let ready = page("## Changed\n\nOne\n\nTwo\n\n");
+        let cache = cx.new(|_| Cache::default());
+        let text = cx.new(|cx| TextViewState::markdown("", cx));
+        text.update(cx, |state, cx| state.set_text(&early, cx));
+        cx.run_until_parked();
+        let block = |markdown: &str, name: &str| {
+            let outline = note_outline(markdown);
+            let heading = outline.iter().find(|heading| heading.text == name);
+            heading.unwrap().target.block
+        };
+        let place = ListOffset {
+            item_ix: block(&early, "Part 90") + 1,
+            offset_in_item: px(5.),
+        };
+        text.update(cx, |state, cx| {
+            assert!(state.scroll_to_prepared_position(place, cx));
+            state.set_text(&ready, cx);
+            assert!(state.preparation_status().is_none(), "parsed off-thread");
+        });
+        cache.update(cx, |_, cx| {
+            let (old, new) = (note_outline(&early).into(), note_outline(&ready).into());
+            keep_place(text.downgrade(), old, new, place, cx);
+        });
+        for _ in 0..20 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(8));
+        }
+        text.read_with(cx, |state, _| {
+            let top = state.list_state().logical_scroll_top();
+            assert_eq!(top.item_ix, block(&ready, "Part 90") + 1);
+            assert_ne!(top.item_ix, place.item_ix, "the lead moved the blocks");
+            assert_eq!(top.offset_in_item, px(5.));
+        });
+
+        let content = Content {
+            text: text.clone(),
+            headings: Arc::default(),
+            heading_labels: Arc::default(),
+            actions: Arc::new(actions::Blocks::new()),
+            tree_expansion: actions::Expansion::default(),
+            home_links: None,
+        };
+        cx.update(|cx| assert!(!selecting(&content, cx)));
+        text.update(cx, |state, cx| state.select_all(cx));
+        cx.update(|cx| assert!(selecting(&content, cx)));
+    }
 }

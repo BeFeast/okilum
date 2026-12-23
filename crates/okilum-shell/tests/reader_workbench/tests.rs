@@ -690,10 +690,10 @@ fn a_lifecycle_vault_shows_areas_over_a_saved_tree_and_remembers_all_files(
     assert!(visual.debug_bounds("sidebar-areas").is_none());
     let path = reader_sidebar::State::path(&temp.path().join("state"), &vault);
     let reopened = reader_sidebar::State::load(&path);
-    assert!(reopened.all_files, "the choice survives a restart");
+    assert!(reopened.all_files(), "the choice survives a restart");
     click(visual, "tree-areas");
     assert!(visual.debug_bounds("sidebar-areas").is_some());
-    assert!(!reader_sidebar::State::load(&path).all_files);
+    assert!(!reader_sidebar::State::load(&path).all_files());
 }
 
 #[gpui::test]

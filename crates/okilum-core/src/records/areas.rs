@@ -79,6 +79,15 @@ impl Areas {
         )
     }
 
+    /// Whether these are the areas `layout` declares: saved ones can be from
+    /// before an area was added, renamed or removed.
+    pub fn matches(&self, layout: &Layout) -> bool {
+        self.areas
+            .iter()
+            .map(|area| (&area.id, &area.name))
+            .eq(layout.domains.iter().map(|area| (&area.id, &area.name)))
+    }
+
     fn declared(layout: &Layout) -> Self {
         Self {
             areas: layout
@@ -215,6 +224,11 @@ mod tests {
             ]
         );
         assert!(areas.areas.iter().any(|area| area.topics.is_empty()));
+
+        let mut renamed = layout();
+        assert!(areas.matches(&renamed));
+        renamed.domains[0].name = "Code".into();
+        assert!(!areas.matches(&renamed));
     }
 
     #[test]

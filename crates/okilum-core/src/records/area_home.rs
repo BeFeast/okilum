@@ -178,8 +178,9 @@ pub(super) fn waiting_count(source: &str) -> usize {
     })
 }
 
-/// The most notes a topic page lists.
-const NOTES_SHOWN: usize = 300;
+/// Notes in one list block. The reader lays out whole blocks, so a topic with
+/// hundreds of notes is several lists: a new bullet marker starts the next one.
+const NOTES_PER_LIST: usize = 50;
 
 /// Every note of a topic, newest first: its state and log notes and the
 /// knowledge related to its home note.
@@ -209,20 +210,20 @@ fn all_notes(
         })
         .collect();
     notes.sort_by_key(|(date, note)| (*date, &note.path));
-    let total = notes.len();
     let mut out = String::new();
-    for (_, note) in notes.into_iter().take(NOTES_SHOWN) {
-        note_link(&mut out, note, None);
+    for (index, list) in notes.chunks(NOTES_PER_LIST).enumerate() {
+        let start = out.len();
+        for (_, note) in list {
+            note_link(&mut out, note, None);
+        }
+        if index % 2 == 1 {
+            let other = out.split_off(start);
+            for line in other.lines() {
+                writeln!(out, "*{}", &line[1..]).unwrap();
+            }
+        }
     }
-    if total > NOTES_SHOWN {
-        writeln!(
-            out,
-            "\n{} older notes are in All files.",
-            total - NOTES_SHOWN
-        )
-        .unwrap();
-    }
-    (total > 0).then_some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 fn related_to(note: &NoteRecord, vault: &Vault, home: &str) -> bool {
@@ -662,6 +663,32 @@ related_to: '[[state/health/sleep/@index]]'
         }
         assert!(!notes.contains("Outside context"));
         assert_eq!(presentation.original_body, malformed);
+
+        // Every note is listed, the oldest related knowledge included.
+        let many: Vec<_> = (0..320)
+            .map(|index| format!("state/health/sleep/many-{index}.md"))
+            .collect();
+        let old =
+            "---\nrelated_to: '[[state/health/sleep/@index]]'\nupdated: 2020-01-01\n---\n# Oldest";
+        let large = Projection::build(
+            Arc::new(FieldSchema::for_area_home(layout).unwrap()),
+            many.iter()
+                .map(|path| (path.as_str(), "# Many"))
+                .chain([("knowledge/guides/oldest.md", old)])
+                .map(|(path, source)| Source {
+                    path,
+                    bytes: source.as_bytes(),
+                    mtime: Some(
+                        chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z").unwrap(),
+                    ),
+                }),
+        );
+        let listed = all_notes(&large, &vault, &scope, home).unwrap();
+        assert_eq!(listed.lines().count(), 321);
+        assert!(listed.lines().last().unwrap().contains("Oldest"));
+        let arena = Arena::new();
+        let lists = parse_document(&arena, &listed, &render::comrak_options());
+        assert_eq!(lists.children().count(), 7, "lists the reader can skip");
 
         // Before the records are ready the page has the same English sections,
         // so only the list below them changes later.
