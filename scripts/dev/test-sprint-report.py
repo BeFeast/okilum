@@ -2892,5 +2892,37 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertFalse(binary_calls.exists(), 'collect(launch) must not run okilum binary under NO_LAUNCH=1')
 
 
+def run_in_parts(count=4):
+    """Run every test once in separate processes: most of the time is spent waiting for shell scripts."""
+    def names(suite):
+        for test in suite:
+            if isinstance(test, unittest.TestSuite):
+                yield from names(test)
+            else:
+                yield test.id().removeprefix('__main__.')
+    tests = list(names(unittest.defaultTestLoader.loadTestsFromModule(sys.modules['__main__'])))
+    if len(tests) < count:
+        raise SystemExit(f'only {len(tests)} Sprint tests found')
+    parts = []
+    for index in range(count):
+        output = tempfile.TemporaryFile('w+')
+        selected = tests[index::count]
+        parts.append((selected, output, subprocess.Popen([sys.executable, __file__, *selected], stdout=output,
+                                                         stderr=subprocess.STDOUT)))
+    failed = False
+    for selected, output, process in parts:
+        status = process.wait()
+        output.seek(0)
+        text = output.read()
+        output.close()
+        ran = re.search(r'^Ran (\d+) tests? in ', text, re.M)
+        failed |= status != 0 or not ran or int(ran[1]) != len(selected)
+        print(text, end='')
+    print(f'Sprint tests: {len(tests)} in {count} parts, {"FAILED" if failed else "OK"}')
+    return int(failed)
+
+
 if __name__ == '__main__':
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    sys.exit(run_in_parts())
