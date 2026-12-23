@@ -506,11 +506,9 @@ static void RestartAfterWarmRun(void);
 static int RunBeforeInstall(void) {
     NSDictionary *environment = NSProcessInfo.processInfo.environment;
     NSString *state = environment[@"OKILUM_STATE_DIR"];
-    BOOL directory = NO;
-    BOOL ownState = state && [NSFileManager.defaultManager fileExistsAtPath:state isDirectory:&directory] && directory;
-    NSString *line = [NSString stringWithFormat:@"%@ own-state=%d inherited=%d\n",
-        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"], ownState,
-        environment[@"OKILUM_FIXTURE_PARENT"] != nil];
+    NSString *line = [NSString stringWithFormat:@"%@ inherited=%d state=%@\n",
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
+        environment[@"OKILUM_FIXTURE_PARENT"] != nil, state];
     FILE *file = fopen([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWarmRun"] fileSystemRepresentation], "a");
     if (!file) return 91;
     fputs(line.UTF8String, file);

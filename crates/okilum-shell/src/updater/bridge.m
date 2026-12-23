@@ -439,6 +439,9 @@ static void TSCheckFreshness(SUAppcastItem *item, BOOL foreground, void (^comple
 // signed on the same Mac does not show it. Run the verified, unpacked update
 // once while this version is still in use; the result stays with the files
 // when Sparkle swaps them in.
+// At Ready the payload Sparkle verified is always unpacked here, so a single
+// match is that payload. With a second build of the same version there is no
+// telling which one it is: run neither.
 static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *caches = [files URLForDirectory:NSCachesDirectory inDomain:NSUserDomainMask
@@ -455,15 +458,18 @@ static NSURL *TSStagedBundle(NSBundle *host, NSString *version) {
                 options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] ?: @[]];
         level = next;
     }
+    NSURL *match = nil;
     for (NSURL *candidate in level) {
         if (![candidate.pathExtension isEqualToString:@"app"]
             || ![candidate.URLByResolvingSymlinksInPath.path isEqualToString:candidate.path]) continue;
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
             [candidate URLByAppendingPathComponent:@"Contents/Info.plist"] error:nil];
-        if ([info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
-            && [info[@"CFBundleVersion"] isEqual:version]) return candidate;
+        if (![info[@"CFBundleIdentifier"] isEqual:host.bundleIdentifier]
+            || ![info[@"CFBundleVersion"] isEqual:version]) continue;
+        if (match) return nil;
+        match = candidate;
     }
-    return nil;
+    return match;
 }
 // The running app's designated requirement: its identifier and Developer ID team.
 static SecRequirementRef TSCopyHostRequirement(void) {
@@ -487,7 +493,26 @@ static BOOL TSProcessSatisfies(pid_t pid, SecRequirementRef requirement) {
     if (code) CFRelease(code);
     return valid;
 }
-static pid_t TSSpawnSuspended(NSString *executable, NSURL *state) {
+// Starts nothing unless every step succeeds. `group` 0 makes a new process group.
+static pid_t TSSpawn(char *const arguments[], char *const variables[], int input, pid_t group, short flags) {
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t files;
+    pid_t pid = -1;
+    if (posix_spawnattr_init(&attributes) != 0) return -1;
+    if (posix_spawn_file_actions_init(&files) == 0) {
+        if (posix_spawnattr_setflags(&attributes, flags | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT) != 0
+            || posix_spawnattr_setpgroup(&attributes, group) != 0
+            || (input >= 0 ? posix_spawn_file_actions_adddup2(&files, input, STDIN_FILENO)
+                           : posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) != 0
+            || posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0
+            || posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0
+            || posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
+        posix_spawn_file_actions_destroy(&files);
+    }
+    posix_spawnattr_destroy(&attributes);
+    return pid;
+}
+static pid_t TSSpawnSuspended(NSString *executable, NSURL *state, pid_t group) {
     // `--build-info` prints and exits: no window, no AppKit. With its own state
     // directory, and none of this process's OKILUM_ overrides, it neither reads
     // nor writes this profile.
@@ -501,83 +526,91 @@ static pid_t TSSpawnSuspended(NSString *executable, NSURL *state) {
     if (!variables) return -1;
     for (NSUInteger i = 0; i < environment.count; i++) variables[i] = (char *)environment[i].UTF8String;
     char *arguments[] = {(char *)executable.fileSystemRepresentation, "--build-info", NULL};
-    posix_spawnattr_t attributes;
-    posix_spawn_file_actions_t files;
-    pid_t pid = -1;
-    // Unless every step succeeds the child could start unchecked: spawn nothing.
-    if (posix_spawnattr_init(&attributes) == 0) {
-        if (posix_spawn_file_actions_init(&files) == 0) {
-            if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT) != 0
-                || posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0) != 0
-                || posix_spawn_file_actions_addopen(&files, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) != 0
-                || posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) != 0
-                || posix_spawn(&pid, arguments[0], &files, &attributes, arguments, variables) != 0) pid = -1;
-            posix_spawn_file_actions_destroy(&files);
-        }
-        posix_spawnattr_destroy(&attributes);
-    }
+    pid_t pid = TSSpawn(arguments, variables, -1, group, POSIX_SPAWN_START_SUSPENDED);
     free(variables);
     return pid;
 }
-// One run belongs to one Ready update. The lock covers the spawn, so ending
-// that update (cancel, a new cycle, Quit) always finds a child that has not
-// started yet and kills it: it never runs and never outlives this process
-// suspended. A child already running is left to print and exit.
+// One run belongs to one Ready update. Its guard is a shell that waits on a pipe
+// only this process holds and then kills its process group, which the update
+// joins. So the update cannot outlive this process, suspended or stalled,
+// however this process ends. The lock is never held across a spawn: cancel, a
+// new cycle and Quit do not wait for one.
 static pthread_mutex_t TSWarmLock = PTHREAD_MUTEX_INITIALIZER;
 static NSUInteger TSWarmTicket;
-static pid_t TSWarmSuspended;
+static int TSWarmPipe = -1;
 static NSUInteger TSEndWarmRun(void) {
     pthread_mutex_lock(&TSWarmLock);
-    if (TSWarmSuspended > 0) kill(TSWarmSuspended, SIGKILL);
-    TSWarmSuspended = 0;
+    if (TSWarmPipe >= 0) close(TSWarmPipe);
+    TSWarmPipe = -1;
     NSUInteger ticket = ++TSWarmTicket;
     pthread_mutex_unlock(&TSWarmLock);
     return ticket;
 }
-static pid_t TSStartWarmRun(NSUInteger ticket, NSString *executable, NSURL *state) {
+static BOOL TSWarmRunCurrent(NSUInteger ticket) {
     pthread_mutex_lock(&TSWarmLock);
-    pid_t pid = ticket == TSWarmTicket ? TSSpawnSuspended(executable, state) : -1;
-    if (pid > 0) TSWarmSuspended = pid;
+    BOOL current = ticket == TSWarmTicket;
     pthread_mutex_unlock(&TSWarmLock);
-    return pid;
+    return current;
 }
-static BOOL TSResumeWarmRun(pid_t pid, BOOL trusted) {
+static pid_t TSStartWarmGuard(NSUInteger ticket) {
+    int ends[2];
+    if (pipe(ends) != 0) return -1;
+    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+    char *arguments[] = {"/bin/sh", "-c", "read _; kill -9 0", NULL};
+    char *variables[] = {NULL};
+    pid_t guard = TSSpawn(arguments, variables, ends[0], 0, 0);
+    close(ends[0]);
     pthread_mutex_lock(&TSWarmLock);
-    BOOL resumed = NO;
-    if (TSWarmSuspended == pid) {       // otherwise already killed above
-        TSWarmSuspended = 0;
-        resumed = trusted && kill(pid, SIGCONT) == 0;
-        if (!resumed) kill(pid, SIGKILL);
-    }
+    if (guard > 0 && ticket == TSWarmTicket) TSWarmPipe = ends[1];
+    else close(ends[1]);
+    pthread_mutex_unlock(&TSWarmLock);
+    return guard;
+}
+static BOOL TSResumeWarmRun(NSUInteger ticket, pid_t pid) {
+    pthread_mutex_lock(&TSWarmLock);
+    BOOL resumed = ticket == TSWarmTicket && kill(pid, SIGCONT) == 0;
     pthread_mutex_unlock(&TSWarmLock);
     return resumed;
 }
 static double TSUptimeMs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
-static void TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NSString *version) {
+// Only this thread reaps the two children, so their ids stay valid until then.
+static BOOL TSRunOnce(NSUInteger ticket, NSURL *bundle, NSString *executable, NSString *version) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSURL *state = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
         URLByAppendingPathComponent:[@"okilum-update-warm-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     SecRequirementRef requirement = TSCopyHostRequirement();
+    BOOL finished = NO;
     if (requirement && [files createDirectoryAtURL:state withIntermediateDirectories:YES attributes:nil error:nil]) {
         double started = TSUptimeMs();
-        pid_t pid = TSStartWarmRun(ticket, [bundle.path stringByAppendingPathComponent:
-            [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state);
+        pid_t guard = TSStartWarmGuard(ticket);
+        pid_t pid = guard > 0 && TSWarmRunCurrent(ticket) ? TSSpawnSuspended([bundle.path stringByAppendingPathComponent:
+            [@"Contents/MacOS" stringByAppendingPathComponent:executable]], state, guard) : -1;
         if (pid > 0) {
-            BOOL resumed = TSResumeWarmRun(pid, TSProcessSatisfies(pid, requirement));
+            BOOL resumed = TSProcessSatisfies(pid, requirement) && TSResumeWarmRun(ticket, pid);
+            if (!resumed) kill(pid, SIGKILL);
             double running = TSUptimeMs();
             int status = 0;
             pid_t reaped = 0;
             while ((reaped = waitpid(pid, &status, WNOHANG)) == 0 || (reaped < 0 && errno == EINTR)) {
-                if (TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
+                if (!TSWarmRunCurrent(ticket) || TSUptimeMs() - running > 30000) kill(pid, SIGKILL);
                 usleep(20000);
             }
-            BOOL finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+            finished = resumed && reaped == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
             NSLog(@"Okilum update %@ %@ before install: %.0f ms", version,
                 finished ? @"ran once" : @"did not run", TSUptimeMs() - started);
         }
+        if (guard > 0) {
+            kill(guard, SIGKILL);
+            while (waitpid(guard, NULL, 0) < 0 && errno == EINTR) {}
+        }
+        pthread_mutex_lock(&TSWarmLock);
+        if (ticket == TSWarmTicket && TSWarmPipe >= 0) { close(TSWarmPipe); TSWarmPipe = -1; }
+        pthread_mutex_unlock(&TSWarmLock);
     }
     if (requirement) CFRelease(requirement);
     [files removeItemAtURL:state error:nil];
+    return finished;
 }
 static void TSWarmStagedUpdate(NSString *version) {
     NSCAssert(NSThread.isMainThread, @"Sparkle is main-thread only");

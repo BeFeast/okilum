@@ -112,7 +112,7 @@ impl Slot {
         self.receive
             .recv_timeout(PATIENCE)
             .ok()
-            .filter(|warm| warm.root == root && warm.base == base)
+            .filter(|warm| self.started.elapsed() < FRESH && warm.root == root && warm.base == base)
     }
 }
 
@@ -183,15 +183,27 @@ mod tests {
             .finish(&vault, &other)
             .is_none());
 
-        let (send, receive) = mpsc::sync_channel(1);
-        drop(send);
-        let expired = Slot {
-            id: u64::MAX,
-            root: vault.clone(),
-            started: Instant::now(),
-            ready: Default::default(),
-            receive,
+        // The same prepared vault, too old: before the wait, and by its end.
+        let mut old = spawn(&vault, &opts).unwrap();
+        old.started = Instant::now().checked_sub(FRESH).unwrap();
+        assert!(old.finish(&vault, &base).is_none());
+        let late = |age: Duration| {
+            let warm = spawn(&vault, &opts).unwrap().receive.recv().unwrap();
+            let (send, receive) = mpsc::sync_channel(1);
+            let slot = Slot {
+                id: u64::MAX,
+                root: vault.clone(),
+                started: Instant::now().checked_sub(age).unwrap(),
+                ready: Default::default(),
+                receive,
+            };
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = send.send(warm);
+            });
+            slot.finish(&vault, &base)
         };
-        assert!(expired.finish(&vault, &base).is_none());
+        assert!(late(Duration::ZERO).is_some());
+        assert!(late(FRESH - Duration::from_millis(100)).is_none());
     }
 }

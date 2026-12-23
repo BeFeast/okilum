@@ -677,7 +677,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         # #3797: the verified update runs once, apart from this
                         # profile, while version 1 is still open.
                         callbacks = trace.read_text()
-                        assert warm_run.read_text() == '2 own-state=1 inherited=0\n', warm_run.read_text()
+                        ran = re.fullmatch(r'2 inherited=0 state=(/.*/okilum-update-warm-[0-9A-F-]{36})\n', warm_run.read_text())
+                        assert ran and not Path(ran[1]).exists(), warm_run.read_text()
                         assert callbacks.index('verified-ready 2') < callbacks.index('update ran before restart') < callbacks.index('termination requested'), callbacks
                     if scenario == 'restart-armed':
                         callbacks = trace.read_text()
@@ -772,7 +773,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     remove_case(case)
                     assert 'window probe positive control detected standard Sparkle check' in trace.read_text(), trace.read_text()
                     assert 'unexpected updater window' not in trace.read_text(), trace.read_text()
-                    # A foreign signature or a cancelled update never runs (#3797).
+                    # A foreign signature or a cancelled update never runs (#3797);
+                    # scripts/ci/sparkle-warm-run.py proves why, process by process.
                     assert scenario == 'warm-run' or not ran_before_install, ran_before_install
 
         summary = {'expectations': rotation_expectations, 'scenarios': rotation_results,
