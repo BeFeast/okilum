@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -388,13 +389,111 @@ def _find_sidebar_bottom_row(
     return found
 
 
-def vault_has_areas(vault_path: Path) -> bool:
-    """Whether the sidebar opens on areas: the descriptor's layout has domains."""
-    try:
-        layout = json.loads((vault_path / ".okilum" / "vault.json").read_text("utf-8"))["layout"]
-        return bool(layout["schema_version"] == 1 and layout["domains"])
-    except (OSError, ValueError, KeyError, TypeError):
+def _unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """Refuse duplicate JSON keys, as the app's descriptor parser does."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _layout_path(value: Any) -> bool:
+    """A relative vault path, by the rules of `relative` in vault_descriptor.rs."""
+    return (
+        isinstance(value, str)
+        and not any(c in "\\:{}" or unicodedata.category(c) == "Cc" for c in value)
+        and all(part not in ("", ".", "..") for part in value.split("/"))
+    )
+
+
+def _layout_timestamp(value: Any) -> bool:
+    """An RFC 3339 time that ends in Z."""
+    if not isinstance(value, str):
         return False
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}):([0-9]{2})(?:\.[0-9]+)?Z", value
+    )
+    if match is None:
+        return False
+    date, minutes, seconds = match.groups()
+    # RFC 3339 allows a leap second; datetime does not.
+    seconds = "59" if seconds == "60" else seconds
+    try:
+        datetime.strptime(f"{date} {minutes}:{seconds}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def layout_is_valid(layout: Any) -> bool:
+    """Whether the app accepts this `layout` of `.okilum/vault.json`.
+
+    Mirrors the fields of `Layout` and `Layout::valid` in
+    `crates/okilum-core/src/vault_descriptor.rs`; keep the two in step.
+    `nested_roots` is not checked: the app ignores malformed entries there.
+    """
+    if not isinstance(layout, dict):
+        return False
+    version, roots, domains = (layout.get(key) for key in ("schema_version", "roots", "domains"))
+    if (
+        type(version) is not int
+        or version != 1
+        or layout.get("managed_by") != "gardener"
+        or layout.get("contract") != "@Schema/layout.yaml"
+        or not _layout_timestamp(layout.get("generated_at"))
+        or not isinstance(roots, dict)
+        or not all(
+            _layout_path(roots.get(key))
+            for key in ("inbox", "sources", "knowledge", "state", "log", "views")
+        )
+        or not all(
+            isinstance(layout.get(key), (str, type(None))) for key in ("attachments", "daily_notes")
+        )
+        or not isinstance(domains, list)
+    ):
+        return False
+    ids, paths = set(), set()
+    for domain in domains:
+        if not isinstance(domain, dict):
+            return False
+        ident, name, path = (domain.get(key) for key in ("id", "name", "path"))
+        if (
+            not isinstance(ident, str)
+            or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", ident) is None
+            or not isinstance(name, str)
+            or not name.strip()
+            or not _layout_path(path)
+            or not path.startswith(roots["state"] + "/")
+            or ident in ids
+            or path in paths
+        ):
+            return False
+        ids.add(ident)
+        paths.add(path)
+    return True
+
+
+def vault_has_areas(vault_path: Path) -> bool:
+    """Whether the sidebar opens on areas: the app accepts the layout and it has domains."""
+    directory = vault_path / ".okilum"
+    descriptor_path = directory / "vault.json"
+    # The app refuses a symlinked descriptor.
+    if directory.is_symlink() or descriptor_path.is_symlink():
+        return False
+    try:
+        descriptor = json.loads(
+            descriptor_path.read_bytes().decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_refuse_constant,
+        )
+    except (OSError, ValueError):
+        return False
+    layout = descriptor.get("layout") if isinstance(descriptor, dict) else None
+    return layout_is_valid(layout) and bool(layout["domains"])
 
 
 def find_sidebar_all_files(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:

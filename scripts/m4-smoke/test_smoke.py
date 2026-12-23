@@ -506,20 +506,66 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         self.assertTrue(lib.quick_switcher_palette_visible("100+ files - Open - Tab Next section - Esc Clear"))
         self.assertFalse(lib.quick_switcher_palette_visible("How to choose a T3 connection"))
 
-    def test_areas_are_expected_only_with_layout_domains(self) -> None:
-        layout = {"schema_version": 1, "domains": [{"id": "dev"}]}
-        cases = [
-            ({"name": "Named only"}, False),
-            ({"layout": {**layout, "domains": []}}, False),
-            ({"layout": layout}, True),
-        ]
+    def _has_areas(self, content: str) -> bool:
         with tempfile.TemporaryDirectory() as directory:
             vault = Path(directory)
-            self.assertFalse(lib.vault_has_areas(vault))
             (vault / ".okilum").mkdir()
-            for descriptor, expected in cases:
-                (vault / ".okilum" / "vault.json").write_text(json.dumps(descriptor), "utf-8")
-                self.assertEqual(lib.vault_has_areas(vault), expected, descriptor)
+            (vault / ".okilum" / "vault.json").write_text(content, "utf-8")
+            return lib.vault_has_areas(vault)
+
+    def _lifecycle_layout(self) -> dict:
+        """The layout the app's own descriptor tests use."""
+        fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/lifecycle-vault"
+        self.assertTrue(lib.vault_has_areas(fixture))
+        return json.loads((fixture / ".okilum" / "vault.json").read_text("utf-8"))["layout"]
+
+    def test_areas_are_expected_only_with_layout_domains(self) -> None:
+        layout = self._lifecycle_layout()
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(lib.vault_has_areas(Path(directory)))
+        for descriptor, expected in [
+            ({"name": "Named only"}, False),
+            ([], False),
+            ({"layout": {**layout, "domains": []}}, False),
+            ({"layout": layout}, True),
+            ({"layout": {**layout, "extension": True, "nested_roots": "ignored"}}, True),
+            ({"layout": {**layout, "generated_at": "2026-12-31T23:59:60.5Z"}}, True),
+        ]:
+            with self.subTest(descriptor=descriptor):
+                self.assertEqual(self._has_areas(json.dumps(descriptor)), expected)
+
+    def test_areas_are_not_expected_with_a_layout_the_app_rejects(self) -> None:
+        layout = self._lifecycle_layout()
+        first = layout["domains"][0]
+        invalid = {
+            "incomplete": {"schema_version": 1, "domains": layout["domains"]},
+            "root missing": {
+                **layout, "roots": {k: v for k, v in layout["roots"].items() if k != "views"}
+            },
+            "root outside": {**layout, "roots": {**layout["roots"], "log": "../log"}},
+            "attachments type": {**layout, "attachments": 1},
+            "duplicate domain": {**layout, "domains": [first, first]},
+        }
+        for key in ("managed_by", "contract", "generated_at", "roots", "domains"):
+            invalid[f"no {key}"] = {k: v for k, v in layout.items() if k != key}
+        for version in (2, True, 1.0, "1"):
+            invalid[f"version {version!r}"] = {**layout, "schema_version": version}
+        for stamp in (
+            "2026-02-31T08:00:00Z", "2026-01-01T08:00:00+00:00", "2026-01-01 08:00:00Z", "2026-01-01"
+        ):
+            invalid[f"generated_at {stamp}"] = {**layout, "generated_at": stamp}
+        for key, value in [
+            ("id", "Dev--team"), ("id", None), ("name", " "), ("path", "elsewhere/dev"),
+            ("path", layout["roots"]["state"]), ("path", layout["roots"]["state"] + "/../dev"),
+        ]:
+            invalid[f"domain {key} {value!r}"] = {**layout, "domains": [{**first, key: value}]}
+        for name, value in invalid.items():
+            with self.subTest(name):
+                self.assertFalse(self._has_areas(json.dumps({"layout": value})))
+
+        text = json.dumps({"layout": layout})
+        self.assertFalse(self._has_areas(text[:-1] + ', "name": "A", "name": "B"}'))
+        self.assertFalse(self._has_areas(text[:-1] + ', "other": NaN}'))
 
     def test_project_mode_ocr_detects_header_files_button(self) -> None:
         ocr = [
