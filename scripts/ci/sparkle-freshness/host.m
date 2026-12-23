@@ -292,6 +292,7 @@ static void FinishComparison(void) {
     if (TSCompare) dispatch_async(dispatch_get_main_queue(), ^{ FinishComparison(); });
 }
 @end
+static void RestartAfterWarmRun(void);
 @interface TestDriver : TSUserDriver
 @property(nonatomic) BOOL ordinaryQuitRequested;
 @end
@@ -411,6 +412,10 @@ static void FinishComparison(void) {
         okilum_updater_restart(); // repeated click must report why it is waiting
         return;
     }
+    if ([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWaitForWarmRun"] boolValue]) {
+        RestartAfterWarmRun();
+        return;
+    }
     if ([NSBundle.mainBundle objectForInfoDictionaryKey:@"TSMode"]) {
         Trace(@"mode ready awaiting explicit restart");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -496,7 +501,38 @@ static void FinishComparison(void) {
     return NSTerminateNow;
 }
 @end
-int main(void) {
+// The run before install (#3797): Okilum's `--build-info` prints and exits.
+// One line per run, with what the child could see of the parent's profile.
+static int RunBeforeInstall(void) {
+    NSDictionary *environment = NSProcessInfo.processInfo.environment;
+    NSString *state = environment[@"OKILUM_STATE_DIR"];
+    BOOL directory = NO;
+    BOOL ownState = state && [NSFileManager.defaultManager fileExistsAtPath:state isDirectory:&directory] && directory;
+    NSString *line = [NSString stringWithFormat:@"%@ own-state=%d inherited=%d\n",
+        [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"], ownState,
+        environment[@"OKILUM_FIXTURE_PARENT"] != nil];
+    FILE *file = fopen([[NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWarmRun"] fileSystemRepresentation], "a");
+    if (!file) return 91;
+    fputs(line.UTF8String, file);
+    return fclose(file) == 0 ? 0 : 91;
+}
+// Like a person who restarts a while after Ready: wait for the run, then click.
+static void RestartAfterWarmRun(void) {
+    NSString *path = [NSBundle.mainBundle objectForInfoDictionaryKey:@"TSWarmRun"];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+        BOOL ran = [NSFileManager.defaultManager fileExistsAtPath:path];
+        if (!ran && deadline.timeIntervalSinceNow > 0) return;
+        [timer invalidate];
+        Trace(ran ? @"update ran before restart" : @"update did not run before restart");
+        if (!ran) exit(92);
+        if (!okilum_updater_restart()) exit(72);
+    }];
+}
+int main(int argc, const char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--build-info") == 0) {
+        @autoreleasepool { return RunBeforeInstall(); }
+    }
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];

@@ -163,6 +163,26 @@ mod tests {
             .finish(&vault, &base)
             .is_none());
 
+        let (scanned, snapshot, _) =
+            okilum_core::vault::warm::reconcile(&vault, None, false, &mut |_, _| Ok(())).unwrap();
+        okilum_core::vault::warm::save_provisional(&snapshot, &scanned, &base, Some("a.md"))
+            .unwrap();
+        let warm = spawn(&vault, &opts)
+            .unwrap()
+            .finish(&vault, &base)
+            .expect("a saved vault is ready for its first window");
+        assert!(warm.vault.entries.iter().any(|entry| entry.path == "a.md"));
+        // Another vault, or this one with another cache, reads for itself.
+        let other = fixture.path().join("other");
+        assert!(spawn(&vault, &opts)
+            .unwrap()
+            .finish(&other, &base)
+            .is_none());
+        assert!(spawn(&vault, &opts)
+            .unwrap()
+            .finish(&vault, &other)
+            .is_none());
+
         let (send, receive) = mpsc::sync_channel(1);
         drop(send);
         let expired = Slot {

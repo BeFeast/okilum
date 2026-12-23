@@ -242,7 +242,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             'standard-main': 'EXPECTED observer-incomplete/defaults-missing: Foundation refuses the main bundle id as a suite; never reproduction or CF-readback substitution',
             'explicit-suite-background': 'Regression must install admitted version 4 after observed group0->6 on the unchanged signed feed',
         }
-        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'older-source', 'newer-source', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
+        ordinary_scenarios = ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'mode-background', 'mode-ask', 'mode-off', 'warm-run', 'termination-refused-retry', 'termination-delayed-retry', 'termination-retry-guard-refusal', 'discovery', 'cancel-verifying', 'cancel-check', 'cancel-download', 'cancel-ready', 'cancel-ready-immediate', 'cancel-armed', 'older-source', 'newer-source', 'newest', 'background-newest', 'background-phase-unchanged', 'background-phase-included', 'restart-newest', 'restart-armed', 'quit-newest', 'quit-armed-background-newest', 'quit-during-download', 'unchanged', 'stable', 'bad-signature', 'guard-refusal', 'quit-guard-refusal', 'phase-unchanged', 'older-feed', 'feed-error',
                          'eligibility-phase-background', 'eligibility-phase-foreground',
                          'eligibility-skip-background', 'eligibility-skip-foreground',
                          'eligibility-major-background', 'eligibility-major-foreground',
@@ -298,6 +298,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             address = f'http://127.0.0.1:{server.server_port}'
             identifier = 'uk.oklabs.okilum.freshness.' + case_name + '.' + os.urandom(6).hex()
             receipt = case / 'installed'
+            warm_run = case / 'warm-run'
             app = case / 'Freshness.app'
             compare = scenario.startswith('eligibility-')
             production_config = scenario == production_config_scenario
@@ -317,6 +318,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 'TSCancel': 'ready' if scenario == 'cancel-ready-immediate' else 'armed' if scenario == 'cancel-armed' else scenario.removeprefix('cancel-') if scenario.startswith('cancel-') else '',
                 'TSImmediateQuit': scenario == 'cancel-ready-immediate',
                 'TSTrace': str(trace), 'TSReceipt': str(receipt),
+                'TSWarmRun': str(warm_run), 'TSWaitForWarmRun': scenario == 'warm-run',
                 'TSPendingFeed': str(case / 'pending.xml'), 'TSFeedPath': str(case / 'appcast.xml'),
                 'TSBeta': scenario != 'stable', 'TSRefuse': scenario in ('guard-refusal', 'quit-guard-refusal', 'restart-refusal'),
                 'TSEditor': str(case / 'editor'), 'TSProtectedEditor': str(case / 'protected-editor'),
@@ -349,7 +351,13 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 run('ditto', FRAMEWORK / 'Sparkle.framework', destination / 'Contents/Frameworks/Sparkle.framework')
                 info = dict(base_info, CFBundleVersion=str(version), CFBundleShortVersionString=f'0.1.{version}')
                 (destination / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
-                run('codesign', '--force', '--sign', '-', destination, stdout=subprocess.DEVNULL)
+                # An ad-hoc signature names one exact build, so these updates never
+                # satisfy the running app's requirement and must not run before
+                # install (#3797). A shared identifier stands in for the team a
+                # published update shares with it.
+                requirement = (['--requirements', f'=designated => identifier "{identifier}"']
+                               if scenario in ('warm-run', 'cancel-ready') else [])
+                run('codesign', '--force', '--sign', '-', *requirement, destination, stdout=subprocess.DEVNULL)
 
             (case / 'editor').write_text('saved before verification')
             if defaults == 'explicit-suite':
@@ -365,6 +373,8 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout'):
                 base_info['TSMode'] = 0
                 base_info['TSRestartCase'] = scenario.removeprefix('restart-')
+            if scenario == 'warm-run':
+                base_info['TSMode'] = 0
             if scenario.startswith('mode-'):
                 base_info['TSMode'] = {'mode-background': 0, 'mode-ask': 1, 'mode-off': 2}[scenario]
             if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
@@ -412,7 +422,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
             feed(case / 'appcast.xml', [(4, 'stable'), (2, 'stable')] if compare or rotates else [(2, 'stable')])
             initial_feed_hash = hashlib.sha256((case / 'appcast.xml').read_bytes()).hexdigest()
             newer = [(4, 'beta'), (3, 'stable'), (2, 'stable')]
-            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'cancel-armed', 'restart-armed', 'restart-newest', 'quit-newest', 'quit-armed-background-newest', 'newer-source') else newer)
+            feed(case / 'pending.xml', [(2, 'stable')] if scenario in ('restart-verifying', 'restart-recheck', 'restart-refusal', 'restart-timeout', 'warm-run', 'unchanged', 'phase-unchanged', 'guard-refusal', 'quit-guard-refusal', 'cancel-armed', 'restart-armed', 'restart-newest', 'quit-newest', 'quit-armed-background-newest', 'newer-source') else newer)
             if scenario == 'background-phase-unchanged':
                 feed(case / 'pending.xml', [(4, 'beta'), (2, 'stable')])
             if scenario in ('restart-newest', 'quit-newest', 'quit-armed-background-newest'):
@@ -436,6 +446,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                 # Exercise the app's embedded framework, as a shipped app does,
                 # rather than the surrounding Rust gate's framework search path.
                 environment.pop('DYLD_FRAMEWORK_PATH', None)
+                environment['OKILUM_FIXTURE_PARENT'] = '1'
                 process = subprocess.Popen([str(app / 'Contents/MacOS/Freshness')], stdout=log_file, stderr=log_file, env=environment)
                 try:
                     group = base_info['TSPhaseGroup']
@@ -520,7 +531,7 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert 'final editor guard boundary' not in callbacks and 'termination requested' not in callbacks
                         print(f'PASS older source refused: {case_name}', flush=True)
                         continue
-                    same_version = scenario in ('unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-armed', 'newer-source')
+                    same_version = scenario in ('warm-run', 'unchanged', 'phase-unchanged', 'background-phase-unchanged', 'restart-armed', 'newer-source')
                     expected = '2' if same_version else '3' if scenario == 'stable' else '4'
                     if scenario == 'termination-retry-guard-refusal':
                         wait_for(lambda: 'retry editor guard refused' in trace.read_text(), process, output)
@@ -662,6 +673,12 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                         assert callbacks.count('protect current editor after verification') == 2, callbacks
                         assert callbacks.count('persist UI after editor protection') == 2, callbacks
                         assert sum('GET /appcast.xml' in r for r in requests) >= 5, requests
+                    if scenario == 'warm-run':
+                        # #3797: the verified update runs once, apart from this
+                        # profile, while version 1 is still open.
+                        callbacks = trace.read_text()
+                        assert warm_run.read_text() == '2 own-state=1 inherited=0\n', warm_run.read_text()
+                        assert callbacks.index('verified-ready 2') < callbacks.index('update ran before restart') < callbacks.index('termination requested'), callbacks
                     if scenario == 'restart-armed':
                         callbacks = trace.read_text()
                         assert 'verified-ready 2' in callbacks, callbacks
@@ -748,12 +765,15 @@ try key.publicKey.rawRepresentation.base64EncodedData().write(to: directory.appe
                     subprocess.run(['defaults', 'delete', identifier], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if 'SUDefaultsDomain' in base_info:
                         subprocess.run(['defaults', 'delete', identifier + '.updates'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    ran_before_install = warm_run.read_text() if warm_run.exists() else ''
                     # The host is reaped and the HTTP server is stopped above.
                     # Sparkle helpers may finish a final filesystem write after
                     # that boundary. Retry only ENOTEMPTY, with a hard deadline.
                     remove_case(case)
                     assert 'window probe positive control detected standard Sparkle check' in trace.read_text(), trace.read_text()
                     assert 'unexpected updater window' not in trace.read_text(), trace.read_text()
+                    # A foreign signature or a cancelled update never runs (#3797).
+                    assert scenario == 'warm-run' or not ran_before_install, ran_before_install
 
         summary = {'expectations': rotation_expectations, 'scenarios': rotation_results,
                    'production_config': production_config_result,
