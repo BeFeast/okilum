@@ -177,6 +177,11 @@ impl WorkbenchMut<'_, '_> {
         self.reader.publish_areas(Some(&Arc::new(areas)), self.cx);
     }
 
+    /// Whether the areas read before the first index, or their load, are kept.
+    pub fn has_first_areas(&self) -> bool {
+        self.reader.areas_first.is_some()
+    }
+
     pub fn current_rel(&self) -> String {
         self.reader.pane.current_rel.clone()
     }

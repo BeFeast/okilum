@@ -79,8 +79,9 @@ impl Reader {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                // Hidden areas keep this load after a newer vault is published.
                 if let Some(first) = &mut this.areas_first {
-                    if Arc::ptr_eq(&first.vault, &accepted) {
+                    if Arc::ptr_eq(&this.vault, &accepted) {
                         first.areas = areas;
                         cx.notify();
                     }

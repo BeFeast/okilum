@@ -763,6 +763,38 @@ fn first_launch_topics_of_a_replaced_vault_are_dropped(cx: &mut TestAppContext) 
     assert!(visual.debug_bounds("topic-visits").is_some());
 }
 
+/// Hidden areas do not render, so nothing replaces the pending load when the
+/// same vault is refreshed; its late topics must not be listed afterwards.
+#[gpui::test]
+fn first_launch_topics_read_while_areas_are_hidden_are_dropped_after_a_refresh(
+    cx: &mut TestAppContext,
+) {
+    let (reader, visual, _temp) = WorkbenchReader::open(cx);
+    reader.update(visual, |r| {
+        first_launch(r, &["state/health/sleep/plan.md"]);
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    // The first load is still pending when the refresh arrives.
+    reader.update(visual, |r| {
+        r.sidebar_mut().choose_all_files(true);
+        first_launch(r, &["state/health/exercise/plan.md"]);
+    });
+    assert!(visual.debug_bounds("sidebar-areas").is_none());
+    visual.run_until_parked();
+
+    reader.update(visual, |r| {
+        assert!(r.has_first_areas(), "the replaced load was not cancelled");
+        r.sidebar_mut().choose_all_files(false);
+        r.notify();
+    });
+    assert!(visual.debug_bounds("area-health").is_some());
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    assert!(visual.debug_bounds("topic-exercise").is_none());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("topic-sleep").is_none());
+    assert!(visual.debug_bounds("topic-exercise").is_some());
+}
+
 #[gpui::test]
 fn first_launch_topics_do_not_replace_published_areas(cx: &mut TestAppContext) {
     let (reader, visual, _temp) = WorkbenchReader::open(cx);
@@ -784,7 +816,9 @@ fn first_launch_topics_do_not_replace_published_areas(cx: &mut TestAppContext) {
                 name: "exercise".into(),
                 ..Default::default()
             });
+        assert!(r.has_first_areas(), "the load is pending");
         r.publish_areas(areas);
+        assert!(!r.has_first_areas(), "publishing cancels the load");
     });
     visual.run_until_parked();
     assert!(visual.debug_bounds("topic-exercise").is_some());
