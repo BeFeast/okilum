@@ -24,8 +24,10 @@ Support state directory), pointed read-only at the real target vault:
    `reader_first_paint`) and time to note visible (`document_first_paint` /
    `inventory_first_paint`) from the isolated profile's `reader-diagnostic.log`.
 2. **`02-open-grove-files`**: Leave Project/Dashboard mode into Files mode with
-   the Tree sidebar visible. A vault that opens on its areas gets there through
-   **All files**, whose choice step 08c then expects after the restart.
+   the Tree sidebar visible. In a vault with a lifecycle layout the step returns
+   to the areas and chooses **All files** there: Files and `Cmd+Shift+\` only
+   reveal the tree until the window closes, and step 08c expects the choice
+   after the restart. The step fails if All files could not be chosen.
 3. **`03-open-note`**: Open a known note in the vault via `okilum://v/...`
    (forwarded to the isolated instance via `OKILUM_STATE_DIR`).
 4. **`04-drafts-titles`**: Capture and OCR the `Open / Drafts` sidebar section

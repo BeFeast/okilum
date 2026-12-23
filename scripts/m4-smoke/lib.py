@@ -369,15 +369,42 @@ def find_sidebar_tree_tab(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple
     return None
 
 
-def find_sidebar_all_files(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
-    """Locate the «All files» row under the areas of a lifecycle vault."""
+def _find_sidebar_bottom_row(
+    ocr_lines: Sequence[Dict[str, Any]], name: str
+) -> Optional[Tuple[float, float]]:
+    """Locate a row at the bottom of the sidebar by its whole label.
+
+    Vision can read the row's icon as up to two characters before the label. A
+    folder of the same name can be listed above it, so the lowest match counts.
+    """
+    found = None
     for line in ocr_lines:
         x, y = float(line.get("x", 1.0)), float(line.get("y", 0.0))
         w, h = float(line.get("w", 0.0)), float(line.get("h", 0.0))
         label = _extract_line_text(line).strip().lower()
-        if x < 0.18 and y > 0.5 and re.search(r"\ball files$", label):
-            return (x + w * 0.5, y + h * 0.5)
-    return None
+        if x < 0.18 and y > 0.5 and re.fullmatch(rf"(?:\S{{1,2}}\s+)?{name}", label):
+            if found is None or y + h * 0.5 > found[1]:
+                found = (x + w * 0.5, y + h * 0.5)
+    return found
+
+
+def vault_has_areas(vault_path: Path) -> bool:
+    """Whether the sidebar opens on areas: the descriptor's layout has domains."""
+    try:
+        layout = json.loads((vault_path / ".okilum" / "vault.json").read_text("utf-8"))["layout"]
+        return bool(layout["schema_version"] == 1 and layout["domains"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def find_sidebar_all_files(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Locate the «All files» row under the areas of a lifecycle vault."""
+    return _find_sidebar_bottom_row(ocr_lines, "all files")
+
+
+def find_sidebar_areas(ocr_lines: Sequence[Dict[str, Any]]) -> Optional[Tuple[float, float]]:
+    """Locate the «Areas» row under the file tree of a lifecycle vault."""
+    return _find_sidebar_bottom_row(ocr_lines, "areas")
 
 
 def normalize_sidebar_tree_label(raw: str) -> str:
@@ -409,8 +436,10 @@ _SEARCH_PALETTE_TITLE_RE = re.compile(
     r"^\s*(?:search\b.*(?:notes\s+and\s+files|⌘|cmd|9k|\bk\b)|quick\s+open\b)",
     re.IGNORECASE,
 )
+# Vision can drop the title once text is typed; the hints around the results stay.
 _SEARCH_PALETTE_BODY_RE = re.compile(
-    r"search\s+notes\s+and\s+files",
+    r"search\s+notes\s+and\s+files|t3\s+unavailable\W+choose\s+a\s+t3\s+connection"
+    r"|tab\s+next\s+section\W+esc\b",
     re.IGNORECASE,
 )
 
