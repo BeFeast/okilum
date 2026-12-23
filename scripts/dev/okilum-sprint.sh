@@ -1882,10 +1882,8 @@ for key, value in {'BUNDLE_ID':'com.befeast.okilum', 'DISPLAY_VERSION':'0.1.' + 
 info = plistlib.loads(template.encode())
 # The updater refuses a newer-numbered beta of these older commits (#3769).
 info['OkilumSourceAncestors'] = ancestors
-# A shared build carries fixes that main does not have yet. Without a feed the
-# app starts no updater, so no beta replaces it at the next Quit.
-if os.environ.get('OKILUM_SPRINT_HOLD_UPDATES') == '1':
-    info.pop('SUFeedURL', None)
+# Every Sprint build keeps the template's SUFeedURL: without it the app starts
+# no updater and Settings offers no updates at all (#4179).
 (stage / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
 PY
 # No LaunchServices environment injection; the launcher sets process env.

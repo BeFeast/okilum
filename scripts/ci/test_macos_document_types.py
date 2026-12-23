@@ -75,7 +75,7 @@ class DocumentTypesTests(unittest.TestCase):
         self.assertEqual(info['OkilumSourceAncestors'], older)
         self.assertIn('SUFeedURL', info)
 
-    def test_a_shared_sprint_build_offers_no_update(self):
+    def test_a_sprint_build_always_keeps_the_update_feed(self):
         source = (ROOT / 'scripts/dev/okilum-sprint.sh').read_text()
         program = source.split('python3 - "$bundle_stage" "$sha" "$build" <<\'PY\'\n', 1)[1].split('\nPY\n', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
@@ -84,7 +84,7 @@ class DocumentTypesTests(unittest.TestCase):
             subprocess.run(['python3', '-', str(stage), 'test-source', '28469'], input=program, text=True, cwd=ROOT,
                            check=True, env={**os.environ, 'OKILUM_SPRINT_HOLD_UPDATES': '1'})
             info = plistlib.loads((stage / 'Contents/Info.plist').read_bytes())
-        self.assertNotIn('SUFeedURL', info)
+        self.assertEqual(info['SUFeedURL'], 'https://updates.befeast.com/okilum/appcast.xml')
         self.assertEqual(info['CFBundleIdentifier'], 'com.befeast.okilum')
 
 
