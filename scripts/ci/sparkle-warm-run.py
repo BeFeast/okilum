@@ -234,14 +234,15 @@ def main():
             check('cancel-stalled', [{'stall': True}], trusted=1, ran_first=True)
             check('exit-stalled', [{'stall': True}], trusted=1, ran_first=True)
             check('exit-suspended', [{}], trusted=1)
-            # Control: without the guard's kill the same exits leave the update behind.
+            # Control: without the guard's kill a stalled update stays behind. A
+            # suspended one does not even then: macOS hangs up a stopped process
+            # whose group has lost its last tie to a parent.
             unguarded = compile_host('unguarded', source.replace(GUARD, '"read _"'))
-            for case, options in (('exit-stalled', {'stall': True}), ('exit-suspended', {})):
-                records, _ = run(case, unguarded, [options])
-                left = not gone(records['update'], seconds=3)
-                if left:
-                    os.kill(records['update'], signal.SIGKILL)
-                assert left, ('the control did not leave a process', case, records)
+            records, _ = run('exit-stalled', unguarded, [{'stall': True}])
+            left = not gone(records['update'], seconds=3)
+            if left:
+                os.kill(records['update'], signal.SIGKILL)
+            assert left, ('the control did not leave a process', records)
             print('PASS the update runs once before install and never outlives or escapes its owner', flush=True)
         finally:
             shutil.rmtree(caches, ignore_errors=True)
