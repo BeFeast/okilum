@@ -1,6 +1,6 @@
 //! Search over every Settings page (#3107): one entry per setting, so a query
 //! finds the page and the row without opening pages first.
-use crate::{prelude::*, reader_settings::Section};
+use crate::{prelude::*, reader_settings::Section, settings_row::Reveal};
 use gpui_component::{Icon, IconName};
 
 pub struct Entry {
@@ -111,7 +111,13 @@ pub fn find(query: &str) -> Vec<&'static Entry> {
 
 pub type OpenEntry = Rc<dyn Fn(&'static Entry, &mut Window, &mut App)>;
 
-pub fn results(query: &str, selected: usize, on_open: OpenEntry, cx: &App) -> AnyElement {
+pub fn results(
+    query: &str,
+    selected: usize,
+    reveal: &Reveal,
+    on_open: OpenEntry,
+    cx: &App,
+) -> AnyElement {
     let p = brand::palette(cx);
     let hover = cx.theme().list_hover;
     let found = find(query);
@@ -143,7 +149,10 @@ pub fn results(query: &str, selected: usize, on_open: OpenEntry, cx: &App) -> An
                 .py_1p5()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(index == selected, |row| row.bg(p.selected))
+                .relative()
+                .when(index == selected, |row| {
+                    row.bg(p.selected).child(reveal.marker())
+                })
                 .hover(move |row| row.bg(hover))
                 .child(entry.section.icon().size_4().text_color(p.text_muted))
                 .child(v_flex().flex_1().min_w_0().child(entry.label).child(

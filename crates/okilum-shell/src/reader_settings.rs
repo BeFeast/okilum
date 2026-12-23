@@ -226,6 +226,8 @@ fn show_section_from(
                                 settings.set_reader(Some(reader), cx);
                             }
                             if let Some(section) = section {
+                                // Search results would cover the page asked for.
+                                settings.clear_search(window, cx);
                                 settings.show_entry_section(section, cx);
                             }
                         });
@@ -294,7 +296,7 @@ use okilum_shell_kit::reader_settings::Section;
 use okilum_shell_kit::reader_settings_body_ui as settings_body_ui;
 use okilum_shell_kit::reader_settings_ui as ui;
 use okilum_shell_kit::reader_settings_updates_ui as updates_ui;
-use okilum_shell_kit::settings_row::FoundSetting;
+use okilum_shell_kit::settings_row::{FoundSetting, Reveal};
 use okilum_shell_kit::settings_search;
 struct Settings {
     caption: caption::Caption,
@@ -311,8 +313,8 @@ struct Settings {
     /// Search over every page (#3107), made on the first render.
     search: Option<(Entity<InputState>, Subscription)>,
     search_selected: usize,
-    /// Frames left to find and scroll to the row a search result opened.
-    reveal_frames: u8,
+    /// The row the last search result opened, highlighted in this window only.
+    found: FoundSetting,
     theme_picker: Entity<theme_picker::ThemePicker>,
     font_picker: Entity<reader_fonts::Picker>,
     keyboard: Option<Entity<reader_keymap::KeyboardSettings>>,
@@ -417,20 +419,28 @@ impl Settings {
         if count > 0 {
             self.search_selected = (self.search_selected.min(count - 1) as isize + delta)
                 .rem_euclid(count as isize) as usize;
+            self.found.reveal.request();
             cx.notify();
         }
     }
 
     /// Open the page of a search result and point at its row. Finding a
-    /// setting never turns a module on: Sync that is off shows its switch.
+    /// setting never turns a module on: Sync or T3 that is off shows the
+    /// switch of its module.
     fn open_found(
         &mut self,
         entry: &'static settings_search::Entry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[allow(unused_mut)]
-        let mut section = entry.section;
+        let (mut section, mut label) = (entry.section, entry.label);
+        if section == Section::Agents
+            && label == "T3"
+            && !reader_features::enabled(reader_features::Feature::Agents, cx)
+        {
+            section = Section::Features;
+            label = reader_features::Feature::Agents.label();
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if section == Section::Sync && !reader_features::enabled(reader_features::Feature::Sync, cx)
         {
@@ -438,33 +448,16 @@ impl Settings {
         }
         self.clear_search(window, cx);
         self.select_section(section, cx);
-        cx.set_global(FoundSetting {
-            label: Some(entry.label),
-            ..Default::default()
-        });
-        self.reveal_frames = 10;
+        self.found.label = Some(label);
+        self.found.reveal.request();
         self.focus.clone().focus(window, cx);
     }
 
-    fn reveal_found(&mut self, cx: &mut Context<Self>) {
-        self.reveal_frames = self.reveal_frames.saturating_sub(1);
-        let row = cx
-            .try_global::<FoundSetting>()
-            .and_then(|found| found.bounds.get());
-        if let Some(row) = row {
-            self.reveal_frames = 0;
-            let view = self.content_scroll.bounds();
-            if row.bottom() > view.bottom() || row.top() < view.top() {
-                let mut offset = self.content_scroll.offset();
-                offset.y = (offset.y - (row.top() - view.top() - px(48.))).min(px(0.));
-                self.content_scroll.set_offset(offset);
-            }
-        }
-        cx.notify();
-    }
-
     fn select_section(&mut self, section: Section, cx: &mut Context<Self>) {
-        cx.set_global(FoundSetting::default());
+        self.found = FoundSetting {
+            label: None,
+            reveal: Reveal::new(self.content_scroll.clone()),
+        };
         if section != Section::Keyboard {
             if let Some(keyboard) = &self.keyboard {
                 keyboard.update(cx, |keyboard, cx| keyboard.deactivate(cx));
@@ -489,6 +482,7 @@ impl Settings {
 
     /// Explicit entries do not replace the pane chosen in the sidebar (#1496).
     fn show_entry_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.found.label = None;
         if section != Section::Keyboard {
             if let Some(keyboard) = &self.keyboard {
                 keyboard.update(cx, |keyboard, cx| keyboard.deactivate(cx));
@@ -509,6 +503,7 @@ impl Settings {
             .as_ref()
             .and_then(WeakEntity::upgrade)
             .map(|reader| cx.observe(&reader, |_, _, cx| cx.notify()));
+        let content_scroll = ScrollHandle::new();
         Self {
             caption: caption::Caption::default(),
             _features: cx.observe_global::<reader_features::Features>(|this, cx| {
@@ -528,13 +523,16 @@ impl Settings {
             attachments: None,
             agent_write_folders: None,
             _vaults_changes: None,
-            content_scroll: ScrollHandle::new(),
+            content_scroll: content_scroll.clone(),
 
             t3: None,
             section: Section::remembered(cx),
             search: None,
             search_selected: 0,
-            reveal_frames: 0,
+            found: FoundSetting {
+                label: None,
+                reveal: Reveal::new(content_scroll),
+            },
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             sync: None,
             theme_picker: cx.new(|cx| theme_picker::ThemePicker::new(None, cx)),
@@ -1257,12 +1255,6 @@ impl Render for Settings {
                 });
             self.search = Some((input, subscription));
         }
-        if self.reveal_frames > 0 {
-            let settings = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = settings.update(cx, |this, cx| this.reveal_found(cx));
-            });
-        }
         #[cfg(any(unix, windows))]
         self.refresh_template_folder(cx);
         // Daily notes rows show the vault's choice, read once (#3182).
@@ -1444,6 +1436,7 @@ impl Render for Settings {
             self.keyboard =
                 Some(cx.new(|cx| reader_keymap::panel::new(self.reader.clone(), window, cx)));
         }
+        cx.set_global(self.found.clone());
         let query = self.query(cx);
         let searching = !query.is_empty();
         let body = if searching {
@@ -1451,6 +1444,7 @@ impl Render for Settings {
             settings_search::results(
                 &query,
                 self.search_selected,
+                &self.found.reveal,
                 Rc::new(move |entry, window, cx| {
                     let _ = owner.update(cx, |this, cx| this.open_found(entry, window, cx));
                 }),

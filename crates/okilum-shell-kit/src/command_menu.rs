@@ -161,6 +161,8 @@ pub struct CommandMenu {
     menu_top: Rc<Cell<Pixels>>,
     trigger: Rc<Cell<Bounds<Pixels>>>,
     previous_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    group_scroll: ScrollHandle,
     /// Held while open: tooltips and hovers behind the menu stay quiet.
     layer: Option<gpui_base::DeferredPopover>,
     _input: Subscription,
@@ -234,6 +236,7 @@ impl CommandMenu {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.scroll.set_offset(Point::default());
                     this.selected = (!this.query(cx).is_empty()).then_some(0);
                     this.group = None;
                     this.inner = None;
@@ -258,6 +261,8 @@ impl CommandMenu {
             menu_top: Rc::default(),
             trigger: Rc::default(),
             previous_focus: None,
+            scroll: ScrollHandle::new(),
+            group_scroll: ScrollHandle::new(),
             layer: None,
             _input: subscription,
         }
@@ -280,6 +285,7 @@ impl CommandMenu {
             let rows = build(window, cx);
             let _ = menu.update(cx, |this, cx| {
                 this.rows = Some(rows);
+                this.scroll.set_offset(Point::default());
                 gpui_base::GlobalState::init(cx);
                 this.layer = Some(gpui_base::GlobalState::register_deferred_popover(cx));
                 this.selected = None;
@@ -352,6 +358,7 @@ impl CommandMenu {
         let Some(index) = self.selected else { return };
         if let Some(Row::Group { rows, .. }) = self.rows.as_ref().and_then(|rows| rows.get(index)) {
             self.inner = step(rows, None, 1);
+            self.group_scroll.set_offset(Point::default());
             self.group = Some(index);
             cx.notify();
         }
@@ -370,11 +377,19 @@ impl CommandMenu {
             (self.group.and_then(|index| rows.get(index)), self.inner)
         {
             self.inner = step(rows, self.inner, delta);
+            if let Some(index) = self.inner {
+                self.group_scroll.scroll_to_item(index);
+            }
+            cx.notify();
+            return;
         } else {
             self.selected = step(rows, self.selected, delta);
             self.group = self
                 .selected
                 .filter(|index| matches!(rows[*index], Row::Group { .. }));
+        }
+        if let Some(index) = self.selected {
+            self.scroll.scroll_to_item(index);
         }
         cx.notify();
     }
@@ -404,7 +419,7 @@ impl CommandMenu {
         }
     }
 
-    fn panel(&self, id: SharedString, width: f32, window: &Window, cx: &App) -> Stateful<Div> {
+    fn panel(&self, id: SharedString, width: f32, cx: &App) -> Stateful<Div> {
         let theme = cx.theme();
         let selector = id.clone();
         v_flex()
@@ -412,8 +427,6 @@ impl CommandMenu {
             .debug_selector(move || selector.to_string())
             .w(px(width))
             .flex_none()
-            .max_h((window.viewport_size().height - px(80.)).max(px(120.)))
-            .overflow_y_scroll()
             .p_1()
             .rounded(px(10.))
             .bg(theme.popover)
@@ -516,7 +529,14 @@ impl CommandMenu {
         let id = self.id;
         let query = self.query(cx);
         let searching = !query.is_empty();
-        let mut list = v_flex().w_full();
+        let height = (window.viewport_size().height - px(80.)).max(px(120.));
+        // The search field stays in place while the rows scroll.
+        let mut list = v_flex()
+            .id("rows")
+            .w_full()
+            .max_h(height - px(40.))
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll();
         if searching {
             let found = find(rows, &query);
             let selected = self
@@ -556,6 +576,9 @@ impl CommandMenu {
                         .is_some_and(|rows| matches!(rows[index], Row::Group { .. }))
                         .then_some(index);
                     if this.selected != Some(index) || this.group != group {
+                        if this.group != group {
+                            this.group_scroll.set_offset(Point::default());
+                        }
                         this.selected = Some(index);
                         this.group = group;
                         this.inner = None;
@@ -617,12 +640,7 @@ impl CommandMenu {
         }
         let menu_top = self.menu_top.clone();
         let main = self
-            .panel(
-                id_of(id, "menu"),
-                if searching { 330. } else { 256. },
-                window,
-                cx,
-            )
+            .panel(id_of(id, "menu"), if searching { 330. } else { 256. }, cx)
             .child(
                 div()
                     .relative()
@@ -654,9 +672,12 @@ impl CommandMenu {
                 _ => None,
             })
             .map(|(label, rows)| {
-                let mut panel =
-                    self.panel(id_of(id, label), 236., window, cx)
-                        .mt((self.group_top.get() - self.menu_top.get()).max(px(0.)));
+                let mut panel = self
+                    .panel(id_of(id, label), 236., cx)
+                    .max_h(height)
+                    .track_scroll(&self.group_scroll)
+                    .overflow_y_scroll()
+                    .mt((self.group_top.get() - self.menu_top.get()).max(px(0.)));
                 for (index, row) in rows.iter().enumerate() {
                     panel = match row {
                         Row::Command(command) => panel.child(

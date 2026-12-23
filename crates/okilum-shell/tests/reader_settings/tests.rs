@@ -1824,3 +1824,131 @@ fn issue3107_agents_page_shows_t3_only_with_the_module(cx: &mut TestAppContext) 
     visual.run_until_parked();
     assert!(visual.debug_bounds("settings-agents-t3").is_some());
 }
+
+fn issue3107_search(visual: &mut VisualTestContext, text: &str) {
+    let input = visual.debug_bounds("settings-search").unwrap();
+    visual.simulate_click(input.center(), Modifiers::default());
+    visual.simulate_input(text);
+    visual.run_until_parked();
+}
+
+/// #3107: a command that opens a page is not hidden behind an earlier search.
+#[gpui::test]
+fn issue3107_explicit_entry_clears_an_open_search(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install(cx);
+        fixture::show(cx);
+    });
+    cx.run_until_parked();
+    let handle = cx.read(fixture::settings_window_handle);
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    issue3107_search(&mut visual, "fences");
+    assert!(visual.debug_bounds("settings-search-results").is_some());
+    visual.update(|_, cx| fixture::show_t3(cx));
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("settings-search-results").is_none());
+    assert!(visual.debug_bounds("settings-agents-t3").is_some());
+}
+
+/// #3107: T3 without its module leads to the switch that turns it on.
+#[gpui::test]
+fn issue3107_search_for_t3_shows_the_module_switch(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install(cx);
+        fixture::set_feature_enabled(Feature::Agents, false, cx);
+    });
+    let (settings, visual) = fixture::add_settings_window_view(None, Some(Section::About), cx);
+    visual.run_until_parked();
+    issue3107_search(visual, "t3");
+    visual.simulate_keystrokes("enter");
+    visual.run_until_parked();
+    visual.read(|cx| {
+        assert!(settings.section(cx) == Section::Features);
+        assert!(!fixture::feature_enabled(Feature::Agents, cx));
+    });
+    assert!(visual.debug_bounds("setting-found-Agents").is_some());
+}
+
+/// #3107: the selected result stays visible, and so does the opened row.
+#[gpui::test]
+fn issue3107_selection_and_found_row_scroll_into_view(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install(cx);
+    });
+    let (_, visual) = fixture::add_settings_window_view(None, Some(Section::About), cx);
+    visual.simulate_resize(size(px(700.), px(440.)));
+    visual.run_until_parked();
+    let settle = |visual: &mut VisualTestContext| {
+        for _ in 0..3 {
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            visual.run_until_parked();
+        }
+    };
+    let inside = |visual: &mut VisualTestContext, selector: &'static str| {
+        let view = visual.debug_bounds("settings-content").unwrap();
+        let row = visual.debug_bounds(selector).unwrap();
+        row.top() >= view.top() && row.bottom() <= view.bottom()
+    };
+    issue3107_search(visual, "note");
+    settle(visual);
+    let last = (0..)
+        .map(|index| -> &'static str { format!("settings-search-result-{index}").leak() })
+        .take_while(|selector| visual.debug_bounds(selector).is_some())
+        .last()
+        .unwrap();
+    assert!(
+        !inside(visual, last),
+        "positive control: the list is longer"
+    );
+    visual.simulate_keystrokes("up");
+    settle(visual);
+    assert!(
+        inside(visual, last),
+        "the selection wraps to the last result"
+    );
+
+    visual.simulate_keystrokes("escape");
+    issue3107_search(visual, "pomoi token");
+    visual.simulate_keystrokes("enter");
+    settle(visual);
+    assert!(inside(visual, "setting-found-pomoi.co token"));
+}
+
+/// #3107: a found row is highlighted only in the window that searched.
+#[gpui::test]
+fn issue3107_found_row_belongs_to_one_window(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        fixture::test_init(cx);
+        fixture::install(cx);
+    });
+    let (_, first) = fixture::add_settings_window_view(None, Some(Section::Editor), cx);
+    let mut first = first.clone();
+    let (_, second) = fixture::add_settings_window_view(None, Some(Section::Editor), cx);
+    let mut second = second.clone();
+    first.run_until_parked();
+    issue3107_search(&mut first, "fences");
+    first.simulate_keystrokes("enter");
+    first.run_until_parked();
+    for visual in [&mut second, &mut first] {
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+    assert!(first
+        .debug_bounds("setting-found-Close code fences")
+        .is_some());
+    assert!(second
+        .debug_bounds("setting-help-Close code fences")
+        .is_some());
+    assert!(second
+        .debug_bounds("setting-found-Close code fences")
+        .is_none());
+}
