@@ -2,6 +2,10 @@
 //!
 //! `build.rs` includes this file with `#[path]` and runs git; no I/O here.
 
+/// Most repairs named one by one; the rest are counted. The mark is an
+/// environment variable of rustc, so its length stays bounded.
+const MAX_REPAIRS: usize = 50;
+
 /// The repair a shared build took in, from the subject of its merge
 /// (`Combine okilum#3107`, `Combine card:32`).
 fn combined(subject: &str) -> Option<String> {
@@ -10,7 +14,7 @@ fn combined(subject: &str) -> Option<String> {
         Some(number) => ("card ", number),
         None => ("#", key.split_once('#')?.1),
     };
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    ((1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit()))
         .then(|| format!("{name}{number}"))
 }
 
@@ -34,8 +38,8 @@ pub fn summary(base: Option<&str>, subjects: &str) -> String {
     let mut others = 0;
     for subject in subjects.lines().rev() {
         match combined(subject) {
-            Some(repair) => parts.push(repair),
-            None => others += 1,
+            Some(repair) if parts.len() <= MAX_REPAIRS => parts.push(repair),
+            _ => others += 1,
         }
     }
     if others > 0 {
@@ -76,5 +80,14 @@ mod tests {
         );
         assert_eq!(combined_base(""), None);
         assert_eq!(summary(None, ""), "unknown base");
+    }
+
+    #[test]
+    fn the_mark_stays_short() {
+        let long = format!("Combine card:{}", "1".repeat(200_000));
+        assert_eq!(summary(Some(BASE), &long), "main 5fb49b5e + 1 commit");
+        let many = "Combine okilum#123456789\n".repeat(5_000);
+        let mark = summary(Some(BASE), &many);
+        assert!(mark.ends_with(" + 4950 other commits") && mark.len() < 1_000);
     }
 }

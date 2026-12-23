@@ -78,7 +78,10 @@ fn test_build_mark() -> Option<String> {
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok())
     };
-    let source = env::var("OKILUM_SOURCE_COMMIT").unwrap_or_else(|_| "HEAD".into());
+    // Not HEAD: Cargo reruns this script when the variable changes, not a ref.
+    let Ok(source) = env::var("OKILUM_SOURCE_COMMIT") else {
+        return Some(test_build::summary(None, ""));
+    };
     let log = git(&[
         "log",
         "--first-parent",
