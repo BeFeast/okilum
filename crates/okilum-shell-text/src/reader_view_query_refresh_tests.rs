@@ -1,6 +1,9 @@
 //! A topic page keeps its place, selection and search when it is replaced.
 use super::*;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{
+    div, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
+};
+use gpui_component::text::TextView;
 use okilum_core::records::origin::{Origin, Part, Section};
 
 const PARTS: usize = 200;
@@ -207,11 +210,60 @@ fn an_open_search_keeps_its_match(cx: &mut TestAppContext) {
     });
 }
 
+/// Without a map, or with hits that do not add up, the match has no place on the
+/// next page. Whether the reader is at it does not depend on that.
 #[gpui::test]
-fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestAppContext) {
+fn a_match_unknown_on_the_next_page_still_releases_it(cx: &mut TestAppContext) {
     cx.update(crate::test_init);
     let cx = cx.add_empty_window();
     let term = "of this topic";
+    let (_, short_map) = page(0, 0..1);
+    let maps = [
+        (None, Some(page(7, 0..PARTS).1)),
+        (Some(page(0, 0..PARTS).1), None),
+        // Covers a part of the page: fewer hits than the view found.
+        (Some(short_map), Some(page(7, 0..PARTS).1)),
+    ];
+    for (old, new) in maps {
+        let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+        let shown = &fixture.shown.text;
+        shown.update(cx, |state, cx| {
+            state.set_search_query(term, cx);
+            state.step_search_match(40, cx);
+        });
+        cx.run_until_parked();
+        fixture.cache.update(cx, |cache, cx| {
+            let old = old.map(Arc::new);
+            if let Some(old) = &old {
+                let counted = hits(shown.read(cx), old, term, false);
+                assert_eq!(counted.is_some(), new.is_none());
+            }
+            cache.content.as_mut().unwrap().map = old;
+            cache.next.as_mut().unwrap().content.map = new.map(Arc::new);
+        });
+        fixture.scroll(90, cx);
+        assert_eq!(&fixture.show(Some(term), cx), shown, "away from the match");
+        fixture.scroll(40, cx);
+        let text = fixture.show(Some(term), cx);
+        assert_ne!(&text, shown, "at the match");
+        text.read_with(cx, |state, _| {
+            assert_eq!(state.search_status(), (40, PARTS + 7));
+        });
+    }
+}
+
+struct Page(Entity<TextViewState>);
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(TextView::new(&self.0).scrollable(true))
+    }
+}
+
+/// The note `0..PARTS` is on screen in place of a first page that is parsed.
+fn first_page(cx: &mut VisualTestContext) -> Fixture {
     let (note, note_map) = page(0, 0..PARTS);
     let fixture = Fixture::new(page(0, 0..1), page(7, 0..PARTS), cx);
     fixture
@@ -223,6 +275,48 @@ fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestA
         next.content.note = Some(Arc::new(note_map));
     });
     cx.run_until_parked();
+    fixture
+}
+
+#[gpui::test]
+fn the_first_page_waits_for_find_and_keeps_the_place_when_it_closes(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let term = "of this topic";
+    let fixture = first_page(cx);
+    fixture.note.update(cx, |state, cx| {
+        state.set_search_query(term, cx);
+        state.step_search_match(3, cx);
+        assert!(state.scroll_to_prepared_position(at(90), cx));
+    });
+    let text = fixture.show(Some(term), cx);
+    assert_eq!(text, fixture.note, "scrolled away from the match");
+    assert_eq!(top(&text, cx), (90, px(5.)));
+    // Closing Find clears the search of the view on screen.
+    fixture
+        .note
+        .update(cx, |state, cx| state.set_search_query("", cx));
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.note);
+    assert_eq!(top(&text, cx), (97, px(5.)));
+    text.read_with(cx, |state, _| assert_eq!(state.search_status(), (0, 0)));
+    // Layout is where a search scrolls to its match; there is none to go to.
+    cx.update(|window, cx| {
+        let text = text.clone();
+        window.replace_root(cx, |_, _| Page(text));
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(text.read_with(cx, |state, _| state.bounds().size.height > px(0.)));
+    assert_eq!(top(&text, cx).0, 97);
+}
+
+#[gpui::test]
+fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let term = "of this topic";
+    let fixture = first_page(cx);
     fixture.note.update(cx, |state, cx| {
         state.set_search_query(term, cx);
         state.step_search_match(3, cx);

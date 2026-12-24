@@ -131,8 +131,9 @@ fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Opt
 /// scroll, jump or selection falls in between. The first page replaces `note`,
 /// the note as written. `find` is the open search, if it has a term.
 ///
-/// The swap waits while text is selected, and while a search is open whose
-/// current match is not at the top: a search always scrolls to its match.
+/// The swap, the first one too, waits while text is selected, and while a search
+/// is open whose current match is not at the top: a search always scrolls to its
+/// match.
 pub fn show_next(
     cache: &mut Cache,
     note: &Entity<TextViewState>,
@@ -147,7 +148,6 @@ pub fn show_next(
         return;
     }
     let content = next.content.clone();
-    let first = cache.content.is_none();
     let (shown, old_map) = match &cache.content {
         Some(shown) => (shown.text.clone(), shown.map.clone()),
         None => (note.clone(), content.note.clone()),
@@ -160,20 +160,21 @@ pub fn show_next(
     let place = shown.read(cx).list_state().logical_scroll_top();
     let mut current = 0;
     if let Some((term, sensitive)) = &find {
+        // Ask the shown view itself: the match may be unknown on the next page.
+        let block = shown.read(cx).search_match_block();
+        if block.is_some_and(|block| block != place.item_ix) {
+            return;
+        }
         content.text.update(cx, |state, cx| {
             state.set_search_case_sensitive(*sensitive, cx);
             state.set_search_query(term.clone(), cx);
         });
-        let (ordinal, total) = shown.read(cx).search_status();
+        let (ordinal, _) = shown.read(cx).search_status();
         let carried = old_map.zip(new_map).and_then(|(old, new)| {
             let old_hits = hits(shown.read(cx), old, term, *sensitive)?;
             let new_hits = hits(content.text.read(cx), new, term, *sensitive)?;
             old.carry_match(new, &old_hits, &new_hits, ordinal)
         });
-        let at_match = carried.is_some_and(|(block, _)| block == place.item_ix);
-        if !first && total > 0 && !at_match {
-            return;
-        }
         current = carried.map_or(ordinal, |(_, number)| number);
     }
     let focused = shown.read(cx).focus_handle().is_focused(window);
@@ -182,10 +183,6 @@ pub fn show_next(
         state.scroll_to_prepared_position(place, cx);
         if current > 0 {
             state.step_search_match(current as isize, cx);
-        }
-        if find.is_none() {
-            // Find was closed while this version waited.
-            state.set_search_query("", cx);
         }
     });
     if focused {
