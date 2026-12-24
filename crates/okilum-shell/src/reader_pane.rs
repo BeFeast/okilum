@@ -1,8 +1,7 @@
 //! State owned by one visible document surface (#773, decomposition stage 1).
 //!
-//! This is the `S` of `reader_document::Document<S, E>`: everything here
-//! belongs to the note shown in one pane and moves with it, never shared with
-//! a sibling pane. Window-level state (vault, watcher, sidebar, panels,
+//! Everything here belongs to the note shown in one pane and moves with it,
+//! never shared with a sibling pane. Window-level state (vault, watcher, sidebar, panels,
 //! toasts, Quick Open) stays on `Reader`. Groups move here one at a time;
 //! see `specs/773-note-panes.md` §Reader decomposition.
 //!
