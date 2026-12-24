@@ -274,7 +274,9 @@ sources (item logs, T3 sessions, and Launch's queue for «В работе») wer
 without rows (#4233). Until then it shows «Загрузка…»; an unreadable source is
 named («Не удалось прочитать …»). A refresh or a T3 reconnect keeps the rows
 already read from the vault until the new read arrives, and a read that fails
-as a whole keeps them next to the error.
+as a whole keeps them next to the error. The cards of a project's own Пульт
+follow the same rule in English, with `ops/oleg-questions.md` as one more source
+of «Waiting for you».
 
 Choices made here (the simplest that fits the PRD):
 

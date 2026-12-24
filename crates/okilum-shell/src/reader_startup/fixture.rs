@@ -159,6 +159,9 @@ pub struct ReaderSnapshot {
     pub vault_dashboard: bool,
     /// The inline notice under the title bar, if any.
     pub link_notice: Option<String>,
+    pub inventory_scanned: bool,
+    /// The finished load's status line; "Ready" when it succeeded.
+    pub load_phase: Option<String>,
 }
 
 /// An `okilum://dashboard` link still waits for a vault window (#4148).
@@ -194,6 +197,10 @@ pub fn reader_snapshots(cx: &App) -> Vec<ReaderSnapshot> {
                     .link_notice
                     .as_ref()
                     .map(|notice| notice.text.clone()),
+                inventory_scanned: reader.vault.inventory_scanned,
+                load_phase: (reader.loading.as_ref())
+                    .filter(|load| !load.active)
+                    .map(|load| load.phase.clone()),
             }
         })
         .collect()

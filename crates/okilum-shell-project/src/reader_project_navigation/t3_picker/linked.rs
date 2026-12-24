@@ -106,18 +106,43 @@ impl Directory {
     /// a first read runs, `Some(false)` when one failed. Without a chosen T3
     /// connection there is nothing to read.
     pub(super) fn threads_complete(&self) -> Option<bool> {
-        let primary_loading =
-            self.worker.is_some() && !self.finished && !self.threads_read && !self.threads_failed;
-        if primary_loading || self.linked_loading {
+        let primary = self.primary_threads_complete()?;
+        if self.linked_loading {
             return None;
         }
         Some(
-            !(self.threads_failed && self.origin.is_some())
+            primary
                 && self
                     .linked
                     .values()
                     .all(|machine| machine.group.error.is_none()),
         )
+    }
+
+    /// [`Self::threads_complete`] for the computer that holds `entry` only. A
+    /// vault folder without a T3 project has no threads to read.
+    pub(super) fn project_threads_complete(&self, entry: &T3Entry) -> Option<bool> {
+        if portfolio::is_folder_entry(&entry.id)
+            && entry.project.appearance.executor_project.is_none()
+        {
+            return Some(true);
+        }
+        let primary = self.primary_threads_complete()?;
+        let Some(peer) = entry.peer.as_ref().filter(|_| primary) else {
+            return Some(primary);
+        };
+        match self.linked.get(&peer.environment_id) {
+            _ if self.linked_project_loading(entry) => None,
+            Some(machine) => Some(machine.group.error.is_none()),
+            None if self.linked_loading => None,
+            None => Some(false),
+        }
+    }
+
+    fn primary_threads_complete(&self) -> Option<bool> {
+        let loading =
+            self.worker.is_some() && !self.finished && !self.threads_read && !self.threads_failed;
+        (!loading).then(|| !(self.threads_failed && self.origin.is_some()))
     }
 
     pub(super) fn linked_project_loading(&self, entry: &T3Entry) -> bool {

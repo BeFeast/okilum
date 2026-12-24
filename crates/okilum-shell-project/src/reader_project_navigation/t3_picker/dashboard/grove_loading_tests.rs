@@ -6,18 +6,18 @@ use ::core::prelude::v1::test;
 use gpui::{TestAppContext, VisualTestContext};
 use okilum_core::Changes;
 
-const LOG: &str = "state/dev/demo/ops/items/2026-12.jsonl";
+pub(super) const LOG: &str = "state/dev/demo/ops/items/2026-12.jsonl";
 const CARDS: [&str; 3] = ["Нужно от меня", "В работе", "Сделано сегодня"];
 const STATES: [&str; 4] = ["loading", "empty", "failed", "rows"];
 
-fn write(root: &Path, path: &str, text: &str) {
+pub(super) fn write(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
 }
 
 /// One open question and one result, both from now.
-fn write_items(root: &Path) {
+pub(super) fn write_items(root: &Path) {
     let at = chrono::Local::now().to_rfc3339();
     let line = |id: &str, kind: &str, topic: &str| {
         serde_json::json!({
@@ -36,7 +36,7 @@ fn write_items(root: &Path) {
 }
 
 /// A log over the size cap is refused, on every platform and for any user.
-fn make_unreadable(root: &Path) {
+pub(super) fn make_unreadable(root: &Path) {
     write(root, LOG, "");
     std::fs::File::options()
         .write(true)
@@ -46,7 +46,7 @@ fn make_unreadable(root: &Path) {
         .unwrap();
 }
 
-fn changed(path: &str) -> Changes {
+pub(super) fn changed(path: &str) -> Changes {
     Changes {
         changed: [path.to_owned()].into(),
         ..Default::default()

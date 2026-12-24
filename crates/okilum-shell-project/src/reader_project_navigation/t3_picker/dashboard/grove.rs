@@ -22,35 +22,47 @@ const EMPTY_DONE: &str = "Пока нет результатов.";
 /// How far the sources of a card are read (#4233). Only `Done` lets a card
 /// without rows say that there is nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reading {
+pub(super) enum Reading {
     Loading,
-    Failed(&'static str),
+    Failed(Source),
     Done,
+}
+
+/// What a card reads its rows from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Items,
+    Threads,
+    /// `ops/oleg-questions.md`, only on a project's own Пульт.
+    Questions,
+    /// The project's folder, only on a project's own Пульт.
+    Folder,
 }
 
 impl Reading {
     /// Both sources of one card: still loading while either is, then failed
     /// if either failed.
-    fn and(self, other: Self) -> Self {
+    pub(super) fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Loading, _) | (_, Self::Loading) => Self::Loading,
-            (Self::Failed(text), _) | (_, Self::Failed(text)) => Self::Failed(text),
+            (Self::Failed(source), _) | (_, Self::Failed(source)) => Self::Failed(source),
             (Self::Done, Self::Done) => Self::Done,
         }
     }
 
-    fn items(fold: Option<&Fold>) -> Self {
+    pub(super) fn items(fold: Option<&Fold>) -> Self {
         match fold {
             None => Self::Loading,
-            Some(fold) if fold.has_unread_logs() => Self::Failed(FAILED_ITEMS),
+            Some(fold) if fold.has_unread_logs() => Self::Failed(Source::Items),
             Some(_) => Self::Done,
         }
     }
 
-    fn threads(directory: &Directory) -> Self {
-        match directory.threads_complete() {
+    /// From [`Directory::threads_complete`] or its answer for one project.
+    pub(super) fn threads(complete: Option<bool>) -> Self {
+        match complete {
             None => Self::Loading,
-            Some(false) => Self::Failed(FAILED_THREADS),
+            Some(false) => Self::Failed(Source::Threads),
             Some(true) => Self::Done,
         }
     }
@@ -537,7 +549,7 @@ pub(super) fn cards<H: Host>(host: &H, root_entry: &T3Entry, cx: &mut Context<H>
     let now = chrono::Local::now();
     let fold = topic::fold(host);
     let items_read = Reading::items(blocks.control_plane.as_ref());
-    let activity_read = items_read.and(Reading::threads(directory));
+    let activity_read = items_read.and(Reading::threads(directory.threads_complete()));
     let rollup = match directory.dashboard.rollup.as_ref() {
         Some(RollupOutcome::Ready { rollup }) => Some(rollup),
         _ => None,
@@ -1463,7 +1475,8 @@ fn activity_card<H: Host>(
         .when(empty, |card| {
             let (text, state) = match reading {
                 Reading::Loading => (LOADING, "loading"),
-                Reading::Failed(text) => (text, "failed"),
+                Reading::Failed(Source::Threads) => (FAILED_THREADS, "failed"),
+                Reading::Failed(_) => (FAILED_ITEMS, "failed"),
                 Reading::Done => (empty_label, "empty"),
             };
             card.child(

@@ -355,10 +355,8 @@ fn flush(cx: &mut App) {
             .ok_or_else(|| anyhow::anyhow!("No state directory"))?;
         std::fs::create_dir_all(parent)?;
         let temp = parent.join(format!(".window-frames-{}.json", uuid::Uuid::new_v4()));
-        std::fs::write(&temp, serde_json::to_vec(&state.saved)?)?;
-        std::fs::rename(&temp, &state.path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp);
-        })?;
+        let bytes = serde_json::to_vec(&state.saved)?;
+        crate::storage_failure::replace_file("frames", &temp, &state.path, &bytes)?;
         state.dirty = false;
         Ok(())
     })();
