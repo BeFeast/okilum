@@ -171,14 +171,15 @@ fn go_back<'a>(
     term: Option<&str>,
     cx: &'a mut TestAppContext,
 ) -> (OpenReader, &'a mut VisualTestContext) {
-    go_back_after(temp, term, |_| {}, cx)
+    go_back_during(temp, term, None, cx)
 }
 
-/// `go_back` right after `gesture` on the other note.
-fn go_back_after<'a>(
+/// `go_back` while the momentum of a two-finger scroll on the other note goes
+/// on, `momentum` pixels in each frame.
+fn go_back_during<'a>(
     temp: &Path,
     term: Option<&str>,
-    gesture: impl FnOnce(&mut VisualTestContext),
+    momentum: Option<f32>,
     cx: &'a mut TestAppContext,
 ) -> (OpenReader, &'a mut VisualTestContext) {
     vault(&temp.join("vault"));
@@ -197,7 +198,13 @@ fn go_back_after<'a>(
         reader.update_visual(visual, |reader| reader.find_in_note(term));
         visual.run_until_parked();
     }
-    gesture(visual);
+    // As macOS sends it: the fingers, and then momentum without a mark.
+    if let Some(delta) = momentum {
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            dispatch_scroll(precise(delta), phase, visual);
+        }
+    }
+    let mut frame = 0;
     reader.update_visual(visual, |reader| reader.navigate_history(-1));
     let stands_in = |visual: &mut VisualTestContext| {
         reader.read_with(visual, |reader, cx| {
@@ -212,19 +219,32 @@ fn go_back_after<'a>(
         }
         if !visual.executor().tick() {
             visual.executor().advance_clock(Duration::from_millis(1));
+            frame += 1;
+            if let Some(delta) = momentum.filter(|_| frame % 16 == 0) {
+                dispatch_scroll(precise(delta), TouchPhase::Moved, visual);
+            }
         }
     }
     panic!("the note never stood in for its page");
 }
 
-fn send_scroll(delta: ScrollDelta, touch_phase: TouchPhase, visual: &mut VisualTestContext) {
+/// One scroll event, and nothing that waits in the background.
+fn dispatch_scroll(delta: ScrollDelta, touch_phase: TouchPhase, visual: &mut VisualTestContext) {
     let body = visual.debug_bounds("reader-document").unwrap();
-    visual.simulate_event(ScrollEvent {
+    let event = ScrollEvent {
         position: point(body.center().x, body.top() + px(300.)),
         delta,
         touch_phase,
         ..Default::default()
+    };
+    visual.update(|window, cx| {
+        window.dispatch_event(event.to_platform_input(), cx);
     });
+}
+
+fn send_scroll(delta: ScrollDelta, touch_phase: TouchPhase, visual: &mut VisualTestContext) {
+    dispatch_scroll(delta, touch_phase, visual);
+    visual.run_until_parked();
 }
 
 fn precise(delta: f32) -> ScrollDelta {
@@ -365,27 +385,12 @@ fn a_refresh_keeps_the_place_scrolled_to_before_the_page_is_ready(cx: &mut TestA
     assert_eq!(settled(&reader, visual), place);
 }
 
-/// A two-finger scroll as macOS sends it: the fingers, and then momentum, which
-/// has no mark of its own.
-fn fling(visual: &mut VisualTestContext) {
-    for phase in [
-        TouchPhase::Started,
-        TouchPhase::Moved,
-        TouchPhase::Ended,
-        TouchPhase::Moved,
-    ] {
-        send_scroll(precise(30.), phase, visual);
-        visual.executor().advance_clock(Duration::from_millis(16));
-    }
-}
-
 #[gpui::test]
 fn momentum_from_the_last_note_does_not_give_up_the_place_of_back(cx: &mut TestAppContext) {
-    for term in [None, Some(LAST)] {
+    // Find leaves the note at its end, otherwise it is at its top.
+    for (term, delta) in [(None, -60.), (Some(LAST), 60.)] {
         let temp = tempfile::tempdir().unwrap();
-        let (reader, visual) = go_back_after(temp.path(), term, fling, cx);
-        // Find leaves the note at its end, otherwise it is at its top.
-        let delta = if term.is_some() { 60. } else { -60. };
+        let (reader, visual) = go_back_during(temp.path(), term, Some(delta), cx);
         wheel(&reader, delta, visual);
         if term.is_some() {
             for _ in 0..5 {
@@ -425,8 +430,14 @@ fn a_new_scroll_after_momentum_gives_up_the_place_of_back(cx: &mut TestAppContex
     ];
     for (name, scroll) in scrolls {
         let temp = tempfile::tempdir().unwrap();
-        let (reader, visual) = go_back_after(temp.path(), Some(LAST), fling, cx);
+        let (reader, visual) = go_back_during(temp.path(), Some(LAST), Some(60.), cx);
         wheel(&reader, 600., visual);
+        // Long enough for the landing to be given up, if it were.
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        reader.read_with(visual, |reader, _| {
+            assert!(reader.pending_landing(), "{name}: momentum alone");
+        });
         let place = moved(&reader, visual, scroll);
         held(&reader, visual);
         reader.update_visual(visual, |reader| reader.close_note_find());
