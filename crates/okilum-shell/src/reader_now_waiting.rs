@@ -5,7 +5,7 @@
 //! is enabled, are dropped when the vault, Now or a newer read supersedes them,
 //! and never write to the vault.
 use super::*;
-use okilum_t3::projects::waiting::{self, Ledger, Read, Source};
+use okilum_t3::projects::waiting::{self, Answers, Ledger, Read, Source};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The accepted Waiting state of one vault root.
@@ -148,6 +148,7 @@ impl Reader {
             return;
         }
         let state = self.session_directory.clone();
+        let answers = Answers::new(state.clone());
         cx.spawn_in(window, async move |this, cx| {
             let gateways = reader_project_navigation::t3_gateways(&this, state, cx)
                 .await
@@ -155,7 +156,8 @@ impl Reader {
             let (reads, at, label, gateways) = cx
                 .background_executor()
                 .spawn(async move {
-                    let reads = waiting::read(&sources, &gateways, &permit);
+                    let mut reads = waiting::read(&sources, &gateways, &permit);
+                    answers.mark(&mut reads);
                     let at = reader_sidebar::now();
                     (reads, at, reader_workbench::shown_time(at), gateways)
                 })
@@ -192,7 +194,7 @@ impl Reader {
         waiting.ledger.apply(reads, at);
         waiting
             .confirmed
-            .retain(|(source, id)| waiting.ledger.contains(source, id));
+            .retain(|(source, id)| waiting.ledger.answer_holds(source, id));
         waiting.times.insert(at, label);
         let view = waiting.ledger.view();
         let kept: std::collections::BTreeSet<u64> = view
@@ -267,7 +269,7 @@ impl Reader {
                 self.waiting.time(row.observed_at)
             )
         } else {
-            format!("{project} · open the manager thread")
+            format!("{project} · {}", row.hint())
         };
         (title, secondary)
     }
@@ -426,7 +428,7 @@ impl Reader {
                     } else if row.inline_questions().is_some() {
                         String::new()
                     } else {
-                        "open the manager thread".into()
+                        row.hint().into()
                     },
                 }
             })

@@ -423,3 +423,102 @@ fn empty_manager_launch_accepts_t3_idle_fixture_and_rejects_wrong_project_or_sta
         );
     }
 }
+
+/// #2344: a listing that calls itself incomplete keeps the known questions,
+/// stale, and names the source instead of withdrawing them.
+#[test]
+fn a_partial_pending_list_never_withdraws_a_known_question() {
+    use crate::projects::waiting::{read, Ledger, Source};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let source = Source {
+        folder: PathBuf::from("/v/App"),
+        environment: "home".into(),
+        project_id: "managers".into(),
+        thread_id: "mcp:manager".into(),
+    };
+    let observe = |ledger: &mut Ledger, payload: Value, at: u64| {
+        let server = fake_t3(move |_, args| {
+            structured(if args["action"] == "list" {
+                payload.clone()
+            } else {
+                json!({"requestId": "q1", "questions": [{"id": "a", "question": "Ship?"}]})
+            })
+        });
+        let gateway: Arc<dyn ManagerGateway> = Arc::new(gateway(&server, Some(token("good"))));
+        let reads = read(
+            &[(source.folder.clone(), Ok(source.clone()))],
+            &BTreeMap::from([("home".to_owned(), gateway)]),
+            &crate::NetworkAccess::new(true),
+        );
+        ledger.apply(reads, at);
+        ledger.view()
+    };
+    for partial in [
+        json!({"requestIds": [], "hasMore": true}),
+        json!({"requestIds": [], "hasMoreHistory": true}),
+        json!({"requestIds": [], "truncated": true}),
+        json!({"requestIds": [], "nextCursor": "older"}),
+    ] {
+        let mut ledger = Ledger::default();
+        observe(&mut ledger, json!({"requestIds": ["q1"]}), 1);
+        let view = observe(&mut ledger, partial, 2);
+        assert!(view.partial());
+        assert!(view.unavailable[0].problem.contains("only part"));
+        assert_eq!(view.rows[0].request_id, "q1");
+        assert!(view.rows[0].stale);
+        assert_eq!(view.rows[0].observed_at, 1);
+        let full = json!({"requestIds": [], "hasMore": false, "nextCursor": null});
+        assert!(
+            observe(&mut ledger, full, 3).rows.is_empty(),
+            "control: a complete listing does withdraw it"
+        );
+    }
+}
+
+/// #2344: over the real MCP client, a reply without a receipt is dispatched
+/// once and never again, also by a new client over the same state directory.
+#[test]
+fn an_unconfirmed_answer_is_dispatched_once_across_clients() {
+    use crate::projects::waiting::{Answers, Row, SendError, Source};
+
+    let server = fake_t3(|_, args| {
+        structured(match args["action"].as_str().unwrap() {
+            "list" => json!({"requestIds": ["q1"]}),
+            "read" => json!({"requestId": "q1", "questions": [{"id": "a", "question": "Ship?"}]}),
+            _ => json!({}),
+        })
+    });
+    let state = tempfile::tempdir().unwrap();
+    let row = Row {
+        source: Source {
+            folder: "/v/App".into(),
+            environment: "home".into(),
+            project_id: "managers".into(),
+            thread_id: "mcp:manager".into(),
+        },
+        request_id: "q1".into(),
+        text: None,
+        questions: gateway(&server, Some(token("good")))
+            .pending_request_questions("mcp:manager", "q1")
+            .unwrap(),
+        stale: false,
+        unconfirmed: false,
+        observed_at: 1,
+    };
+    for _ in 0..2 {
+        let result = Answers::new(Some(state.path().into())).send(
+            &gateway(&server, Some(token("good"))),
+            &crate::NetworkAccess::new(true),
+            &row,
+            &json!({"a": "yes"}),
+        );
+        assert!(matches!(result, Err(SendError::Unconfirmed(_))));
+    }
+    let responds = tool_calls(&server.requests())
+        .iter()
+        .filter(|call| call["arguments"]["action"] == "respond")
+        .count();
+    assert_eq!(responds, 1);
+}
