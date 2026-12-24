@@ -26,8 +26,9 @@ above them, whatever tab was saved:
   under the tree switches back. Files and revealing a folder show the tree only
   until the window closes. **Now** is a row there when Now is enabled.
 - The areas are saved with the sidebar state for the first frame of the next
-  start. The first launch lists topics from the file inventory; dates and
-  counts follow with the index.
+  start. They are not used after an area or the log root changed in the layout.
+  The first launch lists topics from the file inventory; dates and counts
+  follow with the index.
 
 A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
 `sidebar_tab` fall back to the per-vault preference and then the default.

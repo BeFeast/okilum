@@ -17,6 +17,9 @@ const HOME: &str = "@index.md";
 pub struct Areas {
     pub areas: Vec<Area>,
     pub inbox: usize,
+    /// The log root the topics were read from; empty in older saved areas.
+    #[serde(default)]
+    log: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,15 +85,17 @@ impl Areas {
     }
 
     /// Whether these are the areas `layout` declares: saved ones can be from
-    /// before an area was added, renamed or removed.
+    /// before an area was added, renamed or removed, or the log root moved.
     pub fn matches(&self, layout: &Layout) -> bool {
-        self.areas
-            .iter()
-            .map(|area| (&area.id, &area.name, &area.path))
-            .eq(layout
-                .domains
+        self.log == layout.roots.log
+            && self
+                .areas
                 .iter()
-                .map(|domain| (&domain.id, &domain.name, &domain.path)))
+                .map(|area| (&area.id, &area.name, &area.path))
+                .eq(layout
+                    .domains
+                    .iter()
+                    .map(|domain| (&domain.id, &domain.name, &domain.path)))
     }
 
     /// The areas `layout` names, before any topic is known.
@@ -107,6 +112,7 @@ impl Areas {
                 })
                 .collect(),
             inbox: 0,
+            log: layout.roots.log.clone(),
         }
     }
 
@@ -239,6 +245,27 @@ mod tests {
         let mut moved = layout();
         moved.domains[0].path = "state/elsewhere".into();
         assert!(!areas.matches(&moved));
+    }
+
+    #[test]
+    fn saved_areas_do_not_match_a_changed_log_root() {
+        let areas = Areas::from_notes(
+            &layout(),
+            [("log/health/visits/first.md", 40)].into_iter(),
+            |_| None,
+        );
+        let mut saved = serde_json::to_value(&areas).unwrap();
+        let restored: Areas = serde_json::from_value(saved.clone()).unwrap();
+        assert!(restored.matches(&layout()));
+        let mut moved = layout();
+        moved.roots.log = "journal".into();
+        assert!(!restored.matches(&moved));
+
+        // Saved before the log root was recorded: readable, but not trusted.
+        saved.as_object_mut().unwrap().remove("log");
+        let older: Areas = serde_json::from_value(saved).unwrap();
+        assert_eq!(older.areas, areas.areas);
+        assert!(!older.matches(&layout()));
     }
 
     #[test]
