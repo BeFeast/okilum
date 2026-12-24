@@ -586,16 +586,23 @@ open_lock() {{
     fi
     is_owned_regular_0600 "$1"
 }}
+# Choose under the update lock, then start exactly that without it.
+start_selected() {{
+    select_build_sh
+    release_locks
+    exec_build_sh "$@"
+}}
+# $stage/started is durable, so an unfinished commit is repeated by the next start.
 commit_confirmed() {{
     _cc_stage=$1
-    if test ! -f "$_cc_stage/completed"; then
-        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp")
-        sync -- "$_cc_stage/completed.tmp"
-        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"
+    commit_active_sh "$_cc_stage"
+    if test -f "$_cc_stage/completed" || {{
+        (umask 077; printf 'committed\n' > "$_cc_stage/completed.tmp") &&
+        sync -- "$_cc_stage/completed.tmp" &&
+        mv -- "$_cc_stage/completed.tmp" "$_cc_stage/completed"; }}; then
+        commit_incoming_build_record_sh "$target"
+        rm -f -- "$state" && sync -- "$_cc_stage" "$parent" || :
     fi
-    commit_incoming_build_record_sh "$target"
-    rm -f -- "$state"
-    sync -- "$_cc_stage" "$parent"
 }}
 launch_unverified() {{
     _uv_message="Okilum could not verify the interrupted update ($1). The installed AppImage and any backup were left in place. Starting the installed version."
@@ -605,8 +612,7 @@ launch_unverified() {{
     if rm -f -- "$state"; then
         sync -- "$parent" || :
     fi
-    release_locks
-    runtime_exec "$@"
+    start_selected "$@"
 }}
 verify_restore_files() {{
     verification_error="missing or unsafe AppImage file"
@@ -667,27 +673,22 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
         fi
         if test -f "$stage/started" || test -f "$stage/completed"; then
             commit_confirmed "$stage"
-            release_locks
-            runtime_exec "$@"
+            start_selected "$@"
         fi
         if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
-            rm -f -- "$stage/previous.AppImage"
-            sync -- "$stage"
-            clear_incoming_build_record_sh "$target"
-            rm -f -- "$state"
-            sync -- "$parent"
-            release_locks
-            runtime_exec "$@"
+            if rm -f -- "$stage/previous.AppImage" && sync -- "$stage"; then
+                clear_incoming_build_record_sh "$target"
+                rm -f -- "$state" && sync -- "$parent" || :
+            fi
+            start_selected "$@"
         fi
         if ! is_owned_regular_file "$target"; then
             launch_unverified "unsafe installed file" "$@"
         fi
         if test ! -e "$stage/previous.AppImage" && test ! -L "$stage/previous.AppImage" &&
             _cur_sha=$(sha256sum < "$target") && test "${{_cur_sha%% *}}" = "$as_old_sha"; then
-            rm -f -- "$state"
-            sync -- "$parent"
-            release_locks
-            runtime_exec "$@"
+            finish_restore_sh "$stage"
+            start_selected "$@"
         fi
         if ! verify_restore_files; then
             launch_unverified "$verification_error" "$@"
@@ -702,8 +703,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
             if test -f "$stage/started"; then
                 commit_confirmed "$stage"
-                release_locks
-                runtime_exec "$@"
+                start_selected "$@"
             fi
             if child_alive "$as_pid" "$as_start"; then
                 release_locks
@@ -716,20 +716,14 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             fi
         fi
         mv -f -- "$stage/previous.AppImage" "$target"
-        sync -- "$target" "$parent"
-        restore_previous_build_record_sh "$stage" "$target"
-        restore_previous_unpacked_active_sh "$stage"
-        rm -f -- "$state"
-        sync -- "$parent"
+        finish_restore_sh "$stage"
         if test ! -L "$stage/apply.log" && test -w "$stage"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
-        release_locks
-        {ROLLED_BACK_ENV}="$stage" runtime_exec "$@"
+        {ROLLED_BACK_ENV}="$stage" start_selected "$@"
     fi
     if test "$restore" = 0; then
-        release_locks
-        runtime_exec "$@"
+        start_selected "$@"
     fi
 fi
 best_stage=""
@@ -779,6 +773,10 @@ if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
     printf '%s\n' "Previous AppImage checksum mismatch" >&2
     exit 1
 fi
+# Everything the next start may read is in place before the rename. Until then
+# the installed file keeps its own bound record, so that is made permanent
+# before the incoming record is reused for the previous file.
+commit_incoming_build_record_sh "$target"
 _prev_build=""
 if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
     if is_owned_regular_0600 "$best_stage/previous-build"; then
@@ -797,9 +795,18 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appi
         fi
     fi
 fi
+if ! restore_active_sh "$best_stage"; then
+    if test -z "$_prev_build"; then
+        # Without a record the selection of the replaced build would decide.
+        release_locks
+        printf '%s\n' "Could not deselect the installed build before restore" >&2
+        exit 1
+    fi
+    # The restored build may be older and bring a launcher that reads only this.
+    rm -f -- "$parent/.unpacked-active" || :
+fi
 mv -f -- "$best_stage/previous.AppImage" "$target"
-sync -- "$target" "$parent"
-restore_previous_unpacked_active_sh "$best_stage"
+sync -- "$target" "$parent" || :
 if test -n "$_prev_build"; then
     commit_incoming_build_record_sh "$target"
 elif test "$target_name" = Okilum.AppImage; then
@@ -811,8 +818,7 @@ fi
 if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
-release_locks
-{ROLLED_BACK_ENV}="$best_stage" runtime_exec "$@"
+{ROLLED_BACK_ENV}="$best_stage" start_selected "$@"
 "#
     )
 }
@@ -1066,6 +1072,7 @@ fn is_confirmed(stage: &Path) -> bool {
 }
 
 pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
+    crate::unpacked::commit_active_from_stage(target, stage);
     if !fs::symlink_metadata(stage.join("completed")).is_ok_and(|m| m.is_file()) {
         crate::atomic_receipt(&stage.join("completed"), b"committed\n")?;
     }
@@ -1074,6 +1081,13 @@ pub(crate) fn commit_and_clear_state(stage: &Path, target: &Path, parent: &Path)
     File::open(stage)?.sync_all()?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+/// `started` is durable, so an unfinished commit is repeated by the next start.
+fn finish_commit(stage: &Path, target: &Path, parent: &Path) {
+    if let Err(error) = commit_and_clear_state(stage, target, parent) {
+        eprintln!("The next start finishes the AppImage update records: {error:#}");
+    }
 }
 
 pub(crate) fn remove_apply_state_for_stage(target: &Path, stage: &Path) -> Result<()> {
@@ -1148,22 +1162,48 @@ fn verify_restore(target: &Path, stage: &Path, state: &ApplyState) -> Result<()>
     Ok(())
 }
 
-fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
-    let previous = stage.join("previous.AppImage");
-    fs::rename(&previous, target)?;
+/// Where tests interrupt a restore, or make one of its steps fail.
+#[cfg(not(test))]
+fn checkpoint(_step: &str) -> std::io::Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+use rollback_tests::checkpoint;
+
+fn sync_restored(target: &Path, parent: &Path) -> std::io::Result<()> {
+    checkpoint("sync")?;
     File::open(target)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    if let Some(old_build) = read_previous_build_number(stage) {
-        let _ = crate::installation::restore_build_record(target, old_build);
-    } else {
-        let _ = crate::installation::promote_incoming_build(target);
-    }
-    if let Ok(state_path) = apply_state_path(target) {
-        if read_apply_state(&state_path)?.is_some() {
-            let _ = fs::remove_file(&state_path);
-            File::open(parent)?.sync_all()?;
+    File::open(parent)?.sync_all()
+}
+
+/// Tidy up once the previous image is back at `target`. Which build starts
+/// does not depend on it, so nothing here is an error to the caller: a failure
+/// keeps the apply state, and the next start repeats all of this (#4238).
+/// The shell twin is `finish_restore_sh`.
+fn finish_restore(target: &Path, parent: &Path, stage: &Path) {
+    let tidied = (|| -> Result<()> {
+        let synced = sync_restored(target, parent);
+        checkpoint("record")?;
+        if let Some(old_build) = read_previous_build_number(stage) {
+            let _ = crate::installation::restore_build_record(target, old_build);
+        } else {
+            let _ = crate::installation::promote_incoming_build(target);
         }
+        checkpoint("active")?;
+        crate::unpacked::restore_unpacked_active_from_stage(target, stage)?;
+        synced?;
+        checkpoint("state")?;
+        remove_apply_state_for_stage(target, stage)
+    })();
+    if let Err(error) = tidied {
+        eprintln!("The previous AppImage is back; the next start finishes the clean-up: {error:#}");
     }
+}
+
+fn restore_verified(target: &Path, parent: &Path, stage: &Path) -> Result<()> {
+    // This rename is the whole rollback.
+    fs::rename(stage.join("previous.AppImage"), target)?;
+    finish_restore(target, parent, stage);
     let log = stage.join("apply.log");
     if !fs::symlink_metadata(&log).is_ok_and(|m| m.file_type().is_symlink()) {
         if let Ok(mut file) = OpenOptions::new()
@@ -1279,7 +1319,7 @@ pub(crate) fn recover_internal(
         Err(error) => return Ok(discard_unverified(target, &state_path, error)),
     };
     if is_confirmed(&stage) {
-        commit_and_clear_state(&stage, target, parent)?;
+        finish_commit(&stage, target, parent);
         return Ok(RecoveryOutcome::Ready);
     }
     if recover_pre_rename_link(target, parent, &stage)? {
@@ -1289,7 +1329,7 @@ pub(crate) fn recover_internal(
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && crate::sha(target).is_ok_and(|sha| sha == state.old_sha256)
     {
-        remove_apply_state_for_stage(target, &stage)?;
+        finish_restore(target, parent, &stage);
         return Ok(RecoveryOutcome::Ready);
     }
     if let Err(error) = verify_restore(target, &stage, &state) {
@@ -1310,7 +1350,7 @@ pub(crate) fn recover_internal(
         }
     }
     if is_confirmed(&stage) {
-        commit_and_clear_state(&stage, target, parent)?;
+        finish_commit(&stage, target, parent);
         return Ok(RecoveryOutcome::Ready);
     }
     if state.probe_pid != 0 && process_alive(state.probe_pid, state.probe_start) {
@@ -1469,14 +1509,29 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     let old_build = read_previous_build_number(&stage);
     // Stage the restored build metadata bound to previous.AppImage's inode BEFORE
     // rename so a crash between rename and commit never leaves the build unknown.
+    // Until the rename the installed file keeps its own bound record, so that is
+    // made permanent before the incoming record is reused (#4238).
+    crate::installation::promote_incoming_build(target)?;
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;
     }
+    if let Err(error) = crate::unpacked::restore_unpacked_active_from_stage(target, &stage) {
+        // Without a record the selection of the replaced build would decide.
+        ensure!(
+            old_build.is_some(),
+            "Could not deselect the installed build before restore: {error:#}"
+        );
+        // The restored build may be older and bring a launcher that reads only this.
+        let _ = crate::unpacked::remove_active(target);
+    }
+    checkpoint("restore")?;
     fs::rename(&previous, target)?;
-    File::open(target)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
+    if let Err(error) = sync_restored(target, parent) {
+        eprintln!("Restored the previous AppImage, but could not sync it: {error}");
+    }
+    let _ = checkpoint("record");
     if let Some(old_build) = old_build {
-        crate::installation::restore_build_record(target, old_build)?;
+        let _ = crate::installation::restore_build_record(target, old_build);
     } else {
         crate::installation::clear_build_records(target);
     }
@@ -1678,7 +1733,9 @@ fn exec_image(
 /// (#3910 F1). Recovery stays loop-free exactly as with the FUSE runtime,
 /// which also exported `APPIMAGE` to the relaunched build.
 fn image_command(target: &Path, args: &[OsString], rolled_back_stage: Option<&Path>) -> Command {
-    if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
+    if let Ok(Some((binary, appdir))) =
+        crate::unpacked::runtime_after_restore(target, rolled_back_stage)
+    {
         let mut bundled = format!(
             "{}:{}",
             appdir.join("usr/lib").display(),
@@ -1830,6 +1887,22 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     }
 }
 
+/// `exe` runs from `unpacked/<build>` beside `image`, but the committed record
+/// of the installed file names another build. An unconfirmed update has only an
+/// incoming record, so it never triggers this.
+fn is_replaced_runtime(image: &Path, exe: &Path) -> bool {
+    let running = crate::unpacked::unpacked_root(image)
+        .and_then(|root| Ok(fs::canonicalize(root)?))
+        .ok()
+        .and_then(|root| {
+            let build = exe.strip_prefix(root).ok()?.iter().next()?.to_str()?;
+            build.parse::<u64>().ok()
+        });
+    running
+        .zip(crate::installation::committed_build(image))
+        .is_some_and(|(running, installed)| running != installed)
+}
+
 /// Managed AppImage startup entry point: recover interrupted updates, install or
 /// hand off to the per-user AppImage, and handle `EACCES` cleanly (#3308, #3309).
 pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
@@ -1919,17 +1992,23 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
             break;
         }
         // Launch directly so the failed process cannot stamp its build on the
-        // restored image before the previous version has started.
+        // restored image before the previous version has started. If that is
+        // impossible, stop: this process is the build that was replaced (#4238).
         let error = exec_image(source, &args, Some(&stage));
-        if error.kind() == std::io::ErrorKind::PermissionDenied {
-            return EnterManaged::Continue(Some(format!(
-                "Cannot execute restored AppImage {}: {error}; continuing the current image",
-                source.display()
-            )));
-        }
         return EnterManaged::Exit {
             code: 1,
             message: format!("Cannot launch restored AppImage: {error}"),
+        };
+    }
+    // A launcher of an older build can still start the failed unpacked build
+    // after an interrupted rollback. Hand over to the installed one (#4238).
+    if installed.as_deref() == Some(source)
+        && std::env::current_exe().is_ok_and(|exe| is_replaced_runtime(source, &exe))
+    {
+        let error = exec_image(source, &args, None);
+        return EnterManaged::Exit {
+            code: 1,
+            message: format!("Cannot launch the installed AppImage: {error}"),
         };
     }
     let managed_before = if rolled_back_stage.is_some() {
@@ -1979,6 +2058,9 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         message: format!("Cannot launch installed AppImage: {error}"),
     }
 }
+
+#[cfg(test)]
+mod rollback_tests;
 
 #[cfg(test)]
 pub(crate) static RECOVERY_SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -2185,7 +2267,7 @@ touch "$OUT/drained"
             br#"#!/bin/sh
 case "$FAULT:$2" in
     "sync:$OUT/Okilum.AppImage") exit 1 ;;
-    "activation:$OUT/.unpacked-active.tmp") touch "$OUT/activation-failed"; exit 1 ;;
+    "activation:$OUT/unpacked/42") touch "$OUT/activation-failed"; exit 1 ;;
 esac
 exec /usr/bin/sync "$@"
 "#,
@@ -2738,10 +2820,10 @@ exit 0
         }
     }
 
-    /// Another update rewrites the active record right after it was read. The
+    /// Another update rewrites the active record while the build is chosen. The
     /// choice stands, and it was made while the update lock was held.
-    const RACING_HEAD: &[u8] = br#"#!/bin/sh
-/usr/bin/head "$@"
+    const RACING_STAT: &[u8] = br#"#!/bin/sh
+/usr/bin/stat "$@"
 if flock -n "$DATA/.Okilum.AppImage.update-lock" true; then touch "$OUT/unlocked"; fi
 printf '%s\n' 456 > "$DATA/.unpacked-active"
 "#;
@@ -2840,7 +2922,7 @@ exit 23
                 &crate::unpacked::runtime_binary(&tree),
                 b"#!/bin/sh\necho unpacked-456 >> \"$OUT/ran\"\n",
             );
-            executable(&root.join("head"), RACING_HEAD);
+            executable(&root.join("stat"), RACING_STAT);
         }
         let lock = crate::update_lock(&target).unwrap();
         let log = File::create(stage.join("apply.log")).unwrap();
@@ -4583,7 +4665,7 @@ mod f5_launcher_refresh_tests {
         let receipt = home.path().join("appimage-seen.txt");
         let download = home.path().join("download.AppImage");
         executable(&download, b"#!/bin/sh\nexit 42\n");
-        let image = crate::installation::install(home.path(), &download, 5010).unwrap();
+        let image = crate::installation::install(home.path(), &download, 5011).unwrap();
         appimage_probe(&image, 5011, &receipt);
         let (_, command) = crate::installation::paths(home.path()).unwrap();
         let launcher = seed_pre_f1_launcher(&image);

@@ -197,9 +197,11 @@ everything after that is tidying up.
 
 Tidying up (sync, records, apply state) never prevents the start. The apply state
 goes last and only after a successful sync, so an unfinished clean-up is repeated.
-Without a bound record the clean-up also puts `.unpacked-active` back from the
-stage. It leaves a selection that is already right alone, and removes one only if
-it names the replaced build. While that build is still selected, the start ignores it.
+Without a bound record that clean-up matters, because a helper from before #4238 has
+already selected the failed build. The start then takes the previous build from the
+stage and never runs the replaced one. The clean-up puts `.unpacked-active` right:
+a selection that is already right is left alone, a failed write changes nothing, and
+without a usable previous build only a selection of the replaced build is removed.
 
 A concurrent manual restore: the helper and the recovering launcher choose under
 the update lock and then start exactly that build, or the installed AppImage,

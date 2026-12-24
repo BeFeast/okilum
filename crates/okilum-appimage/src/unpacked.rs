@@ -204,7 +204,12 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A record that already names `build` is left alone, so a full disk cannot
+/// lose a selection that is right (#4238).
 pub(crate) fn write_active_record(image: &Path, build: u64) -> Result<()> {
+    if read_active_build(image).ok().flatten() == Some(build) {
+        return Ok(());
+    }
     let path = active_record_path(image)?;
     let parent = path.parent().context("active record parent")?.to_path_buf();
     fs::create_dir_all(&parent)?;
@@ -318,8 +323,41 @@ fn process_gone(pid: libc::pid_t) -> bool {
     failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
+/// The build a start of `image` runs (docs/linux-appimage-update.md, #4238):
+/// the one in the record bound to the installed file. Only without a bound
+/// record does the stage of a restore decide, if this start has one, or the
+/// active selection, and never for the build that the restore has replaced.
+/// The shell twin is `select_build_sh`.
+pub(crate) fn selected_build(image: &Path, restored_from: Option<&Path>) -> Option<u64> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
+        return None;
+    }
+    crate::installation::recorded_build_for(image)
+        .or_else(|| {
+            read_previous_unpacked_build(restored_from?).filter(|build| tree_ready(image, *build))
+        })
+        .or_else(|| {
+            let replaced = restored_from.and_then(stage_build);
+            read_active_build(image)
+                .ok()
+                .flatten()
+                .filter(|active| Some(*active) != replaced)
+        })
+}
+
+pub(crate) fn tree_ready(image: &Path, build: u64) -> bool {
+    version_dir(image, build).is_ok_and(|tree| verify_tree(&tree).is_ok())
+}
+
 pub fn runtime_for_image(image: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
-    let Some(build) = read_active_build(image)? else {
+    runtime_after_restore(image, None)
+}
+
+pub(crate) fn runtime_after_restore(
+    image: &Path,
+    restored_from: Option<&Path>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let Some(build) = selected_build(image, restored_from) else {
         return Ok(None);
     };
     let tree = version_dir(image, build)?;
@@ -379,12 +417,6 @@ promote_squashfs_extract_sh() {
     ) || return 1
     rmdir "$_pse_dest/.squashfs-promote" 2>/dev/null || rm -rf -- "$_pse_dest/.squashfs-promote"
 }
-clear_unpacked_active_sh() {
-    if is_owned_regular_0600 "$parent/.unpacked-active"; then
-        rm -f -- "$parent/.unpacked-active"
-        sync -- "$parent"
-    fi
-}
 read_active_build_sh() {
     active="$parent/.unpacked-active"
     if ! is_owned_regular_0600 "$active"; then
@@ -397,31 +429,72 @@ read_active_build_sh() {
     esac
     return 0
 }
-runtime_payload_paths() {
-    run="$parent/unpacked/$build/usr/bin/okilum"
-    root="$parent/unpacked/$build"
-}
-runtime_exec() {
-    if test "$target_name" = Okilum.AppImage && read_active_build_sh; then
-        runtime_payload_paths
-        if test ! -L "$run" && test -x "$run" && test -d "$root"; then
-            export APPDIR="$root"
-            export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
-            # The AppImage runtime exports APPIMAGE; the updater, startup
-            # recovery and managed-install handling key on it (#3910 F1).
-            case $target in
-                /*) export APPIMAGE="$target" ;;
-            esac
-            exec "$run" "$@"
+# Which build starts (docs/linux-appimage-update.md, #4238). Reads only.
+# The build in the record bound to the installed file, in $build; fails when no
+# record is bound. The incoming record goes first: a commit moves it to the
+# other name, so a reader without the lock finds it under one of them.
+bound_build_sh() {
+    test "$target_name" = Okilum.AppImage || return 1
+    _bb_identity=$(file_identity_sh "$target") || return 1
+    for _bb_record in "$parent/.appimage-build-incoming" "$parent/.appimage-build"; do
+        is_owned_regular_file "$_bb_record" || continue
+        build=; _bb_recorded=
+        # The record has no final newline, so read reports end of file.
+        IFS=' ' read -r build _bb_recorded < "$_bb_record" || :
+        if is_uint "$build" && test "$_bb_recorded" = "$_bb_identity"; then
+            return 0
         fi
+    done
+    return 1
+}
+# Sets $build; empty means the AppImage itself. Without a bound record the
+# stage of a transaction that this start has just finished decides, or the
+# active selection, but never for a build that a restore has replaced.
+select_build_sh() {
+    if bound_build_sh; then return 0; fi
+    if test -n "${known_build:-}"; then
+        build=$known_build
+        return 0
+    fi
+    if test "$target_name" = Okilum.AppImage && read_active_build_sh &&
+        test "$build" != "${replaced_build:-}"; then
+        return 0
+    fi
+    build=
+}
+unpacked_ready_sh() {
+    for _ur_dir in "$parent/unpacked/$1" "$parent/unpacked/$1/usr" "$parent/unpacked/$1/usr/bin"; do
+        test ! -L "$_ur_dir" || return 1
+    done
+    test ! -L "$parent/unpacked/$1/usr/bin/okilum" &&
+        test -f "$parent/unpacked/$1/usr/bin/okilum" &&
+        test -x "$parent/unpacked/$1/usr/bin/okilum"
+}
+# Start $build, or the AppImage itself when it has no complete tree.
+exec_build_sh() {
+    if test -n "$build" && unpacked_ready_sh "$build"; then
+        root="$parent/unpacked/$build"
+        export APPDIR="$root"
+        export LD_LIBRARY_PATH="$root/usr/lib:$root/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        unset APPIMAGE APPIMAGE_EXTRACT_AND_RUN
+        # The AppImage runtime exports APPIMAGE; the updater, startup
+        # recovery and managed-install handling key on it (#3910 F1).
+        case $target in
+            /*) export APPIMAGE="$target" ;;
+        esac
+        exec "$root/usr/bin/okilum" "$@"
     fi
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
     APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
 }
+runtime_exec() {
+    select_build_sh
+    exec_build_sh "$@"
+}
 # APPLY tests these functions in an if condition, so set -e does not
 # propagate errors from individual commands inside them.
-activate_unpacked_build_sh() {
+# The tree only: .unpacked-active changes when the build has confirmed (#4238).
+publish_unpacked_build_sh() {
     _aub_build=$1
     _aub_stage=$2
     case $_aub_build in
@@ -443,14 +516,7 @@ activate_unpacked_build_sh() {
     else
         mv -- "$_aub_src" "$_aub_dest" || return 1
     fi
-    sync -- "$_aub_dest" "$parent/unpacked" || return 1
-    (
-        umask 077
-        printf '%s\n' "$_aub_build" > "$parent/.unpacked-active.tmp"
-    ) || return 1
-    sync -- "$parent/.unpacked-active.tmp" || return 1
-    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active" || return 1
-    sync -- "$parent/.unpacked-active" "$parent"
+    sync -- "$_aub_dest" "$parent/unpacked"
 }
 # `nice -n 19 ionice -c3` when available, like the Rust unpack (#4018).
 low_priority_sh() {
@@ -474,34 +540,68 @@ unpack_target_into_stage_sh() {
     ) || return 1
     test -x "$_uts_stage/unpacked-next/usr/bin/okilum"
 }
-restore_previous_unpacked_active_sh() {
-    _rpus_stage=$1
-    if ! is_owned_regular_0600 "$_rpus_stage/previous-unpacked-build"; then
-        clear_unpacked_active_sh
+# A selection that already names $1 is left alone, so a full disk cannot lose it.
+write_active_sh() {
+    if read_active_build_sh && test "$build" = "$1"; then return 0; fi
+    if (umask 077; printf '%s\n' "$1" > "$parent/.unpacked-active.tmp") &&
+        sync -- "$parent/.unpacked-active.tmp" &&
+        mv -fT -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active"; then
+        sync -- "$parent" || :
         return 0
     fi
-    _rpus_build=$(cat -- "$_rpus_stage/previous-unpacked-build" | tr -d '[:space:]')
-    case $_rpus_build in
-        *[!0-9]*)
-            clear_unpacked_active_sh
-            return 1
-            ;;
-        '')
-            clear_unpacked_active_sh
-            return 1
-            ;;
-    esac
-    if test ! -x "$parent/unpacked/$_rpus_build/usr/bin/okilum"; then
-        clear_unpacked_active_sh
-        return 1
+    rm -f -- "$parent/.unpacked-active.tmp" || :
+    return 1
+}
+# The build a stage installs, in $stage_build; empty when unknown.
+read_stage_build_sh() {
+    stage_build=
+    is_owned_regular_file "$1/expected-build" || return 0
+    read -r stage_build < "$1/expected-build" || :
+    is_uint "$stage_build" || stage_build=
+}
+# The build of stage $1 has confirmed: select it. If that cannot be written,
+# drop the selection of the build it replaced.
+commit_active_sh() {
+    read_stage_build_sh "$1"
+    test "$target_name" = Okilum.AppImage && test -n "$stage_build" || return 0
+    known_build=$stage_build
+    if unpacked_ready_sh "$stage_build" && write_active_sh "$stage_build"; then return 0; fi
+    rm -f -- "$parent/.unpacked-active" || :
+}
+# The build of stage $1 has been, or is about to be, replaced by the previous
+# one. Fails if the selection could not be changed; select_build_sh gets the
+# right build from $known_build and $replaced_build even then.
+restore_active_sh() {
+    known_build=
+    test "$target_name" = Okilum.AppImage || return 0
+    read_stage_build_sh "$1"
+    replaced_build=$stage_build
+    if is_owned_regular_0600 "$1/previous-unpacked-build"; then
+        read -r known_build < "$1/previous-unpacked-build" || :
     fi
-    (
-        umask 077
-        printf '%s\n' "$_rpus_build" > "$parent/.unpacked-active.tmp"
-    )
-    sync -- "$parent/.unpacked-active.tmp"
-    mv -f -- "$parent/.unpacked-active.tmp" "$parent/.unpacked-active"
-    sync -- "$parent/.unpacked-active" "$parent"
+    if is_uint "$known_build" && unpacked_ready_sh "$known_build"; then
+        write_active_sh "$known_build"
+        return
+    fi
+    known_build=
+    read_active_build_sh || return 0
+    test -z "$replaced_build" || test "$build" = "$replaced_build" || return 0
+    rm -f -- "$parent/.unpacked-active" || return 1
+    sync -- "$parent" || :
+}
+# Tidy up once the previous image is back at $target. Which build starts does
+# not depend on it, so a failure never stops the start: it keeps the apply
+# state, and the next start repeats all of this.
+finish_restore_sh() {
+    _fr_failed=
+    sync -- "$target" "$parent" || _fr_failed=1
+    restore_previous_build_record_sh "$1" "$target" || :
+    restore_active_sh "$1" || _fr_failed=1
+    if test -z "$_fr_failed" && rm -f -- "$state"; then
+        sync -- "$parent" || :
+        return 0
+    fi
+    printf '%s\n' 'The previous AppImage is back; the next start finishes the clean-up' >&2 || :
 }
 prune_unpacked_builds_sh() {
   test "$target_name" = Okilum.AppImage || return 0
@@ -510,6 +610,8 @@ prune_unpacked_builds_sh() {
   if read_active_build_sh; then
       _pup_keep=" $build "
   fi
+  read_stage_build_sh "$stage"
+  _pup_keep="$_pup_keep $stage_build "
   if is_owned_regular_0600 "$stage/previous-unpacked-build"; then
       _pup_prev=$(cat -- "$stage/previous-unpacked-build" | tr -d '[:space:]')
       case $_pup_prev in
@@ -596,37 +698,47 @@ pub(crate) fn activate_from_stage(image: &Path, stage: &Path, build: u64) -> Res
     Ok(())
 }
 
-#[allow(dead_code)] // Shell APPLY parity; exercised by unit tests.
-pub(crate) fn restore_unpacked_active_from_stage(image: &Path, stage: &Path) -> Result<()> {
-    let record = stage.join(STAGE_PREVIOUS_BUILD_FILE);
-    if record.symlink_metadata().is_err() {
-        return remove_active(image);
-    }
-    let metadata = record
-        .symlink_metadata()
-        .context("previous unpacked record")?;
-    ensure!(
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o777 == 0o600,
-        "Unsafe previous unpacked build record"
-    );
-    let text = fs::read_to_string(&record)?;
-    let build_text = text.trim();
-    let Some(build) = build_text
-        .parse::<u64>()
-        .ok()
-        .filter(|build| *build > 0 && build_text.chars().all(|c| c.is_ascii_digit()))
-    else {
-        remove_active(image)?;
-        anyhow::bail!("Invalid previous unpacked build record");
+/// The build a stage installs.
+pub(crate) fn stage_build(stage: &Path) -> Option<u64> {
+    let text = fs::read_to_string(stage.join("expected-build")).ok()?;
+    text.trim().parse().ok().filter(|build| *build > 0)
+}
+
+/// The build of `stage` has confirmed: select it. If that cannot be written,
+/// drop the selection of the build it replaced.
+pub(crate) fn commit_active_from_stage(image: &Path, stage: &Path) {
+    let Some(build) = stage_build(stage) else {
+        return;
     };
-    let tree = version_dir(image, build)?;
-    if verify_tree(&tree).is_err() {
-        remove_active(image)?;
-        anyhow::bail!("Previous unpacked build {build} is missing or not runnable");
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
+        return;
     }
-    write_active_record(image, build)
+    if tree_ready(image, build) {
+        let _ = write_active_record(image, build);
+    }
+    if read_active_build(image).ok().flatten() != Some(build) {
+        let _ = remove_active(image);
+    }
+}
+
+/// The build of `stage` has been, or is about to be, replaced by the previous
+/// one. An error means the selection could not be changed; [`selected_build`]
+/// gets the right build from the stage even then.
+pub(crate) fn restore_unpacked_active_from_stage(image: &Path, stage: &Path) -> Result<()> {
+    if image.file_name() != Some(std::ffi::OsStr::new("Okilum.AppImage")) {
+        return Ok(());
+    }
+    let previous = read_previous_unpacked_build(stage).filter(|build| tree_ready(image, *build));
+    if let Some(previous) = previous {
+        return write_active_record(image, previous);
+    }
+    let Some(active) = read_active_build(image).ok().flatten() else {
+        return Ok(());
+    };
+    if stage_build(stage).is_some_and(|replaced| replaced != active) {
+        return Ok(());
+    }
+    remove_active(image)
 }
 
 #[allow(dead_code)] // Shell APPLY parity; exercised by unit tests.
@@ -650,10 +762,10 @@ pub(crate) fn record_previous_unpacked_build(stage: &Path, build: u64) -> Result
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn read_previous_unpacked_build(stage: &Path) -> Option<u64> {
     let path = stage.join(STAGE_PREVIOUS_BUILD_FILE);
-    fs::read_to_string(path).ok()?.trim().parse().ok()
+    let text = fs::read_to_string(path).ok()?;
+    text.trim().parse().ok().filter(|build| *build > 0)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -897,7 +1009,7 @@ mod tests {
         let stage = home.path().join("stage");
         fs::create_dir(&stage).unwrap();
         write_private_atomic(&stage.join(STAGE_PREVIOUS_BUILD_FILE), b"bad-build").unwrap();
-        assert!(restore_unpacked_active_from_stage(&image, &stage).is_err());
+        restore_unpacked_active_from_stage(&image, &stage).unwrap();
         assert_eq!(read_active_build(&image).unwrap(), None);
     }
 
