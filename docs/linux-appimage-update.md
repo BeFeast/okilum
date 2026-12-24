@@ -157,6 +157,62 @@ refused fail-closed, leaving both the installed AppImage and the backup untouche
 the installed file intact; a shutdown timeout refuses the replacement. Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
+## Which build starts, and why a rollback needs no repair (#4238)
+
+A start decides from what is on disk and writes nothing for it:
+
+1. The build is the one named by the build record **bound to the installed
+   file** (size, mtime, inode): `.appimage-build-incoming` or `.appimage-build`.
+   `.unpacked-active` is not consulted, so a selection of another build is ignored.
+2. Only when no record is bound (a home restored from a backup, an install
+   without records) does `.unpacked-active` decide, as it always did.
+3. That build runs from `unpacked/<build>` if the tree is complete; otherwise
+   the AppImage itself runs.
+
+The launcher, the APPLY helper and Rust use this one rule (`select_build_sh`,
+`unpacked::selected_build`): one `stat`, small reads, no hash. An update does not
+touch `.appimage-build` or `.unpacked-active` before the new build confirms its
+start. The helper starts the new build by number. A rollback is therefore one
+rename: the moment `previous.AppImage` is back, its record is bound again, and
+everything after that is tidying up.
+
+| On disk | Written by, in this order |
+|---|---|
+| stage: `previous.AppImage` (hard link), checksums, `previous-build-record`, `previous-unpacked-build`, `expected-build` | app, when arming; before that it brings `okilum-launch` up to date |
+| `.appimage-build-incoming` (new build, new file) | app, when arming |
+| `.Okilum.AppImage.apply-state` | helper before the swap; updated for the probe |
+| `Okilum.AppImage` | helper (swap); helper, launcher or Rust (restore), always one rename |
+| `unpacked/<new>` | helper after the swap |
+| stage `started`, then `completed` | new app; then whoever commits |
+| `.unpacked-active`, then `.appimage-build` | whoever commits, after `started` |
+
+| Interrupted | Next start sees | It does |
+|---|---|---|
+| before the swap | installed file and `previous.AppImage` are one file | drops the link, starts the previous build |
+| after the swap, before `started` | new file, valid backup | verifies both, renames the backup back, starts the previous build |
+| after the restoring rename, at any later step | previous file, no backup, apply state | starts the previous build; tidies up again |
+| after the apply state is gone | previous file and its record | ordinary start of the previous build |
+| after `started`, during the commit | new file, incoming record bound to it | starts the new build; commits again |
+| manual restore before / after its rename | new file and its record / previous file, incoming record bound to it | starts the new / the previous build |
+
+Tidying up (sync, records, apply state) never prevents the start. The apply state
+goes last and only after a successful sync, so an unfinished clean-up is repeated.
+Without a bound record the clean-up also puts `.unpacked-active` back from the
+stage. It leaves a selection that is already right alone, and removes one only if
+it names the replaced build. While that build is still selected, the start ignores it.
+
+A concurrent manual restore: the helper and the recovering launcher choose under
+the update lock and then start exactly that build, or the installed AppImage,
+which only a verified rename replaces. An ordinary start takes no lock. It reads
+the incoming record first, and a commit writes in the opposite order, so it finds
+either the old or the new build, never a mix.
+
+An older launcher would not know the rule. Confirming a start therefore refreshes
+`okilum-launch` even while the old helper still holds the update lock, and arming
+an update refuses if the launcher cannot be refreshed. If an older launcher does
+start an unpacked build the installed file's committed record does not name, that
+build hands over to the installed one at startup.
+
 ## Hosted and native acceptance
 
 `cargo test -p okilum-appimage` exercises malformed descriptors, target links and
