@@ -18,6 +18,8 @@ TARGETS = {
 }
 REGRESSION = "reader_batch::tests::issue2681_mounted_modified_clicks_select_without_opening_and_show_batch_actions"
 REGRESSION_TARGET = TARGETS["shell-reader-batch"]
+RETAINED = "reader_move::tests::native_preview_cancel_move_and_recovery_guard"
+RETAINED_TARGET = TARGETS["shell-reader-batch"]
 
 
 def run(label, *args):
@@ -57,7 +59,7 @@ def main():
         source.write_bytes(original)
     restored = run("restored", *REGRESSION_TARGET, REGRESSION, "--", "--exact", "--nocapture", "--test-threads=1")
     assert restored.returncode == 0 and "1 passed; 0 failed" in restored.stdout
-    retained = run("retained-single-item", *TARGETS["shell-lib"], "reader_move::tests::native_preview_cancel_move_and_recovery_guard", "--", "--exact", "--nocapture", "--test-threads=1")
+    retained = run("retained-single-item", *RETAINED_TARGET, RETAINED, "--", "--exact", "--nocapture", "--test-threads=1")
     assert retained.returncode == 0 and "1 passed; 0 failed" in retained.stdout
     assert source.read_bytes() == original
 
