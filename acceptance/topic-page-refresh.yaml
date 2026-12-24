@@ -189,7 +189,7 @@ steps:
     text_order: [Sleep routine, Changed in 7 days]
   # A block of the note is being read. A list above it grows on a refresh.
   - id: read-the-note
-    scroll: [680, 400, 1500]
+    scroll: [680, 400, 600]
     wait: 2
     text: Cedar
     text_absent: [Sleep routine, Changed in 7 days]
@@ -209,7 +209,7 @@ steps:
     wait_for_text: 30
     text_order: [Sleep routine, Changed in 7 days, Harbor lantern]
   - id: read-the-note-again
-    scroll: [680, 400, 1500]
+    scroll: [680, 400, 600]
     wait: 2
     text: Cedar
     text_absent: [Sleep routine, Harbor lantern]
