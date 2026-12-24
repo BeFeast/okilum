@@ -1243,6 +1243,11 @@ mod progress_ui_tests;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use macos::protect_verified_install;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn installs_on_quit() -> bool {
+    macos::ready()
+}
+
 pub(crate) fn can_cancel_update() -> bool {
     #[cfg(target_os = "macos")]
     {

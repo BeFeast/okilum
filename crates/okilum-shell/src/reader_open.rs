@@ -119,6 +119,10 @@ pub(crate) fn parse_args(
                         });
                     continue;
                 }
+                Some("--reopen") => {
+                    opts.reopen = serde_json::from_slice(value()?.as_encoded_bytes())?;
+                    continue;
+                }
                 Some("--update-restart-attempt") => {
                     opts.update_restart_attempt = value()?.into_string().ok();
                     continue;

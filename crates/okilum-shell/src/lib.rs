@@ -485,6 +485,8 @@ struct Opts {
     read_only: bool,
     new_draft: bool,
     draft_activation_token: Option<String>,
+    /// Launches that the previous process could not open before it quit (#4255).
+    reopen: Vec<reader_instance::Request>,
     /// OS double-click of a Markdown file inside a marked vault opens the
     /// instant quick viewer first instead of focusing an open vault window.
     prefer_quick_viewer: bool,
@@ -1162,16 +1164,17 @@ pub fn run() {
     }
 
     let instance_phase = diagnostics.phase("instance_connect");
-    let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
-        && !opts.managed_workspace
-    {
+    let instance = if opts.brain_endpoint.is_none() && !opts.managed_workspace {
         #[cfg(windows)]
         let connection = reader_instance::connect_reserved(&opts, startup_reservation);
         #[cfg(not(windows))]
         let connection = reader_instance::connect(&opts);
         match connection {
             Ok(reader_instance::Instance::Forwarded) => return,
-            Ok(reader_instance::Instance::Primary(lock, requests)) => (Some(lock), Some(requests)),
+            Ok(reader_instance::Instance::Primary(lock, requests)) => {
+                let stay_closed = reader_instance::stay_closed;
+                Some(reader_instance::Queue::new(lock, requests, stay_closed))
+            }
             Err(error) => {
                 diagnostic_error!("Cannot start Reader: {error:#}");
                 okilum_shell_platform::startup_failure::show(&error);
@@ -1179,10 +1182,11 @@ pub fn run() {
             }
         }
     } else {
-        (None, None)
+        None
     };
     drop(instance_phase);
-    let _instance_lock = instance_lock;
+    // Holds the instance lock until the app has quit.
+    let _instance_lock = instance.clone();
     // A helper process compiles GPUI's pipelines into Mesa's shader cache
     // while GPUI starts; the launch callback waits for it (#3563).
     #[cfg(target_os = "linux")]
@@ -1568,8 +1572,8 @@ pub fn run() {
         bind_keys(cx);
         reader_open::install(cx);
         reader_open::receive_events(open_rx, cx);
-        if let Some(requests) = instance_requests {
-            reader_instance::receive(requests, cx);
+        if let Some(queue) = instance {
+            queue.serve(cx, reader_instance::open);
         }
         #[cfg(all(unix, feature = "brain"))]
         {
@@ -1700,6 +1704,10 @@ pub fn run() {
             reader_update_restart::restore(opts, cx).detach();
             return;
         }
+        // The queue opens these. A plain start among them opens the last windows.
+        if opts.reopen.iter().any(reader_instance::Request::has_target) {
+            return;
+        }
         if let Some(link) = &opts.link {
             reader_open::open_deep_link(link, cx);
             return;
@@ -1778,6 +1786,10 @@ pub fn run() {
             .detach();
         }
     });
+    #[cfg(not(target_os = "macos"))]
+    if let Some(queue) = _instance_lock {
+        reader_instance::reopen(queue.finish());
+    }
 }
 
 /// Explicit acceptance scope before state, threads or services are opened. A

@@ -6,7 +6,11 @@ use gpui::App;
 use gpui::Global;
 use std::{path::Path, sync::Arc};
 
-/// Signal callbacks do only an atomic store. Saving, marker cleanup and GPUI
+/// The session or an administrator ended this process (SIGTERM, SIGINT).
+pub(crate) static TERMINATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Signal callbacks do only atomic stores. Saving, marker cleanup and GPUI
 /// shutdown always run on the normal application thread, never in a handler.
 #[cfg(unix)]
 struct TerminationSignals {
@@ -24,10 +28,11 @@ impl TerminationSignals {
         };
         for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
             let requested = signals.requested.clone();
-            // SAFETY: this lock-free atomic store is the entire signal handler.
+            // SAFETY: these lock-free atomic stores are the entire signal handler.
             let registration = unsafe {
                 signal_hook_registry::register(signal.as_raw(), move || {
                     requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                    TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
                 })?
             };
             signals.registrations.push(registration);

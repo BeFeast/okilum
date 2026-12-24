@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[path = "reader_instance/quit.rs"]
+mod quit;
+pub use quit::{quit, reopen, Queue};
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
     pub port: u16,
@@ -14,7 +18,7 @@ pub struct Endpoint {
     pub nonce: String,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Request {
     pub nonce: String,
     pub vault: Option<PathBuf>,
@@ -124,6 +128,9 @@ impl Drop for Ownership {
             drop(running);
             let _ = retry.join();
         }
+        // Closing the file is not enough while a child that was just forked
+        // still has a copy of it.
+        let _ = self._lock.unlock();
     }
 }
 
@@ -160,6 +167,17 @@ pub fn connect_reserved(
     intent: LaunchIntent,
     reservation: Option<StartupReservation>,
 ) -> anyhow::Result<Instance> {
+    connect_reopening(directory, intent, reservation, Vec::new())
+}
+
+/// `reopen` are the requests a quitting Okilum started this process with
+/// (#4255). They take the place of `intent`, whoever is the owner by now.
+pub fn connect_reopening(
+    directory: PathBuf,
+    intent: LaunchIntent,
+    reservation: Option<StartupReservation>,
+    reopen: Vec<Request>,
+) -> anyhow::Result<Instance> {
     let reserved = match reservation {
         Some(reservation) => {
             anyhow::ensure!(
@@ -190,6 +208,9 @@ pub fn connect_reserved(
             let descriptor = serde_json::to_vec(&endpoint)?;
             let unpublished = publish_or_withdraw(&directory, &descriptor)?;
             let (send, receive) = async_channel::unbounded();
+            for request in reopen {
+                let _ = send.try_send(request);
+            }
             std::thread::Builder::new()
                 .name("reader-open-intents".into())
                 .spawn(move || {
@@ -253,64 +274,83 @@ pub fn connect_reserved(
             Ok(Instance::Primary(owner, receive))
         }
         Err(std::fs::TryLockError::WouldBlock) => {
-            let cwd = std::env::current_dir()?;
-            // The owner may still be writing its endpoint immediately after
-            // winning the lock. Retry only that handoff; never start a duplicate.
-            let mut last = anyhow::anyhow!("The existing Reader is not responding");
-            let new_draft = intent.new_draft.then(uuid::Uuid::new_v4);
-            for _ in 0..20 {
-                let result = (|| -> anyhow::Result<()> {
-                    let endpoint: Endpoint =
-                        serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
-                    #[cfg(windows)]
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                            endpoint.pid,
-                        );
-                    }
-                    let mut stream = TcpStream::connect_timeout(
-                        &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
-                        Duration::from_millis(250),
-                    )?;
-                    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    let request = Request {
-                        nonce: endpoint.nonce,
-                        vault: absolute(&intent.vault, &cwd),
-                        path: absolute(&intent.open_path, &cwd),
-                        note: intent.note.clone(),
-                        index_dir: absolute(&intent.index_dir, &cwd),
-                        session_directory: Some(directory.clone()),
-                        query: intent.query.clone(),
-                        use_html: intent.use_html,
-                        copy_source: intent.copy_source,
-                        jump: intent.jump,
-                        link: intent.link.clone(),
-                        single_file: intent.single_file,
-                        new_draft,
-                        draft_activation_token: intent
-                            .new_draft
-                            .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
-                            .flatten(),
-                    };
-                    serde_json::to_writer(&mut stream, &request)?;
-                    stream.write_all(b"\n")?;
-                    let mut ack = [0; 3];
-                    stream.read_exact(&mut ack)?;
-                    anyhow::ensure!(&ack == b"OK\n", "Reader rejected the open request");
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => return Ok(Instance::Forwarded),
-                    Err(error) => last = error,
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            let requests = if reopen.is_empty() {
+                vec![intent.request(&directory)?]
+            } else {
+                reopen
+            };
+            for request in requests {
+                forward(&directory, request)?;
             }
-            Err(last.context("Cannot contact the already running Reader"))
+            Ok(Instance::Forwarded)
         }
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
+
+impl LaunchIntent {
+    fn request(self, directory: &Path) -> anyhow::Result<Request> {
+        let cwd = std::env::current_dir()?;
+        Ok(Request {
+            nonce: String::new(),
+            vault: absolute(&self.vault, &cwd),
+            path: absolute(&self.open_path, &cwd),
+            note: self.note,
+            index_dir: absolute(&self.index_dir, &cwd),
+            session_directory: Some(directory.to_owned()),
+            query: self.query,
+            use_html: self.use_html,
+            copy_source: self.copy_source,
+            jump: self.jump,
+            link: self.link,
+            single_file: self.single_file,
+            new_draft: self.new_draft.then(uuid::Uuid::new_v4),
+            draft_activation_token: self
+                .new_draft
+                .then(|| std::env::var("XDG_ACTIVATION_TOKEN").ok())
+                .flatten(),
+        })
+    }
+}
+
+fn forward(directory: &Path, mut request: Request) -> anyhow::Result<()> {
+    // The owner may still be writing its endpoint immediately after
+    // winning the lock. Retry only that handoff; never start a duplicate.
+    let mut last = anyhow::anyhow!("The existing Reader is not responding");
+    for _ in 0..20 {
+        let result = (|| -> anyhow::Result<()> {
+            let endpoint: Endpoint =
+                serde_json::from_slice(&std::fs::read(directory.join(DESCRIPTOR))?)?;
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(endpoint.pid);
+            }
+            let mut stream = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
+                Duration::from_millis(250),
+            )?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            request.nonce = endpoint.nonce;
+            serde_json::to_writer(&mut stream, &request)?;
+            stream.write_all(b"\n")?;
+            let mut ack = [0; 3];
+            stream.read_exact(&mut ack)?;
+            anyhow::ensure!(&ack == b"OK\n", "Reader rejected the open request");
+            Ok(())
+        })();
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(last.context("Cannot contact the already running Reader"))
+}
+
+#[cfg(test)]
+#[path = "reader_instance/quit_tests.rs"]
+mod quit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -318,7 +358,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
-    fn intent() -> LaunchIntent {
+    pub(super) fn intent() -> LaunchIntent {
         LaunchIntent {
             vault: Some("private vault".into()),
             open_path: None,

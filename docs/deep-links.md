@@ -131,6 +131,24 @@ rendered link is rewritten to the `v/` form.
   the `Request` gains `link: Option<String>`. The running instance resolves
   it, so a click with Okilum already running never starts a second app.
 
+### While Okilum quits (#4255)
+
+The running instance answers "OK" when a request is queued, and the second
+process exits. While the quit saves, nothing takes requests from that queue. So
+the quitting process starts Okilum again as its very last act, with
+`--reopen <JSON>` holding every request it did not open.
+
+- It closes the queue, takes what is left, releases the instance lock, then
+  starts: `exec` of the managed launcher on Linux, `open -n` on macOS, the
+  installed executable on Windows. A request that comes after the queue is closed
+  is not answered "OK".
+- A cancelled quit or a failed save changes nothing: the window that stays opens
+  the queue.
+- It starts again only after Quit in Okilum or after the last window closed. A
+  SIGTERM, a logout, Quit from the macOS Dock and an update restart start
+  nothing, and neither does a macOS quit that installs an update. A link that
+  arrives during such a quit is lost.
+
 ## Web form
 
 `https://okilum.app/open#<address>` (the same under `inbox.okilum.app`), e.g.

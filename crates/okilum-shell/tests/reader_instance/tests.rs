@@ -251,3 +251,34 @@ fn fixture_closes_its_listener_fds() {
         "Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}"
     );
 }
+
+/// The arguments of a quitting Okilum reach the queue of the next one (#4255).
+#[test]
+fn reopen_arguments_reach_the_queue_of_the_started_process() {
+    use okilum_shell::reader_open_fixture::{parse_args, Command};
+    let fixture = tempfile::tempdir().unwrap();
+    let request = |link: &str| {
+        serde_json::json!({
+            "nonce": "", "use_html": false, "copy_source": false, "jump": false, "link": link
+        })
+    };
+    let links = ["okilum://open?note=a", "okilum://open?note=b"];
+    let json = serde_json::json!([request(links[0]), request(links[1])]).to_string();
+    let parse = |json: &str| {
+        let defaults = Opts {
+            session_directory: Some(fixture.path().join("state")),
+            ..Default::default()
+        };
+        parse_args(["--reopen".into(), json.into()], defaults)
+    };
+    assert!(parse("not JSON").is_err());
+    let Command::Launch(opts) = parse(&json).unwrap() else {
+        panic!("launch expected");
+    };
+    let primary = PrimaryFixture::start(&opts, None);
+    for link in links {
+        let request = primary.requests.try_recv().unwrap();
+        assert_eq!(request.link.as_deref(), Some(link));
+    }
+    assert!(primary.requests.try_recv().is_err());
+}
