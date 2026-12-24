@@ -28,6 +28,10 @@ does not measure LaunchServices before `main`, or final GPU presentation.
   and its renderer, which on macOS builds the Metal library from source
   (`runtime_shaders`); the second is the Reader and Root construction; the third is
   the first frame `open_window` draws before it returns (#1008).
+- `deferred_menus_install`, `deferred_startup_done`: menus, paired Sync serving, editor
+  icons and temporary search cleanup. On Linux they follow the first frame (or a 2 s
+  limit when no window draws), so they come after `ui_scale` with reason `first_frame`
+  (#3563); on macOS and Windows they follow window creation.
 - `requested_path_resolve`, `startup_snapshot_load`, `warm_cache`: cache size,
   presence, or rejection reason. A missing cache means the launch is cold.
 - `history_and_primary_discovery`, `primary_selection`,

@@ -1628,72 +1628,46 @@ pub fn run() {
         }
 
         // Defer Sync serving, editor icon warming, CLI install and temp
-        // search-session cleanup until right after the first window opens (with
-        // a short fallback timer in case startup opens no window immediately).
+        // search-session cleanup until the first window is up: on Linux after
+        // its first frame (#3563). A timer covers a startup without a window.
         {
-            let deferred_ran = Rc::new(std::cell::Cell::new(false));
-            let run_deferred = {
-                let deferred_ran = deferred_ran.clone();
-                let diagnostics = diagnostics.clone();
-                move |cx: &mut App| {
-                    if deferred_ran.replace(true) {
-                        return;
-                    }
-                    #[cfg(not(target_os = "macos"))]
+            use okilum_shell_platform::startup_deferral::{run_once, Trigger};
+            let diagnostics = diagnostics.clone();
+            run_once(Trigger::CURRENT, cx, move |cx| {
+                #[cfg(not(target_os = "macos"))]
+                set_startup_menus(cx);
+                #[cfg(target_os = "macos")]
+                if cx.windows().is_empty() {
+                    // Keep the app menu available if launch opened no window.
+                    // The first frame installs the Sparkle items when available.
                     set_startup_menus(cx);
-                    #[cfg(target_os = "macos")]
-                    if cx.windows().is_empty() {
-                        // Keep the app menu available if launch opened no window.
-                        // The first frame installs the Sparkle items when available.
-                        set_startup_menus(cx);
-                    }
-                    // Paired computers reach this app without Settings → Sync (#2589).
-                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-                    if serves_sync {
-                        reader_settings_sync::serve_paired(cx);
-                    }
-                    // Editor icons for «Open in ▸» load on their own thread (#1400).
-                    open_in::warm_icons();
-                    cx.background_executor()
-                        .spawn(async move {
-                            app_footprint::sweep_stale_search_sessions();
-                            #[cfg(target_os = "macos")]
-                            if install_macos_cli {
-                                if let Err(error) = okilum_shell_kit::macos_cli::install() {
-                                    diagnostic_error!(
-                                        "Cannot install the Okilum terminal command: {error}"
-                                    );
-                                }
-                            }
-                            #[cfg(windows)]
-                            if restore_windows_shell_integration {
-                                okilum_core::shell_integration::restore_on_startup();
-                            }
-                        })
-                        .detach();
-                    diagnostics.event("deferred_startup_done", serde_json::json!({}));
                 }
-            };
-            let trigger = run_deferred.clone();
-            let trigger_ran = deferred_ran.clone();
-            cx.observe_new::<Root>(move |_, _, cx| {
-                if trigger_ran.get() {
-                    return;
+                // Paired computers reach this app without Settings → Sync (#2589).
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                if serves_sync {
+                    reader_settings_sync::serve_paired(cx);
                 }
-                let trigger = trigger.clone();
-                cx.spawn(async move |_, cx| {
-                    cx.update(|cx| trigger(cx));
-                })
-                .detach();
-            })
-            .detach();
-            cx.spawn(async move |cx| {
+                // Editor icons for «Open in ▸» load on their own thread (#1400).
+                open_in::warm_icons();
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                cx.update(|cx| run_deferred(cx));
-            })
-            .detach();
+                    .spawn(async move {
+                        app_footprint::sweep_stale_search_sessions();
+                        #[cfg(target_os = "macos")]
+                        if install_macos_cli {
+                            if let Err(error) = okilum_shell_kit::macos_cli::install() {
+                                diagnostic_error!(
+                                    "Cannot install the Okilum terminal command: {error}"
+                                );
+                            }
+                        }
+                        #[cfg(windows)]
+                        if restore_windows_shell_integration {
+                            okilum_core::shell_integration::restore_on_startup();
+                        }
+                    })
+                    .detach();
+                diagnostics.event("deferred_startup_done", serde_json::json!({}));
+            });
         }
 
         // A macOS reopen with no window starts like a plain launch,
