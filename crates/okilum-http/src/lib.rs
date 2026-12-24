@@ -317,3 +317,6 @@ mod tests;
 
 #[cfg(feature = "updates")]
 pub mod updates;
+
+#[cfg(not(debug_assertions))]
+compile_error!("control: breaks only the release check (never merge)");
