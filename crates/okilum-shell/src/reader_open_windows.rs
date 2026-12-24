@@ -52,11 +52,11 @@ impl State {
         }
     }
 
-    /// A window that is still opening shows no note yet. While a saved window
-    /// of its folder and mode is kept, that one stands for it.
+    /// A window that is still opening, or did not open, shows no note. While a
+    /// saved window of its folder and mode is kept, that one stands for it.
     fn still_saved(&self, window: gpui::AnyWindowHandle, ((root, note), mode): &Recorded) -> bool {
         note.is_none()
-            && !self.opened.iter().any(|(other, _)| *other == window)
+            && !(self.opened.iter()).any(|(other, shown)| *other == window && shown.is_some())
             && (self.unrestored.iter()).any(|((saved, _), m)| saved == root && m == mode)
     }
 
@@ -114,19 +114,22 @@ pub(crate) fn hold(unknown: &Unknown, cx: &mut App) {
 }
 
 impl super::Reader {
-    /// This window finished opening on `note`, empty for none: its one chance
-    /// to stand for a saved window. Later calls, after navigation, do nothing.
-    pub(crate) fn window_opened(&self, note: &str, cx: &mut App) {
+    /// This window's first opening ended, and with it its one chance to stand
+    /// for a saved window: on `note`, empty for a folder view, or on `None`
+    /// when it failed, was cancelled or was replaced. Later calls do nothing.
+    pub(crate) fn window_opened(&self, note: Option<&str>, cx: &mut App) {
         // A window that joined a session opens its note afterwards. If that
         // failed, the first note it does show is not how it opened.
         let asked = (self.shared_session.is_some())
             .then(|| self.loading.as_ref()?.opts.note.as_deref())
             .flatten();
         // Read-only windows are not in the list, so they replace nothing in it.
-        let claims = !self.read_only && asked.is_none_or(|asked| asked == note);
-        let note = Some(note.to_owned()).filter(|note| !note.is_empty());
-        let recorded = ((self.vault_root.clone(), note), self.single_file);
-        opened(self.reader_window, claims.then_some(recorded), cx);
+        let shown = note.filter(|note| !self.read_only && asked.is_none_or(|a| a == *note));
+        let recorded = shown.map(|note| {
+            let note = Some(note.to_owned()).filter(|note| !note.is_empty());
+            ((self.vault_root.clone(), note), self.single_file)
+        });
+        opened(self.reader_window, recorded, cx);
     }
 }
 

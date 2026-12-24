@@ -1478,6 +1478,149 @@ fn issue4240_a_loading_window_takes_its_entry_once_it_has_loaded(cx: &mut TestAp
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Issue4240Opening {
+    Succeeds,
+    PreviewFails,
+    NoteQueued,
+    LoadCancelled,
+    LoadFails,
+}
+
+/// The vault `one` was saved on `B.md` or `B.bin`. The list is recovered while
+/// a new window of `one` loads; its first opening ends in `ending`, and then
+/// the window goes to `B.md`, if that is the saved one, and to `C.md`.
+fn issue4240_first_opening(ending: Issue4240Opening, cx: &mut TestAppContext) {
+    use okilum_shell::reader_open_fixture as open;
+    use Issue4240Opening::*;
+    let fixture = tempfile::tempdir().unwrap();
+    let (state, [one, two, _]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+    let loads = !matches!(ending, LoadCancelled | LoadFails);
+    let (saved_on, first) = match loads {
+        true => ("B.bin", "B.bin"),
+        false => ("B.md", "note.md"),
+    };
+    for note in ["B.md", "C.md"] {
+        std::fs::write(one.join(note), "# Note\n").unwrap();
+    }
+    // A file type without a live watcher, whose thread this scheduler refuses.
+    std::fs::write(one.join("B.bin"), "data").unwrap();
+    let list = state.join("open-windows.json");
+    let recorded = serde_json::json!({"version": 1, "roots": [&one, &two],
+        "notes": [saved_on, "note.md"], "single_file": [false, false]});
+    let saved = || {
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        let roots: Vec<PathBuf> = serde_json::from_value(list["roots"].clone()).unwrap();
+        let notes: Vec<String> = serde_json::from_value(list["notes"].clone()).unwrap();
+        let of_one = roots
+            .into_iter()
+            .zip(notes)
+            .filter(|(root, _)| *root == one);
+        let mut notes: Vec<_> = of_one.map(|(_, note)| note).collect();
+        notes.sort();
+        notes
+    };
+    std::fs::remove_file(&list).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    issue4240_start(&state, cx);
+    assert_eq!(issue4240_shown(cx), [two.clone()], "control: the fallback");
+    let request = |note: &str, hold, cx: &mut TestAppContext| {
+        let opts = open::Opts {
+            vault: Some(one.clone()),
+            note: Some(note.into()),
+            session_directory: Some(state.clone()),
+            cache_base_override: Some(state.join("cache")),
+            validation_hold: hold,
+            ..Default::default()
+        };
+        cx.update(|cx| open::open_window(opts, cx)).unwrap();
+        issue4240_settle(cx);
+        assert_eq!(cx.windows().len(), 2, "control: one window of the vault");
+    };
+    let (release, hold) = async_channel::bounded(1);
+    request(first, Some(hold), cx);
+    std::fs::remove_dir(&list).unwrap();
+    std::fs::write(&list, recorded.to_string()).unwrap();
+    cx.update(harness::record_open_windows);
+    issue4240_settle(cx);
+    assert_eq!(saved(), [saved_on], "control: recovered while it loads");
+
+    match ending {
+        Succeeds => release.try_send(()).unwrap(),
+        PreviewFails => {
+            release.try_send(()).unwrap();
+            // The worker prepares the document in the step that takes this.
+            while !release.is_empty() {
+                assert!(cx.executor().tick());
+            }
+            std::fs::remove_file(one.join("B.bin")).unwrap();
+        }
+        NoteQueued => {
+            request("C.md", None, cx);
+            release.try_send(()).unwrap();
+        }
+        LoadCancelled => cx.update(|cx| harness::cancel_loading(&one, cx)),
+        LoadFails => drop(release),
+    }
+    issue4240_settle(cx);
+    std::fs::write(one.join("B.bin"), "data").unwrap();
+    if ending == Succeeds {
+        cx.update(harness::record_open_windows);
+        issue4240_settle(cx);
+        assert_eq!(saved(), ["B.bin"], "it took its entry, no duplicate");
+        return;
+    }
+    if !loads {
+        let ready = cx.update(|cx| {
+            let readers = harness::reader_snapshots(cx);
+            readers
+                .iter()
+                .any(|r| r.vault_root == one && r.document_ready)
+        });
+        assert!(!ready, "control: the first load ended without a document");
+        request("B.md", None, cx);
+    }
+    request("C.md", None, cx);
+    cx.update(harness::quit_open_windows);
+    assert_eq!(saved(), [saved_on, "C.md"], "{ending:?}");
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    issue4240_settle(cx);
+    issue4240_start(&state, cx);
+    cx.update(harness::quit_open_windows);
+    assert_eq!(issue4240_shown(cx).len(), 3, "the next start");
+    assert_eq!(saved(), [saved_on, "C.md"], "the next start");
+}
+
+#[gpui::test]
+fn issue4240_a_shown_preview_takes_its_entry(cx: &mut TestAppContext) {
+    issue4240_first_opening(Issue4240Opening::Succeeds, cx);
+}
+
+#[gpui::test]
+fn issue4240_a_failed_preview_takes_no_entry(cx: &mut TestAppContext) {
+    issue4240_first_opening(Issue4240Opening::PreviewFails, cx);
+}
+
+#[gpui::test]
+fn issue4240_a_preview_replaced_by_a_queued_note_takes_no_entry(cx: &mut TestAppContext) {
+    issue4240_first_opening(Issue4240Opening::NoteQueued, cx);
+}
+
+#[gpui::test]
+fn issue4240_a_request_after_a_cancelled_load_takes_no_entry(cx: &mut TestAppContext) {
+    issue4240_first_opening(Issue4240Opening::LoadCancelled, cx);
+}
+
+#[gpui::test]
+fn issue4240_a_request_after_a_failed_load_takes_no_entry(cx: &mut TestAppContext) {
+    issue4240_first_opening(Issue4240Opening::LoadFails, cx);
+}
+
 /// A list on a slow or absent disk is not read at every focus change: the next
 /// attempt waits, and still comes without another event.
 #[gpui::test]

@@ -44,6 +44,13 @@ pub fn navigate(window: AnyWindowHandle, note: &str, cx: &mut App) {
         .unwrap();
 }
 
+/// Cancel in the progress line of the window that loads `root`.
+pub fn cancel_loading(root: &Path, cx: &mut App) {
+    let mut readers = reader_open::readers(cx).into_iter();
+    let reader = readers.find(|reader| reader.read(cx).vault_root == root);
+    reader.unwrap().update(cx, |r, cx| r.cancel_loading(cx));
+}
+
 /// Any event that saves the open windows.
 pub fn record_open_windows(cx: &mut App) {
     crate::reader_open_windows::record_soon(cx);

@@ -170,6 +170,7 @@ impl Reader {
             Ok(document) => document,
             Err(error) => {
                 diagnostic_error!("Document unavailable: {error:#}");
+                self.window_opened(None, cx);
                 #[cfg(target_os = "macos")]
                 if let Some(error) = error.downcast_ref::<reader_icloud::DownloadError>() {
                     self.link_notice = Some(error.to_string().into());
@@ -460,7 +461,7 @@ impl Reader {
             self.land_position(position, staged, cx);
         }
         if self.shared_session.is_some() {
-            self.window_opened(self.selected_file(), cx);
+            self.window_opened(Some(self.selected_file()), cx);
             self.restore_ui_state(window, cx);
         }
         cx.notify();

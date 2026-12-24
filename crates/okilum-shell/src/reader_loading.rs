@@ -2170,10 +2170,9 @@ impl Reader {
             }
         }
         reader_open_windows::record_soon(cx);
-        // Before a note chosen while this one was loading replaces it.
-        let log = pending.log.as_ref().map(|log| log.rel.as_str());
-        let opened = log.or(plain_file.as_deref());
-        self.window_opened(opened.unwrap_or(self.selected_file()), cx);
+        let opening = (pending.log.as_ref().map(|log| log.rel.clone()))
+            .or_else(|| plain_file.clone())
+            .unwrap_or_else(|| self.selected_file().to_owned());
         let first_link = self
             .loading
             .as_ref()
@@ -2210,6 +2209,9 @@ impl Reader {
         } else if created_note && self.pane.editing.is_none() {
             self.toggle_source(window, cx);
         }
+        // A preview can fail, or a queued note can take its place.
+        let shown = self.selected_file() == opening;
+        self.window_opened(shown.then_some(&opening), cx);
         self.sync_layout_search(window, cx);
         self.refresh_quick_open(cx);
         if let Some(trace) = &self.loading.as_ref().unwrap().opts.diagnostics {
@@ -3061,6 +3063,9 @@ impl Reader {
         // owns the intent to publish. Explicit Cancel uses cancel_loading.
         if let Some(load) = &self.loading {
             load.cancellation.cancel();
+            // Failed, cancelled or superseded: a later load is not how the
+            // window opened. A published one has already been counted.
+            self.window_opened(None, cx);
         }
         self.pane.pending_open_document = None;
         let generation = self
