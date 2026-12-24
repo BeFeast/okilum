@@ -2315,6 +2315,15 @@ chmod +x usr/bin/okilum
         fault: &str,
         mutate: impl FnOnce(&Path, &Path),
     ) -> (tempfile::TempDir, PathBuf) {
+        apply_pre_swap_refusal_with(crate::apply_script(), current_image, fault, mutate)
+    }
+
+    fn apply_pre_swap_refusal_with(
+        script: &str,
+        current_image: &[u8],
+        fault: &str,
+        mutate: impl FnOnce(&Path, &Path),
+    ) -> (tempfile::TempDir, PathBuf) {
         use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2361,8 +2370,15 @@ exec /usr/bin/mv "$@"
         );
         mutate(root, &stage);
         let lock = crate::update_lock(&target).unwrap();
-        let log = File::create(stage.join("apply.log")).unwrap();
-        let mut command = crate::helper_command(crate::apply_script());
+        let mut log = File::create(stage.join("apply.log")).unwrap();
+        if fault == "log-full" {
+            // Every write fails with ENOSPC; apply.log itself stays empty.
+            log = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+        }
+        let mut command = crate::helper_command(script);
         command
             .env("OUT", root)
             .env("FAULT", fault)
@@ -2501,7 +2517,10 @@ sleep 3
             });
             let root = dir.path();
             assert!(!root.join("launched").exists());
-            assert!(root.join("dialog").exists());
+            let dialog = fs::read_to_string(root.join("dialog")).unwrap();
+            assert!(dialog.contains("Download Okilum again"), "{dialog}");
+            assert!(!dialog.contains("Open Okilum again"), "{dialog}");
+            assert!(dialog.contains(expected_reason), "{dialog}");
             assert_eq!(
                 fs::read_to_string(root.join("journal-args"))
                     .unwrap()
@@ -2541,6 +2560,108 @@ sleep 3
                 path.display()
             );
         }
+    }
+
+    fn tamper_staged_image(_root: &Path, stage: &Path) {
+        fs::write(stage.join("new.AppImage"), b"tampered").unwrap();
+    }
+
+    #[test]
+    fn apply_pre_swap_late_relaunch_exit_shows_dialog_promptly() {
+        let started = Instant::now();
+        let (dir, stage) =
+            apply_pre_swap_refusal(b"#!/bin/sh\nsleep 3\nexit 23\n", "", tamper_staged_image);
+        // Well before the 15 s watch ends.
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        for text in [
+            "exited during restart (status 23)",
+            "Staged AppImage checksum mismatch",
+            "Open Okilum again to recover",
+            &format!("Update log: {}/apply.log", stage.display()),
+        ] {
+            assert!(dialog.contains(text), "{text:?} missing from {dialog}");
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_healthy_relaunch_outlives_the_watch_without_dialog() {
+        let script = crate::apply_script();
+        assert!(script.contains("restored_polls=30"));
+        let script = script.replace("restored_polls=30", "restored_polls=2");
+        let (dir, _stage) = apply_pre_swap_refusal_with(
+            &script,
+            b"#!/bin/sh\necho $$ > \"$OUT/pid\"\nexec sleep 30 >/dev/null 2>&1\n",
+            "",
+            tamper_staged_image,
+        );
+        let pid: u32 = fs::read_to_string(dir.path().join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let start = proc_stat_info_in(Path::new("/proc"), pid).map(|info| info.2);
+        let alive = start.is_some_and(|start| process_alive(pid, start));
+        if let Some(start) = start {
+            stop_probe_tree(pid, start);
+        }
+        assert!(alive, "the helper must leave a healthy app running");
+        assert!(!dir.path().join("dialog").exists());
+    }
+
+    /// The user quits within the watch, after the running app has taken the
+    /// update lock and pruned the old stage as a following update does.
+    #[test]
+    fn apply_pre_swap_user_quit_during_watch_is_silent_and_lock_is_free() {
+        let (dir, stage) = apply_pre_swap_refusal(
+            br#"#!/bin/sh
+sleep 1
+flock -n "$OUT/.Okilum.AppImage.update-lock" rm -rf -- "$OKILUM_APPIMAGE_ROLLED_BACK" &&
+    touch "$OUT/next-update"
+exit 0
+"#,
+            "",
+            tamper_staged_image,
+        );
+        assert!(dir.path().join("next-update").exists());
+        assert!(!stage.exists());
+        assert!(!dir.path().join("dialog").exists());
+    }
+
+    #[test]
+    fn apply_pre_swap_unwritable_log_puts_the_reason_in_the_dialog() {
+        let (dir, stage) =
+            apply_pre_swap_refusal(b"#!/bin/sh\nexit 1\n", "log-full", tamper_staged_image);
+        assert_eq!(fs::read(stage.join("apply.log")).unwrap(), b"");
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        for text in [
+            "exited during restart (status 1)",
+            "Staged AppImage checksum mismatch",
+            "The update log is not available",
+        ] {
+            assert!(dialog.contains(text), "{text:?} missing from {dialog}");
+        }
+        assert!(!dialog.contains("apply.log"), "{dialog}");
+        let journal = fs::read_to_string(dir.path().join("journal")).unwrap();
+        assert!(
+            journal.contains("Staged AppImage checksum mismatch"),
+            "{journal}"
+        );
+    }
+
+    /// Another install replaced the file after the swap: it is as unverified
+    /// as one changed before it.
+    #[test]
+    fn apply_failure_external_change_after_swap_advises_a_new_download() {
+        let dir = apply_failure(
+            b"#!/bin/sh\nprintf other > \"$OUT/other\"\nmv \"$OUT/other\" \"$OUT/Okilum.AppImage\"\nexit 42\n",
+            None,
+            "",
+        );
+        assert!(!dir.path().join("launched").exists());
+        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+        assert!(dialog.contains("Download Okilum again"), "{dialog}");
+        assert!(!dialog.contains("Open Okilum again"), "{dialog}");
     }
 
     #[test]

@@ -1233,6 +1233,14 @@ lock="$parent/.$target_name.update-lock"
 );
 
 const APPLY_SUFFIX: &str = r#"
+# Shown by restart_failed: why the update stopped, and whether the installed
+# file is no longer the one this transaction verified.
+reason=
+target_changed=
+# Half-second polls watching a restarted build. The restored version can fail
+# several seconds in, for example on a full disk (#4088): watch it for 15 s.
+restored_polls=30
+updated_polls=4
 write_state() {
     (
         umask 077
@@ -1262,7 +1270,9 @@ restore_verified_copy() {
     test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
     actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
     if test "$actual" != "$digest"; then
-        echo 'Installed AppImage changed outside updater; leaving it and the backup in place'
+        reason='Installed AppImage changed outside updater; leaving it and the backup in place'
+        target_changed=1
+        echo "$reason"
         remove_state
         return 1
     fi
@@ -1274,13 +1284,34 @@ restore_verified_copy() {
     restore_previous_unpacked_active_sh "$stage"
     remove_state
 }
+# The journal mirror's tee writes the log asynchronously; give it a second.
+apply_log_has() {
+    _al_n=0
+    while test ! -L "$stage" && test ! -L "$stage/apply.log" && test -f "$stage/apply.log"; do
+        if grep -qF -- "$1" "$stage/apply.log" 2>/dev/null; then return 0; fi
+        _al_n=$((_al_n+1)); test "$_al_n" -le 10 || return 1
+        sleep 0.1
+    done
+    return 1
+}
 # Any unexpected set -e exit after the rename (including fsync or probe
 # setup) must be visible. Never retry an unverified target from this trap.
 restart_failed() {
     exec 9>&-
-    message="$1
-Open Okilum again to recover. Update log: $stage/apply.log"
-    printf '%s\n' "$message" >&2 || :
+    printf '%s\n' "$1" >&2 || :
+    advice='Open Okilum again to recover.'
+    test -z "$target_changed" || advice='Download Okilum again instead of opening that file.'
+    if apply_log_has "$1"; then
+        advice="$advice Update log: $stage/apply.log"
+    else
+        advice="$advice The update log is not available."
+    fi
+    printf '%s\n' "$advice" >&2 || :
+    # The log can be unwritable or pruned by the reopened app, so the dialog
+    # carries the reason itself.
+    message="$1${reason:+
+Update stopped: $reason}
+$advice"
     test -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" || return 0
     if command -v zenity >/dev/null 2>&1 &&
         zenity --warning --no-markup --title="Okilum update recovery" --text="$message"; then
@@ -1293,20 +1324,25 @@ Open Okilum again to recover. Update log: $stage/apply.log"
     notify-send -u critical "Okilum update recovery" "$message" ||
         xmessage -center "$message" || :
 }
-# A receipt is final. Observe only the immediate restart, without holding
-# the update lock or rolling back a confirmed build on a later session exit.
+# A receipt is final. Observe only the restart, for $4 polls, without holding
+# the update lock, signalling the application or rolling back a confirmed build
+# on a later session exit. Status 0 is the user quitting, not a failure.
 check_restart() {
     exec 9>&-
-    if child_alive "$1" "$2"; then sleep 2; fi
-    if ! child_alive "$1" "$2"; then
-        if test -n "${child_status:-}" && test "$1" = "$child"; then
-            rc=$child_status
-        else
-            wait "$1" && rc=0 || rc=$?
-        fi
-        restart_failed "$3 exited during restart (status $rc)."
-    fi
+    # From here a signal to this helper is not an update failure.
     trap - EXIT
+    polls=$4
+    while child_alive "$1" "$2"; do
+        test "$polls" -gt 0 || return 0
+        polls=$((polls-1))
+        sleep 0.5
+    done
+    if test -n "${child_status:-}" && test "$1" = "$child"; then
+        rc=$child_status
+    else
+        wait "$1" && rc=0 || rc=$?
+    fi
+    test "$rc" -eq 0 || restart_failed "$3 exited during restart (status $rc)."
 }
 relaunch_previous() {
     exec 9>&-
@@ -1314,7 +1350,7 @@ relaunch_previous() {
     OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@" </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
-    check_restart "$restored" "${info#* }" "The restored version of Okilum"
+    check_restart "$restored" "${info#* }" "The restored version of Okilum" "$restored_polls"
 }
 commit_transaction() {
     printf 'committed\n' > "$stage/completed.tmp"
@@ -1329,7 +1365,7 @@ commit_transaction() {
     prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
     echo 'Startup confirmed; transaction committed and update lock released'
-    check_restart "$child" "$child_start" "The updated version of Okilum"
+    check_restart "$child" "$child_start" "The updated version of Okilum" "$updated_polls"
 }
 cleanup_unapplied() {
     if test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" && test "$target" -ef "$stage/previous.AppImage"; then
@@ -1351,7 +1387,8 @@ refuse_before_swap() {
         relaunch_previous "$@"
         exit 1
     fi
-    restart_failed "$reason"
+    target_changed=1
+    restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
     exit 1
 }
 trap cleanup_unapplied EXIT
@@ -1408,7 +1445,8 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
         expected_build=$(cat -- "$stage/expected-build" | tr -d '[:space:]')
         case $expected_build in
             *[!0-9]*|'')
-                echo 'Invalid expected build for unpacked activation' >&2
+                reason='Invalid expected build for unpacked activation'
+                printf '%s\n' "$reason" >&2 || :
                 restore_previous_copy || exit 1
                 relaunch_previous "$@"
                 exit 0
@@ -1416,7 +1454,8 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
         esac
         if ! unpack_target_into_stage_sh "$stage" "$target" ||
             ! activate_unpacked_build_sh "$expected_build" "$stage"; then
-            echo 'Unpacked activation failed; restoring previous AppImage' >&2
+            reason='Unpacked activation failed'
+            printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
             restore_previous_copy || exit 1
             relaunch_previous "$@"
             exit 0
@@ -1488,7 +1527,8 @@ if test -f "$stage/started"; then
     commit_transaction
     exit 0
 fi
-echo "Updated application exited before startup confirmation ($child_status); restoring previous AppImage" >&2
+reason="Updated application exited before startup confirmation ($child_status)"
+printf '%s\n' "$reason; restoring previous AppImage" >&2 || :
 # Do not clobber another install/update made while the child was starting.
 restore_previous_copy || exit 1
 relaunch_previous "$@"

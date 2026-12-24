@@ -127,6 +127,11 @@ stays there. Otherwise the helper is stopped at the gate, its unapplied backup
 link is removed, and Restart now reports the error while Okilum stays open.
 The helper's lock and gate are copied above stderr before spawn, so a source on
 fd 0–2 cannot be replaced by the child's stdio.
+After relaunching the previous version the helper watches it for 15 seconds,
+without the update lock and without signalling it. A non-zero exit in that time
+shows a dialog with the reason the update stopped; status 0 (the user quit) does
+not. If the installed file changed and cannot be verified, it is not started and
+the dialog asks for a new download (#4088).
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
 A successful replacement retains the previous file for explicit rollback: run
