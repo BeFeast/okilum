@@ -94,8 +94,6 @@ pub mod reader_trash_messages;
 pub mod reader_welcome;
 pub mod running_clock;
 pub mod shortcut_toast;
-// #3563: startup work that waits for the first window or its first frame.
-pub mod startup_deferral;
 // #4232: the window for a start that is refused, and the unsaved-state notice.
 pub mod startup_failure;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
