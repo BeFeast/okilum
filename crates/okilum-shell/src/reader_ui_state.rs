@@ -7,7 +7,7 @@ use crate::reader_project_navigation::t3_picker;
 pub(crate) use okilum_shell_kit::reader_ui_state::*;
 // Names the root also defines: the kit's store functions win here, as they
 // did when this module defined them.
-pub(crate) use okilum_shell_kit::reader_ui_state::{set_appearance, set_theme};
+pub(crate) use okilum_shell_kit::reader_ui_state::{set_appearance, set_theme, Position};
 
 /// Open Readers and the vault each active window shows (#1338).
 #[derive(Default)]
