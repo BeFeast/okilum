@@ -524,7 +524,8 @@ class ScriptTestFilters(unittest.TestCase):
     def test_data_view_controls_select_existing_tests(self):
         viewers = 'crates/okilum-shell-viewers/src/'
         self.check(60, 'data-view-native.py', sources=[viewers + name for name in (
-            'lib.rs', 'reader_delimited.rs', 'reader_code_file.rs', 'reader_code_file/toolbar.rs')])
+            'lib.rs', 'reader_delimited.rs', 'reader_code_file.rs', 'reader_code_file/toolbar.rs')],
+            stubs={'scripts/pdfium-setup.py': ''})
 
     def test_stale_selections_are_reported(self):
         tests = {'okilum-shell': {'--lib': ['kept::a'], '--test=reader': ['moved::b', 'both::c']},

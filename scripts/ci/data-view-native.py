@@ -2,6 +2,7 @@
 """Native inventory, full regressions and compiled runtime negative controls."""
 import os
 import pathlib
+import platform
 import subprocess
 import sys
 
@@ -38,6 +39,18 @@ def suite(filter_, expected=None, *, base=SHELL):
     assert names and (expected is None or len(names) == expected), (filter_, names)
     assert run(*base, filter_, '--', '--nocapture', '--test-threads=1').returncode == 0, filter_
 
+
+# The Reader suites open real PDF files (#4058).
+if 'OKILUM_PDFIUM_TEST_LIBRARY' not in os.environ:
+    pdfium, library = {
+        ('Linux', 'x86_64'): ('linux-x64', 'libpdfium.so'), ('Linux', 'aarch64'): ('linux-arm64', 'libpdfium.so'),
+        ('Darwin', 'arm64'): ('mac-arm64', 'libpdfium.dylib'), ('Darwin', 'x86_64'): ('mac-x64', 'libpdfium.dylib'),
+        ('Windows', 'AMD64'): ('win-x64', 'pdfium.dll'),
+    }[(platform.system(), platform.machine())]
+    directory = pathlib.Path('target/data-view-pdfium').resolve()
+    subprocess.run([sys.executable, 'scripts/pdfium-setup.py', pdfium, str(directory),
+                    str(directory / 'licenses')], check=True)
+    os.environ['OKILUM_PDFIUM_TEST_LIBRARY'] = str(directory / library)
 
 # Compile the three controls together rather than rebuilding the large UI crate
 # for each mutation. Every default-positive suite and fired negative uses that
