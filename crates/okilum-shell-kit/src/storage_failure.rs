@@ -152,16 +152,16 @@ pub fn saved(writer: &'static str) {
     notices().saved(writer);
 }
 
+/// Call `listener` for each outage, at once if one has already begun.
+pub fn listen(listener: impl Fn(Reason) + Send + 'static) {
+    notices().listen(Box::new(listener));
+}
+
 /// The window with the notice closed before the user dismissed it. Unless the
 /// outage is over, tell it again: at once, or without another window to show
 /// it (`now` is false) at the next refused write. Returns whether it was told.
 pub fn tell_again(reason: Reason, now: bool) -> bool {
     notices().tell_again(reason, now)
-}
-
-/// Call `listener` for each outage, at once if one has already begun.
-pub fn listen(listener: impl Fn(Reason) + Send + 'static) {
-    notices().listen(Box::new(listener));
 }
 
 /// Write `bytes` to the new file `temporary` and rename it over `destination`.
