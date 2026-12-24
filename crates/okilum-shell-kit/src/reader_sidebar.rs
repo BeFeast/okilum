@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How many notes the title-bar Recent menu lists before «Show all» (#1517).
@@ -32,8 +33,32 @@ fn newest_all_files_at() -> MutexGuard<'static, u64> {
 }
 
 /// Saves of one file run one at a time in this process.
-fn saving(path: &Path) -> Arc<Mutex<()>> {
-    static FILES: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+#[derive(Default)]
+struct Saving {
+    lock: Mutex<()>,
+    /// The number given to the last save any window asked for.
+    asked: AtomicU64,
+    /// The newest of those numbers that has reached the file.
+    saved: AtomicU64,
+}
+
+impl Saving {
+    fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, SeqCst) + 1
+    }
+
+    /// A save asked for later is in the file: this one would undo it.
+    fn superseded(&self, sequence: u64) -> bool {
+        self.saved.load(SeqCst) > sequence
+    }
+
+    fn saved(&self, sequence: u64) {
+        self.saved.fetch_max(sequence, SeqCst);
+    }
+}
+
+fn saving(path: &Path) -> Arc<Saving> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<Saving>>> = Mutex::new(BTreeMap::new());
     let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
     files.entry(path.to_owned()).or_default().clone()
 }
@@ -354,11 +379,14 @@ impl State {
     /// than the latest requested one is dropped, so disk never goes backwards.
     pub fn save_ordered(&self, path: &Path, sequence: u64, saves: &recovery::Saves) -> Result<()> {
         let file = saving(path);
-        let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = file.lock.lock().unwrap_or_else(|error| error.into_inner());
         if !saves.is_latest(sequence) {
             return Ok(());
         }
-        self.save(path)?;
+        if !file.superseded(sequence) {
+            self.save(path)?;
+            file.saved(sequence);
+        }
         saves.saved(sequence);
         Ok(())
     }

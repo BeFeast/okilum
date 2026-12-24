@@ -380,7 +380,7 @@ fn a_final_save_of_a_read_state_writes_only_a_pending_change() {
         state.close(&path, &saves).is_none(),
         "nothing was asked for"
     );
-    let sequence = saves.next();
+    let sequence = saves.next(&path);
     // The save finishes after the session ended; another window saves then.
     let last = state.close(&path, &saves).unwrap();
     saves.saved(sequence);

@@ -96,9 +96,12 @@ pub struct Saves {
 }
 
 impl Saves {
-    /// Number the next save; older ones are void.
-    pub fn next(&self) -> u64 {
-        self.latest.fetch_add(1, SeqCst) + 1
+    /// Number the next save among those of all windows on `path`; older ones
+    /// of this load are void.
+    pub fn next(&self, path: &Path) -> u64 {
+        let sequence = super::saving(path).ask();
+        self.latest.store(sequence, SeqCst);
+        sequence
     }
 
     pub fn is_latest(&self, sequence: u64) -> bool {
@@ -133,13 +136,16 @@ impl Final {
         if self.state.is_unread() {
             return self.state.commit(path, || {}).map(drop);
         }
-        if self.saves.saved.load(SeqCst) >= self.sequence {
+        let file = super::saving(path);
+        if self.saves.saved.load(SeqCst) >= self.sequence || file.superseded(self.sequence) {
             return Ok(());
         }
         // The vault may be gone by now: its next save identifies new entries.
         let previous = State::read(path).context("The saved sidebar state is kept")?;
         self.state.path_identities = previous.unwrap_or_default().path_identities;
-        self.state.save(path)
+        self.state.save(path)?;
+        file.saved(self.sequence);
+        Ok(())
     }
 }
 
@@ -179,7 +185,7 @@ impl FinalSave {
     /// Returns once this save and those registered before it are done.
     pub fn commit(self) {
         let file = super::saving(&self.0);
-        let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = file.lock.lock().unwrap_or_else(|error| error.into_inner());
         finish(&self.0);
     }
 }
@@ -241,7 +247,7 @@ impl State {
     pub fn try_commit(&self, path: &Path) -> Option<Self> {
         let file = super::saving(path);
         // On a network home that does not answer, attempts must not pile up.
-        let _guard = match file.try_lock() {
+        let _guard = match file.lock.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
@@ -281,6 +287,8 @@ impl State {
                 set_aside(path)?;
             }
             next.replace(path)?;
+            let file = super::saving(path);
+            file.saved(file.ask());
             session.shared().moves_saved = session.moves.len();
             return Ok(next);
         }
@@ -315,7 +323,7 @@ impl State {
         let last = Final {
             state: self.clone(),
             saves: saves.clone(),
-            sequence: saves.next() - 1,
+            sequence: saves.latest.swap(u64::MAX, SeqCst),
         };
         let mut closing = closing();
         closing.entry(path.to_owned()).or_default().push_back(last);

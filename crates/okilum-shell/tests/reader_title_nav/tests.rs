@@ -1311,3 +1311,49 @@ fn issue4245_a_session_without_a_pending_change_writes_nothing_at_its_end(cx: &m
         assert_eq!(std::fs::read(&saved.file).unwrap(), before, "{recovered}");
     }
 }
+
+/// Two windows of one vault: a save of the first one fails, and then the second
+/// one saves a pin, or not. `then` ends the wait of the first one.
+fn save_fails_beside_another_window(
+    cx: &mut TestAppContext,
+    then: impl Fn(TitleNavReader, &mut VisualTestContext),
+) {
+    for newer in [true, false] {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        let (first, visual) = saved.open(&mut cx);
+        {
+            let (second, both) = saved.open(visual);
+            pass(both, 100);
+            saved.fail();
+            first.toggle_pin(both, "c.md");
+            both.run_until_parked();
+            assert!(saved.file.is_dir(), "control: the save was refused");
+            saved.return_access();
+            if newer {
+                second.toggle_pin(both, "d.md");
+                both.run_until_parked();
+                assert_eq!(saved.pins(), ["a.md", "b.md", "d.md"]);
+            }
+        }
+        then(first, visual);
+        visual.run_until_parked();
+        let last = if newer { "d.md" } else { "c.md" };
+        assert_eq!(saved.pins(), ["a.md", "b.md", last]);
+    }
+}
+
+#[gpui::test]
+fn issue4245_a_retry_does_not_undo_a_later_save_of_another_window(cx: &mut TestAppContext) {
+    save_fails_beside_another_window(cx, |_, visual| pass(visual, 2));
+}
+
+#[gpui::test]
+fn issue4245_a_closing_window_does_not_undo_a_later_save_of_another_window(
+    cx: &mut TestAppContext,
+) {
+    save_fails_beside_another_window(cx, |reader, visual| {
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+    });
+}

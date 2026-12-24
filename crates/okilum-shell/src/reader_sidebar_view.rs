@@ -315,7 +315,7 @@ impl Reader {
             return;
         };
         let saves = self.sidebar_saves.clone();
-        let sequence = saves.next();
+        let sequence = saves.next(&path);
         if self.sidebar.is_unread() {
             return Self::recover_sidebar(path, sequence, saves, cx);
         }
