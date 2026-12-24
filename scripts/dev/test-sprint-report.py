@@ -1291,8 +1291,9 @@ class SprintTargetAndSwapTests(unittest.TestCase):
             scripts = src / 'scripts'
             for folder in ('ci', 'updater', 'syncthing'):
                 (scripts / folder).mkdir(parents=True, exist_ok=True)
-            for filename in ('ci/supervisor-bundle.sh', 'build-macos-ci.sh'):
+            for filename in ('ci/supervisor-bundle.sh', 'ci/draft-shortcut-bundle.sh', 'build-macos-ci.sh'):
                 shutil.copyfile(ROOT / 'scripts' / filename, scripts / filename)
+            shutil.copytree(ROOT / 'crates/okilum-draft-shortcut', src / 'crates/okilum-draft-shortcut')
             (scripts / 'vendor-setup.sh').write_text('true\n')
             (scripts / 'updater/sparkle.py').write_text(
                 'from pathlib import Path\nimport sys\n'
@@ -1355,6 +1356,7 @@ case "$*" in
         printf '#!/bin/bash\necho "build: %s"\n' "$OKILUM_BUILD_VERSION" > "$profile/okilum"
         chmod +x "$profile/okilum" ;;
     'build '*'-p okilum-sync-supervisor') touch "$profile/okilum-sync-supervisor" ;;
+    'build '*'-p okilum-draft-shortcut') echo draft-helper > "$profile/okilum-draft-shortcut" ;;
     'run '*bundled_plist*) touch "${!#}/sync.plist" ;;
     'run '*macos_app_icon*) mkdir -p "${!#}" ;;
     *) exit 99 ;;
@@ -1362,7 +1364,9 @@ esac
 ''',
                 'curl': 'cat "$HOME/appcast"',
                 'xcrun': 'echo test-sdk',
-                'ditto': 'cp -R "$1" "$2"',
+                # $HOME/lose-in-copy names a bundle file that goes missing from the staged copy.
+                'ditto': 'cp -R "$1" "$2"\n'
+                         'if [[ -e $HOME/lose-in-copy && $2 == */next-Okilum.app ]]; then rm -f "$2/$(cat "$HOME/lose-in-copy")"; fi',
                 'lsregister': f'''
 case "$1" in
     -dump) exit 0 ;;
@@ -1386,10 +1390,13 @@ print(value)
                 'spctl': 'exit 0',
                 'log': 'exit 0',
                 'ioreg': "exit 1",
-                'plutil': 'exit 0',
+                'plutil': f'''
+if [[ $1 != -extract ]]; then exit 0; fi
+exec {shlex.quote(sys.executable)} -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[2],"rb"))[sys.argv[1]])' "$2" "$4"''',
                 'osascript': 'rm "$HOME/app-open"; echo quit >> "$HOME/events"',
                 'open': 'echo reopen >> "$HOME/events"; cat "${!#}/Contents/marker" >> "$HOME/opened"; echo >> "$HOME/opened"',
-                'codesign': '[[ ! -e "${!#}/Contents/invalid-signature" ]]',
+                'codesign': 'printf "%s\\n" "$*" >> "$HOME/codesign-calls"\n'
+                            '[[ ! -e "${!#}/Contents/invalid-signature" ]]',
                 'git': '''
 if [[ $1 == -C ]]; then shift 2; fi
 case "$*" in
@@ -1511,6 +1518,67 @@ exec {shlex.quote(sys.executable)} "$@"
             self.assertTrue((app / 'Contents/Library/LaunchAgents/sync.plist').is_file())
             self.assertIn(f'-f {app}', (home / 'lsregister-calls').read_text().splitlines())
             self.assertNotRegex((home / 'sprint.sh').read_text(), r'/System/[^\n]*LaunchServices[^\n]*lsregister')
+
+    DRAFT_HELPER = 'Contents/MacOS/okilum-draft-shortcut'
+    DRAFT_PLIST = 'Contents/Library/LaunchAgents/com.befeast.okilum.draft-shortcut.plist'
+
+    def test_draft_shortcut_helper_is_staged_and_signed_before_the_outer_bundle(self):
+        with self.sprint_flow() as (home, app, _, run):
+            (home / 'app-open').unlink()
+            result = run(no_launch=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            helper = app / self.DRAFT_HELPER
+            self.assertEqual(helper.read_text(), 'draft-helper\n')
+            self.assertEqual((app / self.DRAFT_PLIST).read_bytes(),
+                             (ROOT / 'crates/okilum-draft-shortcut' / Path(self.DRAFT_PLIST).name).read_bytes())
+            stage = home / 'sprint/staging.noindex/Okilum.app'
+            # The fixture's ditto (cp -R) drops modes, so read the one set at staging.
+            self.assertEqual((stage / self.DRAFT_HELPER).stat().st_mode & 0o777, 0o755)
+            identity = 'Developer ID Application: Sprint Fixture (TESTTEAM01)'
+            calls = (home / 'codesign-calls').read_text().splitlines()
+            signed = calls.index('--force --options runtime --identifier com.befeast.okilum.draft-shortcut '
+                                 f'--sign {identity} {stage / self.DRAFT_HELPER}')
+            outer = calls.index(f'--force --options runtime --sign {identity} {stage}')
+            self.assertLess(signed, outer, calls)
+            self.assertLess(outer, calls.index(f'--verify --deep --strict {stage}'), calls)
+
+    def test_missing_draft_shortcut_file_stops_before_the_install(self):
+        for name in (self.DRAFT_HELPER, self.DRAFT_PLIST):
+            with self.subTest(name=name), self.sprint_flow() as (home, app, next_app, run):
+                (home / 'app-open').unlink()
+                (home / 'lose-in-copy').write_text(name)
+                before = app.stat().st_ino
+                result = run(no_launch=True)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn(f'Staged Sprint bundle has no {name}', output)
+                self.assertIn('Sprint FAILED at stage stage-bundle', output)
+                self.assertEqual(app.stat().st_ino, before)
+                self.assertEqual((app / 'Contents/marker').read_text(), 'installed-100')
+                self.assertFalse(next_app.exists())
+
+    def test_retry_rebuilds_a_staged_build_without_the_draft_shortcut_helper(self):
+        # Left by a Sprint script from before #3473, for the same source commit.
+        for name in (self.DRAFT_HELPER, self.DRAFT_PLIST):
+            with self.subTest(name=name), self.sprint_flow() as (home, app, next_app, run):
+                first = run()
+                self.assertEqual(first.returncode, 75, first.stdout + first.stderr)
+                (next_app / name).unlink(missing_ok=True)
+                (home / 'app-open').unlink()
+                result = run(no_launch=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((home / 'events').read_text().splitlines().count('compile'), 2)
+                self.assertTrue((app / name).is_file())
+
+    def test_branch_from_before_the_draft_shortcut_helper_still_installs(self):
+        with self.sprint_flow() as (home, app, _, run):
+            (home / 'app-open').unlink()
+            shutil.rmtree(home / 'sprint/src/crates/okilum-draft-shortcut')
+            (home / 'sprint/src/scripts/ci/draft-shortcut-bundle.sh').unlink()
+            result = run(no_launch=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((app / 'Contents/marker').read_text(), 'built-101')
+            self.assertFalse((app / self.DRAFT_HELPER).exists())
 
     def test_build_queue_failures_keep_lease_status_without_filing_build_report(self):
         for status in (1, 4, 6, 7):

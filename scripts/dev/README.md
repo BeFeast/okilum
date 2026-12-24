@@ -34,8 +34,12 @@ What it does:
    `okilum:source` is one of them. A beta of the same commit or of a newer
    main commit still replaces the Sprint build.
 3. Waits for the shared Mac heavy-build lock, then builds the `sprint` profile
-   at normal priority, adds the Sync helper and the pinned Syncthing
+   at normal priority, adds the Sync helper, the New draft shortcut helper with
+   its LaunchAgent plist (#3473) and the pinned Syncthing
    runtime, and signs with the local Developer ID (`OKILUM_SIGNING_IDENTITY`).
+   If the staged bundle lacks the shortcut helper or its plist, Sprint fails
+   before it touches the installed app. Branches from before the helper crate
+   build without it.
    It does not notarize. When `machine-lease` is available, Sprint queues this
    phase with `machine-lease build` and releases both the machine queue and the
    heavy-build lock before waiting to install. Call Sprint directly as shown
@@ -77,7 +81,7 @@ What it does:
    open 30 s after SIGTERM, it keeps running. If the Mac is in use, a probe is unknown, or Okilum stays open, the build is kept and the Sprint
    exits 75 with `Sprint DEFERRED` and no report. On retry Sprint reuses the
    signed staging bundle after checking the reserved build number, source
-   commit, update feed, Sparkle public key, and bundle signature. A new
+   commit, update feed, Sparkle public key, shortcut helper files, and bundle signature. A new
    source commit discards the staged build and compiles again.
    If a Sparkle installer was seen during the run, Sprint gives it up to 120 s
    after Okilum quits to finish and leave a bundle with a valid signature. If
@@ -105,7 +109,10 @@ What it does:
    (`okilum-sync-supervisor`, a launchd agent that outlives the app) gets
    SIGTERM after the replacement, never SIGKILL, and `launchctl kickstart`
    starts it from the new bundle; a failed kickstart is logged as a warning
-   with its exit code.
+   with its exit code. A running New draft shortcut helper
+   (`okilum-draft-shortcut`) is not restarted: it keeps the shortcut and opens
+   the app at the same path, but runs its old code until the next login or until
+   the shortcut is turned off and on in Settings.
 5. **One registered app:** the staged and previous bundles live in
    `staging.noindex`, which Spotlight does not index, and are unregistered from
    LaunchServices. Any other registered `com.befeast.okilum` bundle (copies left
