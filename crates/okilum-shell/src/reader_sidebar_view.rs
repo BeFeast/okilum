@@ -314,11 +314,14 @@ impl Reader {
         let Some(path) = self.sidebar_path.clone() else {
             return;
         };
+        let latest = self.sidebar_save_sequence.clone();
+        let sequence = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.sidebar.is_unread() {
+            return Self::recover_sidebar(path, sequence, latest, cx);
+        }
         let state = self.sidebar.clone();
         let root = self.vault_root.clone();
         let navigation = self.navigation_paths();
-        let latest = self.sidebar_save_sequence.clone();
-        let sequence = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         cx.background_executor()
             .spawn(async move {
                 if let Err(error) = reader_path_moves::save_sidebar(
@@ -328,6 +331,64 @@ impl Reader {
                 }
             })
             .detach();
+    }
+
+    /// Nothing is saved over a state that was not read (#4245): read it again,
+    /// put this session's changes into it, and save that. A newer save takes
+    /// the remaining attempts over.
+    fn recover_sidebar(
+        path: PathBuf,
+        sequence: u64,
+        latest: Arc<std::sync::atomic::AtomicU64>,
+        cx: &mut Context<Self>,
+    ) {
+        use reader_sidebar::recovery;
+        cx.spawn(async move |this, cx| {
+            for pause in recovery::ATTEMPTS {
+                if !pause.is_zero() {
+                    cx.background_executor().timer(pause).await;
+                }
+                if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
+                    return;
+                }
+                let file = path.clone();
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { recovery::read_again(&file) });
+                let Some(saved) = read.await else {
+                    continue;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.sidebar_path.as_ref() == Some(&path) && this.sidebar.recover(saved) {
+                        this.save_sidebar(cx);
+                        // First sightings and removals come from the file.
+                        this.inbox_source = None;
+                        this.sync_sidebar(cx);
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// The window, the vault or the app closes on a state that is still
+    /// unread: the last chance to keep what was pinned in it. Quit waits for
+    /// this only as long as for any other observer.
+    pub(super) fn finish_unread_sidebar(&mut self, cx: &App) -> Task<()> {
+        if !self.sidebar.is_unread() {
+            return Task::ready(());
+        }
+        let Some(path) = self.sidebar_path.take() else {
+            return Task::ready(());
+        };
+        let state = self.sidebar.clone();
+        cx.background_executor().spawn(async move {
+            if let Err(error) = state.save_unread(&path) {
+                diagnostic_error!("Could not save sidebar state: {error:#}");
+            }
+        })
     }
 
     pub(super) fn note_opened(&mut self, cx: &mut Context<Self>) {
@@ -347,7 +408,7 @@ impl Reader {
                 .unwrap_or(Path::new(""));
             self.load_quick_folder(okilum_core::vault::note_path(parent), cx);
         }
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         let rel = self.pane.current_rel.clone();
         if self.sidebar.record_open(&rel, reader_sidebar::now()) {
             self.save_sidebar(cx);
@@ -356,7 +417,7 @@ impl Reader {
 
     /// Switch sidebar state to the current root before anything records into
     /// it. Only the very first load keeps opens recorded before it.
-    pub(super) fn load_sidebar_state(&mut self) {
+    pub(super) fn load_sidebar_state(&mut self, cx: &App) {
         let path = self
             .session_directory
             .as_ref()
@@ -364,11 +425,13 @@ impl Reader {
         if path == self.sidebar_path {
             return;
         }
+        let first = self.sidebar_path.is_none();
+        self.finish_unread_sidebar(cx).detach();
         let mut state = path
             .as_deref()
             .map(reader_sidebar::State::load)
             .unwrap_or_default();
-        if self.sidebar_path.is_none() {
+        if first {
             for (rel, at) in self.sidebar.recent.iter().rev() {
                 if !state.recent.iter().any(|(p, _)| p == rel) {
                     state.record_open(rel, *at);
@@ -417,7 +480,7 @@ impl Reader {
         if self.single_file {
             return;
         }
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         self.refresh_agents_offer(cx);
         self.refresh_logs_offer(cx);
         self.refresh_tree_rules(cx);

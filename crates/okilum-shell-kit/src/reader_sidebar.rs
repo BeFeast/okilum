@@ -31,6 +31,12 @@ fn newest_all_files_at() -> MutexGuard<'static, u64> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+/// Saves of this process run one at a time.
+fn saving() -> MutexGuard<'static, ()> {
+    static SAVING: Mutex<()> = Mutex::new(());
+    SAVING.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Section {
@@ -184,6 +190,9 @@ pub struct State {
     /// project not listed here shows its own notes, the default (#1517).
     #[serde(default)]
     pub nav_all_vault: BTreeSet<String>,
+    /// Set while the saved state exists but has not been read (#4245).
+    #[serde(skip)]
+    unread: Option<Box<recovery::Session>>,
 }
 
 /// Shared with the published index: saving clones the state on the UI thread.
@@ -210,6 +219,7 @@ pub mod cutover;
 pub mod identity;
 pub mod inbox;
 pub mod moves;
+pub mod recovery;
 pub mod tree_chrome;
 
 fn write_collapsed<S: serde::Serializer>(
@@ -230,24 +240,40 @@ impl State {
         directory.join("sidebar").join(format!("{key}.json"))
     }
 
+    /// The saved state, or an empty one. After a read error that one is
+    /// [unread](Self::is_unread) and cannot replace the file.
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| {
-                let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-                let legacy_choice =
-                    value.get("left_mode").is_some() && value.get("now_enabled").is_none();
-                let mut state: Self = serde_json::from_value(value).ok()?;
-                state.left_mode = state.saved_left_mode.unwrap_or_default();
-                // Existing persisted mode choices must survive this upgrade.
-                if legacy_choice {
-                    state.now_enabled = Some(true);
-                }
-                let mut newest = newest_all_files_at();
-                *newest = state.all_files_at.max(*newest);
-                Some(state)
-            })
-            .unwrap_or_default()
+        match Self::read(path) {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(error) => {
+                diagnostic_error!("Cannot read the sidebar state: {error}");
+                Self::unread()
+            }
+        }
+    }
+
+    /// A missing file is an empty state; `None` is one with contents this
+    /// build cannot use.
+    fn read(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Self::parse(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(Self::default())),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let legacy_choice = value.get("left_mode").is_some() && value.get("now_enabled").is_none();
+        let mut state: Self = serde_json::from_value(value).ok()?;
+        state.left_mode = state.saved_left_mode.unwrap_or_default();
+        // Existing persisted mode choices must survive this upgrade.
+        if legacy_choice {
+            state.now_enabled = Some(true);
+        }
+        let mut newest = newest_all_files_at();
+        *newest = state.all_files_at.max(*newest);
+        Some(state)
     }
 
     pub fn now_enabled(&self) -> bool {
@@ -295,7 +321,8 @@ impl State {
     }
 
     pub fn initialize_now(&mut self) -> bool {
-        if self.now_enabled.is_some() {
+        // An unread state may hold the choice.
+        if self.now_enabled.is_some() || self.is_unread() {
             return false;
         }
         self.now_enabled = Some(false);
@@ -331,8 +358,7 @@ impl State {
         sequence: u64,
         latest: &std::sync::atomic::AtomicU64,
     ) -> Result<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = saving();
         if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
             return Ok(());
         }
@@ -340,12 +366,24 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_unread(),
+            "The saved sidebar state has not been read yet and is kept"
+        );
         let parent = path.parent().context("sidebar state has no directory")?;
         std::fs::create_dir_all(parent)?;
         let temporary = parent.join(format!(".sidebar-{}.json", uuid::Uuid::new_v4()));
         // A stale sidebar snapshot from another window cannot undo an opt-out.
         let mut next = self.clone();
-        let previous = Self::load(path);
+        let previous = match Self::read(path) {
+            Ok(Some(previous)) => previous,
+            Ok(None) => {
+                recovery::set_aside(path)?;
+                Self::default()
+            }
+            // This session has read the state, so it is saved as a whole.
+            Err(_) => Self::default(),
+        };
         next.agents_offer_answered |= previous.agents_offer_answered;
         next.logs_offer_answered |= previous.logs_offer_answered;
         next.sync_offer_answered |= previous.sync_offer_answered;
@@ -379,6 +417,7 @@ impl State {
         } else {
             self.pinned.push(path.to_owned());
         }
+        self.note_pin(path, self.is_pinned(path));
     }
 
     pub fn is_collapsed(&self, section: Section) -> bool {

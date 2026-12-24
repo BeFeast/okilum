@@ -44,7 +44,7 @@ impl Reader {
 
     fn offer_stignore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The decline lives with the sidebar state of this root, which may not be loaded yet.
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         let Some((root, Status::Missing(_))) = self.stignore.clone() else {
             return;
         };
@@ -145,7 +145,7 @@ impl Reader {
 
     /// «Don't ask for this vault»: remembered with the vault's other per-root state.
     pub(super) fn decline_stignore(&mut self, cx: &mut Context<Self>) {
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         self.sidebar.stignore_declined = true;
         self.save_sidebar(cx);
         cx.notify();
@@ -153,7 +153,7 @@ impl Reader {
 
     /// Ask again at the next launch (Settings → Vault).
     fn undo_decline_stignore(&mut self, cx: &mut Context<Self>) {
-        self.load_sidebar_state();
+        self.load_sidebar_state(cx);
         self.sidebar.stignore_declined = false;
         self.save_sidebar(cx);
         cx.notify();
