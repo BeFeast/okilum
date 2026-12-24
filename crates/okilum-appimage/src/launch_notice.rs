@@ -99,9 +99,11 @@ impl LaunchNotice {
     }
 }
 
-/// Read this launch's notice and remove it from the environment. Call it after
-/// the managed-install handoff, which may still re-execute this process, and
-/// before starting anything that outlives startup.
+/// Read this launch's notice and remove it from the environment, so that no
+/// child process inherits it. This must be the first thing the process does:
+/// changing the environment is only sound while there is no other thread. The
+/// managed-install handoff gets the notice as an argument instead
+/// ([`crate::enter_managed`]).
 pub fn take_launch_notice() -> Option<LaunchNotice> {
     let notice = LaunchNotice::read(|name| std::env::var_os(name));
     for name in [ROLLED_BACK_ENV, UPDATE_REFUSED_ENV] {
@@ -179,10 +181,10 @@ mod tests {
                     .env(name, "disk-full")
                     .output()
                     .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
                 assert!(
-                    out.status.success(),
-                    "{name}: {}{}",
-                    String::from_utf8_lossy(&out.stdout),
+                    out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                    "{name}: {stdout}{}",
                     String::from_utf8_lossy(&out.stderr)
                 );
             }

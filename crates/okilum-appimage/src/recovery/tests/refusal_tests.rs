@@ -1,6 +1,5 @@
 //! The refusal code each pre-swap failure hands to the relaunched app (#4235).
 use super::*;
-use crate::launch_notice::{Refusal, UPDATE_REFUSED_ENV};
 
 /// Records the environment of its launch, then quits like a user would.
 const REPORTING_IMAGE: &[u8] = br#"#!/bin/sh
@@ -31,6 +30,14 @@ fn same_file_replaced(root: &Path, _stage: &Path) {
 
 fn full_disk(root: &Path, _stage: &Path) {
     executable(&root.join("dd"), FULL_DISK_DD);
+}
+
+fn probe_files(stage: &Path) -> Vec<String> {
+    fs::read_dir(stage)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("space-check"))
+        .collect()
 }
 
 type Mutate = fn(&Path, &Path);
@@ -91,7 +98,7 @@ fn check_every_reason(script: &str) {
         let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
         assert_eq!(launched, format!("{}|unset\n", refusal.code()), "{reason}");
         assert!(!dir.path().join("dialog").exists(), "{reason}");
-        assert!(!stage.join("space-check").exists(), "{reason}");
+        assert_eq!(probe_files(&stage), Vec::<String>::new(), "{reason}");
         for log in [stage.join("apply.log"), dir.path().join("journal")] {
             let text = fs::read_to_string(&log).unwrap();
             assert!(text.contains(reason), "{reason:?} missing: {text}");
@@ -118,6 +125,66 @@ fn every_pre_swap_refusal_passes_its_code_under_dash() {
     }
     let script = shell_words::quote(crate::apply_script()).into_owned();
     check_every_reason(&format!("exec /usr/bin/dash -c {script} \"$0\" \"$@\""));
+}
+
+/// Whatever already has the probe's name is neither written, waited for nor
+/// removed, and the installed version still starts.
+#[test]
+fn the_disk_probe_does_not_follow_an_existing_link() {
+    let link: Mutate = |root, stage| {
+        fs::write(root.join("victim"), b"precious").unwrap();
+        symlink(root.join("victim"), stage.join("space-check")).unwrap();
+    };
+    let (dir, stage) =
+        apply_pre_swap_refusal_with(crate::apply_script(), REPORTING_IMAGE, "mv", link);
+    assert_eq!(fs::read(dir.path().join("victim")).unwrap(), b"precious");
+    assert!(stage.join("space-check").is_symlink());
+    let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
+    assert_eq!(launched, "write-failed|unset\n");
+}
+
+#[test]
+fn the_disk_probe_does_not_wait_for_an_existing_fifo() {
+    let fifo: Mutate = |_root, stage| {
+        let path = stage.join("space-check");
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        // Frees a helper that does open it, so a failure is not a hung test.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            let reader = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path);
+            std::thread::sleep(Duration::from_secs(2));
+            drop(reader);
+        });
+    };
+    let started = Instant::now();
+    let (dir, stage) =
+        apply_pre_swap_refusal_with(crate::apply_script(), REPORTING_IMAGE, "mv", fifo);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "the helper waited on the FIFO"
+    );
+    assert_eq!(probe_files(&stage), ["space-check"]);
+    let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
+    assert_eq!(launched, "write-failed|unset\n");
+}
+
+/// The managed handoff passes the refusal on; a restoration replaces it.
+#[test]
+fn the_managed_handoff_forwards_only_a_refusal() {
+    let sent = |stage, refused| {
+        handoff_command(Path::new("/x/Okilum.AppImage"), &[], stage, refused)
+            .get_envs()
+            .find(|(name, _)| *name == UPDATE_REFUSED_ENV)
+            .and_then(|(_, value)| value.map(|value| value.to_owned()))
+    };
+    let refused = Some(Refusal::DiskFull);
+    assert_eq!(sent(None, refused), Some("disk-full".into()));
+    assert_eq!(sent(None, None), None);
+    assert_eq!(sent(Some(Path::new("/stage")), refused), None);
 }
 
 /// An exit no refusal names still reaches the app, as an unexpected problem.
@@ -149,10 +216,10 @@ fn a_refusal_is_reported_each_time_and_never_after_a_later_update() {
             .env(UPDATE_REFUSED_ENV, "disk-full")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
+            out.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "{stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
         return;

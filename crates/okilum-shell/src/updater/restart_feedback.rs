@@ -23,6 +23,8 @@ struct Message {
     /// A refusal or failure offers one action; progress offers none.
     actionable: bool,
     ready: bool,
+    /// Said once, in one window, instead of in every open window.
+    one_window: bool,
 }
 
 /// Remembers which ready package was announced, so the same package is not
@@ -90,6 +92,7 @@ fn post(outcome: &str, reason: String, actionable: bool) {
         text: reason,
         actionable,
         ready: false,
+        one_window: false,
     });
 }
 
@@ -112,6 +115,7 @@ pub(super) fn latest_ready() {
         text: "Update ready".into(),
         actionable: true,
         ready: true,
+        one_window: false,
     });
 }
 
@@ -123,6 +127,18 @@ pub(super) fn offer(reason: impl Into<String>) {
 pub(super) fn refused(reason: impl Into<String>) {
     ACTIVE.store(false, Ordering::Release);
     post("refused", reason.into(), true);
+}
+
+/// A refusal reported by the update helper at launch (#4235).
+#[cfg(target_os = "linux")]
+pub(super) fn refused_at_launch(reason: &str) {
+    record("refused", reason);
+    *MESSAGE.lock().unwrap() = Some(Message {
+        text: reason.into(),
+        actionable: true,
+        ready: false,
+        one_window: true,
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -261,15 +277,20 @@ pub(super) fn present(cx: &mut App) {
         return;
     };
     // Includes Settings/About and windows that lost focus after the click.
-    for handle in cx.windows() {
+    let one_window = message.one_window;
+    let active = cx.active_window().filter(|_| one_window);
+    for handle in active.into_iter().chain(cx.windows()) {
         let message = message.clone();
-        let _ = handle.update(cx, |_, window, cx| {
+        let shown = handle.update(cx, |_, window, cx| {
             if message.ready {
                 show_ready(window, cx, super::restart_now);
             } else {
                 show_message(window, cx, message);
             }
         });
+        if one_window && shown.is_ok() {
+            break;
+        }
     }
 }
 
@@ -392,6 +413,40 @@ mod tests {
                 "dismissed for this start"
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_launch_refusal_is_shown_in_one_of_several_windows(cx: &mut gpui::TestAppContext) {
+        let _guard = TEST_LOCK.lock().unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::test_init(cx);
+        });
+        for _ in 0..3 {
+            cx.add_window(|window, cx| {
+                let host = cx.new(|_| NoticeHost);
+                Root::new(host, window, cx)
+            });
+        }
+        let notices = |cx: &mut gpui::TestAppContext| -> usize {
+            cx.run_until_parked();
+            cx.windows()
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .update(cx, |_, window, cx| window.notifications(cx).len())
+                        .unwrap()
+                })
+                .sum()
+        };
+        refused_at_launch("The update was not installed.");
+        cx.update(present);
+        assert_eq!(notices(cx), 1);
+        // Control: an ordinary outcome still reaches every window.
+        refused("Restart failed.");
+        cx.update(present);
+        assert_eq!(notices(cx), 3);
     }
 
     #[gpui::test]

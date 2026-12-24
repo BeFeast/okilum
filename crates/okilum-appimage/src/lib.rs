@@ -1432,13 +1432,20 @@ refuse_before_swap() {
     restart_failed 'The installed Okilum file changed or could not be verified, so it was not started.'
     exit 1
 }
-# Asked only after a failed write. The shell reports just "I/O error"; dd names
-# a full disk or an exhausted quota (#4235).
+# Asked only after a failed write. The shell reports just "I/O error"; these
+# tools name a full disk or an exhausted quota (#4235). mktemp creates a new file
+# exclusively, so nothing already in the stage is opened, followed or removed.
+# (noclobber would not do: the shell still opens an existing FIFO and hangs.)
 no_space_left() {
-    _ns_error=$(LC_ALL=C dd if=/dev/zero of="$stage/space-check" bs=4096 count=1 conv=fsync 2>&1) || :
-    rm -f -- "$stage/space-check"
+    test ! -L "$stage" && test -d "$stage" || return 1
+    if _ns_file=$(LC_ALL=C mktemp "$stage/space-check.XXXXXX" 2>&1); then
+        _ns_error=$(LC_ALL=C dd if=/dev/zero of="$_ns_file" bs=4096 count=1 conv=fsync 2>&1) && _ns_error=
+        rm -f -- "$_ns_file"
+    else
+        _ns_error=$_ns_file
+    fi
     case $_ns_error in
-        *'No space left on device'*|*'quota exceeded'*) return 0 ;;
+        *': No space left on device'*|*': Disk quota exceeded'*) return 0 ;;
     esac
     return 1
 }

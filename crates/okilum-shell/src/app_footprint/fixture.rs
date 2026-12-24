@@ -13,7 +13,7 @@ pub const MACOS_CLEANUP: &str = super::MACOS_CLEANUP;
 
 #[cfg(target_os = "linux")]
 pub fn enter_managed_appimage() {
-    super::enter_managed_appimage();
+    super::enter_managed_appimage(None);
 }
 
 #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 //! Durable AppImage apply state, external launcher recovery, and interrupted-update rollback (#3309).
+use crate::launch_notice::{Refusal, UPDATE_REFUSED_ENV};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsString,
@@ -1668,8 +1669,25 @@ fn exec_image(
     target: &Path,
     args: &[OsString],
     rolled_back_stage: Option<&Path>,
+    refused: Option<Refusal>,
 ) -> std::io::Error {
-    image_command(target, args, rolled_back_stage).exec()
+    handoff_command(target, args, rolled_back_stage, refused).exec()
+}
+
+/// [`image_command`] plus the refusal this process took out of its own
+/// environment (#4235). A restoration is the stronger fact and replaces it.
+fn handoff_command(
+    target: &Path,
+    args: &[OsString],
+    rolled_back_stage: Option<&Path>,
+    refused: Option<Refusal>,
+) -> Command {
+    let mut command = image_command(target, args, rolled_back_stage);
+    match refused.filter(|_| rolled_back_stage.is_none()) {
+        Some(refusal) => command.env(UPDATE_REFUSED_ENV, refusal.code()),
+        None => command.env_remove(UPDATE_REFUSED_ENV),
+    };
+    command
 }
 
 /// The command [`exec_image`] replaces this process with. An unpacked runtime
@@ -1789,7 +1807,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
     let args = filtered_args_for_relaunch();
     match restore_previous_update(&target) {
         Ok(RecoveryOutcome::RestoredPrevious { stage }) => {
-            let err = exec_image(&target, &args, Some(&stage));
+            let err = exec_image(&target, &args, Some(&stage), None);
             let _ = writeln!(
                 std::io::stderr(),
                 "Restored {}, but could not launch it: {err}",
@@ -1798,7 +1816,7 @@ pub fn cli_restore_previous_update() -> Option<i32> {
             Some(1)
         }
         Ok(RecoveryOutcome::Unverified) => {
-            let error = exec_image(&target, &args, None);
+            let error = exec_image(&target, &args, None, None);
             eprintln!("Cannot launch installed AppImage: {error}");
             Some(1)
         }
@@ -1832,7 +1850,14 @@ pub fn cli_restore_previous_update() -> Option<i32> {
 
 /// Managed AppImage startup entry point: recover interrupted updates, install or
 /// hand off to the per-user AppImage, and handle `EACCES` cleanly (#3308, #3309).
-pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
+/// `refused` is the notice this process took from its environment; a re-executed
+/// image gets it again (#4235).
+pub fn enter_managed(
+    home: &Path,
+    source: &Path,
+    build: u64,
+    refused: Option<Refusal>,
+) -> EnterManaged {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let installed = crate::installation::paths(home).ok().map(|(path, _)| path);
     let source_owned = source
@@ -1890,7 +1915,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
                 if running_target {
                     return EnterManaged::Continue(None);
                 }
-                let error = exec_image(target, &args, None);
+                let error = exec_image(target, &args, None, refused);
                 return EnterManaged::Continue(Some(format!(
                     "Cannot execute installed AppImage {}: {error}; continuing the current image",
                     target.display()
@@ -1920,7 +1945,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
         }
         // Launch directly so the failed process cannot stamp its build on the
         // restored image before the previous version has started.
-        let error = exec_image(source, &args, Some(&stage));
+        let error = exec_image(source, &args, Some(&stage), refused);
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             return EnterManaged::Continue(Some(format!(
                 "Cannot execute restored AppImage {}: {error}; continuing the current image",
@@ -1967,7 +1992,7 @@ pub fn enter_managed(home: &Path, source: &Path, build: u64) -> EnterManaged {
     } else if refresh_caches {
         crate::desktop::refresh_caches_async(home);
     }
-    let error = exec_image(&target, &args, rolled_back_stage.as_deref());
+    let error = exec_image(&target, &args, rolled_back_stage.as_deref(), refused);
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return EnterManaged::Continue(Some(format!(
             "Cannot execute installed AppImage {}: {error}; continuing the current image",
@@ -3388,7 +3413,7 @@ exit 23
         // Prevent this fixture from installing or executing the system binary.
         fs::write(&home, "").unwrap();
         assert!(matches!(
-            enter_managed(&home, &source, 1),
+            enter_managed(&home, &source, 1, None),
             EnterManaged::Continue(_)
         ));
     }
@@ -3443,7 +3468,7 @@ exit 23
                 } else {
                     assert!(
                         matches!(
-                            enter_managed(home.path(), &target, 2),
+                            enter_managed(home.path(), &target, 2, None),
                             EnterManaged::Continue(_)
                         ),
                         "{case}"
@@ -3462,7 +3487,7 @@ exit 23
             "recovery::tests::fresh_download_hands_off_to_installed_image_when_recovery_is_unverifiable";
         if let Some(home) = std::env::var_os("OKILUM_TEST_RECOVERY_HOME") {
             let home = Path::new(&home);
-            let outcome = enter_managed(home, &home.join("Download.AppImage"), 3);
+            let outcome = enter_managed(home, &home.join("Download.AppImage"), 3, None);
             panic!(
                 "expected the installed AppImage to be executed, got continue={}",
                 matches!(outcome, EnterManaged::Continue(_))
@@ -4177,7 +4202,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             let home = PathBuf::from(std::env::var_os("HOME").unwrap());
             let (target, _) = crate::installation::paths(&home).unwrap();
             let started = Instant::now();
-            let outcome = enter_managed(&home, &target, 2);
+            let outcome = enter_managed(&home, &target, 2, None);
             let elapsed = started.elapsed();
             assert!(
                 matches!(outcome, EnterManaged::Continue(None)),
@@ -4485,7 +4510,7 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         let receipt = home.path().join("unpacked-env.txt");
         unpacked_env_probe(&image, 7547, &receipt);
         for _ in 0..2 {
-            let outcome = enter_managed(home.path(), &image, 7547);
+            let outcome = enter_managed(home.path(), &image, 7547, None);
             assert!(
                 matches!(outcome, EnterManaged::Continue(None)),
                 "unexpected outcome"

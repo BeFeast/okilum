@@ -97,13 +97,18 @@ fn start_refused(refusal: okilum_appimage::Refusal) {
     super::hold_automatic_checks();
     super::restart_feedback::record("refused_before_swap", refusal.code());
     status::set(CheckStatus::Note(refusal.message().into()));
-    super::restart_feedback::refused(refusal.message());
+    super::restart_feedback::refused_at_launch(refusal.message());
 }
 
-/// Take the helper's one-launch notice out of the environment, before anything
-/// that outlives startup can inherit it.
-pub(crate) fn take_launch_notice() {
-    *LAUNCH_NOTICE.lock().unwrap() = okilum_appimage::take_launch_notice();
+/// Take the helper's one-launch notice out of the environment; only as the first
+/// statement of `run`. Returns the refusal the managed handoff passes on.
+pub(crate) fn take_launch_notice() -> Option<okilum_appimage::Refusal> {
+    let notice = okilum_appimage::take_launch_notice();
+    *LAUNCH_NOTICE.lock().unwrap() = notice;
+    match notice {
+        Some(LaunchNotice::Refused(refusal)) => Some(refusal),
+        _ => None,
+    }
 }
 
 pub(super) fn start() {
@@ -506,6 +511,26 @@ mod restart_tests {
             .is_some_and(|msg| msg.contains("restored")));
         super::super::restart_feedback::clear_pending();
         status::set(CheckStatus::Idle);
+    }
+
+    /// The environment may change only while the process has a single thread.
+    #[test]
+    fn the_launch_notice_leaves_the_environment_before_anything_else_runs() {
+        fn first_statement<'a>(source: &'a str, entry: &str) -> &'a str {
+            let (_, body) = source.split_once(entry).unwrap();
+            body.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with("#["))
+                .unwrap()
+        }
+        let main = include_str!("../main.rs");
+        assert_eq!(first_statement(main, "fn main() {"), "okilum_shell::run();");
+        let run = include_str!("../lib.rs");
+        assert_eq!(
+            first_statement(run, "pub fn run() {"),
+            "let refused_update = updater::appimage::take_launch_notice();"
+        );
+        assert_eq!(run.matches("take_launch_notice").count(), 1);
     }
 
     #[test]

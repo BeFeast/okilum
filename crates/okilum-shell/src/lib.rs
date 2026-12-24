@@ -952,6 +952,10 @@ fn set_startup_menus(cx: &mut App) {
 /// Entry point of the shipped `okilum` binary (`src/main.rs`).
 #[doc(hidden)]
 pub fn run() {
+    // First of all: it changes the environment, which is only sound before any
+    // thread exists, and every child process must start without it (#4235).
+    #[cfg(target_os = "linux")]
+    let refused_update = updater::appimage::take_launch_notice();
     // The GPU pipeline warm-up helper (#3563): compile, report, exit.
     #[cfg(target_os = "linux")]
     if let Some(code) = gpu_warmup::child_entry() {
@@ -1157,10 +1161,8 @@ pub fn run() {
     // initialization. The runtime then supplies the canonical APPIMAGE path.
     #[cfg(target_os = "linux")]
     if !linux_sprint::enabled() && opts.brain_endpoint.is_none() && !opts.managed_workspace {
-        app_footprint::enter_managed_appimage();
+        app_footprint::enter_managed_appimage(refused_update);
     }
-    #[cfg(target_os = "linux")]
-    updater::appimage::take_launch_notice();
 
     let instance_phase = diagnostics.phase("instance_connect");
     let (instance_lock, instance_requests) = if opts.brain_endpoint.is_none()
