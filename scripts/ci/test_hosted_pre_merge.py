@@ -35,7 +35,9 @@ if os.environ['PHASES'] != 'MISSING':
 PY
 exit "$PHASE_EXIT"
 ''')
-        self.env = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+        # This suite itself runs inside a part, whose name must not leak in.
+        self.env = dict(OKILUM_PRE_MERGE_PART="all",
+                        GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
                         OKILUM_SOURCE_COMMIT="a" * 40, RUNNER_TEMP=str(self.root),
                         GITHUB_ENV=str(self.root / "environment"),
                         GITHUB_OUTPUT=str(self.root / "outputs"))
