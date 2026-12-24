@@ -28,7 +28,10 @@ certified before, whatever the result. It never retries: after a red or unclear
 run, and for a beta published later, a person decides.
 `python3 scripts/releases/stable_candidates.py` (read-only, no token) lists each
 platform's newer betas down to the first certified one, with the result of each
-source's latest certification run.
+source's latest certification run. The list looks back through at most ten betas
+per platform; an older certified one is not shown. The night dispatch skips a
+source it does not find in main's first-parent history (at most 2,000 commits,
+60 seconds).
 
 Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
 GitHub mirror with `source` set to the candidate SHA, collect the

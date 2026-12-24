@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import yaml
 
+import dispatch_inputs
 import release_notes
 import stable_candidates as candidates
 
@@ -146,6 +147,19 @@ class Certification(unittest.TestCase):
             with self.subTest(runs=api.runs), self.assertRaises((ValueError, KeyError, TypeError)):
                 self.main(api, '--certify')
             self.assertEqual(api.posts, [])
+
+    def test_inputs_other_than_the_declared_ones_dispatch_nothing(self):
+        # The parser agrees with YAML on the workflow file itself.
+        inputs = yaml.load((ROOT / '.forgejo/workflows/fast.yml').read_text(),
+                           Loader=yaml.BaseLoader)['on']['workflow_dispatch']['inputs']
+        self.assertEqual(dispatch_inputs.declared('fast.yml'), {name: True for name in inputs})
+        for recorded in ({'certificationSource': A}, {'certification_source': A, 'other': ''}):
+            api = Api([run(5, A, 'failure', event_payload=json.dumps({'inputs': recorded}))])
+            with self.subTest(recorded=recorded), self.assertRaises(ValueError):
+                self.main(api, '--certify')
+            self.assertEqual(api.posts, [])
+        # Forgejo records an ordinary manual run, its empty source left out, as {}.
+        self.assertEqual(self.main(Api([run(5, A, event_payload='{"inputs": {}}')]), '--certify')[0], [A])
 
     def test_history_is_read_to_its_oldest_page(self):
         others = [run(number, f'{number:040x}') for number in range(2, 140)]

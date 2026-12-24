@@ -19,6 +19,7 @@ import json
 import sys
 import time
 
+import dispatch_inputs
 import hourly_beta
 import release_notes
 
@@ -75,8 +76,8 @@ def certifications(api):
             raise ValueError(f'Run {number} is not a fast.yml dispatch')
         payload = run['event_payload']
         inputs = (json.loads(payload) if isinstance(payload, str) else payload)['inputs']
-        if not isinstance(inputs, dict):
-            raise ValueError(f'Run {number} does not show its inputs')
+        if not isinstance(inputs, dict) or not dispatch_inputs.as_declared(WORKFLOW, inputs):
+            raise ValueError(f'Run {number} does not show the inputs {WORKFLOW} declares')
         source = inputs.get('certification_source')
         if source:
             latest[source] = run
