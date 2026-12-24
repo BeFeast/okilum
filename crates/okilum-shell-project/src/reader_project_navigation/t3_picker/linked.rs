@@ -449,6 +449,11 @@ impl Directory {
 }
 
 impl Machine {
+    /// Its read stopped with the connection.
+    pub(super) fn stop_loading(&mut self) {
+        self.loading_projects.clear();
+    }
+
     /// Names the failure and keeps the rows known before it, like a failed
     /// read of the primary T3. Whether anything changed.
     fn fail(&mut self, error: &str) -> bool {

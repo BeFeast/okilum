@@ -621,7 +621,7 @@ fn manager_fallback_info(directory: &Directory, entry: Option<&T3Entry>) -> Mana
             || error.contains("revoked")
             || error.contains("HTTP 401")
             || error.contains("HTTP 403");
-        let (title, action) = if error == "Choose a T3 connection in Settings" {
+        let (title, action) = if error == NO_CONNECTION {
             (
                 "T3 connection not configured",
                 "Open T3 Settings and select a connection.",

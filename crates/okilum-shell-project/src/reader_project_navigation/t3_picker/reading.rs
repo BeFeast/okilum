@@ -34,7 +34,9 @@ impl Directory {
 
     pub(super) fn primary_threads_complete(&self) -> Option<bool> {
         if self.threads_failed {
-            return Some(self.origin.is_none());
+            // Settings that could not be read may still name a T3.
+            let unreadable = |error: &str| error != NO_CONNECTION;
+            return Some(self.origin.is_none() && !self.error.as_deref().is_some_and(unreadable));
         }
         if self.threads_read || self.worker.is_none() {
             return Some(true);
