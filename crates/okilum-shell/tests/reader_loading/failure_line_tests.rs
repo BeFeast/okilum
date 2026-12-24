@@ -1,4 +1,5 @@
 //! #4244: the status line of a vault that could not be prepared.
+use ::core::prelude::v1::test;
 use anyhow::Context as _;
 use gpui::*;
 use okilum_shell::reader_loading_fixture::*;
