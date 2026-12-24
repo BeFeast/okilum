@@ -188,7 +188,6 @@ impl Reader {
                 #[cfg(any(target_os = "macos", test))]
                 cloud_download: None,
                 generation: 0,
-                retrying: false,
                 cancellation: Default::default(),
                 phase: "Ready".into(),
                 active: false,

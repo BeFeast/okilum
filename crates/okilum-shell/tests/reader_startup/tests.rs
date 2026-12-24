@@ -1624,11 +1624,20 @@ fn issue4240_a_request_after_a_failed_load_takes_no_entry(cx: &mut TestAppContex
 /// #4278: the list cannot be read and the first load of a saved window fails or
 /// is cancelled. Retry repeats that opening, so its success takes the entry,
 /// whether the list is recovered before or after it.
-fn issue4278_retry(cancelled: bool, recovered_first: bool, cx: &mut TestAppContext) {
+///
+/// `outside` is asked for in that vault while the Retry is held back. The window
+/// moves on to it, so the saved window stays, unless it is the same note.
+fn issue4278_retry(
+    cancelled: bool,
+    recovered_first: bool,
+    outside: Option<&str>,
+    cx: &mut TestAppContext,
+) {
     use okilum_shell::reader_open_fixture as open;
     let fixture = tempfile::tempdir().unwrap();
     let base = fixture.path().canonicalize().unwrap();
     let (state, [one, two, _]) = issue4240_session(&base);
+    std::fs::write(one.join("other.md"), "# Other\n").unwrap();
     let (list, kept) = (state.join("open-windows.json"), state.join("kept.json"));
     let away = base.join("away");
     std::fs::rename(&list, &kept).unwrap();
@@ -1674,8 +1683,17 @@ fn issue4278_retry(cancelled: bool, recovered_first: bool, cx: &mut TestAppConte
     if recovered_first {
         recover(cx);
     }
-    release.try_send(()).unwrap();
     cx.update(|cx| harness::retry_loading(&one, cx));
+    issue4240_settle(cx);
+    assert!(!ready(cx), "control: the Retry is held back");
+    if let Some(note) = outside {
+        cx.update(|cx| {
+            open::open_vault_note_reusing_window(one.clone(), Some(note.into()), cx);
+        });
+        issue4240_settle(cx);
+        assert_eq!(cx.windows().len(), 2, "control: the same window is reused");
+    }
+    release.try_send(()).unwrap();
     issue4240_settle(cx);
     assert!(ready(cx), "control: Retry shows the note");
     if !recovered_first {
@@ -1689,24 +1707,51 @@ fn issue4278_retry(cancelled: bool, recovered_first: bool, cx: &mut TestAppConte
     });
     issue4240_settle(cx);
     issue4240_start(&state, cx);
-    let mut shown = issue4240_shown(cx);
-    shown.sort();
-    assert_eq!(shown, [one.clone(), two], "the next start: one window each");
+    let shown = |cx: &mut TestAppContext| {
+        let readers = cx.update(|cx| harness::reader_snapshots(cx));
+        let of_one = readers.into_iter().filter(|r| r.vault_root == one);
+        let mut notes: Vec<_> = of_one.map(|r| r.current_rel).collect();
+        notes.sort();
+        notes
+    };
+    let mut expected = vec!["note.md"];
+    expected.extend(outside.filter(|note| *note != "note.md"));
+    assert_eq!(shown(cx), expected, "the next start");
 }
 
 #[gpui::test]
 fn issue4278_retry_takes_its_entry_from_a_recovered_list(cx: &mut TestAppContext) {
-    issue4278_retry(false, true, cx);
+    issue4278_retry(false, true, None, cx);
 }
 
 #[gpui::test]
 fn issue4278_retry_takes_its_entry_when_the_list_is_recovered_later(cx: &mut TestAppContext) {
-    issue4278_retry(false, false, cx);
+    issue4278_retry(false, false, None, cx);
 }
 
 #[gpui::test]
 fn issue4278_retry_after_cancel_takes_its_entry(cx: &mut TestAppContext) {
-    issue4278_retry(true, true, cx);
+    issue4278_retry(true, true, None, cx);
+}
+
+/// Another note asked for from outside while the Retry prepares: both windows
+/// are there at the next start.
+#[gpui::test]
+fn issue4278_a_request_during_retry_keeps_the_entry_of_a_recovered_list(cx: &mut TestAppContext) {
+    issue4278_retry(false, true, Some("other.md"), cx);
+}
+
+#[gpui::test]
+fn issue4278_a_request_during_retry_keeps_the_entry_of_a_list_recovered_later(
+    cx: &mut TestAppContext,
+) {
+    issue4278_retry(false, false, Some("other.md"), cx);
+}
+
+/// Control: the same note asked for again is still that opening.
+#[gpui::test]
+fn issue4278_the_same_note_asked_for_during_retry_takes_its_entry(cx: &mut TestAppContext) {
+    issue4278_retry(false, true, Some("note.md"), cx);
 }
 
 /// A second window of an open vault fails to show the saved `file`. The same

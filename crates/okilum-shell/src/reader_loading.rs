@@ -44,8 +44,6 @@ pub(crate) struct Loading {
     #[cfg(any(target_os = "macos", test))]
     pub cloud_download: Option<reader_icloud::Batch>,
     pub generation: u64,
-    /// Retry repeats this load; it is not a new navigation (#4278).
-    pub retrying: bool,
     pub cancellation: Cancellation,
     pub phase: String,
     pub active: bool,
@@ -2181,6 +2179,11 @@ impl Reader {
             .and_then(|load| load.opts.landing.clone())
             .filter(|_| !preserve_document);
         if let Some(note) = self.pane.queued_open_note.take() {
+            // The Retry stands for the note it repeats, not for another one that
+            // was asked for meanwhile and replaces it once prepared (#4278).
+            if note != opening && self.loading.as_ref().is_some_and(|load| load.opts.retry) {
+                self.window_opened(None, cx);
+            }
             let edit = self.queued_edit_note.take().as_deref() == Some(note.as_str());
             match self.pane.queued_landing.take() {
                 Some(position) => self.open_link(&note, position, window, cx),
@@ -3068,7 +3071,7 @@ impl Reader {
             // Failed, cancelled or superseded: a later load is not how the
             // window opened, unless it is a Retry of the same one. A published
             // one has already been counted.
-            if !load.retrying {
+            if !opts.retry {
                 self.window_opened(None, cx);
             }
         }
@@ -3109,7 +3112,6 @@ impl Reader {
             #[cfg(any(target_os = "macos", test))]
             cloud_download,
             generation,
-            retrying: false,
             cancellation: cancel.clone(),
             phase: "Opening document".into(),
             active: true,
@@ -3803,14 +3805,12 @@ impl Reader {
             .detach();
             return;
         }
-        let opts = load.opts.clone();
+        let mut opts = load.opts.clone();
         if load.published {
             self.refresh_inventory(okilum_core::Changes::default(), window, cx);
         } else {
-            load.retrying = true;
+            opts.retry = true;
             self.start_loading(opts, window, cx);
-            // A refused start leaves the old load behind.
-            self.loading.as_mut().unwrap().retrying = false;
         }
     }
 
