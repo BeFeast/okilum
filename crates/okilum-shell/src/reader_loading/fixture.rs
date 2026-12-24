@@ -134,13 +134,7 @@ pub fn open_completed_generation(destination: &Path) -> Option<Searcher> {
     super::open_completed_generation(destination)
 }
 
-pub fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
-    super::warm_publish_needs_progress(warm, has_cached_search)
-}
-
-pub fn warm_phase_needs_progress(phase: &str) -> bool {
-    super::warm_phase_needs_progress(phase)
-}
+pub use super::loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 
 /// The quick viewer's shallow listing of `folder` (`quick_folder`).
 pub fn quick_folder(

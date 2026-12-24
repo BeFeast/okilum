@@ -104,6 +104,12 @@ impl LoadFailure {
         }
     }
 
+    pub fn reattaching(root: &Path, error: anyhow::Error) -> Self {
+        let root_shown = okilum_core::vault::display_path(root);
+        let error = error.context(format!("Re-attach vault {root_shown}"));
+        Self::new(Action::ReattachVault(root), &error)
+    }
+
     /// The vault is on a network drive and its last content stays on screen.
     pub fn of_loaded_network_vault(mut self) -> Self {
         match self.cause {

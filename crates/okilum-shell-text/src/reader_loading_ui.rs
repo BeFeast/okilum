@@ -11,6 +11,31 @@ const NETWORK_POLL_TOOLTIP: &str =
      from other devices every 10 seconds to 5 minutes, depending on the drive's speed. \
      Rescan checks now.";
 
+/// Whether a warm publication should immediately schedule the delayed toolbar
+/// progress indicator (#3689). When a cached search index is already open,
+/// silent background verification stays invisible unless real search/graph
+/// update work begins.
+pub fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
+    warm && !has_cached_search
+}
+
+/// Background phases that represent real graph or search rebuild work rather
+/// than silent unchanged-vault verification (#3689).
+pub fn warm_phase_needs_progress(phase: &str) -> bool {
+    phase == "Checking search data"
+        || phase == "Preparing search"
+        || phase == "Preparing search in memory"
+        || phase == "Updating changed notes"
+        || phase.starts_with("Preparing backlinks")
+        || phase.starts_with("Preparing aliases")
+        // Changed or full note reads are real rebuild work; the silent
+        // unchanged-vault phases ("Checking notes", "Checking changed folders")
+        // stay hidden.
+        || phase.starts_with("Reading changed notes")
+        || phase.starts_with("Reading notes")
+        || phase.starts_with("Indexing ·")
+}
+
 pub type Click = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// The loading phase line, present only while it should be visible.

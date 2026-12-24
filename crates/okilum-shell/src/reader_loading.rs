@@ -10,6 +10,7 @@ const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
 /// How long a history write waits out another window's write before the
 /// failure is shown (#1325); writes take milliseconds.
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+use loading_ui::{warm_phase_needs_progress, warm_publish_needs_progress};
 use okilum_shell_kit::load_failure::{Action, LoadFailure, LOCATION_UNAVAILABLE};
 use okilum_shell_text::reader_loading_ui as loading_ui;
 
@@ -93,31 +94,6 @@ const FIRST_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_milli
 /// The same for a document prepared before its window: only the parse and the
 /// publication remain (#4107).
 const PRELOADED_DOCUMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
-
-/// Whether a warm publication should immediately schedule the delayed toolbar
-/// progress indicator (#3689). When a cached search index is already open,
-/// silent background verification stays invisible unless real search/graph
-/// update work begins.
-fn warm_publish_needs_progress(warm: bool, has_cached_search: bool) -> bool {
-    warm && !has_cached_search
-}
-
-/// Background phases that represent real graph or search rebuild work rather
-/// than silent unchanged-vault verification (#3689).
-fn warm_phase_needs_progress(phase: &str) -> bool {
-    phase == "Checking search data"
-        || phase == "Preparing search"
-        || phase == "Preparing search in memory"
-        || phase == "Updating changed notes"
-        || phase.starts_with("Preparing backlinks")
-        || phase.starts_with("Preparing aliases")
-        // Changed or full note reads are real rebuild work; the silent
-        // unchanged-vault phases ("Checking notes", "Checking changed folders")
-        // stay hidden.
-        || phase.starts_with("Reading changed notes")
-        || phase.starts_with("Reading notes")
-        || phase.starts_with("Indexing ·")
-}
 
 // A few events per load go through one channel; none is stored in bulk.
 #[allow(clippy::large_enum_variant)]
@@ -3784,13 +3760,8 @@ impl Reader {
             let generation = load.generation;
             let rebind = cx.background_executor().spawn(async move {
                 let result = okilum_write_authority::Authority::rebind_replaced_root(&root);
-                let result = result.map(drop).map_err(|error| {
-                    let error = error.context(format!(
-                        "Re-attach vault {}",
-                        okilum_core::vault::display_path(&root)
-                    ));
-                    LoadFailure::new(Action::ReattachVault(&root), &error)
-                });
+                let result = result.map(drop);
+                let result = result.map_err(|error| LoadFailure::reattaching(&root, error));
                 (root, result)
             });
             cx.spawn_in(window, async move |this, cx| {
