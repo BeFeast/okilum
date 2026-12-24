@@ -142,6 +142,42 @@ impl DocumentQueue {
         Ok(anchor)
     }
 
+    /// One selection of `path`, waiting for its instruction, with the `source`
+    /// it was made in. It follows edits like any queue until `adopt`ed.
+    pub fn pending(
+        path: &str,
+        source: &str,
+        byte_range: Range<usize>,
+        quote: String,
+    ) -> Result<Self, QueueAddError> {
+        let mut pending = Self::default();
+        pending.push_anchor(path, byte_range, quote, String::new())?;
+        pending.snapshot_text(path, source);
+        Ok(pending)
+    }
+
+    /// Queues the selection in `pending` together with the source it is placed
+    /// in, so the note need not be on screen. Anchors already queued in that
+    /// note move to the same source first: one note has one baseline.
+    pub fn adopt(&mut self, pending: &Self, instruction: &str) -> Result<(), QueueAddError> {
+        let item = pending.items.first().ok_or(QueueAddError::EmptySelection)?;
+        if self.items.len() >= MAX_ITEMS {
+            return Err(QueueAddError::CapReached);
+        }
+        let source = pending.texts.get(&item.path);
+        if let Some(source) = source {
+            self.note_text_changed(&item.path, source);
+        }
+        self.items.push(AgentEditAnchor {
+            instruction: instruction.to_owned(),
+            ..item.clone()
+        });
+        if let Some(source) = source {
+            self.snapshot_text(&item.path, source);
+        }
+        Ok(())
+    }
+
     /// Remembers `text` as the source of the note `path`, if it is queued.
     pub fn snapshot_text(&mut self, path: &str, text: &str) {
         if self.has_anchor_in(path) {
@@ -599,6 +635,49 @@ mod tests {
         assert!(queue.note_text_changed("a.md", "one, two"));
         assert_eq!(queue.items[0].byte_range, [5, 8]);
         assert!(!queue.items[0].target_deleted);
+    }
+
+    #[test]
+    fn a_prompt_submitted_from_another_note_keeps_its_own_source() {
+        let a = "red X red";
+        // The prompt opens on the first "red" of a.md, the pane moves to b.md
+        // and the prompt is submitted there.
+        let mut pending = DocumentQueue::pending("a.md", a, 0..3, "red".into()).unwrap();
+        assert!(!pending.note_text_changed("b.md", "bee"));
+        let mut queue = DocumentQueue::default();
+        queue.adopt(&pending, "make it blue").unwrap();
+        assert_eq!(queue.items[0].instruction, "make it blue");
+        assert_eq!(queue.items[0].byte_range, [0, 3]);
+
+        // Back in a.md, the first edit removes the selected occurrence.
+        assert!(queue.note_text_changed("a.md", "blue red"));
+        assert!(queue.items[0].target_deleted);
+        let error = queue.checked_batch("a.md", Some(b"blue red")).unwrap_err();
+        assert!(error.contains("deleted"), "{error}");
+    }
+
+    #[test]
+    fn a_selection_edited_away_while_its_prompt_is_open_is_deleted() {
+        let mut pending = DocumentQueue::pending("a.md", "red X red", 0..3, "red".into()).unwrap();
+        assert!(pending.note_text_changed("a.md", "blue red"));
+        let mut queue = DocumentQueue::default();
+        queue.adopt(&pending, "make it blue").unwrap();
+        assert!(queue.items[0].target_deleted);
+        assert!(queue.checked_batch("a.md", Some(b"blue red")).is_err());
+    }
+
+    #[test]
+    fn adopting_a_selection_moves_the_queued_anchors_to_its_source() {
+        let mut queue = DocumentQueue::default();
+        let first = DocumentQueue::pending("a.md", "one two", 4..7, "two".into()).unwrap();
+        queue.adopt(&first, "first").unwrap();
+        let second = DocumentQueue::pending("a.md", "zero one two", 5..8, "one".into()).unwrap();
+        queue.adopt(&second, "second").unwrap();
+        assert_eq!(queue.items[0].byte_range, [9, 12]);
+        assert!(queue.note_text_changed("a.md", "one two"));
+        assert_eq!(queue.items[0].byte_range, [4, 7]);
+        assert_eq!(queue.items[1].byte_range, [0, 3]);
+        assert!(queue.items.iter().all(|item| !item.target_deleted));
     }
 
     #[test]

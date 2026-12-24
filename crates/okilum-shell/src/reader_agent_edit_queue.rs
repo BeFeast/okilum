@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use okilum_core::agent_edit_queue::{
     self, apply_mock_batch, load_mock_response, locate_quote_range, mock_response_path,
-    QueueAddError,
+    DocumentQueue, QueueAddError,
 };
 use okilum_core::agent_write::AgentWriteStore;
 
@@ -24,10 +24,8 @@ pub const QUEUE_AGENT_EDIT_KEY: &str = "secondary-shift-a";
 pub(super) struct Prompt {
     pub open: bool,
     input: Option<Entity<InputState>>,
-    pending_range: Option<std::ops::Range<usize>>,
-    pending_quote: String,
-    /// The note the selection was made in; the pane may move on meanwhile.
-    pending_path: String,
+    /// The selection with its note and source; the pane may move on meanwhile.
+    pending: DocumentQueue,
     error: Option<String>,
     _submit: Option<Subscription>,
 }
@@ -55,7 +53,8 @@ pub(super) fn watch_editor(
         if !matches!(event, InputEvent::Change) {
             return;
         }
-        if this.pane.agent_edit_queue.items.is_empty() {
+        let pending = &this.agent_queue_prompt.pending;
+        if this.pane.agent_edit_queue.items.is_empty() && pending.items.is_empty() {
             return;
         }
         let Some(editing) = this.pane.editing.as_ref() else {
@@ -66,6 +65,8 @@ pub(super) fn watch_editor(
         }
         let new_text = editing.input().read(cx).value().to_string();
         let path = this.selected_file().to_owned();
+        let pending = &mut this.agent_queue_prompt.pending;
+        pending.note_text_changed(&path, &new_text);
         if this
             .pane
             .agent_edit_queue
@@ -82,6 +83,13 @@ impl Reader {
             && !self.read_only
             && !self.pane.outside_link
             && !self.selected_file().is_empty()
+    }
+
+    fn queue_source(&self, cx: &App) -> String {
+        match self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
+            Some(editing) => editing.input().read(cx).value().to_string(),
+            None => self.pane.note_source.to_string(),
+        }
     }
 
     fn selection_for_queue(&self, cx: &App) -> Option<(std::ops::Range<usize>, String)> {
@@ -151,7 +159,11 @@ impl Reader {
             }
             return;
         }
-        let Some((range, quote)) = self.selection_for_queue(cx) else {
+        let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
+        let Some(pending) = self
+            .selection_for_queue(cx)
+            .and_then(|(range, quote)| DocumentQueue::pending(&path, &source, range, quote).ok())
+        else {
             reader_toast::transient("Select text to queue an agent edit", window, cx);
             return;
         };
@@ -174,9 +186,7 @@ impl Reader {
             self.agent_queue_prompt.input = Some(input);
             self.agent_queue_prompt._submit = Some(submit);
         }
-        self.agent_queue_prompt.pending_range = Some(range);
-        self.agent_queue_prompt.pending_quote = quote;
-        self.agent_queue_prompt.pending_path = self.selected_file().to_owned();
+        self.agent_queue_prompt.pending = pending;
         self.agent_queue_prompt.error = None;
         self.agent_queue_prompt.open = true;
         let input_focus = self.agent_queue_prompt.input.clone();
@@ -196,8 +206,7 @@ impl Reader {
     pub(super) fn cancel_queue_prompt(&mut self, cx: &mut Context<Self>) {
         if self.agent_queue_prompt.open {
             self.agent_queue_prompt.open = false;
-            self.agent_queue_prompt.pending_range = None;
-            self.agent_queue_prompt.pending_quote.clear();
+            self.agent_queue_prompt.pending.clear();
             self.agent_queue_prompt.error = None;
             cx.notify();
         }
@@ -216,29 +225,13 @@ impl Reader {
             cx.notify();
             return;
         }
-        let Some(range) = self.agent_queue_prompt.pending_range.clone() else {
-            self.cancel_queue_prompt(cx);
-            return;
-        };
-        let quote = self.agent_queue_prompt.pending_quote.clone();
-        let path = self.agent_queue_prompt.pending_path.clone();
-        match self
-            .pane
-            .agent_edit_queue
-            .push_anchor(&path, range, quote, instruction)
-        {
-            Ok(_) => {
+        // Only the pending note's own text moves the selection.
+        let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
+        let pending = &mut self.agent_queue_prompt.pending;
+        pending.note_text_changed(&path, &source);
+        match self.pane.agent_edit_queue.adopt(pending, &instruction) {
+            Ok(()) => {
                 self.pane.agent_edit_queue_open = true;
-                if self.selected_file() != path {
-                    // The text on screen is another note's.
-                } else if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown())
-                {
-                    let text = editing.input().read(cx).value().to_string();
-                    self.pane.agent_edit_queue.snapshot_text(&path, &text);
-                } else {
-                    let source = self.pane.note_source.clone();
-                    self.pane.agent_edit_queue.snapshot_text(&path, &source);
-                }
                 self.cancel_queue_prompt(cx);
                 reader_toast::transient("Queued for agent", window, cx);
             }
@@ -376,6 +369,7 @@ impl Reader {
         let p = brand::palette(cx);
         let input = self.agent_queue_prompt.input.clone()?;
         let error = self.agent_queue_prompt.error.clone();
+        let pending = &self.agent_queue_prompt.pending;
         Some(
             v_flex()
                 .flex_none()
@@ -397,7 +391,7 @@ impl Reader {
                     div()
                         .text_sm()
                         .text_color(p.text_muted)
-                        .child(self.agent_queue_prompt.pending_quote.clone()),
+                        .children(pending.items.first().map(|item| item.quote.clone())),
                 )
                 .child(h_flex().w_full().child(div().flex_1().child(input.clone())))
                 .when_some(error, |col, err| {
