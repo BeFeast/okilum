@@ -29,8 +29,12 @@ fn page(above: usize, parts: std::ops::Range<usize>) -> (String, PageMap) {
         let text = format!("Paragraph {part} of this topic, long enough to fill the page.");
         (authored(part), text)
     });
+    page_of(generated.chain(written))
+}
+
+fn page_of(blocks: impl Iterator<Item = (Origin, String)>) -> (String, PageMap) {
     let (mut markdown, mut origins) = (String::new(), Vec::new());
-    for (origin, text) in generated.chain(written) {
+    for (origin, text) in blocks {
         let start = markdown.len();
         markdown.push_str(&text);
         origins.push((start..markdown.len(), origin));
@@ -217,6 +221,127 @@ fn an_open_search_keeps_its_match(cx: &mut TestAppContext) {
     });
 }
 
+/// A search scrolls to its match, so a match that only the next page has would
+/// take the reader away from the place.
+#[gpui::test]
+fn a_match_only_on_the_next_page_does_not_move_the_reader(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let term = "generated text";
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    let shown = fixture.shown.text.clone();
+    shown.update(cx, |state, cx| {
+        state.set_search_query(term, cx);
+        assert_eq!(state.search_status(), (0, 0));
+    });
+    cx.run_until_parked();
+    fixture.scroll(40, cx);
+    assert_eq!(fixture.show(Some(term), cx), shown);
+    // Another case is another search: no match on either page.
+    let sensitive = Some((term.to_owned(), true));
+    fixture.cache.update_in(cx, |cache, window, cx| {
+        show_next(
+            cache,
+            &fixture.navigation,
+            &fixture.note,
+            sensitive,
+            window,
+            cx,
+        );
+        assert!(cache.next.is_none());
+        assert_ne!(cache.content.as_ref().unwrap().text, shown);
+    });
+
+    // Closing Find releases the page, at the place that was being read.
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    cx.run_until_parked();
+    fixture.scroll(40, cx);
+    assert_eq!(fixture.show(Some(term), cx), fixture.shown.text);
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (47, px(5.)));
+    text.read_with(cx, |state, _| assert_eq!(state.search_status(), (0, 0)));
+
+    // At the top there is no place to lose: the search finds the new match.
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    cx.run_until_parked();
+    let text = fixture.show(Some(term), cx);
+    assert_ne!(text, fixture.shown.text);
+    text.read_with(cx, |state, _| assert_eq!(state.search_status(), (0, 7)));
+}
+
+/// Find searches each table cell on its own, so text that only two cells make
+/// together is no match, although the rendered text has it.
+#[gpui::test]
+fn text_across_table_cells_does_not_hold_the_next_page(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let with_table = |above: usize| {
+        let table = "| One | Two |\n| --- | --- |\n| Alpha | Beta |".to_owned();
+        let generated = (0..above).map(|block| {
+            let origin = Origin::Generated {
+                section: Section::Changed,
+                part: Part::Block(block),
+            };
+            (origin, format!("Generated text {block} of this topic."))
+        });
+        let written = (0..PARTS).map(|part| {
+            let text = format!("Paragraph {part} of this topic, long enough to fill the page.");
+            (authored(part), text)
+        });
+        let table = std::iter::once((authored(PARTS), table));
+        page_of(generated.chain(table).chain(written))
+    };
+    let term = "Alpha Beta";
+    let fixture = Fixture::new(with_table(0), with_table(7), cx);
+    let shown = fixture.shown.text.clone();
+    cx.run_until_parked();
+    shown.update(cx, |state, cx| {
+        state.set_search_query("Beta", cx);
+        assert_eq!(state.search_status(), (0, 1), "control: a cell is searched");
+        state.set_search_query(term, cx);
+        assert_eq!(state.search_status(), (0, 0));
+        assert!(state.rendered_text().as_str().contains(term), "control");
+    });
+    fixture.scroll(40, cx);
+    let text = fixture.show(Some(term), cx);
+    assert_ne!(text, shown);
+    assert_eq!(top(&text, cx), (47, px(5.)));
+    text.read_with(cx, |state, _| assert_eq!(state.search_status(), (0, 0)));
+}
+
+#[gpui::test]
+fn a_page_that_waits_for_find_is_searched_once_and_asks_for_no_frame(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let fixture = Fixture::new(page(0, 0..PARTS), page(7, 0..PARTS), cx);
+    cx.run_until_parked();
+    fixture.scroll(40, cx);
+    let next = fixture.cache.read_with(cx, |cache, _| {
+        cache.next.as_ref().unwrap().content.text.clone()
+    });
+    let count = || std::rc::Rc::new(std::cell::Cell::new(0));
+    let (frames, searches) = (count(), count());
+    let _watched = cx.update(|_, cx| {
+        let (frames, searches) = (frames.clone(), searches.clone());
+        (
+            cx.observe(&fixture.cache, move |_, _| frames.set(frames.get() + 1)),
+            // A view tells its observers about each search it makes.
+            cx.observe(&next, move |_, _| searches.set(searches.get() + 1)),
+        )
+    });
+    // The first search for each term is made, the same one again is not.
+    for (term, made) in [("generated text", 1), ("text 3 of", 2)] {
+        for _ in 0..3 {
+            assert_eq!(fixture.show(Some(term), cx), fixture.shown.text);
+            cx.run_until_parked();
+            assert_eq!((frames.get(), searches.get()), (0, made), "{term}");
+        }
+    }
+    assert_eq!(fixture.show(None, cx), next);
+    next.read_with(cx, |state, _| assert_eq!(state.search_status(), (0, 0)));
+}
+
 /// Without a map, or with hits that do not add up, the match has no place on the
 /// next page. Whether the reader is at it does not depend on that.
 #[gpui::test]
@@ -335,6 +460,89 @@ fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestA
     text.read_with(cx, |state, _| {
         assert_eq!(state.search_status(), (10, PARTS + 7));
     });
+}
+
+#[gpui::test]
+fn the_first_page_waits_for_a_selection_in_the_note(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let fixture = first_page(cx);
+    let note = &fixture.note;
+    note.update(cx, |state, cx| {
+        assert!(state.scroll_to_prepared_position(at(40), cx));
+        state.select_all(cx);
+    });
+    assert_eq!(&fixture.show(None, cx), note);
+    note.read_with(cx, |state, _| assert!(!state.selected_text().is_empty()));
+    note.update(cx, |state, cx| state.clear_selection(cx));
+    let text = fixture.show(None, cx);
+    assert_ne!(&text, note);
+    assert_eq!(top(&text, cx), (47, px(5.)));
+}
+
+/// A page with a generated section above a note with two sections of one name.
+fn page_with_two_logs(cx: &mut App) -> (Content, Vec<HeadingEntry>) {
+    let note = "## Log\n\nOne.\n\n## Log\n\nTwo.\n\n## Plan\n\nThree.\n";
+    let above = "## Today\n\nGenerated.\n\n";
+    let blocks = |shift: usize| -> Vec<_> {
+        let mut at = 0;
+        let mut found = Vec::new();
+        for text in note.trim_end().split("\n\n") {
+            let source = at..at + text.len();
+            let range = source.start + shift..source.end + shift;
+            found.push((range, Origin::Authored { source }));
+            at += text.len() + 2;
+        }
+        found
+    };
+    let markdown = format!("{above}{note}");
+    let generated = |part| Origin::Generated {
+        section: Section::Today,
+        part,
+    };
+    let mut origins = vec![
+        (0..8, generated(Part::Heading)),
+        (10..20, generated(Part::Block(0))),
+    ];
+    origins.extend(blocks(above.len()));
+    let mut page = new_content(cx);
+    page.map = Some(Arc::new(PageMap::new(&markdown, origins)));
+    page.note = Some(Arc::new(PageMap::new(note, blocks(0))));
+    page.headings = crate::markdown_style::note_outline(&markdown).into();
+    (page, crate::markdown_style::note_outline(note))
+}
+
+#[gpui::test]
+fn a_heading_whose_name_is_not_unique_lands_on_itself(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let (page, source) = cx.update(page_with_two_logs);
+    // The headings, and the text under them, of both sections named Log.
+    for item in 0..6 {
+        let top = page.landing(&source, at(item).into()).unwrap();
+        // The first item of a note is its top.
+        let expected = if item == 0 { 0 } else { item + 2 };
+        assert_eq!((top.item_ix, top.offset_in_item), (expected, px(5.)));
+    }
+}
+
+#[gpui::test]
+fn a_query_view_still_says_why_it_cannot_land(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let (mut view, source) = cx.update(page_with_two_logs);
+    (view.map, view.note) = (None, None);
+    let land = |item| -> Result<(usize, gpui::Pixels), &'static str> {
+        let top = view.landing(&source, at(item).into())?;
+        Ok((top.item_ix, top.offset_in_item))
+    };
+    assert_eq!(land(4), Ok((6, px(5.))), "control: a unique heading");
+    assert_eq!(
+        land(2),
+        Err("This heading has no unique match in the query view.")
+    );
+    assert_eq!(
+        land(3),
+        Err("This source position has no heading in the query view.")
+    );
 }
 
 /// The saved form of item `item_ix` of a page with 7 generated blocks.

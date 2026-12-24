@@ -425,6 +425,40 @@ fn a_place_stays_on_its_block_when_sections_appear_above() {
 }
 
 #[test]
+fn a_place_in_a_section_named_like_a_generated_one_stays_in_it() {
+    let day = |days| (chrono::Utc::now() + chrono::Duration::days(days)).format("%Y-%m-%d");
+    let due = |days| format!("---\nnext_check: {}\n---\n# Check\n", day(days));
+    // One of the two is due today even if the day changes during the test.
+    let (today, tomorrow) = (due(0), due(1));
+    let source = "# Title\n\n## Today\n\nMine.\n\n## All notes\n\nAlso mine.\n";
+    let notes = [
+        ("state/health/sleep/today.md", today.as_str()),
+        ("state/health/sleep/tomorrow.md", tomorrow.as_str()),
+    ];
+    let (early, ready) = (early(source), page(source, &notes));
+    let (old, new) = (map(&early), map(&ready));
+    let find = |map: &PageMap, origin: &Origin| {
+        (0..map.starts.len()).find(|at| map.origin_of(*at).is_some_and(|(_, o)| o == origin))
+    };
+    // Only the ready page has a generated Today, above the authored one.
+    assert_eq!(find(&old, &heading(Section::Today)), None);
+    let generated = find(&new, &heading(Section::Today)).unwrap();
+    for origin in [
+        authored(source, "## Today", 0),
+        authored(source, "Mine.", 0),
+        authored(source, "## All notes", 0),
+        authored(source, "Also mine.", 0),
+        heading(Section::AllNotes),
+    ] {
+        let from = find(&old, &origin).unwrap();
+        let to = find(&new, &origin).unwrap();
+        assert!(to > from && to > generated, "{origin:?}");
+        assert_eq!(old.carry(&new, from, 7), Some((to, 7)), "{origin:?}");
+        assert_eq!(new.carry(&old, to, 7), Some((from, 7)), "{origin:?}");
+    }
+}
+
+#[test]
 fn a_saved_generated_block_is_found_on_another_version_of_the_page() {
     let source = "# Title\n\nIntro.\n\n## Today\n\nMine.\n\nLast.\n";
     let (early, ready) = (early(source), page(source, &[TASK]));

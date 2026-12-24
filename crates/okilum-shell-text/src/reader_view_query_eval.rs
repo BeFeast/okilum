@@ -285,7 +285,8 @@ impl Cache {
 /// A page that replaces the shown one in a single step once it is parsed.
 pub struct Next {
     pub content: Content,
-    pub parsed: gpui::Subscription,
+    /// Asks for a frame once the page is parsed.
+    pub parsed: Option<gpui::Subscription>,
     /// Runs while the page waits for a selection in the shown one to go.
     pub waiting: Option<Task<()>>,
 }
