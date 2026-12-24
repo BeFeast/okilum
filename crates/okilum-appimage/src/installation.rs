@@ -63,7 +63,13 @@ fn read_build_record(record_path: &Path, current_identity: &str) -> Option<u64> 
     let text = fs::read_to_string(record_path).ok()?;
     let (build, recorded) = text.trim().split_once(' ')?;
     (recorded == current_identity).then_some(())?;
-    build.parse().ok()
+    parse_build(build)
+}
+/// A build number as every writer prints it. The shell twin is `is_build_sh`.
+pub(crate) fn parse_build(text: &str) -> Option<u64> {
+    let printed = text == "0" || !text.starts_with('0');
+    (printed && text.len() <= 19 && text.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+    text.parse().ok()
 }
 pub(crate) fn committed_build(image: &Path) -> Option<u64> {
     let current = fs::symlink_metadata(image).ok()?;

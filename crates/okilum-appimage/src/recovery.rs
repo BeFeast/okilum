@@ -163,6 +163,32 @@ is_uint() {
         *) return 0 ;;
     esac
 }
+# A build number as every writer prints it, so equal text means equal builds.
+is_build_sh() {
+    case $1 in
+        0) return 0 ;;
+        0*) return 1 ;;
+    esac
+    is_uint "$1" && test "${#1}" -le 19
+}
+# Prints the build that receipt $2 of stage $1 names: one number, or in
+# previous-build-record a build and the four fields of a file identity.
+# Anything else is malformed and counts as absent, and so does a file that is
+# not ours alone. The Rust twin is `receipt_build`.
+receipt_build_sh() (
+    case $2 in
+        # okilum-beta-deliver writes this one without mode 0600.
+        expected-build) is_owned_regular_file "$1/$2" || exit 1 ;;
+        *) is_owned_regular_0600 "$1/$2" || exit 1 ;;
+    esac
+    _rb_fields=1
+    test "$2" != previous-build-record || _rb_fields=5
+    _rb_text=$(cat -- "$1/$2" 2>/dev/null) || exit 1
+    set -f
+    set -- $_rb_text
+    test "$#" -eq "$_rb_fields" && is_build_sh "$1" && test "$1" != 0 || exit 1
+    printf '%s\n' "$1"
+)
 read_apply_state_sh() {
     _ra_file=$1
     is_owned_regular_0600 "$_ra_file" || return 1
@@ -771,12 +797,9 @@ read_stage_build_sh "$best_stage"
 _known_build=$stage_build
 _cur_id=$(file_identity_sh "$target") || refuse_restore "Could not read the installed AppImage"
 for _record in "$parent/.appimage-build-incoming" "$parent/.appimage-build"; do
-    test "$target_name" = Okilum.AppImage && test -f "$_record" || continue
-    _record_build=""; _record_id=""
-    IFS=' ' read -r _record_build _record_id < "$_record" || :
-    test "$_record_id" = "$_cur_id" || continue
-    test -n "$_known_build" || _known_build=$_record_build
-    test "$_record_build" = "$_known_build" ||
+    test "$target_name" = Okilum.AppImage && record_build_sh "$_record" "$_cur_id" || continue
+    test -n "$_known_build" || _known_build=$build
+    test "$build" = "$_known_build" ||
         refuse_restore "Build receipts of the installed AppImage disagree; nothing was changed"
 done
 if test -e "$best_stage/expected.json" || test -L "$best_stage/expected.json"; then
@@ -802,14 +825,8 @@ fi
 _cur_bound=""
 _prev_build=""
 if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
-    _pbr=""
-    if is_owned_regular_0600 "$best_stage/previous-build-record"; then
-        _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
-        _pbr=${{_pbr%% *}}
-    fi
-    if is_owned_regular_0600 "$best_stage/previous-build"; then
-        _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
-    fi
+    _pbr=$(receipt_build_sh "$best_stage" previous-build-record) || _pbr=""
+    _prev_build=$(receipt_build_sh "$best_stage" previous-build) || _prev_build=""
     test -n "$_prev_build" || _prev_build=$_pbr
     test -z "$_pbr" || test "$_pbr" = "$_prev_build" ||
         refuse_restore "Build receipts of the previous AppImage disagree; nothing was changed"
@@ -822,12 +839,11 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appi
         commit_incoming_build_record_sh "$target"
         if bound_build_sh; then _cur_bound=1; fi
     fi
-    if test -z "$_prev_build" && is_owned_regular_0600 "$best_stage/previous-unpacked-build"; then
-        read -r _prev_build < "$best_stage/previous-unpacked-build" || :
+    if test -z "$_prev_build"; then
+        _prev_build=$(receipt_build_sh "$best_stage" previous-unpacked-build) || _prev_build=""
     fi
     if test -n "$_prev_build"; then
-        if ! is_uint "$_prev_build" ||
-            ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
+        if ! _prev_id=$(file_identity_sh "$best_stage/previous.AppImage") ||
             ! write_build_record_value_sh "$_prev_build $_prev_id" "$parent/.appimage-build-incoming"; then
             refuse_restore "Could not stage previous AppImage build record before restore"
         fi
@@ -1426,13 +1442,33 @@ pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
 }
 
 fn read_previous_build_number(stage: &Path) -> Option<u64> {
-    read_receipt(stage, "previous-build").or_else(|| read_receipt(stage, "previous-build-record"))
+    parse_receipt(stage, "previous-build").or_else(|| parse_receipt(stage, "previous-build-record"))
 }
 
-/// The build that a receipt of `stage` starts with.
-fn read_receipt(stage: &Path, name: &str) -> Option<u64> {
+/// The build that a receipt of `stage` names: one number, or in
+/// `previous-build-record` a build and the four fields of a file identity.
+/// Anything else is malformed and counts as absent.
+fn parse_receipt(stage: &Path, name: &str) -> Option<u64> {
     let text = fs::read_to_string(stage.join(name)).ok()?;
-    text.split_whitespace().next()?.parse().ok()
+    let fields: Vec<&str> = text
+        .split([' ', '\t', '\n'])
+        .filter(|field| !field.is_empty())
+        .collect();
+    let record = name == "previous-build-record";
+    (fields.len() == if record { 5 } else { 1 }).then_some(())?;
+    crate::installation::parse_build(fields[0]).filter(|build| *build > 0)
+}
+
+/// [`parse_receipt`] of a file that is ours alone, under the conditions of its
+/// shell twin `receipt_build_sh`.
+pub(crate) fn receipt_build(stage: &Path, name: &str) -> Option<u64> {
+    let meta = fs::symlink_metadata(stage.join(name)).ok()?;
+    let own = meta.is_file()
+        && meta.nlink() == 1
+        && meta.uid() == unsafe { libc::geteuid() }
+        // okilum-beta-deliver writes this one without mode 0600.
+        && (name == "expected-build" || meta.mode() & 0o7777 == 0o600);
+    own.then(|| parse_receipt(stage, name))?
 }
 
 fn read_sha256_file(path: &Path) -> Result<Option<String>> {
@@ -1563,8 +1599,10 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         ]),
         "Build receipts of the installed AppImage disagree; nothing was changed"
     );
+    let previous_builds =
+        ["previous-build", "previous-build-record"].map(|name| receipt_build(&stage, name));
     ensure!(
-        agree(&["previous-build", "previous-build-record"].map(|name| read_receipt(&stage, name))),
+        _install_lock.is_none() || agree(&previous_builds),
         "Build receipts of the previous AppImage disagree; nothing was changed"
     );
     // The rename below is the whole restore. Before it both files get a bound
@@ -1574,7 +1612,8 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     let bound = crate::installation::bind_installed(target, stage_build)
         .context("Could not record the installed build before restore")?;
     checkpoint("bound")?;
-    let old_build = read_previous_build_number(&stage)
+    let old_build = previous_builds[0]
+        .or(previous_builds[1])
         .or_else(|| crate::unpacked::read_previous_unpacked_build(&stage));
     if let Some(old_build) = old_build {
         crate::installation::note_incoming(target, &previous, old_build)?;

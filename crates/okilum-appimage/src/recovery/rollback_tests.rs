@@ -1061,6 +1061,85 @@ fn contradictory_receipts(how: How) {
     }
 }
 
+/// A malformed receipt counts as absent, never as the number it starts with:
+/// the intact record next to it names the restored build.
+#[test]
+fn an_automatic_rollback_ignores_a_malformed_previous_build() {
+    for how in [How::Rust, How::Launcher] {
+        for malformed in ["124 123", "124\n123", "124x", "+124", ""] {
+            let context = format!("{how:?}, {malformed:?}");
+            let install = Install::new(RECORDED);
+            let stage = install.swapped(OLD);
+            // Both trees can run, so the record alone decides.
+            copy(&format!("tree-{NEW}/.okilum-tree"), &install.tree(NEW));
+            fs::write(stage.join("previous-build"), malformed).unwrap();
+            let ran = install.start(how, &[], &NONE).unwrap();
+            assert_eq!(ran, ["unpacked-123"], "{context}");
+            assert_eq!(install.installed(), OLD, "{context}");
+            assert_eq!(
+                crate::installation::committed_build(&install.image),
+                Some(OLD),
+                "{context}"
+            );
+            install.assert_starts(OLD, &NONE, &context);
+        }
+    }
+}
+
+/// What one side ignores cannot refuse the restore on the other.
+#[test]
+fn a_manual_restore_ignores_the_same_receipts_in_shell_and_rust() {
+    for how in [How::Launcher, How::Rust] {
+        for case in [
+            "malformed",
+            "malformed record",
+            "linked receipt",
+            "readable receipt",
+            "linked record",
+        ] {
+            let context = format!("{case}, {how:?}");
+            let install = Install::new(RECORDED);
+            let stage = install.updated();
+            let elsewhere = install.dir.path().join("elsewhere");
+            match case {
+                "malformed" => fs::write(stage.join("previous-build"), "124 123").unwrap(),
+                "malformed record" => {
+                    fs::write(stage.join("previous-build-record"), "124").unwrap()
+                }
+                "readable receipt" => {
+                    let receipt = stage.join("previous-build");
+                    fs::write(&receipt, "124").unwrap();
+                    fs::set_permissions(&receipt, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                "linked receipt" => {
+                    fs::write(&elsewhere, "124").unwrap();
+                    fs::remove_file(stage.join("previous-build")).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, stage.join("previous-build")).unwrap();
+                }
+                _ => {
+                    crate::installation::write_build_record(&elsewhere, OLD, &install.image)
+                        .unwrap();
+                    let record = install.data(".appimage-build");
+                    fs::remove_file(&record).unwrap();
+                    std::os::unix::fs::symlink(&elsewhere, record).unwrap();
+                }
+            }
+            match how {
+                How::Launcher => {
+                    install.start(how, &[RESTORE_FLAG], &NONE);
+                }
+                How::Rust => {
+                    let mut fault = Fault::default();
+                    fault.env.push(("OKILUM_TEST_ENTRY", "restore".into()));
+                    install.start(how, &[], &fault);
+                }
+            }
+            assert_eq!(install.installed(), OLD, "{context}: {:?}", install.ran());
+            install.assert_starts(OLD, &NONE, &context);
+        }
+    }
+}
+
 /// A tree that cannot be replaced stays where it was.
 #[test]
 fn a_failed_replacement_puts_the_old_tree_back() {

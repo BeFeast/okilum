@@ -1903,6 +1903,7 @@ mod tests {
                 Instant::now() < deadline,
                 "cancel releases the installation lock"
             );
+            std::thread::sleep(Duration::from_millis(10));
         }
         token.store(false, Ordering::Release);
         let mut output = Vec::new();

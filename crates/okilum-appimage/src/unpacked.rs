@@ -524,19 +524,21 @@ read_active_build_sh() {
 # The build in the record bound to the installed file, in $build; fails when no
 # record is bound. The incoming record goes first: a commit moves it to the
 # other name, so a reader without the lock finds it under one of them.
+# The build in record $1, in $build, if it is bound to identity $2.
+record_build_sh() {
+    # The identity binds the record; its owner is enough beyond that, and this
+    # check needs no process.
+    test ! -L "$1" && test -f "$1" && test -O "$1" || return 1
+    build=; _rb_identity=; _rb_rest=
+    # The record has no final newline, so read reports end of file.
+    { IFS=' ' read -r build _rb_identity || :; read -r _rb_rest || :; } < "$1" || return 1
+    is_build_sh "$build" && test "$_rb_identity" = "$2" && test -z "$_rb_rest"
+}
 bound_build_sh() {
     test "$target_name" = Okilum.AppImage || return 1
     _bb_identity=$(file_identity_sh "$target") || return 1
     for _bb_record in "$parent/.appimage-build-incoming" "$parent/.appimage-build"; do
-        # The identity binds the record; its owner is enough beyond that, and
-        # this check needs no process.
-        test ! -L "$_bb_record" && test -f "$_bb_record" && test -O "$_bb_record" || continue
-        build=; _bb_recorded=
-        # The record has no final newline, so read reports end of file.
-        IFS=' ' read -r build _bb_recorded < "$_bb_record" || :
-        if is_uint "$build" && test "$_bb_recorded" = "$_bb_identity"; then
-            return 0
-        fi
+        if record_build_sh "$_bb_record" "$_bb_identity"; then return 0; fi
     done
     return 1
 }
@@ -752,10 +754,7 @@ write_active_sh() {
 }
 # The build a stage installs, in $stage_build; empty when unknown.
 read_stage_build_sh() {
-    stage_build=
-    is_owned_regular_file "$1/expected-build" || return 0
-    read -r stage_build < "$1/expected-build" || :
-    is_uint "$stage_build" || stage_build=
+    stage_build=$(receipt_build_sh "$1" expected-build) || stage_build=
 }
 # The build of stage $1 has confirmed: select it. If that cannot be written,
 # drop the selection of the build it replaced.
@@ -774,12 +773,10 @@ restore_active_sh() {
     test "$target_name" = Okilum.AppImage || return 0
     read_stage_build_sh "$1"
     replaced_build=$stage_build
-    if is_owned_regular_0600 "$1/previous-unpacked-build"; then
-        read -r known_build < "$1/previous-unpacked-build" || :
-    fi
+    known_build=$(receipt_build_sh "$1" previous-unpacked-build) || known_build=
     # That build was usable when the update was armed.
     proven_build=$known_build
-    if is_uint "$known_build" && unpacked_ready_sh "$known_build"; then
+    if test -n "$known_build" && unpacked_ready_sh "$known_build"; then
         write_active_sh "$known_build"
         return
     fi
@@ -900,8 +897,7 @@ pub(crate) fn activate_from_stage(image: &Path, stage: &Path, build: u64) -> Res
 
 /// The build a stage installs.
 pub(crate) fn stage_build(stage: &Path) -> Option<u64> {
-    let text = fs::read_to_string(stage.join("expected-build")).ok()?;
-    text.trim().parse().ok().filter(|build| *build > 0)
+    crate::recovery::receipt_build(stage, "expected-build")
 }
 
 /// The build of `stage` has confirmed: select it. If that cannot be written,
@@ -964,9 +960,7 @@ pub(crate) fn record_previous_unpacked_build(stage: &Path, build: u64) -> Result
 }
 
 pub(crate) fn read_previous_unpacked_build(stage: &Path) -> Option<u64> {
-    let path = stage.join(STAGE_PREVIOUS_BUILD_FILE);
-    let text = fs::read_to_string(path).ok()?;
-    text.trim().parse().ok().filter(|build| *build > 0)
+    crate::recovery::receipt_build(stage, STAGE_PREVIOUS_BUILD_FILE)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
