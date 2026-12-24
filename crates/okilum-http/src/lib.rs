@@ -317,3 +317,8 @@ mod tests;
 
 #[cfg(feature = "updates")]
 pub mod updates;
+
+/// Control: clippy::needless_return (never merge).
+pub fn q2412_control() -> u8 {
+    return 1;
+}
