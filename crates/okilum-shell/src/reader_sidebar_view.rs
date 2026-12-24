@@ -369,7 +369,7 @@ impl Reader {
                 let (state, file) = (snapshot.clone(), path.clone());
                 let commit = cx
                     .background_executor()
-                    .spawn(async move { state.try_commit(&file) });
+                    .spawn(async move { state.try_commit(&file, sequence) });
                 let Some(saved) = commit.await else {
                     continue;
                 };
@@ -402,7 +402,6 @@ impl Reader {
             return Task::ready(());
         };
         self.sidebar_path = None;
-        self.sidebar_saves = Arc::default();
         cx.background_executor().spawn(async move { last.commit() })
     }
 
@@ -456,6 +455,7 @@ impl Reader {
         self.clear_open_vault_notes();
         self.sidebar = state;
         self.sidebar_path = path;
+        self.sidebar_saves = Arc::default();
         self.workbench_scroll = ScrollHandle::new();
         self.inbox.clear();
         self.inbox_source = None;

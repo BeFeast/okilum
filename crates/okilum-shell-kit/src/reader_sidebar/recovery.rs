@@ -134,7 +134,7 @@ struct Final {
 impl Final {
     fn save(mut self, path: &Path) -> Result<()> {
         if self.state.is_unread() {
-            return self.state.commit(path, || {}).map(drop);
+            return self.state.commit(path, self.sequence, || {}).map(drop);
         }
         let file = super::saving(path);
         if self.saves.saved.load(SeqCst) >= self.sequence || file.superseded(self.sequence) {
@@ -244,7 +244,8 @@ impl State {
 
     /// Commit this snapshot off the UI thread. `None` means not now: the file
     /// cannot be read or written, or another save of it is under way.
-    pub fn try_commit(&self, path: &Path) -> Option<Self> {
+    /// `sequence` is the number of the save it serves.
+    pub fn try_commit(&self, path: &Path, sequence: u64) -> Option<Self> {
         let file = super::saving(path);
         // On a network home that does not answer, attempts must not pile up.
         let _guard = match file.lock.try_lock() {
@@ -257,7 +258,7 @@ impl State {
         if self.unread.as_ref().is_none_or(|s| s.shared().closed) {
             return None;
         }
-        self.commit(path, || {})
+        self.commit(path, sequence, || {})
             .inspect_err(|error| diagnostic_error!("{error:#}"))
             .ok()
     }
@@ -265,7 +266,7 @@ impl State {
     /// One transaction, under the lock of the file: read the latest contents,
     /// put this session's changes into them and replace the file. If another
     /// process changed it since, start again from what that one saved.
-    fn commit(&self, path: &Path, mut after_read: impl FnMut()) -> Result<Self> {
+    fn commit(&self, path: &Path, sequence: u64, mut after_read: impl FnMut()) -> Result<Self> {
         let session = self
             .unread
             .as_ref()
@@ -287,8 +288,7 @@ impl State {
                 set_aside(path)?;
             }
             next.replace(path)?;
-            let file = super::saving(path);
-            file.saved(file.ask());
+            super::saving(path).saved(sequence);
             session.shared().moves_saved = session.moves.len();
             return Ok(next);
         }

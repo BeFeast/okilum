@@ -82,10 +82,10 @@ fn an_untouched_session_gets_the_saved_state_back_whole() {
     state.first_seen.insert("b.md".into(), 0);
     assert!(state.save(&outage.path).is_err());
     let snapshot = state.clone();
-    assert!(snapshot.try_commit(&outage.path).is_none());
+    assert!(snapshot.try_commit(&outage.path, 1).is_none());
     assert!(state.is_unread(), "until it is committed");
     outage.end();
-    let committed = snapshot.try_commit(&outage.path).unwrap();
+    let committed = snapshot.try_commit(&outage.path, 1).unwrap();
     assert_eq!(state.settle(&snapshot, committed), Some(false));
     assert_eq!(state, saved);
     assert_eq!(state.settle(&snapshot, State::default()), None, "once");
@@ -212,7 +212,7 @@ fn invalid_contents_are_set_aside_before_the_first_save() {
 /// Runs `meanwhile` after a recovery has read the file, before it writes.
 fn recover_around(state: &State, path: &Path, meanwhile: impl FnOnce()) -> Result<()> {
     let mut meanwhile = Some(meanwhile);
-    let commit = state.commit(path, || {
+    let commit = state.commit(path, 1, || {
         if let Some(meanwhile) = meanwhile.take() {
             meanwhile()
         }
@@ -247,7 +247,7 @@ fn a_file_that_never_rests_is_kept() {
     let state = State::load(&outage.path);
     outage.end();
     let mut saves = 0;
-    let commit = state.commit(&outage.path, || {
+    let commit = state.commit(&outage.path, 1, || {
         saves += 1;
         pins(&[&format!("{saves}.md")]).save(&outage.path).unwrap();
     });
@@ -308,9 +308,9 @@ fn a_final_save_comes_before_older_snapshots_and_the_next_session() {
     assert!(next.is_unread(), "the final save is still to come");
     next.toggle_pin("c.md");
     // Whichever comes first, the older session is saved before the new one.
-    let committed = next.try_commit(&outage.path).unwrap();
+    let committed = next.try_commit(&outage.path, 1).unwrap();
     last.commit();
-    assert!(older.try_commit(&outage.path).is_none());
+    assert!(older.try_commit(&outage.path, 1).is_none());
     assert_eq!(committed.pinned, ["a.md", "b.md", "c.md"]);
     assert_eq!(State::load(&outage.path).pinned, committed.pinned);
     assert!(!State::open(&outage.path).is_unread());
@@ -326,7 +326,7 @@ fn later_changes_join_the_committed_state() {
     state.toggle_pin("d.md");
     outage.end();
     let snapshot = state.clone();
-    let committed = snapshot.try_commit(&outage.path).unwrap();
+    let committed = snapshot.try_commit(&outage.path, 1).unwrap();
     assert_eq!(committed.pinned, ["b.md", "a.md", "d.md"]);
     state.toggle_pin("d.md");
     state.toggle_pin("e.md");
@@ -387,4 +387,31 @@ fn a_final_save_of_a_read_state_writes_only_a_pending_change() {
     pins(&["b.md"]).save(&path).unwrap();
     last.commit();
     assert_eq!(State::load(&path).pinned, ["b.md"]);
+}
+
+/// Another window asks for a save before, while or after a recovery that was
+/// itself asked for second. Only the older request is dropped.
+#[test]
+fn a_recovery_drops_only_saves_asked_for_before_its_own() {
+    for (when, kept) in [(1, false), (3, true), (4, true)] {
+        let outage = Outage::of(&pins(&["a.md"]));
+        let mut state = State::load(&outage.path);
+        state.toggle_pin("x.md");
+        let (mine, other) = (Saves::default(), Saves::default());
+        let mut asked = 0;
+        let mut ask = |now| {
+            if now == when {
+                asked = other.next(&outage.path);
+            }
+        };
+        ask(1);
+        let sequence = mine.next(&outage.path);
+        ask(3);
+        outage.end();
+        state.commit(&outage.path, sequence, || ask(4)).unwrap();
+        let window = pins(&["a.md", "b.md"]);
+        window.save_ordered(&outage.path, asked, &other).unwrap();
+        let last = if kept { "b.md" } else { "x.md" };
+        assert_eq!(State::load(&outage.path).pinned, ["a.md", last], "{when}");
+    }
 }

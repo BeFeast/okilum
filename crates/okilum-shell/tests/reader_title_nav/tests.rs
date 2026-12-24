@@ -1357,3 +1357,49 @@ fn issue4245_a_closing_window_does_not_undo_a_later_save_of_another_window(
         visual.update(|window, _| window.remove_window());
     });
 }
+
+/// A vault that was saved several times is left with nothing pending. A pin in
+/// the next vault is pending all the same until it is saved.
+fn pin_in_the_next_vault(
+    cx: &mut TestAppContext,
+    then: impl FnOnce(TitleNavReader, &mut VisualTestContext, &Path),
+) {
+    let saved = SavedPins::new();
+    let other = saved.fixture.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (reader, visual) = saved.open(cx);
+    for pin in ["c.md", "d.md", "note.md"] {
+        reader.toggle_pin(visual, pin);
+        visual.run_until_parked();
+    }
+    pass(visual, 100);
+    assert_eq!(saved.pins().len(), 5);
+    reader.switch_sidebar(visual, &other);
+    let file = reader.sidebar_path(visual).unwrap();
+    then(reader, visual, &file);
+    assert_eq!(reader_sidebar::State::load(&file).pinned, ["x.md"]);
+    assert_eq!(saved.pins().len(), 5);
+}
+
+#[gpui::test]
+fn issue4245_a_pin_in_the_next_vault_is_saved_at_quit(cx: &mut TestAppContext) {
+    pin_in_the_next_vault(cx, |reader, visual, _| {
+        reader.toggle_pin(visual, "x.md");
+        visual.quit();
+    });
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_in_the_next_vault_is_made_when_the_window_closes(
+    cx: &mut TestAppContext,
+) {
+    pin_in_the_next_vault(cx, |reader, visual, file| {
+        std::fs::create_dir(file).unwrap();
+        reader.toggle_pin(visual, "x.md");
+        visual.run_until_parked();
+        std::fs::remove_dir(file).unwrap();
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+        visual.run_until_parked();
+    });
+}

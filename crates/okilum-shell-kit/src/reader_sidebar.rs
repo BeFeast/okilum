@@ -32,7 +32,15 @@ fn newest_all_files_at() -> MutexGuard<'static, u64> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Saves of one file run one at a time in this process.
+/// Saves of one file run one at a time in this process, and a number decides
+/// whether one is still written:
+/// - A save gets its number when it is asked for, never later. Retries, the
+///   final save and a recovery keep the number of the request they serve.
+/// - A number is stored here only once its save is in the file. An ordinary
+///   save, which writes a whole state, is dropped if a higher one is stored. A
+///   recovery adds to what is there, so it is never dropped.
+/// - [`recovery::Saves`] holds the numbers of one load of one file. Numbers of
+///   different files do not compare, so every load starts with a new one.
 #[derive(Default)]
 struct Saving {
     lock: Mutex<()>,
