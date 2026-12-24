@@ -29,7 +29,7 @@ macro_rules! diagnostic_error {
     }};
 }
 
-mod viewport {
+pub(super) mod viewport {
     use gpui::{Bounds, Pixels, Point, VisualTestContext};
     use okilum_shell::reader_editor_live_preview_fixture::LivePreviewReader;
     use std::ops::Range;

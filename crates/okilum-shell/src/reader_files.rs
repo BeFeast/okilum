@@ -697,6 +697,9 @@ impl Reader {
                 }
                 self.show_window_title(Some(self.selected_title()), window, cx);
                 self.record_usable_document(cx);
+                if self.shared_session.is_some() {
+                    self.window_opened(Some(rel), cx);
+                }
                 reader_open_windows::record_soon(cx);
                 if let Some(focus) = audio_focus {
                     focus.focus(window, cx);
@@ -711,6 +714,7 @@ impl Reader {
             }
             Err(error) => {
                 diagnostic_error!("Cannot preview file {rel}: {error:#}");
+                self.window_opened(None, cx);
                 reader_toast::error(preview_error_text(&error), window, cx)
             }
         }

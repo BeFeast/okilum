@@ -35,12 +35,36 @@ pub fn install_unsaved_notice(cx: &mut App) {
             // The endpoint and markers fail before any window exists. An outage
             // that ended meanwhile is not shown.
             while !cx.update(|cx| {
-                storage_failure::outage().is_none_or(|outage| show_unsaved_notice(outage, cx))
+                storage_failure::outage().is_none_or(|outage| {
+                    show_unsaved_notice(outage.reason.message(), Some(outage), cx)
+                })
             }) {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
             }
+        }
+    })
+    .detach();
+}
+
+/// The list of open windows could not be read at the start (#4240). A disk
+/// outage already on screen explains more, and a later one replaces this.
+pub fn show_unread_session(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while !cx.update(|cx| {
+            storage_failure::outage().is_some()
+                || show_unsaved_notice(
+                    "Okilum couldn’t read which windows were open last time, so it didn’t \
+                     reopen them. The saved list is kept, and Okilum tries again at the \
+                     next start.",
+                    None,
+                    cx,
+                )
+        }) {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
         }
     })
     .detach();
@@ -59,11 +83,13 @@ struct Open {
 }
 impl Global for Open {}
 
-fn show_unsaved_notice(outage: Outage, cx: &mut App) -> bool {
+/// `outage` is `None` for a notice that is not about the disk: it stays with its
+/// window.
+fn show_unsaved_notice(message: &'static str, outage: Option<Outage>, cx: &mut App) -> bool {
     let all = cx.windows();
     let previous = cx.try_global::<Open>().copied();
     // Only the same outage keeps its window; a new one goes to the front.
-    let kept = previous.filter(|open| open.outage == outage);
+    let kept = previous.filter(|open| Some(open.outage) == outage);
     let kept = kept.and_then(|open| {
         let mut places = [open.window, open.main].into_iter();
         places.find(|window| all.contains(window))
@@ -79,13 +105,13 @@ fn show_unsaved_notice(outage: Outage, cx: &mut App) -> bool {
             window.defer(cx, move |window, cx| {
                 let notice = Notification::new()
                     .id::<Unsaved>()
-                    .message(outage.reason.message())
+                    .message(message)
                     .placement(Anchor::BottomRight)
                     .py_2()
                     .autohide(false)
                     .on_close(move |_, cx| {
                         let open = cx.try_global::<Open>();
-                        if open.is_some_and(|open| open.outage == outage) {
+                        if open.is_some_and(|open| Some(open.outage) == outage) {
                             cx.remove_global::<Open>();
                         }
                     });
@@ -93,7 +119,7 @@ fn show_unsaved_notice(outage: Outage, cx: &mut App) -> bool {
             });
         })
         .is_ok();
-    if shown {
+    if let Some(outage) = outage.filter(|_| shown) {
         let window = window.into();
         cx.set_global(Open {
             outage,

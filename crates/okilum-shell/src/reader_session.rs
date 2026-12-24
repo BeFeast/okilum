@@ -160,6 +160,7 @@ impl Reader {
         // Markdown restores after asynchronous publication; previews/empty views
         // are ready synchronously. The store restore is idempotent per root.
         if note.is_empty() || self.pane.file_preview.is_some() {
+            self.window_opened(Some(self.selected_file()), cx);
             self.restore_ui_state(window, cx);
         }
     }

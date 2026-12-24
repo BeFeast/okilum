@@ -122,7 +122,12 @@ fn archive_candidates(
     days: u32,
     cx: &mut App,
 ) {
+    // Which drafts were open at quit is not known yet (#4240): archive none.
+    let Some(unrestored) = reader_open_windows::unrestored_paths(cx) else {
+        return;
+    };
     let mut open = open_paths(cx);
+    open.extend(unrestored);
     open.extend(startup.iter().cloned());
     open.extend(reader_open::opening_draft_paths(cx));
     let open: HashSet<_> = open
@@ -192,11 +197,15 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
         && opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
-        for ((root, note), _) in reader_open_windows::load_recorded_windows(&session) {
-            if let Some(note) = note {
-                startup.push(root.join(note));
+        match reader_open_windows::read_recorded_windows(&session) {
+            Ok(windows) => {
+                startup.extend(
+                    windows
+                        .iter()
+                        .flat_map(|(w, _)| reader_open_windows::paths(w)),
+                );
             }
-            startup.push(root);
+            Err(unknown) => reader_open_windows::hold(&unknown, cx),
         }
     }
     cx.spawn(async move |cx| {
@@ -234,7 +243,6 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
@@ -254,6 +262,64 @@ mod tests {
         session
             .join(ARCHIVE)
             .join(draft.strip_prefix(drafts_directory(session)).unwrap())
+    }
+
+    /// #4240: the list of open windows cannot be read at the start, so no one
+    /// knows which drafts were open; the pass waits until it can be.
+    #[gpui::test]
+    fn an_unreadable_window_list_archives_no_draft_that_was_open(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().canonicalize().unwrap().join("state");
+        let draft = |text: &str| {
+            let file = create(&session, None).unwrap();
+            fs::write(&file, text).unwrap();
+            age(&file, 60);
+            file
+        };
+        let (open, closed) = (draft("Open at quit"), draft("Closed"));
+        let list = session.join("open-windows.json");
+        let kept = temp.path().join("kept.json");
+        let root = open.parent().unwrap();
+        let name = open.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            &kept,
+            serde_json::json!({"version": 1, "roots": [root], "notes": [name],
+                "single_file": [true]})
+            .to_string(),
+        )
+        .unwrap();
+        // A folder in its place cannot be read as a file by any user.
+        fs::create_dir(&list).unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            cx.set_global(reader_open::Readers::default());
+            reader_ui_state::install(&session, cx);
+            reader_open_windows::install(session.clone(), cx);
+            install(
+                &Opts {
+                    session_directory: Some(session.clone()),
+                    ..Opts::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(open.is_file(), "a draft that was open stays");
+        assert!(closed.is_file(), "nothing tells the two apart yet");
+
+        fs::remove_dir(&list).unwrap();
+        fs::rename(&kept, &list).unwrap();
+        cx.update(reader_open_windows::record_soon);
+        // Its window was never reopened, so no later pass takes it either.
+        for _ in 0..3 {
+            cx.executor().advance_clock(Duration::from_secs(DAY + 1));
+            cx.run_until_parked();
+            assert!(open.is_file(), "the list says it was open");
+        }
+        let saved = reader_open_windows::read_recorded_windows(&session).unwrap();
+        assert_eq!(saved.len(), 1, "it is still in the list");
+        assert!(!closed.exists(), "positive control: archiving goes on");
+        assert!(archived(&session, &closed).is_file());
     }
 
     #[gpui::test]
