@@ -472,9 +472,9 @@ impl Render for Column {
     }
 }
 
-struct InColumn<'a> {
+pub(super) struct InColumn<'a> {
     column: Entity<Column>,
-    visual: &'a mut VisualTestContext,
+    pub visual: &'a mut VisualTestContext,
     text: String,
 }
 
@@ -482,7 +482,7 @@ const WIDE: f32 = 900.;
 const LINES_IN_COLUMN: usize = 120;
 
 /// 120 paragraphs that wrap, more in a narrower column, drawn at [`WIDE`].
-fn in_column(cx: &mut TestAppContext) -> InColumn<'_> {
+pub(super) fn in_column(cx: &mut TestAppContext) -> InColumn<'_> {
     cx.update(harness::test_init);
     let words = "words that wrap in a column of any width, more in a narrow one, ".repeat(4);
     let text: String = (0..LINES_IN_COLUMN)
@@ -519,14 +519,14 @@ impl InColumn<'_> {
             window.draw(cx).clear(cx);
         });
     }
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..3 {
             self.visual
                 .update(|window, cx| window.simulate_next_frame(cx));
             self.draw();
         }
     }
-    fn host<R>(
+    pub fn host<R>(
         &mut self,
         f: impl FnOnce(&mut LivePreviewHost, &mut Context<LivePreviewHost>) -> R,
     ) -> R {
@@ -535,10 +535,10 @@ impl InColumn<'_> {
             .read_with(self.visual, |column, _| column.host.clone());
         host.update(self.visual, f)
     }
-    fn bounds(&mut self, at: usize) -> Option<Bounds<Pixels>> {
+    pub fn bounds(&mut self, at: usize) -> Option<Bounds<Pixels>> {
         self.host(|host, _| host.range_to_bounds(&(at..at)))
     }
-    fn start_of(&self, line: usize) -> usize {
+    pub fn start_of(&self, line: usize) -> usize {
         self.text.match_indices('\n').nth(line - 1).unwrap().0 + 1
     }
     fn view(&mut self) -> Vec<(usize, Bounds<Pixels>)> {
