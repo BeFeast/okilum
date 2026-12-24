@@ -341,6 +341,14 @@ fn running_message(pid: u32) -> String {
     )
 }
 fn quit_app(directory: &Path, pid: u32) -> anyhow::Result<()> {
+    // A running app has no descriptor while its disk is full (#4232). Process 0
+    // would be this command's own group.
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        pid != 0,
+        "Okilum is running, but its process is not known, so it was not signalled. \
+         Quit Okilum from its window, then run this command again"
+    );
     diagnostic_error!("okilum sync: quitting Okilum: {}", quit_command(pid));
     #[cfg(target_os = "macos")]
     {
@@ -352,7 +360,6 @@ fn quit_app(directory: &Path, pid: u32) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        anyhow::ensure!(pid != 0, "cannot find the running Okilum process");
         let pid = libc::pid_t::try_from(pid)?;
         // SAFETY: kill sends a signal and touches no memory of this process.
         anyhow::ensure!(
@@ -966,6 +973,16 @@ mod tests {
                 "kill 4242"
             })
         );
+        // The app keeps no descriptor while its disk is full. A signal to
+        // process 0 would end this test process.
+        std::fs::remove_file(directory.path().join("reader-instance.json")).unwrap();
+        assert_eq!(running_app(directory.path()).unwrap(), Some(0));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(running_message(0).contains("quit Okilum from its window"));
+            let refused = quit_app(directory.path(), 0).unwrap_err().to_string();
+            assert!(refused.contains("was not signalled"), "{refused}");
+        }
         drop(lock);
         assert_eq!(running_app(directory.path()).unwrap(), None, "app quit");
     }

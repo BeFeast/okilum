@@ -30,13 +30,8 @@ impl PrimaryFixture {
         }
     }
 
-    fn wake_listeners(&self) -> anyhow::Result<()> {
-        self.wake_listener(self.endpoint.greeting_port, 65)?;
-        self.wake_listener(self.endpoint.port, 0)
-    }
-
-    fn wake_listener(&self, port: u16, greeting: usize) -> anyhow::Result<()> {
-        let address = (std::net::Ipv4Addr::LOCALHOST, port).into();
+    fn wake_listener(&self) -> anyhow::Result<()> {
+        let address = (std::net::Ipv4Addr::LOCALHOST, self.endpoint.port).into();
         let timeout = Duration::from_secs(2);
         let mut stream = TcpStream::connect_timeout(&address, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
@@ -53,12 +48,9 @@ impl PrimaryFixture {
             }),
         )?;
         stream.write_all(b"\n")?;
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer)?;
-        // The owner's greeting, and no acknowledgement after it.
         anyhow::ensure!(
-            answer.len() == greeting && !answer.contains("OK"),
-            "closed fixture acknowledged a request: {answer}"
+            stream.read(&mut [0; 1])? == 0,
+            "closed fixture acknowledged a request"
         );
         Ok(())
     }
@@ -67,7 +59,7 @@ impl PrimaryFixture {
 impl Drop for PrimaryFixture {
     fn drop(&mut self) {
         self.requests.close();
-        let result = self.wake_listeners();
+        let result = self.wake_listener();
         if !std::thread::panicking() {
             result.expect("stop fixture listener");
         }
@@ -237,8 +229,8 @@ fn fixture_closes_its_listener_fds() {
         if cycle == 0 {
             assert_eq!(
                 socket_count(),
-                baseline + 2,
-                "positive control: the fixture's live listeners occupy two socket fds"
+                baseline + 1,
+                "positive control: the fixture's live listener occupies one socket fd"
             );
         }
         drop(primary);
@@ -256,6 +248,6 @@ fn fixture_closes_its_listener_fds() {
     use std::io::Write as _;
     let _ = writeln!(
         std::io::stdout(),
-        "Listener descriptor probe passed: live +2, {CYCLES} cycles, baseline {baseline}"
+        "Listener descriptor probe passed: live +1, {CYCLES} cycles, baseline {baseline}"
     );
 }
