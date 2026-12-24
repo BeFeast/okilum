@@ -86,24 +86,22 @@ pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
         install_termination(cx);
     }
     cx.set_global(RecoveryStartup(prepared.recovering));
-    let runs = Arc::new(prepared.runs);
+    let runs = prepared.runs;
+    let mut saving = Some(okilum_shell_kit::quit_watchdog::saving());
     cx.on_app_quit(move |cx| {
-        let _saving = okilum_shell_kit::quit_watchdog::saving();
-        let protected = super::reader_editor::protect_all_for_quit(cx);
-        let runs = runs.clone();
-        async move {
-            // A canonical conflict with a durable draft is a clean quit. Failed
-            // draft persistence (or an in-flight move) must retain the safety marker.
-            if !protected {
-                return;
-            }
-            let _saving = okilum_shell_kit::quit_watchdog::saving();
-            for run in runs.iter() {
+        let _saving = saving.take();
+        // A canonical conflict with a durable draft is a clean quit. Failed
+        // draft persistence (or an in-flight move) must retain the safety marker.
+        // Not in the returned future: a stuck window teardown would keep it from
+        // running, and the next launch would take this quit for a crash (#4193).
+        if super::reader_editor::protect_all_for_quit(cx) {
+            for run in &runs {
                 if let Err(error) = run.clean() {
                     diagnostic_error!("Cannot finish Reader launch marker: {error}");
                 }
             }
         }
+        async {}
     })
     .detach();
 }
@@ -122,6 +120,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("bundle");
         let config = root.path().join("config");
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = ran.clone();
         cx.update(|cx| {
             install(&state, Some(&config), cx);
             for directory in [&state, &config] {
@@ -130,8 +130,20 @@ mod tests {
                     1
                 );
             }
+            // The next observer runs before GPUI closes windows and polls futures.
+            let directories = [state.clone(), config.clone()];
+            cx.on_app_quit(move |_| {
+                for directory in &directories {
+                    let mut markers = fs::read_dir(directory.join("reader-runs")).unwrap();
+                    assert!(markers.next().is_none(), "marker outlived its observer");
+                }
+                observed.set(true);
+                async {}
+            })
+            .detach();
             cx.shutdown();
         });
+        assert!(ran.get(), "the checking observer ran");
         for directory in [&state, &config] {
             let next = Run::begin(directory).unwrap();
             assert!(next.stale.is_empty());

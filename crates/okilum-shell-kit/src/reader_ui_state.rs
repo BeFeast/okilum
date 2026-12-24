@@ -665,8 +665,9 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         flush_gate: Arc::new(async_lock::Mutex::new(())),
         pending: None,
     });
-    cx.on_app_quit(|cx| {
-        let _saving = crate::quit_watchdog::saving();
+    let mut saving = Some(crate::quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         record_open_windows(cx);
         flush(cx);
         async {}

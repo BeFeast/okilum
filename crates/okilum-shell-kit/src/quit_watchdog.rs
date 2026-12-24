@@ -4,7 +4,12 @@
 //! (GPU driver and compositor calls), dropping views and the C exit handlers
 //! all run on the main thread without a limit, and one that never returns
 //! leaves a process without a window. The watchdog ends such a process, but
-//! never while a quit observer is saving: a [`Saving`] guard holds it back.
+//! never before every save is done: each live [`Saving`] guard holds it back.
+//!
+//! GPUI runs the quit observers one after another, in registration order, and
+//! there is no callback after the last one. So an observer that saves takes its
+//! guard when it is registered, not when it runs: the save phase is over only
+//! once each of them has run (or was unsubscribed) and dropped its guard.
 //!
 //! Only std is used here, so the module can be tested without GPUI.
 #[cfg(target_os = "linux")]
@@ -17,6 +22,7 @@ use std::{
 // Only Linux arms the watchdog; elsewhere the guards are just counted.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct State {
+    /// Saves still to be done: observers yet to run, and writes in progress.
     saving: usize,
     /// When the quit began, or a save last began or ended.
     progress: Option<Instant>,
@@ -30,8 +36,22 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-/// Held by a quit observer while it writes user data or state. Do not keep it
-/// in the future an observer returns: GPUI polls that after closing windows.
+/// The status of a process the watchdog ended, as `timeout` uses. No save was
+/// lost, but the quit was not clean.
+pub const FORCED_EXIT: i32 = 124;
+
+/// Holds the watchdog back until a save is done. Take it when registering the
+/// quit observer, move it into the callback and drop it once that has written:
+///
+/// ```ignore
+/// let mut saving = Some(quit_watchdog::saving());
+/// cx.on_app_quit(move |cx| {
+///     let _saving = saving.take();
+/// ```
+///
+/// A write handed to another thread needs its own guard, owned by that thread.
+/// Do not keep one in the future an observer returns: GPUI polls that after
+/// closing windows, and may drop it unfinished.
 #[must_use]
 pub struct Saving(());
 
@@ -52,17 +72,15 @@ impl Drop for Saving {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stall {
-    /// A save is still running. It is reported and never interrupted.
+    /// A save is still running or waiting for its turn. It is reported and never interrupted.
     Saving,
     /// Every save is done and the process is about to be ended.
     Teardown,
 }
 
-/// Start the limit: once `grace` passes with no save running or finishing, the
-/// process ends without exit handlers, which can be what hangs. `report` gets
-/// the state of every thread first, for at most a second.
-///
-/// The exit code is 0, since nothing was lost; the report tells the difference.
+/// Start the limit: once every save is done and `grace` passes, the process
+/// ends with [`FORCED_EXIT`] and without exit handlers, which can be what hangs.
+/// `report` gets the state of every thread first, for at most a second.
 #[cfg(target_os = "linux")]
 pub fn arm(
     grace: Duration,
@@ -116,7 +134,7 @@ pub fn arm(
                 let state = state();
                 if state.saving == 0 && stalled(&state) {
                     // SAFETY: `_exit` has no preconditions.
-                    unsafe { _exit(0) }
+                    unsafe { _exit(FORCED_EXIT) }
                 }
             }
         })?;
@@ -174,6 +192,8 @@ mod tests {
         };
         let directory = PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
         let log = directory.join("report");
+        // Registered before the watchdog starts, as the app's observers are.
+        let mut observer = (case == "pending-observer").then(saving);
         if case != "unarmed" {
             arm(GRACE, move |stall, threads| {
                 use std::io::Write;
@@ -192,6 +212,12 @@ mod tests {
         if std::env::var(CASE).unwrap() == "slow-save" {
             let _saving = saving();
             std::thread::sleep(GRACE * 5);
+            std::fs::write(directory.join("saved"), "complete").unwrap();
+        }
+        if observer.is_some() {
+            // The quit stalls before this observer gets its turn.
+            std::thread::sleep(GRACE * 5);
+            let _saving = observer.take();
             std::fs::write(directory.join("saved"), "complete").unwrap();
         }
         std::thread::sleep(Duration::from_secs(60));
@@ -232,7 +258,10 @@ mod tests {
         let control = directory("control");
         assert_eq!(run("unarmed", &control, Duration::from_secs(3)), None);
         let armed = directory("armed");
-        assert_eq!(run("stuck", &armed, Duration::from_secs(20)), Some(0));
+        assert_eq!(
+            run("stuck", &armed, Duration::from_secs(20)),
+            Some(FORCED_EXIT)
+        );
         let report = std::fs::read_to_string(armed.join("report")).unwrap();
         assert!(report.starts_with("Teardown\n"), "{report}");
         assert!(report.contains(" quit-watchdog "), "{report}");
@@ -243,8 +272,17 @@ mod tests {
 
     #[test]
     fn a_save_longer_than_the_limit_is_finished_first() {
-        let path = directory("save");
-        assert_eq!(run("slow-save", &path, Duration::from_secs(20)), Some(0));
+        finishes_its_save("slow-save");
+    }
+
+    #[test]
+    fn an_observer_still_to_run_is_waited_for() {
+        finishes_its_save("pending-observer");
+    }
+
+    fn finishes_its_save(case: &str) {
+        let path = directory(case);
+        assert_eq!(run(case, &path, Duration::from_secs(20)), Some(FORCED_EXIT));
         assert_eq!(
             std::fs::read_to_string(path.join("saved")).unwrap(),
             "complete"
@@ -258,7 +296,10 @@ mod tests {
     #[test]
     fn a_stuck_report_does_not_keep_the_process_alive() {
         let path = directory("report");
-        assert_eq!(run("stuck-report", &path, Duration::from_secs(20)), Some(0));
+        assert_eq!(
+            run("stuck-report", &path, Duration::from_secs(20)),
+            Some(FORCED_EXIT)
+        );
         std::fs::remove_dir_all(path).unwrap();
     }
 }

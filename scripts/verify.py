@@ -215,9 +215,23 @@ def trace_events(root):
     return events
 
 
+# `FORCED_EXIT` in crates/okilum-shell-kit/src/quit_watchdog.rs.
+FORCED_EXIT = 124
+
+
 def quit_stalls(events):
-    """Quits the app's own watchdog had to report; it still exits with 0 (#4193)."""
+    """Quits the app's own watchdog had to report (#4193)."""
     return [event for event in events if event.get('phase') == 'quit_stalled']
+
+
+def check_quit(code, events, check):
+    """Record any stall first, so that a failed quit keeps its diagnosis."""
+    stalls = quit_stalls(events)
+    if stalls:
+        check['quit_stalled'] = stalls
+        print(f'verify: quit stalled: {json.dumps(stalls)}', flush=True)
+    require(code != FORCED_EXIT, 'App hung while quitting and its watchdog ended it')
+    require(code == 0, f'App did not exit cleanly: {code}')
 
 
 def pixels(path, region, expression):
@@ -2545,12 +2559,9 @@ def run_app(args, scenario, output, result):
                                 create_vault_text(outside_dir, step['outside_create'])
                             if step.get('restart'):
                                 rig.keys('q', mods=['ctrl'])
-                                require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
+                                code = proc.wait(timeout=15)
+                                check_quit(code, trace_events(root), check)
                                 proc = None
-                                stalls = quit_stalls(trace_events(root))
-                                if stalls:
-                                    check['quit_stalled'] = stalls
-                                    print(f'verify: quit stalled: {json.dumps(stalls)}', flush=True)
                             if 'reopen' in step:
                                 proc.terminate()
                                 proc.wait(timeout=15)

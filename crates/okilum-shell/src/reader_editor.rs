@@ -872,8 +872,9 @@ impl Reader {
                     this.save_source_in_background(window, cx);
                 }
             }));
-        self._subs.push(cx.on_app_quit(|this, cx| {
-            let _saving = okilum_shell_kit::quit_watchdog::saving();
+        let mut saving = Some(okilum_shell_kit::quit_watchdog::saving());
+        self._subs.push(cx.on_app_quit(move |this, cx| {
+            let _saving = saving.take();
             this.save_source(cx);
             async {}
         }));

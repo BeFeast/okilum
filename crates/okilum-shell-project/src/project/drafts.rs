@@ -3,6 +3,7 @@
 use super::*;
 use super::{composer::TypedScope, message_types::DraftMetadata};
 use futures::channel::oneshot;
+use okilum_shell_kit::quit_watchdog::{self, Saving};
 use okilum_t3::chat_drafts::{Attachment, Draft, Snapshot, Store};
 use std::sync::{mpsc, Mutex, OnceLock};
 
@@ -69,7 +70,9 @@ pub(super) struct DraftCheckpoint {
 enum Work {
     Save(Arc<Mutex<Pending>>),
     Flush(Arc<Mutex<Pending>>, oneshot::Sender<Result<(), String>>),
-    Drain(oneshot::Sender<Result<(), String>>),
+    /// The guard is the worker's: a quit is not forced before it gets here,
+    /// even when GPUI stopped waiting for the reply (#4193).
+    Drain(oneshot::Sender<Result<(), String>>, Saving),
 }
 
 struct Pending {
@@ -131,7 +134,7 @@ fn queue() -> std::io::Result<mpsc::Sender<Work>> {
                         failed |= result.is_err();
                         let _ = reply.send(result);
                     }
-                    Work::Drain(reply) => {
+                    Work::Drain(reply, _saving) => {
                         let _ = reply.send(if failed {
                             Err("A Manager draft could not be saved".into())
                         } else {
@@ -143,6 +146,15 @@ fn queue() -> std::io::Result<mpsc::Sender<Work>> {
         })?;
     let _ = QUEUE.set(sender.clone());
     Ok(sender)
+}
+
+/// Ask for a reply once all work queued so far is on disk.
+fn drain() -> DiskBarrier {
+    let (reply, barrier) = oneshot::channel();
+    if let Ok(sender) = queue() {
+        let _ = sender.send(Work::Drain(reply, quit_watchdog::saving()));
+    }
+    barrier
 }
 
 struct Writer {
@@ -162,18 +174,15 @@ fn install_shutdown(cx: &mut App) {
         return;
     }
     cx.set_global(Writers::default());
-    cx.on_app_quit(|cx| {
-        let _saving = okilum_shell_kit::quit_watchdog::saving();
+    let mut saving = Some(quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         let views = cx.global::<Writers>().views.clone();
         for view in views {
             let _ = view.update(cx, |view, cx| view.draft_capture(cx));
         }
         // This FIFO barrier follows work from both live and released windows.
-        let (reply, barrier) = oneshot::channel();
-        if let Ok(sender) = queue() {
-            let _ = sender.send(Work::Drain(reply));
-        }
-        let barrier = wait_for_disk(barrier, cx.background_executor());
+        let barrier = wait_for_disk(drain(), cx.background_executor());
         async move {
             if !matches!(barrier.await, Ok(Ok(()))) {
                 diagnostic_error!("Manager draft could not be flushed before quit");
@@ -948,8 +957,7 @@ mod tests {
             stores.push(store);
             drop(writer);
         }
-        let (reply, barrier) = oneshot::channel();
-        queue().unwrap().send(Work::Drain(reply)).unwrap();
+        let barrier = drain();
         // Other tests deliberately inject persistence failures into the shared
         // queue. This test checks its own retained writes and releases directly.
         let _ = futures::executor::block_on(barrier).unwrap();
@@ -963,6 +971,59 @@ mod tests {
                 format!("Retained after close {n}")
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    const QUIT_DIRECTORY: &str = "OKILUM_DRAFT_QUIT_DIRECTORY";
+    #[cfg(target_os = "linux")]
+    const QUIT_DRAFT: &str = "Written after GPUI stopped waiting";
+
+    #[cfg(target_os = "linux")]
+    fn quit_store(directory: &std::path::Path) -> Store<Attachment> {
+        let env = Environment::new("qa", "https://drafts.invalid").unwrap();
+        Store::new(directory, &env, "project", "thread")
+    }
+
+    /// Runs only as a subprocess: a quit that hangs while the disk is slow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slow_drain_quit_child() {
+        let Some(directory) = std::env::var_os(QUIT_DIRECTORY) else {
+            return;
+        };
+        let grace = std::time::Duration::from_millis(300);
+        let store = quit_store(std::path::Path::new(&directory));
+        let writer = Writer::new(store.clone(), store.load().unwrap()).unwrap();
+        // The worker needs this lock to write, so it is held up here.
+        let disk = writer.pending.lock().unwrap();
+        writer.save(ChatDraft {
+            text: QUIT_DRAFT.into(),
+            attachments: vec![],
+        });
+        quit_watchdog::arm(grace, |_, _| {}).unwrap();
+        // GPUI timed out and dropped the observer's future.
+        drop(drain());
+        std::thread::sleep(grace * 5);
+        drop(disk);
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::process::exit(9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_forced_quit_waits_for_the_disk_worker_to_drain() {
+        let state = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::slow_drain_quit_child")])
+            .env(QUIT_DIRECTORY, state.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(quit_watchdog::FORCED_EXIT));
+        let saved = quit_store(state.path()).load().unwrap();
+        assert_eq!(saved.draft.text, QUIT_DRAFT);
     }
 
     fn typed_local(text: &str, kind: okilum_t3::message_types::MessageType) -> LocalDraft {

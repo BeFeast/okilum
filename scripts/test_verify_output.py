@@ -76,6 +76,28 @@ class VerifyOutputTests(unittest.TestCase):
         self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}, stall, {}]), [stall])
         self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}]), [])
 
+    def test_forced_exit_fails_a_restart_and_keeps_its_trace(self):
+        stall = {'phase': 'quit_stalled', 'details': {'during': 'teardown', 'threads': []}}
+        check = {}
+        with redirect_stdout(io.StringIO()) as out, \
+             self.assertRaisesRegex(AssertionError, 'watchdog'):
+            verify_mod.check_quit(verify_mod.FORCED_EXIT, [stall], check)
+        self.assertEqual(check['quit_stalled'], [stall])
+        self.assertIn('quit_stalled', out.getvalue())
+        # The status is enough when the report itself was lost.
+        with self.assertRaisesRegex(AssertionError, 'watchdog'):
+            verify_mod.check_quit(verify_mod.FORCED_EXIT, [], {})
+        with self.assertRaisesRegex(AssertionError, 'cleanly: 1'):
+            verify_mod.check_quit(1, [], {})
+        check = {}
+        verify_mod.check_quit(0, [{'phase': 'app_quit'}], check)
+        self.assertEqual(check, {})
+
+    def test_forced_exit_status_matches_the_app(self):
+        source = (VERIFY_PATH.parents[1]
+                  / 'crates/okilum-shell-kit/src/quit_watchdog.rs').read_text(encoding='utf-8')
+        self.assertIn(f'pub const FORCED_EXIT: i32 = {verify_mod.FORCED_EXIT};', source)
+
     def test_pass_summary_is_compact(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)
