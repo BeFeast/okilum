@@ -815,3 +815,18 @@ fn an_echoed_report_id_does_not_reach_the_error_text() {
         );
     }
 }
+
+#[test]
+fn a_renamed_draft_keeps_its_files_and_refuses_the_old_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Outbox::new(root.path().join("old"));
+    store.save(draft(), Some(b"screenshot")).unwrap();
+    let mut stale = store.clone();
+    store.rename("new").unwrap();
+    assert!(stale.save(draft(), None).is_err());
+    store.save(draft(), Some(b"screenshot")).unwrap();
+    let (loaded, saved) = Outbox::load::<serde_json::Value>(root.path().join("new")).unwrap();
+    assert_eq!(loaded.screenshot(&saved).unwrap().unwrap(), b"screenshot");
+    assert!(Outbox::load::<serde_json::Value>(root.path().join("old")).is_err());
+    assert!(store.rename("new").is_err());
+}

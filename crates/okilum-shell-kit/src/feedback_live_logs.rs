@@ -18,6 +18,8 @@ pub struct FeedbackLiveLogsView {
     max_bytes: usize,
     /// The first attempt's lines while a retry repeats them (#4135).
     repeated: Option<LogSelection>,
+    /// Whether `snapshot` holds those lines; the log may have lost them.
+    shows_repeated: bool,
     open: bool,
     selected: Option<Category>,
     snapshot: LiveLogSnapshot,
@@ -39,6 +41,7 @@ impl FeedbackLiveLogsView {
             log_path,
             max_bytes,
             repeated: None,
+            shows_repeated: false,
             open: true,
             selected: None,
             snapshot: LiveLogSnapshot::default(),
@@ -96,7 +99,21 @@ impl FeedbackLiveLogsView {
         &self.snapshot
     }
 
+    /// Whether the panel shows the first attempt's lines, not the live tail.
+    pub fn shows_repeated(&self) -> bool {
+        self.shows_repeated
+    }
+
+    pub fn title(&self) -> &'static str {
+        if self.shows_repeated {
+            "Logs of the first attempt"
+        } else {
+            "Live Logs"
+        }
+    }
+
     pub fn refresh_now(&mut self) {
+        self.shows_repeated = false;
         let Some(path) = self.log_path.as_deref() else {
             self.snapshot = LiveLogSnapshot::default();
             self.stamp = None;
@@ -105,8 +122,9 @@ impl FeedbackLiveLogsView {
         };
         let stamp = FileStamp::of(path);
         match LiveLogSnapshot::load_selection(path, self.max_bytes, self.repeated.as_ref()) {
-            Ok(snapshot) => {
+            Ok((snapshot, shows_repeated)) => {
                 self.snapshot = snapshot;
+                self.shows_repeated = shows_repeated;
                 self.stamp = stamp;
                 self.error = None;
             }
@@ -119,9 +137,16 @@ impl FeedbackLiveLogsView {
     }
 
     pub fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let showed_repeated = self.shows_repeated;
         self.refresh_now();
         if self.error.is_some() {
             self.copied_note = None;
+            cx.notify();
+            return;
+        }
+        if showed_repeated && !self.shows_repeated {
+            self.copied_note =
+                Some("Not copied: the log changed. Review it and copy again.".into());
             cx.notify();
             return;
         }
@@ -180,9 +205,13 @@ impl FeedbackLiveLogsView {
                 }
                 view.stamp = stamp;
                 match result {
-                    Ok(snapshot) => {
-                        if view.snapshot != snapshot || view.error.is_some() {
+                    Ok((snapshot, shows_repeated)) => {
+                        if view.snapshot != snapshot
+                            || view.shows_repeated != shows_repeated
+                            || view.error.is_some()
+                        {
                             view.snapshot = snapshot;
+                            view.shows_repeated = shows_repeated;
                             view.error = None;
                             cx.notify();
                         }
@@ -191,6 +220,7 @@ impl FeedbackLiveLogsView {
                         let message = error.to_string();
                         if view.error.as_deref() != Some(message.as_str()) {
                             view.snapshot = LiveLogSnapshot::default();
+                            view.shows_repeated = false;
                             view.error = Some(message);
                             cx.notify();
                         }
@@ -303,13 +333,12 @@ impl Render for FeedbackLiveLogsView {
                     .w_full()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                        if self.repeated.is_some() {
-                            "Logs of the first attempt"
-                        } else {
-                            "Live Logs"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.title()),
+                    )
                     .child(
                         div()
                             .text_xs()

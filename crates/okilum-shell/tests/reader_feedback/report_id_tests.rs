@@ -517,17 +517,14 @@ fn a_first_selection_that_left_the_log_is_not_replaced_unseen(cx: &mut TestAppCo
     write_text(&view, &mut feedback, "Truncated log");
     click(&mut feedback, "feedback-send");
     failure(&view, &feedback);
-    let path = f.directory.path().join("state/reader-diagnostic.log");
-    std::fs::write(path, "a new log\n").unwrap();
+    replace_log(&f);
     click(&mut feedback, "feedback-send");
-    let error = failure(&view, &feedback);
-    assert!(
-        error.contains("Not sent") && error.contains("Review"),
-        "{error}"
-    );
+    assert!(feedback.debug_bounds("feedback-log-review").is_some());
+    // The warning about the first attempt stays.
+    assert!(failure(&view, &feedback).contains("Delivery is uncertain"));
     assert_eq!(server.requests().len(), 1);
     let shown = shown_log(&view, &mut feedback);
-    assert!(shown.contains("a new log"));
+    assert!(shown.contains(REPLACED));
     click(&mut feedback, "feedback-send");
     failure(&view, &feedback);
     assert_eq!(server.requests()[1].field("log"), shown);
@@ -577,6 +574,21 @@ fn a_draft_rewritten_by_an_older_build_keeps_its_id(cx: &mut TestAppContext) {
     click(&mut feedback, "feedback-send");
     failure(&view, &feedback);
     restart(reader, feedback, view);
+    older_build_rewrites(&f);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    log(&f, "written since");
+    click(&mut feedback, "feedback-send");
+    // The older build also dropped the first selection: recognized by its ID,
+    // refused for its other contents, and no silent second issue.
+    assert!(failure(&view, &feedback).contains("already has an earlier version"));
+    let requests = server.requests();
+    assert_eq!(id(&requests[0]), id(&requests[1]));
+    assert_eq!(server.issues().len(), 1);
+}
+
+fn older_build_rewrites(f: &Fixture) {
     let draft = std::fs::read_dir(&f.drafts)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -591,15 +603,139 @@ fn a_draft_rewritten_by_an_older_build_keeps_its_id(cx: &mut TestAppContext) {
     let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     saved.as_object_mut().unwrap().remove("submission").unwrap();
     std::fs::write(draft.join(format!("{}.json", last + 1)), saved.to_string()).unwrap();
+}
+
+#[gpui::test]
+fn an_older_build_does_not_bring_a_retired_id_back(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "First text");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    write_text(&view, &mut feedback, "Second text");
+    click(&mut feedback, "feedback-send");
+    assert!(failure(&view, &feedback).contains("already has an earlier version"));
+    let retired = id(&server.requests()[0]).to_owned();
+    restart(reader, feedback, view);
+    older_build_rewrites(&f);
     let (view, mut feedback) = open(reader);
     connect(&view, &mut feedback, &server.endpoint);
     click(&mut feedback, "feedback-reopen-draft-0");
-    log(&f, "written since");
     click(&mut feedback, "feedback-send");
-    // The older build also dropped the first selection: recognized by its ID,
-    // refused for its other contents, and no silent second issue.
-    assert!(failure(&view, &feedback).contains("already has an earlier version"));
-    let requests = server.requests();
-    assert_eq!(id(&requests[0]), id(&requests[1]));
-    assert_eq!(server.issues().len(), 1);
+    assert_eq!(issue(&view, &feedback), 2, "no second conflict");
+    assert_ne!(id(&server.requests()[2]), retired);
+}
+
+const REPLACED: &str = "opened other-private-name.md after the log was replaced";
+
+fn replace_log(f: &Fixture) {
+    let path = f.directory.path().join("state/reader-diagnostic.log");
+    std::fs::write(path, format!("{REPLACED}\n")).unwrap();
+}
+fn panel(view: &View, visual: &VisualTestContext) -> (&'static str, String) {
+    view.read_with(visual, |view, cx| {
+        let panel = view.live_logs.read(cx);
+        (panel.title(), panel.snapshot().attachment_text.clone())
+    })
+}
+/// A retry is due, and the log is replaced before the panel polls again.
+fn log_replaced_after_the_first_attempt(
+    f: &Fixture,
+    reader: &mut VisualTestContext,
+) -> (View, VisualTestContext) {
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    feedback.simulate_resize(size(px(600.), px(1600.)));
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Replaced log");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    replace_log(f);
+    let (title, shown) = panel(&view, &feedback);
+    assert_eq!(title, "Logs of the first attempt");
+    assert!(!shown.contains(REPLACED), "not shown yet");
+    (view, feedback)
+}
+fn asks_for_a_review(view: &View, visual: &mut VisualTestContext) {
+    assert!(visual.debug_bounds("feedback-log-review").is_some());
+    let (title, shown) = panel(view, visual);
+    assert_eq!(title, "Live Logs");
+    assert!(shown.contains(REPLACED));
+}
+
+#[gpui::test]
+fn copy_does_not_release_a_replaced_log_unseen(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let (view, mut feedback) = log_replaced_after_the_first_attempt(&f, reader);
+    let copied = |visual: &mut VisualTestContext| {
+        click(visual, "feedback-copy");
+        visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+    };
+    feedback.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+    assert_eq!(copied(&mut feedback), "before");
+    asks_for_a_review(&view, &mut feedback);
+    assert!(
+        copied(&mut feedback).contains(REPLACED),
+        "shown, then copied"
+    );
+    assert!(feedback.debug_bounds("feedback-log-review").is_none());
+}
+
+#[gpui::test]
+fn copy_diagnostics_does_not_release_a_replaced_log_unseen(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let (view, mut feedback) = log_replaced_after_the_first_attempt(&f, reader);
+    let copied = |visual: &mut VisualTestContext| {
+        view.update(visual, |view, cx| {
+            view.live_logs
+                .update(cx, |logs, cx| logs.copy_diagnostics(cx))
+        });
+        visual.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+    };
+    feedback.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
+    assert_eq!(copied(&mut feedback), "before");
+    assert_eq!(panel(&view, &feedback).0, "Live Logs");
+    assert!(
+        copied(&mut feedback).contains(REPLACED),
+        "shown, then copied"
+    );
+}
+
+#[gpui::test]
+fn export_does_not_release_a_replaced_log_unseen(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let (view, mut feedback) = log_replaced_after_the_first_attempt(&f, reader);
+    let exported = || -> Vec<String> {
+        let root = okilum_shell_feedback::feedback_root(f.drafts.parent().unwrap());
+        let Ok(reports) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        reports
+            .filter_map(|report| {
+                std::fs::read_to_string(report.unwrap().path().join("diagnostics.json")).ok()
+            })
+            .collect()
+    };
+    click(&mut feedback, "feedback-export-report");
+    assert_eq!(exported(), Vec::<String>::new());
+    asks_for_a_review(&view, &mut feedback);
+    click(&mut feedback, "feedback-export-report");
+    let exported = exported();
+    assert_eq!(exported.len(), 1);
+    assert!(exported[0].contains(REPLACED), "shown, then exported");
+}
+
+#[gpui::test]
+fn the_log_panel_names_what_it_shows(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let (view, mut feedback) = log_replaced_after_the_first_attempt(&f, reader);
+    feedback
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1100));
+    draw(&mut feedback);
+    let (title, shown) = panel(&view, &feedback);
+    assert!(shown.contains(REPLACED), "the panel has polled");
+    assert_eq!(title, "Live Logs");
 }

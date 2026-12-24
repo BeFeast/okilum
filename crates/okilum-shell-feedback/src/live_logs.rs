@@ -82,17 +82,18 @@ pub struct LiveLogSnapshot {
 impl LiveLogSnapshot {
     /// Load the bounded tail using the exact same routine as the `log` attachment.
     pub fn load(path: &Path, max_bytes: usize) -> Result<Self> {
-        Self::load_selection(path, max_bytes, None)
+        Ok(Self::load_selection(path, max_bytes, None)?.0)
     }
 
-    /// Load what a retry attaches: the lines of the first attempt, if any.
+    /// Load the lines of the first attempt, or the current tail when the log no
+    /// longer has them. The flag tells whether they are the first attempt's.
     pub fn load_selection(
         path: &Path,
         max_bytes: usize,
         repeated: Option<&model::LogSelection>,
-    ) -> Result<Self> {
-        let (attachment_text, _) = model::read_log_selection(path, max_bytes, repeated)?;
-        Ok(Self::parse(attachment_text))
+    ) -> Result<(Self, bool)> {
+        let (attachment_text, selection) = model::read_log_selection(path, max_bytes, repeated)?;
+        Ok((Self::parse(attachment_text), repeated == Some(&selection)))
     }
 
     pub fn parse(attachment_text: String) -> Self {

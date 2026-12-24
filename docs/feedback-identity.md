@@ -80,8 +80,9 @@ says otherwise, an edited draft is still the same report. It changes only
   tracker, and an explicit Retry sends it as a separate report.
 
 Drafts of older builds have no saved ID. They take the random UUID of their
-folder, so all later attempts agree. New drafts name their folder after the ID, so
-it also survives an older build that rewrites the draft. A repetition of an attempt that an older
+folder, so all later attempts agree. New drafts name their folder after the ID, and
+the folder is renamed with it, so the ID also survives an older build that rewrites
+the draft. If the rename fails, such a rewrite costs one more 409 and Retry. A repetition of an attempt that an older
 build made cannot be recognized, because that attempt carried no ID.
 
 The ID is separate from the installation ID and is not part of the metadata,
@@ -96,9 +97,11 @@ log", or unticking the log, drops it: the form shows the current log and system
 details again and they are sent. The report has then changed, its ID has not, and
 a server that has the first version answers with 409.
 
-If the log no longer has the region, or its size limit was changed, the selection
-is dropped too. When that is found only on Retry, nothing is sent and the user is
-asked to review the current log. After a failed connection nothing reached a
+If the log no longer has the region, the selection is dropped. Retry, Copy report
+and export then release nothing: the form shows the current log and system details
+and asks for the action once more. `FeedbackView::report` is the only place that
+builds a report and refuses to substitute other lines. Copy Diagnostics in the log
+panel stops the same way. A new size limit shows the current log at once. After a failed connection nothing reached a
 server, and the next attempt collects both anew.
 
 The user's own attachment choices, the retry deadline and the uncertain state

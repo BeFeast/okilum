@@ -34,6 +34,29 @@ impl Outbox {
             revision: 0,
         }
     }
+    /// Move the draft to another folder in the same root. A window or process
+    /// that still has the old folder open is refused on its next save.
+    pub fn rename(&mut self, name: &str) -> Result<()> {
+        let root = self
+            .directory
+            .parent()
+            .context("Missing Feedback draft root")?;
+        let _lock = retention::lock(root)?;
+        ensure!(
+            self.latest()? == self.revision,
+            "Feedback draft has a newer revision."
+        );
+        let directory = root.join(name);
+        ensure!(
+            !directory.try_exists()?,
+            "Feedback draft folder already exists."
+        );
+        fs::rename(&self.directory, &directory)?;
+        #[cfg(unix)]
+        fs::File::open(root)?.sync_all()?;
+        self.directory = directory;
+        Ok(())
+    }
     fn latest(&self) -> Result<u64> {
         if !self.directory.try_exists()? {
             return Ok(0);
