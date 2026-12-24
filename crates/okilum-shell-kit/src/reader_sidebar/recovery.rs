@@ -6,9 +6,10 @@
 use super::{Section, State, RECENT_KEPT};
 use anyhow::{Context as _, Result};
 use okilum_core::link_rewrite::moved_path;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ const PROJECTS_KEPT: usize = 32;
 pub enum Choice {
     Area,
     Drafts,
+    Hidden,
     NavVault,
     NowCollapsed,
     NowExpanded,
@@ -85,37 +87,100 @@ impl PartialEq for Session {
     }
 }
 
-/// Final saves not finished yet, by file.
-static CLOSING: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
-
-fn closing() -> MutexGuard<'static, BTreeMap<PathBuf, usize>> {
-    CLOSING.lock().unwrap_or_else(|error| error.into_inner())
+/// The saves one load of a sidebar asked for. Only the latest counts, and it
+/// is pending until it has reached the file.
+#[derive(Debug, Default)]
+pub struct Saves {
+    latest: AtomicU64,
+    saved: AtomicU64,
 }
 
-/// The last attempt of a session to add its changes. While it exists, a new
-/// session of the same file neither reads nor recovers it.
-pub struct FinalSave {
-    state: State,
-    path: PathBuf,
-}
+impl Saves {
+    /// Number the next save; older ones are void.
+    pub fn next(&self) -> u64 {
+        self.latest.fetch_add(1, SeqCst) + 1
+    }
 
-impl FinalSave {
-    pub fn commit(self) -> Result<()> {
-        let file = super::saving(&self.path);
-        let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
-        self.state.commit(&self.path, || {}).map(drop)
+    pub fn is_latest(&self, sequence: u64) -> bool {
+        self.latest.load(SeqCst) == sequence
+    }
+
+    pub fn saved(&self, sequence: u64) {
+        self.saved.fetch_max(sequence, SeqCst);
+    }
+
+    /// Everything asked for so far is in the file.
+    pub fn settled(&self) {
+        self.saved(self.latest.load(SeqCst));
+    }
+
+    fn pending(&self) -> bool {
+        self.saved.load(SeqCst) < self.latest.load(SeqCst)
     }
 }
 
-impl Drop for FinalSave {
-    fn drop(&mut self) {
+/// The last attempt of a session to save its changes.
+#[derive(Clone)]
+struct Final {
+    state: State,
+    saves: Arc<Saves>,
+    /// The save it takes over, which may have finished meanwhile.
+    sequence: u64,
+}
+
+impl Final {
+    fn save(mut self, path: &Path) -> Result<()> {
+        if self.state.is_unread() {
+            return self.state.commit(path, || {}).map(drop);
+        }
+        if self.saves.saved.load(SeqCst) >= self.sequence {
+            return Ok(());
+        }
+        // The vault may be gone by now: its next save identifies new entries.
+        let previous = State::read(path).context("The saved sidebar state is kept")?;
+        self.state.path_identities = previous.unwrap_or_default().path_identities;
+        self.state.save(path)
+    }
+}
+
+/// Final saves not finished yet, by file, in the order the sessions ended.
+/// While there are any, a new session of the file starts unread.
+static CLOSING: Mutex<BTreeMap<PathBuf, VecDeque<Final>>> = Mutex::new(BTreeMap::new());
+
+fn closing() -> MutexGuard<'static, BTreeMap<PathBuf, VecDeque<Final>>> {
+    CLOSING.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Run the final saves of `path`, oldest first, whichever task got here. The
+/// caller holds the lock of the file.
+fn finish(path: &Path) {
+    loop {
+        let next = closing().get(path).and_then(|queue| queue.front().cloned());
+        let Some(next) = next else {
+            return;
+        };
+        if let Err(error) = next.save(path) {
+            diagnostic_error!("Could not save sidebar state: {error:#}");
+        }
         let mut closing = closing();
-        if let Some(count) = closing.get_mut(&self.path) {
-            *count -= 1;
-            if *count == 0 {
-                closing.remove(&self.path);
+        if let Some(queue) = closing.get_mut(path) {
+            queue.pop_front();
+            if queue.is_empty() {
+                closing.remove(path);
             }
         }
+    }
+}
+
+/// A registered final save, to be run off the UI thread.
+pub struct FinalSave(PathBuf);
+
+impl FinalSave {
+    /// Returns once this save and those registered before it are done.
+    pub fn commit(self) {
+        let file = super::saving(&self.0);
+        let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
+        finish(&self.0);
     }
 }
 
@@ -181,8 +246,9 @@ impl State {
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let closed = self.unread.as_ref().is_none_or(|s| s.shared().closed);
-        if closed || closing().contains_key(path) {
+        // Earlier sessions first; this one need not wait for their tasks.
+        finish(path);
+        if self.unread.as_ref().is_none_or(|s| s.shared().closed) {
             return None;
         }
         self.commit(path, || {})
@@ -237,14 +303,23 @@ impl State {
         Some(changed)
     }
 
-    /// End an unread session. Its older snapshots are void from here on.
-    pub fn close(&self, path: PathBuf) -> Option<FinalSave> {
-        self.unread.as_ref()?.shared().closed = true;
-        *closing().entry(path.clone()).or_default() += 1;
-        Some(FinalSave {
+    /// End the session. If it is unread or has a pending save, register its
+    /// final save; otherwise the file is left as it is, since another window
+    /// may have saved it. Older snapshots and saves are void from here on.
+    pub fn close(&self, path: &Path, saves: &Arc<Saves>) -> Option<FinalSave> {
+        match &self.unread {
+            Some(session) => session.shared().closed = true,
+            None if saves.pending() => {}
+            None => return None,
+        }
+        let last = Final {
             state: self.clone(),
-            path,
-        })
+            saves: saves.clone(),
+            sequence: saves.next() - 1,
+        };
+        let mut closing = closing();
+        closing.entry(path.to_owned()).or_default().push_back(last);
+        Some(FinalSave(path.to_owned()))
     }
 
     /// Put this session's changes into the `saved` state. Whatever was not
@@ -321,7 +396,9 @@ impl State {
             if mine.properties_collapsed || chosen(&Section::Properties) {
                 next.properties_collapsed = mine.properties_collapsed;
             }
-            next.show_hidden |= mine.show_hidden;
+            if mine.show_hidden || session.chose(Choice::Hidden, "") {
+                next.show_hidden = mine.show_hidden;
+            }
         }
         // A baseline taken without the saved one dates every note as old.
         if !next.baseline_taken {

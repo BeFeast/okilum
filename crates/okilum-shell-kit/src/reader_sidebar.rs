@@ -352,18 +352,15 @@ impl State {
 
     /// Save from a background task. Saves are serialized and a snapshot older
     /// than the latest requested one is dropped, so disk never goes backwards.
-    pub fn save_ordered(
-        &self,
-        path: &Path,
-        sequence: u64,
-        latest: &std::sync::atomic::AtomicU64,
-    ) -> Result<()> {
+    pub fn save_ordered(&self, path: &Path, sequence: u64, saves: &recovery::Saves) -> Result<()> {
         let file = saving(path);
         let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
-        if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
+        if !saves.is_latest(sequence) {
             return Ok(());
         }
-        self.save(path)
+        self.save(path)?;
+        saves.saved(sequence);
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

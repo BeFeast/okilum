@@ -1237,3 +1237,77 @@ fn issue4245_a_late_recovery_is_not_taken_by_the_next_visit(cx: &mut TestAppCont
         assert_eq!(saved.pins(), ["b.md", "d.md", "note.md"], "{steps} steps");
     }
 }
+
+/// The sidebar was read, and then one save fails. The change stays pending
+/// until `then` happens with the file readable again.
+fn save_fails_once(
+    cx: &mut TestAppContext,
+    then: impl FnOnce(TitleNavReader, &mut VisualTestContext, &Path),
+) {
+    let saved = SavedPins::new();
+    let other = saved.fixture.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (reader, visual) = saved.open(cx);
+    // Saves that belong to the start must not stand in for the retry.
+    pass(visual, 100);
+    saved.fail();
+    reader.toggle_pin(visual, "a.md");
+    reader.toggle_pin(visual, "c.md");
+    visual.run_until_parked();
+    assert!(saved.file.is_dir(), "control: the save was refused");
+    saved.return_access();
+    then(reader, visual, &other);
+    visual.run_until_parked();
+    assert_eq!(saved.pins(), ["b.md", "c.md"]);
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_tried_again(cx: &mut TestAppContext) {
+    save_fails_once(cx, |_, visual, _| pass(visual, 2));
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_at_quit(cx: &mut TestAppContext) {
+    save_fails_once(cx, |_, visual, _| visual.quit());
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_when_the_window_closes(cx: &mut TestAppContext) {
+    save_fails_once(cx, |reader, visual, _| {
+        drop(reader);
+        visual.update(|window, _| window.remove_window());
+    });
+}
+
+#[gpui::test]
+fn issue4245_a_failed_save_is_made_when_the_vault_is_left(cx: &mut TestAppContext) {
+    save_fails_once(cx, |reader, visual, other| {
+        reader.switch_sidebar(visual, other)
+    });
+}
+
+/// Without a pending change the end of a session writes nothing: another
+/// window may have saved newer pins.
+#[gpui::test]
+fn issue4245_a_session_without_a_pending_change_writes_nothing_at_its_end(cx: &mut TestAppContext) {
+    for recovered in [false, true] {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        if recovered {
+            saved.fail();
+        }
+        let (reader, visual) = saved.open(&mut cx);
+        if recovered {
+            saved.return_access();
+        }
+        reader.toggle_pin(visual, "c.md");
+        pass(visual, 100);
+        assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"]);
+        let mut newer = reader_sidebar::State::default();
+        newer.toggle_pin("d.md");
+        newer.save(&saved.file).unwrap();
+        let before = std::fs::read(&saved.file).unwrap();
+        visual.quit();
+        assert_eq!(std::fs::read(&saved.file).unwrap(), before, "{recovered}");
+    }
+}

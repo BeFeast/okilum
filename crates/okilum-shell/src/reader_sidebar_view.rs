@@ -314,20 +314,30 @@ impl Reader {
         let Some(path) = self.sidebar_path.clone() else {
             return;
         };
-        let latest = self.sidebar_save_sequence.clone();
-        let sequence = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let saves = self.sidebar_saves.clone();
+        let sequence = saves.next();
         if self.sidebar.is_unread() {
-            return Self::recover_sidebar(path, sequence, latest, cx);
+            return Self::recover_sidebar(path, sequence, saves, cx);
         }
         let state = self.sidebar.clone();
         let root = self.vault_root.clone();
         let navigation = self.navigation_paths();
+        let executor = cx.background_executor().clone();
         cx.background_executor()
             .spawn(async move {
-                if let Err(error) = reader_path_moves::save_sidebar(
-                    state, &path, &root, navigation, sequence, &latest,
-                ) {
-                    diagnostic_error!("Could not save sidebar state: {error:#}");
+                for pause in reader_sidebar::recovery::ATTEMPTS {
+                    if !pause.is_zero() {
+                        executor.timer(pause).await;
+                    }
+                    let (state, navigation) = (state.clone(), navigation.clone());
+                    match reader_path_moves::save_sidebar(
+                        state, &path, &root, navigation, sequence, &saves,
+                    ) {
+                        Ok(()) => return,
+                        Err(error) => {
+                            diagnostic_error!("Could not save sidebar state: {error:#}")
+                        }
+                    }
                 }
             })
             .detach();
@@ -339,7 +349,7 @@ impl Reader {
     fn recover_sidebar(
         path: PathBuf,
         sequence: u64,
-        latest: Arc<std::sync::atomic::AtomicU64>,
+        saves: Arc<reader_sidebar::recovery::Saves>,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
@@ -347,7 +357,7 @@ impl Reader {
                 if !pause.is_zero() {
                     cx.background_executor().timer(pause).await;
                 }
-                if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
+                if !saves.is_latest(sequence) {
                     return;
                 }
                 let Ok(Some(snapshot)) = this.read_with(cx, |this, _| {
@@ -368,6 +378,8 @@ impl Reader {
                     if let Some(changed) = this.sidebar.settle(&snapshot, saved) {
                         if changed {
                             this.save_sidebar(cx);
+                        } else {
+                            this.sidebar_saves.settled();
                         }
                         // First sightings and removals come from the file.
                         this.inbox_source = None;
@@ -381,22 +393,17 @@ impl Reader {
         .detach();
     }
 
-    /// The window, the vault or the app closes on a state that is still
-    /// unread: the last chance to keep what was pinned in it. Quit waits for
-    /// this only as long as for any other observer.
-    pub(super) fn finish_unread_sidebar(&mut self, cx: &App) -> Task<()> {
-        if !self.sidebar.is_unread() {
-            return Task::ready(());
-        }
-        let path = self.sidebar_path.take();
-        let Some(last) = path.and_then(|path| self.sidebar.close(path)) else {
+    /// The window, the vault or the app closes: the last chance for a state
+    /// that is still unread or whose latest save has not succeeded. Quit waits
+    /// for this only as long as for any other observer.
+    pub(super) fn finish_sidebar(&mut self, cx: &App) -> Task<()> {
+        let path = self.sidebar_path.as_deref();
+        let Some(last) = path.and_then(|path| self.sidebar.close(path, &self.sidebar_saves)) else {
             return Task::ready(());
         };
-        cx.background_executor().spawn(async move {
-            if let Err(error) = last.commit() {
-                diagnostic_error!("Could not save sidebar state: {error:#}");
-            }
-        })
+        self.sidebar_path = None;
+        self.sidebar_saves = Arc::default();
+        cx.background_executor().spawn(async move { last.commit() })
     }
 
     pub(super) fn note_opened(&mut self, cx: &mut Context<Self>) {
@@ -434,7 +441,7 @@ impl Reader {
             return;
         }
         let first = self.sidebar_path.is_none();
-        self.finish_unread_sidebar(cx).detach();
+        self.finish_sidebar(cx).detach();
         let mut state = path
             .as_deref()
             .map(reader_sidebar::State::open)
@@ -460,6 +467,8 @@ impl Reader {
     /// Show hidden files (#395): per root, remembered with the sidebar.
     pub(super) fn toggle_hidden_files(&mut self, cx: &mut Context<Self>) {
         self.sidebar.show_hidden = !self.sidebar.show_hidden;
+        self.sidebar
+            .chose(reader_sidebar::recovery::Choice::Hidden, "");
         self.tree.set_show_hidden(self.sidebar.show_hidden);
         self.tree_revealed.clear();
         self.save_sidebar(cx);

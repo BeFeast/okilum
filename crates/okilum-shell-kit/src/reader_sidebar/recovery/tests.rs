@@ -110,7 +110,7 @@ fn choices_of_the_session_win_and_lists_are_joined() {
     state.recent_t3_projects = strings(&["t2"]);
     state.nav_all_vault.insert("P3".into());
     outage.end();
-    state.close(outage.path.clone()).unwrap().commit().unwrap();
+    state.close(&outage.path, &Arc::default()).unwrap().commit();
 
     let after = State::load(&outage.path);
     assert_eq!(after.pinned, ["Work", "b.md", "new.md"]);
@@ -303,15 +303,16 @@ fn a_final_save_comes_before_older_snapshots_and_the_next_session() {
     state.toggle_pin("dropped.md");
     state.toggle_pin("b.md");
     outage.end();
-    let last = state.close(outage.path.clone()).unwrap();
+    let last = state.close(&outage.path, &Arc::default()).unwrap();
     let mut next = State::open(&outage.path);
     assert!(next.is_unread(), "the final save is still to come");
     next.toggle_pin("c.md");
-    assert!(next.try_commit(&outage.path).is_none());
-    last.commit().unwrap();
-    assert!(older.try_commit(&outage.path).is_none());
+    // Whichever comes first, the older session is saved before the new one.
     let committed = next.try_commit(&outage.path).unwrap();
+    last.commit();
+    assert!(older.try_commit(&outage.path).is_none());
     assert_eq!(committed.pinned, ["a.md", "b.md", "c.md"]);
+    assert_eq!(State::load(&outage.path).pinned, committed.pinned);
     assert!(!State::open(&outage.path).is_unread());
 }
 
@@ -330,7 +331,7 @@ fn later_changes_join_the_committed_state() {
     state.toggle_pin("d.md");
     state.toggle_pin("e.md");
     // A quit right here still has all of it.
-    state.close(outage.path.clone()).unwrap().commit().unwrap();
+    state.close(&outage.path, &Arc::default()).unwrap().commit();
     assert_eq!(State::load(&outage.path).pinned, ["b.md", "a.md", "e.md"]);
     assert_eq!(state.settle(&snapshot, committed), Some(true));
     assert_eq!(state.pinned, ["b.md", "a.md", "e.md"]);
@@ -345,9 +346,45 @@ fn a_choice_that_was_taken_back_wins_over_the_saved_one() {
     }
     state.chose(Choice::NowCollapsed, "pins");
     state.chose(Choice::Drafts, "");
+    state.chose(Choice::Hidden, "");
     state.merge(saved_state());
     assert!(!state.is_collapsed(Section::Folders) && !state.properties_collapsed);
     assert!(state.now_collapsed.is_empty() && !state.open_drafts_collapsed);
-    assert!(state.show_hidden && state.stignore_declined, "not touched");
+    assert!(!state.show_hidden);
+    assert!(state.stignore_declined, "not touched");
     assert_eq!(state.now_expanded, set(&["hidden"]));
+}
+
+/// The second session removed what the first one had pinned.
+#[test]
+fn final_saves_run_in_the_order_the_sessions_ended() {
+    let outage = Outage::of(&pins(&["a.md"]));
+    let (mut first, mut second) = (State::load(&outage.path), State::load(&outage.path));
+    first.toggle_pin("x.md");
+    let first = first.close(&outage.path, &Arc::default()).unwrap();
+    second.toggle_pin("x.md");
+    second.toggle_pin("x.md");
+    let second = second.close(&outage.path, &Arc::default()).unwrap();
+    outage.end();
+    second.commit();
+    first.commit();
+    assert_eq!(State::load(&outage.path).pinned, ["a.md"]);
+}
+
+#[test]
+fn a_final_save_of_a_read_state_writes_only_a_pending_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vault.json");
+    let (state, saves) = (pins(&["a.md"]), Arc::new(Saves::default()));
+    assert!(
+        state.close(&path, &saves).is_none(),
+        "nothing was asked for"
+    );
+    let sequence = saves.next();
+    // The save finishes after the session ended; another window saves then.
+    let last = state.close(&path, &saves).unwrap();
+    saves.saved(sequence);
+    pins(&["b.md"]).save(&path).unwrap();
+    last.commit();
+    assert_eq!(State::load(&path).pinned, ["b.md"]);
 }
