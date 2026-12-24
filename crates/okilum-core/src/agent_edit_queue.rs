@@ -204,23 +204,19 @@ impl DocumentQueue {
     }
 
     fn remap_for_text_change(&mut self, path: &str, old_text: &str, new_text: &str) {
-        let Some(replace) = single_replace_span(old_text, new_text) else {
-            self.reconcile_against_text(path, new_text);
-            // The next edit is compared with this text, not the one before it.
-            self.snapshot_text(path, new_text);
-            return;
-        };
-        for item in self.items.iter_mut().filter(|item| item.path == path) {
-            if item.target_deleted {
-                continue;
-            }
-            let range = item.byte_range[0]..item.byte_range[1];
-            match remap_byte_range(range, replace) {
-                RemapOutcome::Active(next) => item.byte_range = [next.start, next.end],
-                RemapOutcome::TargetDeleted => item.target_deleted = true,
+        if let Some(spans) = replace_spans(old_text, new_text) {
+            for item in self.items.iter_mut().filter(|item| item.path == path) {
+                if item.target_deleted {
+                    continue;
+                }
+                match follow_change(item.byte_range[0]..item.byte_range[1], spans) {
+                    RemapOutcome::Active(next) => item.byte_range = [next.start, next.end],
+                    RemapOutcome::TargetDeleted => item.target_deleted = true,
+                }
             }
         }
         self.reconcile_against_text(path, new_text);
+        // The next edit is compared with this text, not the one before it.
         self.snapshot_text(path, new_text);
     }
 
@@ -241,9 +237,12 @@ impl DocumentQueue {
     }
 
     /// The batch for the note as saved on disk, or why it must not be sent.
-    /// Every live anchor names its exact bytes in `disk`. A range that no
-    /// longer matches (Read mode renders its own source) moves only to a
-    /// single occurrence of its quote; nothing is guessed.
+    /// Every live anchor names its exact bytes in `disk`. The note may have
+    /// changed since the anchors were placed (Read mode does not follow it), so
+    /// a copy of the queue first moves from its own text to the saved one: the
+    /// same quote at the old range can be another occurrence (#4263). An anchor
+    /// that this change touched is found again only if its quote was and is in
+    /// the note exactly once; nothing is guessed.
     pub fn checked_batch(&self, path: &str, disk: Option<&[u8]>) -> Result<BatchPacket, String> {
         if let Some(other) = self.items.iter().find(|item| item.path != path) {
             return Err(format!(
@@ -257,19 +256,27 @@ impl DocumentQueue {
         }
         let disk = disk.ok_or_else(|| format!("{path} is not saved on disk"))?;
         let source = std::str::from_utf8(disk).map_err(|_| format!("{path} is not UTF-8"))?;
-        let mut packet = self.build_batch(path, &bytes_revision(disk));
-        for item in packet.items.iter_mut().filter(|item| !item.target_deleted) {
+        let mut placed = self.clone();
+        placed.note_text_changed(path, source);
+        let mut packet = placed.build_batch(path, &bytes_revision(disk));
+        for (item, queued) in packet.items.iter_mut().zip(&self.items) {
             let [start, end] = item.byte_range;
-            if source.get(start..end) == Some(item.quote.as_str()) {
+            let exact = source.get(start..end) == Some(item.quote.as_str());
+            if queued.target_deleted || (exact && !item.target_deleted) {
                 continue;
             }
-            let Some(range) = only_occurrence(source, &item.quote) else {
+            let was_only = self
+                .texts
+                .get(path)
+                .is_none_or(|text| only_occurrence(text, &item.quote).is_some());
+            let Some(range) = only_occurrence(source, &item.quote).filter(|_| was_only) else {
                 return Err(format!(
                     "\"{}\" no longer matches the saved note. Remove it and queue it again",
                     short(&item.quote)
                 ));
             };
             item.byte_range = [range.start, range.end];
+            item.target_deleted = false;
         }
         Ok(packet)
     }
@@ -329,40 +336,69 @@ pub fn remap_byte_range(range: Range<usize>, replace: TextReplace) -> RemapOutco
     RemapOutcome::TargetDeleted
 }
 
+/// Where `range` of the old text is after the change `spans` describe, or
+/// `TargetDeleted` when it was touched or its place cannot be told.
+fn follow_change(range: Range<usize>, [first, last]: [TextReplace; 2]) -> RemapOutcome {
+    let inserted = first.start == first.old_end && last.start == last.old_end;
+    match (
+        remap_byte_range(range.clone(), first),
+        remap_byte_range(range, last),
+    ) {
+        (RemapOutcome::Active(a), RemapOutcome::Active(b)) if a == b => RemapOutcome::Active(a),
+        // Text typed at the edge of the target and equal to it there ("text"
+        // to "textt") leaves the target whole. A removal may have taken it.
+        (RemapOutcome::Active(at), RemapOutcome::TargetDeleted)
+        | (RemapOutcome::TargetDeleted, RemapOutcome::Active(at))
+            if inserted =>
+        {
+            RemapOutcome::Active(at)
+        }
+        _ => RemapOutcome::TargetDeleted,
+    }
+}
+
 /// The one span that turns `old` into `new`, on whole characters of both: an
 /// edit inside a character (é to ê) replaces that character. `None` only when
-/// the texts are equal.
+/// the texts are equal. Where repeats allow several, this is the last one.
 pub fn single_replace_span(old: &str, new: &str) -> Option<TextReplace> {
+    replace_spans(old, new).map(|[_, last]| last)
+}
+
+/// The first and the last single span that turn `old` into `new`. They differ
+/// when the text around the change repeats: removing either line of "a\na\n"
+/// gives the same note, and the texts alone do not say which one went.
+fn replace_spans(old: &str, new: &str) -> Option<[TextReplace; 2]> {
     if old == new {
         return None;
     }
-    let mut prefix = 0usize;
-    let old_bytes = old.as_bytes();
-    let new_bytes = new.as_bytes();
-    while prefix < old_bytes.len()
-        && prefix < new_bytes.len()
-        && old_bytes[prefix] == new_bytes[prefix]
-    {
-        prefix += 1;
-    }
+    let same = |(a, b): &(u8, u8)| a == b;
+    let mut prefix = old.bytes().zip(new.bytes()).take_while(same).count();
     while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
         prefix -= 1;
     }
-    let mut suffix = 0usize;
-    while suffix < old_bytes.len() - prefix
-        && suffix < new_bytes.len() - prefix
-        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    Some(TextReplace {
+    let (old_back, new_back) = (old.bytes().rev(), new.bytes().rev());
+    let whole_suffix = |mut suffix: usize| {
+        while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix)
+        {
+            suffix -= 1;
+        }
+        suffix
+    };
+    let suffix = whole_suffix(old_back.zip(new_back).take_while(same).count());
+    let shorter = old.len().min(new.len());
+    let span = |prefix: usize, suffix: usize| TextReplace {
         start: prefix,
         old_end: old.len() - suffix,
         new_end: new.len() - suffix,
-    })
+    };
+    let mut first_prefix = prefix.min(shorter - suffix);
+    while !old.is_char_boundary(first_prefix) || !new.is_char_boundary(first_prefix) {
+        first_prefix -= 1;
+    }
+    Some([
+        span(first_prefix, suffix),
+        span(prefix, whole_suffix(suffix.min(shorter - prefix))),
+    ])
 }
 
 pub fn locate_quote_range(text: &str, quote: &str) -> Option<Range<usize>> {
@@ -906,6 +942,96 @@ mod tests {
             .checked_batch("n.md", Some("- ыы".as_bytes()))
             .unwrap();
         assert_eq!(packet.items[0].byte_range, [2, 6]);
+    }
+
+    /// Queues `word` on its line `line` of `source`, as Read mode does.
+    fn queued_on_line(source: &str, line: &str, word: &str) -> DocumentQueue {
+        let line_at = source.find(line).unwrap();
+        let start = line_at + line.find(word).unwrap();
+        let range = start..start + word.len();
+        let pending = DocumentQueue::pending("n.md", source, range, word.into()).unwrap();
+        let mut queue = DocumentQueue::default();
+        queue.adopt(&pending, "do it").unwrap();
+        queue
+    }
+
+    /// The line of `disk` that the batch targets, or the refusal.
+    fn target_line<'a>(queue: &DocumentQueue, disk: &'a str) -> Result<&'a str, String> {
+        let packet = queue.checked_batch("n.md", Some(disk.as_bytes()))?;
+        assert_eq!(packet.expected_revision, bytes_revision(disk.as_bytes()));
+        let item = &packet.items[0];
+        assert!(!item.target_deleted);
+        let [start, end] = item.byte_range;
+        assert_eq!(&disk[start..end], item.quote);
+        let from = disk[..start].rfind('\n').map_or(0, |at| at + 1);
+        Ok(disk[from..].lines().next().unwrap())
+    }
+
+    #[test]
+    fn an_outside_change_never_moves_the_batch_to_another_repeat() {
+        for (source, lines, word) in [
+            (
+                "TODO one\nTODO two\nTODO six\nTODO ten\n",
+                ["TODO one", "TODO two", "TODO six", "TODO ten"],
+                "TODO",
+            ),
+            (
+                "ДЕЛО раз\r\nДЕЛО два\r\nДЕЛО шесть 😀\r\nДЕЛО семь é\r\n",
+                ["ДЕЛО раз", "ДЕЛО два", "ДЕЛО шесть 😀", "ДЕЛО семь é"],
+                "ДЕЛО",
+            ),
+        ] {
+            let newline = if source.contains('\r') { "\r\n" } else { "\n" };
+            // The issue's case is certain, so it is sent.
+            let queue = queued_on_line(source, lines[2], word);
+            let disk = source.replace(&format!("{}{newline}", lines[0]), "");
+            assert_eq!(target_line(&queue, &disk), Ok(lines[2]));
+            for wanted in lines {
+                let queue = queued_on_line(source, wanted, word);
+                let before = queue.clone();
+                assert_eq!(target_line(&queue, source).unwrap(), wanted, "control");
+                for removed in lines {
+                    let disk = source.replace(&format!("{removed}{newline}"), "");
+                    let found = target_line(&queue, &disk);
+                    assert!(
+                        found.is_err() || found == Ok(wanted),
+                        "{wanted} without {removed}: {found:?}"
+                    );
+                }
+                let disk = format!("{word} new{newline}{source}");
+                let found = target_line(&queue, &disk);
+                assert!(found.is_err() || found == Ok(wanted), "{found:?}");
+                assert_eq!(queue, before, "checking a batch moves no anchor");
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_line_never_hands_its_edit_to_the_next_one() {
+        // Either line could be the removed one: the texts look the same.
+        let queue = queued_on_line("TODO one\nTODO two", "TODO one", "TODO");
+        let error = target_line(&queue, "TODO two").unwrap_err();
+        assert!(error.contains("no longer matches"), "{error}");
+        // One occurrence is left, but there were two.
+        let queue = queued_on_line("x TODO one\ny TODO two", "x TODO one", "TODO");
+        assert!(target_line(&queue, "y TODO two").is_err());
+        // Changes on both sides leave a repeat without a certain place.
+        let queue = queued_on_line("a\nTODO\nb\nTODO\nc", "TODO", "TODO");
+        assert!(target_line(&queue, "A\nTODO\nb\nTODO\nC").is_err());
+        // A quote that was and is unique has one, whatever else changed.
+        let queue = queued_on_line("a\nBETA\nc", "BETA", "BETA");
+        assert_eq!(target_line(&queue, "A\nx\nBETA\nC"), Ok("BETA"));
+    }
+
+    #[test]
+    fn text_typed_at_the_edge_of_a_target_keeps_it() {
+        let mut queue = queued_on_line("a text b", "a text b", "text");
+        assert!(queue.note_text_changed("n.md", "a textt b"));
+        assert!(!queue.items[0].target_deleted);
+        assert_eq!(queue.items[0].byte_range, [2, 6]);
+        assert!(queue.note_text_changed("n.md", "a  textt b"));
+        assert_eq!(queue.items[0].byte_range, [3, 7]);
+        assert!(!queue.items[0].target_deleted);
     }
 
     #[test]

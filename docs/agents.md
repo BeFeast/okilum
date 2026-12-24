@@ -41,6 +41,7 @@ In the desktop app, **Agent: Queue edit** collects up to 10 selections of a note
 
 - The T3 server is the one named by the nearest project above the note (`t3.environment`), otherwise the app's connection. If several T3 projects use the vault, that project's `t3.manager.project_id` decides; without it nothing is sent.
 - A selection made in Read mode is queued as the exact place in the saved note, also when its text repeats. If that place cannot be told (for example the text comes from an embed), nothing is queued and the app asks to select it in Edit mode.
+- If the note changed since the text was queued, **Send batch** follows the change to the same place in the saved note. When a repeat makes that place uncertain, nothing is sent and the app asks to queue the text again.
 - The queue is cleared only after T3 acknowledges the message. After an error the items stay, and sending them again resumes the same session.
 - The proposals of one batch can be accepted in any order. After an Accept, every pending proposal of the same note revision whose byte ranges do not overlap the accepted ones moves to the new revision, so its `expected_revision` and diff change. Overlapping edits, two insertions at one point, proposals sent as whole content or stored by an earlier Okilum, and any other change of the note keep the conflict.
 - Proposals are stored in the Okilum state of the machine where the session runs. With T3 on another machine they do not appear in this app.
