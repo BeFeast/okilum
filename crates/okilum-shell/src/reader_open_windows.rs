@@ -8,9 +8,11 @@
 use gpui::{App, Global};
 use std::path::PathBuf;
 
-use okilum_shell_kit::reader_open_windows::write_modes;
 pub(crate) use okilum_shell_kit::reader_open_windows::{
-    load_recorded_windows, load_session_windows, Window,
+    load_session_windows, read_recorded_windows, Unknown, Window,
+};
+use okilum_shell_kit::reader_open_windows::{
+    recover_recorded_windows, with_unrestored, write_modes,
 };
 #[cfg(all(feature = "reader-test-support", not(test)))]
 use std::path::Path;
@@ -18,6 +20,10 @@ use std::path::Path;
 struct State {
     directory: PathBuf,
     written: Option<(Vec<Window>, Vec<bool>)>,
+    /// The saved list was not read at the start (#4240). Nothing replaces it
+    /// until it is read; its windows then stay in every list of this session.
+    unread: bool,
+    unrestored: Vec<(Window, bool)>,
     quitting: bool,
     /// The vault window focused last; it stays the front one while another
     /// application has the focus (#1329).
@@ -30,6 +36,8 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
     cx.set_global(State {
         directory,
         written: None,
+        unread: false,
+        unrestored: Vec::new(),
         quitting: false,
         front: None,
         pending: None,
@@ -42,6 +50,22 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
         async {}
     })
     .detach();
+}
+
+/// A reader of the startup snapshot did not get it: keep the saved list.
+pub(crate) fn hold(unknown: &Unknown, cx: &mut App) {
+    diagnostic_error!("Cannot restore the open windows: {unknown}");
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().unread = true;
+    }
+}
+
+/// [`hold`] when that kept the windows of the last session from opening.
+pub(crate) fn not_restored(unknown: &Unknown, cx: &mut App) {
+    hold(unknown, cx);
+    if matches!(unknown, Unknown::Unreadable(_)) {
+        okilum_shell_platform::startup_failure::show_unread_session(cx);
+    }
 }
 
 /// Write the final set. Windows closing as the app ends leave it as it is.
@@ -84,11 +108,21 @@ fn record(cx: &mut App) {
         return;
     }
     let windows = open_windows(cx);
-    let state = cx.global::<State>();
-    if state.written.as_ref() == Some(&windows) {
+    let state = cx.global_mut::<State>();
+    if !state.unread && state.written.as_ref() == Some(&windows) {
         return;
     }
-    match write_modes(&state.directory, &windows.0, &windows.1) {
+    if state.unread {
+        match recover_recorded_windows(&state.directory) {
+            Ok(saved) => (state.unrestored, state.unread) = (saved, false),
+            Err(error) => {
+                diagnostic_error!("The saved open windows are kept: {error:#}");
+                return;
+            }
+        }
+    }
+    let (list, modes) = with_unrestored(&state.unrestored, &windows);
+    match write_modes(&state.directory, &list, &modes) {
         Ok(()) => cx.global_mut::<State>().written = Some(windows),
         Err(error) => diagnostic_error!("Cannot save the open windows: {error:#}"),
     }

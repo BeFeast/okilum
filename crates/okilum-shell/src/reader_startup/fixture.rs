@@ -31,6 +31,10 @@ pub fn install_open_windows(state: PathBuf, cx: &mut App) {
     crate::reader_open_windows::install(state, cx);
 }
 
+pub fn quit_open_windows(cx: &mut App) {
+    crate::reader_open_windows::quit(cx);
+}
+
 pub fn install_ui_state(state: &Path, cx: &mut App) {
     crate::reader_ui_state::install(state, cx);
 }

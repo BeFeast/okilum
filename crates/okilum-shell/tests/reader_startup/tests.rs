@@ -1076,6 +1076,188 @@ fn issue4148_note_opened_after_a_cold_dashboard_link_wins(cx: &mut TestAppContex
     });
 }
 
+/// A state whose session had two windows; the last vault is the front one.
+fn issue4240_session(base: &std::path::Path) -> (PathBuf, [PathBuf; 3]) {
+    let state = base.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let roots = ["one", "two", "new"].map(|name| {
+        let root = base.join(name);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("note.md"), "# Note\n").unwrap();
+        root.canonicalize().unwrap()
+    });
+    ReadingHistory::record_usable_document(&state, &roots[1], "note.md").unwrap();
+    std::fs::write(
+        state.join("open-windows.json"),
+        serde_json::json!({"version": 1, "roots": &roots[..2],
+            "notes": ["note.md", "note.md"], "single_file": [false, false]})
+        .to_string(),
+    )
+    .unwrap();
+    (state, roots)
+}
+
+/// Start like the app does and let every window finish opening.
+fn issue4240_start(state: &std::path::Path, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        harness::test_init(cx);
+        harness::install_open(cx);
+        harness::install_ui_state(state, cx);
+        harness::install_open_windows(state.to_owned(), cx);
+        harness::set_test_session_directory(state.to_owned(), cx);
+        harness::launch_with_state(state.to_owned(), Some(state.join("cache")), cx);
+    });
+    issue4240_settle(cx);
+}
+
+fn issue4240_settle(cx: &mut TestAppContext) {
+    for _ in 0..60 {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+    }
+}
+
+fn issue4240_open(root: &std::path::Path, cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        okilum_shell::reader_open_fixture::open_vault_note_reusing_window(
+            root.to_owned(),
+            Some("note.md".into()),
+            cx,
+        );
+    });
+    issue4240_settle(cx);
+}
+
+fn issue4240_shown(cx: &mut TestAppContext) -> Vec<PathBuf> {
+    cx.update(|cx| {
+        let readers = harness::reader_snapshots(cx);
+        readers.into_iter().map(|r| r.vault_root).collect()
+    })
+}
+
+fn issue4240_notices(cx: &mut TestAppContext) -> usize {
+    use gpui_component::{Root, WindowExt as _};
+    cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<Root>())
+            .map(|w| w.update(cx, |_, w, cx| w.notifications(cx).len()).unwrap())
+            .sum()
+    })
+}
+
+/// #4240: the list of open windows cannot be read at the start and can again
+/// later. Focus changes and the quit keep every window that was in it.
+#[gpui::test]
+fn issue4240_a_failed_first_read_does_not_lose_the_saved_windows(cx: &mut TestAppContext) {
+    // Its own process: an outage told in another test would replace the notice.
+    #[cfg(target_os = "linux")]
+    if !okilum_shell_platform::full_disk::in_child(
+        "reader_startup::tests::issue4240_a_failed_first_read_does_not_lose_the_saved_windows",
+    ) {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let (state, [one, two, new]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+    let list = state.join("open-windows.json");
+    let kept = state.join("kept.json");
+    let saved = || {
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        serde_json::from_value::<Vec<PathBuf>>(list["roots"].clone()).unwrap()
+    };
+    // A folder in its place cannot be read as a file by any user.
+    std::fs::rename(&list, &kept).unwrap();
+    std::fs::create_dir(&list).unwrap();
+    issue4240_start(&state, cx);
+    assert_eq!(issue4240_shown(cx), [two.clone()], "only the last vault");
+    let notices = issue4240_notices(cx);
+    assert!(list.is_dir());
+
+    std::fs::remove_dir(&list).unwrap();
+    std::fs::rename(&kept, &list).unwrap();
+    let window = cx.update(|cx| cx.windows()[0]);
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    cx.update(|cx| window.update(cx, |_, window, _| window.activate_window()))
+        .unwrap();
+    issue4240_settle(cx);
+    assert_eq!(saved(), [one.clone(), two.clone()], "after a focus change");
+
+    // Windows of this session are recorded beside them.
+    issue4240_open(&new, cx);
+    assert_eq!(issue4240_shown(cx).len(), 2);
+    let mut roots = saved();
+    roots.sort();
+    let mut all = vec![one, two, new];
+    all.sort();
+    assert_eq!(roots, all);
+    cx.update(harness::quit_open_windows);
+    assert_eq!(saved().len(), 3, "after the quit");
+    if cfg!(target_os = "linux") {
+        assert_eq!(notices, 1, "one notice says why the windows are missing");
+    }
+}
+
+/// The list stays unreadable to the end: it is not replaced at all.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4240_a_list_that_stays_unreadable_is_not_replaced(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let (state, [_, two, new]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+    let list = state.join("open-windows.json");
+    // A link to itself fails for every user, yet a rename replaces it.
+    std::fs::remove_file(&list).unwrap();
+    std::os::unix::fs::symlink(&list, &list).unwrap();
+    issue4240_start(&state, cx);
+    assert_eq!(issue4240_shown(cx), [two]);
+    issue4240_open(&new, cx);
+    cx.update(harness::quit_open_windows);
+    assert!(std::fs::symlink_metadata(&list).unwrap().is_symlink());
+}
+
+/// Controls: a list that reads is restored and then follows the windows, and a
+/// missing one is an empty session. Neither shows a notice.
+#[gpui::test]
+fn issue4240_a_readable_or_missing_list_is_recorded_as_before(cx: &mut TestAppContext) {
+    let fixture = tempfile::tempdir().unwrap();
+    let (state, [one, two, _]) = issue4240_session(&fixture.path().canonicalize().unwrap());
+    let list = state.join("open-windows.json");
+    let saved = || {
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        serde_json::from_value::<Vec<PathBuf>>(list["roots"].clone()).unwrap()
+    };
+    issue4240_start(&state, cx);
+    let mut shown = issue4240_shown(cx);
+    shown.sort();
+    assert_eq!(shown, [one.clone(), two.clone()]);
+    assert_eq!(issue4240_notices(cx), 0);
+    // A window the user closes leaves the list.
+    cx.update(|cx| {
+        let window = cx.windows()[0];
+        window.update(cx, |_, window, _| window.remove_window())
+    })
+    .unwrap();
+    issue4240_settle(cx);
+    assert_eq!(saved().len(), 1);
+
+    std::fs::remove_file(&list).unwrap();
+    cx.update(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    cx.run_until_parked();
+    std::fs::remove_file(&list).unwrap();
+    issue4240_start(&state, cx);
+    let shown = issue4240_shown(cx);
+    assert_eq!(shown.len(), 1, "only the last vault");
+    assert_eq!(issue4240_notices(cx), 0);
+    cx.update(harness::quit_open_windows);
+    assert_eq!(saved(), shown);
+}
+
 /// #4232: with no space for the state, the cache or the index, the last vault
 /// still opens on its note, and nothing saved earlier is lost.
 #[cfg(target_os = "linux")]

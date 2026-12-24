@@ -145,6 +145,16 @@ fn archive_candidates(
     }
 }
 
+/// The recorded windows' folders and notes, whose drafts stay.
+fn recorded_paths(session: &Path) -> Result<Vec<PathBuf>, reader_open_windows::Unknown> {
+    let windows = reader_open_windows::read_recorded_windows(session)?;
+    Ok(windows
+        .into_iter()
+        .flat_map(|((root, note), _)| [note.map(|note| root.join(note)), Some(root)])
+        .flatten()
+        .collect())
+}
+
 pub(crate) fn install(opts: &Opts, cx: &mut App) {
     let Ok(session) = opts
         .session_directory
@@ -183,6 +193,7 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
             startup.push(path.into());
         }
     }
+    let mut unread = false;
     // Capture the saved window set before the first restored window can
     // publish a smaller set while the other windows are still opening.
     if opts.open_path.is_none()
@@ -192,11 +203,13 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
         && opts.brain_endpoint.is_none()
         && !opts.managed_workspace
     {
-        for ((root, note), _) in reader_open_windows::load_recorded_windows(&session) {
-            if let Some(note) = note {
-                startup.push(root.join(note));
+        match recorded_paths(&session) {
+            Ok(paths) => startup.extend(paths),
+            Err(unknown) => {
+                reader_open_windows::hold(&unknown, cx);
+                // Invalid contents will never say which drafts were open.
+                unread = matches!(unknown, reader_open_windows::Unknown::Unreadable(_));
             }
-            startup.push(root);
         }
     }
     cx.spawn(async move |cx| {
@@ -209,15 +222,23 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
                 let now = reader_sidebar::now();
                 let scan = executor.spawn(async move {
                     let session = session.canonicalize().ok()?;
+                    // Which drafts were open is not known yet: archive none
+                    // (#4240). The list still holds them when it is readable.
+                    let recorded = match unread {
+                        true => recorded_paths(&session).ok()?,
+                        false => Vec::new(),
+                    };
                     let candidates = files(&drafts_directory(&session))
                         .filter(|file| {
                             Target::verify_in(&session, file, DIRECTORY)
                                 .is_ok_and(|target| eligible(&target, now, days).unwrap_or(false))
                         })
                         .collect::<Vec<_>>();
-                    Some((session, candidates))
+                    Some((session, candidates, recorded))
                 });
-                if let Some((session, candidates)) = scan.await {
+                if let Some((session, candidates, recorded)) = scan.await {
+                    startup.extend(recorded);
+                    unread = false;
                     cx.update(|cx| {
                         if reader_ui_state::draft_archive_days(cx) != Some(days) {
                             return;
@@ -233,7 +254,6 @@ pub(crate) fn install(opts: &Opts, cx: &mut App) {
     .detach();
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +274,60 @@ mod tests {
         session
             .join(ARCHIVE)
             .join(draft.strip_prefix(drafts_directory(session)).unwrap())
+    }
+
+    /// #4240: the list of open windows cannot be read at the start, so no one
+    /// knows which drafts were open; the pass waits until it can be.
+    #[gpui::test]
+    fn an_unreadable_window_list_archives_no_draft_that_was_open(cx: &mut gpui::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().canonicalize().unwrap().join("state");
+        let draft = |text: &str| {
+            let file = create(&session, None).unwrap();
+            fs::write(&file, text).unwrap();
+            age(&file, 60);
+            file
+        };
+        let (open, closed) = (draft("Open at quit"), draft("Closed"));
+        let list = session.join("open-windows.json");
+        let kept = temp.path().join("kept.json");
+        let root = open.parent().unwrap();
+        let name = open.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            &kept,
+            serde_json::json!({"version": 1, "roots": [root], "notes": [name],
+                "single_file": [true]})
+            .to_string(),
+        )
+        .unwrap();
+        // A folder in its place cannot be read as a file by any user.
+        fs::create_dir(&list).unwrap();
+        cx.update(|cx| {
+            crate::test_init(cx);
+            cx.set_global(reader_open::Readers::default());
+            reader_ui_state::install(&session, cx);
+            reader_open_windows::install(session.clone(), cx);
+            install(
+                &Opts {
+                    session_directory: Some(session.clone()),
+                    ..Opts::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(open.is_file(), "a draft that was open stays");
+        assert!(closed.is_file(), "nothing tells the two apart yet");
+
+        fs::remove_dir(&list).unwrap();
+        fs::rename(&kept, &list).unwrap();
+        // A save in between keeps the draft in the list.
+        cx.update(reader_open_windows::quit);
+        cx.executor().advance_clock(Duration::from_secs(DAY + 1));
+        cx.run_until_parked();
+        assert!(open.is_file(), "the list says it was open");
+        assert!(!closed.exists(), "positive control: archiving goes on");
+        assert!(archived(&session, &closed).is_file());
     }
 
     #[gpui::test]
