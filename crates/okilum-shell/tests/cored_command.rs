@@ -211,7 +211,12 @@ fn named_commands(source: &str) -> BTreeSet<Vec<&str>> {
 fn texts_for_agents_name_only_commands_of_this_executable() {
     let profile = Profile::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let sources = ["skills/okilum/SKILL.md", "docs/agents.md"];
+    let sources = [
+        "skills/okilum/SKILL.md",
+        "docs/agents.md",
+        // The instructions of «Send batch».
+        "crates/okilum-t3/src/edit_batch.rs",
+    ];
     let mut texts: Vec<(String, String)> = sources
         .iter()
         .map(|path| {
