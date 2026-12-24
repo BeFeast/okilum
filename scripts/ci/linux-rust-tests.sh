@@ -67,8 +67,9 @@ suite appimage 120 cargo test -p okilum-appimage --all-features --no-fail-fast -
 suite http-updates 180 cargo test --locked -p okilum-http --features updates --no-fail-fast
 # #2572: retain a separate non-empty verdict for unified Vaults and log sources.
 suite issue2572 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader issue2572_ -- --nocapture
-# #1587: preserve explicit non-empty classifier/tree/badge click evidence.
-suite issue1587 120 cargo test --locked -p okilum-shell -p okilum-shell-text --lib issue1587_ -- --nocapture
+# #1587: preserve explicit non-empty classifier/tree/badge click evidence. The badge
+# click runs from the Reader harness, the tree from okilum-shell-kit (#4178).
+suite issue1587 120 cargo test --locked -p okilum-shell -p okilum-shell-text -p okilum-shell-kit --lib --test reader --features okilum-shell/reader-test-support issue1587_ -- --nocapture
 suite issue1622 120 cargo test --locked -p okilum-shell --lib issue1622_ -- --nocapture
 # Keep an explicit non-empty Settings dismissal verdict ahead of the full shell (#3981).
 suite settings-2487 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader settings_2487_ -- --nocapture
@@ -84,11 +85,11 @@ suite board-peek-model 120 cargo test --locked -p okilum-t3 peek_2531_ -- --noca
 # task abort cannot hide their verdict behind an unfinished full shell binary.
 # A non-UTC process timezone makes the conflict-copy local timestamp check
 # distinguish Local from Utc without mutating global environment in Rust tests.
-suite issue2486 120 env TZ=Pacific/Auckland cargo test --locked "${packages[@]}" -p okilum-shell --lib issue2486_ -- --nocapture --test-threads=1
+suite issue2486 120 env TZ=Pacific/Auckland cargo test --locked "${packages[@]}" -p okilum-shell --features okilum-shell/reader-test-support --test reader issue2486_ -- --nocapture --test-threads=1
 suite direct-origin-tests 120 cargo test --locked -p okilum-sync-controller --lib direct::origin::tests:: -- --nocapture
 suite source-presentation 120 cargo test --locked -p okilum-shell-text --lib source_presentation:: -- --nocapture
 # Match hosted concurrency rather than starting a native fixture per heavy CPU.
-suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --lib reader_editor::live_preview:: -- --nocapture --test-threads=4
+suite reader-editor-live-preview 120 cargo test --locked -p okilum-shell --features okilum-shell/reader-test-support --test reader reader_editor::live_preview:: -- --nocapture --test-threads=4
 suite input-anchor-tests 120 cargo test --locked -p okilum-shell-text --lib input_anchor_tests:: -- --nocapture
 suite reader-editor-tables-grid 120 cargo test --locked -p okilum-shell --lib reader_editor::tables::grid:: -- --nocapture
 suite reader-editor-lists-key-tests 120 cargo test --locked -p okilum-shell --features reader-test-support --test reader reader_editor::lists::key_tests:: -- --nocapture
@@ -99,10 +100,10 @@ suite manager-ttfm 120 cargo test --locked -p okilum-shell-project --lib manager
 # #2045: require the native retention and restore regressions (#3981).
 suite issue2045 120 cargo test --locked -p okilum-shell --lib --test reader --features okilum-shell/reader-test-support issue2045_ -- --nocapture --skip reader_timeline::
 # #2568: Restore of an archived old path names a possible rename and waits for confirmation.
-suite issue2568 120 cargo test --locked -p okilum-shell --lib issue2568_ -- --nocapture
+suite issue2568 120 cargo test --locked -p okilum-shell --lib --test reader --features okilum-shell/reader-test-support issue2568_ -- --nocapture
 # #2044: explicit conflict controller and mounted shell acceptance.
 suite conflicts 120 cargo test --locked -p okilum-sync-controller --lib conflicts:: -- --nocapture
-suite issue2044 120 cargo test --locked -p okilum-shell -p okilum-shell-sync issue2044_ -- --nocapture --test-threads=1
+suite issue2044 120 cargo test --locked -p okilum-shell -p okilum-shell-sync --lib --test reader --features okilum-shell/reader-test-support issue2044_ -- --nocapture --test-threads=1
 # Isolate process-wide Log budget and private reveal-bus cases. Serializing the
 # entire workspace exceeds this existing deadline on some hosted runners.
 # Census every unit/integration/doc case, run the remaining cases at ordinary
