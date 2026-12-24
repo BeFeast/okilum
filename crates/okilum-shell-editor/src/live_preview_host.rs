@@ -15,11 +15,11 @@ use crate::projection::{
 use gpui::{
     div, fill, hsla, point, px, quad, size, AnyElement, App, BorderStyle, Bounds, ClipboardItem,
     Context, Edges, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
-    InteractiveElement as _, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UTF16Selection, Window,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
+    Render, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, UTF16Selection, Window,
 };
 use gpui_base::actions::{
     SelectDown, SelectLeft, SelectPageDown, SelectPageUp, SelectRight, SelectUp,
@@ -1762,7 +1762,8 @@ impl HostCanvas {
 impl Element for HostCanvas {
     /// Times the layout between this element's request and its prepaint.
     type RequestLayoutState = Option<Phase>;
-    type PrepaintState = ();
+    /// Where a press starts in this editor, under anything drawn over it.
+    type PrepaintState = Hitbox;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1793,11 +1794,14 @@ impl Element for HostCanvas {
         layout_time: &mut Option<Phase>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Hitbox {
         drop(layout_time.take());
         let _time = phase("live_prepaint");
+        // Before the rows, so that they lie over it, and outside
+        // `prepaint_flow`: a discarded attempt takes its hitboxes with it.
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         if !rows::width_changed(&self.flow, bounds.size.width) && self.prepaint_flow(window, cx) {
-            return;
+            return hitbox;
         }
         // The rows were given heights of another width (a side panel opened)
         // or font: lay all of them out again before anything is painted. The
@@ -1819,6 +1823,7 @@ impl Element for HostCanvas {
         window.on_next_frame(move |_, cx| {
             _ = host.update(cx, |_, cx| cx.notify());
         });
+        hitbox
     }
 
     fn paint(
@@ -1827,7 +1832,7 @@ impl Element for HostCanvas {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut Option<Phase>,
-        _: &mut (),
+        hitbox: &mut Hitbox,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1840,8 +1845,11 @@ impl Element for HostCanvas {
 
         let down_entity = self.entity.clone();
         let hitboxes_for_click = self.task_hitboxes.clone();
+        let hitbox = hitbox.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&event.position) {
+            // A press on a panel over the note is the panel's (#4260). The
+            // move and release below take a drag that began here anywhere.
+            if phase != gpui::DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                 return;
             }
             if event.button != MouseButton::Left {

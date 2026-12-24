@@ -1,0 +1,16 @@
+build-essential
+cmake
+curl
+git
+libasound2-dev
+libfontconfig-dev
+libfreetype-dev
+libwayland-dev
+libxcb1-dev
+libxkbcommon-dev
+libxkbcommon-x11-dev
+mold
+pkg-config
+python3-venv
+tini
+zstd
