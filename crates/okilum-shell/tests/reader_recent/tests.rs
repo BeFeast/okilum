@@ -324,3 +324,149 @@ fn native_release_and_escape_route_from_reader_and_editor(cx: &mut gpui::TestApp
         "external"
     );
 }
+
+/// A.md is shown and is one long link to B.md, so every point of its text acts
+/// on a click. Returns with the switcher closed.
+fn linked_note(
+    cx: &mut gpui::TestAppContext,
+) -> (OpenReader, &mut gpui::VisualTestContext, std::path::PathBuf) {
+    cx.update(|cx| {
+        test_init(cx);
+        bind_keys(cx);
+    });
+    let fixture = crate::reader_temp::directory(cx);
+    let root = fixture.join("vault");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(
+        root.join("A.md"),
+        format!(
+            "[{}](B.md)\n\n{}",
+            "cedar forest trail ".repeat(150).trim(),
+            "Plain paragraph.\n\n".repeat(80)
+        ),
+    )
+    .unwrap();
+    let others = ["B.md", "C.md", "D.md", "E.md", "F.md"];
+    for note in others {
+        std::fs::write(root.join(note), "Beta").unwrap();
+    }
+    let (reader, visual) = OpenReader::mount(
+        cx,
+        Opts {
+            vault: Some(root.clone()),
+            note: Some("A.md".into()),
+            index_dir: Some(fixture.join("index")),
+            session_directory: Some(fixture.join("state")),
+            panel_settings_override: Some(fixture.join("panels.json")),
+            ..Default::default()
+        },
+    );
+    visual.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
+    visual.run_until_parked();
+    for note in others.into_iter().chain(["A.md"]) {
+        reader.update_visual(visual, |r| r.open_note(note));
+        visual.run_until_parked();
+    }
+    reader.update_visual(visual, |r| {
+        r.focus_reader();
+        r.activate_window();
+    });
+    visual.run_until_parked();
+    (reader, visual, root)
+}
+
+/// Holds Control-Tab until the switcher panel is on screen.
+fn show_switcher(visual: &mut gpui::VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+    // Control stays down, as while the user looks at the panel.
+    visual.simulate_event(gpui::ModifiersChangedEvent {
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    visual.simulate_keystrokes("ctrl-tab");
+    visual.run_until_parked();
+    visual.executor().advance_clock(HOLD_DELAY);
+    visual.run_until_parked();
+    visual
+        .debug_bounds("recent-switcher")
+        .expect("the switcher is on screen")
+}
+
+/// The open note and the number of windows: a followed link changes one.
+fn place(reader: &OpenReader, visual: &mut gpui::VisualTestContext) -> (String, usize) {
+    let note = reader.read_with(visual, |r, _| r.current_rel());
+    (note, visual.update(|_, cx| cx.windows().len()))
+}
+
+/// The switcher floats over the note without a click handler of its own: a
+/// click on it must not follow the link beneath (#4236).
+#[gpui::test]
+fn recent_switcher_keeps_clicks_from_the_note_beneath(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _root) = linked_note(cx);
+    let panel = show_switcher(visual);
+    visual.simulate_keystrokes("ctrl-escape");
+    visual.run_until_parked();
+    let x = panel.center().x;
+    for (name, point) in [
+        ("a row", gpui::point(x, panel.center().y)),
+        (
+            "the gap below the rows",
+            gpui::point(x, panel.bottom() - gpui::px(3.)),
+        ),
+    ] {
+        assert_eq!(show_switcher(visual), panel);
+        let before = place(&reader, visual);
+        visual.simulate_click(point, gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            place(&reader, visual),
+            before,
+            "a click on {name} followed the link beneath"
+        );
+        assert!(visual.debug_bounds("recent-switcher").is_some());
+        visual.simulate_keystrokes("ctrl-escape");
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("recent-switcher").is_none());
+
+        visual.simulate_click(point, gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert_ne!(
+            place(&reader, visual),
+            before,
+            "control: a link lies beneath {name}"
+        );
+        reader.update_visual(visual, |r| r.open_note("A.md"));
+        visual.run_until_parked();
+    }
+}
+
+/// The wheel over the switcher and a click beside it still reach the note.
+#[gpui::test]
+fn recent_switcher_leaves_the_wheel_and_outside_clicks_alone(cx: &mut gpui::TestAppContext) {
+    let (reader, visual, _root) = linked_note(cx);
+    let panel = show_switcher(visual);
+    let before = place(&reader, visual);
+    visual.simulate_click(
+        gpui::point(panel.center().x, panel.bottom() + gpui::px(40.)),
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert_ne!(place(&reader, visual), before, "a click below the panel");
+
+    visual.simulate_keystrokes("ctrl-escape");
+    reader.update_visual(visual, |r| r.open_note("A.md"));
+    visual.run_until_parked();
+    let panel = show_switcher(visual);
+    let top =
+        |visual: &gpui::VisualTestContext| reader.read_with(visual, |r, _| r.scroll_top_item());
+    assert_eq!(top(visual), 0);
+    visual.simulate_event(gpui::ScrollEvent {
+        position: panel.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-3000.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    assert!(top(visual) > 0, "the wheel scrolls the note");
+}
