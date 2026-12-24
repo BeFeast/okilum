@@ -1,6 +1,9 @@
 //! Read-only presentation of lifecycle area and context homes.
 
-use super::{FieldSchema, Fields, Link, NoteRecord, Projection, Value};
+use super::{
+    origin::{Origins, Page, Piece, Section},
+    FieldSchema, Fields, Link, NoteRecord, Projection, Value,
+};
 use crate::{
     document_links::{self, IndexedResolver},
     render,
@@ -18,6 +21,12 @@ const LEGACY_START: &str = "<!-- waiting:start -->";
 const LEGACY_END: &str = "<!-- waiting:end -->";
 const HEADINGS: [&str; 4] = ["Ждёт", "Сегодня", "Ключевые знания", "Изменилось за 7 дней"];
 const LABELS: [&str; 4] = ["Waiting", "Today", "Key knowledge", "Changed in 7 days"];
+const SECTIONS: [Section; 4] = [
+    Section::Waiting,
+    Section::Today,
+    Section::KeyKnowledge,
+    Section::Changed,
+];
 
 pub struct Scope<'a> {
     layout: &'a Layout,
@@ -61,6 +70,10 @@ struct Block<'a> {
     insert_at: usize,
     replace: Option<Range<usize>>,
     sections: [Option<&'a str>; 4],
+    /// Offsets of `sections` in the body.
+    starts: [usize; 4],
+    /// The authored headings of a valid home block.
+    headings: [Option<Range<usize>>; 4],
     finding: Option<&'static str>,
 }
 
@@ -144,9 +157,13 @@ fn parse(body: &str) -> Block<'_> {
                     .zip(HEADINGS)
                     .all(|((_, _, level, title), expected)| *level == 2 && title == expected);
             if valid {
-                for (index, (_, last_line, _, _)) in inside.iter().enumerate() {
+                for (index, (line, last_line, _, _)) in inside.iter().enumerate() {
                     let next = inside.get(index + 1).map_or(end, |heading| heading.0);
-                    block.sections[index] = Some(&body[at(last_line + 1)..at(next)]);
+                    let (heading, start) = (at(*line), at(last_line + 1));
+                    let len = body[heading..start].trim_end().len();
+                    block.headings[index] = Some(heading..heading + len);
+                    block.starts[index] = start;
+                    block.sections[index] = Some(&body[start..at(next)]);
                 }
                 return block;
             }
@@ -154,6 +171,7 @@ fn parse(body: &str) -> Block<'_> {
         Ok(None) => {
             match marker_range(&markers, LEGACY_START, LEGACY_END) {
                 Ok(Some((start, end))) => {
+                    block.starts[0] = at(start + 1);
                     block.sections[0] = Some(&body[at(start + 1)..at(end)]);
                     block.replace = Some(at(start)..at(end + 1));
                 }
@@ -181,6 +199,26 @@ pub(super) fn waiting_count(source: &str) -> usize {
 /// Notes in one list block. The reader lays out whole blocks, so a topic with
 /// hundreds of notes is several lists: a new bullet marker starts the next one.
 const NOTES_PER_LIST: usize = 50;
+
+/// A generated list with the other bullet marker, so that it stays a separate
+/// block next to a `-` list.
+fn other_bullets(list: &str) -> String {
+    list.lines()
+        .map(|line| format!("*{}\n", &line[1..]))
+        .collect()
+}
+
+/// Whether the first bullet in `text` is a `-`. Anything may stand before it:
+/// comments and footnote definitions disappear before the page is parsed.
+fn first_bullet_is_dash(text: &str) -> bool {
+    text.lines()
+        .map(str::trim_start)
+        .find(|line| {
+            line.strip_prefix(['-', '*', '+'])
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+        })
+        .is_some_and(|line| line.starts_with('-'))
+}
 
 /// Every note of a topic, newest first: its state and log notes and the
 /// knowledge related to its home note.
@@ -218,9 +256,7 @@ fn all_notes(
         }
         if index % 2 == 1 {
             let other = out.split_off(start);
-            for line in other.lines() {
-                writeln!(out, "*{}", &line[1..]).unwrap();
-            }
+            out.push_str(&other_bullets(&other));
         }
     }
     (!out.is_empty()).then_some(out)
@@ -445,52 +481,83 @@ pub fn document(
     } else {
         None
     };
-    let mut markdown = String::new();
+    // The generated sections go to `insert_at`, and the home block goes away.
+    let insert_at = block.insert_at;
+    let cut = block.replace.clone().unwrap_or(insert_at..insert_at);
+    let after = [
+        insert_at..cut.start.max(insert_at),
+        cut.end.max(insert_at)..body.len(),
+    ];
+    let mut page = Page::default();
+    page.source(body, 0..cut.start.min(insert_at));
+    page.source(body, cut.end.min(insert_at)..insert_at);
+    let notice = Piece::Generated(Section::Notice);
     if let Some(finding) = block.finding {
-        writeln!(markdown, "\n> {finding}").unwrap();
+        page.push(notice.clone(), &format!("\n> {finding}\n"));
     }
     if missing && projection.is_err() {
-        markdown
-            .push_str("\n> Live home sections are unavailable. Check the vault field contract.\n");
+        page.push(
+            notice.clone(),
+            "\n> Live home sections are unavailable. Check the vault field contract.\n",
+        );
     }
-    for (index, heading) in LABELS.into_iter().enumerate() {
-        let text = block.sections[index]
-            .or_else(|| fallback.as_ref().map(|sections| sections[index].as_str()))
-            .unwrap_or_default()
-            .trim_matches(['\n', '\r']);
-        // A live section with nothing in it is left out, not shown as a bare heading.
-        if text.trim().is_empty() {
-            continue;
+    let sections: Vec<_> = (0..LABELS.len())
+        .filter_map(|index| {
+            let text = block.sections[index]
+                .or_else(|| fallback.as_ref().map(|sections| sections[index].as_str()))
+                .unwrap_or_default()
+                .trim_matches(['\n', '\r']);
+            // A live section with nothing in it is left out, not shown as a bare heading.
+            (!text.trim().is_empty()).then_some((index, text))
+        })
+        .collect();
+    for (position, (index, text)) in sections.iter().enumerate() {
+        let (index, section) = (*index, SECTIONS[*index]);
+        let heading = block.headings[index]
+            .clone()
+            .map_or(Piece::Heading(section), Piece::SourceHeading);
+        page.push(Piece::Generated(section), "\n");
+        page.push(heading, &format!("## {}\n\n", LABELS[index]));
+        if let Some(copied) = block.sections[index] {
+            let trimmed = copied.len() - copied.trim_start_matches(['\n', '\r']).len();
+            page.push(Piece::Source(block.starts[index] + trimmed), text);
+        } else if position + 1 == sections.len()
+            && first_bullet_is_dash(&after.clone().map(|range| &body[range]).concat())
+        {
+            page.push(
+                Piece::Generated(section),
+                other_bullets(text).trim_end_matches('\n'),
+            );
+        } else {
+            page.push(Piece::Generated(section), text);
         }
-        writeln!(markdown, "\n## {heading}\n\n{text}").unwrap();
+        page.push(Piece::Generated(section), "\n");
     }
-    markdown.push('\n');
-    let mut rest = body.to_owned();
-    let mut insert_at = block.insert_at;
-    if let Some(range) = block.replace {
-        insert_at -= range.end.min(insert_at).saturating_sub(range.start);
-        rest.replace_range(range, "");
+    page.push(notice, "\n");
+    for range in after {
+        page.source(body, range);
     }
-    rest.insert_str(insert_at, &markdown);
     if let Ok(projection) = projection {
         let notes = all_notes(projection, vault, scope, home);
         let hidden = hidden_notes(projection, vault, scope, home);
         if notes.is_some() || hidden > 0 {
-            rest.push_str("\n\n## All notes\n\n");
+            page.push(Piece::Heading(Section::AllNotes), "\n\n## All notes\n\n");
         }
+        let list = Piece::Generated(Section::AllNotes);
         if hidden > 0 {
             let noun = if hidden == 1 { "note" } else { "notes" };
-            write!(rest, "> {hidden} {noun} hidden by @Schema/fields.yaml\n\n").unwrap();
+            let caption = format!("> {hidden} {noun} hidden by @Schema/fields.yaml\n\n");
+            page.push(list.clone(), &caption);
         }
-        rest.push_str(&notes.unwrap_or_default());
+        page.push(list, &notes.unwrap_or_default());
     }
     let frontmatter = &source[..source.len() - body.len()];
-    let document =
-        render::reader_document_from_source(vault, home, &format!("{frontmatter}{rest}"));
+    let (document, origins) = page.render(vault, home, frontmatter);
     Presentation {
         markdown: document.rendered,
         original_body: body.to_owned(),
         identities: document.links,
+        origins,
         heading_labels: if missing {
             BTreeMap::new()
         } else {
@@ -507,6 +574,9 @@ pub struct Presentation {
     pub markdown: String,
     pub original_body: String,
     pub identities: Vec<document_links::prepared::LinkIdentity>,
+    /// The origin of each top-level block of `markdown`; `None` when it cannot
+    /// be told exactly.
+    pub origins: Option<Origins>,
     pub heading_labels: BTreeMap<String, String>,
 }
 
