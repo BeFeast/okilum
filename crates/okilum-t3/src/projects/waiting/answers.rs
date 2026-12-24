@@ -118,7 +118,7 @@ impl Answers {
         let record = self.record(row)?;
         match gateway.respond_pending_request(&source.thread_id, id, answers) {
             Ok(()) => Ok(()),
-            Err(error) if refused_before_dispatch(&error) => {
+            Err(error) if error.refused_before_dispatch() => {
                 // A record that cannot be removed only keeps the row locked.
                 let _ = std::fs::remove_file(record);
                 Err(not_sent(error))
@@ -218,22 +218,4 @@ fn record_name(source: &Source, id: &str, questions: &[PendingQuestion]) -> Stri
         questions,
     ]);
     format!("{:x}.json", Sha256::digest(identity.to_string()))
-}
-
-/// Failures that prove T3 did not run the command. A transport error, an
-/// unreadable reply or any other T3 failure code proves nothing.
-fn refused_before_dispatch(error: &GatewayError) -> bool {
-    match error {
-        GatewayError::NotConnected
-        | GatewayError::NotPaired { .. }
-        | GatewayError::Expired
-        | GatewayError::Revoked
-        | GatewayError::InvalidCredential
-        | GatewayError::Compatibility { .. }
-        | GatewayError::Unsupported { .. } => true,
-        GatewayError::Tool { code, .. } => {
-            matches!(code.as_str(), "capability_denied" | "forbidden")
-        }
-        GatewayError::Unreachable(_) | GatewayError::Protocol(_) => false,
-    }
 }
