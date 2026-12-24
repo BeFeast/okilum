@@ -3,6 +3,7 @@ pub mod area_home;
 pub mod areas;
 mod layout;
 mod note;
+pub mod origin;
 mod schema;
 pub(crate) mod value;
 
