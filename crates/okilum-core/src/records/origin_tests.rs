@@ -189,7 +189,7 @@ fn places_map_forward_then_back_and_never_to_the_top() {
     let [a, b, c, d] = [0, 1, 2, 3].map(|n| block(Section::AllNotes, n));
     let old = table(&[a.clone(), b.clone(), c.clone(), d.clone()]);
     let go = |new: &[Origin], place: Place<usize>| map_place(&old, &table(new), place);
-    assert_eq!(go(&[a.clone()], Place::Top), Some(Place::Top));
+    assert_eq!(go(std::slice::from_ref(&a), Place::Top), Some(Place::Top));
     assert_eq!(go(&[], Place::Top), Some(Place::Top));
     let new = [a.clone(), d.clone()];
     assert_eq!(go(&new, at(a.clone(), 5)), Some(at(a.clone(), 5)));
