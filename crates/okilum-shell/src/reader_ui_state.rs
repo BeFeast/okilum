@@ -7,7 +7,7 @@ use crate::reader_project_navigation::t3_picker;
 pub(crate) use okilum_shell_kit::reader_ui_state::*;
 // Names the root also defines: the kit's store functions win here, as they
 // did when this module defined them.
-pub(crate) use okilum_shell_kit::reader_ui_state::{set_appearance, set_theme};
+pub(crate) use okilum_shell_kit::reader_ui_state::{set_appearance, set_theme, Position};
 
 /// Open Readers and the vault each active window shows (#1338).
 #[derive(Default)]
@@ -82,7 +82,7 @@ pub(crate) struct Session {
     /// restored; the Settings default still applies to it (#2817).
     default_edit_pending: bool,
     source_position_pending: bool,
-    source_reader_position: Option<ListOffset>,
+    source_reader_position: Option<Position>,
     pub(crate) source_highlight_pending: bool,
     reader_position_pending: bool,
     /// The saved second pane, reopened once the active pane is restored (#3522).
@@ -182,7 +182,7 @@ impl Reader {
         self.ui_state.live_preview = saved.live_preview;
         if saved.source {
             self.ui_state.source_reader_position =
-                (saved.note == self.pane.current_rel).then(|| saved.position.list());
+                (saved.note == self.pane.current_rel).then_some(saved.position);
             self.ui_state.source = Some(if saved.note == self.pane.current_rel {
                 saved.source_scroll
             } else {
@@ -226,18 +226,12 @@ impl Reader {
                 self.pane.navigation.history =
                     visits.iter().map(|visit| visit.note.clone()).collect();
                 self.pane.navigation.history_positions =
-                    visits.iter().map(|visit| visit.position.list()).collect();
+                    visits.iter().map(|visit| visit.position).collect();
                 self.pane.navigation.history_ix = saved.history_index;
             }
             if !saved.note.is_empty() && !saved.source {
                 self.cancel_pending_landing();
-                let positioned = self.pane.content.update(cx, |content, cx| {
-                    content.scroll_to_prepared_position(saved.position.list(), cx)
-                });
-                if !positioned {
-                    self.ui_state.reader_position_pending = true;
-                    self.scroll_to_position(saved.position.list(), cx);
-                }
+                self.ui_state.reader_position_pending = !self.restore_place(saved.position, cx);
             }
         }
         cx.notify();
@@ -528,18 +522,10 @@ impl Reader {
             .map(|(index, note)| Visit {
                 note: note.clone(),
                 position: if index == self.pane.navigation.history_ix {
-                    position.into()
+                    position
                 } else {
-                    self.pane
-                        .navigation
-                        .history_positions
-                        .get(index)
-                        .copied()
-                        .unwrap_or(ListOffset {
-                            item_ix: 0,
-                            offset_in_item: px(0.),
-                        })
-                        .into()
+                    let saved = self.pane.navigation.history_positions.get(index);
+                    saved.copied().unwrap_or_default()
                 },
             })
             .collect();
@@ -609,7 +595,7 @@ impl Reader {
             note: self.selected_file().to_owned(),
             history,
             history_index: self.pane.navigation.history_ix,
-            position: position.into(),
+            position,
             // An automatic Edit is the Settings default, not this session's
             // choice: relaunch applies the setting again, never as a choice
             // that would carry to text, data or code files (#2817).

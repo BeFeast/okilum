@@ -505,8 +505,7 @@ impl Reader {
 
     pub(super) fn render_main(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.pane.typed_navigation.active.set(false);
-        self.pane.query_navigation.active.borrow_mut().take();
-        self.pane.query_navigation.pending.set(false);
+        self.pane.query_navigation.begin_frame();
         if let Some(preview) = self.render_tree_quick_look() {
             return preview;
         }

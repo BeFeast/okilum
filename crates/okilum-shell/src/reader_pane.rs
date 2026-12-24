@@ -223,6 +223,11 @@ impl Surface {
         }
     }
 
+    /// The place being read, on the topic page if the note is shown as one.
+    pub(super) fn place(&self, cx: &App) -> reader_ui_state::Position {
+        self.query_navigation.place(&self.content, cx)
+    }
+
     pub(super) fn id(&self) -> PaneId {
         self.id
     }

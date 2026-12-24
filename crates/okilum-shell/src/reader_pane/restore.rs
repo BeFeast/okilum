@@ -4,7 +4,7 @@
 //! then does the other note open beside it, so its own restore (editor,
 //! draft recovery, landing) never runs on the wrong surface.
 use super::*;
-use reader_ui_state::{SplitLayout, Visit, SPLIT_LAYOUT_VERSION};
+use reader_ui_state::{Position, SplitLayout, Visit, SPLIT_LAYOUT_VERSION};
 
 /// Where a split restore is. Each stage waits for the one before it to settle
 /// and gives up as soon as the window no longer looks the way it left it.
@@ -46,7 +46,7 @@ fn restorable(saved: &SplitLayout, root: &Path) -> bool {
         && root.join(&saved.note).is_file()
 }
 
-fn visits(navigation: &reader_navigation::State, position: ListOffset) -> Vec<Visit> {
+fn visits(navigation: &reader_navigation::State, position: Position) -> Vec<Visit> {
     navigation
         .history
         .iter()
@@ -54,17 +54,10 @@ fn visits(navigation: &reader_navigation::State, position: ListOffset) -> Vec<Vi
         .map(|(index, note)| Visit {
             note: note.clone(),
             position: if index == navigation.history_ix {
-                position.into()
+                position
             } else {
-                navigation
-                    .history_positions
-                    .get(index)
-                    .copied()
-                    .unwrap_or(ListOffset {
-                        item_ix: 0,
-                        offset_in_item: px(0.),
-                    })
-                    .into()
+                let saved = navigation.history_positions.get(index);
+                saved.copied().unwrap_or_default()
             },
         })
         .collect()
@@ -97,13 +90,13 @@ impl Reader {
         let position = other
             .navigation
             .pending_landing
-            .unwrap_or_else(|| other.content.read(cx).list_state().logical_scroll_top());
+            .unwrap_or_else(|| other.place(cx));
         Some(SplitLayout {
             version: SPLIT_LAYOUT_VERSION,
             note,
             history: visits(&other.navigation, position),
             history_index: other.navigation.history_ix,
-            position: position.into(),
+            position,
             source: other.editing.is_some(),
             active_left: split.active_left,
             left_ratio: split.left_ratio,
@@ -218,16 +211,10 @@ impl Reader {
         {
             self.pane.navigation.history = visits.iter().map(|visit| visit.note.clone()).collect();
             self.pane.navigation.history_positions =
-                visits.iter().map(|visit| visit.position.list()).collect();
+                visits.iter().map(|visit| visit.position).collect();
             self.pane.navigation.history_ix = saved.history_index;
         }
         self.cancel_pending_landing();
-        let position = saved.position.list();
-        let positioned = self.pane.content.update(cx, |content, cx| {
-            content.scroll_to_prepared_position(position, cx)
-        });
-        if !positioned {
-            self.scroll_to_position(position, cx);
-        }
+        self.restore_place(saved.position, cx);
     }
 }

@@ -15,6 +15,7 @@ use crate::{
     Vault,
 };
 use comrak::{nodes::NodeValue, parse_document, Arena};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range};
 
 /// Start of the private comment before a block. `obsidian::starts_block` knows
@@ -24,7 +25,8 @@ const MARK_END: &str = "-->";
 /// What the footnote pass puts between the text and the footnotes.
 const FOOTNOTES: &str = "\n\n---\n\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Section {
     Notice,
     Waiting,
@@ -34,7 +36,8 @@ pub enum Section {
     AllNotes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Part {
     Heading,
     /// A block under the heading, counted from 0 within the section.
@@ -55,6 +58,16 @@ pub enum Origin {
         section: Section,
         part: Part,
     },
+}
+
+/// A generated list item by its origin. Unlike an authored range it names a role
+/// on the page and not bytes of one source text, so it can be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GeneratedBlock {
+    pub section: Section,
+    pub part: Part,
+    /// The list item within the origin, which can cover several.
+    pub nth: usize,
 }
 
 /// Ranges of the rendered page with their origins, in page order and without
@@ -152,6 +165,28 @@ impl PageMap {
     fn blocks_of(&self, range: &Range<usize>) -> Range<usize> {
         let before = |offset| self.starts.partition_point(|start| *start < offset);
         before(range.start)..before(range.end)
+    }
+
+    /// The saved form of `block`, if it is generated.
+    pub fn generated(&self, block: usize) -> Option<GeneratedBlock> {
+        let (range, Origin::Generated { section, part }) = self.origin_of(block)? else {
+            return None;
+        };
+        Some(GeneratedBlock {
+            section: *section,
+            part: *part,
+            nth: block - self.blocks_of(range).start,
+        })
+    }
+
+    /// The list item of a saved generated block, if this page has it.
+    pub fn find_generated(&self, saved: GeneratedBlock) -> Option<usize> {
+        let origin = Origin::Generated {
+            section: saved.section,
+            part: saved.part,
+        };
+        let (range, _) = self.origins.iter().find(|(_, found)| *found == origin)?;
+        self.blocks_of(range).nth(saved.nth)
     }
 
     /// Whether the content of `block` is on the page `new` too.

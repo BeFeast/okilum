@@ -2,7 +2,7 @@
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
 pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
-use okilum_shell_text::reader_view_query_eval::{evaluate, Cache, Request};
+use okilum_shell_text::reader_view_query_eval::{evaluate, Request};
 use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
 
 mod actions;
@@ -69,7 +69,7 @@ pub(super) fn render(
             reader.vault_root.join(path).display()
         )),
         cx,
-        |_, _| Cache::default(),
+        |_, _| reader.pane.query_navigation.cache(),
     );
     let request = Request {
         epoch: reader.view_query_generation,
@@ -163,11 +163,13 @@ pub(super) fn render(
         let find = (reader.pane.find_open && !term.is_empty())
             .then(|| (term, reader_ui_state::find_case_sensitive(cx)));
         cache.update(cx, |cache, cx| {
-            show_next(cache, &reader.pane.content, find, window, cx)
+            let navigation = &reader.pane.query_navigation;
+            show_next(cache, navigation, &reader.pane.content, find, window, cx)
         });
     }
     let cached = cache.read(cx);
     if cached.fallback {
+        reader.pane.query_navigation.hidden.take();
         return None;
     }
     let Some(content) = cached.content.clone() else {

@@ -466,6 +466,9 @@ mod reader_view_query {
         #[cfg(unix)]
         mod tests;
     }
+    mod place {
+        mod tests;
+    }
 }
 
 mod reader_viewer_chrome {

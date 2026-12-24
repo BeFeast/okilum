@@ -1,6 +1,6 @@
 //! Declarative view-query state, navigation landing, and background evaluation
 //! extracted from `reader_view_query/mod.rs` (epic #3241).
-use gpui::{Entity, ListOffset, Task};
+use gpui::{px, App, Entity, EntityId, ListOffset, Task};
 use gpui_component::text::TextViewState;
 use okilum_core::document_links::HeadingEntry;
 use okilum_core::records::{
@@ -11,6 +11,7 @@ use okilum_core::search::Searcher;
 use okilum_core::tasks::Index as TasksIndex;
 use okilum_core::vault::Vault;
 use okilum_core::view;
+use okilum_shell_kit::reader_ui_state::{GeneratedPlace, Position};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -22,6 +23,106 @@ use crate::reader_view_query_ui::{render_document, Blocks, Expansion};
 pub struct Navigation {
     pub active: std::cell::RefCell<Option<Content>>,
     pub pending: std::cell::Cell<bool>,
+    /// The page of this document while something else is drawn in its place.
+    pub hidden: std::cell::RefCell<Option<Content>>,
+    wish: std::cell::Cell<Option<Wish>>,
+}
+
+/// A place that was asked for before the vault's index was ready. The page did
+/// not have all its blocks then, so it is asked for again on the next version,
+/// unless the view was scrolled since.
+#[derive(Clone, Copy)]
+struct Wish {
+    place: Position,
+    view: EntityId,
+    top: ListOffset,
+}
+
+impl Wish {
+    /// Nothing but the layout moved the view: it pulls a list back that would
+    /// end above the bottom of the window.
+    fn waits(&self, text: &Entity<TextViewState>, cx: &App) -> bool {
+        let list = text.read(cx).list_state();
+        let top = list.logical_scroll_top();
+        let key = |at: ListOffset| (at.item_ix, at.offset_in_item);
+        let fits = || {
+            let height = list.viewport_bounds().size.height;
+            height > px(0.) && list.max_offset_for_scrollbar().y <= px(0.)
+        };
+        text.entity_id() == self.view
+            && (key(top) == key(self.top)
+                || key(top) < key(self.top) && (list.is_scrolled_to_end() == Some(true) || fits()))
+    }
+}
+
+impl Navigation {
+    /// A new frame: what it draws makes itself active.
+    pub fn begin_frame(&self) {
+        self.pending.set(false);
+        if let Some(content) = self.active.borrow_mut().take() {
+            *self.hidden.borrow_mut() = Some(content);
+        }
+    }
+
+    /// The document is replaced, by itself if it is the `same`.
+    pub fn replace_document(&mut self, same: bool) {
+        self.begin_frame();
+        if !same {
+            *self = Self::default();
+        }
+    }
+
+    /// A page that is drawn again continues where it was.
+    pub fn cache(&self) -> Cache {
+        let hidden = self.hidden.borrow();
+        Cache {
+            content: hidden.clone().filter(|page| page.home_links.is_some()),
+            ..Default::default()
+        }
+    }
+
+    /// The place being read, to be saved. `note` is the note as written.
+    pub fn place(&self, note: &Entity<TextViewState>, cx: &App) -> Position {
+        let (active, hidden) = (self.active.borrow(), self.hidden.borrow());
+        let page = active.as_ref().or(hidden.as_ref());
+        let shown = page.map_or(note, |page| &page.text);
+        if let Some(wish) = self.wish(page, shown, cx) {
+            return wish.place;
+        }
+        let top = |text: &Entity<TextViewState>| text.read(cx).list_state().logical_scroll_top();
+        page.and_then(|page| page.place(top(&page.text)))
+            .unwrap_or_else(|| top(note).into())
+    }
+
+    fn wish(
+        &self,
+        page: Option<&Content>,
+        shown: &Entity<TextViewState>,
+        cx: &App,
+    ) -> Option<Wish> {
+        self.wish
+            .get()
+            .filter(|wish| page.is_none_or(|page| !page.indexed) && wish.waits(shown, cx))
+    }
+
+    /// The place asked for in `shown`, if the next version should go there.
+    pub fn wished(
+        &self,
+        page: Option<&Content>,
+        shown: &Entity<TextViewState>,
+        cx: &App,
+    ) -> Option<Position> {
+        self.wish(page, shown, cx).map(|wish| wish.place)
+    }
+
+    /// `text` of a home page was just scrolled to `place`, or near it.
+    pub fn landed(&self, place: Position, text: &Entity<TextViewState>, cx: &App) {
+        self.wish.set(Some(Wish {
+            place,
+            view: text.entity_id(),
+            top: text.read(cx).list_state().logical_scroll_top(),
+        }));
+    }
 }
 
 #[derive(Clone)]
@@ -37,6 +138,8 @@ pub struct Content {
     pub actions: Arc<Blocks>,
     pub tree_expansion: Expansion,
     pub home_links: Option<Arc<[okilum_core::document_links::prepared::LinkIdentity]>>,
+    /// Whether the page was made with the vault's index.
+    pub indexed: bool,
 }
 
 impl Content {
@@ -46,13 +149,44 @@ impl Content {
             .map_or(source, String::as_str)
     }
 
+    /// The saved form of a place on this page: the place in the note as written,
+    /// and the generated block if one is being read. `None` without exact maps.
+    fn place(&self, top: ListOffset) -> Option<Position> {
+        let (note, page) = self.note.as_deref().zip(self.map.as_deref())?;
+        if top.item_ix == 0 && top.offset_in_item == px(0.) {
+            return Some(Position::default());
+        }
+        let written = page.carry(note, top.item_ix, top.offset_in_item);
+        let (item, offset) = written.unwrap_or_default();
+        Some(Position {
+            item,
+            offset: offset.into(),
+            generated: page.generated(top.item_ix).map(|block| GeneratedPlace {
+                block,
+                offset: top.offset_in_item.into(),
+            }),
+        })
+    }
+
     /// Source offsets still belong to the canonical note. Resolve its heading
     /// against the generated document before scrolling the visible list.
     pub fn landing(
         &self,
         source: &[HeadingEntry],
-        position: ListOffset,
+        place: Position,
     ) -> Result<ListOffset, &'static str> {
+        let generated = place.generated.zip(self.map.as_deref());
+        if let Some((item, offset)) =
+            generated.and_then(|(at, map)| Some((map.find_generated(at.block)?, at.offset)))
+        {
+            return Ok(Position {
+                item,
+                offset,
+                generated: None,
+            }
+            .list());
+        }
+        let position = place.list();
         if position.item_ix == 0 {
             return Ok(position);
         }

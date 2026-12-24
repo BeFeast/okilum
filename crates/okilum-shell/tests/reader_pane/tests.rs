@@ -616,12 +616,14 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
         position: Position {
             item: 6,
             offset: 0.,
+            generated: None,
         },
         history: vec![Visit {
             note: "Meadow.md".into(),
             position: Position {
                 item: 6,
                 offset: 0.,
+                generated: None,
             },
         }],
         split: Some(SplitLayout {
@@ -631,11 +633,13 @@ fn restored_split(cx: &mut gpui::TestAppContext, keep_second: bool) -> tempfile:
                 position: Position {
                     item: 11,
                     offset: 0.,
+                    generated: None,
                 },
             }],
             position: Position {
                 item: 11,
                 offset: 0.,
+                generated: None,
             },
             active_left: false,
             left_ratio: 0.25,

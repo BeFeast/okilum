@@ -1,5 +1,5 @@
 //! Navigation owned by one document surface, never shared with sibling panes.
-use gpui::{px, ListOffset};
+use okilum_shell_kit::reader_ui_state::Position;
 use std::{collections::HashMap, path::PathBuf};
 
 /// Keep history and in-flight landing/load generations together when moving a
@@ -7,19 +7,19 @@ use std::{collections::HashMap, path::PathBuf};
 #[derive(Default)]
 pub(super) struct State {
     pub generation: u64,
-    pub pending_landing: Option<ListOffset>,
+    pub pending_landing: Option<Position>,
     pub landing_generation: u64,
     pub preparation_generation: u64,
     pub reconciliation_generation: u64,
     /// Notes opened, oldest first, and the position in it. Every `open_note`
     /// that is not itself a history move pushes onto it (#48).
     pub history: Vec<String>,
-    pub history_positions: Vec<ListOffset>,
+    pub history_positions: Vec<Position>,
     pub history_ix: usize,
     pub history_nav: Option<usize>,
     /// Latest reading place per canonical root/document, independent of the
     /// Back/Forward branch. Contents derives its active section from this viewport.
-    pub places: HashMap<(PathBuf, String), ListOffset>,
+    pub places: HashMap<(PathBuf, String), Position>,
     /// A link's line landing highlights its block once it is reached (#1049).
     pub flash_pending: Option<usize>,
     /// The highlighted block and its serial (each highlight fades once).
@@ -32,10 +32,7 @@ impl State {
         self.history.truncate(keep);
         self.history_positions.truncate(keep);
         self.history.push(path);
-        self.history_positions.push(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.),
-        });
+        self.history_positions.push(Position::default());
         self.history_ix = self.history.len() - 1;
     }
 }

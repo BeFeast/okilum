@@ -395,7 +395,7 @@ impl PaneReader {
     ) {
         self.entity.update(visual, |r, cx| {
             r.scroll_to_position(start, cx);
-            r.pane.navigation.pending_landing = Some(marker);
+            r.pane.navigation.pending_landing = Some(marker.into());
             if reopen {
                 r.pane.reopen_as_new_pane();
             } else {
@@ -406,7 +406,7 @@ impl PaneReader {
 
     pub fn take_pending_landing_item(&self, visual: &mut VisualTestContext) -> Option<usize> {
         self.entity.update(visual, |r, _| {
-            r.pane.navigation.pending_landing.take().map(|p| p.item_ix)
+            r.pane.navigation.pending_landing.take().map(|p| p.item)
         })
     }
 

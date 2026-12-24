@@ -425,6 +425,23 @@ fn a_place_stays_on_its_block_when_sections_appear_above() {
 }
 
 #[test]
+fn a_saved_generated_block_is_found_on_another_version_of_the_page() {
+    let source = "# Title\n\nIntro.\n\n## Today\n\nMine.\n\nLast.\n";
+    let (early, ready) = (early(source), page(source, &[TASK]));
+    let (old, new) = (map(&early), map(&ready));
+    let waiting = item(&ready, "## Waiting");
+    let saved = new.generated(waiting).unwrap();
+    assert_eq!(new.find_generated(saved), Some(waiting));
+    assert_eq!(old.find_generated(saved), None, "not there without records");
+    assert_eq!(new.generated(item(&ready, "Intro.")), None, "authored");
+    // The list is at another item of each page.
+    let (from, to) = (item(&early, "## All notes"), item(&ready, "## All notes"));
+    assert_ne!(from, to);
+    let saved = old.generated(from).unwrap();
+    assert_eq!(new.find_generated(saved), Some(to));
+}
+
+#[test]
 fn a_place_with_no_surviving_block_is_unknown() {
     let [a, b] = [0, 1].map(|n| block(Section::AllNotes, n));
     let old = PageMap::new("One.\n\nTwo.\n", vec![(0..4, a), (6..10, b)]);

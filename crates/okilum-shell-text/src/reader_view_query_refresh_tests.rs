@@ -5,6 +5,7 @@ use gpui::{
 };
 use gpui_component::text::TextView;
 use okilum_core::records::origin::{Origin, Part, Section};
+use okilum_shell_kit::reader_ui_state::Position;
 
 const PARTS: usize = 200;
 
@@ -53,6 +54,7 @@ struct Fixture {
     cache: Entity<Cache>,
     note: Entity<TextViewState>,
     shown: Content,
+    navigation: Navigation,
 }
 
 impl Fixture {
@@ -68,13 +70,18 @@ impl Fixture {
             assert!(next.text.read(cx).preparation_status().is_none());
             prepare_next(cache, next, cx);
         });
-        Self { cache, note, shown }
+        Self {
+            cache,
+            note,
+            shown,
+            navigation: Navigation::default(),
+        }
     }
 
     fn show(&self, find: Option<&str>, cx: &mut VisualTestContext) -> Entity<TextViewState> {
         let find = find.map(|term| (term.to_owned(), false));
         self.cache.update_in(cx, |cache, window, cx| {
-            show_next(cache, &self.note, find, window, cx)
+            show_next(cache, &self.navigation, &self.note, find, window, cx)
         });
         self.cache.read_with(cx, |cache, _| {
             let content = cache.content.as_ref();
@@ -328,6 +335,141 @@ fn the_first_page_takes_over_the_place_and_the_search_of_the_note(cx: &mut TestA
     text.read_with(cx, |state, _| {
         assert_eq!(state.search_status(), (10, PARTS + 7));
     });
+}
+
+/// The saved form of item `item_ix` of a page with 7 generated blocks.
+fn saved(item_ix: usize, cx: &mut VisualTestContext) -> Position {
+    let page = cx.update(|_, cx| {
+        let mut page = content(page(7, 0..PARTS), cx);
+        page.note = Some(Arc::new(self::page(0, 0..PARTS).1));
+        page
+    });
+    cx.run_until_parked();
+    page.text.update(cx, |state, cx| {
+        assert!(state.scroll_to_prepared_position(at(item_ix), cx));
+    });
+    let navigation = Navigation::default();
+    *navigation.active.borrow_mut() = Some(page.clone());
+    let place = cx.update(|_, cx| navigation.place(&page.text, cx));
+    // What is drawn in place of the page does not change where it is.
+    navigation.begin_frame();
+    assert!(navigation.active.borrow().is_none());
+    assert_eq!(cx.update(|_, cx| navigation.place(&page.text, cx)), place);
+    place
+}
+
+#[gpui::test]
+fn a_saved_place_is_on_the_page_and_in_the_note(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    // An authored block is saved as its block of the note.
+    let authored = saved(47, cx);
+    assert_eq!(authored, at(40).into());
+    // A generated one is saved by its origin, with the text after it.
+    let generated = saved(3, cx);
+    assert_eq!((generated.item, generated.offset), (0, 0.));
+    assert_eq!(generated.generated.unwrap().offset, 5.);
+    let mut later = cx.update(|_, cx| content(page(9, 0..PARTS), cx));
+    later.note = Some(Arc::new(page(0, 0..PARTS).1));
+    let land = |place| {
+        let top = later.landing(&[], place).unwrap();
+        (top.item_ix, top.offset_in_item)
+    };
+    assert_eq!(land(authored), (49, px(5.)));
+    assert_eq!(land(generated), (3, px(5.)));
+}
+
+#[gpui::test]
+fn a_page_is_drawn_again_where_it_was(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let mut navigation = Navigation::default();
+    let mut shown = cx.update(|_, cx| content(page(7, 0..PARTS), cx));
+    *navigation.active.borrow_mut() = Some(shown.clone());
+    navigation.begin_frame();
+    assert!(navigation.cache().content.is_none(), "a view is made again");
+    shown.home_links = Some(Arc::from([]));
+    *navigation.active.borrow_mut() = Some(shown.clone());
+    navigation.replace_document(true);
+    assert!(navigation.active.borrow().is_none());
+    assert_eq!(navigation.cache().content.unwrap().text, shown.text);
+    navigation.replace_document(false);
+    assert!(navigation.cache().content.is_none(), "another document");
+}
+
+/// Restore `place` while the first page, made without the index, is shown.
+fn restored(early: usize, place: Position, cx: &mut VisualTestContext) -> Fixture {
+    let fixture = Fixture::new(page(0, 0..early), page(7, 0..PARTS), cx);
+    cx.run_until_parked();
+    let shown = &fixture.shown.text;
+    let note = Some(Arc::new(page(0, 0..PARTS).1));
+    fixture.cache.update(cx, |cache, _| {
+        let next = &mut cache.next.as_mut().unwrap().content;
+        (next.note, next.indexed) = (note, true);
+    });
+    cx.update(|window, cx| {
+        let text = shown.clone();
+        window.replace_root(cx, |_, _| Page(text));
+        shown.update(cx, |state, cx| {
+            assert!(state.scroll_to_prepared_position(place.list(), cx));
+        });
+        fixture.navigation.landed(place, shown, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    fixture
+}
+
+fn place(fixture: &Fixture, cx: &mut VisualTestContext) -> Position {
+    let page = fixture
+        .cache
+        .read_with(cx, |cache, _| cache.content.clone());
+    *fixture.navigation.active.borrow_mut() = page;
+    cx.update(|_, cx| fixture.navigation.place(&fixture.note, cx))
+}
+
+#[gpui::test]
+fn a_restored_place_waits_for_the_index(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    // On a generated block that only the ready page has.
+    let generated = saved(3, cx);
+    let fixture = restored(PARTS, generated, cx);
+    assert_eq!(place(&fixture, cx), generated, "a quit now loses nothing");
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (3, px(5.)));
+    // It is done then: scrolling counts again.
+    text.update(cx, |state, cx| {
+        assert!(state.scroll_to_prepared_position(at(47), cx));
+    });
+    assert_eq!(place(&fixture, cx), at(40).into());
+}
+
+#[gpui::test]
+fn a_restored_place_survives_an_early_page_that_is_too_short(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let authored = Position::from(at(2));
+    let fixture = restored(3, authored, cx);
+    let shown = fixture.shown.text.clone();
+    assert_eq!(top(&shown, cx).0, 0, "control: the layout pulled it back");
+    assert_eq!(place(&fixture, cx), authored);
+    let text = fixture.show(None, cx);
+    assert_ne!(text, shown);
+    assert_eq!(top(&text, cx), (9, px(5.)));
+}
+
+#[gpui::test]
+fn scrolling_gives_up_a_restored_place(cx: &mut TestAppContext) {
+    cx.update(crate::test_init);
+    let cx = cx.add_empty_window();
+    let generated = saved(3, cx);
+    let fixture = restored(PARTS, generated, cx);
+    fixture.scroll(90, cx);
+    let text = fixture.show(None, cx);
+    assert_ne!(text, fixture.shown.text);
+    assert_eq!(top(&text, cx), (97, px(5.)));
 }
 
 #[test]

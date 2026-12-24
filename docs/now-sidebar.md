@@ -27,6 +27,10 @@ above them, whatever tab was saved:
   then replaces it in one step and keeps the block being read, the focus and the
   current Find match. It waits while text is selected or while Find is open and
   the page is scrolled away from the current match.
+  Back, Forward, a relaunch and a split pane return to the same block of the page.
+  A generated block is saved by its section and number, with the nearest block of
+  the note as the fallback. If the index is not ready yet, the page goes to the
+  saved block when its lists arrive, unless it was scrolled in the meantime.
 - **All files** at the bottom switches to the tree and is remembered. **Areas**
   under the tree switches back. Files and revealing a folder show the tree only
   until the window closes. **Now** is a row there when Now is enabled.

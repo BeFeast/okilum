@@ -2321,7 +2321,7 @@ impl Reader {
 
     /// A hidden document's list may have been reset by a derived replacement.
     /// Its stored place, or a still-pending landing, remains authoritative.
-    pub(super) fn retained_document_position(&self, cx: &App) -> ListOffset {
+    pub(super) fn retained_document_position(&self, cx: &App) -> reader_ui_state::Position {
         self.pane
             .navigation
             .pending_landing
@@ -2337,7 +2337,7 @@ impl Reader {
                     })
                     .flatten()
             })
-            .unwrap_or_else(|| self.pane.content.read(cx).list_state().logical_scroll_top())
+            .unwrap_or_else(|| self.pane.place(cx))
     }
 
     pub(super) fn reconcile_document_source(
