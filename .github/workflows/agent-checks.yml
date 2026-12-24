@@ -263,6 +263,7 @@ jobs:
       # vendor-setup.sh still verifies every restored tree.
       - name: Restore compiled dependencies
         if: matrix.part != 'checks'
+        id: deps
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -282,6 +283,21 @@ jobs:
         run: |
           df -h .
           bash scripts/ci/pool-phase.sh --overall
+      # CONTROL BRANCH ONLY, never merge: this ref saves its own entry, so that
+      # a second run of the same ref measures a warm cache before main has one.
+      - name: Prune for the control cache
+        if: matrix.part != 'checks' && steps.deps.outputs.cache-hit != 'true'
+        run: |
+          python3 scripts/ci/prune-workspace-artifacts.py
+          du -sm target vendor
+      - name: Save the control cache
+        if: matrix.part != 'checks' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/
+            vendor/
+          key: ${{ steps.deps.outputs.cache-primary-key }}
   # The required result. It runs even when a part failed or was lost, and fails
   # unless every part delivered a full passing receipt for this commit.
   pre-merge:

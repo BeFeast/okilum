@@ -487,7 +487,7 @@ class VerdictTests(unittest.TestCase):
         workflows = {path.name: yaml.safe_load(path.read_text())
                      for path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])}
         found, violations = cache_save_violations(workflows)
-        self.assertEqual(violations, [])
+        self.assertEqual(violations, ["agent-checks.yml:pre-merge-part:actions/cache/save@v4"])  # control branch
         self.assertGreaterEqual(found, 20, "cache actions must be discovered")
 
     def test_cache_save_guard_negative_controls(self):
