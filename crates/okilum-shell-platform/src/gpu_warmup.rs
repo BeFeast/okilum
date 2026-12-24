@@ -24,6 +24,11 @@
 //! mtime of their libraries) and `MESA_SHADER_CACHE_DIR`, all read without
 //! loading Vulkan. With it, later launches start no helper and do not wait.
 //!
+//! The helper compiles all nine pipelines, not a first-frame subset: the
+//! renderer creates every one inside `open_window`, so whatever the helper
+//! left out would compile on the UI thread (T460, #3563: no helper at all is
+//! 39 ms slower than waiting). A subset needs lazy creation in GPUI first.
+//!
 //! Scope: on by default only where the cache reuse was measured, a single
 //! Intel GPU on Mesa's ANV driver (idunn, Iris Xe, Wayland): GPUI picks that
 //! Vulkan adapter and a BGRA surface there, and `window_platform_create`
@@ -69,6 +74,8 @@ const SUBPIXEL_SHADERS: &str = concat!(
 pub const CHILD_FLAG: &str = "--gpu-pipeline-warmup-helper";
 /// Set by the parent to its pid; the helper refuses to run without a match.
 const PARENT_ENV: &str = "OKILUM_GPU_WARMUP_PARENT";
+/// Set by the parent to the marker it looked for; the helper writes that one.
+const MARKER_ENV: &str = "OKILUM_GPU_WARMUP_MARKER";
 
 /// Longest the first window waits, counted from the helper's start. A cold
 /// warm-up measured 67–127 ms on Iris Xe (4c/8t) and 185–225 ms on Skylake
@@ -145,36 +152,52 @@ pub fn child_entry() -> Option<i32> {
     Some(0)
 }
 
-/// Start the helper. Call once, before GPUI initializes.
+/// Start the warm-up. Call once, before GPUI initializes. Only environment
+/// checks run here: finding the GPUs, hashing the marker (120 KB of shaders,
+/// the driver manifests) and spawning happen on a worker thread, also on the
+/// ordinary warm launch that needs no helper.
 pub fn start(trace: TraceEventSink) {
     let env = |name: &str| std::env::var_os(name);
-    let reason = disabled_reason(env).or_else(|| {
-        let forced = env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
-        (!forced && !only_intel_gpus(drm_vendors())).then_some("not a single Intel GPU")
-    });
-    if let Some(reason) = reason {
-        trace(
-            "gpu_pipeline_warmup",
-            serde_json::json!({ "outcome": "off", "reason": reason }),
-        );
+    if let Some(reason) = disabled_reason(env) {
+        trace("gpu_pipeline_warmup", off(reason));
         return;
     }
-    // Warm already: no helper, no Vulkan, no wait.
-    if marker_path().is_some_and(|marker| marker.exists()) {
-        trace("gpu_pipeline_warmup", skipped("already warm"));
-        return;
-    }
-    let pending = supervise(helper_command(env), trace, Duration::ZERO);
+    let pending = supervise(
+        move || {
+            let forced = env("OKILUM_GPU_WARMUP").is_some_and(|value| value == "1");
+            if !forced && !only_intel_gpus(drm_vendors()) {
+                return Err(off("not a single Intel GPU"));
+            }
+            let marker = marker_path();
+            // Warm already: no helper, no Vulkan.
+            if marker.as_ref().is_some_and(|marker| marker.exists()) {
+                return Err(skipped("already warm"));
+            }
+            Ok(helper_command(env, marker.as_deref()))
+        },
+        trace,
+        Duration::ZERO,
+    );
     *PENDING.lock().unwrap_or_else(|error| error.into_inner()) = Some(pending);
 }
 
-fn helper_command(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
+fn helper_command(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    marker: Option<&std::path::Path>,
+) -> Command {
     // `/proc/self/exe` pins this process's own image: a package update that
     // replaces the installed file cannot make the helper a different build.
     let mut command = Command::new("/proc/self/exe");
     command
         .arg(CHILD_FLAG)
         .env(PARENT_ENV, std::process::id().to_string());
+    // The window waits for the helper, so it does not hash the marker again.
+    // A driver replaced in between leaves the old driver's marker, which the
+    // next launch no longer looks for: it warms again.
+    match marker {
+        Some(marker) => command.env(MARKER_ENV, marker),
+        None => command.env_remove(MARKER_ENV),
+    };
     // Default warmup only targets Intel ANV. Loading unrelated Mesa ICDs
     // (and their dependencies) delays the first window even when enumeration
     // ultimately returns just Intel. Filter known non-Intel manifests only in
@@ -192,27 +215,19 @@ fn helper_command(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
     command
 }
 
-/// Start the helper on a background thread so `Command::spawn()` (which waits
-/// for the child's `exec` on Linux) cannot stall startup. Its one stdout line
-/// (or its end) releases the waiter; a supervisor thread reaps it and logs.
+/// Prepare and start the helper on a background thread, so neither `prepare`
+/// nor `Command::spawn()` (which waits for the child's `exec` on Linux) can
+/// stall startup. `prepare` returns the helper's command, or the event details
+/// when no helper is needed, which releases the waiter at once. The helper's
+/// one stdout line (or its end) releases the waiter; a supervisor thread reaps
+/// it and logs.
 /// `exec_delay` runs in the child's `pre_exec` hook (tests only: simulates a
 /// slow executable load).
-fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) -> Pending {
-    use std::os::unix::process::CommandExt;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let delay_secs = exec_delay.as_secs() as libc::c_uint;
-    if delay_secs > 0 {
-        // SAFETY: `sleep` is async-signal-safe in the child's `pre_exec` hook.
-        unsafe {
-            command.pre_exec(move || {
-                libc::sleep(delay_secs);
-                Ok(())
-            });
-        }
-    }
+fn supervise(
+    prepare: impl FnOnce() -> Result<Command, serde_json::Value> + Send + 'static,
+    trace: TraceEventSink,
+    exec_delay: Duration,
+) -> Pending {
     let started = Instant::now();
     let child = Arc::new(Mutex::new(None));
     let aborted = Arc::new(AtomicBool::new(false));
@@ -240,6 +255,22 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
     std::thread::Builder::new()
         .name("gpu-warmup-spawn".into())
         .spawn(move || {
+            let mut command = match prepare() {
+                Ok(command) => command,
+                Err(details) => {
+                    release_waiter(&release, "skipped");
+                    spawn_settled.store(true, Ordering::Release);
+                    trace("gpu_pipeline_warmup", details);
+                    return;
+                }
+            };
+            if spawn_aborted.load(Ordering::Acquire) {
+                // The window stopped waiting and compiles by itself.
+                spawn_settled.store(true, Ordering::Release);
+                trace("gpu_pipeline_warmup", skipped("prepared too late"));
+                return;
+            }
+            configure_helper(&mut command, exec_delay);
             match command.spawn() {
                 Ok(mut spawned) => {
                     if spawn_aborted.load(Ordering::Acquire) {
@@ -385,6 +416,24 @@ fn supervise(mut command: Command, trace: TraceEventSink, exec_delay: Duration) 
     }
 }
 
+fn configure_helper(command: &mut Command, exec_delay: Duration) {
+    use std::os::unix::process::CommandExt;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let delay_secs = exec_delay.as_secs() as libc::c_uint;
+    if delay_secs > 0 {
+        // SAFETY: `sleep` is async-signal-safe in the child's `pre_exec` hook.
+        unsafe {
+            command.pre_exec(move || {
+                libc::sleep(delay_secs);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Before the first window's renderer exists: let a running helper finish,
 /// or kill it at the limit.
 pub fn wait<F: Fn(&'static str, serde_json::Value)>(trace: Option<F>) {
@@ -494,6 +543,10 @@ fn only_intel_gpus(vendors: Vec<String>) -> bool {
         && vendors.iter().all(|vendor| {
             u32::from_str_radix(vendor.trim().trim_start_matches("0x"), 16) == Ok(INTEL)
         })
+}
+
+fn off(reason: &str) -> serde_json::Value {
+    serde_json::json!({ "outcome": "off", "reason": reason })
 }
 
 fn skipped(reason: &str) -> serde_json::Value {
@@ -627,10 +680,7 @@ fn warm(forced: bool) -> serde_json::Value {
     if !forced && (info.vendor != INTEL || info.driver != ANV) {
         return skipped("not Intel ANV");
     }
-    let marker = marker_path();
-    if marker.as_ref().is_some_and(|marker| marker.exists()) {
-        return skipped("already warm");
-    }
+    let marker = std::env::var_os(MARKER_ENV).map(std::path::PathBuf::from);
     let built = match build(adapter) {
         Ok(built) => built,
         Err(error) => return serde_json::json!({ "outcome": "failed", "error": error }),
@@ -1765,7 +1815,7 @@ mod tests {
         let started = Instant::now();
         let command = Command::new("/nonexistent-okilum-gpu-warmup-helper");
         let trace: TraceEventSink = Arc::new(|_, _| {});
-        let pending = supervise(command, trace, Duration::ZERO);
+        let pending = supervise(move || Ok(command), trace, Duration::ZERO);
         assert_eq!(finish(pending, Duration::from_secs(5)), "failed");
         assert!(
             started.elapsed() < Duration::from_millis(500),
@@ -1856,7 +1906,7 @@ mod tests {
     #[test]
     fn only_default_warmup_filters_unrelated_drivers() {
         let filter = |setting: &str| {
-            let command = helper_command(|key| (key == setting).then(|| "1".into()));
+            let command = helper_command(|key| (key == setting).then(|| "1".into()), None);
             command
                 .get_envs()
                 .find(|(key, _)| *key == "VK_LOADER_DRIVERS_DISABLE")
@@ -1901,7 +1951,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         let trace: TraceEventSink = Arc::new(|_, _| {});
-        (supervise(command, trace, delay), state)
+        (supervise(move || Ok(command), trace, delay), state)
     }
 
     fn wait_for_helper_slot(child: &Arc<Mutex<Option<Child>>>) {
@@ -1959,6 +2009,82 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(400));
         assert_eq!(finish(pending, Duration::from_secs(5)), "ready");
+    }
+
+    /// A trace and the events it logged.
+    fn recorded() -> (
+        TraceEventSink,
+        mpsc::Receiver<(&'static str, serde_json::Value)>,
+    ) {
+        let (events, logged) = mpsc::channel();
+        let events = Mutex::new(events);
+        let trace: TraceEventSink = Arc::new(move |event, details| {
+            let _ = events.lock().unwrap().send((event, details));
+        });
+        (trace, logged)
+    }
+
+    /// Finding the GPUs and hashing the marker must not run on the thread that
+    /// calls `start`; a launch that needs no helper releases the window with
+    /// the reason logged.
+    #[test]
+    fn preparation_does_not_block_startup() {
+        let _session = SuperviseSession::start();
+        let (trace, logged) = recorded();
+        let (go, gate) = mpsc::channel::<()>();
+        // Were `prepare` run here, the gate below would never open.
+        let pending = supervise(
+            move || {
+                let opened = gate.recv_timeout(Duration::from_secs(5)).is_ok();
+                Err(skipped(if opened { "already warm" } else { "blocked" }))
+            },
+            trace,
+            Duration::ZERO,
+        );
+        go.send(()).unwrap();
+        assert_eq!(finish(pending, Duration::from_secs(10)), "skipped");
+        let (event, details) = logged.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(event, "gpu_pipeline_warmup");
+        assert_eq!(details, skipped("already warm"));
+    }
+
+    /// Preparation that outlasts the window's wait must not start a helper
+    /// alongside the window's own compilation.
+    #[test]
+    fn late_preparation_starts_no_helper() {
+        let _session = SuperviseSession::start();
+        let (trace, logged) = recorded();
+        let (go, gate) = mpsc::channel::<()>();
+        let pending = supervise(
+            move || {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                let mut command = Command::new("sleep");
+                command.arg("30");
+                Ok(command)
+            },
+            trace,
+            Duration::ZERO,
+        );
+        assert_eq!(finish(pending, Duration::from_millis(20)), "timeout");
+        go.send(()).unwrap();
+        // A helper that was spawned and then killed logs nothing.
+        let (_, details) = logged.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(details, skipped("prepared too late"));
+    }
+
+    /// The helper writes the marker the parent looked for, never one inherited
+    /// from the user's environment.
+    #[test]
+    fn helper_gets_the_parents_marker() {
+        let marker = |path: Option<&std::path::Path>| {
+            helper_command(|_| None, path)
+                .get_envs()
+                .find(|(key, _)| *key == MARKER_ENV)
+                .map(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+        };
+        let path = std::path::Path::new("/cache/okilum/gpu-pipelines/ab");
+        assert_eq!(marker(Some(path)), Some(Some(path.into())));
+        assert_eq!(marker(None), Some(None));
     }
 
     /// A helper whose `exec` finishes after the first-window limit is killed.
