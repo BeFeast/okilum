@@ -258,6 +258,19 @@ jobs:
             build-essential cmake pkg-config curl git mold zstd python3-venv tini ${{ matrix.packages }} \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig-dev libfreetype-dev libxcb1-dev libasound2-dev
+      # Dependencies only, saved by pre-merge-cache.yml on main. vendor/ is part
+      # of it: Cargo compares its file times with the compiled gpui crates.
+      # vendor-setup.sh still verifies every restored tree.
+      - name: Restore compiled dependencies
+        if: matrix.part != 'checks'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/
+            vendor/
+          key: pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'scripts/vendor-setup.sh', 'scripts/*-setup.py', 'scripts/patches/*.diff', 'scripts/comrak/**', 'scripts/velopack/**', 'scripts/gpui-0.3.0/**', 'scripts/ci/pool-pre-merge.sh', 'scripts/ci/shell-feature-combos.sh', 'scripts/ci/prune-workspace-artifacts.py') }}
+          restore-keys: |
+            pre-merge-${{ matrix.part }}-v1-${{ runner.os }}-
       - name: Prepare isolated Python test dependencies
         if: matrix.part == 'checks'
         run: bash scripts/ci/setup-python-tests.sh

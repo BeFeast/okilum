@@ -201,6 +201,49 @@ pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
         self.assertTrue(tests and bins)
         self.assertCountEqual(tests + bins, names())
 
+    def test_cache_seed_builds_what_the_parts_restore(self):
+        load = lambda name: yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
+        part = load("agent-checks.yml")["jobs"]["pre-merge-part"]
+        seed = load("pre-merge-cache.yml")["jobs"]["seed"]
+        step = lambda job, prefix: next(s for s in job["steps"] if str(s.get("uses", "")).startswith(prefix)
+                                        or s.get("name") == prefix)
+        restore, look = step(part, "actions/cache/restore@"), step(seed, "actions/cache/restore@")
+        save = step(seed, "actions/cache/save@")
+        self.assertEqual(restore["with"]["key"], look["with"]["key"])
+        for used in (look, save):
+            self.assertEqual(restore["with"]["path"], used["with"]["path"])
+        self.assertTrue(restore["with"]["key"].startswith(restore["with"]["restore-keys"].strip()))
+        self.assertEqual(part["runs-on"], seed["runs-on"])
+        self.assertEqual({k: v for k, v in part["env"].items() if k != "PUBLICATION_BASELINE"}, seed["env"])
+        packages = lambda job: step(job, "Install system libraries")["run"].replace("${{ matrix.packages }}", "").split()
+        self.assertEqual(packages(part), packages(seed))
+        cached = [leg["part"] for leg in part["strategy"]["matrix"]["include"] if leg["part"] != "checks"]
+        self.assertEqual(cached, seed["strategy"]["matrix"]["part"])
+        self.assertNotIn("${{ secrets.", (ROOT / ".github/workflows/pre-merge-cache.yml").read_text())
+
+
+class PruneWorkspaceArtifacts(unittest.TestCase):
+    def test_only_workspace_artifacts_are_removed(self):
+        prune_spec = importlib.util.spec_from_file_location("prune", HERE / "prune-workspace-artifacts.py")
+        prune = importlib.util.module_from_spec(prune_spec)
+        prune_spec.loader.exec_module(prune)
+        names = prune.member_names({"packages": [{"name": "okilum-shell", "targets": [
+            {"name": "okilum"}, {"name": "build-script-build"}]}]})
+        h = "-0123456789abcdef"
+        own = [f"debug/.fingerprint/okilum-shell{h}/lib", f"debug/deps/libokilum_shell{h}.rmeta",
+               f"debug/deps/okilum{h}.d", f"debug/build/okilum-shell{h}/out/x", "debug/incremental/a/b"]
+        kept = [f"debug/.fingerprint/gpui{h}/lib", f"debug/deps/libgpui{h}.rmeta",
+                f"debug/build/serde{h}/build-script-build", f"debug/deps/libokilum_other{h}.rmeta"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in own + kept:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("")
+            self.assertGreater(prune.prune(root, names), 0)
+            self.assertEqual([name for name in own if (root / name).exists()], [])
+            self.assertEqual([name for name in kept if not (root / name).exists()], [])
+            self.assertEqual(prune.prune(root, names), 0, "a second pass finds nothing")
+
 
 class ReclaimHostedDisk(unittest.TestCase):
     def test_deletes_only_below_the_required_free_space(self):

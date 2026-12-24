@@ -25,6 +25,15 @@ named reporters and `Verify every pre-merge phase passed` as before.
 `hosted-pre-merge.py` lists the phases each part must record; a missing part,
 phase or a receipt of another commit gives no verdict.
 
+`pre-merge-cache.yml` runs on every push to `main` and saves one dependency
+cache for `lint` and one for `release` when the lock, manifests, vendor inputs or
+phase scripts changed; otherwise it exits after a lookup. The entry holds
+compiled registry and vendored crates and `vendor/` itself (Cargo compares its
+file times), never a workspace crate (`prune-workspace-artifacts.py`), so a PR
+always compiles all of Okilum's own code. Without an exact entry a part restores
+the newest one and Cargo rebuilds what changed; without any it builds cold.
+Branch runs save none.
+
 The full verdict stays on the hosted Ubuntu `linux` job (`ubuntu-24.04`, the
 job as it was before #3186) until a pool run is green in ≤ 20 minutes
 (Oleg 21.11). The sharded pool gate (`pool-linux-gate.sh`) runs as the
