@@ -1,4 +1,5 @@
 //! Persisted session windows, without the live Reader registry.
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -66,28 +67,61 @@ pub fn load_windows(directory: &Path) -> Vec<Window> {
         .collect()
 }
 
+/// Why the recorded windows are not known. A missing file is neither: it is an
+/// empty session (#4240).
+#[derive(Debug)]
+pub enum Unknown {
+    /// The file is there but could not be read, perhaps only for now.
+    Unreadable(std::io::Error),
+    /// Damaged, or written by a build with another schema.
+    Invalid,
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(error) => write!(f, "{FILE} cannot be read: {error}"),
+            Self::Invalid => write!(f, "{FILE} is damaged or from another version"),
+        }
+    }
+}
+
 /// Read window restore targets and their modes from one snapshot.
 pub fn load_session_windows(directory: &Path) -> Vec<(Window, bool)> {
+    read_session_windows(directory).unwrap_or_default()
+}
+
+/// [`load_session_windows`] for the start of a session, which must tell an
+/// empty list from an unknown one before it saves its own.
+pub fn read_session_windows(directory: &Path) -> Result<Vec<(Window, bool)>, Unknown> {
     let scratch = crate::draft_storage::Storage::new(directory);
-    load_recorded_windows(directory)
+    Ok(read_recorded_windows(directory)?
         .into_iter()
         .filter(|((root, _), _)| !scratch.contains(root))
-        .collect()
+        .collect())
+}
+
+/// The raw snapshot, or nothing when it is unknown.
+#[cfg(any(test, feature = "test-support"))]
+pub fn load_recorded_windows(directory: &Path) -> Vec<(Window, bool)> {
+    read_recorded_windows(directory).unwrap_or_default()
 }
 
 /// Scratch archiving also reads the raw snapshot to protect drafts that were
 /// open at quit. Missing mode entries in older sessions mean vault mode.
-pub fn load_recorded_windows(directory: &Path) -> Vec<(Window, bool)> {
-    let Some(saved) = std::fs::read(directory.join(FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-        .filter(|saved| saved.version == SCHEMA)
-    else {
-        return Vec::new();
+pub fn read_recorded_windows(directory: &Path) -> Result<Vec<(Window, bool)>, Unknown> {
+    let bytes = match std::fs::read(directory.join(FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Unknown::Unreadable(error)),
     };
+    let saved = serde_json::from_slice::<Saved>(&bytes)
+        .ok()
+        .filter(|saved| saved.version == SCHEMA)
+        .ok_or(Unknown::Invalid)?;
     let mut notes = saved.notes.into_iter();
     let mut modes = saved.single_file.into_iter();
-    saved
+    Ok(saved
         .roots
         .into_iter()
         .map(|root| {
@@ -99,7 +133,30 @@ pub fn load_recorded_windows(directory: &Path) -> Vec<(Window, bool)> {
             });
             ((root, note), modes.next().unwrap_or(false))
         })
-        .collect()
+        .collect())
+}
+
+/// The list that a session which started without it must keep, from a later
+/// `read`. An error means that nothing may be saved yet. Invalid contents are
+/// moved aside, so a newer build or a person can still use them.
+pub fn keep_recorded_windows(
+    directory: &Path,
+    read: Result<Vec<(Window, bool)>, Unknown>,
+) -> anyhow::Result<Vec<(Window, bool)>> {
+    match read {
+        Ok(windows) => Ok(windows),
+        Err(Unknown::Invalid) => {
+            let name = format!("open-windows.invalid-{}.json", uuid::Uuid::new_v4());
+            std::fs::rename(directory.join(FILE), directory.join(&name))
+                .context("Cannot set aside the invalid list of open windows")
+                .inspect_err(|error| {
+                    crate::storage_failure::report("windows", error);
+                })?;
+            diagnostic_error!("The list of open windows was invalid and was saved as {name}");
+            Ok(Vec::new())
+        }
+        Err(unknown) => Err(anyhow::anyhow!("{unknown}")),
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +224,48 @@ mod tests {
         write(fixture.path(), &[]).unwrap();
         assert!(load(fixture.path()).is_empty());
         assert!(fixture.path().join(FILE).exists());
+    }
+
+    fn keep(directory: &Path) -> anyhow::Result<Vec<(Window, bool)>> {
+        keep_recorded_windows(directory, read_recorded_windows(directory))
+    }
+
+    #[test]
+    fn a_missing_list_is_empty_and_an_unreadable_one_is_unknown() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = fixture.path().join(FILE);
+        assert!(read_recorded_windows(fixture.path()).unwrap().is_empty());
+        assert!(keep(fixture.path()).unwrap().is_empty());
+        // A folder in its place cannot be read as a file by any user.
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(
+            read_session_windows(fixture.path()),
+            Err(Unknown::Unreadable(_))
+        ));
+        assert!(keep(fixture.path()).is_err());
+        assert!(file.is_dir(), "an unreadable list stays where it is");
+    }
+
+    #[test]
+    fn invalid_contents_are_set_aside_before_a_new_list_is_saved() {
+        for contents in [&b"{ not json"[..], br#"{"version":2,"roots":["/a"]}"#] {
+            let fixture = tempfile::tempdir().unwrap();
+            std::fs::write(fixture.path().join(FILE), contents).unwrap();
+            assert!(matches!(
+                read_recorded_windows(fixture.path()),
+                Err(Unknown::Invalid)
+            ));
+            assert!(keep(fixture.path()).unwrap().is_empty());
+            write(fixture.path(), &[(PathBuf::from("/b"), None)]).unwrap();
+            assert_eq!(load(fixture.path()), [PathBuf::from("/b")]);
+            let kept: Vec<_> = std::fs::read_dir(fixture.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| *path != fixture.path().join(FILE))
+                .collect();
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(std::fs::read(&kept[0]).unwrap(), contents);
+        }
     }
 
     #[test]

@@ -127,6 +127,20 @@ stays there. Otherwise the helper is stopped at the gate, its unapplied backup
 link is removed, and Restart now reports the error while Okilum stays open.
 The helper's lock and gate are copied above stderr before spawn, so a source on
 fd 0–2 cannot be replaced by the child's stdio.
+After relaunching the previous version the helper watches it for 15 seconds,
+without the update lock and without signalling it. A non-zero exit in that time
+shows a dialog with the reason the update stopped; status 0 (the user quit) does
+not. If the installed file changed and cannot be verified, it is not started and
+the dialog asks for a new download (#4088). After a refusal the
+active unpacked build runs only if the build record bound to the verified
+AppImage names it; otherwise the AppImage itself runs. That choice is made once,
+under the update lock, and only reads the records. A manual restore at the same
+moment can still decide which version opens, but it is always a complete one. On
+a refusal the helper itself writes no installed file, build record or selection
+and only removes its own transaction's leftovers; the relaunched app then starts
+normally, including its usual maintenance. Session end (TERM, HUP, INT) before the
+swap stops the helper without a relaunch. Only a rollback sets
+`OKILUM_APPIMAGE_ROLLED_BACK`; a refusal leaves the installed file in place.
 A later session exit never rolls back a committed update. The recovery directory
 is printed in the diagnostic log; it contains `previous.AppImage` and `apply.log`.
 A successful replacement retains the previous file for explicit rollback: run

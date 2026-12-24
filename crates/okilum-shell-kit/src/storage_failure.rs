@@ -144,6 +144,11 @@ pub fn saved(writer: &'static str) {
     notices().saved(writer);
 }
 
+/// Whether an outage was told and nothing has recovered since.
+pub fn outage() -> bool {
+    notices().told
+}
+
 /// Call `listener` for each outage, at once if one has already begun.
 pub fn listen(listener: impl Fn(Reason) + Send + 'static) {
     notices().listen(Box::new(listener));
