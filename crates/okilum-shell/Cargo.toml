@@ -111,7 +111,6 @@ log = "0.4"
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 # Already locked through GPUI; process names only, no network discovery (#2093).
 sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
-raw-window-handle = { version = "0.6", features = ["std"] }
 # Named in GPUI's Platform trait signatures, wrapped for #1121 and #1312; already locked through gpui.
 futures = "0.3"
 smallvec = "1"
@@ -194,9 +193,6 @@ signal-hook-registry = "1"
 mimalloc = { version = "=0.1.52", features = ["override"] }
 okilum-appimage = { path = "../okilum-appimage" }
 okilum-sync-controller = { path = "../okilum-sync-controller" }
-wayland-client = "=0.31.15"
-wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # Smart paste on X11 reads CLIPBOARD targets GPUI 0.3.3 does not (#2006); already
 # locked through GPUI. `res` names the selection owner's process.

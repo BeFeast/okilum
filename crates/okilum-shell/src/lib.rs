@@ -30,7 +30,7 @@ mod build_info;
 mod change_history_build;
 mod desktop_app_menu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod draft_shortcut;
+use okilum_shell_platform::draft_shortcut;
 #[cfg(target_os = "macos")]
 mod folder_service;
 #[cfg(test)]
@@ -1686,7 +1686,20 @@ pub fn run() {
         }));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if serves_sync {
-            draft_shortcut::install(opts.session_directory.clone(), cx);
+            draft_shortcut::install(
+                opts.session_directory.clone(),
+                |session_directory, token, cx| {
+                    reader_startup::open_new_draft(
+                        Opts {
+                            session_directory,
+                            draft_activation_token: token,
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                },
+                cx,
+            );
         }
         if opts.new_draft {
             reader_untitled::archive::install(&opts, cx);

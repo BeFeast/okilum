@@ -22,6 +22,9 @@ pub mod app_footprint_purge;
 // #1528, #3474: untitled draft storage, link-rewriting save, retype, archive, and discard core.
 pub mod reader_untitled;
 
+// #3473: the system shortcut for New draft, its desktop bindings and Settings panel.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod draft_shortcut;
 // #3473: GNOME custom keybinding management for the New draft global shortcut.
 #[cfg(target_os = "linux")]
 pub mod draft_shortcut_gnome;

@@ -16,11 +16,12 @@ gpui::actions!(okilum, [NewDraftWindow]);
 pub(super) fn install(
     sender: async_channel::Sender<Option<String>>,
     session: Option<PathBuf>,
+    open: OpenDraft,
     cx: &mut App,
 ) {
     let _ = OPEN.set(sender);
     cx.on_action(move |_: &NewDraftWindow, cx| {
-        super::open(session.clone(), None, cx);
+        open(session.clone(), None, cx);
     });
     after_first_frame::run_once(after_first_frame::Moment::FirstFrame, cx, |cx| {
         cx.set_dock_menu(vec![gpui::MenuItem::action("New draft", NewDraftWindow)]);
@@ -267,7 +268,7 @@ fn update(next: Preference, user_change: bool, register: bool, cx: &mut App) {
 
 // Uninstall keeps the bundle present until its service is unregistered.
 // No Settings change or approval poll can start once this guard is set.
-pub(crate) fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
+pub fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
     let Some(state) = cx.try_global::<State>() else {
         return Ok(None);
     };
@@ -281,7 +282,7 @@ pub(crate) fn begin_uninstall(cx: &mut App) -> Result<Option<PathBuf>> {
     Ok(state.macos.managed.then(|| state.path.clone()))
 }
 
-pub(crate) fn cancel_uninstall(cx: &mut App) {
+pub fn cancel_uninstall(cx: &mut App) {
     if cx.has_global::<State>() {
         let state = cx.global_mut::<State>();
         state.macos.uninstalling = false;

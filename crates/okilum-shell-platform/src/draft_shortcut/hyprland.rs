@@ -1,11 +1,10 @@
 //! Hyprland New draft binding (#3473); the logic lives in
-//! `okilum_shell_platform::draft_shortcut_hyprland`.
+//! `crate::draft_shortcut_hyprland`.
 use super::*;
-use okilum_shell_platform::{
-    draft_shortcut_hyprland as imp, draft_shortcut_launcher::launch_command,
-};
+use crate::{draft_shortcut_hyprland as imp, draft_shortcut_launcher::launch_command};
 
-pub(crate) use imp::{detected, installed, owned_for_uninstall, remove_for_uninstall};
+pub(super) use imp::{detected, installed};
+pub use imp::{owned_for_uninstall, remove_for_uninstall};
 
 pub(super) fn set(shortcut: Option<Shortcut>, state: &Path) -> anyhow::Result<()> {
     imp::set(shortcut.map(Shortcut::hyprland), launch_command, state)
