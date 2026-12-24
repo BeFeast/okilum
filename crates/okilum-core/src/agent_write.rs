@@ -303,16 +303,28 @@ pub struct AgentProposal {
 }
 
 /// The version of a proposal that the user saw. Accept needs it, because a pending proposal can
-/// move to another revision while its diff is on screen.
+/// move to another revision while its diff is on screen. Only `AgentProposal::shown_on` makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownProposal {
-    pub proposal_id: String,
-    pub expected_revision: Option<String>,
-    pub proposed_revision: String,
+    proposal_id: String,
+    expected_revision: Option<String>,
+    proposed_revision: String,
+}
+
+impl ShownProposal {
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal_id
+    }
 }
 
 impl AgentProposal {
-    pub fn shown(&self) -> ShownProposal {
+    /// The version shown by a diff from exactly the bytes `note` (`None`: no such file). There is
+    /// none when the proposal is for other bytes: that diff is not what Accept would write.
+    pub fn shown_on(&self, note: Option<&[u8]>) -> Option<ShownProposal> {
+        (note.map(bytes_revision) == self.expected_revision).then(|| self.shown())
+    }
+
+    fn shown(&self) -> ShownProposal {
         ShownProposal {
             proposal_id: self.proposal_id.clone(),
             expected_revision: self.expected_revision.clone(),
@@ -1748,9 +1760,28 @@ pub enum DiffLine {
 }
 
 /// Compute a compact unified line diff between `current` and `proposed` for in-place UI review.
+/// Lines are compared with their endings. Changed lines name them where they differ in the texts.
 pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
-    let old_lines: Vec<&str> = current.lines().collect();
-    let new_lines: Vec<&str> = proposed.lines().collect();
+    let old_lines: Vec<&str> = current.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = proposed.split_inclusive('\n').collect();
+    let every = || old_lines.iter().chain(&new_lines);
+    let mixed = every().any(|line| line.ends_with("\r\n"))
+        && every().any(|line| line.ends_with('\n') && !line.ends_with("\r\n"));
+    let end_differs = !current.is_empty()
+        && !proposed.is_empty()
+        && current.ends_with('\n') != proposed.ends_with('\n');
+    let text = |line: &str| {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        line.strip_suffix('\r').unwrap_or(line).to_owned()
+    };
+    let changed = |line: &str| {
+        let ending = match line {
+            _ if !line.ends_with('\n') => end_differs.then_some(" [no line ending]"),
+            _ if line.ends_with("\r\n") => mixed.then_some(" [CRLF]"),
+            _ => mixed.then_some(" [LF]"),
+        };
+        text(line) + ending.unwrap_or_default()
+    };
 
     // Trim common prefix and suffix to keep the DP table small for large notes.
     let mut prefix = 0usize;
@@ -1775,7 +1806,7 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
     // Up to 2 context lines before the change.
     let ctx_start = prefix.saturating_sub(2);
     for line in &old_lines[ctx_start..prefix] {
-        diff.push(DiffLine::Context((*line).to_owned()));
+        diff.push(DiffLine::Context(text(line)));
     }
 
     // Bound LCS DP to avoid quadratic blowup on huge diffs; fall back to removed+added block.
@@ -1795,31 +1826,31 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
         let (mut i, mut j) = (0usize, 0usize);
         while i < m && j < n {
             if old_mid[i] == new_mid[j] {
-                diff.push(DiffLine::Context(old_mid[i].to_owned()));
+                diff.push(DiffLine::Context(text(old_mid[i])));
                 i += 1;
                 j += 1;
             } else if dp[i + 1][j] >= dp[i][j + 1] {
-                diff.push(DiffLine::Removed(old_mid[i].to_owned()));
+                diff.push(DiffLine::Removed(changed(old_mid[i])));
                 i += 1;
             } else {
-                diff.push(DiffLine::Added(new_mid[j].to_owned()));
+                diff.push(DiffLine::Added(changed(new_mid[j])));
                 j += 1;
             }
         }
         while i < m {
-            diff.push(DiffLine::Removed(old_mid[i].to_owned()));
+            diff.push(DiffLine::Removed(changed(old_mid[i])));
             i += 1;
         }
         while j < n {
-            diff.push(DiffLine::Added(new_mid[j].to_owned()));
+            diff.push(DiffLine::Added(changed(new_mid[j])));
             j += 1;
         }
     } else {
         for line in old_mid {
-            diff.push(DiffLine::Removed((*line).to_owned()));
+            diff.push(DiffLine::Removed(changed(line)));
         }
         for line in new_mid {
-            diff.push(DiffLine::Added((*line).to_owned()));
+            diff.push(DiffLine::Added(changed(line)));
         }
     }
 
@@ -1827,7 +1858,7 @@ pub fn compute_line_diff(current: &str, proposed: &str) -> Vec<DiffLine> {
     let tail_start = old_lines.len() - suffix;
     let tail_end = (tail_start + 2).min(old_lines.len());
     for line in &old_lines[tail_start..tail_end] {
-        diff.push(DiffLine::Context((*line).to_owned()));
+        diff.push(DiffLine::Context(text(line)));
     }
 
     diff
@@ -2408,6 +2439,30 @@ mod tests {
         assert!(diff.contains(&DiffLine::Removed("Old line".into())));
         assert!(diff.contains(&DiffLine::Added("New line".into())));
         assert!(diff.contains(&DiffLine::Context("Keep".into())));
+    }
+
+    #[test]
+    fn a_change_of_line_endings_alone_is_visible() {
+        use DiffLine::{Added, Context, Removed};
+        let diff = |old: &str, new: &str| compute_line_diff(old, new);
+        assert_eq!(
+            diff("a\r\nb\r\n", "a\r\nb\n"),
+            [
+                Context("a".into()),
+                Removed("b [CRLF]".into()),
+                Added("b [LF]".into())
+            ]
+        );
+        assert_eq!(
+            diff("a\n", "a"),
+            [Removed("a".into()), Added("a [no line ending]".into())]
+        );
+        // One kind of ending needs no label.
+        assert_eq!(
+            diff("a\r\n", "b\r\n"),
+            [Removed("a".into()), Added("b".into())]
+        );
+        assert_eq!(diff("a", "b"), [Removed("a".into()), Added("b".into())]);
     }
 
     #[test]
