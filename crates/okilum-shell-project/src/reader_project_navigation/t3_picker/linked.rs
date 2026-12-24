@@ -93,45 +93,24 @@ impl Directory {
         )
     }
 
-    pub(super) fn thread_error(&self, entry: &T3Entry) -> Option<&str> {
-        let peer = entry.peer.as_ref()?;
-        self.linked_error(&peer.environment_id)
-    }
-
-    pub(super) fn linked_error(&self, environment: &str) -> Option<&str> {
-        self.linked.get(environment)?.group.error.as_deref()
-    }
-
-    /// Whether the T3 sessions of every computer are in (#4233): `None` while
-    /// a first read runs, `Some(false)` when one failed. Without a chosen T3
-    /// connection there is nothing to read.
-    pub(super) fn threads_complete(&self) -> Option<bool> {
-        let primary = self.primary_threads_complete()?;
+    /// The linked computers' part of [`Self::threads_complete`].
+    pub(super) fn linked_complete(&self) -> Option<bool> {
         if self.linked_loading {
             return None;
         }
         Some(
-            primary
-                && self
-                    .linked
-                    .values()
-                    .all(|machine| machine.group.error.is_none()),
+            self.linked
+                .values()
+                .all(|machine| machine.group.error.is_none()),
         )
     }
 
-    /// [`Self::threads_complete`] for the computer that holds `entry` only. A
-    /// vault folder without a T3 project has no threads to read.
-    pub(super) fn project_threads_complete(&self, entry: &T3Entry) -> Option<bool> {
-        if portfolio::is_folder_entry(&entry.id)
-            && entry.project.appearance.executor_project.is_none()
-        {
-            return Some(true);
+    /// [`Self::project_threads_complete`] for `entry` on a linked computer.
+    pub(super) fn peer_threads_complete(&self, environment: &str, entry: &T3Entry) -> Option<bool> {
+        if !self.primary_threads_complete()? {
+            return Some(false);
         }
-        let primary = self.primary_threads_complete()?;
-        let Some(peer) = entry.peer.as_ref().filter(|_| primary) else {
-            return Some(primary);
-        };
-        match self.linked.get(&peer.environment_id) {
+        match self.linked.get(environment) {
             _ if self.linked_project_loading(entry) => None,
             Some(machine) => Some(machine.group.error.is_none()),
             None if self.linked_loading => None,
@@ -139,10 +118,8 @@ impl Directory {
         }
     }
 
-    fn primary_threads_complete(&self) -> Option<bool> {
-        let loading =
-            self.worker.is_some() && !self.finished && !self.threads_read && !self.threads_failed;
-        (!loading).then(|| !(self.threads_failed && self.origin.is_some()))
+    pub(super) fn linked_error(&self, environment: &str) -> Option<&str> {
+        self.linked.get(environment)?.group.error.as_deref()
     }
 
     pub(super) fn linked_project_loading(&self, entry: &T3Entry) -> bool {
@@ -457,12 +434,13 @@ fn failure_reason(error: GatewayError) -> String {
         | GatewayError::InvalidCredential => {
             "Sign in to T3 MCP in Settings to load linked projects".into()
         }
-        other => other
-            .to_string()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
+        other => one_line(&other),
     }
+}
+
+pub(super) fn one_line(error: &GatewayError) -> String {
+    let text = error.to_string();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn refresh_machine<H: Host>(

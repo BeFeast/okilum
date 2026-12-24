@@ -14,6 +14,7 @@ use std::{
 mod dashboard;
 mod linked;
 mod manager;
+mod reading;
 #[cfg(test)]
 mod snapshot_tests;
 pub use dashboard::{
@@ -74,6 +75,9 @@ pub struct Directory {
     threads_read: bool,
     /// The last attempt to read the primary T3's projects or threads failed.
     threads_failed: bool,
+    /// Projects of the primary T3 whose thread list could not be read, by
+    /// T3's project id. The rows known from before stay in `threads`.
+    thread_errors: BTreeMap<String, String>,
     linked_retry: Option<futures::channel::mpsc::Sender<()>>,
     linked_worker: Option<Task<()>>,
     pub loading: bool,
@@ -265,6 +269,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                         directory.threads.clear();
                         directory.threads_read = false;
                         directory.threads_failed = false;
+                        directory.thread_errors.clear();
                         true
                     } else {
                         false
@@ -364,20 +369,36 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                 let projects = projects?;
                 // MCP-only connections have a one-time summary from t3_thread_list.
                 // A native connection gets the same directory in one shell snapshot.
-                catalog.threads = cx
+                let mut threads = std::mem::take(&mut catalog.threads);
+                let errors;
+                (catalog.threads, errors) = cx
                     .background_executor()
                     .spawn(async move {
-                        let mut threads = std::collections::BTreeMap::new();
+                        let mut errors = BTreeMap::new();
                         for project in projects.into_iter().filter(catalog::visible) {
-                            if !access.allowed() {
-                                break;
-                            }
-                            for row in gateway.picker_threads(&project.id).unwrap_or_default() {
-                                let thread = summary_thread(row, &project.id);
-                                threads.insert(thread.id.clone(), thread);
+                            let rows = if access.allowed() {
+                                gateway.picker_threads(&project.id)
+                            } else {
+                                Err(okilum_t3::GatewayError::NotConnected)
+                            };
+                            match rows {
+                                Ok(rows) => {
+                                    threads.retain(
+                                        |_, thread: &mut okilum_t3::stream::shell::Thread| {
+                                            thread.project_id != project.id
+                                        },
+                                    );
+                                    threads.extend(rows.into_iter().map(|row| {
+                                        let thread = summary_thread(row, &project.id);
+                                        (thread.id.clone(), thread)
+                                    }));
+                                }
+                                Err(error) => {
+                                    errors.insert(project.id, linked::one_line(&error));
+                                }
                             }
                         }
-                        threads
+                        (threads, errors)
                     })
                     .await;
                 let rows = make_snapshot_cached(
@@ -395,6 +416,7 @@ pub fn ensure_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
                     let directory = &mut host.navigation_mut().t3;
                     if directory.epoch == epoch {
                         directory.threads_read = true;
+                        directory.thread_errors = errors;
                     }
                     publish_t3_picker(
                         host,

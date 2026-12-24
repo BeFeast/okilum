@@ -999,9 +999,11 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     let palette = okilum_shell_kit::brand::palette(cx);
     let threads: Vec<_> = directory.threads_for(entry).collect();
     let manager = directory.manager_for(entry).thread_id();
-    let activity_loading = manager_loading(directory, Some(entry));
+    let threads_read = Reading::threads(directory.project_threads_complete(entry));
+    let activity_loading =
+        threads_read == Reading::Loading || manager_loading(directory, Some(entry));
     let activity_unavailable = directory.error.is_some()
-        || directory.thread_error(entry).is_some()
+        || threads_read != Reading::Done
         || (portfolio::is_folder_entry(&entry.id)
             && entry.project.appearance.executor_project.is_none());
     let now = chrono::Local::now();
@@ -1042,15 +1044,12 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     let expanded = directory.dashboard.expanded;
     let (visible, done_toggle) = done_sessions(done.len(), expanded);
     let fold = topic::fold(host);
-    let topic_done_empty =
-        fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
     // Also without a topic, so an unreadable log is named (#4233).
     let topic_waiting = blocks
         .control_plane
         .as_ref()
         .map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
     let items_read = vault_reading(host, entry);
-    let threads_read = Reading::threads(directory.project_threads_complete(entry));
     let questions_read = if blocks.questions_unread {
         Reading::Failed(Source::Questions)
     } else {
@@ -1275,16 +1274,7 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     } else {
         recent_notes_card(host, entry, now, cx)
     };
-    let threads_available = directory.thread_error(entry).is_none();
-    [
-        (threads_available || has_waiting).then_some(waiting_card),
-        threads_available.then_some(running_card),
-        (threads_available || !topic_done_empty).then_some(done_card),
-        Some(notes_card),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    vec![waiting_card, running_card, done_card, notes_card]
 }
 
 fn recent_notes_card<H: Host>(
