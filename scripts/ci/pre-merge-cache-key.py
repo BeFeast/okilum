@@ -29,11 +29,18 @@ INPUTS = ("rust-toolchain.toml", "Cargo.lock", "Cargo.toml",
 # Matches a pattern above, but PDFium is loaded at run time, never compiled in.
 EXCLUDED = {Path("scripts/pdfium-setup.py")}
 PACKAGES = Path("scripts/ci/pre-merge-native-packages.txt")
-# Ambient settings that reach Cargo, rustc, or the C compiler in build scripts.
-# pool-pre-merge.sh sets its own on top; its bytes are in INPUTS.
-BUILD_ENV = re.compile(r"(CARGO_(BUILD|PROFILE|TARGET|UNSTABLE)_\w+|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS"
-                       r"|RUST(C|FLAGS|UP_TOOLCHAIN|C_\w+)|(HOST_|TARGET_)?(CC|CXX|AR|LD|(C|CXX|CPP|LD)FLAGS)(_\w+)?"
-                       r"|PKG_CONFIG\w*|CMAKE_\w+)")
+# Ambient settings that reach a build, by class; pool-pre-merge.sh sets its own
+# on top, and its bytes are in INPUTS. A name counts when one pattern matches it whole.
+BUILD_ENV = re.compile("|".join((
+    r"CARGO_(?!HOME$).*|RUST.*",  # Cargo configuration and profiles, rustc, rustup
+    # C toolchain programs, plain or per host/target as the cc crate reads them, and LD_*
+    r"((HOST|TARGET)_)?(CC|CXX|CPP|AR|AS|LD|NM|RANLIB|CROSS_COMPILE)([_-].*)?",
+    r"(.*_)?[A-Z]*FLAGS([_-].*)?",  # CFLAGS, CXXFLAGS, LDFLAGS, ARFLAGS and their target forms
+    # header, library and program search paths of the compiler
+    r"CPATH|(.*_)?(INCLUDE|LIBRARY)_PATH|COMPILER_PATH|GCC_.*|SYSROOT|SDKROOT",
+    r"(.*_)?(PKG_CONFIG|CMAKE)(_.*)?",  # library discovery and CMake builds
+    r".*_(NO_VENDOR|STATIC|(LIB|INCLUDE)_DIR)|.*_SYS_.*",  # switches of -sys crates
+)))
 TABLES = ("dependencies", "dev-dependencies", "build-dependencies", "features")
 
 
@@ -45,7 +52,7 @@ def selected(manifest):
 
 def native(root, environ):
     """Runner image, build settings, C compiler and installed package versions."""
-    hosted = bool(environ.get("ImageOS"))
+    hosted = environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
     names = (root / PACKAGES).read_text().split()
     try:
         query = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Architecture} ${Version} ${db:Status-Status}\n",
@@ -56,7 +63,7 @@ def native(root, environ):
         query, compiler = "", ""
     installed = sorted(line for line in query.splitlines() if line.endswith(" installed"))
     missing = set(names) - {line.split()[0] for line in installed}
-    if hosted and (missing or not compiler or not environ.get("ImageVersion")):
+    if hosted and (missing or not compiler or not environ.get("ImageOS") or not environ.get("ImageVersion")):
         raise SystemExit(f"pre-merge cache key: incomplete native environment, missing {sorted(missing)}")
     return {"image": [environ.get("ImageOS", ""), environ.get("ImageVersion", "")],
             "environment": {name: value for name, value in environ.items() if BUILD_ENV.fullmatch(name)},

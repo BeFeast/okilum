@@ -328,7 +328,8 @@ class CacheKey(unittest.TestCase):
         for name, body in (("cc", 'echo "cc $CC_VERSION"'), ("dpkg-query", 'printf "$DPKG"')):
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
             (tools / name).chmod(0o755)
-        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "ImageOS": "ubuntu24", "ImageVersion": "1",
+        self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "RUNNER_ENVIRONMENT": "github-hosted",
+                    "ImageOS": "ubuntu24", "ImageVersion": "1",
                     "CC_VERSION": "13", "DPKG": "mold amd64 2 installed\\ncmake amd64 3 installed\\n"}
 
     def git(self, *args):
@@ -375,19 +376,25 @@ class CacheKey(unittest.TestCase):
                            "CARGO_INCREMENTAL", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_TARGET",
                            "CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_RELEASE_LTO",
                            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CC", "CXX", "CFLAGS", "CXXFLAGS",
-                           "LDFLAGS", "CC_x86_64_unknown_linux_gnu", "TARGET_CFLAGS", "PKG_CONFIG_PATH"))):
+                           "LDFLAGS", "CC_x86_64_unknown_linux_gnu", "TARGET_CFLAGS", "PKG_CONFIG_PATH",
+                           "AR", "HOST_CC", "CXX_x86_64-unknown-linux-gnu", "AR_x86_64_unknown_linux_gnu",
+                           "CFLAGS_x86_64-unknown-linux-gnu", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
+                           "LIBRARY_PATH", "LD_LIBRARY_PATH", "PKG_CONFIG", "PKG_CONFIG_SYSROOT_DIR",
+                           "PKG_CONFIG_ALLOW_CROSS", "TARGET_PKG_CONFIG_PATH", "CMAKE_GENERATOR",
+                           "OPENSSL_NO_VENDOR", "OPENSSL_LIB_DIR"))):
             with self.subTest(change=change):
                 self.assertNotEqual(self.digest(**change), first)
         # What differs between two runs of the same commit must not count.
-        self.assertEqual(self.digest(GITHUB_RUN_ID="7", RUNNER_TEMP="/x", CARGO_HOME="/y", HOME="/z"), first)
+        self.assertEqual(self.digest(GITHUB_RUN_ID="7", RUNNER_TEMP="/x", CARGO_HOME="/y", HOME="/z",
+                                     GITHUB_ENV="/e", INVOCATION_ID="8", SYSTEMD_EXEC_PID="9"), first)
 
     def test_an_incomplete_input_is_an_error_not_a_key(self):
-        for change in ({"DPKG": "mold amd64 2 installed\\n"}, {"ImageVersion": ""},
+        for change in ({"DPKG": "mold amd64 2 installed\\n"}, {"ImageVersion": ""}, {"ImageOS": ""}, {"CC_VERSION": "", "PATH": "/nonexistent"},
                        {"DPKG": self.env["DPKG"].replace("3 installed", "3 config-files")}):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 self.digest(**change)
         # Outside a hosted runner the environment is recorded as far as it exists.
-        self.assertTrue(self.digest(ImageOS="", ImageVersion="", DPKG=""))
+        self.assertTrue(self.digest(RUNNER_ENVIRONMENT="self-hosted", ImageOS="", ImageVersion="", DPKG=""))
         self.git("rm", "-q", "--cached", "Cargo.lock")
         with self.assertRaises(SystemExit):
             self.digest()
