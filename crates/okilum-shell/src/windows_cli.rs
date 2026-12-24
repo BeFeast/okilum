@@ -32,12 +32,18 @@ fn launch() -> std::io::Result<i32> {
     if is_headless(&args) {
         // Use pipes explicitly: a GUI-subsystem child may have no console
         // handles. Forward the bytes even when this launcher is redirected.
-        let output = command.args(args).stdin(Stdio::inherit()).output()?;
+        // Copy while the child runs: `cored mcp` answers before its input ends.
+        command.args(args).stdin(Stdio::inherit());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut errors = child.stderr.take().expect("piped stderr");
+        let errors = std::thread::spawn(move || io::copy(&mut errors, &mut io::stderr()));
+        let mut output = child.stdout.take().expect("piped stdout");
         let mut stdout = io::stdout().lock();
-        stdout.write_all(&output.stdout)?;
+        io::copy(&mut output, &mut stdout)?;
         stdout.flush()?;
-        io::stderr().write_all(&output.stderr)?;
-        return Ok(output.status.code().unwrap_or(1));
+        errors.join().expect("stderr copy")?;
+        return Ok(child.wait()?.code().unwrap_or(1));
     }
     // The app validates general launch arguments. Release shell pipelines
     // and the prompt immediately for those invocations.
@@ -63,6 +69,7 @@ fn is_headless(args: &[OsString]) -> bool {
             | "--uninstall-data"
             | "service-path"
             | "t3-sign-in"
+            | "cored"
             | "--internal-windows-exact-clipboard-read"
             | "--internal-windows-note-clipboard-read"
             | "--internal-windows-note-flavor-read"
@@ -111,6 +118,8 @@ mod tests {
             &["probe", "--help"],
             &["service-path", ".", "project"],
             &["t3-sign-in", "--help"],
+            &["cored", "read", "Note.md"],
+            &["cored", "mcp", "--vault", "."],
             &["--internal-windows-exact-clipboard-read"],
             &["--internal-windows-note-clipboard-read"],
             &["--internal-windows-note-flavor-read", "42", "text"],
@@ -133,6 +142,7 @@ mod tests {
             &["--vault", "."],
             &["--vault", "--help"],
             &["--", "service-path"],
+            &["--", "cored"],
             &["--new-draft"],
         ] {
             assert!(

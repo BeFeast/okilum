@@ -15,6 +15,10 @@ exits. The index is derived data — deleting it is always safe.
 `okilum-cored brain …` serves the separate `ai-brain/v1` transport (see the end
 of this document).
 
+An installed Okilum has these commands as `okilum cored …`
+([agents](agents.md#where-the-command-is)), except `brain`. The separate
+`okilum-cored` executable exists only in a source build.
+
 These are invocation details, not part of the frozen wire contract below. The
 spike named them `OKILUM_CORPUS`/`OKILUM_INDEX` and defaulted to a path inside
 the sandbox.

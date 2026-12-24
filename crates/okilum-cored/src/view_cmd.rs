@@ -1,5 +1,6 @@
 //! Read-only view commands shared by the CLI and MCP.
 
+use crate::program::Usage;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use okilum_core::{
@@ -19,11 +20,13 @@ use std::{
     sync::Arc,
 };
 
-pub const USAGE: &str = "okilum-cored view <file> [--arg KEY=VALUE]... [--as-of RFC3339] [--format json|md] [--all-fields]
+const USAGE: Usage = Usage::new(
+    "okilum-cored view <file> [--arg KEY=VALUE]... [--as-of RFC3339] [--format json|md] [--all-fields]
 okilum-cored view --validate <file|dir> [--coverage]
 
 Both forms accept --vault <PATH> or use OKILUM_VAULT. View paths are vault-relative.
-";
+",
+);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -272,7 +275,7 @@ fn cli(args: &[String]) -> Result<u8> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                io::stdout().write_all(USAGE.as_bytes())?;
+                write!(io::stdout(), "{USAGE}")?;
                 return Ok(0);
             }
             "--vault" => root = Some(value(&mut args, arg)?.into()),

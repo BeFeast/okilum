@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use okilum_core::control_plane::{self, Kind, Status};
 use serde_json::json;
 
-const USAGE: &str = "\
+use crate::program::Usage;
+
+const USAGE: Usage = Usage::new(
+    "\
 okilum-cored control-plane - fold control-plane-items/v1 logs for checks
 
 USAGE:
@@ -18,7 +21,8 @@ USAGE:
     listed under `problems` with file and line; they do not fail the command.
     --project keeps one project (the item's `project` key).
     --vault may also be given as OKILUM_VAULT. Exit 0 on success, 2 on usage.
-";
+",
+);
 
 pub fn run_cli(args: &[String]) -> u8 {
     let mut vault = std::env::var_os("OKILUM_VAULT").map(PathBuf::from);

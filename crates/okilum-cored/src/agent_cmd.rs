@@ -12,10 +12,12 @@ const INDEX_DIR_NAME: &str = ".okilum-index";
 use serde_json::{json, Value};
 
 use crate::agent_ops::{call_agent_op, AgentOpResult, SearchIndex};
+use crate::program::{self, Usage};
 
 const SKILL_MD: &str = include_str!("../../../skills/okilum/SKILL.md");
 
-const USAGE: &str = "\
+const USAGE: Usage = Usage::new(
+    "\
 Agent CLI (stable JSON on stdout, errors on stderr only for usage)
 
 USAGE:
@@ -30,11 +32,12 @@ USAGE:
     okilum-cored proposals [--path PATH] [--status pending|accepted|rejected|conflict] ...
     okilum-cored write --path PATH --expected-revision REV --operation-id ID
             [--content-base64 B64 | --edits JSON] ...
-    okilum-cored skill install [--dest DIR] [--agents|--claude|--cursor]
+    okilum-cored skill install [--dest DIR]
 
     --vault defaults to the configured active Okilum vault (or OKILUM_VAULT).
     Exit codes: 0 ok, 2 usage, 10 not_found, 11 forbidden, 12 conflict, 1 other errors.
-";
+",
+);
 
 pub fn is_agent_command(name: &str) -> bool {
     matches!(
@@ -78,7 +81,7 @@ impl GlobalOpts {
                 }
                 "-h" | "--help" => {
                     print!("{USAGE}");
-                    return Err(EXIT_USAGE);
+                    return Err(EXIT_OK);
                 }
                 other => {
                     positional.push(other.to_owned());
@@ -364,7 +367,8 @@ fn print_json(v: &Value) {
 fn run_skill(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str);
     if sub != Some("install") {
-        eprintln!("usage: okilum-cored skill install [--dest DIR]\n{USAGE}");
+        let program = program::name();
+        eprintln!("usage: {program} skill install [--dest DIR]\n{USAGE}");
         return EXIT_USAGE;
     }
     let mut dest: Option<PathBuf> = None;
@@ -415,7 +419,10 @@ fn run_skill(args: &[String]) -> i32 {
 }
 
 fn default_skill_dest() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(home) = home {
         let home = PathBuf::from(home);
         if home.join(".cursor/skills").is_dir() || !home.join(".agents/skills").is_dir() {
             return home.join(".cursor/skills");

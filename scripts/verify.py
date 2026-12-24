@@ -156,10 +156,11 @@ def file_tree(*roots):
 def run_cli_probes(rig, binary, specs, vault, root, output, result):
     """Headless CLI checks before the app starts (#3771): exit code, the JSON
     line on stdout, no window, and no file created or changed in the isolated
-    home (state, recent history, caches) or in the vault."""
+    home (state, recent history, caches) or in the vault, except below the
+    folder a spec names in `may_change`."""
     result['cli'] = []
     for spec in specs:
-        unknown = set(spec) - {'id', 'args', 'exit', 'json', 'max_seconds'}
+        unknown = set(spec) - {'id', 'args', 'exit', 'json', 'max_seconds', 'may_change'}
         require(not unknown, f'Unknown cli keys: {unknown}')
         argv = [str(a).replace('{vault}', str(vault)).replace('{scratch}', str(root))
                 for a in spec['args']]
@@ -180,6 +181,11 @@ def run_cli_probes(rig, binary, specs, vault, root, output, result):
             report = None
         after = file_tree(root / 'home', vault)
         changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+        if 'may_change' in spec:
+            # The folder, what is in it, and the parents created for it.
+            allowed = root / spec['may_change']
+            changed = [p for p in changed if not (
+                Path(p).is_relative_to(allowed) or allowed.is_relative_to(p))]
         for attempt in range(10):
             # A just-started headless sway can refuse its first IPC request.
             try:

@@ -255,13 +255,13 @@ blocking question). An option without a `key` gets its position key (`a`,
 line reads as usual. When the options cannot be keyed safely (a position key
 equals a written one, an option has no label or is not an object, the
 options are not a list), the item is still shown, read-only, with the reason
-(`options_problem` in the `okilum-cored` output); its answer goes through T3.
+(`options_problem` in the `okilum cored control-plane` output); its answer goes through T3.
 A bad line keeps the item `id` when it can be read (`item_id`). The Пульт
 names unreadable lines in one line at the top of «Нужно от меня» / «Waiting
 for you» (how many, and the first file and line). The fold is rebuilt on every load; there is no index on disk to delete. Check it with:
 
 ```sh
-okilum-cored control-plane --vault <vault> [--project <slug>] --format json
+okilum cored control-plane --vault <vault> [--project <slug>] --format json
 ```
 
 ### Topic column (#3578)
@@ -468,7 +468,7 @@ under the same command ID; that revision must be answered in T3.
 ## Phase 2 slices (Linux on idunn and Mac M4 are both P0)
 
 1. **Contract reader (#3577).** `okilum-core` folds the logs and the rollup, reports
-   bad lines per line, and `okilum-cored` prints the fold for checks.
+   bad lines per line, and `okilum cored control-plane` prints the fold for checks.
 2. **Topic column (#3578).** Card rows group by topic and open the topic history in
    the Пульт's reading column, with corrections and «Где посмотреть».
 3. **Inline answer (#3579).** Options and text in the topic column through the

@@ -6303,6 +6303,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "okilum-appimage",
  "okilum-core",
+ "okilum-cored",
  "okilum-draft-shortcut",
  "okilum-gpui",
  "okilum-http",

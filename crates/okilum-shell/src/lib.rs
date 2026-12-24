@@ -911,6 +911,7 @@ USAGE:
     okilum --new-draft
     okilum sync <COMMAND>   Pair computers without a window (Linux, macOS; see okilum sync --help)
     okilum probe vault|search <PATH> …  Check a vault or a search hit without a window (see okilum probe --help)
+    okilum cored <COMMAND>  Read notes and propose edits without a window, for agents (see okilum cored --help)
 
 OPTIONS:
     --managed-workspace       Open the saved Brain/workspace chooser explicitly.
@@ -996,6 +997,11 @@ pub fn run() {
         diagnostic_error!("Linux Sprint isolation: {error:#}");
         okilum_shell_platform::startup_failure::show(&error);
         std::process::exit(1);
+    }
+    // `okilum cored …` (#4282): the agent commands and MCP server, before any
+    // update step, instance lock, thread or window. Sprint state is set above.
+    if let Some(code) = okilum_cored::app_entry() {
+        std::process::exit(code);
     }
     #[cfg(target_os = "linux")]
     if !linux_sprint::enabled() {
