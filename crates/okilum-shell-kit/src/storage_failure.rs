@@ -48,6 +48,8 @@ type Listener = Box<dyn Fn(Reason) + Send>;
 /// failed, so its saves do not end the outage and repeat the notice.
 struct Notices {
     failed: BTreeSet<&'static str>,
+    /// Writers whose own last write was refused, whatever the others did since.
+    refused: BTreeSet<&'static str>,
     told: bool,
     /// Failed before the app could show anything (endpoint, markers).
     early: Option<Reason>,
@@ -58,6 +60,7 @@ impl Notices {
     const fn new() -> Self {
         Self {
             failed: BTreeSet::new(),
+            refused: BTreeSet::new(),
             told: false,
             early: None,
             listener: None,
@@ -66,6 +69,7 @@ impl Notices {
 
     fn fail(&mut self, writer: Option<&'static str>, reason: Reason) {
         self.failed.extend(writer);
+        self.refused.extend(writer);
         if std::mem::replace(&mut self.told, true) {
             return;
         }
@@ -76,11 +80,18 @@ impl Notices {
     }
 
     fn saved(&mut self, writer: &'static str) {
+        self.refused.remove(writer);
         if self.told && (self.failed.is_empty() || self.failed.contains(writer)) {
             self.failed.clear();
             self.told = false;
             self.early = None;
         }
+    }
+
+    /// The disk refused a write that has not succeeded since. The next one may
+    /// be accepted into the cache only.
+    fn unsettled(&self) -> bool {
+        self.told || !self.refused.is_empty()
     }
 
     fn listen(&mut self, listener: Listener) {
@@ -93,8 +104,12 @@ impl Notices {
 
 static NOTICES: Mutex<Notices> = Mutex::new(Notices::new());
 
+fn lock(notices: &Mutex<Notices>) -> std::sync::MutexGuard<'_, Notices> {
+    notices.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn notices() -> std::sync::MutexGuard<'static, Notices> {
-    NOTICES.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&NOTICES)
 }
 
 /// The disk's own refusal inside `error`, if that is what failed.
@@ -138,14 +153,32 @@ pub fn listen(listener: impl Fn(Reason) + Send + 'static) {
 /// On failure the destination keeps its contents and the partial file is
 /// removed: a full disk must not collect one more fragment per attempt. A file
 /// that was already there is someone else's: it is neither written nor removed.
+/// During and after a refusal the bytes must reach the disk before the rename;
+/// otherwise there is no sync, because this runs on interactions.
 pub fn replace_file(
     writer: &'static str,
     temporary: &Path,
     destination: &Path,
     bytes: &[u8],
 ) -> io::Result<()> {
+    let sync = std::fs::File::sync_all;
+    replace_file_with(&NOTICES, writer, temporary, destination, bytes, sync)
+}
+
+fn replace_file_with(
+    notices: &Mutex<Notices>,
+    writer: &'static str,
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    sync: impl FnOnce(&std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let unsettled = lock(notices).unsettled();
     let result = std::fs::File::create_new(temporary).and_then(|mut file| {
-        let written = file.write_all(bytes);
+        let written = file.write_all(bytes).and_then(|()| match unsettled {
+            true => sync(&file),
+            false => Ok(()),
+        });
         drop(file);
         written
             .and_then(|()| std::fs::rename(temporary, destination))
@@ -154,10 +187,10 @@ pub fn replace_file(
             })
     });
     match &result {
-        Ok(()) => saved(writer),
+        Ok(()) => lock(notices).saved(writer),
         Err(error) => {
             if let Some(reason) = Reason::of(error) {
-                notices().fail(Some(writer), reason);
+                lock(notices).fail(Some(writer), reason);
             }
         }
     }
@@ -241,5 +274,42 @@ mod tests {
         replace_file("test", &temporary, &file, b"new").unwrap();
         assert_eq!(std::fs::read(file).unwrap(), b"new");
         assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn a_replacement_is_synced_only_while_a_refusal_is_unsettled() {
+        let directory = tempfile::tempdir().unwrap();
+        let temporary = directory.path().join("state.tmp");
+        let file = directory.path().join("state");
+        std::fs::write(&file, b"old").unwrap();
+        let notices = Mutex::new(Notices::new());
+        let syncs = std::cell::Cell::new(0);
+        let replace = |writer, bytes: &[u8], synced: Option<ErrorKind>| {
+            replace_file_with(&notices, writer, &temporary, &file, bytes, |_| {
+                syncs.set(syncs.get() + 1);
+                synced.map_or(Ok(()), |kind| Err(kind.into()))
+            })
+        };
+        replace("a", b"ordinary", Some(ErrorKind::StorageFull)).unwrap();
+        assert_eq!(syncs.get(), 0, "an ordinary write waits for no disk");
+
+        // Accepted into the cache, refused by the disk.
+        for writer in ["a", "b"] {
+            lock(&notices).fail(Some(writer), Reason::Full);
+        }
+        assert!(replace("a", b"cached", Some(ErrorKind::StorageFull)).is_err());
+        assert_eq!(syncs.get(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), b"ordinary");
+        assert!(!temporary.exists());
+
+        // One writer recovers; the other's first write is still checked.
+        replace("a", b"first", None).unwrap();
+        assert!(replace("b", b"cached", Some(ErrorKind::StorageFull)).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+        replace("b", b"second", None).unwrap();
+        assert_eq!(syncs.get(), 4);
+        replace("a", b"settled", None).unwrap();
+        assert_eq!(syncs.get(), 4, "settled writes are not synced");
+        assert_eq!(std::fs::read(&file).unwrap(), b"settled");
     }
 }
