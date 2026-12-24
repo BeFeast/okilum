@@ -80,19 +80,29 @@ says otherwise, an edited draft is still the same report. It changes only
   tracker, and an explicit Retry sends it as a separate report.
 
 Drafts of older builds have no saved ID. They take the random UUID of their
-folder, so all later attempts agree. A repetition of an attempt that an older
+folder, so all later attempts agree. New drafts name their folder after the ID, so
+it also survives an older build that rewrites the draft. A repetition of an attempt that an older
 build made cannot be recognized, because that attempt carried no ID.
 
 The ID is separate from the installation ID and is not part of the metadata,
 the log, Copy report, an export or debug output. Sprint reports carry none.
 
-**What is repeated.** The server compares the whole report, so a retry must also
-repeat what the app collects itself. The draft records the system details and the
-log region (end, size limit and digest, never the text) of the first attempt. If
-the region is gone or the log limit was changed, the current log is sent. After a
-failed connection nothing reached a server, and the next attempt collects both
-anew. The user's own attachment choices, the retry deadline and the uncertain
-state (#3804) work as before.
+**What is sent is what is shown.** The server compares the whole report, so a
+retry must also repeat what the app collects itself. The draft records the system
+details and the log region (end, size limit and digest, never the text) of the
+first attempt. From then on this one selection is what the form and the log panel
+show and what Copy report, an export and Retry contain. "Use current details and
+log", or unticking the log, drops it: the form shows the current log and system
+details again and they are sent. The report has then changed, its ID has not, and
+a server that has the first version answers with 409.
+
+If the log no longer has the region, or its size limit was changed, the selection
+is dropped too. When that is found only on Retry, nothing is sent and the user is
+asked to review the current log. After a failed connection nothing reached a
+server, and the next attempt collects both anew.
+
+The user's own attachment choices, the retry deadline and the uncertain state
+(#3804) work as before.
 
 **What the server does.** The pomoi intake
 ([contract](https://git.oklabs.uk/BeFeast/pomoi/src/branch/main/docs/feedback-dispatch.md))
@@ -101,11 +111,15 @@ answers a request that carries an ID as follows:
 | Answer | Meaning | Feedback |
 |---|---|---|
 | 201 | new report, or a repetition with the same contents: the first issue | sent |
-| 409 | the ID is known with other contents; these were not stored | keeps the draft, new ID |
-| 503 with `Retry-After` and a JSON error | received, issue not confirmed yet | uncertain, same ID |
+| 409 `report id already used with different content` | the ID is known with other contents; these were not stored | keeps the draft, new ID |
+| 503 `feedback receipt pending` | received, issue not confirmed yet | uncertain, same ID, shows the `Retry-After` time |
 | 500 `feedback was not recorded` | no issue confirmed and none will follow | uncertain, new ID |
 | 400 `unknown field` | a server from before IDs | sends once more without the ID |
 | 503 `reliable feedback is unavailable` | IDs are switched off | sends once more without the ID |
+
+Only a complete JSON answer with exactly this message counts. The same status
+code from a proxy, with another text or a broken body, is an ordinary failure and
+the ID stays. The ID is removed from error texts before they reach the log.
 
 **A server without IDs.** The last two answers mean that this request was not
 stored. The same Send then delivers the report without the ID, as older builds

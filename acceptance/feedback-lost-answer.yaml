@@ -34,6 +34,10 @@ steps:
     wait: 1
     text: Keep one report
     region: [180, 60, 600, 700]
+  - id: first-attempt-is-shown
+    wait: 0.5
+    text: Logs of the first attempt
+    region: [750, 80, 420, 650]
   - id: read-status
     scroll: [450, 400, 220]
     wait: 0.6

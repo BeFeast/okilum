@@ -1,5 +1,5 @@
 //! Bounded, live-updating view over the same diagnostic log tail attached to
-//! Feedback reports (#3802). Reads through `model::log_tail_with_limit` so
+//! Feedback reports (#3802). Reads through `model::read_log_selection` so
 //! Live Logs and Copy Diagnostics match the `log` attachment byte-for-byte
 //! without introducing a new logging framework or exposing extra paths/secrets.
 use anyhow::{Context, Result};
@@ -82,7 +82,16 @@ pub struct LiveLogSnapshot {
 impl LiveLogSnapshot {
     /// Load the bounded tail using the exact same routine as the `log` attachment.
     pub fn load(path: &Path, max_bytes: usize) -> Result<Self> {
-        let attachment_text = model::log_tail_with_limit(path, max_bytes)?;
+        Self::load_selection(path, max_bytes, None)
+    }
+
+    /// Load what a retry attaches: the lines of the first attempt, if any.
+    pub fn load_selection(
+        path: &Path,
+        max_bytes: usize,
+        repeated: Option<&model::LogSelection>,
+    ) -> Result<Self> {
+        let (attachment_text, _) = model::read_log_selection(path, max_bytes, repeated)?;
         Ok(Self::parse(attachment_text))
     }
 

@@ -4,7 +4,10 @@
 //! and Open Logs Folder.
 use crate::prelude::*;
 use gpui_component::Selectable as _;
-use okilum_shell_feedback::live_logs::{Category, FileStamp, LiveLogSnapshot};
+use okilum_shell_feedback::{
+    live_logs::{Category, FileStamp, LiveLogSnapshot},
+    model::LogSelection,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -13,6 +16,8 @@ pub type OpenLogsFolder = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct FeedbackLiveLogsView {
     log_path: Option<PathBuf>,
     max_bytes: usize,
+    /// The first attempt's lines while a retry repeats them (#4135).
+    repeated: Option<LogSelection>,
     open: bool,
     selected: Option<Category>,
     snapshot: LiveLogSnapshot,
@@ -33,6 +38,7 @@ impl FeedbackLiveLogsView {
         let mut this = Self {
             log_path,
             max_bytes,
+            repeated: None,
             open: true,
             selected: None,
             snapshot: LiveLogSnapshot::default(),
@@ -68,6 +74,15 @@ impl FeedbackLiveLogsView {
         }
     }
 
+    /// Shows the lines a retry repeats, or the live tail for `None`.
+    pub fn set_repeated(&mut self, repeated: Option<LogSelection>, cx: &mut Context<Self>) {
+        if self.repeated != repeated {
+            self.repeated = repeated;
+            self.refresh_now();
+            cx.notify();
+        }
+    }
+
     pub fn select_category(&mut self, category: Option<Category>, cx: &mut Context<Self>) {
         self.selected = category;
         cx.notify();
@@ -89,7 +104,7 @@ impl FeedbackLiveLogsView {
             return;
         };
         let stamp = FileStamp::of(path);
-        match LiveLogSnapshot::load(path, self.max_bytes) {
+        match LiveLogSnapshot::load_selection(path, self.max_bytes, self.repeated.as_ref()) {
             Ok(snapshot) => {
                 self.snapshot = snapshot;
                 self.stamp = stamp;
@@ -122,8 +137,14 @@ impl FeedbackLiveLogsView {
             cx.background_executor().timer(POLL_INTERVAL).await;
             let Some(params) = this
                 .read_with(cx, |view, _| {
-                    view.open
-                        .then(|| (view.log_path.clone(), view.max_bytes, view.stamp))
+                    view.open.then(|| {
+                        (
+                            view.log_path.clone(),
+                            view.max_bytes,
+                            view.stamp,
+                            view.repeated.clone(),
+                        )
+                    })
                 })
                 .ok()
                 .flatten()
@@ -133,9 +154,10 @@ impl FeedbackLiveLogsView {
                 }
                 continue;
             };
-            let (Some(path), max_bytes, previous_stamp) = params else {
+            let (Some(path), max_bytes, previous_stamp, repeated) = params else {
                 continue;
             };
+            let selection = repeated.clone();
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
@@ -143,13 +165,19 @@ impl FeedbackLiveLogsView {
                     if stamp.is_some() && stamp == previous_stamp {
                         return None;
                     }
-                    Some((stamp, LiveLogSnapshot::load(&path, max_bytes)))
+                    let loaded =
+                        LiveLogSnapshot::load_selection(&path, max_bytes, selection.as_ref());
+                    Some((stamp, loaded))
                 })
                 .await;
             let Some((stamp, result)) = loaded else {
                 continue;
             };
             let updated = this.update(cx, |view, cx| {
+                // Read for another selection: the next poll reads again.
+                if view.repeated != repeated || view.max_bytes != max_bytes {
+                    return;
+                }
                 view.stamp = stamp;
                 match result {
                     Ok(snapshot) => {
@@ -275,12 +303,13 @@ impl Render for FeedbackLiveLogsView {
                     .w_full()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Live Logs"),
-                    )
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
+                        if self.repeated.is_some() {
+                            "Logs of the first attempt"
+                        } else {
+                            "Live Logs"
+                        },
+                    ))
                     .child(
                         div()
                             .text_xs()

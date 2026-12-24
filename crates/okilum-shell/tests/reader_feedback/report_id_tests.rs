@@ -38,6 +38,8 @@ struct Seen {
     requests: Vec<Request>,
     issues: Vec<Request>,
     lose_answers: usize,
+    /// What a proxy answers instead of the intake, as raw HTTP.
+    proxy: Vec<String>,
 }
 #[derive(Clone)]
 struct Server {
@@ -59,7 +61,13 @@ impl Server {
             for socket in listener.incoming() {
                 let mut socket = socket.unwrap();
                 let request = read(&mut socket);
-                if let Some((status, body)) = answer(knows, &mut seen.lock().unwrap(), request) {
+                let mut seen = seen.lock().unwrap();
+                if let Some(raw) = seen.proxy.pop() {
+                    seen.requests.push(request);
+                    socket.write_all(raw.as_bytes()).unwrap();
+                    continue;
+                }
+                if let Some((status, body)) = answer(knows, &mut seen, request) {
                     write!(
                         socket,
                         "HTTP/1.1 {status} Answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -405,4 +413,193 @@ fn draft_of_an_older_build_gets_one_id_for_all_later_attempts(cx: &mut TestAppCo
     assert_eq!(id(&requests[0]), name);
     assert_eq!(id(&requests[1]), name);
     assert_eq!(requests[0].field("text"), "Queued by an older build");
+}
+
+const SENTINEL: &str = "opened private-name.md before the first attempt";
+
+/// The log text of Copy report, after checking that the log panel shows the
+/// same lines.
+fn shown_log(view: &View, visual: &mut VisualTestContext) -> String {
+    let panel = view.read_with(visual, |view, cx| {
+        view.live_logs.read(cx).snapshot().attachment_text.clone()
+    });
+    let copied = visual.update(|_, cx| {
+        view.update(cx, |view, cx| view.copy(cx));
+        cx.read_from_clipboard().unwrap().text().unwrap()
+    });
+    let (_, copied) = copied.split_once("Diagnostic log:\n").unwrap();
+    assert_eq!(copied, panel, "the panel and Copy report agree");
+    panel
+}
+fn shown_details(view: &View, visual: &mut VisualTestContext) -> String {
+    visual.update(|_, cx| {
+        view.update(cx, |view, cx| view.copy(cx));
+        cx.read_from_clipboard().unwrap().text().unwrap()
+    })
+}
+/// Sends a report with the sentinel, loses the answer, moves the sentinel out
+/// of the current tail and reopens the draft with another window size.
+fn sentinel_left_the_tail(
+    f: &Fixture,
+    server: &Server,
+    reader: &mut VisualTestContext,
+) -> (View, VisualTestContext) {
+    log(f, SENTINEL);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Sentinel");
+    view.update(&mut feedback, |view, _| view.meta.window_width = 1111.);
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    restart(reader, feedback, view);
+    for line in 0..260 {
+        log(f, &format!("later line {line}"));
+    }
+    let (view, mut feedback) = open(reader);
+    feedback.simulate_resize(size(px(600.), px(1600.)));
+    connect(&view, &mut feedback, &server.endpoint);
+    view.update(&mut feedback, |view, _| view.meta.window_width = 2222.);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    (view, feedback)
+}
+
+#[gpui::test]
+fn a_retry_sends_the_first_selection_only_as_it_is_shown(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = sentinel_left_the_tail(&f, &server, reader);
+    let shown = shown_log(&view, &mut feedback);
+    assert!(shown.contains(SENTINEL));
+    assert!(!shown.contains("later line"));
+    assert!(shown_details(&view, &mut feedback).contains("1111×"));
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 1);
+    let sent = &server.requests()[1];
+    assert_eq!(sent.field("log"), shown);
+    assert!(sent.field("meta").contains("1111"));
+}
+
+#[gpui::test]
+fn a_dropped_first_selection_is_not_sent(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    for clicks in [
+        &["feedback-log", "feedback-log"][..],
+        &["feedback-use-current"],
+    ] {
+        let server = Server::start(Knows::Id, 1);
+        let (view, mut feedback) = sentinel_left_the_tail(&f, &server, reader);
+        for selector in clicks {
+            click(&mut feedback, selector);
+        }
+        let shown = shown_log(&view, &mut feedback);
+        assert!(!shown.contains(SENTINEL) && shown.contains("later line 259"));
+        assert!(shown_details(&view, &mut feedback).contains("2222×"));
+        click(&mut feedback, "feedback-send");
+        // The report changed, so the server names the earlier version.
+        assert!(failure(&view, &feedback).contains("already has an earlier version"));
+        let requests = server.requests();
+        assert_eq!(id(&requests[0]), id(&requests[1]));
+        assert_eq!(requests[1].field("log"), shown);
+        assert!(requests[1].field("meta").contains("2222"));
+        assert_eq!(server.issues().len(), 1);
+        click(&mut feedback, "feedback-send");
+        assert_eq!(issue(&view, &feedback), 2);
+        restart(reader, feedback, view);
+    }
+}
+
+#[gpui::test]
+fn a_first_selection_that_left_the_log_is_not_replaced_unseen(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Truncated log");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    let path = f.directory.path().join("state/reader-diagnostic.log");
+    std::fs::write(path, "a new log\n").unwrap();
+    click(&mut feedback, "feedback-send");
+    let error = failure(&view, &feedback);
+    assert!(
+        error.contains("Not sent") && error.contains("Review"),
+        "{error}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    let shown = shown_log(&view, &mut feedback);
+    assert!(shown.contains("a new log"));
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    assert_eq!(server.requests()[1].field("log"), shown);
+}
+
+#[gpui::test]
+fn a_conflict_from_a_proxy_keeps_the_id(cx: &mut TestAppContext) {
+    let (_f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Behind a proxy");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    let conflict = r#"{"error":"report id already used with different content"}"#;
+    for (length, body) in [
+        (21, "<html>conflict</html>"),
+        (29, r#"{"error":"upstream conflict"}"#),
+        // The intake's words, cut off by the connection.
+        (conflict.len() + 1, conflict),
+        (0, ""),
+    ] {
+        server.seen.lock().unwrap().proxy.push(format!(
+            "HTTP/1.1 409 Conflict\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        ));
+        click(&mut feedback, "feedback-send");
+        let error = failure(&view, &feedback);
+        assert!(!error.contains("earlier version"), "{error}");
+    }
+    click(&mut feedback, "feedback-send");
+    assert_eq!(issue(&view, &feedback), 1);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.iter().all(|request| request.id == requests[0].id));
+    assert_eq!(server.issues().len(), 1);
+}
+
+/// A build without IDs saves a new draft again and drops the fields it does
+/// not know.
+#[gpui::test]
+fn a_draft_rewritten_by_an_older_build_keeps_its_id(cx: &mut TestAppContext) {
+    let (f, reader) = mount(cx);
+    let server = Server::start(Knows::Id, 1);
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    write_text(&view, &mut feedback, "Downgraded");
+    click(&mut feedback, "feedback-send");
+    failure(&view, &feedback);
+    restart(reader, feedback, view);
+    let draft = std::fs::read_dir(&f.drafts)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let last = (1..)
+        .take_while(|n| *n < 100)
+        .filter(|n| draft.join(format!("{n}.json")).exists())
+        .last()
+        .unwrap();
+    let saved = std::fs::read(draft.join(format!("{last}.json"))).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    saved.as_object_mut().unwrap().remove("submission").unwrap();
+    std::fs::write(draft.join(format!("{}.json", last + 1)), saved.to_string()).unwrap();
+    let (view, mut feedback) = open(reader);
+    connect(&view, &mut feedback, &server.endpoint);
+    click(&mut feedback, "feedback-reopen-draft-0");
+    log(&f, "written since");
+    click(&mut feedback, "feedback-send");
+    // The older build also dropped the first selection: recognized by its ID,
+    // refused for its other contents, and no silent second issue.
+    assert!(failure(&view, &feedback).contains("already has an earlier version"));
+    let requests = server.requests();
+    assert_eq!(id(&requests[0]), id(&requests[1]));
+    assert_eq!(server.issues().len(), 1);
 }

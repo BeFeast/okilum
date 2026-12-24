@@ -673,7 +673,7 @@ fn answers_about_the_report_id_are_told_from_ordinary_failures() {
     };
     type Expected = fn(&AttemptFailure) -> bool;
     // (status line and headers, body, expected with an ID, retires the ID, uncertain)
-    let cases: [(&str, &str, Expected, bool, bool); 9] = [
+    let cases: [(&str, &str, Expected, bool, bool); 12] = [
         (
             "400 Bad Request",
             r#"{"error":"unknown field"}"#,
@@ -698,7 +698,7 @@ fn answers_about_the_report_id_are_told_from_ordinary_failures() {
         (
             "503 Service Unavailable\r\nRetry-After: 10",
             r#"{"error":"feedback receipt pending"}"#,
-            |f| matches!(f, ReportIdPending),
+            |f| matches!(f, ReportIdPending(Some(_))) && f.to_string().contains("after 20"),
             false,
             true,
         ),
@@ -710,6 +710,27 @@ fn answers_about_the_report_id_are_told_from_ordinary_failures() {
             true,
         ),
         // Other answers with the same status codes say nothing about the ID.
+        (
+            "409 Conflict",
+            "<html>conflict</html>",
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "409 Conflict",
+            r#"{"error":"upstream conflict"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
+        (
+            "503 Service Unavailable\r\nRetry-After: 10",
+            r#"{"error":"maintenance"}"#,
+            |f| matches!(f, Http { .. }),
+            false,
+            false,
+        ),
         (
             "400 Bad Request",
             r#"{"error":"invalid feedback"}"#,
@@ -750,5 +771,47 @@ fn answers_about_the_report_id_are_told_from_ordinary_failures() {
         );
         // Without an ID in the request the same answers are ordinary failures.
         assert!(matches!(reply(status, body), Http { .. }), "{status}");
+    }
+}
+
+#[test]
+fn an_echoed_report_id_does_not_reach_the_error_text() {
+    let id = "87a84a24-6a4a-48c8-b5ba-34352eea1ea8";
+    let bare = id.replace('-', "");
+    for (status, body) in [
+        (
+            "400 Bad Request",
+            format!(
+                r#"{{"error":"bad {id}, {} and {bare}"}}"#,
+                id.to_uppercase()
+            ),
+        ),
+        // The ID starts before the length limit and ends after it.
+        (
+            "400 Bad Request",
+            format!(r#"{{"error":"{}{id}"}}"#, "x".repeat(490)),
+        ),
+        ("201 Created", format!(r#"{{"issue_number":"{id}"}}"#)),
+    ] {
+        let (endpoint, worker) = mock(
+            Some(format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )),
+            || {},
+        );
+        let report = Report {
+            report_id: Some(ReportId::parse(id).unwrap()),
+            ..report()
+        };
+        let error =
+            runtime().block_on(async { report.send_to(&client(), &endpoint).await.unwrap_err() });
+        worker.join().unwrap();
+        let text = format!("{error:#} {error:?}").to_lowercase();
+        assert!(text.contains("[report id]"), "{text}");
+        assert!(
+            !text.contains("87a84a24") && !text.contains(&bare),
+            "{text}"
+        );
     }
 }

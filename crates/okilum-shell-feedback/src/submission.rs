@@ -10,6 +10,7 @@ use uuid::Uuid;
 /// can bring no receipt for this draft (`AttemptFailure::retires_report_id`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Submission {
+    #[serde(deserialize_with = "random_id")]
     id: Uuid,
     /// The log lines of the first attempt.
     #[serde(
@@ -47,6 +48,11 @@ impl Submission {
             meta: None,
         }
     }
+    /// New drafts are saved in a folder with this name. If an older build
+    /// rewrites the draft without its ID, the folder still gives the same one.
+    pub fn folder_name(&self) -> String {
+        self.id.to_string()
+    }
     /// Older builds saved no ID, but named every draft folder with a random UUID.
     pub(super) fn of_older_draft(directory: &Path) -> Self {
         directory
@@ -59,6 +65,13 @@ impl Submission {
     pub fn report_id(&self) -> anyhow::Result<oklabs_feedback_client::ReportId> {
         oklabs_feedback_client::ReportId::parse(&self.id.to_string())
     }
+}
+
+/// Fails for anything the server would refuse; the folder's ID is used then.
+fn random_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+    let id = Uuid::deserialize(deserializer)?;
+    oklabs_feedback_client::ReportId::parse(&id.to_string()).map_err(serde::de::Error::custom)?;
+    Ok(id)
 }
 
 /// Another build may save these fields differently. That must not make the

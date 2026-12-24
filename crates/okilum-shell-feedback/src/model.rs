@@ -713,8 +713,8 @@ async fn attempt(endpoint: &str, report: &Report) -> Result<Receipt> {
                     Err(error.context(reason))
                 }
                 Some(
-                    Attachment | Receipt | ReportIdUnsupported | ReportIdConflict | ReportIdPending
-                    | ReportIdSpent,
+                    Attachment | Receipt | ReportIdUnsupported | ReportIdConflict
+                    | ReportIdPending(_) | ReportIdSpent,
                 ) => {
                     crate::reader_diagnostics::network_failure(&operation, &error);
                     Err(error)
@@ -774,10 +774,10 @@ pub fn log_tail_with_limit(path: &Path, maximum: usize) -> Result<String> {
     read_log_selection(path, maximum, None).map(|(text, _)| text)
 }
 
-/// Reads the log's tail. A retry passes the `previous` selection and gets the
-/// same lines again although the log has grown. When that region is gone, or
-/// the user changed the size limit, it gets the current tail instead: the
-/// report must stay sendable.
+/// The one log selection that is previewed, copied, exported and sent: the
+/// lines of the first attempt (`previous`) while the log still has them under
+/// the same size limit, else the current tail. The returned selection tells
+/// which one it is.
 pub fn read_log_selection(
     path: &Path,
     maximum: usize,

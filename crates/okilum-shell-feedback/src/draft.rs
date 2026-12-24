@@ -219,9 +219,13 @@ mod tests {
         json["submission"] = serde_json::json!({"id": own, "log": 7, "meta": {"later": true}});
         fs::write(&file, json.to_string()).unwrap();
         assert!(id(&path) == oklabs_feedback_client::ReportId::parse(own).unwrap());
-        json["submission"] = "unreadable".into();
-        fs::write(&file, json.to_string()).unwrap();
-        assert!(id(&path) == folder);
+        // A UUID that is not random (version 1) could never be sent.
+        let version_1 = "0f4cf1a5-8a5e-1c0e-9d0a-5f0a4a6c2f11";
+        for unreadable in ["unreadable".into(), serde_json::json!({"id": version_1})] {
+            json["submission"] = unreadable;
+            fs::write(&file, json.to_string()).unwrap();
+            assert!(id(&path) == folder);
+        }
     }
     #[test]
     fn restart_recovers_exact_authored_state_and_refuses_stale_writer() {
