@@ -204,6 +204,8 @@ run_tests okilum-shell --test=reader reader_create::tests::deleted_folder_keyboa
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.
 run_tests okilum-core --lib note_move::case_rename_native_tests::
+# #3814, #4107: deferred launch work waits for the first frame.
+run_tests okilum-shell-platform --lib after_first_frame::
 # #1729: exercise the native NSFileManager Trash and Undo path for a real folder.
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::
 base_cargo_args=("${cargo_args[@]}")
@@ -213,15 +215,15 @@ cargo_args=("${base_cargo_args[@]}")
 # #1110 (AGENTS 9a): first run → choose a vault → a window always exists; this
 # replaces the manual first-launch check on every PR. #1137: a reopen with no
 # window restores the last vault or the start screen.
+base_cargo_args=("${cargo_args[@]}")
+cargo_args+=(--features okilum-shell/reader-test-support)
 for name in \
     first_run_choosing_a_vault_folder_keeps_a_window_until_it_opens \
     explicit_delivery_replaces_first_run_entry \
     reopen_without_windows_restores_the_last_vault_or_the_start_screen; do
-    run_tests okilum-shell --lib "reader_open::entry_tests::$name" --exact
+    run_tests okilum-shell --test=reader "reader_open::entry_tests::$name" --exact
 done
 # #912: Tasks labels keep letter descenders with macOS font metrics too.
-base_cargo_args=("${cargo_args[@]}")
-cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader reader_tasks::tests::task_labels_fit_descenders --exact
 cargo_args=("${base_cargo_args[@]}")
 
@@ -310,13 +312,13 @@ run_tests okilum-sync-controller --lib sidecar::macos::preparation::
 base_cargo_args=("${cargo_args[@]}")
 cargo_args+=(--features okilum-shell/reader-test-support)
 run_tests okilum-shell --test=reader reader_files::single_folder_watch::tests::
-cargo_args=("${base_cargo_args[@]}")
-run_tests okilum-shell --lib reader_loading::quick_view_tests::quick_folder_
+run_tests okilum-shell --test=reader reader_loading::quick_view_tests::quick_folder_
 
 # #1986: retained deleted/returned notes and navigation choices on native macOS.
-run_tests okilum-shell --lib reader_editor::open_note_sync::tests::
+run_tests okilum-shell --test=reader reader_editor::open_note_sync::tests::
+run_tests okilum-shell --test=reader reader_deleted_note::tests::
+cargo_args=("${base_cargo_args[@]}")
 run_tests okilum-sync-controller --lib direct::origin::tests::
-run_tests okilum-shell --lib reader_deleted_note::tests::
 
 # #2385: exact update window replay and the single-file final editor guard.
 run_tests okilum-shell --lib reader_update_restart::tests::

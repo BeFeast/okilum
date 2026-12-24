@@ -18,14 +18,22 @@ above them, whatever tab was saved:
   most recently edited first. The count is the number of entries in the Waiting
   section of the area's home note; clicking it opens that note.
 - A topic opens its page. It ends with **All notes**: the topic's state and log
-  notes and the knowledge related to it. Notes that the vault's field contract
-  excludes from views are not listed.
+  notes and the knowledge related to it. Notes that `scope.exclude` in
+  `@Schema/fields.yaml` keeps out of views are not listed; a caption under the
+  heading says how many of the topic's notes that is, for example
+  `3 notes hidden by @Schema/fields.yaml`. Nothing is shown when none are hidden.
+  Before the vault's index is ready the page already shows the sections its note
+  holds, and **All notes** says that the list is being prepared. The full page
+  then replaces it in one step and keeps the block being read, the focus and the
+  current Find match. It waits while text is selected or while Find is open and
+  the page is scrolled away from the current match.
 - **All files** at the bottom switches to the tree and is remembered. **Areas**
   under the tree switches back. Files and revealing a folder show the tree only
   until the window closes. **Now** is a row there when Now is enabled.
 - The areas are saved with the sidebar state for the first frame of the next
-  start. The first launch lists topics from the file inventory; dates and
-  counts follow with the index.
+  start. They are not used after an area or the log root changed in the layout.
+  The first launch lists topics from the file inventory; dates and counts
+  follow with the index.
 
 A saved `left_mode: now` opens the feed in the pane beside the tree. Older window layouts without
 `sidebar_tab` fall back to the per-vault preference and then the default.

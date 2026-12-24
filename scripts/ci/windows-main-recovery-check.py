@@ -45,6 +45,9 @@ CORE_PERSIST_REVERT = """\
             None
         };"""
 
+# The okilum-shell cases run from its Reader harness, not the library (#4178).
+READER = ["--features", "reader-test-support", "--test", "reader"]
+
 # Run okilum-shell before okilum-core so mutating file_editor.rs does not
 # invalidate okilum-shell and its intermediate workspace crates.
 GROUPS = (
@@ -53,9 +56,9 @@ GROUPS = (
         SHELL_RECOVERY_GUARD,
         SHELL_RECOVERY_REVERT,
         (
-            ("okilum-shell", ["--lib"],
+            ("okilum-shell", READER,
              "reader_deleted_note::tests::dont_save_cannot_leave_when_latest_recovery_write_fails"),
-            ("okilum-shell", ["--lib"],
+            ("okilum-shell", READER,
              "reader_deleted_note::tests::window_mode_switch_keeps_deleted_editor_on_cancel_and_failed_recovery"),
         ),
     ),

@@ -131,7 +131,7 @@ pub(crate) fn install(session: Option<PathBuf>, cx: &mut App) {
         apply(preference, false, cx);
     }
     #[cfg(target_os = "macos")]
-    macos::start(preference, cx);
+    after_first_frame::run_once(after_first_frame::Moment::FirstFrame, cx, macos::start);
 }
 
 #[cfg(target_os = "linux")]

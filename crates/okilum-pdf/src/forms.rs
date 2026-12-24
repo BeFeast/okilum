@@ -11,15 +11,15 @@
 //! ([`crate::output::write_output`]) using create-only [`OutputTarget::NextTo`].
 
 use crate::doc::OpenError;
-use crate::engine::with_engine;
+use crate::engine::{with_engine, Engine};
 use crate::output::{
     check_cancel, write_output, OutputCheck, OutputError, OutputTarget, PublishedOutput,
 };
 use crate::save::{save_as_copy, FPDF_INCREMENTAL};
 use crate::signatures::{signature_status, SignatureStatus};
 use pdfium_render::prelude::{
-    PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_BITMAP, FPDF_DOCUMENT, FPDF_FORMFILLINFO,
-    FPDF_FORMHANDLE, FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
+    PdfDocument, PdfiumLibraryBindings, FPDF_ANNOTATION, FPDF_BITMAP, FPDF_DOCUMENT,
+    FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FPDF_PAGE, FPDF_WCHAR, FS_RECTF,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,12 +247,28 @@ impl From<OutputError> for FormWriteError {
 struct RawDoc<'a> {
     handle: FPDF_DOCUMENT,
     api: &'a dyn PdfiumLibraryBindings,
+    has_nonempty_password: bool,
+    // Owns `handle` and closes it on drop, while `_bytes` is still borrowed.
+    _document: PdfDocument<'static>,
     _bytes: &'a [u8],
 }
 
-impl Drop for RawDoc<'_> {
-    fn drop(&mut self) {
-        unsafe { self.api.FPDF_CloseDocument(self.handle) };
+impl<'a> RawDoc<'a> {
+    fn open(
+        engine: &'a Engine,
+        bytes: &'a [u8],
+        password: Option<&SecretString>,
+    ) -> Result<Self, OpenError> {
+        // SAFETY: `_bytes` keeps the buffer borrowed for as long as the document lives.
+        let (document, has_nonempty_password) = unsafe { engine.load_document(bytes, password) }?;
+        let api = engine.bindings();
+        Ok(Self {
+            handle: api.get_handle_from_document(&document),
+            api,
+            has_nonempty_password,
+            _document: document,
+            _bytes: bytes,
+        })
     }
 }
 
@@ -1133,12 +1149,7 @@ pub fn list_form_fields(
     password: Option<&SecretString>,
 ) -> Result<Vec<FormField>, FormError> {
     with_engine(|engine| {
-        let (handle, _) = engine.load_raw_document(bytes, password)?;
-        let doc = RawDoc {
-            handle,
-            api: engine.bindings(),
-            _bytes: bytes,
-        };
+        let doc = RawDoc::open(engine, bytes, password)?;
         reject_if_xfa(&doc)?;
         let form = FormEnv::new(doc.handle, doc.api)?;
         let records = collect_fields(&doc, &form)?;
@@ -1157,12 +1168,7 @@ fn fill_form_with_page_count(
         return Err(FormError::EmptyFillRequest);
     }
     let (saved, page_count) = with_engine(|engine| {
-        let (handle, has_nonempty_password) = engine.load_raw_document(bytes, password)?;
-        let doc = RawDoc {
-            handle,
-            api: engine.bindings(),
-            _bytes: bytes,
-        };
+        let doc = RawDoc::open(engine, bytes, password)?;
         reject_if_xfa(&doc)?;
         let page_count = unsafe { doc.api.FPDF_GetPageCount(doc.handle) };
         if page_count <= 0 {
@@ -1170,7 +1176,7 @@ fn fill_form_with_page_count(
         }
         check_permissions(
             &doc,
-            has_nonempty_password,
+            doc.has_nonempty_password,
             !values.is_empty(),
             options.flatten,
         )?;

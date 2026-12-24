@@ -495,9 +495,14 @@ class TestSummaryAndDailyLog(unittest.TestCase):
         ]
         self.assertIsNone(lib.find_sidebar_areas(others))
         folder = {**row, "text": "› Areas", "y": 0.70}
-        x, y = lib.find_sidebar_areas([*others, row, folder])
-        self.assertAlmostEqual(x, 0.04)
-        self.assertAlmostEqual(y, 0.91)
+        for order, rows in [
+            ("footer before folder", [row, folder]),
+            ("folder before footer", [folder, row]),
+        ]:
+            with self.subTest(order=order):
+                x, y = lib.find_sidebar_areas([*others, *rows])
+                self.assertAlmostEqual(x, 0.04)
+                self.assertAlmostEqual(y, 0.91)
 
     def test_search_palette_is_seen_without_its_title(self) -> None:
         self.assertTrue(

@@ -2,7 +2,7 @@
 //! Writes stay on the revision-bound FileEditor + Undo path in `reader_task_actions`.
 use super::*;
 pub(super) use okilum_shell_text::reader_view_query_ui::{
-    parse_block, render_block, BlockRef, Blocks, Expansion, OpenTarget, ViewQueryHost,
+    parse_block, render_block, BlockRef, Blocks, OpenTarget, ViewQueryHost,
 };
 
 pub(super) fn open_target(

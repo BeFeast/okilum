@@ -1,0 +1,268 @@
+use super::*;
+use crate::mcp::tests::{current_tools, fake_t3_with_tools, gateway, structured, token};
+use crate::testing::FakeServer;
+use okilum_core::agent_edit_queue::DocumentQueue;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+const NOTE: &str = "Notes/plan.md";
+const SOURCE: &str = "# Plan\n\nALPHA and BETA\n";
+
+fn packet() -> BatchPacket {
+    let mut queue = DocumentQueue::default();
+    for (quote, instruction) in [("ALPHA", "Name the fruit"), ("BETA", "Say when")] {
+        let start = SOURCE.find(quote).unwrap();
+        queue
+            .push_anchor(
+                NOTE,
+                start..start + quote.len(),
+                quote.into(),
+                instruction.into(),
+            )
+            .unwrap();
+    }
+    queue.checked_batch(NOTE, Some(SOURCE.as_bytes())).unwrap()
+}
+
+/// The same queue sent again: a new batch id over the same anchors.
+fn again(packet: &BatchPacket) -> BatchPacket {
+    BatchPacket {
+        batch_id: uuid::Uuid::new_v4().to_string(),
+        ..packet.clone()
+    }
+}
+
+type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// A T3 that opens `mcp:batch` and accepts messages, after refusing the
+/// first `refused` of them.
+fn t3(refused: usize) -> (FakeServer, Calls) {
+    let calls = Calls::default();
+    let seen = calls.clone();
+    let server = fake_t3_with_tools(current_tools(), move |tool, args| {
+        let mut calls = seen.lock().unwrap();
+        calls.push((tool.to_owned(), args.clone()));
+        let sends = calls.iter().filter(|(t, _)| t == "t3_thread_send").count();
+        match tool {
+            "t3_thread_launch" => structured(json!({
+                "threadId": "mcp:batch", "projectId": "brain", "runId": null, "status": null
+            })),
+            "t3_thread_read" => structured(json!({
+                "thread": { "threadId": "mcp:batch", "projectId": "brain" }
+            })),
+            "t3_thread_send" if sends <= refused => structured(json!({
+                "threadId": "mcp:batch"
+            })),
+            "t3_thread_send" => structured(json!({
+                "threadId": "mcp:batch", "messageId": "message:1", "runId": "run:1",
+                "status": "running", "delivery": "started"
+            })),
+            other => panic!("unexpected tool {other}"),
+        }
+    });
+    (server, calls)
+}
+
+fn named(calls: &Calls, tool: &str) -> Vec<Value> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == tool)
+        .map(|(_, args)| args.clone())
+        .collect()
+}
+
+#[test]
+fn a_batch_opens_one_session_in_the_project_and_returns_its_receipt() {
+    let state = tempfile::tempdir().unwrap();
+    let (server, calls) = t3(0);
+    let gateway = gateway(&server, Some(token("good")));
+    let packet = packet();
+    let sent = dispatch(state.path(), &server.origin, "brain", &packet, &gateway).unwrap();
+    assert_eq!(sent.thread_id.as_deref(), Some("mcp:batch"));
+    assert_eq!(sent.receipt.as_ref().unwrap().message_id, "message:1");
+
+    let launches = named(&calls, "t3_thread_launch");
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0]["projectId"], "brain");
+    assert_eq!(launches[0]["title"], "Edits: plan");
+    assert_eq!(
+        launches[0]["clientRequestId"],
+        format!("okilum-batch-{}", packet.batch_id)
+    );
+    let messages = named(&calls, "t3_thread_send");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["threadId"], "mcp:batch");
+
+    // The session gets the whole batch, readable back from the message.
+    let text = messages[0]["message"].as_str().unwrap();
+    assert!(text.starts_with(PREFIX), "{text}");
+    assert!(text.contains("propose_edit"), "{text}");
+    let body = text
+        .split_once("```json\n")
+        .and_then(|(_, rest)| rest.strip_suffix("\n```"))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<BatchPacket>(body).unwrap(), packet);
+
+    // A stale window repeating delivered edits sends nothing.
+    let count = calls.lock().unwrap().len();
+    let repeated = dispatch(
+        state.path(),
+        &server.origin,
+        "brain",
+        &again(&packet),
+        &gateway,
+    )
+    .unwrap();
+    assert_eq!(repeated, sent);
+    assert_eq!(calls.lock().unwrap().len(), count);
+}
+
+#[test]
+fn an_unconfirmed_message_is_an_error_and_resumes_the_same_session() {
+    let state = tempfile::tempdir().unwrap();
+    let (server, calls) = t3(1);
+    let gateway = gateway(&server, Some(token("good")));
+    let packet = packet();
+    let error = dispatch(state.path(), &server.origin, "brain", &packet, &gateway).unwrap_err();
+    assert!(explain(&error).contains("did not confirm the batch"));
+    let kept = records(&state.path().join("t3-edit-batches")).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].receipt, None);
+
+    let sent = dispatch(
+        state.path(),
+        &server.origin,
+        "brain",
+        &again(&packet),
+        &gateway,
+    )
+    .unwrap();
+    assert!(sent.receipt.is_some());
+    assert_eq!(named(&calls, "t3_thread_launch").len(), 1);
+    let messages = named(&calls, "t3_thread_send");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], messages[1], "same text and client request id");
+}
+
+#[test]
+fn a_new_sign_in_never_repeats_a_message_that_may_have_arrived() {
+    let state = tempfile::tempdir().unwrap();
+    let (server, calls) = t3(1);
+    let first = gateway(&server, Some(token("good")));
+    let packet = packet();
+    dispatch(state.path(), &server.origin, "brain", &packet, &first).unwrap_err();
+    let directory = state.path().join("t3-edit-batches");
+    let mut record = records(&directory).unwrap().remove(0);
+    record.scope = "an earlier sign-in".into();
+    save(&directory, &record).unwrap();
+
+    let error = dispatch(state.path(), &server.origin, "brain", &packet, &first).unwrap_err();
+    assert!(format!("{error:#}").contains("mcp:batch"), "{error:#}");
+    assert_eq!(named(&calls, "t3_thread_send").len(), 1);
+
+    // No session was confirmed: nothing can be repeated, so it starts over.
+    record.thread_id = None;
+    save(&directory, &record).unwrap();
+    dispatch(
+        state.path(),
+        &server.origin,
+        "brain",
+        &again(&packet),
+        &first,
+    )
+    .unwrap();
+    let launches = named(&calls, "t3_thread_launch");
+    assert_eq!(launches.len(), 2);
+    assert_ne!(
+        launches[0]["clientRequestId"],
+        launches[1]["clientRequestId"]
+    );
+}
+
+#[test]
+fn a_missing_or_unreachable_t3_is_an_error_that_says_what_to_do() {
+    let state = tempfile::tempdir().unwrap();
+    let (server, calls) = t3(0);
+    let origin = server.origin.clone();
+    let signed_out = gateway(&server, None);
+    let error = dispatch(state.path(), &origin, "brain", &packet(), &signed_out).unwrap_err();
+    assert!(explain(&error).contains("Sign in in Settings"), "{error:#}");
+    assert!(calls.lock().unwrap().is_empty());
+
+    let offline = gateway(&server, Some(token("good")));
+    drop(server);
+    let error = dispatch(state.path(), &origin, "brain", &packet(), &offline).unwrap_err();
+    let text = explain(&error);
+    assert!(text.contains("unreachable"), "{text}");
+    assert!(text.contains("send again"), "{text}");
+    let kept = records(&state.path().join("t3-edit-batches")).unwrap();
+    assert!(kept.iter().all(|record| record.receipt.is_none()));
+}
+
+fn project(id: &str, root: &Path) -> Project {
+    Project {
+        id: id.into(),
+        title: id.to_uppercase(),
+        workspace_root: root.display().to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_vault_project_is_found_by_folder_and_never_guessed() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("brain-3961");
+    std::fs::create_dir_all(vault.join("Dev")).unwrap();
+    let code = project("code", temp.path());
+    let area = project("area", &vault.join("Dev"));
+    let brain = project("brain", &vault);
+    // The same vault as another machine reports it.
+    let remote = project("remote", Path::new("/srv/other/vaults/brain-3961"));
+
+    let listed = [code.clone(), area.clone(), brain.clone()];
+    assert_eq!(vault_project(&listed, &vault, None).unwrap().id, "brain");
+    assert_eq!(
+        vault_project(&listed, &vault, Some("code")).unwrap().id,
+        "brain"
+    );
+    let listed = [code.clone(), remote.clone()];
+    assert_eq!(vault_project(&listed, &vault, None).unwrap().id, "remote");
+
+    let listed = [code, area];
+    assert!(vault_project(&listed, &vault, None).is_err());
+    assert!(vault_project(&listed, &vault, Some("gone")).is_err());
+    // The note's Manager lives in another workspace: visible, but not the vault.
+    for bound in ["code", "area"] {
+        let error = vault_project(&listed, &vault, Some(bound)).unwrap_err();
+        assert!(format!("{error}").contains("no project"), "{error}");
+    }
+
+    let listed = [brain, remote];
+    let error = vault_project(&listed, &vault, None).unwrap_err();
+    assert!(format!("{error}").contains("BRAIN, REMOTE"), "{error}");
+    assert_eq!(
+        vault_project(&listed, &vault, Some("remote")).unwrap().id,
+        "remote"
+    );
+}
+
+#[test]
+fn the_nearest_project_with_an_environment_names_the_connection() {
+    let vault = tempfile::tempdir().unwrap();
+    let area = vault.path().join("Dev/Areas/app");
+    std::fs::create_dir_all(area.join("ops")).unwrap();
+    std::fs::create_dir_all(area.join("notes")).unwrap();
+    std::fs::write(
+        area.join("ops/project.yaml"),
+        "name: App\nt3:\n  environment: maestro\n  manager: {project_id: brain, thread_id: null}\n",
+    )
+    .unwrap();
+    let found = note_project(vault.path(), "Dev/Areas/app/notes/a.md")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.environment.as_deref(), Some("maestro"));
+    assert_eq!(found.manager_project.as_deref(), Some("brain"));
+    assert!(note_project(vault.path(), "Loose.md").unwrap().is_none());
+}

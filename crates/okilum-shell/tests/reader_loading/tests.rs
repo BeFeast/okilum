@@ -2319,6 +2319,215 @@ fn first_note_of_a_fresh_vault_draws_its_local_image_without_reopening(cx: &mut 
     });
 }
 
+/// #4156: the inventory resolves the note's image, so its rendered Markdown
+/// changes while the source bytes do not. Runs the refresh one scheduler task
+/// at a time and checks the reading place in every state between the release
+/// and the end, the staged replacement's parse included.
+fn same_source_refresh_keeps_the_place(cx: &mut TestAppContext, jump_while_parsing: bool) {
+    use std::{cell::RefCell, rc::Rc};
+
+    // Unlike `simulate_click`, runs no scheduler task: a click in the middle
+    // of the refresh must not finish that refresh.
+    fn click_outline_row(visual: &mut VisualTestContext, row: &'static str) {
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+        let position = visual
+            .debug_bounds(row)
+            .expect("the outline row is drawn")
+            .center();
+        visual.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    modifiers: Modifiers::default(),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    modifiers: Modifiers::default(),
+                    button: MouseButton::Left,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+    }
+    fn top_block(reader: &Reader, visual: &VisualTestContext) -> usize {
+        reader.read_with(visual, |v, cx| {
+            let list = v.content().read(cx).list_state().clone();
+            list.logical_scroll_top().item_ix
+        })
+    }
+    fn headings(reader: &Reader, visual: &VisualTestContext) -> Vec<(String, usize)> {
+        reader.read_with(visual, |v, _| {
+            v.outline()
+                .iter()
+                .map(|heading| (heading.text.clone(), heading.target.block))
+                .collect()
+        })
+    }
+
+    cx.update(|cx| {
+        test_init(cx);
+        bind_keys(cx);
+    });
+    // Every document state created from here on, to see a replacement parse
+    // whether or not the Reader already shows it.
+    let created = Rc::new(RefCell::new(Vec::<WeakEntity<TextViewState>>::new()));
+    let _created = cx.update(|cx| {
+        let created = created.clone();
+        cx.observe_new(move |_: &mut TextViewState, _, cx| {
+            created.borrow_mut().push(cx.weak_entity());
+        })
+    });
+    let temp = TestDirectory::new();
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    // Over the text view's 4 KiB synchronous limit, so it parses in the
+    // background; the long tail lets the last heading reach the top.
+    let source = format!(
+        "# Top\n\n![Blue](blue.png)\n\n{}## Middle\n\n{}## End\n\n{}",
+        "A paragraph before the middle.\n\n".repeat(80),
+        "A paragraph before the end.\n\n".repeat(80),
+        "Ending paragraph.\n\n".repeat(80)
+    );
+    std::fs::write(root.join("start.md"), &source).unwrap();
+    std::fs::write(root.join("blue.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let (release, hold) = async_channel::bounded(1);
+    let (reader, visual) = open_reader(
+        cx,
+        Opts {
+            vault: Some(root.clone()),
+            note: Some("start.md".into()),
+            index_dir: Some(temp.path().join("cache")),
+            preparation_hold: Some(hold),
+            ..Default::default()
+        },
+    );
+    visual.simulate_resize(size(px(1400.), px(960.)));
+    reader.update(visual, |v, cx| {
+        v.panels_mut().open(reader_layout::Panel::Backlinks);
+        cx.notify();
+    });
+    visual.run_until_parked();
+
+    let outline = headings(&reader, visual);
+    assert_eq!(
+        outline
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["Top", "Middle", "End"]
+    );
+    let (middle, end) = (outline[1].1, outline[2].1);
+    assert!(
+        middle > 50 && end > middle + 50,
+        "far, distinct targets: {outline:?}"
+    );
+    click_outline_row(visual, "reader-outline-row-1");
+    visual.run_until_parked();
+    assert_eq!(top_block(&reader, visual), middle, "away from the top");
+    let (shown, rendered, canonical) = reader.read_with(visual, |v, _| {
+        assert!(!v.vault().inventory_complete, "the inventory is held");
+        // Positive control: this render ran before the image was known.
+        assert!(okilum_core::render::has_unavailable_images(v.note_source()));
+        (
+            v.content().entity_id(),
+            v.note_source().clone(),
+            v.note_canonical_source().clone(),
+        )
+    });
+    assert_eq!(canonical.as_deref(), Some(source.as_str()));
+
+    let mut target = middle;
+    let mut parsing_seen = Vec::new();
+    created.borrow_mut().clear();
+    release.try_send(()).unwrap();
+    while visual.executor().tick() {
+        assert_eq!(
+            top_block(&reader, visual),
+            target,
+            "the refresh moved the top block"
+        );
+        assert_eq!(
+            headings(&reader, visual),
+            outline,
+            "the refresh changed or emptied the outline"
+        );
+        let parsing = visual.update(|_, cx| {
+            created
+                .borrow()
+                .iter()
+                .filter_map(|state| state.upgrade())
+                .find(|state| state.read(cx).preparation_status().is_none())
+                .map(|state| state.entity_id())
+        });
+        let Some(parsing) = parsing else {
+            continue;
+        };
+        reader.read_with(visual, |v, _| {
+            assert_ne!(
+                v.content().entity_id(),
+                parsing,
+                "a document that is still parsing is on screen"
+            );
+        });
+        if parsing_seen.is_empty() && jump_while_parsing {
+            click_outline_row(visual, "reader-outline-row-2");
+            target = end;
+            assert_eq!(
+                top_block(&reader, visual),
+                target,
+                "the jump waits for the replacement"
+            );
+        }
+        parsing_seen.push(parsing);
+    }
+    assert!(
+        !parsing_seen.is_empty(),
+        "positive control: a replacement was sampled while it was parsing"
+    );
+    // Nothing left on a timer moves the list either.
+    visual.executor().advance_clock(Duration::from_millis(300));
+    visual.run_until_parked();
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(top_block(&reader, visual), target, "after publication");
+    assert_eq!(headings(&reader, visual), outline);
+    reader.read_with(visual, |v, cx| {
+        assert!(v.vault().inventory_complete);
+        assert_eq!(*v.current_rel(), "start.md");
+        assert_eq!(v.content().read(cx).preparation_status(), Some(Ok(())));
+        assert!(v.link_notice().is_none(), "{:?}", v.link_notice());
+        // Positive controls: the sampled replacement is the one published,
+        // and it differs only in the rendered Markdown.
+        assert_ne!(v.content().entity_id(), shown);
+        assert!(parsing_seen.contains(&v.content().entity_id()));
+        assert_ne!(*v.note_source(), rendered);
+        assert!(!okilum_core::render::has_unavailable_images(
+            v.note_source()
+        ));
+        assert_eq!(*v.note_canonical_source(), canonical);
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("start.md")).unwrap(),
+        source
+    );
+}
+
+#[gpui::test]
+fn same_source_refresh_keeps_the_top_block_and_outline(cx: &mut TestAppContext) {
+    same_source_refresh_keeps_the_place(cx, false);
+}
+
+#[gpui::test]
+fn outline_jump_during_a_same_source_refresh_lands_on_its_heading(cx: &mut TestAppContext) {
+    same_source_refresh_keeps_the_place(cx, true);
+}
+
 fn source_manifest(root: &Path) -> std::collections::BTreeMap<PathBuf, String> {
     fn visit(base: &Path, path: &Path, out: &mut std::collections::BTreeMap<PathBuf, String>) {
         use sha2::{Digest, Sha256};

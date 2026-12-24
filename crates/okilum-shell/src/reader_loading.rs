@@ -2550,12 +2550,15 @@ impl Reader {
                     // landing. Carry that intent through this same-document derived
                     // replacement instead of substituting the not-yet-landed top.
                     let position = this.retained_document_position(cx);
+                    let source = result.as_ref().ok();
+                    let stays =
+                        this.home_page_stays(source.and_then(|doc| doc.canonical_source.as_ref()));
                     let request = prepared_links::DocumentRequest {
                         rel,
                         jump: None,
                         heading: None,
                         history_index: Some(this.pane.navigation.history_ix),
-                        restore_position: Some(position),
+                        restore_position: (!stays).then_some(position),
                     };
                     // A watcher refresh updates the retained document, not the
                     // user's project surface. Explicit note navigation still leaves the dashboard.

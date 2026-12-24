@@ -35,6 +35,15 @@ Output is **JSON on stdout** (`{"ok": true, …}` or `{"ok": false, "error": …
 2. For edits outside allowed folders, `propose` with that revision (note unchanged until the user accepts in Okilum).
 3. For allowed folders only, `write` with the same revision and a unique `--operation-id` (idempotent retries).
 
+## Agent edit queue
+
+In the desktop app, **Agent: Queue edit** collects up to 10 selections of a note, each with a short instruction. **Send batch** opens one new T3 session in the T3 project whose workspace is the vault, and sends it the note path, `expected_revision` and every item's byte range, quote and instruction. The session answers with one `propose_edit` per item.
+
+- The T3 server is the one named by the nearest project above the note (`t3.environment`), otherwise the app's connection. If several T3 projects use the vault, that project's `t3.manager.project_id` decides; without it nothing is sent.
+- A selection made in Read mode is queued as the exact place in the saved note, also when its text repeats. If that place cannot be told (for example the text comes from an embed), nothing is queued and the app asks to select it in Edit mode.
+- The queue is cleared only after T3 acknowledges the message. After an error the items stay, and sending them again resumes the same session.
+- Proposals are stored in the Okilum state of the machine where the session runs. With T3 on another machine they do not appear in this app.
+
 ## Fragment addresses
 
 Use `outline` to discover `address` values. Fragments follow wikilink rules: `Note#Heading`, `Note#^block-id`, with `--from` when resolving from another note’s context.

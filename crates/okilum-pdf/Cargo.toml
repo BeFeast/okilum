@@ -23,7 +23,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 libloading = "0.8"
 lopdf = { version = "=0.47.0", default-features = false }
 okilum-safe-write = { path = "../okilum-safe-write" }
-pdfium-render = { version = "=0.9.6", default-features = false, features = ["pdfium_8125", "image_025"] }
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_8125", "image_025"] }
 secrecy = "0.10"
 # Bounded SVGZ inflation (#3885); already locked through usvg and lopdf.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

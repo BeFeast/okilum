@@ -1,8 +1,9 @@
 //! Declarative query views presented through the Reader's Markdown typography,
 //! with explicit revision-bound task actions and T3 navigation controls.
 use super::*;
+pub(super) use okilum_shell_text::reader_view_query_eval::Navigation;
 use okilum_shell_text::reader_view_query_eval::{evaluate, Cache, Request};
-pub(super) use okilum_shell_text::reader_view_query_eval::{Content, Navigation};
+use okilum_shell_text::reader_view_query_refresh::{publish, show_next};
 
 mod actions;
 mod graph;
@@ -27,6 +28,16 @@ impl Reader {
         cx.background_executor()
             .spawn(async move { drop(retired) })
             .detach();
+    }
+
+    /// Preparing the same note again leaves its area or topic page in place.
+    pub(super) fn home_page_stays(&self, source: Option<&Arc<str>>) -> bool {
+        let active = self.pane.query_navigation.active.borrow();
+        self.pane.navigation.pending_landing.is_none()
+            && self.pane.note_canonical_source.as_ref() == source
+            && active
+                .as_ref()
+                .is_some_and(|page| page.home_links.is_some())
     }
 
     pub(super) fn visible_markdown(&self) -> Entity<TextViewState> {
@@ -73,33 +84,26 @@ pub(super) fn render(
                     projection.schema().today_now()
                 })
         }),
+        note: reader.pane.link_rendered_source.clone().filter(|_| home),
+        indexed: reader.view_query_index.is_some(),
     };
-    let Some(index) = &reader.view_query_index else {
+    // A home page shows the sections of its note before the index is ready.
+    if !request.indexed && !home {
         return Some(loading(reader, cx));
-    };
-    if cache.read(cx).request.as_ref() != Some(&request) {
-        let index = index.clone();
+    }
+    if cache.update(cx, |cache, _| cache.begin(&request)) {
+        let index = reader.view_query_index.clone();
         let vault = reader.vault.clone();
         let searcher = reader.searcher.clone();
         let lease = reader.cache_lease.clone();
         let path = path.to_owned();
         let input_path = path.clone();
         let pane = reader.pane.id();
-        cache.update(cx, |cache, _| {
-            if cache
-                .request
-                .as_ref()
-                .is_none_or(|previous| previous.source != request.source)
-            {
-                cache.content = None;
-                cache.fallback = false;
-            }
-            cache.request = Some(request.clone());
-        });
         let input = request.clone();
         let worker = cx.background_executor().spawn(async move {
             let _lease = lease;
-            evaluate(&input_path, &input, &index, &vault, searcher.as_deref()).map(|evaluated| {
+            let searcher = searcher.as_deref();
+            evaluate(&input_path, &input, index.as_ref(), &vault, searcher).map(|evaluated| {
                 let markdown = evaluated
                     .home
                     .as_ref()
@@ -119,48 +123,20 @@ pub(super) fn render(
                     }
                     match output {
                         Ok((headings, evaluated)) => {
-                            cache.fallback = false;
-                            let content = cache.content.get_or_insert_with(|| Content {
-                                text: cx.new(|cx| {
-                                    TextViewState::markdown("", cx)
-                                        .scrollable(true)
-                                        .selectable(true)
-                                        .retain_selection_on_layout(true)
-                                }),
-                                headings: Arc::default(),
-                                heading_labels: Arc::default(),
-                                actions: Arc::new(actions::Blocks::new()),
-                                tree_expansion: actions::Expansion::default(),
-                                home_links: None,
-                            });
-                            content.headings = headings.into();
-                            content.heading_labels = Arc::new(evaluated.labels);
-                            content.actions = Arc::new(evaluated.blocks);
-                            if let Some(home) = evaluated.home {
-                                let links: Arc<[_]> = home.identities.into();
-                                let configured = reader_plugins(
-                                    reader.vault_root.clone(),
-                                    TextView::new(&content.text),
-                                    reader_handle,
-                                    reader.sel_format,
-                                    reader.pane.link_presentations.clone(),
-                                    &links,
-                                    false,
-                                );
-                                content.text.update(cx, |state, cx| {
-                                    configured.prepare_state(state, cx);
-                                    state.set_text_with_source(
-                                        &home.markdown,
-                                        Some(home.original_body.into()),
-                                        cx,
+                            let configure =
+                                |text: &Entity<TextViewState>, links: &[_], cx: &mut App| {
+                                    let view = reader_plugins(
+                                        reader.vault_root.clone(),
+                                        TextView::new(text),
+                                        reader_handle,
+                                        reader.sel_format,
+                                        reader.pane.link_presentations.clone(),
+                                        links,
+                                        false,
                                     );
-                                });
-                                content.home_links = Some(links);
-                            } else {
-                                content.text.update(cx, |state, cx| {
-                                    state.set_text(&evaluated.markdown, cx)
-                                });
-                            }
+                                    text.update(cx, |state, cx| view.prepare_state(state, cx));
+                                };
+                            publish(cache, headings, evaluated, configure, cx);
                         }
                         Err(reason) => {
                             if !cache.fallback && visible {
@@ -172,6 +148,7 @@ pub(super) fn render(
                             }
                             cache.fallback = true;
                             cache.content = None;
+                            cache.next = None;
                         }
                     }
                 });
@@ -181,11 +158,24 @@ pub(super) fn render(
         cache.update(cx, |cache, _| cache.task = Some(task));
     }
 
+    if cache.read(cx).next.is_some() {
+        let term = reader.pane.find_input.read(cx).value().trim().to_owned();
+        let find = (reader.pane.find_open && !term.is_empty())
+            .then(|| (term, reader_ui_state::find_case_sensitive(cx)));
+        cache.update(cx, |cache, cx| {
+            show_next(cache, &reader.pane.content, find, window, cx)
+        });
+    }
     let cached = cache.read(cx);
     if cached.fallback {
         return None;
     }
     let Some(content) = cached.content.clone() else {
+        if home {
+            // The note stands in for the moment; a landing waits for the page.
+            reader.pane.query_navigation.pending.set(true);
+            return None;
+        }
         return Some(loading(reader, cx));
     };
     if reader
