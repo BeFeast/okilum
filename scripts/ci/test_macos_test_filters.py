@@ -89,9 +89,9 @@ def filters(script):
         yield package, target, name, '--exact' in rest
 
 
-def unmatched(root, script):
+def unmatched(root, calls):
     cache, missing = {}, []
-    for package, target, name, exact in filters(script):
+    for package, target, name, exact in calls:
         key = package, target
         if key not in cache:
             cache[key] = target_tests(root, package, target)
@@ -106,7 +106,7 @@ class MacosTestFilters(unittest.TestCase):
         calls = list(filters(script))
         self.assertGreater(len(calls), 50)
         self.assertFalse([call for call in calls if '$' in call[2]])
-        self.assertEqual(unmatched(ROOT, script), [])
+        self.assertEqual(unmatched(ROOT, calls), [])
 
     def test_a_suite_moved_out_of_the_library_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -132,7 +132,7 @@ for name in \\
     run_tests demo --test=reader "moved::tests::$name" --exact
 done
 '''
-            self.assertEqual(unmatched(root, script), [
+            self.assertEqual(unmatched(root, filters(script)), [
                 'demo --lib kept::helper',
                 'demo --lib moved::tests::',
                 'demo --test=reader moved::tests::gone',
