@@ -340,6 +340,8 @@ impl Reader {
         })
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, window.mouse_position()));
         cx.notify();
     }
@@ -434,6 +436,8 @@ impl Reader {
         })
         .detach();
         popup.focus_handle(cx).focus(window, cx);
+        // Also stops a card still waiting for its hover delay (#4296).
+        self.clear_hover(cx);
         self.file_menu = Some((popup, position));
         cx.notify();
     }
