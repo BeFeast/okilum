@@ -104,11 +104,16 @@ def part_receipt(name, text, source):
 
 
 def collect():
-    """As pool-aggregate.py: a verdict needs a failed part or every part passed."""
+    """As pool-aggregate.py: a verdict needs a failed part or every part passed.
+
+    Passing receipts count only with the job result `success`: a part can still
+    fail, or the run be cancelled, after its receipt was published.
+    """
     try:
-        outputs = json.loads(os.environ["NEEDS_JSON"])[PARTS_JOB]["outputs"]
-    except (KeyError, TypeError, ValueError):
-        outputs = {}
+        needed = json.loads(os.environ["NEEDS_JSON"])[PARTS_JOB]
+        result, outputs = needed.get("result") or "missing", needed.get("outputs") or {}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        result, outputs = "missing", {}
     source = os.environ.get("OKILUM_SOURCE_COMMIT", "")
     merged, shards = [], []
     for name in PARTS:
@@ -118,8 +123,9 @@ def collect():
                        "rc": {"pass": 0, "fail": 1}.get(state)})
         merged += [{**phase, "shard": name} for phase in phases if phase.get("name") != COMPLETE]
     states = {shard["state"] for shard in shards}
-    if "fail" not in states and states != {"pass"}:
-        print("A pre-merge part gave no verdict", file=sys.stderr)
+    print(f"PRE-MERGE JOBS result={result}", flush=True)
+    if "fail" not in states and (states != {"pass"} or result != "success"):
+        print(f"No verdict: parts {sorted(states)}, job result {result}", file=sys.stderr)
         return 75
     publish(Path(tempfile.mkdtemp(prefix="pre-merge-parts-", dir=os.environ["RUNNER_TEMP"])), merged, shards)
     return 0

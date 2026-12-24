@@ -119,10 +119,10 @@ def full_receipt(part, code=0, source="a" * 40, drop=None):
 
 @unittest.skipUnless(sys.platform == "linux", "Linux hosted execution")
 class PreMergeParts(HostedCase):
-    def collect(self, outputs):
+    def collect(self, outputs, **needed):
         for name in ("environment", "outputs"):
             (self.root / name).unlink(missing_ok=True)
-        needs = json.dumps({"pre-merge-part": {"result": "success", "outputs": outputs}})
+        needs = json.dumps({"pre-merge-part": {"result": "success", "outputs": outputs, **needed}})
         with patch.dict(os.environ, dict(self.env, NEEDS_JSON=needs)), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return hosted.collect()
@@ -151,6 +151,18 @@ class PreMergeParts(HostedCase):
             with self.subTest(part=part):
                 self.assertEqual(self.collect(self.green(**{part: full_receipt(part, code=101)})), 0)
                 self.assertNotEqual(self.phase_result(phases[-1]).returncode, 0)
+                self.assertNotEqual(self.phase_result("--overall").returncode, 0)
+
+    def test_passing_receipts_need_a_successful_job_result(self):
+        self.assertEqual(self.collect(self.green()), 0)
+        for result in ("failure", "cancelled", "skipped", "", None):
+            with self.subTest(result=result):
+                self.assertEqual(self.collect(self.green(), result=result), 75)
+                self.assertFalse((self.root / "outputs").exists())
+                # A phase that really failed is still named beside that result.
+                self.assertEqual(self.collect(self.green(lint=full_receipt("lint", code=1)), result=result), 0)
+                self.assertNotEqual(self.phase_result(hosted.PARTS["lint"][-1]).returncode, 0)
+                self.assertEqual(self.phase_result("Check formatting").returncode, 0)
                 self.assertNotEqual(self.phase_result("--overall").returncode, 0)
 
     def test_a_lost_part_is_never_green(self):
