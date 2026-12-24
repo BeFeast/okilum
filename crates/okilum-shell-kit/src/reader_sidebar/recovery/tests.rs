@@ -81,12 +81,14 @@ fn an_untouched_session_gets_the_saved_state_back_whole() {
     state.baseline_taken = true;
     state.first_seen.insert("b.md".into(), 0);
     assert!(state.save(&outage.path).is_err());
-    assert!(state.clone().save_unread(&outage.path).is_err());
-    assert!(read_again(&outage.path).is_none());
+    let snapshot = state.clone();
+    assert!(snapshot.try_commit(&outage.path).is_none());
+    assert!(state.is_unread(), "until it is committed");
     outage.end();
-    assert!(state.recover(read_again(&outage.path).unwrap()));
+    let committed = snapshot.try_commit(&outage.path).unwrap();
+    assert_eq!(state.settle(&snapshot, committed), Some(false));
     assert_eq!(state, saved);
-    assert!(!state.recover(State::default()), "decided once");
+    assert_eq!(state.settle(&snapshot, State::default()), None, "once");
     assert_eq!(state, saved);
 }
 
@@ -108,7 +110,7 @@ fn choices_of_the_session_win_and_lists_are_joined() {
     state.recent_t3_projects = strings(&["t2"]);
     state.nav_all_vault.insert("P3".into());
     outage.end();
-    state.save_unread(&outage.path).unwrap();
+    state.close(outage.path.clone()).unwrap().commit().unwrap();
 
     let after = State::load(&outage.path);
     assert_eq!(after.pinned, ["Work", "b.md", "new.md"]);
@@ -148,8 +150,9 @@ fn renames_and_cleared_recents_reach_the_saved_entries() {
     let mut undone = state.clone();
     undone.restore_recent(vec![("early.md".into(), 5)]);
     outage.end();
-    let saved = read_again(&outage.path).unwrap();
-    assert!(state.recover(saved.clone()) && undone.recover(saved));
+    let saved = State::load(&outage.path);
+    state.merge(saved.clone());
+    undone.merge(saved);
     assert_eq!(state.pinned, ["Home/a.md", "Home", "keep.md"]);
     assert_eq!(state.recent, [("later.md".into(), 6)]);
     assert!(state.archive_shortcuts.unwrap().recent.is_empty());
@@ -161,7 +164,7 @@ fn renames_and_cleared_recents_reach_the_saved_entries() {
 fn a_restored_layout_keeps_its_sections() {
     let mut state = State::unread();
     state.restore_layout(&Default::default());
-    assert!(state.recover(saved_state()));
+    state.merge(saved_state());
     assert!(!state.show_hidden && !state.properties_collapsed);
     assert!(!state.is_collapsed(Section::Folders));
 }
@@ -204,4 +207,147 @@ fn invalid_contents_are_set_aside_before_the_first_save() {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(std::fs::read(&kept[0]).unwrap(), contents);
     }
+}
+
+/// Runs `meanwhile` after a recovery has read the file, before it writes.
+fn recover_around(state: &State, path: &Path, meanwhile: impl FnOnce()) -> Result<()> {
+    let mut meanwhile = Some(meanwhile);
+    let commit = state.commit(path, || {
+        if let Some(meanwhile) = meanwhile.take() {
+            meanwhile()
+        }
+    });
+    commit.map(drop)
+}
+
+fn pins(pins: &[&str]) -> State {
+    State {
+        pinned: strings(pins),
+        ..State::default()
+    }
+}
+
+#[test]
+fn a_save_during_the_recovery_is_kept() {
+    let outage = Outage::of(&pins(&["a.md", "b.md"]));
+    let mut state = State::load(&outage.path);
+    state.toggle_pin("new.md");
+    outage.end();
+    recover_around(&state, &outage.path, || {
+        pins(&["b.md", "c.md"]).save(&outage.path).unwrap();
+    })
+    .unwrap();
+    let after = State::load(&outage.path);
+    assert_eq!(after.pinned, ["b.md", "c.md", "new.md"]);
+}
+
+#[test]
+fn a_file_that_never_rests_is_kept() {
+    let outage = Outage::of(&pins(&["a.md"]));
+    let state = State::load(&outage.path);
+    outage.end();
+    let mut saves = 0;
+    let commit = state.commit(&outage.path, || {
+        saves += 1;
+        pins(&[&format!("{saves}.md")]).save(&outage.path).unwrap();
+    });
+    assert!(commit.is_err());
+    assert_eq!(saves, COMMIT_ATTEMPTS);
+    assert_eq!(State::load(&outage.path).pinned, [format!("{saves}.md")]);
+}
+
+/// Invalid contents were read, and then the file fails while a rename over it
+/// would still succeed.
+#[cfg(unix)]
+#[test]
+fn invalid_contents_that_fail_to_reread_are_not_replaced() {
+    let outage = Outage::of(&State::default());
+    let unread = State::load(&outage.path);
+    outage.end();
+    std::fs::write(&outage.path, "{ newer").unwrap();
+    let read = State::load(&outage.path);
+    let fail = || {
+        std::fs::remove_file(&outage.path).unwrap();
+        std::os::unix::fs::symlink(&outage.path, &outage.path).unwrap();
+    };
+    let kept = || {
+        std::fs::symlink_metadata(&outage.path)
+            .unwrap()
+            .is_symlink()
+    };
+    let recovered = recover_around(&unread, &outage.path, fail);
+    assert!(recovered.is_err() && kept(), "during a recovery");
+    assert!(read.save(&outage.path).is_err() && kept(), "a usual save");
+}
+
+#[test]
+fn a_file_that_cannot_be_set_aside_is_not_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(set_aside(&directory.path().join("missing.json")).is_err());
+}
+
+#[test]
+fn another_load_does_not_take_over_a_result() {
+    let first = State::unread();
+    let mut second = State::unread();
+    assert_eq!(second.settle(&first, pins(&["a.md"])), None);
+    assert!(second.is_unread() && second.pinned.is_empty());
+}
+
+#[test]
+fn a_final_save_comes_before_older_snapshots_and_the_next_session() {
+    let outage = Outage::of(&pins(&["a.md"]));
+    let mut state = State::load(&outage.path);
+    state.toggle_pin("dropped.md");
+    let older = state.clone();
+    state.toggle_pin("dropped.md");
+    state.toggle_pin("b.md");
+    outage.end();
+    let last = state.close(outage.path.clone()).unwrap();
+    let mut next = State::open(&outage.path);
+    assert!(next.is_unread(), "the final save is still to come");
+    next.toggle_pin("c.md");
+    assert!(next.try_commit(&outage.path).is_none());
+    last.commit().unwrap();
+    assert!(older.try_commit(&outage.path).is_none());
+    let committed = next.try_commit(&outage.path).unwrap();
+    assert_eq!(committed.pinned, ["a.md", "b.md", "c.md"]);
+    assert!(!State::open(&outage.path).is_unread());
+}
+
+/// Changes made while the commit ran, and a rename that must not run twice.
+#[test]
+fn later_changes_join_the_committed_state() {
+    let outage = Outage::of(&pins(&["a.md", "c.md"]));
+    let mut state = State::load(&outage.path);
+    state.follow_move("a.md", "b.md");
+    state.follow_move("c.md", "a.md");
+    state.toggle_pin("d.md");
+    outage.end();
+    let snapshot = state.clone();
+    let committed = snapshot.try_commit(&outage.path).unwrap();
+    assert_eq!(committed.pinned, ["b.md", "a.md", "d.md"]);
+    state.toggle_pin("d.md");
+    state.toggle_pin("e.md");
+    // A quit right here still has all of it.
+    state.close(outage.path.clone()).unwrap().commit().unwrap();
+    assert_eq!(State::load(&outage.path).pinned, ["b.md", "a.md", "e.md"]);
+    assert_eq!(state.settle(&snapshot, committed), Some(true));
+    assert_eq!(state.pinned, ["b.md", "a.md", "e.md"]);
+}
+
+#[test]
+fn a_choice_that_was_taken_back_wins_over_the_saved_one() {
+    let mut state = State::unread();
+    for _ in 0..2 {
+        state.toggle_section(Section::Folders);
+        state.toggle_section(Section::Properties);
+    }
+    state.chose(Choice::NowCollapsed, "pins");
+    state.chose(Choice::Drafts, "");
+    state.merge(saved_state());
+    assert!(!state.is_collapsed(Section::Folders) && !state.properties_collapsed);
+    assert!(state.now_collapsed.is_empty() && !state.open_drafts_collapsed);
+    assert!(state.show_hidden && state.stignore_declined, "not touched");
+    assert_eq!(state.now_expanded, set(&["hidden"]));
 }

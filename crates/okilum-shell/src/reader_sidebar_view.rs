@@ -333,34 +333,42 @@ impl Reader {
             .detach();
     }
 
-    /// Nothing is saved over a state that was not read (#4245): read it again,
-    /// put this session's changes into it, and save that. A newer save takes
-    /// the remaining attempts over.
+    /// Nothing is saved over a state that was not read (#4245): commit this
+    /// session's changes to the latest one, then go on with the result. A
+    /// newer save takes the remaining attempts over.
     fn recover_sidebar(
         path: PathBuf,
         sequence: u64,
         latest: Arc<std::sync::atomic::AtomicU64>,
         cx: &mut Context<Self>,
     ) {
-        use reader_sidebar::recovery;
         cx.spawn(async move |this, cx| {
-            for pause in recovery::ATTEMPTS {
+            for pause in reader_sidebar::recovery::ATTEMPTS {
                 if !pause.is_zero() {
                     cx.background_executor().timer(pause).await;
                 }
                 if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
                     return;
                 }
-                let file = path.clone();
-                let read = cx
+                let Ok(Some(snapshot)) = this.read_with(cx, |this, _| {
+                    let current = this.sidebar_path.as_ref() == Some(&path);
+                    current.then(|| this.sidebar.clone())
+                }) else {
+                    return;
+                };
+                let (state, file) = (snapshot.clone(), path.clone());
+                let commit = cx
                     .background_executor()
-                    .spawn(async move { recovery::read_again(&file) });
-                let Some(saved) = read.await else {
+                    .spawn(async move { state.try_commit(&file) });
+                let Some(saved) = commit.await else {
                     continue;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    if this.sidebar_path.as_ref() == Some(&path) && this.sidebar.recover(saved) {
-                        this.save_sidebar(cx);
+                    // `None`: the vault was left, even if it is open again.
+                    if let Some(changed) = this.sidebar.settle(&snapshot, saved) {
+                        if changed {
+                            this.save_sidebar(cx);
+                        }
                         // First sightings and removals come from the file.
                         this.inbox_source = None;
                         this.sync_sidebar(cx);
@@ -380,12 +388,12 @@ impl Reader {
         if !self.sidebar.is_unread() {
             return Task::ready(());
         }
-        let Some(path) = self.sidebar_path.take() else {
+        let path = self.sidebar_path.take();
+        let Some(last) = path.and_then(|path| self.sidebar.close(path)) else {
             return Task::ready(());
         };
-        let state = self.sidebar.clone();
         cx.background_executor().spawn(async move {
-            if let Err(error) = state.save_unread(&path) {
+            if let Err(error) = last.commit() {
                 diagnostic_error!("Could not save sidebar state: {error:#}");
             }
         })
@@ -429,7 +437,7 @@ impl Reader {
         self.finish_unread_sidebar(cx).detach();
         let mut state = path
             .as_deref()
-            .map(reader_sidebar::State::load)
+            .map(reader_sidebar::State::open)
             .unwrap_or_default();
         if first {
             for (rel, at) in self.sidebar.recent.iter().rev() {

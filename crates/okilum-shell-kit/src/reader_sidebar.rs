@@ -31,10 +31,11 @@ fn newest_all_files_at() -> MutexGuard<'static, u64> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Saves of this process run one at a time.
-fn saving() -> MutexGuard<'static, ()> {
-    static SAVING: Mutex<()> = Mutex::new(());
-    SAVING.lock().unwrap_or_else(|error| error.into_inner())
+/// Saves of one file run one at a time in this process.
+fn saving(path: &Path) -> Arc<Mutex<()>> {
+    static FILES: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut files = FILES.lock().unwrap_or_else(|error| error.into_inner());
+    files.entry(path.to_owned()).or_default().clone()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -255,11 +256,10 @@ impl State {
     /// A missing file is an empty state; `None` is one with contents this
     /// build cannot use.
     fn read(path: &Path) -> std::io::Result<Option<Self>> {
-        match std::fs::read(path) {
-            Ok(bytes) => Ok(Self::parse(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(Self::default())),
-            Err(error) => Err(error),
-        }
+        Ok(match recovery::contents(path)? {
+            Some(bytes) => Self::parse(&bytes),
+            None => Some(Self::default()),
+        })
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
@@ -358,7 +358,8 @@ impl State {
         sequence: u64,
         latest: &std::sync::atomic::AtomicU64,
     ) -> Result<()> {
-        let _guard = saving();
+        let file = saving(path);
+        let _guard = file.lock().unwrap_or_else(|error| error.into_inner());
         if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
             return Ok(());
         }
@@ -370,19 +371,15 @@ impl State {
             !self.is_unread(),
             "The saved sidebar state has not been read yet and is kept"
         );
-        let parent = path.parent().context("sidebar state has no directory")?;
-        std::fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".sidebar-{}.json", uuid::Uuid::new_v4()));
         // A stale sidebar snapshot from another window cannot undo an opt-out.
         let mut next = self.clone();
-        let previous = match Self::read(path) {
-            Ok(Some(previous)) => previous,
-            Ok(None) => {
+        // Contents that cannot be read may be ones this build must set aside.
+        let previous = match Self::read(path).context("The saved sidebar state is kept")? {
+            Some(previous) => previous,
+            None => {
                 recovery::set_aside(path)?;
                 Self::default()
             }
-            // This session has read the state, so it is saved as a whole.
-            Err(_) => Self::default(),
         };
         next.agents_offer_answered |= previous.agents_offer_answered;
         next.logs_offer_answered |= previous.logs_offer_answered;
@@ -391,7 +388,14 @@ impl State {
             next.all_files = previous.all_files;
             next.all_files_at = previous.all_files_at;
         }
-        let bytes = serde_json::to_vec(&next)?;
+        next.replace(path)
+    }
+
+    fn replace(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().context("sidebar state has no directory")?;
+        std::fs::create_dir_all(parent)?;
+        let temporary = parent.join(format!(".sidebar-{}.json", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec(self)?;
         crate::storage_failure::replace_file("sidebar", &temporary, path, &bytes)?;
         Ok(())
     }
@@ -428,6 +432,7 @@ impl State {
     }
 
     pub fn toggle_section(&mut self, section: Section) {
+        self.chose(recovery::Choice::Section, section.label());
         if section == Section::Properties {
             self.properties_collapsed = !self.properties_collapsed;
             return;

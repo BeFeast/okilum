@@ -1180,3 +1180,60 @@ fn issue4245_readable_and_missing_states_are_saved_as_before(cx: &mut TestAppCon
     visual.run_until_parked();
     assert_eq!(saved.pins(), ["d.md"]);
 }
+
+/// Whatever step the recovery has reached when the app quits, the pin of this
+/// session is saved.
+#[gpui::test]
+fn issue4245_a_quit_at_any_step_of_the_recovery_keeps_the_pins(cx: &mut TestAppContext) {
+    for steps in 0..12 {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        saved.fail();
+        let (reader, visual) = saved.open(&mut cx);
+        saved.return_access();
+        reader.toggle_pin(visual, "c.md");
+        for _ in 0..steps {
+            visual.executor().tick();
+        }
+        visual.quit();
+        assert_eq!(saved.pins(), ["a.md", "b.md", "c.md"], "{steps} steps");
+    }
+}
+
+/// The vault is left and opened again during another outage, with a recovery
+/// of the first visit at any step. Its result is not the second visit's.
+#[cfg(unix)]
+#[gpui::test]
+fn issue4245_a_late_recovery_is_not_taken_by_the_next_visit(cx: &mut TestAppContext) {
+    for steps in 0..12 {
+        let mut cx = cx.new_app();
+        let saved = SavedPins::new();
+        let other = saved.fixture.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        saved.fail();
+        let (reader, visual) = saved.open(&mut cx);
+        saved.return_access();
+        reader.toggle_pin(visual, "c.md");
+        for _ in 0..steps {
+            visual.executor().tick();
+        }
+        // Unreadable again, although a rename would replace it.
+        std::fs::remove_file(&saved.file).unwrap();
+        std::os::unix::fs::symlink(&saved.file, &saved.file).unwrap();
+        reader.switch_sidebar(visual, &other);
+        reader.switch_sidebar(visual, &saved.vault);
+        visual.run_until_parked();
+        // Newer pins, saved elsewhere, are there when access returns.
+        let mut newer = reader_sidebar::State::default();
+        newer.toggle_pin("b.md");
+        newer.toggle_pin("d.md");
+        newer.save(&saved.kept()).unwrap();
+        std::fs::remove_file(&saved.file).unwrap();
+        std::fs::rename(saved.kept(), &saved.file).unwrap();
+        reader.toggle_pin(visual, "note.md");
+        for _ in 0..3 {
+            pass(visual, 10);
+        }
+        assert_eq!(saved.pins(), ["b.md", "d.md", "note.md"], "{steps} steps");
+    }
+}

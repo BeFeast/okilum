@@ -155,6 +155,8 @@ impl Reader {
     fn undo_decline_stignore(&mut self, cx: &mut Context<Self>) {
         self.load_sidebar_state(cx);
         self.sidebar.stignore_declined = false;
+        self.sidebar
+            .chose(reader_sidebar::recovery::Choice::Stignore, "");
         self.save_sidebar(cx);
         cx.notify();
     }

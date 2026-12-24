@@ -252,7 +252,7 @@ pub fn save_sidebar(
     if latest.load(std::sync::atomic::Ordering::SeqCst) != sequence {
         return Ok(());
     }
-    let previous = State::load(path).path_identities;
+    let previous = State::read(path)?.unwrap_or_default().path_identities;
     let native = native_ids(root);
     state.path_identities = state
         .recent
