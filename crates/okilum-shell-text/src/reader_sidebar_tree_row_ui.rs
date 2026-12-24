@@ -310,6 +310,9 @@ pub fn render_sidebar_tree_row(
                 })
                 .group(group.clone())
                 .pl(px(4. + row.depth as f32 * 14.))
+                // The tree's scrollbar overlays the row's right edge and takes
+                // every press on its track: keep the pin clear of it (#4170).
+                .pr(gpui_base::Scrollbar::width())
                 .when(directory, |d| {
                     let path = if let Some(name) = vault_name {
                         format!("Separate vault “{name}”\n{}", row.path)
