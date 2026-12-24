@@ -8,8 +8,8 @@ use gpui_component::{
     h_flex, v_flex, Sizable,
 };
 use okilum_core::agent_edit_queue::{
-    self, apply_mock_batch, load_mock_response, locate_quote_range, mock_response_path,
-    DocumentQueue, QueueAddError,
+    self, apply_mock_batch, load_mock_response, locate_quote_range, locate_read_selection,
+    mock_response_path, DocumentQueue, QueueAddError, NO_SELECTION, UNPLACED_SELECTION,
 };
 use okilum_core::agent_write::AgentWriteStore;
 
@@ -88,33 +88,43 @@ impl Reader {
     fn queue_source(&self, cx: &App) -> String {
         match self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
             Some(editing) => editing.input().read(cx).value().to_string(),
-            None => self.pane.note_source.to_string(),
+            None => self.read_source().to_owned(),
         }
     }
 
-    fn selection_for_queue(&self, cx: &App) -> Option<(std::ops::Range<usize>, String)> {
+    /// The note as saved; Read mode renders a rewritten copy without properties.
+    fn read_source(&self) -> &str {
+        let pane = &self.pane;
+        pane.note_canonical_source
+            .as_deref()
+            .unwrap_or(&pane.note_source)
+    }
+
+    fn selection_for_queue(
+        &self,
+        cx: &App,
+    ) -> Result<(std::ops::Range<usize>, String), &'static str> {
         if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
             let input = editing.input().read(cx);
             let selected = input.selected_text().to_string();
             if selected.is_empty() {
-                return None;
+                return Err(NO_SELECTION);
             }
             let range = input.selected_range();
-            return Some((range, selected));
+            return Ok((range, selected));
         }
         if self.pane.editing.is_some() {
-            return None;
+            return Err(NO_SELECTION);
         }
         let content = self.pane.content.read(cx);
         let selected = content.selected_text_as(SelectionFormat::Source);
         if selected.is_empty() {
-            return None;
+            return Err(NO_SELECTION);
         }
-        let source = &self.pane.note_source;
-        if source.is_empty() {
-            return None;
-        }
-        locate_quote_range(source, &selected).map(|range| (range, selected))
+        let (shown, range) = (&self.pane.note_source, content.selected_source_range());
+        locate_read_selection(shown, self.read_source(), range, &selected)
+            .map(|range| (range, selected))
+            .ok_or(UNPLACED_SELECTION)
     }
 
     fn verify_demo_queue_next(&self) -> Option<(std::ops::Range<usize>, String, String)> {
@@ -160,12 +170,11 @@ impl Reader {
             return;
         }
         let (path, source) = (self.selected_file().to_owned(), self.queue_source(cx));
-        let Some(pending) = self
-            .selection_for_queue(cx)
-            .and_then(|(range, quote)| DocumentQueue::pending(&path, &source, range, quote).ok())
-        else {
-            reader_toast::transient("Select text to queue an agent edit", window, cx);
-            return;
+        let pending = match self.selection_for_queue(cx).and_then(|(range, quote)| {
+            DocumentQueue::pending(&path, &source, range, quote).map_err(|_| NO_SELECTION)
+        }) {
+            Ok(pending) => pending,
+            Err(reason) => return reader_toast::transient(reason, window, cx),
         };
         if self.agent_queue_prompt.input.is_none() {
             let input = cx.new(|cx| {
