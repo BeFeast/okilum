@@ -126,7 +126,7 @@ class MacOnlyTests(unittest.TestCase):
     def test_input_routes_before_legacy_dispatch_and_rejects_ambiguous_modes(self):
         text = (Path(__file__).resolve().parents[2] / '.forgejo/workflows/releases.yml').read_text()
         self.assertIn('MAC_ONLY: ${{ inputs.mac_only }}', text)
-        script = '\n'.join(line[10:] for line in text.split('        run: |\n', 1)[1].split('      - name:', 1)[0].splitlines())
+        script = '\n'.join(line[10:] for line in text.split('- name: Publish selected release', 1)[1].split('        run: |\n', 1)[1].split('      - name:', 1)[0].splitlines())
         with tempfile.TemporaryDirectory() as directory:
             stub = Path(directory) / 'python'
             stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n'); stub.chmod(0o755)
