@@ -200,3 +200,19 @@ pool_phase() { printf '%s\\t%s\\n' "$1" "$(tr '\\n' ' ' <<<"${*:2}")"; }
         tests, bins = names("--group", "tests"), names("--group", "bins")
         self.assertTrue(tests and bins)
         self.assertCountEqual(tests + bins, names())
+
+
+class ReclaimHostedDisk(unittest.TestCase):
+    def test_deletes_only_below_the_required_free_space(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, body in (("df", 'printf "Avail\\n%s\\n" "$FREE_KB"'), ("sudo", 'echo "$@" >> "$CALLS"')):
+                (root / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / name).chmod(0o755)
+            for free, calls in ((20, 0), (14, 0), (13, 1)):
+                log = root / f"calls-{free}"
+                env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", CALLS=str(log),
+                           FREE_KB=str(free * 1024 * 1024))
+                subprocess.run(["bash", str(HERE / "reclaim-hosted-disk.sh"), "14"], env=env, check=True,
+                               capture_output=True, timeout=10)
+                self.assertEqual(len(log.read_text().splitlines()) if log.exists() else 0, calls, free)

@@ -226,9 +226,12 @@ jobs:
       matrix:
         include:
           - part: checks
+            free_gb: 6
             packages: ffmpeg libheif-examples libheif-plugin-libde265 gnupg gpgv squashfs-tools
           - part: lint
+            free_gb: 14
           - part: release
+            free_gb: 14
     outputs:
       checks: ${{ steps.pool.outputs.checks }}
       lint: ${{ steps.pool.outputs.lint }}
@@ -247,7 +250,7 @@ jobs:
           printf 'source=%s\nhost=%s\n' "$OKILUM_SOURCE_COMMIT" "$(hostname)"
           printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Reclaim unused hosted SDKs for Rust artifacts
-        run: sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+        run: bash scripts/ci/reclaim-hosted-disk.sh ${{ matrix.free_gb }}
       - name: Install system libraries
         timeout-minutes: 10
         run: |
