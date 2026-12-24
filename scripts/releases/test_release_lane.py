@@ -22,6 +22,12 @@ MORNING = [
 ]
 
 
+def record(number, workflow, status, inputs):
+    return {'index_in_repo': number, 'workflow_id': workflow, 'status': status,
+            'trigger_event': 'workflow_dispatch', 'html_url': f'https://example.invalid/{number}',
+            'event_payload': json.dumps({'inputs': inputs})}
+
+
 class Api:
     def __init__(self, *snapshots, short=False):
         self.snapshots, self.short, self.reads = list(snapshots), short, 0
@@ -31,10 +37,7 @@ class Api:
         # Four workflows are read per check; then the next snapshot applies.
         runs = self.snapshots[min(self.reads // 4, len(self.snapshots) - 1)]
         self.reads += 1
-        found = [{'index_in_repo': number, 'status': status, 'created': '2026-12-24T08:00:00Z',
-                  'html_url': f'https://example.invalid/{number}',
-                  'event_payload': json.dumps({'inputs': inputs})}
-                 for number, workflow, status, inputs in runs if f'workflow_id={workflow}&' in path]
+        found = [record(*run) for run in runs if f'workflow_id={run[1]}&' in path]
         return {'total_count': len(found) + self.short, 'workflow_runs': found}
 
 
@@ -48,6 +51,8 @@ class ReleaseLane(unittest.TestCase):
         self.assertEqual(lane.blockers(Api([
             (1, 'release-publish.yml', 'running', {'platform': 'appimage', 'run_id': '1'}),
             (2, 'releases.yml', 'waiting', {}),
+            # As Forgejo records the automatic refresh: declared booleans, no build.
+            (4, 'releases.yml', 'waiting', {'linux_only': 'false', 'sync_stable': 'false'}),
             (3, 'releases.yml', 'waiting', {'source': 'a' * 40})])), [])
 
     def test_a_windows_build_would_stop_the_signing_command(self):
@@ -57,9 +62,50 @@ class ReleaseLane(unittest.TestCase):
     def test_membership_follows_the_workflows(self):
         stable = yaml.safe_load((ROOT / '.forgejo/workflows/releases.yml').read_text())['concurrency']['group']
         self.assertTrue(stable.startswith("${{ (inputs.build != '' || inputs.sync_stable) && 'okilum-macos-release' ||"))
-        for inputs, expected in (({'build': '1'}, True), ({'sync_stable': 'true'}, True),
-                                 ({'sync_stable': 'false'}, False), ({'build': ''}, False)):
-            self.assertEqual(lane.holds_lock('releases.yml', inputs), expected, inputs)
+        for inputs, expected in (({'build': '1'}, 'publication lock'), ({'sync_stable': 'true'}, 'publication lock'),
+                                 ({'sync_stable': 'false'}, None), ({'build': ''}, None), ({}, None)):
+            self.assertEqual(lane.reason('releases.yml', record(1, 'releases.yml', 'running', inputs)),
+                             expected, inputs)
+
+    def test_only_an_explicit_empty_mapping_is_a_mirror(self):
+        mirror = record(1, 'releases.yml', 'running', {})
+        self.assertIsNone(lane.reason('releases.yml', mirror))
+        absent = {k: v for k, v in mirror.items() if k != 'event_payload'}
+        for broken in (absent, *({**mirror, 'event_payload': payload} for payload in (
+                None, '', 'null', '{}', '{', '[]', '{"inputs": null}', '{"inputs": []}'))):
+            with self.subTest(payload=broken.get('event_payload', 'absent')):
+                self.assertEqual(lane.reason('releases.yml', broken), lane.UNKNOWN)
+                # The whole command reports it as busy, never free.
+                status, text, _ = self.run_main(lambda path, broken=broken, **_: (
+                    {'total_count': 1, 'workflow_runs': [broken]} if 'workflow_id=releases.yml&' in path
+                    else {'total_count': 0, 'workflow_runs': []}))
+                self.assertEqual(status, 1)
+                self.assertIn('unknown', text)
+
+    def test_contradictory_records_are_unknown(self):
+        for workflow, change in (
+                ('releases.yml', {'workflow_id': 'release-publish.yml'}), ('releases.yml', {'status': 'success'}),
+                ('releases.yml', {'trigger_event': 'push'}),
+                ('releases.yml', {'event_payload': '{"inputs": {"build": 5}}'}),
+                ('releases.yml', {'event_payload': '{"inputs": {"sync_stable": "perhaps"}}'}),
+                ('release-publish.yml', {'event_payload': '{"inputs": {}}'}),
+                ('release-publish.yml', {'event_payload': '{"inputs": {"platform": "other"}}'})):
+            with self.subTest(workflow=workflow, change=change):
+                self.assertEqual(lane.reason(workflow, {**record(1, workflow, 'running', {}), **change}), lane.UNKNOWN)
+
+    def test_a_build_that_ends_between_the_reads_is_still_seen(self):
+        # The Mac build ends, having dispatched its publication, right after it is read.
+        reads = []
+
+        def api(path, **_):
+            workflow = path.split('workflow_id=')[1].split('&')[0]
+            reads.append(workflow)
+            runs = []
+            if workflow == 'release-publish.yml' and 'macos-release.yml' in reads:
+                runs = [record(9, workflow, 'waiting', {'platform': 'macos'})]
+            return {'total_count': len(runs), 'workflow_runs': runs}
+        self.assertEqual([item['run'] for item in lane.blockers(api)], [9])
+        self.assertEqual(reads, ['windows-diagnostic.yml', 'macos-release.yml', 'release-publish.yml', 'releases.yml'])
 
     def test_an_incomplete_inventory_is_never_free(self):
         with self.assertRaises(ValueError):

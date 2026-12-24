@@ -10,8 +10,9 @@ the code, and every Mac, Windows and Stable publication takes the
 re-signed build (run 44407) stood 19 minutes in that queue. Run this before
 asking for a code.
 
-Exit status: 0 free, 1 busy. It needs no token, starts nothing and cancels
-nothing. It does not replace okilum-sign-code's own guard.
+Exit status: 0 free, 1 busy; a run whose record is unclear counts as busy. It
+needs no token, starts nothing and cancels nothing. It does not replace
+okilum-sign-code's own guard.
 """
 import argparse
 import json
@@ -26,6 +27,10 @@ POLL_SECONDS = 30
 STABLE, PUBLISH = 'releases.yml', 'release-publish.yml'
 SIGNING = hourly_beta.WORKFLOWS['windows']
 MAC = hourly_beta.WORKFLOWS['macos']
+# Producers before what they dispatch: a build that ends between two reads has
+# already dispatched its publication, and a publication its promotion.
+WORKFLOWS = (SIGNING, MAC, PUBLISH, STABLE)
+UNKNOWN = 'unknown record, treated as busy'
 
 
 def active(api, workflow):
@@ -36,24 +41,52 @@ def active(api, workflow):
     return data['workflow_runs']
 
 
-def holds_lock(workflow, inputs):
-    """Whether a run belongs to the lock Stable promotion uses (releases.yml, release-publish.yml)."""
-    if workflow == STABLE:
-        return bool(inputs.get('build')) or str(inputs.get('sync_stable', '')).lower() == 'true'
-    return publication.publication_group(inputs['platform']) == publication.SHARED_PUBLICATION_GROUP
+def dispatch_inputs(run):
+    """The run's explicit inputs mapping, or None when the record does not show one."""
+    payload = run.get('event_payload')
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    inputs = payload.get('inputs') if isinstance(payload, dict) else None
+    return inputs if isinstance(inputs, dict) and run.get('trigger_event') == 'workflow_dispatch' else None
+
+
+def reason(workflow, run):
+    """Why an active run is in the way; None only when its record proves that it is not."""
+    if run.get('workflow_id') != workflow or run.get('status') not in ACTIVE:
+        return UNKNOWN
+    if workflow == SIGNING:
+        return 'stops okilum-sign-code'
+    if workflow == MAC:
+        return 'will publish under the lock'
+    inputs = dispatch_inputs(run)
+    if inputs is None:
+        return UNKNOWN
+    if workflow == PUBLISH:
+        platform = inputs.get('platform')
+        if platform not in publication.PUBLISH_PLATFORMS:
+            return UNKNOWN
+        shared = publication.publication_group(platform) == publication.SHARED_PUBLICATION_GROUP
+    else:
+        # releases.yml: a rolling Beta mirror has an inputs mapping without a build.
+        build, sync = inputs.get('build', ''), inputs.get('sync_stable', 'false')
+        if not isinstance(build, str) or sync not in ('true', 'false'):
+            return UNKNOWN
+        shared = build != '' or sync == 'true'
+    return 'publication lock' if shared else None
 
 
 def blockers(api):
     """Active runs that a signed build would meet, oldest first."""
     found = []
-    for workflow in (SIGNING, STABLE, PUBLISH, MAC):
+    for workflow in WORKFLOWS:
         for run in active(api, workflow):
-            if workflow in (STABLE, PUBLISH) and not holds_lock(workflow, publication.preview_inputs(run) or {}):
-                continue
-            reason = ('stops okilum-sign-code' if workflow == SIGNING
-                      else 'will publish under the lock' if workflow == MAC else 'publication lock')
-            found.append({'run': run['index_in_repo'], 'workflow': workflow, 'status': run['status'],
-                          'created': run['created'], 'reason': reason, 'url': run['html_url']})
+            why = reason(workflow, run)
+            if why:
+                found.append({'run': run.get('index_in_repo', 0), 'workflow': workflow,
+                              'status': run.get('status'), 'reason': why, 'url': run.get('html_url')})
     return sorted(found, key=lambda item: item['run'])
 
 
