@@ -20,8 +20,14 @@ Before Stable promotion, require a successful `fast / shell-full` on the exact
 source being promoted, including its `(workflow_dispatch)` certification status.
 Never substitute a newer main result or a PR result for that source. If absent,
 dispatch `fast.yml` on main with `certification_source` set to the candidate SHA
-and wait for that source's full-suite result. Certification is on demand only:
-nothing certifies main automatically any more, and Beta never reads it.
+and wait for that source's full-suite result. Beta never reads it.
+
+`stable-night-certification.yml` makes that dispatch at night for the published
+betas newer than Stable that have no result yet, one per distinct source, and
+steps back to the next older beta when the newest is red. A beta published after
+it still needs its own certification, or Stable takes the certified one.
+`python3 scripts/releases/stable_candidates.py` (read-only, no token) lists each
+platform's betas with their results and marks the candidate.
 
 Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
 GitHub mirror with `source` set to the candidate SHA, collect the
