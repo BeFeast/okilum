@@ -199,6 +199,18 @@ impl ReaderView<'_> {
         self.reader.live_preview_editing_input()
     }
 
+    pub fn editing_live_host(
+        &self,
+    ) -> Entity<okilum_shell_editor::live_preview_host::LivePreviewHost> {
+        self.reader
+            .pane
+            .editing
+            .as_ref()
+            .expect("editing")
+            .live_host
+            .clone()
+    }
+
     pub fn editing_store_dirty(&self) -> bool {
         self.reader.live_preview_editing_store_dirty()
     }
@@ -432,6 +444,12 @@ impl ReaderView<'_> {
 impl ReaderMut<'_, '_> {
     pub fn cx(&mut self) -> &mut App {
         self.cx
+    }
+
+    /// Opens or closes the Notes side panel beside the note.
+    pub fn set_notes_panel(&mut self, open: bool) {
+        self.reader.panels.notes = open;
+        self.cx.notify();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

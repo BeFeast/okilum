@@ -35,12 +35,16 @@ use gpui_base::text::editor_host::{
     collect_leaf_geometry, BlockNode, Caret, CaretAffinity, FlowPosition, InlineNode, LeafGeometry,
     Paragraph, RenderContext, TextMark,
 };
+use okilum_core::open_diagnostics::{phase, Phase};
 use ropey::Rope;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+
+mod rows;
+use rows::{DisplayLines, Flow, LeafMap, RowEnv, RowHeights};
 
 type Geometries = Rc<RefCell<HashMap<u64, LeafGeometry>>>;
 /// Window bounds of every rendered block in the last prepaint, with the
@@ -80,11 +84,6 @@ struct LeafRangePaint {
 struct ProjectedLeaf {
     key: u64,
     block: BlockNode,
-    /// `map.len() == leaf_text_len + 1`: source byte for each leaf byte offset.
-    map: Vec<usize>,
-    /// The same with concealed source on the right: a glyph that follows
-    /// hidden markup maps to its own source byte, not to the markup (#4007).
-    place: Vec<usize>,
     markers: Vec<(Range<usize>, Hsla)>,
     scale: f32,
     hang_bytes: usize,
@@ -134,14 +133,8 @@ const QUOTE_BAR_WIDTH: Pixels = px(2.);
 /// Key bit of a line's hanging prefix leaf; the text leaf keeps the line key.
 const PREFIX_LEAF: u64 = 1 << 62;
 
-enum DisplayItem {
-    Leaf(Box<ProjectedLeaf>),
-    RenderedBlock {
-        key: u64,
-        source: Range<usize>,
-        element: AnyElement,
-    },
-}
+/// Window bounds of the text rows the last prepaint did not build, by line.
+type SkippedRows = Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>;
 
 /// Host editor for Live Preview over `gpui_base::text::editor_host`.
 pub struct LivePreviewHost {
@@ -173,9 +166,10 @@ pub struct LivePreviewHost {
     block_geometry: BlockGeometries,
     typewriter: Rc<RefCell<Typewriter>>,
     task_hitboxes: TaskHitboxes,
-    leaf_maps: Vec<(u64, Vec<usize>)>,
-    /// Right-biased leaf maps, by leaf key, for placing a source byte.
-    leaf_places: Vec<(u64, Vec<usize>)>,
+    /// The source bytes of every leaf, in document order.
+    leaf_maps: Vec<LeafMap>,
+    row_heights: Rc<RefCell<RowHeights>>,
+    skipped_rows: SkippedRows,
     /// Held projection state across a pointer down → drag → up gesture (#3939).
     pointer_hold: Option<ActiveSource>,
     dragging: bool,
@@ -236,7 +230,8 @@ impl LivePreviewHost {
             typewriter: Rc::default(),
             task_hitboxes: TaskHitboxes::default(),
             leaf_maps: Vec::new(),
-            leaf_places: Vec::new(),
+            row_heights: Rc::default(),
+            skipped_rows: Rc::default(),
             pointer_hold: None,
             dragging: false,
             caret_affinity: CaretAffinity::Downstream,
@@ -317,7 +312,7 @@ impl LivePreviewHost {
             .iter()
             .find(|(_, leaf)| leaf.bounds().contains(&at))?;
         let index = leaf.index_for_position(at);
-        let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
+        let map = self.leaf_map(*key)?;
         map.get(index).or_else(|| map.last()).copied()
     }
 
@@ -517,7 +512,7 @@ impl LivePreviewHost {
         }
         let rope = self.input.read(cx).text();
         let row = |(_, key, index): (Pixels, u64, usize)| {
-            let (_, map) = self.leaf_maps.iter().find(|(k, _)| *k == key)?;
+            let map = self.leaf_map(key)?;
             let byte = map.get(index).or_else(|| map.last()).copied()?;
             Some(rope.offset_to_point(byte).row)
         };
@@ -573,7 +568,11 @@ impl LivePreviewHost {
     ) -> Option<Point<Pixels>> {
         if let Some((key, index)) = self.leaf_of(at) {
             let geom = self.geometry.borrow();
-            let leaf = geom.get(&key)?;
+            let Some(leaf) = geom.get(&key) else {
+                // Out of view and not built: its row is as near as needed.
+                let row = *self.skipped_rows.borrow().get(&rows::line_of(key))?;
+                return Some(if end { row.bottom_right() } else { row.origin });
+            };
             let mut origin = leaf.position_for_caret(Caret { index, affinity });
             // Inline code is laid out in its own padded piece, a few pixels
             // below its row: report the row's top, as for the text around
@@ -811,7 +810,7 @@ impl LivePreviewHost {
                 .then_with(|| a.0.cmp(b.0))
         })?;
         let index = leaf.index_for_position(at);
-        let (_, map) = self.leaf_maps.iter().find(|(k, _)| k == key)?;
+        let map = self.leaf_map(*key)?;
         map.get(index)
             .or_else(|| map.last())
             .copied()
@@ -822,20 +821,28 @@ impl LivePreviewHost {
     /// of concealed markup share the position of the glyph after them, so
     /// both ends of a hidden `**` meet at one point (#4007).
     fn leaf_of(&self, source: usize) -> Option<(u64, usize)> {
-        for ((key, map), (_, place)) in self.leaf_maps.iter().zip(&self.leaf_places) {
-            if let (Some(&first), Some(&last)) = (map.first(), map.last()) {
-                // The byte where a hanging prefix ends starts the line's text.
-                let prefix_end = key & PREFIX_LEAF != 0 && source == last;
-                if first <= source && source <= last && !prefix_end {
-                    let pos = place
-                        .iter()
-                        .position(|&s| s >= source)
-                        .unwrap_or(place.len().saturating_sub(1));
-                    return Some((*key, pos));
-                }
+        self.leaf_maps.iter().find_map(|leaf| {
+            let (first, last) = leaf.ends();
+            // The byte where a hanging prefix ends starts the line's text.
+            let prefix_end = leaf.key & PREFIX_LEAF != 0 && source == last;
+            if source < first || last < source || prefix_end {
+                return None;
             }
-        }
-        None
+            let place = leaf.place();
+            let pos = place
+                .iter()
+                .position(|&s| s >= source)
+                .unwrap_or(place.len().saturating_sub(1));
+            Some((leaf.key, pos))
+        })
+    }
+
+    /// The source byte of each byte of leaf `key`.
+    fn leaf_map(&self, key: u64) -> Option<&[usize]> {
+        self.leaf_maps
+            .iter()
+            .find(|leaf| leaf.key == key)
+            .map(LeafMap::map)
     }
 
     fn move_horizontal(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) {
@@ -940,18 +947,19 @@ impl LivePreviewHost {
                     pt.y - lh * 0.5
                 };
                 let index = leaf.index_for_position(point(pt.x, target_y));
-                let (_, map) = self.leaf_maps.iter().find(|(k, _)| *k == key)?;
+                let map = self.leaf_map(key)?;
                 return map.get(index).or_else(|| map.last()).copied();
             }
             // Otherwise step to the adjacent projected leaf so tall headings never skip blank lines.
             // Step between lines by their text leaves, never into a hanging
             // prefix column of the same or the next line.
             let key = key & !PREFIX_LEAF;
-            let lines = self.leaf_maps.iter().filter(|(k, _)| k & PREFIX_LEAF == 0);
-            let pos = lines.clone().position(|(k, _)| *k == key)?;
+            let lines = self.leaf_maps.iter().filter(|l| l.key & PREFIX_LEAF == 0);
+            let pos = lines.clone().position(|leaf| leaf.key == key)?;
             let next_pos = if down { pos + 1 } else { pos.checked_sub(1)? };
-            let (next_key, next_map) = lines.clone().nth(next_pos)?;
-            if let Some(next_leaf) = geom.get(next_key) {
+            let next = lines.clone().nth(next_pos)?;
+            let next_map = next.map();
+            if let Some(next_leaf) = geom.get(&next.key) {
                 let nb = next_leaf.bounds();
                 let target_y = if down {
                     nb.top() + px(2.)
@@ -1139,413 +1147,6 @@ fn display_lines(projection: &dyn SourceProjection) -> Vec<String> {
     lines
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_display_items(
-    source_text: &Rope,
-    projection: Option<&dyn SourceProjection>,
-    block_renderer: Option<&BlockRenderer>,
-    text_width: Pixels,
-    background_color: Hsla,
-    spelling_ranges: &[Range<usize>],
-    window: &mut Window,
-    cx: &mut App,
-) -> Vec<DisplayItem> {
-    if let Some(proj) = projection {
-        let lines = display_lines(proj);
-        let styles = proj.styles();
-        let scales = proj.line_scales();
-        let proj_markers = proj.markers();
-        let blocks: &[ProjectionBlock] = if block_renderer.is_some() {
-            proj.blocks()
-        } else {
-            &[]
-        };
-        let decorations = proj.decorations();
-        // Bold gradient (#3154, #4160): the projection gives eligible bold the
-        // transparent `gradient_run_color`, so the host colours those letters
-        // itself; blended over the canvas they would vanish.
-        let bold_spans: Vec<Range<usize>> = decorations
-            .map(|deco| deco.bold.iter().map(|r| r.start.0..r.end.0).collect())
-            .unwrap_or_default();
-        let bold_gradient = decorations.and_then(|deco| deco.slots.bold);
-        let projected_text;
-        let bold_letters = match proj.display_rope() {
-            Some(rope) => gpui_base::text::LetterGradient::from_rope(rope, &bold_spans),
-            None => {
-                projected_text = if bold_spans.is_empty() {
-                    String::new()
-                } else {
-                    proj.text().to_owned()
-                };
-                gpui_base::text::LetterGradient::new(&projected_text, &bold_spans)
-            }
-        };
-
-        // Pre-map projection markers to projected byte ranges.
-        let mut formatting_marks: Vec<(Range<usize>, Hsla)> = Vec::new();
-        let mut overlay_defs: Vec<(Range<usize>, Range<SourceByte>, MarkerKind)> = Vec::new();
-        for m in proj_markers {
-            let Some(p_start) = proj.to_projected(m.range.start, ConcealBias::Left) else {
-                continue;
-            };
-            let Some(p_end) = proj.to_projected(m.range.end, ConcealBias::Right) else {
-                continue;
-            };
-            if p_start.0 >= p_end.0 {
-                continue;
-            }
-            match &m.kind {
-                MarkerKind::FormattingMark { color } => {
-                    formatting_marks.push((p_start.0..p_end.0, *color));
-                }
-                MarkerKind::Task { .. }
-                | MarkerKind::Quote { .. }
-                | MarkerKind::Bullet { .. }
-                | MarkerKind::Rule => {
-                    if !proj.marker_scope_is_raw(&m.scope) {
-                        overlay_defs.push((p_start.0..p_end.0, m.range.clone(), m.kind.clone()));
-                    }
-                }
-                MarkerKind::CodeBlock => {}
-            }
-        }
-
-        // Pre-map spelling source ranges to projected byte ranges.
-        let mut projected_spelling: Vec<Range<usize>> = Vec::new();
-        for sr in spelling_ranges {
-            if let (Some(ps), Some(pe)) = (
-                proj.to_projected(SourceByte(sr.start), ConcealBias::Left),
-                proj.to_projected(SourceByte(sr.end), ConcealBias::Right),
-            ) {
-                if ps.0 < pe.0 {
-                    projected_spelling.push(ps.0..pe.0);
-                }
-            }
-        }
-
-        // Each line looks only at the ranges that touch it (#3564).
-        let mut next_start = 0usize;
-        let line_starts: Vec<usize> = lines
-            .iter()
-            .map(|line| {
-                let start = next_start;
-                next_start += line.len() + 1;
-                start
-            })
-            .collect();
-        let projected = |ranges: &[Range<ProjectedByte>]| {
-            LineHits::new(&line_starts, ranges.iter().map(|r| r.start.0..r.end.0))
-        };
-        let style_hits = LineHits::new(
-            &line_starts,
-            styles.iter().map(|s| s.range.start.0..s.range.end.0),
-        );
-        let mark_hits = LineHits::new(&line_starts, formatting_marks.iter().map(|m| m.0.clone()));
-        let overlay_hits = LineHits::new(&line_starts, overlay_defs.iter().map(|o| o.0.clone()));
-        let spelling_hits = LineHits::new(&line_starts, projected_spelling.iter().cloned());
-        let decoration_hits = decorations.map(|deco| {
-            (
-                projected(&deco.tags),
-                projected(&deco.links),
-                projected(&deco.checked_tasks),
-            )
-        });
-
-        let mut items = Vec::new();
-        let mut line_start = 0usize;
-        let mut block_idx = 0usize;
-        let mut prev_was_quote = false;
-
-        for (ix, line) in lines.iter().enumerate() {
-            let line = line.as_str();
-            let line_end = line_start + line.len();
-
-            while block_idx < blocks.len() && blocks[block_idx].lines.end <= ix {
-                block_idx += 1;
-            }
-            if let Some(block) = blocks.get(block_idx) {
-                if block.lines.contains(&ix) {
-                    if ix == block.lines.start {
-                        if let Some(renderer) = block_renderer {
-                            let src_start = block.source.start.0.min(source_text.len());
-                            let src_end = block.source.end.0.min(source_text.len());
-                            // Only the block's own bytes are copied out of the Rope.
-                            let block_src = if src_start <= src_end
-                                && source_text.is_char_boundary(src_start)
-                                && source_text.is_char_boundary(src_end)
-                            {
-                                source_text.slice(src_start..src_end).to_string()
-                            } else {
-                                String::new()
-                            };
-                            let element = renderer(block, &block_src, text_width, window, cx);
-                            items.push(DisplayItem::RenderedBlock {
-                                key: block.key,
-                                source: src_start..src_end,
-                                element,
-                            });
-                        }
-                    }
-                    prev_was_quote = false;
-                    line_start = line_end + 1;
-                    continue;
-                }
-            }
-
-            // A line whose wrapped rows hang under its text (a list item, a
-            // quote) lays its prefix out in its own column, so every wrapped
-            // row of the text starts at the same x (#1641, #4007).
-            let full_line = line;
-            let full_start = line_start;
-            let prefix = line_indent(proj.line_indents(), ix);
-            let parts: Vec<(usize, usize)> =
-                if prefix > 0 && prefix < line.len() && line.is_char_boundary(prefix) {
-                    vec![(0, prefix), (prefix, line.len())]
-                } else {
-                    vec![(0, line.len())]
-                };
-            let row_key = ix as u64 + 1;
-            let mut last_part_quote = false;
-            let mut prefix_leaf: Option<Box<ProjectedLeaf>> = None;
-            for (lo, hi) in parts {
-                let line = &full_line[lo..hi];
-                let line_start = full_start + lo;
-                let line_end = line_start + line.len();
-                let key = if hi < full_line.len() {
-                    row_key | PREFIX_LEAF
-                } else {
-                    row_key
-                };
-
-                // A projected byte inside a multi-byte glyph has no source byte: it
-                // takes the source of the byte before it, never its own projected
-                // offset, which would stretch this leaf over unrelated source.
-                let source_map = |bias| {
-                    let mut last = None;
-                    (0..=line.len())
-                        .map(|b| {
-                            let source = proj
-                                .to_source(ProjectedByte(line_start + b), bias)
-                                .map(|s| s.0)
-                                .or(last)
-                                .unwrap_or_else(|| {
-                                    proj.to_source(ProjectedByte(line_start), ConcealBias::Left)
-                                        .map_or(0, |s| s.0)
-                                });
-                            last = Some(source);
-                            source
-                        })
-                        .collect::<Vec<usize>>()
-                };
-                let map = source_map(ConcealBias::Left);
-                let place = source_map(ConcealBias::Right);
-
-                let mut paragraph = Paragraph::default();
-                let mut markers = Vec::new();
-                let mut pos = 0usize;
-                for style in style_hits.on(ix).map(|at| &styles[at]) {
-                    let s_start = style.range.start.0.max(line_start);
-                    let s_end = style.range.end.0.min(line_end);
-                    if s_start >= s_end {
-                        continue;
-                    }
-                    let rel_start = s_start - line_start;
-                    let rel_end = s_end - line_start;
-                    if rel_start > pos {
-                        paragraph.push(InlineNode::new(line[pos..rel_start].to_owned()));
-                    }
-                    if rel_end > rel_start {
-                        let run = line[rel_start..rel_end].to_owned();
-                        let run_len = run.len();
-                        let mut mark = TextMark::default();
-                        if style.bold {
-                            mark = mark.bold();
-                        }
-                        if style.italic {
-                            mark = mark.italic();
-                        }
-                        if style.strikethrough {
-                            mark = mark.strikethrough();
-                        }
-                        if style.font_family.is_some() {
-                            mark = mark.code();
-                        }
-                        match style.color {
-                            Some(color) if color == gpui_base::text::gradient_run_color() => {
-                                push_gradient_letters(
-                                    &mut markers,
-                                    &run,
-                                    rel_start,
-                                    line_start,
-                                    bold_gradient,
-                                    &bold_letters,
-                                    background_color,
-                                );
-                            }
-                            Some(color) => {
-                                markers.push((
-                                    rel_start..rel_end,
-                                    opaque_over(background_color, color),
-                                ));
-                            }
-                            None => {}
-                        }
-                        paragraph.push(InlineNode::new(run).marks(vec![(0..run_len, mark)]));
-                        pos = rel_end;
-                    }
-                }
-                if pos < line.len() {
-                    paragraph.push(InlineNode::new(line[pos..].to_owned()));
-                }
-                if line.is_empty() {
-                    paragraph.push(InlineNode::new(String::new()));
-                }
-
-                // Apply FormattingMark colors after style colors so syntax marks win.
-                for (range, color) in mark_hits.on(ix).map(|at| &formatting_marks[at]) {
-                    if let Some(rel) = clip_to_line(range, line_start, line_end) {
-                        markers.push((rel, opaque_over(background_color, *color)));
-                    }
-                }
-
-                let mut line_overlays = Vec::new();
-                let mut has_quote = false;
-                for (range, src_range, kind) in overlay_hits.on(ix).map(|at| &overlay_defs[at]) {
-                    if let Some(rel) = clip_to_line(range, line_start, line_end) {
-                        let is_quote = matches!(kind, MarkerKind::Quote { .. });
-                        if is_quote {
-                            has_quote = true;
-                        }
-                        // Hide raw marker glyphs behind painted widget/ornament using opaque background.
-                        markers.push((rel.clone(), background_color));
-                        line_overlays.push(OverlayMarker {
-                            leaf_key: key,
-                            leaf_range: rel,
-                            source_range: src_range.clone(),
-                            kind: kind.clone(),
-                            is_first_quote_line: is_quote && !prev_was_quote,
-                            body_key: row_key,
-                        });
-                    }
-                }
-                last_part_quote |= has_quote;
-
-                let mut tag_ranges = Vec::new();
-                let mut link_ranges = Vec::new();
-                let mut heading_rule = false;
-                if let (Some(deco), Some((tags, links, checked))) = (decorations, &decoration_hits)
-                {
-                    for r in tags.on(ix).map(|at| &deco.tags[at]) {
-                        if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
-                        {
-                            tag_ranges.push(rel);
-                        }
-                    }
-                    for r in links.on(ix).map(|at| &deco.links[at]) {
-                        if let Some(rel) = clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
-                        {
-                            link_ranges.push(rel);
-                        }
-                    }
-                    if let Some(task_box) = deco.slots.task_box {
-                        for r in checked.on(ix).map(|at| &deco.checked_tasks[at]) {
-                            if let Some(rel) =
-                                clip_to_line(&(r.start.0..r.end.0), line_start, line_end)
-                            {
-                                markers.push((rel, task_box.checked_text));
-                            }
-                        }
-                    }
-                    heading_rule =
-                        hi == full_line.len() && deco.heading_rule_lines.binary_search(&ix).is_ok();
-                }
-
-                let mut line_spelling = Vec::new();
-                for r in spelling_hits.on(ix).map(|at| &projected_spelling[at]) {
-                    if let Some(rel) = clip_to_line(r, line_start, line_end) {
-                        line_spelling.push(rel);
-                    }
-                }
-
-                let scale = line_scale(scales, ix);
-                let hang_bytes = if lo == 0 {
-                    line_hang(scales, ix).min(line.len())
-                } else {
-                    0
-                };
-                let hang_prefix = if hang_bytes > 0 && line.is_char_boundary(hang_bytes) {
-                    line[..hang_bytes].to_owned()
-                } else {
-                    String::new()
-                };
-
-                let leaf = Box::new(ProjectedLeaf {
-                    key,
-                    block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
-                    map,
-                    place,
-                    markers,
-                    scale,
-                    hang_bytes,
-                    hang_prefix,
-                    overlay_markers: line_overlays,
-                    tag_ranges,
-                    link_ranges,
-                    spelling_ranges: line_spelling,
-                    heading_rule,
-                    prefix: prefix_leaf.take(),
-                    column_text: (key & PREFIX_LEAF != 0).then(|| line.to_owned()),
-                });
-                if key & PREFIX_LEAF != 0 {
-                    prefix_leaf = Some(leaf);
-                } else {
-                    items.push(DisplayItem::Leaf(leaf));
-                }
-            }
-            prev_was_quote = last_part_quote;
-            line_start = full_start + full_line.len() + 1;
-        }
-        return items;
-    }
-
-    // Fallback: exact source lines (1:1 byte map) when no projection is active yet.
-    let mut items = Vec::new();
-    let mut line_start = 0usize;
-    let source_text = source_text.to_string();
-    for (ix, line) in source_text.split('\n').enumerate() {
-        let line_end = line_start + line.len();
-        let map: Vec<usize> = (line_start..=line_end).collect();
-        let key = ix as u64 + 1;
-        let mut paragraph = Paragraph::default();
-        paragraph.push(InlineNode::new(line.to_owned()));
-        let mut line_spelling = Vec::new();
-        for r in spelling_ranges {
-            if let Some(rel) = clip_to_line(r, line_start, line_end) {
-                line_spelling.push(rel);
-            }
-        }
-        items.push(DisplayItem::Leaf(Box::new(ProjectedLeaf {
-            key,
-            block: BlockNode::Paragraph(paragraph.with_leaf_key(key)),
-            place: map.clone(),
-            map,
-            markers: Vec::new(),
-            scale: 1.,
-            hang_bytes: 0,
-            hang_prefix: String::new(),
-            overlay_markers: Vec::new(),
-            tag_ranges: Vec::new(),
-            link_ranges: Vec::new(),
-            spelling_ranges: line_spelling,
-            heading_rule: false,
-            prefix: None,
-            column_text: None,
-        })));
-        line_start = line_end + 1;
-    }
-    items
-}
-
 impl EntityInputHandler for LivePreviewHost {
     fn text_for_range(
         &mut self,
@@ -1684,7 +1285,7 @@ pub enum SourceHit {
 }
 
 /// Typewriter mode in Live Preview (#1643, #4007).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Typewriter {
     on: bool,
     /// A wheel or requested scroll owns the view until the caret or the
@@ -1828,6 +1429,9 @@ struct HostCanvas {
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
     anchor_row: Option<AnchorRow>,
     child: AnyElement,
+    /// The height of a flow laid out again in prepaint. The scroll container
+    /// still has the extent of the flow it replaced.
+    relaid: Option<Pixels>,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     geometry: Geometries,
     block_geometry: BlockGeometries,
@@ -1837,12 +1441,8 @@ struct HostCanvas {
     caret: Option<(u64, Caret)>,
     caret_color: Hsla,
     marker_color: Hsla,
-    overlay_markers: Vec<OverlayMarker>,
-    tag_paints: Vec<LeafRangePaint>,
-    link_paints: Vec<LeafRangePaint>,
-    spelling_paints: Vec<LeafRangePaint>,
+    flow: Rc<Flow>,
     spelling_color: Hsla,
-    heading_rule_keys: Vec<u64>,
     theme_decorations: Option<ProjectionDecorations>,
 }
 
@@ -1963,7 +1563,7 @@ impl HostCanvas {
                     .then_with(|| a.0.cmp(b.0))
             })?;
         let host = self.entity.read(cx);
-        let (_, map) = host.leaf_maps.iter().find(|(k, _)| k == key)?;
+        let map = host.leaf_map(*key)?;
         Some(ViewAnchor {
             stamp: host.input.read(cx).source_stamp(),
             source: *map.first()?,
@@ -1972,11 +1572,20 @@ impl HostCanvas {
         })
     }
 
+    /// How far this frame's flow scrolls.
+    fn max_scroll(&self) -> Pixels {
+        match self.relaid {
+            Some(height) => height - self.scroll.bounds().size.height,
+            None => self.scroll.max_offset().y,
+        }
+        .max(px(0.))
+    }
+
     /// Scroll the content down by `delta` within the extent; the applied
     /// change, zero under half a pixel.
     fn scroll_by(&self, delta: Pixels) -> Pixels {
         let offset = self.scroll.offset();
-        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let max_y = self.max_scroll();
         let new_y = (offset.y + delta).min(px(0.)).max(-max_y);
         if (new_y - offset.y).abs() <= px(0.5) {
             return px(0.);
@@ -1998,37 +1607,14 @@ fn paint_checkmark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     }
 }
 
-impl Element for HostCanvas {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        (self.child.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+impl HostCanvas {
+    /// Prepaints the flow and settles the scroll. `false` when a row in view
+    /// no longer has its kept height: nothing of this attempt is kept, and
+    /// the flow must be laid out again.
+    fn prepaint_flow(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let scrolled = self.scroll.offset();
+        let typewriter = self.typewriter.borrow().clone();
+        self.flow.begin_prepaint();
         let follow = self.typewriter_follows();
         // Typewriter: move the view before the rows are prepainted, so the
         // frame that shows an edit or a caret move already has it centred.
@@ -2043,13 +1629,29 @@ impl Element for HostCanvas {
         };
         if let Some((_, by)) = held {
             extra = by;
+        } else if follow.is_none() && self.relaid.is_some() {
+            // The container clamped the scroll to the extent it had.
+            extra = self.scroll_by(px(0.));
         }
         self.block_geometry.borrow_mut().clear();
-        let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
-            window.with_element_offset(point(px(0.), extra), |window| {
-                self.child.prepaint(window, cx);
-            });
+        let flow = self.flow.clone();
+        let (drawn, collected) = collect_leaf_geometry(self.decorations.clone(), || {
+            window.transact(|window| {
+                window.with_element_offset(point(px(0.), extra), |window| {
+                    self.child.prepaint(window, cx);
+                });
+                if flow.misplaced.get() {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
         });
+        if drawn.is_err() {
+            self.scroll.set_offset(scrolled);
+            *self.typewriter.borrow_mut() = typewriter;
+            return false;
+        }
         *self.geometry.borrow_mut() = collected;
         let drawn_at = self.scroll.offset().y;
         if let (Some(row), Some(row_top)) = (&follow, row_top) {
@@ -2083,7 +1685,7 @@ impl Element for HostCanvas {
                 .and_then(|(key, idx)| Some(geom.get(&key)?.position_for_index(idx)));
             if let Some(origin) = origin {
                 let offset = self.scroll.offset();
-                let max_y = self.scroll.max_offset().y.max(px(0.));
+                let max_y = self.max_scroll();
                 let top = self.scroll.bounds().top();
                 // The first rows sit inside the top padding: keep it visible.
                 let new_y = if origin.y - offset.y - top <= VERTICAL_PADDING {
@@ -2116,7 +1718,7 @@ impl Element for HostCanvas {
                         };
                         if delta_y != px(0.) {
                             let offset = self.scroll.offset();
-                            let max_y = self.scroll.max_offset().y.max(px(0.));
+                            let max_y = self.max_scroll();
                             let new_y = (offset.y + delta_y).min(px(0.)).max(-max_y);
                             if (new_y - offset.y).abs() > px(0.5) {
                                 self.scroll.set_offset(point(offset.x, new_y));
@@ -2129,6 +1731,70 @@ impl Element for HostCanvas {
         }
         drop(geom);
         self.view_anchor.set(self.first_visible(drawn_at, cx));
+        true
+    }
+}
+
+impl Element for HostCanvas {
+    /// Times the layout between this element's request and its prepaint.
+    type RequestLayoutState = Option<Phase>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Option<Phase>) {
+        let request_time = phase("live_request_layout");
+        let id = self.child.request_layout(window, cx);
+        drop(request_time);
+        (id, phase("live_layout"))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_time: &mut Option<Phase>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        drop(layout_time.take());
+        let _time = phase("live_prepaint");
+        if !rows::width_changed(&self.flow, bounds.size.width) && self.prepaint_flow(window, cx) {
+            return;
+        }
+        // The rows were given heights of another width (a side panel opened)
+        // or font: lay all of them out again before anything is painted. The
+        // container learns the new extent with the next frame; until then the
+        // scroll follows the flow's own height, so the view keeps its anchor.
+        let flow = self.flow.build(false, window, cx);
+        self.child = flow.element;
+        self.caret_row = flow.caret_row;
+        self.anchor_row = flow.anchor_row;
+        window.with_absolute_element_offset(bounds.origin, |window| {
+            let space = size(
+                gpui::AvailableSpace::Definite(bounds.size.width),
+                gpui::AvailableSpace::MinContent,
+            );
+            self.relaid = Some(self.child.layout_as_root(space, window, cx).height);
+            self.prepaint_flow(window, cx);
+        });
+        let host = self.entity.downgrade();
+        window.on_next_frame(move |_, cx| {
+            _ = host.update(cx, |_, cx| cx.notify());
+        });
     }
 
     fn paint(
@@ -2136,11 +1802,12 @@ impl Element for HostCanvas {
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _: &mut (),
+        _: &mut Option<Phase>,
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _time = phase("live_paint");
         window.handle_input(
             &self.focus,
             ElementInputHandler::new(bounds, self.entity.clone()),
@@ -2260,11 +1927,12 @@ impl Element for HostCanvas {
         });
 
         // Paint background decorations (tag pills, link bands) behind text.
+        let paints = self.flow.paints.take();
         {
             let geom = self.geometry.borrow();
             if let Some(deco) = &self.theme_decorations {
                 if let Some(tag) = &deco.slots.tag {
-                    for paint in &self.tag_paints {
+                    for paint in &paints.tags {
                         if let Some(leaf) = geom.get(&paint.leaf_key) {
                             let start_pt = leaf.position_for_index(paint.leaf_range.start);
                             let end_pt = leaf.position_for_index(paint.leaf_range.end);
@@ -2273,7 +1941,7 @@ impl Element for HostCanvas {
                     }
                 }
                 if let Some(link_marker) = &deco.slots.link_marker {
-                    for paint in &self.link_paints {
+                    for paint in &paints.links {
                         if let Some(leaf) = geom.get(&paint.leaf_key) {
                             let start_pt = leaf.position_for_index(paint.leaf_range.start);
                             let end_pt = leaf.position_for_index(paint.leaf_range.end);
@@ -2300,7 +1968,7 @@ impl Element for HostCanvas {
             let mut hitboxes = self.task_hitboxes.borrow_mut();
             hitboxes.clear();
 
-            for overlay in &self.overlay_markers {
+            for overlay in &paints.overlays {
                 let Some(leaf) = geom.get(&overlay.leaf_key) else {
                     continue;
                 };
@@ -2430,7 +2098,7 @@ impl Element for HostCanvas {
             }
 
             if let Some(rule) = slots.and_then(|s| s.heading_rule) {
-                for &key in &self.heading_rule_keys {
+                for &key in &paints.heading_rules {
                     if let Some(leaf) = geom.get(&key) {
                         let lb = leaf.bounds();
                         rule.paint(point(lb.left(), lb.bottom()), lb.size.width, window);
@@ -2438,7 +2106,7 @@ impl Element for HostCanvas {
                 }
             }
 
-            for sp in &self.spelling_paints {
+            for sp in &paints.spelling {
                 if let Some(leaf) = geom.get(&sp.leaf_key) {
                     let start_pt = leaf.position_for_index(sp.leaf_range.start);
                     let end_pt = leaf.position_for_index(sp.leaf_range.end);
@@ -2485,26 +2153,29 @@ impl Render for LivePreviewHost {
             .pointer_hold
             .clone()
             .unwrap_or_else(|| self.current_active(cx));
+        let compose_time = phase("live_compose");
         let projection = self
             .provider
             .as_ref()
             .and_then(|p| p.compose(&snapshot, &active));
+        drop(compose_time);
+        let items_time = phase("live_items");
 
         let (left_margin, right_margin) = self.margins;
         let text_width =
             (self.scroll.bounds().size.width - left_margin - right_margin).max(px(200.));
         let theme_decorations = projection.as_deref().and_then(|p| p.decorations()).cloned();
 
-        let items = build_display_items(
+        let lines = DisplayLines::new(
             snapshot.text.rope(),
-            projection.as_deref(),
-            self.block_renderer.as_ref(),
-            text_width,
+            projection,
+            self.block_renderer.is_some(),
             self.background_color,
             &self.spelling_ranges,
-            window,
-            cx,
         );
+        self.leaf_maps = lines.leaf_maps();
+        drop(items_time);
+        let elements_time = phase("live_elements");
 
         let mut base_rcx = RenderContext::from_app(cx).with_body_font_size(self.font_size);
         if let Some(refinement) = &self.inline_code_style {
@@ -2516,59 +2187,20 @@ impl Render for LivePreviewHost {
         let (anchor, head) = self.selection_endpoints(cx);
         let selection = anchor.min(head)..anchor.max(head);
         let mut decorations = HashMap::new();
-        let mut overlay_markers = Vec::new();
-        let mut tag_paints = Vec::new();
-        let mut link_paints = Vec::new();
-        let mut spelling_paints = Vec::new();
-        let mut heading_rule_keys = Vec::new();
-        self.leaf_maps.clear();
-        self.leaf_places.clear();
-
-        let leaves = items.iter().flat_map(|item| match item {
-            DisplayItem::Leaf(leaf) => {
-                let leaf = &**leaf;
-                leaf.prefix.as_deref().into_iter().chain(Some(leaf))
-            }
-            DisplayItem::RenderedBlock { .. } => None.into_iter().chain(None),
-        });
-        for leaf in leaves {
-            {
-                if !leaf.markers.is_empty() {
-                    base_rcx = base_rcx.with_foreground_ranges(leaf.key, leaf.markers.clone());
+        if !selection.is_empty() {
+            for leaf in &self.leaf_maps {
+                let (first, last) = leaf.ends();
+                if last < selection.start || selection.end < first {
+                    continue;
                 }
-                if !selection.is_empty() {
-                    let start = leaf.map.iter().position(|&s| s >= selection.start);
-                    let end = leaf.map.iter().rposition(|&s| s <= selection.end);
-                    if let (Some(start), Some(end)) = (start, end) {
-                        if start < end {
-                            decorations.insert(leaf.key, vec![(start..end, self.selection_color)]);
-                        }
+                let map = leaf.map();
+                let start = map.iter().position(|&s| s >= selection.start);
+                let end = map.iter().rposition(|&s| s <= selection.end);
+                if let (Some(start), Some(end)) = (start, end) {
+                    if start < end {
+                        decorations.insert(leaf.key, vec![(start..end, self.selection_color)]);
                     }
                 }
-                overlay_markers.extend(leaf.overlay_markers.iter().cloned());
-                for r in &leaf.tag_ranges {
-                    tag_paints.push(LeafRangePaint {
-                        leaf_key: leaf.key,
-                        leaf_range: r.clone(),
-                    });
-                }
-                for r in &leaf.link_ranges {
-                    link_paints.push(LeafRangePaint {
-                        leaf_key: leaf.key,
-                        leaf_range: r.clone(),
-                    });
-                }
-                for r in &leaf.spelling_ranges {
-                    spelling_paints.push(LeafRangePaint {
-                        leaf_key: leaf.key,
-                        leaf_range: r.clone(),
-                    });
-                }
-                if leaf.heading_rule {
-                    heading_rule_keys.push(leaf.key);
-                }
-                self.leaf_maps.push((leaf.key, leaf.map.clone()));
-                self.leaf_places.push((leaf.key, leaf.place.clone()));
             }
         }
 
@@ -2591,8 +2223,6 @@ impl Render for LivePreviewHost {
         // drawing it, and room below the last line to bring it to the middle.
         let typewriter = self.typewriter.borrow().on;
         let caret_leaf = self.leaf_of(head);
-        let caret_layout = Rc::new(Cell::new(None));
-        let mut caret_row = None;
         // The last frame's first visible row, held by a frame of the same
         // source revision, or of a new revision that changed nothing before
         // it (#4016: a clean reload's first frame is drawn before the new
@@ -2605,175 +2235,59 @@ impl Render for LivePreviewHost {
                             && unchanged_before(&previous.text, &snapshot.text, anchor.source)
                     }))
         });
-        let anchor_leaf = anchor.and_then(|anchor| self.leaf_of(anchor.source));
-        let anchor_layout = Rc::new(Cell::new(None));
-        let mut anchor_row = None;
+        let anchor = anchor.and_then(|anchor| Some((anchor, self.leaf_of(anchor.source)?.0)));
         let bottom_room = if typewriter {
             self.scroll.bounds().size.height / 2.
         } else {
             px(0.)
         };
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .pt(VERTICAL_PADDING)
-            .pb(VERTICAL_PADDING + bottom_room);
-
-        for item in items {
-            match item {
-                DisplayItem::Leaf(leaf) => {
-                    let scaled_size = self.font_size * leaf.scale;
-                    let scaled_lh = base_line_height * leaf.scale;
-                    let leaf_rcx = if (leaf.scale - 1.).abs() > 0.01 {
-                        base_rcx.clone().with_body_font_size(scaled_size)
-                    } else {
-                        base_rcx.clone()
-                    };
-                    // The prefix keeps its natural width up to half the text width;
-                    // deeper nesting hangs left of the text column, as the native
-                    // editor did (#1641).
-                    let natural = leaf.prefix.as_deref().map(|prefix| {
-                        column_width(
-                            prefix.column_text.as_deref().unwrap_or_default(),
-                            self.font_family.as_ref(),
-                            scaled_size,
-                            window,
-                        )
-                    });
-                    let mut render_leaf = |leaf: &ProjectedLeaf| {
-                        let single = [&leaf.block];
-                        let pos = FlowPosition::at(&single, 0, true);
-                        leaf.block.render_with_id(
-                            ElementId::Integer(leaf.key),
-                            pos,
-                            &leaf_rcx,
-                            window,
-                            cx,
-                        )
-                    };
-                    let rendered =
-                        match (leaf.prefix.as_deref(), natural) {
-                            (Some(prefix), Some(natural)) => {
-                                let column = natural.min(text_width / 2.);
-                                let prefix_el = render_leaf(prefix);
-                                let body_el = render_leaf(&leaf);
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .child(div().flex_none().w(column).child(
-                                        div().w(natural).ml(column - natural).child(prefix_el),
-                                    ))
-                                    .child(div().flex_1().min_w_0().child(body_el))
-                                    .into_any_element()
-                            }
-                            _ => render_leaf(&leaf),
-                        };
-                    let mut row = div()
-                        .w_full()
-                        .min_h(scaled_lh)
-                        .text_size(scaled_size)
-                        .line_height(scaled_lh);
-                    if leaf.hang_bytes > 0 && !leaf.hang_prefix.is_empty() {
-                        // Shift hanging heading markers (# ) into the left margin so heading text
-                        // stays aligned with body text.
-                        let hang_w = scaled_size * (leaf.hang_prefix.chars().count() as f32 * 0.56);
-                        row = row.ml(-hang_w);
-                    }
-                    let row = row.child(rendered);
-                    match caret_leaf {
-                        Some((key, index)) if typewriter && key & !PREFIX_LEAF == leaf.key => {
-                            caret_row = Some(CaretRow {
-                                layout: caret_layout.clone(),
-                                leaf: Some((key, index)),
-                                line_height: scaled_lh,
-                                key: (stamp, head),
-                            });
-                            content = content.child(RowProbe {
-                                child: row.into_any_element(),
-                                layout: Some(caret_layout.clone()),
-                                block: None,
-                            });
-                        }
-                        _ => match (anchor, anchor_leaf) {
-                            (Some(anchor), Some((key, _)))
-                                if anchor_row.is_none() && key & !PREFIX_LEAF == leaf.key =>
-                            {
-                                anchor_row = Some(AnchorRow {
-                                    anchor,
-                                    layout: anchor_layout.clone(),
-                                });
-                                content = content.child(RowProbe {
-                                    child: row.into_any_element(),
-                                    layout: Some(anchor_layout.clone()),
-                                    block: None,
-                                });
-                            }
-                            _ => content = content.child(row),
-                        },
-                    }
-                }
-                DisplayItem::RenderedBlock {
-                    key,
-                    source,
-                    element,
-                } => {
-                    let host_entity = cx.entity();
-                    let block_start = source.start;
-                    let block_press = self.block_press.clone();
-                    let holds_caret = typewriter
-                        && caret_leaf.is_none()
-                        && caret_row.is_none()
-                        && source.start <= head
-                        && head <= source.end;
-                    if holds_caret {
-                        caret_row = Some(CaretRow {
-                            layout: caret_layout.clone(),
-                            leaf: None,
-                            line_height: base_line_height,
-                            key: (stamp, head),
-                        });
-                    }
-                    content = content.child(RowProbe {
-                        layout: holds_caret.then(|| caret_layout.clone()),
-                        block: Some((source.clone(), self.block_geometry.clone())),
-                        child: div()
-                            .id(ElementId::Name(
-                                format!("lp-block-{key}-{block_start}").into(),
-                            ))
-                            .w_full()
-                            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                                let target = block_press
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut slot| {
-                                        let press = (*slot)?;
-                                        if press.position == event.position {
-                                            *slot = None;
-                                            Some(press.offset.0)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .unwrap_or(block_start);
-                                host_entity.update(cx, |this, cx| {
-                                    this.focus.focus(window, cx);
-                                    let stamp = this.input.read(cx).source_stamp();
-                                    cx.emit(SourceClick {
-                                        stamp,
-                                        offset: SourceByte(target),
-                                        event: event.clone(),
-                                    });
-                                    this.set_selection_endpoints(target, target, cx);
-                                });
-                                cx.stop_propagation();
-                            })
-                            .child(element)
-                            .into_any_element(),
-                    });
-                }
-            }
-        }
+        let top_line = self.pending_top_line.get().and_then(|line| {
+            let rope = self.input.read(cx).text();
+            let line = line.min(rope.lines_len().saturating_sub(1));
+            let (key, _) = self.leaf_of(rope.line_start_offset(line))?;
+            Some(rows::line_of(key))
+        });
+        self.row_heights.borrow_mut().enter(
+            RowEnv {
+                style: base_rcx.style().clone(),
+                font_family: self.font_family.clone(),
+                font_size: self.font_size,
+                text_width,
+                rem_size: window.rem_size(),
+                scale_factor: window.scale_factor(),
+                viewport: window.viewport_size(),
+            },
+            lines.items.len(),
+        );
+        let flow = Rc::new(Flow {
+            lines,
+            host: cx.entity(),
+            source: snapshot.text.rope().clone(),
+            rcx: base_rcx,
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            line_height: base_line_height,
+            text_width,
+            block_renderer: self.block_renderer.clone(),
+            block_press: self.block_press.clone(),
+            block_geometry: self.block_geometry.clone(),
+            scroll: self.scroll.clone(),
+            bottom_room,
+            typewriter,
+            stamp,
+            head,
+            caret_leaf,
+            anchor,
+            top_line,
+            build_all: self.dragging,
+            heights: self.row_heights.clone(),
+            paints: RefCell::default(),
+            skipped: self.skipped_rows.clone(),
+            anchored: Cell::new(false),
+            misplaced: Cell::new(false),
+            reused: Cell::new(false),
+        });
+        let content = flow.build(true, window, cx);
 
         let canvas = HostCanvas {
             entity: cx.entity(),
@@ -2782,23 +2296,20 @@ impl Render for LivePreviewHost {
             scroll_caret_into_view: self.scroll_caret_into_view.clone(),
             pending_top_line: self.pending_top_line.clone(),
             view_anchor: self.view_anchor.clone(),
-            anchor_row,
-            child: content.into_any_element(),
+            anchor_row: content.anchor_row,
+            child: content.element,
+            relaid: None,
             decorations,
             geometry: self.geometry.clone(),
             block_geometry: self.block_geometry.clone(),
             typewriter: self.typewriter.clone(),
-            caret_row,
+            caret_row: content.caret_row,
             task_hitboxes: self.task_hitboxes.clone(),
             caret,
             caret_color: self.caret_color,
             marker_color: self.marker_color,
-            overlay_markers,
-            tag_paints,
-            link_paints,
-            spelling_paints,
+            flow,
             spelling_color: self.spelling_color,
-            heading_rule_keys,
             theme_decorations,
         };
 
@@ -3005,6 +2516,7 @@ impl Render for LivePreviewHost {
             }
         }
         let _ = input::InputEvent::Change;
+        drop(elements_time);
         root
     }
 }

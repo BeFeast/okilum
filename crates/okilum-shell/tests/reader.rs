@@ -181,6 +181,7 @@ mod reader_editor {
     mod live_preview {
         mod gutter_tests;
         mod tests;
+        mod typing_cost_tests;
     }
     mod mode_navigation_tests;
     mod note_open_mode_tests;
