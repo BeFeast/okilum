@@ -233,10 +233,11 @@ fn the_vault_project_is_found_by_folder_and_never_guessed() {
     let listed = [code, area];
     assert!(vault_project(&listed, &vault, None).is_err());
     assert!(vault_project(&listed, &vault, Some("gone")).is_err());
-    assert_eq!(
-        vault_project(&listed, &vault, Some("area")).unwrap().id,
-        "area"
-    );
+    // The note's Manager lives in another workspace: visible, but not the vault.
+    for bound in ["code", "area"] {
+        let error = vault_project(&listed, &vault, Some(bound)).unwrap_err();
+        assert!(format!("{error}").contains("no project"), "{error}");
+    }
 
     let listed = [brain, remote];
     let error = vault_project(&listed, &vault, None).unwrap_err();

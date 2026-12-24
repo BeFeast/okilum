@@ -1,6 +1,7 @@
 //! In-app agent edit queue: anchored selections, batch packet, mock executor
 //! (#3970). The T3 dispatch is `okilum_t3::edit_batch` (#3961).
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,9 @@ pub struct DocumentQueue {
     pub items: Vec<AgentEditAnchor>,
     /// A batch of this queue is on its way to T3; Send waits for its outcome.
     pub sending: bool,
-    /// Source text used for the last remap (edit mode).
-    last_text: String,
+    /// Per note, the source text its anchors were last placed in. A note's
+    /// anchors are only ever compared with that note's own text.
+    texts: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,18 +92,25 @@ pub enum RemapOutcome {
 }
 
 impl DocumentQueue {
-    pub fn last_text(&self) -> &str {
-        &self.last_text
-    }
-
     pub fn clear(&mut self) {
         self.items.clear();
-        self.last_text.clear();
+        self.texts.clear();
+    }
+
+    fn has_anchor_in(&self, path: &str) -> bool {
+        self.items.iter().any(|item| item.path == path)
+    }
+
+    fn forget_unused_texts(&mut self) {
+        let items = &self.items;
+        self.texts
+            .retain(|path, _| items.iter().any(|item| item.path == *path));
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|item| item.id != id);
+        self.forget_unused_texts();
         self.items.len() < before
     }
 
@@ -133,16 +142,33 @@ impl DocumentQueue {
         Ok(anchor)
     }
 
-    pub fn snapshot_text(&mut self, text: &str) {
-        self.last_text = text.to_owned();
+    /// Remembers `text` as the source of the note `path`, if it is queued.
+    pub fn snapshot_text(&mut self, path: &str, text: &str) {
+        if self.has_anchor_in(path) {
+            self.texts.insert(path.to_owned(), text.to_owned());
+        }
     }
 
-    pub fn remap_for_text_change(&mut self, old_text: &str, new_text: &str) {
+    /// The editor of `path` now holds `new_text`: moves that note's anchors
+    /// and no others. Returns whether the queue has any there to update.
+    pub fn note_text_changed(&mut self, path: &str, new_text: &str) -> bool {
+        if !self.has_anchor_in(path) {
+            return false;
+        }
+        match self.texts.get(path).cloned() {
+            Some(old_text) if old_text == new_text => return false,
+            Some(old_text) => self.remap_for_text_change(path, &old_text, new_text),
+            None => self.snapshot_text(path, new_text),
+        }
+        true
+    }
+
+    fn remap_for_text_change(&mut self, path: &str, old_text: &str, new_text: &str) {
         let Some(replace) = single_replace_span(old_text, new_text) else {
-            self.reconcile_against_text(new_text);
+            self.reconcile_against_text(path, new_text);
             return;
         };
-        for item in &mut self.items {
+        for item in self.items.iter_mut().filter(|item| item.path == path) {
             if item.target_deleted {
                 continue;
             }
@@ -152,12 +178,12 @@ impl DocumentQueue {
                 RemapOutcome::TargetDeleted => item.target_deleted = true,
             }
         }
-        self.reconcile_against_text(new_text);
-        self.last_text = new_text.to_owned();
+        self.reconcile_against_text(path, new_text);
+        self.snapshot_text(path, new_text);
     }
 
-    fn reconcile_against_text(&mut self, text: &str) {
-        for item in &mut self.items {
+    fn reconcile_against_text(&mut self, path: &str, text: &str) {
+        for item in self.items.iter_mut().filter(|item| item.path == path) {
             if item.target_deleted {
                 continue;
             }
@@ -195,14 +221,13 @@ impl DocumentQueue {
             if source.get(start..end) == Some(item.quote.as_str()) {
                 continue;
             }
-            let mut found = source.match_indices(item.quote.as_str());
-            let (Some((start, _)), None) = (found.next(), found.next()) else {
+            let Some(range) = only_occurrence(source, &item.quote) else {
                 return Err(format!(
                     "\"{}\" no longer matches the saved note. Remove it and queue it again",
                     short(&item.quote)
                 ));
             };
-            item.byte_range = [start, start + item.quote.len()];
+            item.byte_range = [range.start, range.end];
         }
         Ok(packet)
     }
@@ -211,9 +236,7 @@ impl DocumentQueue {
     pub fn delivered(&mut self, packet: &BatchPacket) {
         self.items
             .retain(|item| !packet.items.iter().any(|sent| sent.anchor_id == item.id));
-        if self.items.is_empty() {
-            self.last_text.clear();
-        }
+        self.forget_unused_texts();
     }
 
     pub fn build_batch(&self, path: &str, expected_revision: &str) -> BatchPacket {
@@ -308,6 +331,17 @@ pub fn locate_quote_range(text: &str, quote: &str) -> Option<Range<usize>> {
     }
     let start = text.find(quote)?;
     Some(start..start + quote.len())
+}
+
+/// The range of `quote` when `text` has it exactly once. Occurrences that
+/// overlap count too: `aaa` is in `aaaa` twice, so it has no single place.
+fn only_occurrence(text: &str, quote: &str) -> Option<Range<usize>> {
+    let first = locate_quote_range(text, quote)?;
+    let next = first.start + text[first.start..].chars().next()?.len_utf8();
+    match text[next..].contains(quote) {
+        true => None,
+        false => Some(first),
+    }
 }
 
 pub fn apply_mock_batch(
@@ -458,8 +492,8 @@ mod tests {
         queue
             .push_anchor("n.md", 2..3, "c".into(), "third".into())
             .unwrap();
-        queue.snapshot_text("abc");
-        queue.remap_for_text_change("abc", "aXYc");
+        queue.snapshot_text("n.md", "abc");
+        assert!(queue.note_text_changed("n.md", "aXYc"));
         assert_eq!(queue.items[0].byte_range, [0, 1]);
         assert_eq!(queue.items[1].byte_range, [3, 4]);
         assert!(!queue.items[0].target_deleted);
@@ -472,8 +506,8 @@ mod tests {
         queue
             .push_anchor("n.md", 1..4, "bar".into(), "tweak".into())
             .unwrap();
-        queue.snapshot_text("xbarz");
-        queue.remap_for_text_change("xbarz", "xz");
+        queue.snapshot_text("n.md", "xbarz");
+        assert!(queue.note_text_changed("n.md", "xz"));
         assert!(queue.items[0].target_deleted);
         assert_eq!(queue.items[0].quote, "bar");
     }
@@ -532,6 +566,52 @@ mod tests {
         queue.items[0].target_deleted = true;
         let error = queue.checked_batch("a.md", Some(b"one")).unwrap_err();
         assert!(error.contains("deleted"), "{error}");
+    }
+
+    #[test]
+    fn editing_another_note_leaves_the_anchors_of_the_first_alone() {
+        let a = "one two";
+        let mut queue = queued("a.md", &[(4, "two")]);
+        queue.snapshot_text("a.md", a);
+        let before = queue.items.clone();
+
+        // The pane shows b.md, which has nothing queued.
+        assert!(!queue.note_text_changed("b.md", "x"));
+        assert!(!queue.note_text_changed("b.md", ""));
+        assert_eq!(queue.items, before);
+
+        // b.md gets its own anchor, and an edit there moves only that one.
+        queue
+            .push_anchor("b.md", 0..3, "bee".into(), "buzz".into())
+            .unwrap();
+        queue.snapshot_text("b.md", "bee");
+        assert!(queue.note_text_changed("b.md", "a bee"));
+        assert_eq!(queue.items[0], before[0]);
+        assert_eq!(queue.items[1].byte_range, [2, 5]);
+        assert!(!queue.items[1].target_deleted);
+        let bee = queue.items[1].id.clone();
+        assert!(queue.remove(&bee));
+
+        // Back in a.md: intact, sendable, and still following its own text.
+        let packet = queue.checked_batch("a.md", Some(a.as_bytes())).unwrap();
+        assert_eq!(packet.items[0].byte_range, [4, 7]);
+        assert!(!queue.note_text_changed("a.md", a));
+        assert!(queue.note_text_changed("a.md", "one, two"));
+        assert_eq!(queue.items[0].byte_range, [5, 8]);
+        assert!(!queue.items[0].target_deleted);
+    }
+
+    #[test]
+    fn overlapping_occurrences_of_a_quote_are_ambiguous() {
+        let queue = queued("n.md", &[(9, "aaa")]);
+        let error = queue.checked_batch("n.md", Some(b"aaaa")).unwrap_err();
+        assert!(error.contains("no longer matches"), "{error}");
+        let queue = queued("n.md", &[(90, "ыы")]);
+        assert!(queue.checked_batch("n.md", Some("ыыы".as_bytes())).is_err());
+        let packet = queue
+            .checked_batch("n.md", Some("- ыы".as_bytes()))
+            .unwrap();
+        assert_eq!(packet.items[0].byte_range, [2, 6]);
     }
 
     #[test]

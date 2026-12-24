@@ -26,6 +26,8 @@ pub(super) struct Prompt {
     input: Option<Entity<InputState>>,
     pending_range: Option<std::ops::Range<usize>>,
     pending_quote: String,
+    /// The note the selection was made in; the pane may move on meanwhile.
+    pending_path: String,
     error: Option<String>,
     _submit: Option<Subscription>,
 }
@@ -63,14 +65,12 @@ pub(super) fn watch_editor(
             return;
         }
         let new_text = editing.input().read(cx).value().to_string();
-        let old_text = this.pane.agent_edit_queue.last_text().to_owned();
-        if old_text.is_empty() {
-            this.pane.agent_edit_queue.snapshot_text(&new_text);
-            cx.notify();
-        } else if old_text != new_text {
-            this.pane
-                .agent_edit_queue
-                .remap_for_text_change(&old_text, &new_text);
+        let path = this.selected_file().to_owned();
+        if this
+            .pane
+            .agent_edit_queue
+            .note_text_changed(&path, &new_text)
+        {
             cx.notify();
         }
     })]
@@ -140,7 +140,7 @@ impl Reader {
                     self.pane.agent_edit_queue_open = true;
                     self.pane
                         .agent_edit_queue
-                        .snapshot_text(&self.pane.note_source);
+                        .snapshot_text(&path, &self.pane.note_source);
                     reader_toast::transient("Queued for agent", window, cx);
                     cx.notify();
                 }
@@ -176,6 +176,7 @@ impl Reader {
         }
         self.agent_queue_prompt.pending_range = Some(range);
         self.agent_queue_prompt.pending_quote = quote;
+        self.agent_queue_prompt.pending_path = self.selected_file().to_owned();
         self.agent_queue_prompt.error = None;
         self.agent_queue_prompt.open = true;
         let input_focus = self.agent_queue_prompt.input.clone();
@@ -220,7 +221,7 @@ impl Reader {
             return;
         };
         let quote = self.agent_queue_prompt.pending_quote.clone();
-        let path = self.selected_file().to_owned();
+        let path = self.agent_queue_prompt.pending_path.clone();
         match self
             .pane
             .agent_edit_queue
@@ -228,12 +229,15 @@ impl Reader {
         {
             Ok(_) => {
                 self.pane.agent_edit_queue_open = true;
-                if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown()) {
+                if self.selected_file() != path {
+                    // The text on screen is another note's.
+                } else if let Some(editing) = self.pane.editing.as_ref().filter(|e| e.is_markdown())
+                {
                     let text = editing.input().read(cx).value().to_string();
-                    self.pane.agent_edit_queue.snapshot_text(&text);
+                    self.pane.agent_edit_queue.snapshot_text(&path, &text);
                 } else {
                     let source = self.pane.note_source.clone();
-                    self.pane.agent_edit_queue.snapshot_text(&source);
+                    self.pane.agent_edit_queue.snapshot_text(&path, &source);
                 }
                 self.cancel_queue_prompt(cx);
                 reader_toast::transient("Queued for agent", window, cx);

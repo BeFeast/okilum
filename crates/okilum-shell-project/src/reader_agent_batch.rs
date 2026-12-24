@@ -138,6 +138,30 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn a_manager_bound_to_another_workspace_gets_no_batch(cx: &mut TestAppContext) {
+        let (temp, vault, state) = vault();
+        std::fs::write(
+            vault.join("project.yaml"),
+            "name: Notes\nt3:\n  environment: app\n  manager: {project_id: brain, thread_id: null}\n",
+        )
+        .unwrap();
+        let other = temp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        // The bound project is listed and visible, but works in `other`.
+        let gateway = fake(&other);
+        connect(&gateway, &state, cx);
+        let (_, bound) = connection(&vault, "n.md", &state).unwrap();
+        assert_eq!(bound.as_deref(), Some("brain"));
+        let error = cx
+            .update(|cx| send(vault, Some(state), packet(), cx))
+            .await
+            .unwrap_err();
+        assert!(error.contains("no project for the vault"), "{error}");
+        assert_eq!(*gateway.batch_sessions.lock().unwrap(), Some(Vec::new()));
+        assert!(gateway.sends.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
     async fn a_refused_send_is_an_error_and_a_repeat_keeps_the_session(cx: &mut TestAppContext) {
         let (_temp, vault, state) = vault();
         let mut gateway = fake(&vault);

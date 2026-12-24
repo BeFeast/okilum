@@ -98,8 +98,8 @@ pub fn note_project(vault: &Path, note: &str) -> Result<Option<crate::projects::
 }
 
 /// The T3 project whose workspace is this vault. `bound` is the T3 project
-/// that the note's own project names for its Manager: it decides between
-/// several matches, and stands in when T3 reports no path of this vault.
+/// that the note's own project names for its Manager: it only decides between
+/// several matches. A project of another workspace never gets the batch.
 pub fn vault_project<'a>(
     projects: &'a [Project],
     vault: &Path,
@@ -113,8 +113,7 @@ pub fn vault_project<'a>(
     let bound = bound.and_then(|id| visible().find(|project| project.id == id));
     match (matches.as_slice(), bound) {
         ([only], _) => Ok(*only),
-        ([], Some(bound)) => Ok(bound),
-        ([], None) => bail!(
+        ([], _) => bail!(
             "T3 has no project for the vault {}. Add the vault folder as a project in T3",
             vault.display()
         ),
