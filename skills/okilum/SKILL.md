@@ -27,7 +27,7 @@ Thin agent access through `okilum-cored` (no GUI). Full reference: `docs/agents.
 | Intent | Command | Notes |
 |--------|---------|--------|
 | Reviewable change anywhere | `propose` | Does not modify the note; user accepts in Okilum. |
-| Direct write | `write` | Only under folders the user added in **Settings → Agents**. Otherwise exit **11** `forbidden` — use `propose`. |
+| Direct write | `write` | Only under folders the user added in **Settings → Agents and T3**. Otherwise exit **11** `forbidden` — use `propose`. |
 
 Always pass `--expected-revision` from `read`. Stale revision → exit **12** `conflict` (never overwrites).
 

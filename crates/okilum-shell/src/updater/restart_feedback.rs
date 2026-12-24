@@ -143,7 +143,8 @@ pub(super) fn report(kind: i32, reason: &str) {
     }
     match kind {
         2 => refused(format!(
-            "{reason} Open Settings → Updates and check for updates again. Okilum is staying open."
+            "{reason} Open Settings → {} and check for updates again. Okilum is staying open.",
+            okilum_shell_kit::reader_settings::Section::About.label()
         )),
         // Sparkle can offer its retry continuation while GPUI's asynchronous
         // quit is already completing. An empty signal is waiting, not proof
