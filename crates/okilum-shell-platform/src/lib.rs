@@ -11,6 +11,8 @@
 mod diagnostic_io;
 
 pub mod about;
+// #3814, #4107: launch work that waits for the first window's first frame.
+pub mod after_first_frame;
 // #1110, #3333: the launch trace, its writer thread and the bounded diagnostic log.
 pub mod diagnostic_trace;
 // The "Items needing attention" dialog for unreadable notes and warnings.
