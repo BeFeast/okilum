@@ -25,6 +25,8 @@ pub(super) struct HelperNotice {
     pub text: String,
     /// An outdated helper may still be running.
     pub attention: bool,
+    /// A restart is unfinished: the notice stays until the helper runs.
+    pub pending: bool,
 }
 
 #[derive(Default)]

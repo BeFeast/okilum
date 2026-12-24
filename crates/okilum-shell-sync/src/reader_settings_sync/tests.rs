@@ -3058,6 +3058,7 @@ fn sync_settings_show_the_result_of_the_background_helper_check(cx: &mut TestApp
             text: "The background Sync helper is from an earlier Okilum and was not restarted."
                 .into(),
             attention: true,
+            pending: true,
         });
         cx.notify();
     });

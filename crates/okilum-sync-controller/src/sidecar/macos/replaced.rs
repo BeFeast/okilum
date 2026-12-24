@@ -33,6 +33,10 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(15);
 /// How long the runtime gets to finish a graceful shutdown before the restart
 /// is postponed to the next launch.
 pub const RUNTIME_WAIT: Duration = Duration::from_secs(60);
+/// How long a restarted helper gets to appear from this bundle.
+pub const CONFIRM_WAIT: Duration = Duration::from_secs(10);
+/// Bound of one launchd observation.
+const LAUNCHD_READ: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
 
 /// A live process, identified the way the Sprint does: PID, owner and start
@@ -66,6 +70,8 @@ pub struct FileId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub file: FileId,
+    /// Directory entries the file still has; 0 once it was deleted.
+    pub links: u32,
 }
 
 /// Which file a process runs, relative to the helper file at the bundle path.
@@ -132,7 +138,8 @@ impl Outcome {
 /// Native observations and effects. The production adapter is `Launchd`.
 pub trait HelperOs {
     /// launchd's current PID for the account helper job; None when none runs.
-    fn launchd_pid(&mut self) -> Result<Option<u32>>;
+    /// Fails when launchd does not answer within `budget`.
+    fn launchd_pid(&mut self, budget: Duration) -> Result<Option<u32>>;
     /// The live, non-zombie process with this PID; None when it is gone.
     fn process(&mut self, pid: u32) -> Result<Option<Process>>;
     /// Live, non-zombie direct children of `pid`.
@@ -141,6 +148,8 @@ pub trait HelperOs {
     fn image(&mut self, pid: u32) -> Result<Image>;
     /// Signing identity of the image the process runs, even when its file is gone.
     fn running_code(&mut self, pid: u32) -> Result<start::Code>;
+    /// Where the process was started from, and whether that program still exists.
+    fn origin(&mut self, pid: u32) -> Result<start::Origin>;
     /// Signing identity of the helper file in the installed bundle.
     fn installed_code(&mut self) -> Result<start::Code>;
     /// SIGTERM to this PID. Implementations never send SIGKILL.
@@ -152,7 +161,7 @@ pub trait HelperOs {
 /// Before the bundle is replaced: launchd's helper, only when it runs exactly
 /// the helper file at this bundle's path. Read-only.
 pub fn capture<O: HelperOs>(os: &mut O, uid: u32) -> Result<Option<Process>> {
-    let Some(pid) = os.launchd_pid()? else {
+    let Some(pid) = os.launchd_pid(LAUNCHD_READ)? else {
         return Ok(None);
     };
     let Some(helper) = os.process(pid)? else {
@@ -166,7 +175,7 @@ pub fn capture<O: HelperOs>(os: &mut O, uid: u32) -> Result<Option<Process>> {
         return Ok(None);
     }
     // The image was read from this PID; it must still be launchd's same process.
-    if os.process(pid)? != Some(helper) || os.launchd_pid()? != Some(pid) {
+    if os.process(pid)? != Some(helper) || os.launchd_pid(LAUNCHD_READ)? != Some(pid) {
         return Ok(None);
     }
     Ok(Some(helper))
@@ -176,12 +185,14 @@ pub fn capture<O: HelperOs>(os: &mut O, uid: u32) -> Result<Option<Process>> {
 pub struct Waits {
     pub runtime: Duration,
     pub exit: Duration,
+    pub confirm: Duration,
 }
 impl Default for Waits {
     fn default() -> Self {
         Self {
             runtime: RUNTIME_WAIT,
             exit: EXIT_WAIT,
+            confirm: CONFIRM_WAIT,
         }
     }
 }
@@ -243,7 +254,7 @@ pub fn restart_captured<O: HelperOs, S>(
     // process, still not the bundle's file, no runtime left to interrupt.
     let signalled = if os.process(pid)? != Some(old) {
         false
-    } else if os.launchd_pid()? == Some(pid)
+    } else if os.launchd_pid(LAUNCHD_READ)? == Some(pid)
         && os.image(pid)? == Image::Other
         && os.children(pid)?.is_empty()
     {
@@ -284,8 +295,8 @@ pub struct Launchd {
 
 #[cfg(target_os = "macos")]
 impl HelperOs for Launchd {
-    fn launchd_pid(&mut self) -> Result<Option<u32>> {
-        super::health::account_helper_pid()
+    fn launchd_pid(&mut self, budget: Duration) -> Result<Option<u32>> {
+        super::health::account_helper_pid(budget)
     }
     fn process(&mut self, pid: u32) -> Result<Option<Process>> {
         native::process(pid)
@@ -298,6 +309,9 @@ impl HelperOs for Launchd {
     }
     fn running_code(&mut self, pid: u32) -> Result<start::Code> {
         native::running_code(pid)
+    }
+    fn origin(&mut self, pid: u32) -> Result<start::Origin> {
+        native::origin(pid)
     }
     fn installed_code(&mut self) -> Result<start::Code> {
         native::file_code(&self.current)
@@ -315,7 +329,11 @@ impl HelperOs for Launchd {
 
 #[cfg(target_os = "macos")]
 pub mod native {
-    use super::{classify, start::Code, FileId, Image, Kick, Mapping, Process};
+    use super::{
+        classify,
+        start::{Code, Origin},
+        FileId, Image, Kick, Mapping, Process,
+    };
     use anyhow::{bail, ensure, Context, Result};
     use std::{
         io::Read,
@@ -482,6 +500,7 @@ pub mod native {
                         device: u64::from(stat.vst_dev),
                         inode: stat.vst_ino,
                     },
+                    links: u32::from(stat.vst_nlink),
                 };
                 if !mappings.contains(&mapping) {
                     mappings.push(mapping);
@@ -515,8 +534,12 @@ pub mod native {
             size: libc::size_t,
         ) -> libc::c_int;
     }
+    const CS_OPS_STATUS: libc::c_uint = 0;
     const CS_OPS_CDHASH: libc::c_uint = 5;
     const CS_OPS_IDENTITY: libc::c_uint = 11;
+    const CS_OPS_TEAMID: libc::c_uint = 14;
+    const CS_VALID: u32 = 0x1;
+    const CS_ADHOC: u32 = 0x2;
     /// `CS_CDHASH_LEN`.
     const HASH_LENGTH: usize = 20;
 
@@ -545,28 +568,90 @@ pub mod native {
             hash.iter().any(|byte| *byte != 0),
             "process has no code directory hash"
         );
-        // An 8-byte header (type, big-endian total length), then a C string.
+        let identifier = code_text(pid, CS_OPS_IDENTITY)?;
+        let mut status = [0u8; 4];
+        code_operation(pid, CS_OPS_STATUS, &mut status)?;
+        let status = u32::from_ne_bytes(status);
+        // Ad hoc code and Apple's own programs have no team.
+        let team = (status & CS_VALID != 0 && status & CS_ADHOC == 0)
+            .then(|| code_text(pid, CS_OPS_TEAMID).ok())
+            .flatten();
+        Ok(Code {
+            identifier,
+            team,
+            hash,
+        })
+    }
+
+    /// An 8-byte header (type, big-endian total length), then a C string.
+    fn code_text(pid: u32, operation: libc::c_uint) -> Result<String> {
         let mut blob = vec![0u8; 1024];
-        code_operation(pid, CS_OPS_IDENTITY, &mut blob)?;
+        code_operation(pid, operation, &mut blob)?;
         let length = u32::from_be_bytes(blob[4..8].try_into()?) as usize;
         let text = blob
             .get(8..length)
-            .context("process has no code identifier")?;
-        let identifier = std::ffi::CStr::from_bytes_until_nul(text)?
+            .context("process code identity is empty")?;
+        let text = std::ffi::CStr::from_bytes_until_nul(text)?
             .to_str()?
             .to_owned();
-        ensure!(!identifier.is_empty(), "process has no code identifier");
-        Ok(Code { identifier, hash })
+        ensure!(!text.is_empty(), "process code identity is empty");
+        Ok(text)
+    }
+
+    /// The path the kernel executed (`KERN_PROCARGS2`: argc, then that path) and
+    /// whether the program file still exists under any name. The program is the
+    /// lowest file mapping: the loader places everything else above it.
+    pub fn origin(pid: u32) -> Result<Origin> {
+        use std::os::unix::ffi::OsStrExt;
+        ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid process ID");
+        let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        // ARG_MAX: a smaller buffer would not start at the path.
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut size = buffer.len();
+        let status = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        ensure!(
+            status == 0,
+            "process start path unavailable: {}",
+            std::io::Error::last_os_error()
+        );
+        let text = buffer
+            .get(std::mem::size_of::<libc::c_int>()..size)
+            .context("process start path unavailable")?;
+        let path = std::ffi::CStr::from_bytes_until_nul(text)?.to_bytes();
+        ensure!(
+            path.first() == Some(&b'/'),
+            "process start path unavailable"
+        );
+        let (mappings, _) = mappings(pid)?;
+        let program = mappings.first().context("process maps no program file")?;
+        Ok(Origin {
+            path: Path::new(std::ffi::OsStr::from_bytes(path)).to_path_buf(),
+            program: program.file,
+            exists: program.links != 0,
+        })
     }
 
     pub fn file_code(path: &Path) -> Result<Code> {
-        let (identifier, hash) =
+        let (identifier, team, hash) =
             crate::sidecar::supervisor::ipc::macos_peer::static_code_identity(path)?;
         ensure!(
             !identifier.is_empty() && hash.len() == HASH_LENGTH,
             "installed Sync helper has no code identity"
         );
-        Ok(Code { identifier, hash })
+        Ok(Code {
+            identifier,
+            team,
+            hash,
+        })
     }
 
     pub fn terminate(pid: u32) -> Result<()> {

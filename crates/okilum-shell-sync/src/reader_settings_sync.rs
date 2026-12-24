@@ -1965,7 +1965,9 @@ mod isolated_helper_lifecycle {
         Ok(None)
     }
 
-    pub fn restart_replaced_helper() -> anyhow::Result<Option<replaced::Outcome>> {
+    pub fn restart_replaced_helper(
+        _: &okilum_t3::NetworkAccess,
+    ) -> anyhow::Result<Option<replaced::Outcome>> {
         Ok(None)
     }
 }

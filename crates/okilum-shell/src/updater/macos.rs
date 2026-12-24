@@ -122,7 +122,7 @@ pub(super) fn refresh_sync_helper(access: okilum_t3::NetworkAccess) {
                     Err(error) => log::warn!("Sync relocation with the app failed: {error:#}"),
                 }
             }
-            match crate::reader_settings_sync::restart_replaced_helper() {
+            match crate::reader_settings_sync::restart_replaced_helper(&access) {
                 Ok(Some(Outcome::Restarted {
                     old,
                     signalled,
