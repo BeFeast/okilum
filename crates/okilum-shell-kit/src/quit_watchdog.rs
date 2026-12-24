@@ -50,8 +50,9 @@ pub const FORCED_EXIT: i32 = 124;
 /// ```
 ///
 /// A write handed to another thread needs its own guard, owned by that thread.
-/// Do not keep one in the future an observer returns: GPUI polls that after
-/// closing windows, and may drop it unfinished.
+/// A guard only holds back the watchdog, not an ordinary exit: the observer must
+/// also block until that write is done. Neither belongs in the future it returns:
+/// GPUI polls that after closing windows, and may drop it unfinished.
 #[must_use]
 pub struct Saving(());
 

@@ -1,5 +1,5 @@
 //! Per-conversation durable composer state. Disk work is serialized off the UI
-//! thread, and quit awaits a barrier behind every queued edit.
+//! thread, and quit blocks on a barrier behind every queued edit.
 use super::*;
 use super::{composer::TypedScope, message_types::DraftMetadata};
 use futures::channel::oneshot;
@@ -71,7 +71,7 @@ enum Work {
     Save(Arc<Mutex<Pending>>),
     Flush(Arc<Mutex<Pending>>, oneshot::Sender<Result<(), String>>),
     /// The guard is the worker's: a quit is not forced before it gets here,
-    /// even when GPUI stopped waiting for the reply (#4193).
+    /// even when nobody waits for the reply any more (#4193).
     Drain(oneshot::Sender<Result<(), String>>, Saving),
 }
 
@@ -182,12 +182,13 @@ fn install_shutdown(cx: &mut App) {
             let _ = view.update(cx, |view, cx| view.draft_capture(cx));
         }
         // This FIFO barrier follows work from both live and released windows.
-        let barrier = wait_for_disk(drain(), cx.background_executor());
-        async move {
-            if !matches!(barrier.await, Ok(Ok(()))) {
-                diagnostic_error!("Manager draft could not be flushed before quit");
-            }
+        // Wait here, not in the returned future: GPUI drops that after
+        // `SHUTDOWN_TIMEOUT`, `run` returns and the process exits, cutting a
+        // slower write short (#4193). The worker never needs this thread.
+        if !matches!(futures::executor::block_on(drain()), Ok(Ok(()))) {
+            diagnostic_error!("Manager draft could not be flushed before quit");
         }
+        async {}
     })
     .detach();
 }
@@ -984,6 +985,19 @@ mod tests {
         Store::new(directory, &env, "project", "thread")
     }
 
+    #[cfg(target_os = "linux")]
+    fn quit_child(test: &str, directory: &std::path::Path) -> std::process::ExitStatus {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}")])
+            .env(QUIT_DIRECTORY, directory)
+            .env("GPUI_HEADLESS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+    }
+
     /// Runs only as a subprocess: a quit that hangs while the disk is slow.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1001,7 +1015,7 @@ mod tests {
             attachments: vec![],
         });
         quit_watchdog::arm(grace, |_, _| {}).unwrap();
-        // GPUI timed out and dropped the observer's future.
+        // Nobody waits for the reply: only the worker's guard is left.
         drop(drain());
         std::thread::sleep(grace * 5);
         drop(disk);
@@ -1013,15 +1027,56 @@ mod tests {
     #[test]
     fn a_forced_quit_waits_for_the_disk_worker_to_drain() {
         let state = tempfile::tempdir().unwrap();
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("{module}::slow_drain_quit_child")])
-            .env(QUIT_DIRECTORY, state.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
+        let status = quit_child("slow_drain_quit_child", state.path());
         assert_eq!(status.code(), Some(quit_watchdog::FORCED_EXIT));
+        let saved = quit_store(state.path()).load().unwrap();
+        assert_eq!(saved.draft.text, QUIT_DRAFT);
+    }
+
+    /// Runs only as a subprocess: an ordinary quit of a real, headless GPUI app
+    /// while the disk is slow. Returning from `run` ends the process, as `main` does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slow_disk_ordinary_quit_child() {
+        let Some(directory) = std::env::var_os(QUIT_DIRECTORY) else {
+            return;
+        };
+        let store = quit_store(std::path::Path::new(&directory));
+        let writer = Writer::new(store.clone(), store.load().unwrap()).unwrap();
+        // The worker needs this lock to write. It is released only well after
+        // GPUI's limit on the futures of quit observers.
+        let pending = writer.pending.clone();
+        let (locked, wait_locked) = mpsc::channel();
+        let (quitting, wait_quitting) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _disk = pending.lock().unwrap();
+            locked.send(()).unwrap();
+            wait_quitting.recv().unwrap();
+            std::thread::sleep(gpui::SHUTDOWN_TIMEOUT * 8);
+        });
+        wait_locked.recv().unwrap();
+        writer.save(ChatDraft {
+            text: QUIT_DRAFT.into(),
+            attachments: vec![],
+        });
+        crate::platform::text_platform::application().run(move |cx| {
+            install_shutdown(cx);
+            // From the event loop: a quit before it starts would be lost.
+            cx.spawn(async move |cx| {
+                quitting.send(()).unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        std::process::exit(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ordinary_quit_waits_for_the_disk_worker_to_drain() {
+        let state = tempfile::tempdir().unwrap();
+        let status = quit_child("slow_disk_ordinary_quit_child", state.path());
+        assert_eq!(status.code(), Some(0));
         let saved = quit_store(state.path()).load().unwrap();
         assert_eq!(saved.draft.text, QUIT_DRAFT);
     }
