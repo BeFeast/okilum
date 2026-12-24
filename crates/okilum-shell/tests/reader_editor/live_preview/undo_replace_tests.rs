@@ -66,6 +66,18 @@ impl Note<'_> {
         (text, selected)
     }
 
+    /// An edit that is not typed, and the caret after it.
+    fn edit_from_outside(&mut self, range: Range<usize>, text: &str, caret: usize) {
+        let input = self
+            .reader
+            .read_with(self.visual, |reader, _| reader.editing_input());
+        input.update_in(self.visual, |input, window, cx| {
+            let edits = [(range, text.to_owned())];
+            assert!(input.replace_source_edits(&edits, caret..caret, window, cx));
+        });
+        self.visual.run_until_parked();
+    }
+
     fn ime(&mut self, live: bool, ime: Ime) {
         fn give<T: EntityInputHandler>(
             view: &mut T,
@@ -228,21 +240,17 @@ fn composing_the_same(live: bool, edit_between: bool, cx: &mut TestAppContext) {
     note.ime(live, Ime::Mark("a"));
     let before = if edit_between { "b" } else { "a" };
     if edit_between {
-        let input = note
-            .reader
-            .read_with(note.visual, |reader, _| reader.editing_input());
-        input.update_in(note.visual, |input, window, cx| {
-            assert!(input.replace_source_edits(&[(0..1, "b".into())], 1..1, window, cx));
-        });
-        note.visual.run_until_parked();
+        note.edit_from_outside(0..1, "b", 1);
     }
+    // The edit ended the composition, so its next text goes to the caret.
+    let after = if edit_between { "bá" } else { "á" };
     note.ime(live, Ime::Mark("á"));
     note.ime(live, Ime::Commit("á"));
-    assert_eq!(note.text(), "á");
+    assert_eq!(note.text(), after);
     note.press(UNDO);
     assert_eq!(note.text(), before);
     note.press(REDO);
-    assert_eq!(note.text(), "á");
+    assert_eq!(note.text(), after);
     note.press(UNDO);
     note.press(UNDO);
     assert_eq!(note.text(), if edit_between { "a" } else { "" });
@@ -261,6 +269,69 @@ fn composing_the_selected_letter_in_live_preview_keeps_it_for_undo(cx: &mut Test
 #[gpui::test]
 fn an_edit_during_a_composition_in_live_preview_stays_its_own_step(cx: &mut TestAppContext) {
     composing_the_same(true, true, cx);
+}
+
+/// `abc` with `b` composed over by `zw`.
+fn composed_note(live: bool, cx: &mut TestAppContext) -> Note<'_> {
+    let mut note = open_note("abc", live, cx);
+    note.place_caret(1);
+    note.press("shift-right");
+    note.expect("abc", 1..2);
+    note.ime(live, Ime::Mark("xy"));
+    note.ime(live, Ime::Mark("zw"));
+    assert_eq!(note.text(), "azwc");
+    note
+}
+
+/// An input method that does not know of the Undo still commits its text.
+fn undo_while_composing(live: bool, cx: &mut TestAppContext) {
+    let mut note = composed_note(live, cx);
+    note.press(UNDO);
+    note.expect("abc", 1..2);
+    note.ime(live, Ime::Commit("Q"));
+    assert_eq!(note.text(), "aQc");
+    note.press(UNDO);
+    note.expect("abc", 1..2);
+    note.press(REDO);
+    note.expect("aQc", 2..2);
+}
+
+#[gpui::test]
+fn a_commit_after_undo_in_source_replaces_no_other_text(cx: &mut TestAppContext) {
+    undo_while_composing(false, cx);
+}
+
+#[gpui::test]
+fn a_commit_after_undo_in_live_preview_replaces_no_other_text(cx: &mut TestAppContext) {
+    undo_while_composing(true, cx);
+}
+
+#[gpui::test]
+fn a_commit_after_redo_goes_to_the_caret(cx: &mut TestAppContext) {
+    let mut note = composed_note(true, cx);
+    note.press(UNDO);
+    note.press(REDO);
+    note.expect("azwc", 3..3);
+    note.ime(true, Ime::Commit("Q"));
+    assert_eq!(note.text(), "azwQc");
+}
+
+fn outside_edit_while_composing(live: bool, cx: &mut TestAppContext) {
+    let mut note = composed_note(live, cx);
+    note.edit_from_outside(0..0, "123 ", 7);
+    assert_eq!(note.text(), "123 azwc");
+    note.ime(live, Ime::Commit("Q"));
+    assert_eq!(note.text(), "123 azwQc");
+}
+
+#[gpui::test]
+fn a_commit_after_an_outside_edit_in_source_goes_to_the_caret(cx: &mut TestAppContext) {
+    outside_edit_while_composing(false, cx);
+}
+
+#[gpui::test]
+fn a_commit_after_an_outside_edit_in_live_preview_goes_to_the_caret(cx: &mut TestAppContext) {
+    outside_edit_while_composing(true, cx);
 }
 
 #[gpui::test]
