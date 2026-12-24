@@ -204,6 +204,8 @@ run_tests okilum-shell --test=reader reader_create::tests::deleted_folder_keyboa
 cargo_args=("${base_cargo_args[@]}")
 # #1731: real case-insensitive APFS note/folder rename, link rewriting and Undo.
 run_tests okilum-core --lib note_move::case_rename_native_tests::
+# #3814, #4107: deferred launch work waits for the first frame.
+run_tests okilum-shell-platform --lib after_first_frame::
 # #1729: exercise the native NSFileManager Trash and Undo path for a real folder.
 run_tests okilum-shell-platform --lib reader_trash_fs::tests::
 base_cargo_args=("${cargo_args[@]}")
