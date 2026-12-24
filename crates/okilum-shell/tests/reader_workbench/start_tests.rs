@@ -291,7 +291,7 @@ fn a_retry_drops_an_opening_from_before_it(cx: &mut TestAppContext) {
 
 /// Prints the memory of one early build and the time to keep a scrolled list
 /// in place, which runs on the UI thread.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 #[ignore = "measurement"]
 fn now_early_cost() {
@@ -306,6 +306,9 @@ fn now_early_cost() {
     start.previous_session();
     let bank = load_source_bank(&start.root, &start.opts()).unwrap();
     for _ in 0..3 {
+        // Heap freed by earlier work would hide what this build needs.
+        // SAFETY: malloc_trim only returns free memory to the system.
+        unsafe { libc::malloc_trim(0) };
         std::fs::write("/proc/self/clear_refs", "5").unwrap();
         let before = resident("VmRSS");
         let copy = bank.clone();
@@ -313,7 +316,7 @@ fn now_early_cost() {
         let early = ui::early(&copy, &start.root).unwrap();
         let (peak, after) = (resident("VmHWM"), resident("VmRSS"));
         println!(
-            "NOW memory MiB: before {before:.1}, copy +{:.1}, peak +{:.1}, kept +{:.1}",
+            "\nNOW memory MiB: before {before:.1}, copy +{:.1}, peak +{:.1}, kept +{:.1}",
             copied - before,
             peak - before,
             after - before
