@@ -10,8 +10,12 @@ on:
         default: ''
 concurrency:
   # Certification runs must finish reporting both source-pinned release gates.
+  # Each certified source has its own group. Forgejo evaluates this block before
+  # the run exists, so github.run_id is empty here: keyed on it, every
+  # certification fell into 'ordinary' and waited for the previous one (23.12:
+  # 27.5 min, 24.12: 24 min), and an ordinary manual run could cancel it.
   # Ordinary manual retries supersede only other manual runs on the same ref.
-  group: fast-${{ github.event_name }}-${{ github.ref }}-${{ inputs.certification_source != '' && github.run_id || 'ordinary' }}
+  group: fast-${{ github.event_name }}-${{ github.ref }}-${{ inputs.certification_source || 'ordinary' }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.certification_source == '' }}
 jobs:
   check:

@@ -591,6 +591,32 @@ fn the_first_frame_of_a_new_width_draws_every_row_at_its_height(cx: &mut TestApp
     assert_eq!(wide, note.view());
 }
 
+/// The host lays the flow out twice in the first frame of a new width; a
+/// press in that very frame still reaches the rows it painted (#4260).
+#[gpui::test]
+fn the_first_frame_of_a_new_width_takes_a_press(cx: &mut TestAppContext) {
+    let mut note = in_column(cx);
+    let input = note.host(|host, _| host.input().clone());
+    for width in [300., WIDE] {
+        // Before the frame: a caret move after it would draw another one.
+        input.update(note.visual, |input, cx| input.set_selected_range(0..0, cx));
+        note.settle();
+        note.column
+            .update(note.visual, |column, _| column.width = px(width));
+        note.draw();
+        let view = note.view();
+        let (at, bounds) = view[view.len() / 2];
+        assert!(at > 0);
+        let press = point(bounds.left() + px(1.), bounds.center().y);
+        note.visual.simulate_click(press, Modifiers::default());
+        let caret = input.read_with(note.visual, |input, _| input.selected_range());
+        assert!(
+            caret.is_empty() && caret.start.abs_diff(at) <= 1,
+            "{width}: a press at {at} put the caret at {caret:?}"
+        );
+    }
+}
+
 /// A side panel opened and closed twice: the paragraph at the top of the
 /// view stays there, in the first frame and after, wherever the note is
 /// scrolled. Near its end the narrow column needs more scroll than the wide

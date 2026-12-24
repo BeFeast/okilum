@@ -1,0 +1,34 @@
+# Certifies the published betas that the morning's Stable release will want, so
+# `fast / shell-full (workflow_dispatch)` is already there at 09:00 instead of
+# starting then (~25 min per source). Its script dispatches fast.yml with
+# `certification_source`, as an operator does by hand, and nothing else. The token's
+# Actions write permission is wider than that; the script is the limit.
+name: stable-night-certification
+on:
+  schedule:
+    # 03:20 Israel in winter, 04:20 in summer: a run of 25-40 minutes ends inside
+    # the night window for full CI (03:00-05:00). One tick, no retry: a source is
+    # certified at most once here, and a red one is left to a person.
+    - cron: '20 1 * * *'
+  workflow_dispatch:
+concurrency:
+  # Two overlapping runs could dispatch one source twice.
+  group: okilum-stable-night-certification
+  cancel-in-progress: false
+jobs:
+  certify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: bridge
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dispatch the first certification of each current beta
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_URL: ${{ github.server_url }}
+        run: python3 scripts/releases/stable_candidates.py --certify

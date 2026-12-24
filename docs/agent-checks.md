@@ -152,10 +152,11 @@ and open its PR there as usual. The merge gate (`devctl gate`, merged by the
 PR's author at the exact head) is in `AGENTS.md`.
 Forgejo CI does not run on PRs; main has no required status checks. Forgejo
 suites run nightly and on workflow_dispatch; pre-Stable certification remains
-source-pinned and on demand. Main pushes only mirror source and build the beta of
+source-pinned, dispatched at night or by hand. Main pushes only mirror source and build the beta of
 that exact commit for every OS.
 Ordinary fast manual retries on one ref supersede older manual runs; each
-certification dispatch has its own concurrency group and is never cancelled.
+certified source has its own concurrency group and is never cancelled, so the
+certifications of two Stable candidates run at the same time.
 
 The standard public `ubuntu-24.04` runner has 4 vCPUs. This worker lane omits
 dev/test debug symbols to keep the complete desktop and test targets within the
