@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import yaml
 
+import dispatch_inputs
 import release_lane as lane
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,7 +23,13 @@ MORNING = [
 ]
 
 
+# As Forgejo records every releases.yml dispatch; an empty build or source is left out.
+FLAGS = dict.fromkeys('linux_only linux_rollback mac_only pacman_final skip_windows supersede_pending sync_stable windows_only'
+                      .split(), 'false')
+
+
 def record(number, workflow, status, inputs):
+    inputs = {**(FLAGS if workflow == 'releases.yml' else {'run_id': '1', 'attempt': '1'}), **inputs}
     return {'index_in_repo': number, 'workflow_id': workflow, 'status': status,
             'trigger_event': 'workflow_dispatch', 'html_url': f'https://example.invalid/{number}',
             'event_payload': json.dumps({'inputs': inputs})}
@@ -51,8 +58,6 @@ class ReleaseLane(unittest.TestCase):
         self.assertEqual(lane.blockers(Api([
             (1, 'release-publish.yml', 'running', {'platform': 'appimage', 'run_id': '1'}),
             (2, 'releases.yml', 'waiting', {}),
-            # As Forgejo records the automatic refresh: declared booleans, no build.
-            (4, 'releases.yml', 'waiting', {'linux_only': 'false', 'sync_stable': 'false'}),
             (3, 'releases.yml', 'waiting', {'source': 'a' * 40})])), [])
 
     def test_a_windows_build_would_stop_the_signing_command(self):
@@ -67,7 +72,7 @@ class ReleaseLane(unittest.TestCase):
             self.assertEqual(lane.reason('releases.yml', record(1, 'releases.yml', 'running', inputs)),
                              expected, inputs)
 
-    def test_only_an_explicit_empty_mapping_is_a_mirror(self):
+    def test_only_an_explicit_mapping_is_a_mirror(self):
         mirror = record(1, 'releases.yml', 'running', {})
         self.assertIsNone(lane.reason('releases.yml', mirror))
         absent = {k: v for k, v in mirror.items() if k != 'event_payload'}
@@ -86,10 +91,11 @@ class ReleaseLane(unittest.TestCase):
         for workflow, change in (
                 ('releases.yml', {'workflow_id': 'release-publish.yml'}), ('releases.yml', {'status': 'success'}),
                 ('releases.yml', {'trigger_event': 'push'}),
-                ('releases.yml', {'event_payload': '{"inputs": {"build": 5}}'}),
-                ('releases.yml', {'event_payload': '{"inputs": {"sync_stable": "perhaps"}}'}),
+                ('releases.yml', {'event_payload': json.dumps({'inputs': {**FLAGS, 'build': 5}})}),
+                ('releases.yml', {'event_payload': json.dumps({'inputs': {**FLAGS, 'sync_stable': 'perhaps'}})}),
                 ('release-publish.yml', {'event_payload': '{"inputs": {}}'}),
-                ('release-publish.yml', {'event_payload': '{"inputs": {"platform": "other"}}'})):
+                ('release-publish.yml', {'event_payload': json.dumps(
+                    {'inputs': {'platform': 'other', 'run_id': '1', 'attempt': '1'}})})):
             with self.subTest(workflow=workflow, change=change):
                 self.assertEqual(lane.reason(workflow, {**record(1, workflow, 'running', {}), **change}), lane.UNKNOWN)
 
@@ -105,7 +111,28 @@ class ReleaseLane(unittest.TestCase):
                 runs = [record(9, workflow, 'waiting', {'platform': 'macos'})]
             return {'total_count': len(runs), 'workflow_runs': runs}
         self.assertEqual([item['run'] for item in lane.blockers(api)], [9])
-        self.assertEqual(reads, ['windows-diagnostic.yml', 'macos-release.yml', 'release-publish.yml', 'releases.yml'])
+        self.assertEqual(reads[:4], ['windows-diagnostic.yml', 'macos-release.yml', 'release-publish.yml', 'releases.yml'])
+
+    def test_inputs_other_than_the_declared_ones_are_unknown(self):
+        for workflow in ('releases.yml', 'release-publish.yml'):  # the parser agrees with YAML
+            inputs = yaml.load((ROOT / '.forgejo/workflows' / workflow).read_text(),
+                               Loader=yaml.BaseLoader)['on']['workflow_dispatch']['inputs']
+            self.assertEqual(dispatch_inputs.declared(workflow), {
+                name: value.get('default') == '' and value.get('required') != 'true' for name, value in inputs.items()})
+        for inputs in ({**FLAGS, 'build_number': '49323'}, {}, {k: v for k, v in FLAGS.items() if k != 'mac_only'}):
+            broken = {**record(1, 'releases.yml', 'running', {}), 'event_payload': json.dumps({'inputs': inputs})}
+            self.assertEqual(lane.reason('releases.yml', broken), lane.UNKNOWN, inputs)
+
+    def test_a_platform_flag_without_a_build_is_unknown(self):
+        for flag in set(FLAGS) - {'sync_stable'}:
+            broken = record(1, 'releases.yml', 'running', {flag: 'true'})
+            self.assertEqual(lane.reason('releases.yml', broken), lane.UNKNOWN, flag)
+
+    def test_free_needs_two_empty_passes(self):
+        # A source-only request ended during the first pass, having dispatched Windows.
+        windows = [(7, 'windows-diagnostic.yml', 'waiting', {})]
+        self.assertEqual([item['run'] for item in lane.check(Api([], windows))], [7])
+        self.assertEqual(lane.check(Api([], [])), [])
 
     def test_an_incomplete_inventory_is_never_free(self):
         with self.assertRaises(ValueError):

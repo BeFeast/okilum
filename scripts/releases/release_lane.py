@@ -19,6 +19,7 @@ import json
 import sys
 import time
 
+import dispatch_inputs
 import hourly_beta
 import publication
 
@@ -41,7 +42,7 @@ def active(api, workflow):
     return data['workflow_runs']
 
 
-def dispatch_inputs(run):
+def recorded_inputs(run):
     """The run's explicit inputs mapping, or None when the record does not show one."""
     payload = run.get('event_payload')
     if isinstance(payload, str):
@@ -61,8 +62,8 @@ def reason(workflow, run):
         return 'stops okilum-sign-code'
     if workflow == MAC:
         return 'will publish under the lock'
-    inputs = dispatch_inputs(run)
-    if inputs is None:
+    inputs = recorded_inputs(run)
+    if inputs is None or not dispatch_inputs.as_declared(workflow, inputs):
         return UNKNOWN
     if workflow == PUBLISH:
         platform = inputs.get('platform')
@@ -70,11 +71,14 @@ def reason(workflow, run):
             return UNKNOWN
         shared = publication.publication_group(platform) == publication.SHARED_PUBLICATION_GROUP
     else:
-        # releases.yml: a rolling Beta mirror has an inputs mapping without a build.
-        build, sync = inputs.get('build', ''), inputs.get('sync_stable', 'false')
-        if not isinstance(build, str) or sync not in ('true', 'false'):
+        # releases.yml: a rolling Beta mirror has neither a build nor any flag set.
+        build = inputs.get('build', '')
+        flags = {name: value for name, value in inputs.items() if name not in ('build', 'source')}
+        if not isinstance(build, str) or not set(flags.values()) <= {'true', 'false'}:
             return UNKNOWN
-        shared = build != '' or sync == 'true'
+        shared = build != '' or flags.pop('sync_stable') == 'true'
+        if not shared and 'true' in flags.values():
+            return UNKNOWN  # every other flag selects a promotion and needs a build
     return 'publication lock' if shared else None
 
 
@@ -88,6 +92,12 @@ def blockers(api):
                 found.append({'run': run.get('index_in_repo', 0), 'workflow': workflow,
                               'status': run.get('status'), 'reason': why, 'url': run.get('html_url')})
     return sorted(found, key=lambda item: item['run'])
+
+
+def check(api):
+    """Free only when two passes find nothing: a source-only releases.yml request can
+    dispatch a Windows build after its list was read and end before its own is."""
+    return blockers(api) or blockers(api)
 
 
 def report(found):
@@ -106,7 +116,7 @@ def main(argv=None, clock=time.monotonic, sleep=time.sleep):
     args = parser.parse_args(argv)
     deadline = clock() + args.wait * 60
     while True:
-        found = blockers(hourly_beta.api)
+        found = check(hourly_beta.api)
         if not found or clock() + POLL_SECONDS > deadline:
             break
         print(f'{len(found)} active, waiting', file=sys.stderr, flush=True)
