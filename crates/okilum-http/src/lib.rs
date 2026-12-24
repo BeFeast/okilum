@@ -317,3 +317,5 @@ mod tests;
 
 #[cfg(feature = "updates")]
 pub mod updates;
+
+pub fn q2412_control( )->u8 { 1 }
