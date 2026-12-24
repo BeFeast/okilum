@@ -85,7 +85,7 @@ fn prepare_next(cache: &mut Cache, content: Content, cx: &mut Context<Cache>) {
     let parsed = cx.observe(&content.text, |_, _, cx| cx.notify());
     cache.next = Some(Next {
         content,
-        parsed,
+        parsed: Some(parsed),
         waiting: None,
     });
     cx.notify();
@@ -110,16 +110,12 @@ fn carry(old: Option<&PageMap>, new: Option<&PageMap>, place: ListOffset) -> Lis
         })
 }
 
-fn matcher(term: &str, sensitive: bool) -> Option<regex::Regex> {
-    regex::RegexBuilder::new(&regex::escape(term))
-        .case_insensitive(!sensitive)
-        .build()
-        .ok()
-}
-
 /// The search matches in each block, if they add up to what the view found.
 fn hits(text: &TextViewState, map: &PageMap, term: &str, sensitive: bool) -> Option<Vec<usize>> {
-    let term = matcher(term, sensitive)?;
+    let term = regex::RegexBuilder::new(&regex::escape(term))
+        .case_insensitive(!sensitive)
+        .build()
+        .ok()?;
     let rendered = text.rendered_text();
     let hits: Vec<_> = map
         .block_ranges()
@@ -176,20 +172,21 @@ pub fn show_next(
         if block.is_some_and(|block| block != place.item_ix) {
             return;
         }
-        // Asked without starting a search there: that would ask for a frame,
-        // and each frame comes back here.
-        let at_top = place.item_ix == 0 && place.offset_in_item == px(0.);
-        if block.is_none() && !at_top {
-            let rendered = content.text.read(cx).rendered_text();
-            let new = matcher(term, *sensitive);
-            if new.is_some_and(|new| new.is_match(rendered.as_str())) {
-                return;
-            }
+        // Only the next page itself knows what Find finds there: its rendered text
+        // joins table cells that are searched one by one. It is parsed, so nobody
+        // has to hear from it any more, and a search there asks for no frame. It
+        // keeps its result: the same search again is no work.
+        if let Some(next) = &mut cache.next {
+            next.parsed = None;
         }
         content.text.update(cx, |state, cx| {
             state.set_search_case_sensitive(*sensitive, cx);
             state.set_search_query(term.clone(), cx);
         });
+        let at_top = place.item_ix == 0 && place.offset_in_item == px(0.);
+        if block.is_none() && !at_top && content.text.read(cx).search_status().1 > 0 {
+            return;
+        }
         let (ordinal, _) = shown.read(cx).search_status();
         let carried = old_map.zip(new_map).and_then(|(old, new)| {
             let old_hits = hits(shown.read(cx), old, term, *sensitive)?;
@@ -197,6 +194,11 @@ pub fn show_next(
             old.carry_match(new, &old_hits, &new_hits, ordinal)
         });
         current = carried.map_or(ordinal, |(_, number)| number);
+    } else {
+        // Find was closed while the page waited.
+        content
+            .text
+            .update(cx, |state, cx| state.set_search_query("", cx));
     }
     let focused = shown.read(cx).focus_handle().is_focused(window);
     let wish = navigation.wished(cache.content.as_ref(), &shown, cx);

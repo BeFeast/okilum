@@ -222,12 +222,20 @@ steps:
     changed_from: read-with-find-open
     min_changed_pixels: 0
     max_changed_pixels: 1600
-  - id: close-find
+  # Back to where the list is in view, but not to the top: the page still waits.
+  - id: the-list-is-still-the-old-one
+    scroll: [680, 400, -375]
+    wait: 2
+    text_order: [Harbor path, Meadow path]
+    text_absent: [Lantern path, Sleep routine]
+  # Escape empties the field first. That is all it takes; nothing is scrolled or
+  # clicked after it.
+  - id: escape-releases-the-page
     keys: [Escape]
-    wait: 3
-    text: Second log line
-    text_absent: Lantern path
-  # Control: the page with the new notes is there, above the place.
+    wait: 1
+    wait_for_text: 5
+    text_order: [Harbor path, Lantern path, Meadow path]
+    text_absent: Sleep routine
   - id: the-lists-have-the-new-notes
     scroll: [680, 400, -20000]
     wait: 1
@@ -287,3 +295,29 @@ steps:
     text: 1 of 2
   - id: the-new-match-is-shown
     text: Zephyr path
+  # And the third way out: closing Find with the word still in it.
+  - id: clear-the-field-once-more
+    keys: [a]
+    mods: [ctrl]
+  - id: find-nothing-in-the-lists
+    type: xylem
+    type_delay_ms: 60
+    wait: 2
+    region: *count
+    text: No matches
+  - id: the-list-waits-again
+    vault_create:
+      path: state/health/sleep/Xylem.md
+      source: |
+        # Xylem path
+    wait: 8
+    text: [Zephyr path, Opening words]
+    text_absent: [Xylem path, Sleep routine]
+  - id: closing-find-releases-the-page
+    click: [1053, 74]
+    wait: 1
+    wait_for_text: 5
+    # The column of the text: the same click also opens the menu behind the bar.
+    region: [280, 90, 500, 650]
+    text: [Xylem path, Zephyr path, Opening words]
+    text_absent: Sleep routine
