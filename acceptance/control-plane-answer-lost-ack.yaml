@@ -67,15 +67,8 @@ steps:
     t3_lost_acks: 1
     restart: session
     wait: 3
-  - id: reopen-picker
-    keys: [p]
-    mods: [ctrl, alt]
-    wait: 2
-    text: Cypress Desk
-  - id: reopen-dashboard
-    keys: [Return]
-    wait: 3
-    text: Choose release timing
+    # The session ended on the project's Dashboard, so it restores there.
+    text_order: [Cypress Desk, Choose release timing]
   - id: reopen-topic-unconfirmed
     region: [0, 38, 800, 710]
     open_url: okilum://control-plane?v=1&topic=cypress%2Fissue-2

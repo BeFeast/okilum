@@ -211,6 +211,10 @@ Word geometry:
   an underline is checked under the right word, with neighbouring words as controls
   (`acceptance/spelling-read-highlight.yaml`). `result.json` records each region and count.
 
+`text_absent` proves nothing until OCR has read that text on screen: show it in an earlier
+step first (the OCR is English-only and case-sensitive). Find rows with `click_word`, not
+fixed pixels, and look at a passing run's screenshots too.
+
 10. Run affected scenarios before pushing; during the direct-session experiment this own smoke replaces the daytime PR/CI gate.
 
 ## Merge gate
