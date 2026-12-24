@@ -1,8 +1,9 @@
-"""Every test filter in check-macos.sh selects a test that exists in its target.
+"""Every test filter in check-macos.sh and macos-release.yml selects an existing test.
 
 The native suite fails when a filter matches nothing, but only after an hour on a
 hosted Mac. Moving a suite from a crate's `src` to its `tests` harness is enough to
 cause that (#4178), so resolve the filters from the sources here, without Cargo.
+The release workflow calls Cargo directly, where a stale filter passes silently.
 Platform `cfg` gates are not evaluated: a Linux-only test still counts as a match.
 """
 from pathlib import Path
@@ -75,17 +76,44 @@ def target_tests(root, package, target):
     return names
 
 
-def filters(script):
-    """(package, target, filter, exact) of each run_tests call, with `for` loops expanded."""
+def expand_loops(script):
+    """Join continued lines and unroll the unindented `for name in ...` loops."""
     script = script.replace('\\\n', ' ')
-    script = re.sub(
+    return re.sub(
         r'^for (\w+) in ([^;\n]+); do\n(.*?)^done$',
         lambda loop: ''.join(
             loop[3].replace('${' + loop[1] + '}', value).replace('$' + loop[1], value)
             for value in loop[2].split()),
         script, flags=re.M | re.S)
-    for call in re.findall(r'^ *run_tests (.+)$', script, re.M):
+
+
+def filters(script):
+    """(package, target, filter, exact) of each run_tests call, with `for` loops expanded."""
+    for call in re.findall(r'^ *run_tests (.+)$', expand_loops(script), re.M):
         package, target, name, *rest = shlex.split(call)
+        yield package, target, name, '--exact' in rest
+
+
+def workflow_filters(workflow):
+    """The same for each direct `cargo test` call in the run blocks of a workflow."""
+    script = expand_loops(re.sub(r'^ {10}', '', workflow, flags=re.M))
+    for call in re.findall(r'^[^#\n]*\bcargo test (.+)$', script, re.M):
+        words = shlex.split(call)
+        end = words.index('--')
+        words, rest = words[:end], words[end + 1:]
+        # Without a target Cargo skips the harnesses behind `required-features`.
+        package, target, names = None, '--lib', []
+        while words:
+            word = words.pop(0)
+            if word == '-p':
+                package = words.pop(0)
+            elif word == '--test':
+                target = '--test=' + words.pop(0)
+            elif word in ('--target', '--features', '--config'):
+                words.pop(0)
+            elif not word.startswith('--'):
+                names.append(word)
+        name, = names
         yield package, target, name, '--exact' in rest
 
 
@@ -107,6 +135,32 @@ class MacosTestFilters(unittest.TestCase):
         self.assertGreater(len(calls), 50)
         self.assertFalse([call for call in calls if '$' in call[2]])
         self.assertEqual(unmatched(ROOT, calls), [])
+
+    def test_every_release_workflow_filter_selects_an_existing_test(self):
+        workflow = (ROOT / '.forgejo/workflows/macos-release.yml').read_text(encoding='utf-8')
+        calls = list(workflow_filters(workflow))
+        self.assertGreater(len(calls), 8)
+        self.assertFalse([call for call in calls if '$' in call[2]])
+        self.assertEqual(unmatched(ROOT, calls), [])
+
+    def test_workflow_calls_are_read_with_their_target_and_loops(self):
+        workflow = '''
+      - run: |
+          # cargo test -p demo commented -- --exact
+          for name in \\
+            one \\
+            two; do
+            cargo test --release --target t -p demo --lib "suite::$name" -- --exact
+          done
+          env A="$PWD/b" cargo test -p demo moved::tests -- --test-threads=1 || exit "$?"
+          cargo test --config a.b=true -p demo --features f --test reader moved::tests -- --test-threads=1
+'''
+        self.assertEqual(list(workflow_filters(workflow)), [
+            ('demo', '--lib', 'suite::one', True),
+            ('demo', '--lib', 'suite::two', True),
+            ('demo', '--lib', 'moved::tests', False),
+            ('demo', '--test=reader', 'moved::tests', False),
+        ])
 
     def test_a_suite_moved_out_of_the_library_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
