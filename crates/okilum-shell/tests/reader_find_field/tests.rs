@@ -591,3 +591,98 @@ fn drawing_details_remains_actionable_from_overflow(cx: &mut TestAppContext) {
         "overflow exposes the drawing details"
     );
 }
+
+/// The note's Find bar floats over the header, so ✕ covers the "…" button.
+/// That menu opens on the press: the press on ✕ must not reach it (#4236).
+#[gpui::test]
+fn note_find_bar_close_click_does_not_open_the_menu_beneath(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = fixture(cx, "note.md");
+    reader.update(visual, |reader| reader.open_find());
+    visual.run_until_parked();
+    let close = measured_bounds(visual, "find-close").unwrap().center();
+    let more = measured_bounds(visual, "document-more").unwrap();
+    assert!(
+        more.contains(&close),
+        "control: ✕ at {close:?} lies over the menu button {more:?}"
+    );
+    let field = visual.update(|window, cx| window.focused(cx).unwrap());
+
+    visual.simulate_mouse_move(close, None, Modifiers::default());
+    visual.simulate_mouse_down(close, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert!(
+        visual.update(|window, _| field.is_focused(window)),
+        "the press on ✕ opened the menu beneath, which took the focus"
+    );
+    visual.simulate_mouse_up(close, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert!(
+        measured_bounds(visual, "find-bar").is_none(),
+        "✕ closes Find"
+    );
+    assert!(
+        reader.update(visual, |reader| reader.focused()),
+        "focus returns to the note"
+    );
+
+    // The same point now belongs to the menu button. One click opens its menu,
+    // which also shows that the focus check above can see an open menu.
+    visual.simulate_click(close, Modifiers::default());
+    visual.run_until_parked();
+    assert!(
+        !reader.update(visual, |reader| reader.focused()),
+        "control: with Find closed the menu button works"
+    );
+}
+
+/// Every control of the bar, not only ✕, keeps its click from the header.
+#[gpui::test]
+fn note_find_bar_controls_do_not_click_the_header_beneath(cx: &mut TestAppContext) {
+    let (reader, visual, _temp) = fixture(cx, "note.md");
+    reader.update(visual, |reader| reader.open_find());
+    visual.run_until_parked();
+    visual.simulate_input("body");
+    visual.run_until_parked();
+    let state = |visual: &mut VisualTestContext| {
+        (
+            measured_bounds(visual, "find-bar").is_some(),
+            measured_bounds(visual, "reader-notes-panel"),
+            reader.read_with(visual, |reader| reader.editing_input().is_some()),
+            visual.update(|_, cx| okilum_shell_kit::reader_ui_state::full_note_width(cx)),
+        )
+    };
+    let before = state(visual);
+    assert!(before.0, "control: Find is open");
+    let field = visual.update(|window, cx| window.focused(cx).unwrap());
+    let mut covering = 0;
+    // The query comes last: its right end is the clear button.
+    for id in [
+        "find-prev",
+        "find-next",
+        "find-case-sensitive",
+        "viewer-find-query",
+    ] {
+        let bounds = measured_bounds(visual, id).unwrap();
+        let point = if id == "viewer-find-query" {
+            gpui::point(bounds.right() - px(20.), bounds.center().y)
+        } else {
+            bounds.center()
+        };
+        for header in ["reader-maximize-note", "note-width", "document-more"] {
+            covering += usize::from(
+                measured_bounds(visual, header).is_some_and(|button| button.contains(&point)),
+            );
+        }
+        visual.simulate_click(point, Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(state(visual), before, "{id} acted on the header beneath");
+        assert!(
+            visual.update(|window, _| field.is_focused(window)),
+            "{id} moved the focus out of the Find field"
+        );
+    }
+    assert!(
+        covering > 0,
+        "control: a bar control lies over a header button"
+    );
+}
