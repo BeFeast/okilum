@@ -1014,6 +1014,15 @@ fn proc_stat_info_in(proc_root: &Path, pid: u32) -> Option<(char, u32, u64)> {
     Some((state, ppid, starttime))
 }
 
+/// `<pid>:<start time>`: how APPLY recognises this process, and no other one that
+/// gets the same PID later. Only the PID if /proc cannot tell.
+pub(crate) fn process_identity(pid: u32) -> String {
+    match proc_stat_info_in(Path::new("/proc"), pid) {
+        Some((_, _, start)) => format!("{pid}:{start}"),
+        None => pid.to_string(),
+    }
+}
+
 pub(crate) fn process_alive_in(proc_root: &Path, pid: u32, expected_start: u64) -> bool {
     if pid == 0 {
         return false;

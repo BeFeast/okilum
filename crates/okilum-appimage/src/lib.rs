@@ -835,7 +835,7 @@ impl Staged {
         use std::os::fd::AsRawFd;
         let mut command = helper_command(apply_script());
         command
-            .arg(std::process::id().to_string())
+            .arg(recovery::process_identity(std::process::id()))
             .arg(&self.target.path)
             .arg(dir)
             .arg(&self.release.sha256)
@@ -1272,8 +1272,10 @@ updated_polls=4
 handed_over=75
 # quit_watchdog::FORCED_EXIT
 forced_exit=124
-# Seconds for the old process to close: then the update is refused, and later
-# this helper gives up.
+# Rounds of about a second for the old process to close: then the update is
+# refused, and later this helper gives up. Approximate, as each round also takes
+# the time of its look. /proc/uptime, the only clock without another tool, goes
+# on during suspend: a lid closed meanwhile would use up both limits.
 close_limit=120
 close_give_up=3600
 write_state() {
@@ -1495,11 +1497,22 @@ if test -e /dev/fd/8; then
 fi
 # A pending save can take longer than the limit and is never interrupted. The
 # update is refused then, but the user still asked for a restart: start the
-# installed version once the old process has gone (#4258). Its start time keeps a
-# reused PID from holding this helper.
-old_info=$(proc_stat_info "$pid") || old_info="gone 0"
+# installed version once the old process has gone (#4258). That process gave its
+# own start time, so another one that got its PID, even before the first look,
+# never holds this helper. Without a start time nothing tells them apart: wait
+# only for the first limit then, and start nothing.
+old_start=
+case $pid in *:*) old_start=${pid#*:}; pid=${pid%%:*} ;; esac
+test -n "$old_start" || close_give_up=$close_limit
+old_alive() {
+    kill -0 "$pid" 2>/dev/null || return 1
+    test -n "$old_start" || return 0
+    old_info=$(proc_stat_info "$pid") || return 1
+    case $old_info in Z*|X*) return 1 ;; esac
+    test "${old_info#* }" = "$old_start"
+}
 n=0
-while child_alive "$pid" "${old_info#* }"; do
+while old_alive; do
     n=$((n+1))
     test "$n" -ne $((close_limit+1)) || echo 'Shutdown timed out; original retained' || :
     test "$n" -le "$close_give_up" || { echo 'Okilum is still closing; nothing was started'; exit 1; }
@@ -2428,7 +2441,13 @@ mod tests {
 
     #[test]
     fn shutdown_timeout_and_term_remove_only_the_unapplied_backup_link() {
-        for signal in [false, true] {
+        let own = std::process::id();
+        // An older caller passes only the PID.
+        for (signal, old) in [
+            (false, recovery::process_identity(own)),
+            (false, own.to_string()),
+            (true, recovery::process_identity(own)),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("Okilum.AppImage");
             executable(&target, b"original");
@@ -2451,7 +2470,7 @@ mod tests {
             }
             let log = File::create(stage.path().join("apply.log")).unwrap();
             let mut child = Command::new("/bin/sh")
-                .args(["-c", &body, "test", &std::process::id().to_string()])
+                .args(["-c", &body, "test", &old])
                 .arg(&target)
                 .arg(stage.path())
                 .args(["unused", "unused"])
@@ -2846,8 +2865,8 @@ trace_stage shell-start
         let mut body = apply_script().to_string();
         for (before, after) in [
             (
-                "n=0\nwhile child_alive",
-                "trace_stage shutdown-wait\nn=0\nwhile child_alive",
+                "n=0\nwhile old_alive",
+                "trace_stage shutdown-wait\nn=0\nwhile old_alive",
             ),
             (
                 "# Revalidate both",

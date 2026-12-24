@@ -271,37 +271,70 @@ fn a_refusal_is_reported_each_time_and_never_after_a_later_update() {
     assert_eq!(seen, format!("v2|unset|{}\n", stage.display()));
 }
 
-/// A save keeps the old process alive beyond the limit (#4258). The installed
-/// version starts once, unchanged, and only after that process has gone.
-#[test]
-fn a_close_beyond_the_limit_refuses_the_update_but_starts_okilum_again() {
-    const IMAGE: &[u8] = br#"#!/bin/sh
-readlink "/proc/$(cat "$OUT/old-pid")/exe" >/dev/null 2>&1 && echo early >> "$OUT/launched"
-printf '%s|%s\n' "${OKILUM_APPIMAGE_UPDATE_REFUSED-unset}" "$2" >> "$OUT/launched"
-exit 0
-"#;
+/// APPLY as `old`, the process to wait for, armed it. With short limits.
+fn apply_script_for(old: &str) -> String {
     let mut script = crate::apply_script().to_owned();
     for (real, short) in [
-        (
-            "pid=$1; target=",
-            "/usr/bin/sleep 3 9>&- & pid=$!; echo $pid > \"$OUT/old-pid\"; target=",
-        ),
         ("close_limit=120", "close_limit=1"),
+        ("close_give_up=3600", "close_give_up=6"),
     ] {
         assert_eq!(script.matches(real).count(), 1, "{real}");
         script = script.replace(real, short);
     }
+    format!("shift; set -- {old} \"$@\"\n{script}")
+}
+
+/// A save keeps the old process alive beyond the limit (#4258). The installed
+/// version starts once, unchanged, and only after that process has gone.
+#[test]
+fn a_close_beyond_the_limit_refuses_the_update_but_starts_okilum_again() {
+    let mut old = Command::new("sleep").arg("3").spawn().unwrap();
+    let script = apply_script_for(&process_identity(old.id()));
     let started = Instant::now();
-    let (dir, stage) = apply_pre_swap_refusal_with(&script, IMAGE, "", |_, _| {});
-    assert!(started.elapsed() >= Duration::from_secs(3));
+    let (dir, stage) = apply_pre_swap_refusal_with(&script, STARTS_IMAGE, "", |_, _| {});
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    // The helper waited for it: nothing else has.
+    assert!(old.try_wait().unwrap().is_some());
     let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
     assert_eq!(launched, "slow-close|path with spaces\n");
     let target = dir.path().join("Okilum.AppImage");
-    assert_eq!(fs::read(&target).unwrap(), IMAGE);
+    assert_eq!(fs::read(&target).unwrap(), STARTS_IMAGE);
     assert_eq!(fs::metadata(&target).unwrap().nlink(), 1);
     assert!(!dir.path().join("dialog").exists());
     let log = fs::read_to_string(stage.join("apply.log")).unwrap();
     assert!(log.contains("Shutdown timed out"), "{log}");
+}
+
+const STARTS_IMAGE: &[u8] = br#"#!/bin/sh
+printf '%s|%s\n' "${OKILUM_APPIMAGE_UPDATE_REFUSED-unset}" "$2" >> "$OUT/launched"
+exit 0
+"#;
+
+/// Another process has the old one's PID before the helper looks for the first
+/// time. The helper goes on at once instead of waiting for that process.
+#[test]
+fn a_pid_reused_before_the_first_look_is_not_waited_for() {
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let identity = process_identity(other.id());
+    let (pid, start) = identity.split_once(':').unwrap();
+    let old = format!("{pid}:{}", start.parse::<u64>().unwrap() - 1);
+    let started = Instant::now();
+    let (dir, stage) = apply_pre_swap_refusal_with(
+        &apply_script_for(&old),
+        STARTS_IMAGE,
+        "",
+        tamper_staged_image,
+    );
+    let elapsed = started.elapsed();
+    let alive = other.try_wait().unwrap().is_none();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(alive, "control: the other process ran all the time");
+    let launched = fs::read_to_string(dir.path().join("launched")).unwrap();
+    // The check that follows the wait, not the refusal for a slow close.
+    assert_eq!(launched, "download-damaged|path with spaces\n");
+    let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+    assert!(!log.contains("Shutdown timed out"), "{elapsed:?}: {log}");
 }
 
 /// The user quit within the watch and the quit limit ended a stuck teardown

@@ -168,8 +168,10 @@ completed stage missing either required checksum receipt (`expected-sha256` or
 refused fail-closed, leaving both the installed AppImage and the backup untouched. A crash before arming leaves
 the installed file intact. If the old process needs more than 120 seconds to close,
 for example for a slow save, the update is refused (`slow-close`), but the helper
-goes on waiting, for at most an hour, and starts the installed version once that
-process has gone (#4258). It holds the update lock meanwhile. Crash
+goes on waiting, for about an hour at most, and starts the installed version once
+that process has gone (#4258). It holds the update lock meanwhile. Okilum passes its
+PID with its start time, so another process that gets the PID is never waited for.
+Crash
 recovery does not silently install an unconfirmed/stale staged download.
 
 ## Which build starts, and why a rollback needs no repair (#4238)
