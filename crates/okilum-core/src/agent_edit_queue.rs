@@ -204,12 +204,13 @@ impl DocumentQueue {
     }
 
     fn remap_for_text_change(&mut self, path: &str, old_text: &str, new_text: &str) {
-        if let Some(spans) = replace_spans(old_text, new_text) {
+        if old_text != new_text {
             for item in self.items.iter_mut().filter(|item| item.path == path) {
                 if item.target_deleted {
                     continue;
                 }
-                match follow_change(item.byte_range[0]..item.byte_range[1], spans) {
+                let range = item.byte_range[0]..item.byte_range[1];
+                match follow_text(range, &item.quote, old_text, new_text) {
                     RemapOutcome::Active(next) => item.byte_range = [next.start, next.end],
                     RemapOutcome::TargetDeleted => item.target_deleted = true,
                 }
@@ -334,6 +335,57 @@ pub fn remap_byte_range(range: Range<usize>, replace: TextReplace) -> RemapOutco
         return RemapOutcome::TargetDeleted;
     }
     RemapOutcome::TargetDeleted
+}
+
+/// Where the `quote` at `range` of `old` is in `new`, or `TargetDeleted` when
+/// its place cannot be told. The spans take the change for one edit. It can be
+/// several, and then a repeat of the quote may stand where the target would
+/// be. So a repeated quote moves only if at most one character was removed and
+/// one typed, as in the editor, or if its whole lines are the same and
+/// - no occurrence was touched, so none appeared, went or changed its place
+///   among the others, or
+/// - neither text has these lines twice.
+fn follow_text(range: Range<usize>, quote: &str, old: &str, new: &str) -> RemapOutcome {
+    let Some(spans) = replace_spans(old, new) else {
+        return RemapOutcome::Active(range);
+    };
+    let RemapOutcome::Active(at) = follow_change(range.clone(), spans) else {
+        return RemapOutcome::TargetDeleted;
+    };
+    let unique = || only_occurrence(old, quote).is_some() && only_occurrence(new, quote).is_some();
+    let typed = |span: &TextReplace| {
+        let one = |text: &str| text.chars().nth(1).is_none();
+        one(&old[span.start..span.old_end]) && one(&new[span.start..span.new_end])
+    };
+    let untouched = |span: &TextReplace| {
+        let outside =
+            |text, end| occurrences(text, quote).all(|at| at.end <= span.start || end <= at.start);
+        outside(old, span.old_end) && outside(new, span.new_end)
+    };
+    let certain = unique()
+        || spans.iter().all(typed)
+        || same_lines(old, &range, new, &at, spans.iter().all(untouched));
+    match certain {
+        true => RemapOutcome::Active(at),
+        false => RemapOutcome::TargetDeleted,
+    }
+}
+
+/// Whether the whole lines around `a_at` and `b_at` are the same text, with the
+/// range at the same place in it. Unless `repeated` lines are fine, neither
+/// text may have them twice.
+fn same_lines(a: &str, a_at: &Range<usize>, b: &str, b_at: &Range<usize>, repeated: bool) -> bool {
+    fn lines<'a>(text: &'a str, at: &Range<usize>) -> (Range<usize>, &'a str) {
+        let start = text[..at.start].rfind('\n').map_or(0, |end| end + 1);
+        let end = text[at.end..].find('\n').map_or(text.len(), |n| at.end + n);
+        (start..end, &text[start..end])
+    }
+    let ((a_lines, block), (b_lines, other)) = (lines(a, a_at), lines(b, b_at));
+    let once =
+        |text: &str| only(occurrences(text, block).filter(|at| lines(text, at).0 == *at)).is_some();
+    block == other
+        && a_at.start - a_lines.start == b_at.start - b_lines.start
+        && (repeated || (once(a) && once(b)))
 }
 
 /// Where `range` of the old text is after the change `spans` describe, or
@@ -1021,6 +1073,123 @@ mod tests {
         // A quote that was and is unique has one, whatever else changed.
         let queue = queued_on_line("a\nBETA\nc", "BETA", "BETA");
         assert_eq!(target_line(&queue, "A\nx\nBETA\nC"), Ok("BETA"));
+    }
+
+    #[test]
+    fn two_outside_edits_never_move_an_edit_to_a_repeat() {
+        for (source, line, word, disk) in [
+            (
+                "TODO one\nTODO two\n",
+                "TODO two",
+                "TODO",
+                "X TODO one\nTODO two\nOTHER TODO two\n",
+            ),
+            (
+                "ДЕЛО é\r\nДЕЛО 😀\r\n",
+                "ДЕЛО 😀",
+                "ДЕЛО",
+                "Ж ДЕЛО é\r\nДЕЛО 😀\r\nДРУГОЕ ДЕЛО 😀\r\n",
+            ),
+            // The target went, and a change made its neighbour end like it.
+            ("a TODO x\nb TODO x\n", "b TODO x", "TODO", "c TODO x\n"),
+            // The target's line went and the next one changed, or the
+            // target's own line changed.
+            (
+                "X TODO a\nX TODO aa\nX TODO b\n",
+                "X TODO aa",
+                "TODO",
+                "X TODO a\nX TODO b\nb\nTODO b\n",
+            ),
+            // One insertion above, or one word above and two lines below.
+            (
+                "TODO a\nTODO b\n",
+                "TODO b",
+                "TODO",
+                "X TODO a\nTODO b\nTODO a\nTODO b\n",
+            ),
+        ] {
+            let queue = queued_on_line(source, line, word);
+            let error = target_line(&queue, disk).unwrap_err();
+            assert!(error.contains("queue it again"), "{error}");
+            // Nor when the queue follows the note first, as it does when
+            // another selection is queued before Send.
+            let mut queue = queue;
+            queue.note_text_changed("n.md", disk);
+            assert!(queue.items[0].target_deleted, "{disk}");
+        }
+    }
+
+    #[test]
+    fn one_outside_edit_elsewhere_keeps_a_repeated_target() {
+        // Lines that are all alike, and an edit that has none of them.
+        let queue = queued_on_line("- TODO\n- TODO\nend\n", "- TODO", "TODO");
+        let disk = "- TODO\n- TODO\nthe end\n";
+        let packet = queue.checked_batch("n.md", Some(disk.as_bytes())).unwrap();
+        assert_eq!(packet.items[0].byte_range, [2, 6]);
+        // A new line with the same word: the target's own line tells it.
+        let queue = queued_on_line("TODO one\nTODO two\n", "TODO two", "TODO");
+        assert_eq!(
+            target_line(&queue, "TODO new\nTODO one\nTODO two\n"),
+            Ok("TODO two")
+        );
+        // The same word typed letter by letter below two equal lines.
+        let mut queue = queued_on_line("- TODO\n- TODO\n", "- TODO", "TODO");
+        for end in 1..=4 {
+            let text = format!("- TODO\n- TODO\n{}", &"TODO"[..end]);
+            assert!(queue.note_text_changed("n.md", &text));
+            assert_eq!(queue.items[0].byte_range, [2, 6]);
+            assert!(!queue.items[0].target_deleted, "{text}");
+        }
+    }
+
+    #[test]
+    fn random_outside_edits_target_the_same_line_or_nothing() {
+        let mut seed = 0x4280_u64;
+        let mut below = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % limit
+        };
+        let pool = ["TODO a", "TODO b", "X TODO a", "X TODO b", "b", "é TODO b"];
+        let mut sent = 0;
+        for _ in 0..20_000 {
+            let before: Vec<&str> = (0..1 + below(4)).map(|_| pool[below(6)]).collect();
+            let target = below(before.len());
+            if !before[target].contains("TODO") {
+                continue;
+            }
+            let mut after = before.clone();
+            for _ in 0..1 + below(3) {
+                let at = below(after.len() + 1);
+                match below(3) {
+                    0 => after.insert(at, pool[below(6)]),
+                    _ if at == after.len() => {}
+                    1 => after[at] = pool[below(6)],
+                    _ => drop(after.remove(at)),
+                }
+            }
+            let start: usize = before[..target].iter().map(|line| line.len() + 1).sum();
+            let start = start + before[target].find("TODO").unwrap();
+            let (source, disk) = (before.join("\n"), after.join("\n"));
+            let range = start..start + 4;
+            let pending = DocumentQueue::pending("n.md", &source, range, "TODO".into()).unwrap();
+            let mut queue = DocumentQueue::default();
+            queue.adopt(&pending, "do it").unwrap();
+            let Ok(line) = target_line(&queue, &disk) else {
+                continue;
+            };
+            let count = |text: &str| text.matches("TODO").count();
+            // A change of one character is taken for one edit.
+            let one_edit = single_replace_span(&source, &disk).is_none_or(|span| {
+                span.old_end <= span.start + 2 && span.new_end <= span.start + 2
+            });
+            if (count(&source), count(&disk)) != (1, 1) && !one_edit {
+                sent += 1;
+                assert_eq!(line, before[target], "{source:?} -> {disk:?}");
+            }
+        }
+        assert!(sent > 1_000, "{sent}");
     }
 
     #[test]

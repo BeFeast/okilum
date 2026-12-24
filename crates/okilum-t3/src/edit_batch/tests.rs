@@ -301,6 +301,63 @@ fn a_changed_batch_after_a_lost_reply_starts_a_session_only_by_choice() {
 }
 
 #[test]
+fn alternating_between_two_tried_versions_resumes_the_session_of_each() {
+    let state = tempfile::tempdir().unwrap();
+    let calls = Calls::default();
+    let seen = calls.clone();
+    // Every launch is another session, and no reply to a message arrives.
+    let server = fake_t3_with_tools(current_tools(), move |tool, args| {
+        let mut calls = seen.lock().unwrap();
+        calls.push((tool.to_owned(), args.clone()));
+        let launches = calls.iter().filter(|(t, _)| t == "t3_thread_launch");
+        match tool {
+            "t3_thread_launch" => structured(json!({
+                "threadId": format!("mcp:{}", launches.count()),
+                "projectId": "brain", "runId": null, "status": null
+            })),
+            "t3_thread_read" => structured(json!({
+                "thread": { "threadId": args["threadId"], "projectId": "brain" }
+            })),
+            _ => structured(json!({ "threadId": args["threadId"] })),
+        }
+    });
+    let gateway = gateway(&server, Some(token("good")));
+    let first = packet();
+    let second = after_note_change(&first);
+    let send = |packet: &BatchPacket, beside: &[String]| {
+        dispatch(
+            state.path(),
+            &server.origin,
+            "brain",
+            &again(packet),
+            beside,
+            &gateway,
+        )
+        .unwrap_err()
+    };
+    assert_eq!(unconfirmed(&send(&first, &[])), ["mcp:1"]);
+    assert_eq!(needs_choice(&send(&second, &[])), ["mcp:1"]);
+    let chosen = send(&second, &["mcp:1".to_owned()]);
+    assert!(unconfirmed(&chosen).contains(&"mcp:2"), "{chosen:?}");
+    for _ in 0..2 {
+        assert!(unconfirmed(&send(&first, &[])).contains(&"mcp:1"));
+        assert!(unconfirmed(&send(&second, &[])).contains(&"mcp:2"));
+    }
+    assert_eq!(named(&calls, "t3_thread_launch").len(), 2);
+    let messages = named(&calls, "t3_thread_send");
+    assert_eq!(messages.len(), 6);
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(message, &messages[index % 2], "same session, text and id");
+    }
+    // A third version names both sessions, and one of them is not enough.
+    let third = with_added_item(&second);
+    let error = send(&third, &["mcp:2".to_owned()]);
+    let mut both = needs_choice(&error);
+    both.sort_unstable();
+    assert_eq!(both, ["mcp:1", "mcp:2"]);
+}
+
+#[test]
 fn an_unconfirmed_batch_stays_unconfirmed_while_t3_is_away() {
     let state = tempfile::tempdir().unwrap();
     let (server, _calls) = t3(1);
