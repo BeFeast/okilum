@@ -72,9 +72,12 @@ fn document_fonts_persist_and_missing_fonts_fall_back_without_rewriting(cx: &mut
         reader_ui_state::install(directory.path(), cx);
         assert_eq!(note(cx), brand::MONO_FONT);
         assert_eq!(code(cx), brand::SANS_FONT);
-        if LAZY_CATALOG {
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
             let fonts = cx.global::<DocumentFonts>();
-            assert!(fonts.catalog.get().is_none());
+            assert!(
+                fonts.catalog.get().is_none(),
+                "bundled fonts enumerated the system fonts"
+            );
             assert!(fonts.pending.take().is_none());
         }
         let style = document_style(cx);

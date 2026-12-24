@@ -1629,10 +1629,9 @@ pub fn run() {
         }
 
         // Sync serving, editor icons, CLI install and temp search-session cleanup
-        // wait for the first window. On macOS they also wait for its first frame:
-        // a real vault presents it tens of ms after the window opens (#4107).
-        // Elsewhere the menus belong to that frame.
-        let moment = if cfg!(target_os = "macos") {
+        // wait for the first window, and on Linux (#3563) and macOS (#4107) wait
+        // for its first frame. Elsewhere the menus belong to that frame.
+        let moment = if cfg!(any(target_os = "macos", target_os = "linux")) {
             after_first_frame::Moment::FirstFrame
         } else {
             after_first_frame::Moment::WindowCreated

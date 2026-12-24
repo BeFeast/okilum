@@ -16,6 +16,7 @@
 //! these edits may run.
 use gpui::App;
 use gpui_base::input::{TypedEdit, TypedText, TypedTextHook};
+use okilum_core::source_projection::revision::Text;
 use okilum_shell_editor::reader_editor::{
     lists::{self, Edit, ListEdit},
     rope_text,
@@ -307,18 +308,20 @@ fn code_pair_char(ch: char) -> bool {
     matches!(ch, '(' | '[' | '{' | ')' | ']' | '}' | '"' | '\'' | '`')
 }
 
-/// What typing `ch` at `selection` inside `block` does instead of plain
+/// What typing `ch` at `selection` inside a block of `language` does instead of plain
 /// typing: wrap the selection, type over the closer at the caret, or close a
 /// pair. One Undo step takes the whole change back.
-fn typed(text: &str, block: &Block, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+///
+/// Reads only the caret's line, never the whole note (#3564).
+fn typed(
+    text: &Text,
+    language: Option<&str>,
+    selection: Range<usize>,
+    ch: char,
+) -> Option<TypedEdit> {
     // JS/TS template strings and Go raw strings use backtick delimiters.
     // In other languages backticks remain literal, not a guessed string.
-    if ch == '`'
-        && !matches!(
-            block.language.as_deref(),
-            Some("javascript" | "typescript" | "tsx" | "go")
-        )
-    {
+    if ch == '`' && !matches!(language, Some("javascript" | "typescript" | "tsx" | "go")) {
         return None;
     }
     let width = ch.len_utf8();
@@ -334,9 +337,10 @@ fn typed(text: &str, block: &Block, selection: Range<usize>, ch: char) -> Option
         });
     }
     let at = selection.start;
-    let before = &text[lists::line_start(text, at)..at];
-    let prev = before.chars().next_back();
-    let next = text[at..]
+    let prev = rope_text::char_before(text, rope_text::line_start(text, at), at);
+    let next = text
+        .rope()
+        .slice(at..)
         .chars()
         .next()
         .filter(|&c| c != '\r' && c != '\n');
@@ -348,8 +352,8 @@ fn typed(text: &str, block: &Block, selection: Range<usize>, ch: char) -> Option
     // Go raw strings have no escape sequences: a backslash before their
     // closing backtick must not prevent type-over. Other quotes/pairs keep
     // their existing escape handling.
-    let backslashes = before.chars().rev().take_while(|&c| c == '\\').count();
-    let raw_go_quote = ch == '`' && block.language.as_deref() == Some("go");
+    let backslashes = rope_text::run_before(text, at, b'\\');
+    let raw_go_quote = ch == '`' && language == Some("go");
     if backslashes % 2 == 1 && !raw_go_quote {
         return None;
     }
@@ -365,9 +369,8 @@ fn typed(text: &str, block: &Block, selection: Range<usize>, ch: char) -> Option
         }
         // A quote after a word closes a string or is an apostrophe; a Rust
         // lifetime (`&'a`, `<'a>`) is not a quote.
-        let rust_lifetime = ch == '\''
-            && block.language.as_deref() == Some("rust")
-            && matches!(prev, Some('&' | '<'));
+        let rust_lifetime =
+            ch == '\'' && language == Some("rust") && matches!(prev, Some('&' | '<'));
         if prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ch)
             || rust_lifetime
             || !free
@@ -382,6 +385,37 @@ fn typed(text: &str, block: &Block, selection: Range<usize>, ch: char) -> Option
         edits: vec![(at..at, format!("{ch}{close}"))],
         selection: at + width..at + width,
     })
+}
+
+/// [`typed`] in the language that allows the most: `None` here means no edit
+/// in a block of any language. Go is the one whose backtick ignores a
+/// backslash; for every other character a named language only refuses more.
+fn typed_in_any_language(text: &Text, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+    typed(text, (ch == '`').then_some("go"), selection, ch)
+}
+
+/// The fenced block that takes a character typed over `selection`.
+fn typing_block(text: &Text, selection: &Range<usize>) -> Option<rope_text::CodeBlock> {
+    rope_text::block_at(text, selection.start).filter(|block| block.contains(selection.end))
+}
+
+/// Snippet pairing inside a fenced block's body, `markdown` everywhere else.
+/// Finding the block scans the note from its start, so it runs only when one
+/// of the two has an edit to choose (#3564).
+fn typed_in_note(
+    text: &Text,
+    selection: Range<usize>,
+    ch: char,
+    markdown: impl FnOnce() -> Option<TypedEdit>,
+) -> Option<TypedEdit> {
+    if typed_in_any_language(text, selection.clone(), ch).is_none() {
+        let edit = markdown()?;
+        return typing_block(text, &selection).is_none().then_some(edit);
+    }
+    match typing_block(text, &selection) {
+        Some(block) => typed(text, block.language.as_deref(), selection, ch),
+        None => markdown(),
+    }
 }
 
 /// Whether a Python colon belongs to code, rather than a string/comment.
@@ -619,16 +653,8 @@ pub fn typed_hook(markdown: TypedTextHook) -> TypedTextHook {
         let mut chars = input.typed.chars();
         let ch = chars.next()?;
         if chars.next().is_none() && code_pair_char(ch) && reader_ui_state::auto_pair(cx).0 {
-            let rope =
-                okilum_core::source_projection::revision::Text::from_rope(input.text.clone());
-            if rope_text::block_at(&rope, input.selection.start).is_some() {
-                let text = input.text.to_string();
-                if let Some(block) = block_at(&text, input.selection.start)
-                    .filter(|block| block.contains(input.selection.end))
-                {
-                    return typed(&text, &block, input.selection.clone(), ch);
-                }
-            }
+            let text = Text::from_rope(input.text.clone());
+            return typed_in_note(&text, input.selection.clone(), ch, || markdown(input, cx));
         }
         // Plain typing stays the editor's own: patch 0088 keeps Kit auto-close
         // off while this hook is installed, and claiming the character here
@@ -640,6 +666,8 @@ pub fn typed_hook(markdown: TypedTextHook) -> TypedTextHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use okilum_core::source_projection::revision::{reset_work, take_work, Work};
+    use okilum_shell_editor::reader_editor::format::pairs::Pairing;
 
     /// The scanner only: which offsets are a block's body.
     #[test]
@@ -679,6 +707,205 @@ mod tests {
         // CRLF: the body ends before the carriage return.
         let text = "```py\r\nx = 1\r\n```\r\n";
         assert_eq!(&text[block_at(text, 9).unwrap().body], "x = 1");
+    }
+
+    const ALL_PAIRS: Pairing = Pairing {
+        fences: true,
+        brackets: true,
+        markdown: true,
+    };
+
+    /// The hook's decision before #3564 (`ffa3ed098`), verbatim but for its
+    /// inputs: it copied the note and walked it again inside a block.
+    fn typed_before_3564(text: &Text, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+        if code_pair_char(ch) && rope_text::block_at(text, selection.start).is_some() {
+            let flat: &str = text;
+            if let Some(block) =
+                block_at(flat, selection.start).filter(|block| block.contains(selection.end))
+            {
+                return typed_before_3564_in(flat, &block, selection, ch);
+            }
+        }
+        crate::reader_editor_format::typed_text(text, selection, ch, ALL_PAIRS)
+    }
+
+    fn typed_before_3564_in(
+        text: &str,
+        block: &Block,
+        selection: Range<usize>,
+        ch: char,
+    ) -> Option<TypedEdit> {
+        if ch == '`'
+            && !matches!(
+                block.language.as_deref(),
+                Some("javascript" | "typescript" | "tsx" | "go")
+            )
+        {
+            return None;
+        }
+        let width = ch.len_utf8();
+        if !selection.is_empty() {
+            let close = closer(ch)?;
+            return Some(TypedEdit {
+                insert_typed: false,
+                edits: vec![
+                    (selection.start..selection.start, ch.to_string()),
+                    (selection.end..selection.end, close.to_string()),
+                ],
+                selection: selection.start + width..selection.end + width,
+            });
+        }
+        let at = selection.start;
+        let before = &text[lists::line_start(text, at)..at];
+        let prev = before.chars().next_back();
+        let next = text[at..]
+            .chars()
+            .next()
+            .filter(|&c| c != '\r' && c != '\n');
+        let over = TypedEdit {
+            insert_typed: false,
+            edits: Vec::new(),
+            selection: at + width..at + width,
+        };
+        let backslashes = before.chars().rev().take_while(|&c| c == '\\').count();
+        let raw_go_quote = ch == '`' && block.language.as_deref() == Some("go");
+        if backslashes % 2 == 1 && !raw_go_quote {
+            return None;
+        }
+        if matches!(ch, ')' | ']' | '}') {
+            return (next == Some(ch)).then_some(over);
+        }
+        let close = closer(ch)?;
+        let free = next.is_none_or(|c| c.is_whitespace() || ")]},;:".contains(c));
+        if matches!(ch, '"' | '\'' | '`') {
+            if next == Some(ch) {
+                return Some(over);
+            }
+            let rust_lifetime = ch == '\''
+                && block.language.as_deref() == Some("rust")
+                && matches!(prev, Some('&' | '<'));
+            if prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ch)
+                || rust_lifetime
+                || !free
+            {
+                return None;
+            }
+        } else if !free {
+            return None;
+        }
+        Some(TypedEdit {
+            insert_typed: false,
+            edits: vec![(at..at, format!("{ch}{close}"))],
+            selection: at + width..at + width,
+        })
+    }
+
+    fn typed_now(text: &Text, selection: Range<usize>, ch: char) -> Option<TypedEdit> {
+        typed_in_note(text, selection.clone(), ch, || {
+            crate::reader_editor_format::typed_text(text, selection, ch, ALL_PAIRS)
+        })
+    }
+
+    #[test]
+    fn issue3564_typed_pairs_decide_as_before_at_every_offset() {
+        type Parts = (bool, Vec<Edit>, Range<usize>);
+        let parts = |edit: Option<TypedEdit>| -> Option<Parts> {
+            edit.map(|edit| (edit.insert_typed, edit.edits, edit.selection))
+        };
+        let body = "f(a) \\\" x' &'a <' \\` `r` [é]. {} \"s\";\n\n  don't\\\\' (";
+        let mut notes: Vec<String> = ["", "rust", "go", "js", "tsx", "py", "nope"]
+            .iter()
+            .map(|info| format!("it's (a). \"b\"\n```{info}\n{body}\n```\nend) 'q' *m* `c`"))
+            .collect();
+        notes.push(notes[2].replace('\n', "\r\n"));
+        notes.push(format!("\u{feff}{}", notes[1]));
+        notes.push(format!("---\nk: (v)\n---\n~~~go\n{body}"));
+        // `in_code` reads the first line as an opener, `block_at` does not.
+        notes.push("``` a`b\n```\nx .y (.z\n```\nx .y (.z".into());
+        let (mut edits, mut none) = (0, 0);
+        for note in &notes {
+            let text = Text::from(note.as_str());
+            let offsets: Vec<usize> = (0..=note.len())
+                .filter(|&at| note.is_char_boundary(at))
+                .collect();
+            for (ix, &start) in offsets.iter().enumerate() {
+                let far = offsets[(ix + 40).min(offsets.len() - 1)];
+                let near = offsets[(ix + 2).min(offsets.len() - 1)];
+                for selection in [start..start, start..near, start..far] {
+                    for ch in ['(', '[', '{', ')', ']', '}', '"', '\'', '`'] {
+                        let before = parts(typed_before_3564(&text, selection.clone(), ch));
+                        let now = parts(typed_now(&text, selection.clone(), ch));
+                        assert_eq!(now, before, "{ch:?} at {selection:?} in {note:?}");
+                        if now.is_some() {
+                            edits += 1;
+                        } else {
+                            none += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(edits > 1000 && none > 1000, "{edits} edits, {none} none");
+    }
+
+    /// Bytes the installed hook scans and copies for `ch` typed at `at`.
+    fn hook_work(note: &str, at: usize, ch: char, cx: &mut gpui::TestAppContext) -> (bool, Work) {
+        cx.update(|cx| {
+            let rope = gpui_component::Rope::from_str(note);
+            let hook = typed_hook(crate::reader_editor_format::typed_hook());
+            let typed = ch.to_string();
+            reset_work();
+            let edit = hook(
+                &TypedText {
+                    typed: &typed,
+                    selection: at..at,
+                    text: &rope,
+                },
+                cx,
+            );
+            (edit.is_some(), take_work())
+        })
+    }
+
+    #[gpui::test]
+    fn issue3564_a_quote_or_bracket_that_pairs_nothing_scans_no_note(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let prose = "plain prose line\n".repeat(8 * 1024);
+        for (tail, ch) in [("don", '\''), ("say \"hi", '"'), ("f(x", ')')] {
+            let note = format!("{prose}{tail}");
+            let (edited, work) = hook_work(&note, note.len(), ch, cx);
+            assert!(!edited, "{tail}{ch}");
+            assert!(work.scanned_bytes < 256, "{tail}{ch}: {work:?}");
+        }
+        // Inside a block too, where the note was also copied.
+        let note = format!("{prose}```rust\nlet a = b");
+        let (edited, work) = hook_work(&note, note.len(), '\'', cx);
+        assert!(!edited);
+        assert!(work.scanned_bytes < 256, "{work:?}");
+        // Control: a pair needs to know where it is, and the scan is counted.
+        let note = format!("{prose}call");
+        let (edited, work) = hook_work(&note, note.len(), '(', cx);
+        assert!(edited);
+        assert!(work.scanned_bytes >= prose.len(), "{work:?}");
+    }
+
+    #[test]
+    fn issue3564_pairing_in_a_block_never_copies_the_note() {
+        let prose = "plain prose line\n".repeat(8 * 1024);
+        let note = format!("{prose}```rust\ncall\n```\n{prose}");
+        let at = prose.len() + "```rust\ncall".len();
+        let text = Text::from_rope(gpui_component::Rope::from_str(&note));
+        reset_work();
+        let now = typed_now(&text, at..at, '(').unwrap();
+        let work = take_work();
+        assert_eq!(now.edits, [(at..at, "()".to_owned())]);
+        assert_eq!(work.flattened_bytes, 0);
+        assert!(work.scanned_bytes < note.len(), "one scan: {work:?}");
+        // Control: the old path copied all of it, and the counter sees that.
+        reset_work();
+        assert!(typed_before_3564(&text, at..at, '(').is_some());
+        assert_eq!(take_work().flattened_bytes, note.len());
     }
 
     fn marked(text: &str) -> (String, Range<usize>) {

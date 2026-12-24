@@ -9,7 +9,7 @@ mod list_layout_tests;
 
 pub use okilum_shell_kit::font_role::Role;
 
-const LAZY_CATALOG: bool = cfg!(target_os = "macos");
+const LAZY_CATALOG: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 struct Catalog(Vec<SharedString>);
 impl Catalog {
@@ -64,7 +64,7 @@ fn resolve_lazy<'a>(
     }
 }
 
-/// Overlap CoreText enumeration with the rest of startup only when saved
+/// Overlap system font enumeration with the rest of startup only when saved
 /// preferences need a system family. Bundled selections never wait for it.
 pub fn prepare_catalog(cx: &mut App) {
     if LAZY_CATALOG
@@ -84,8 +84,8 @@ pub fn prepare_catalog(cx: &mut App) {
     }
 }
 
-/// Keep eager enumeration after font registration on Linux and Windows.
-/// On macOS, only a system selection or the Settings picker needs the list.
+/// Keep eager enumeration after font registration on Windows.
+/// On macOS and Linux (#3563), only a system selection or the Settings picker needs the list.
 pub fn install(cx: &mut App) {
     if !cx.has_global::<DocumentFonts>() {
         cx.set_global(DocumentFonts::default());

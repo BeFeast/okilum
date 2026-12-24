@@ -85,6 +85,8 @@ pub mod reader_trash_messages;
 pub mod reader_welcome;
 pub mod running_clock;
 pub mod shortcut_toast;
+// #3563: startup work that waits for the first window or its first frame.
+pub mod startup_deferral;
 // `okilum t3-sign-in`: headless T3 MCP token renewal into the macOS keychain.
 pub mod t3_sign_in_cli;
 #[cfg(windows)]
