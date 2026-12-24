@@ -1,0 +1,38 @@
+# #4296: a click on a link to a file outside the vault opens its menu. No hover
+# card may cover that menu, and Find and Search answer their keys once it closes.
+appearance: light
+preferences: {note_open_mode: read}
+rig: {persistent_pointer: true}
+open: Harbor.md
+ready_text: Lantern light
+wait_for_vault: 20
+region: [280, 40, 1086, 722]
+generate:
+  - path: Harbor.md
+    kind: text
+    text: |
+      # Harbor
+
+      [Traits](file:///etc/hostname)
+
+      Lantern light.
+steps:
+  - id: menu-without-card
+    click: [376, 196]
+    wait: 1.2
+    text: [Open with default app, Copy absolute path]
+    text_absent: File options
+  - id: close-menu
+    keys: [Escape]
+    wait: 0.6
+    text: Lantern light
+    text_absent: Copy absolute path
+  - id: find-after-menu
+    keys: [f]
+    mods: [ctrl]
+    wait: 0.6
+    text: Find in note
+  - id: find-text
+    type: Lantern
+    wait: 0.8
+    text: 1 of 1
