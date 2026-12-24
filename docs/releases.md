@@ -22,12 +22,13 @@ Never substitute a newer main result or a PR result for that source. If absent,
 dispatch `fast.yml` on main with `certification_source` set to the candidate SHA
 and wait for that source's full-suite result. Beta never reads it.
 
-`stable-night-certification.yml` makes that dispatch at night for the published
-betas newer than Stable that have no result yet, one per distinct source, and
-steps back to the next older beta when the newest is red. A beta published after
-it still needs its own certification, or Stable takes the certified one.
+`stable-night-certification.yml` makes that dispatch once a night for each
+platform's current beta that is newer than Stable, unless its source was ever
+certified before, whatever the result. It never retries: after a red or unclear
+run, and for a beta published later, a person decides.
 `python3 scripts/releases/stable_candidates.py` (read-only, no token) lists each
-platform's betas with their results and marks the candidate.
+platform's newer betas down to the first certified one, with the result of each
+source's latest certification run.
 
 Speed budget (#2094, #3561): dispatch `.github/workflows/stable-speed.yml` on the
 GitHub mirror with `source` set to the candidate SHA, collect the

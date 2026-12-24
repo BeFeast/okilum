@@ -5,7 +5,7 @@ exact commit. Manager 13.11: a newer push never cancels a running build; it
 queues, older queued push runs are cancelled when one starts, and a stale one
 that starts anyway skips. Beta has no certification gate: merges are gated by
 the worker's exact-HEAD check, and the platform compile/package/sign run is
-the beta gate. Fast certification stays source-pinned and on demand; it gates
+the beta gate. Fast certification stays source-pinned, at night or by hand; it gates
 Stable only (`fast / shell-full` on the exact candidate).
 (The module keeps its historical name; nothing here runs hourly any more.)
 """

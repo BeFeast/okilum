@@ -1,4 +1,4 @@
-"""Night certification picks exact published betas and never promotes; offline."""
+"""Night certification: one dispatch per source for ever, results from the run itself; offline."""
 import contextlib
 import io
 import json
@@ -53,117 +53,154 @@ class Store:
         return None if value is None else json.dumps(value).encode()
 
 
+def run(number, source, status='success', **changes):
+    return {'id': number, 'workflow_id': 'fast.yml', 'trigger_event': 'workflow_dispatch', 'prettyref': 'main',
+            'status': status, 'html_url': f'https://example.invalid/{number}',
+            'event_payload': json.dumps({'inputs': {'certification_source': source}}), **changes}
+
+
+def jobs(number, check='success', shell='success'):
+    return [{'run_id': number, 'name': name, 'status': status} for name, status in (
+        ('check', check), ('shell-full', shell), ('certification-status', 'success'))]
+
+
 class Api:
-    def __init__(self, shell=(), check=(), running=(), total=None):
-        self.shell, self.check, self.running, self.total = dict(shell), dict(check), running, total
-        self.posts = []
+    """fast.yml's dispatch history, the jobs of its runs and main's history; records dispatches."""
+
+    def __init__(self, runs=(), details=None, main=(A, B, C, D), total=None):
+        self.runs, self.details = sorted(runs, key=lambda r: -r['id']), details or {}
+        self.main, self.total, self.posts = main, total, []
 
     def __call__(self, path, method='GET', body=None, timeout=30):
         if method == 'POST':
             self.posts.append((path, body))
             return None
         if path.startswith('/actions/runs?'):
-            assert 'workflow_id=fast.yml' in path
-            runs = [{'trigger_event': 'workflow_dispatch', 'event_payload': json.dumps(
-                {'inputs': {'certification_source': source}})} for source in self.running]
-            runs.append({'trigger_event': 'schedule', 'event_payload': '{}'})
-            return {'total_count': len(runs) if self.total is None else self.total, 'workflow_runs': runs}
-        source = path.split('/')[2]
-        statuses = [{'context': context, 'status': states[source]} for context, states in (
-            (candidates.CONTEXT, self.shell), (candidates.CHECK, self.check)) if source in states]
-        # A nightly or push result of the same suite is not a certification.
-        statuses.append({'context': 'fast / shell-full (schedule)', 'status': 'success'})
-        return {'sha': source, 'statuses': statuses}
+            query = dict(part.split('=') for part in path.split('?')[1].split('&'))
+            assert (query['workflow_id'], query['event']) == ('fast.yml', 'workflow_dispatch')
+            size, page = int(query['limit']), int(query['page'])
+            return {'total_count': len(self.runs) if self.total is None else self.total,
+                    'workflow_runs': self.runs[(page - 1) * size:page * size]}
+        if path.startswith('/actions/runs/'):
+            number = int(path.split('/')[3])
+            return self.details.get(number, jobs(number))
+        if path == '/branches/main':
+            return {'commit': {'id': self.main[0]}}
+        source = path.removeprefix('/git/commits/')
+        parents = self.main[self.main.index(source) + 1:][:1]
+        return {'sha': source, 'parents': [{'sha': parent} for parent in parents]}
 
 
 def same(chain):
     return {platform: list(chain) for platform in candidates.PLATFORMS}
 
 
-class Survey(unittest.TestCase):
-    def survey(self, store, **states):
-        api = Api(**states)
-        result = candidates.survey(store, api)
-        self.assertEqual(api.posts, [])
-        return result
+class Certification(unittest.TestCase):
+    def main(self, api, *arguments, betas=((9, A),), stable=(1, OLD)):
+        store = betas if isinstance(betas, Store) else Store(same(betas), stable)
+        with patch.object(candidates.hourly_beta, 'api', api), \
+                patch.object(candidates.hourly_beta, 'PublicFeeds', lambda: store), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            candidates.main(list(arguments))
+        self.assertTrue(all(path == DISPATCH and body['ref'] == 'main' and list(body['inputs']) ==
+                            ['certification_source'] for path, body in api.posts))
+        return [body['inputs']['certification_source'] for _, body in api.posts], out.getvalue(), err.getvalue()
 
-    def test_morning_of_24_december_has_two_sources_to_certify(self):
-        store = Store({'linux-appimage': [(8745, A)], 'macos': [(49323, B)], 'windows': [(49353, A)]})
-        self.assertEqual(candidates.to_certify(self.survey(store)), [A, B])
+    def state(self, runs, **details):
+        api = Api(runs, details.get('details'))
+        return candidates.verdict(api, candidates.certifications(api).get(A))
 
-    def test_finished_and_running_sources_are_not_repeated(self):
-        store = Store({'linux-appimage': [(9, A)], 'macos': [(9, B)], 'windows': [(9, C)]})
-        result = self.survey(store, shell={A: 'success'}, running=[B])
-        self.assertEqual({p: r['candidate']['certification'] for p, r in result.items()},
-                         {'linux-appimage': 'success', 'macos': 'running', 'windows': 'missing'})
-        self.assertEqual(candidates.to_certify(result), [C])
+    def test_newer_red_check_wins_over_an_older_green_shell(self):
+        # The combined commit status keeps the older shell-full success here.
+        old, new = run(1, A), run(2, A, 'failure')
+        self.assertEqual(self.state([old]), 'success')
+        self.assertEqual(self.state([old, new], details={2: jobs(2, 'failure', 'skipped')}), 'failure')
+        self.assertEqual(self.state([old, run(2, A, 'running')]), 'running')
+        self.assertEqual(self.state([run(1, A, 'failure'), run(2, A)], details={1: jobs(1, 'failure')}), 'success')
+        # A run of another source, or an ordinary manual run, says nothing about this one.
+        self.assertEqual(self.state([run(3, B), run(4, '')]), 'missing')
 
-    def test_a_red_beta_steps_back_to_the_next_published_one(self):
+    def test_incomplete_results_are_unknown(self):
+        whole = jobs(5)
+        for details in ([], whole[:1], whole[1:], [*whole, whole[1]], [{**j, 'run_id': 6} for j in whole],
+                        [{'run_id': 5, 'name': 'shell-full'}, whole[0]], jobs(5, shell='cancelled'),
+                        jobs(5, shell='skipped')):
+            with self.subTest(details=details):
+                self.assertEqual(self.state([run(5, A)], details={5: details}), 'unknown')
+        # Both jobs passed, but the run did not: a status may never have reached the commit.
+        self.assertEqual(self.state([run(5, A, 'failure')]), 'unknown')
+        self.assertEqual(self.state([run(5, A, prettyref='feature')]), 'unknown')
+
+    def test_one_dispatch_per_source_for_ever(self):
+        self.assertEqual(self.main(Api(), '--certify')[0], [A])
+        for status in ('success', 'failure', 'cancelled', 'running', 'waiting', 'blocked', 'unheard-of'):
+            for details in (jobs(5), jobs(5, 'failure', 'skipped'), []):
+                with self.subTest(status=status, details=details):
+                    self.assertEqual(self.main(Api([run(5, A, status)], {5: details}), '--certify')[0], [])
+
+    def test_unreadable_history_dispatches_nothing(self):
+        broken = [{k: v for k, v in run(5, A).items() if k != 'event_payload'}] + [
+            run(5, A, event_payload=payload) for payload in (None, '', '{}', '{"inputs": null}', '{')]
+        for api in (*(Api([record]) for record in broken), Api([run(5, B)], total=2), Api(total=1),
+                    Api([run(5, B, workflow_id='other.yml')]), Api([run(5, B, trigger_event='schedule')])):
+            with self.subTest(runs=api.runs), self.assertRaises((ValueError, KeyError, TypeError)):
+                self.main(api, '--certify')
+            self.assertEqual(api.posts, [])
+
+    def test_history_is_read_to_its_oldest_page(self):
+        others = [run(number, f'{number:040x}') for number in range(2, 140)]
+        self.assertEqual(self.main(Api([run(1, A, 'failure'), *others]), '--certify')[0], [])
+        self.assertEqual(self.main(Api(others), '--certify')[0], [A])
+
+    def test_source_outside_main_history_is_skipped_with_a_message(self):
+        store = Store({'linux-appimage': [(9, A)], 'macos': [(9, B)], 'windows': [(9, A)]})
+        sent, _, messages = self.main(Api(main=(C, B)), '--certify', betas=store)
+        self.assertEqual(sent, [B])
+        self.assertIn(f'Skipped {A}', messages)
+        # The walk is bounded in time, like the validator that would refuse the source.
+        ticks = iter([0, 0, candidates.HISTORY_SECONDS + 1])
+        with patch.object(candidates.hourly_beta, 'api', Api()):
+            self.assertEqual(candidates.on_main([D], Api(), clock=lambda: next(ticks)), set())
+
+    def test_only_the_current_beta_and_no_step_back(self):
         chain = [(9, A), (8, B), (7, C)]
-        for red in (dict(shell={A: 'failure'}), dict(check={A: 'failure'}),
-                    dict(shell={A: 'skipped'}, check={A: 'failure'})):
-            with self.subTest(red=red):
-                result = self.survey(Store(same(chain)), **red)
-                self.assertEqual(result['macos']['candidate'],
-                                 {'build': 8, 'source': B, 'certification': 'missing'})
-                self.assertEqual(candidates.to_certify(result), [B])
-        # While the newest is still running nothing older is started.
-        self.assertEqual(candidates.to_certify(self.survey(Store(same(chain)), running=[A])), [])
-        # Every beta red: no candidate, and never the Stable build or anything older.
-        result = self.survey(Store(same(chain), stable=(8, B)), shell={A: 'failure'})
-        self.assertIsNone(result['windows']['candidate'])
-        self.assertEqual(candidates.to_certify(result), [])
-        self.assertIn('no candidate', candidates.report(result))
+        self.assertEqual(self.main(Api(), '--certify', betas=chain)[0], [A])
+        red = Api([run(5, A, 'failure')], {5: jobs(5, 'failure', 'skipped')})
+        self.assertEqual(self.main(red, '--certify', betas=chain)[0], [])
+        self.assertEqual(self.main(Api(), '--certify', betas=[(9, A)], stable=(9, A))[0], [])
+        # 24.12: Linux and Windows shared a source, Mac had its own.
+        store = Store({'linux-appimage': [(8745, A)], 'macos': [(49323, B)], 'windows': [(49353, A)]})
+        self.assertEqual(self.main(Api(), '--certify', betas=store)[0], [A, B])
 
-    def test_nothing_newer_than_stable(self):
-        result = self.survey(Store(same([(5, A)]), stable=(5, A)))
-        self.assertEqual(candidates.to_certify(result), [])
-        self.assertIn('no newer beta', candidates.report(result))
+    def test_morning_list_is_read_only_and_reaches_the_certified_beta(self):
+        api = Api([run(5, B), run(6, A, 'failure')], {6: jobs(6, 'failure', 'skipped')})
+        sent, text, _ = self.main(api, betas=[(9, A), (8, B), (7, C)])
+        self.assertEqual(sent, [])
+        self.assertIn(f'9 {A} failure https://example.invalid/6', text)
+        self.assertIn(f'8 {B} success https://example.invalid/5', text)
+        self.assertNotIn(C, text)
+        rows = json.loads(self.main(api, '--json', betas=[(9, A), (8, B)])[1])['macos']['betas']
+        self.assertEqual([row['certification'] for row in rows], ['failure', 'success'])
 
-    def test_chain_is_bounded_and_cannot_turn_back(self):
+    def test_beta_chain_is_bounded_and_cannot_turn_back(self):
         chain = [(n, f'{n:040x}') for n in range(60, 20, -1)]
-        found, _ = candidates.betas(Store(same(chain)), 'macos')
-        self.assertEqual(len(found), candidates.DEPTH)
-        # A re-signed Windows build overwrote the notes of its source: they now
-        # point at a build newer than the one the chain came from.
+        self.assertEqual(len(candidates.betas(Store(same(chain)), 'macos')[0]), candidates.DEPTH)
         store = Store(same([(9, A), (6, B), (5, C)]))
         store.objects[release_notes.key(B, 'windows', 'beta')].update(previous_build=8, previous_source=D)
-        found, _ = candidates.betas(store, 'windows')
-        self.assertEqual([beta['build'] for beta in found], [9, 6])
-
-    def test_unknown_state_fails_instead_of_dispatching(self):
-        store = Store(same([(9, A)]))
-        with self.assertRaises(ValueError):
-            candidates.survey(store, Api(total=70))
-        api = Api()
-        with self.assertRaises(ValueError):
-            candidates.certification(lambda path: {**api(path), 'sha': B}, A, set())
-
-    def run_main(self, *arguments, **states):
-        api = Api(**states)
-        with patch.object(candidates.hourly_beta, 'api', api), \
-                patch.object(candidates.hourly_beta, 'PublicFeeds', lambda: Store(same([(9, A)]))), \
-                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-            candidates.main(list(arguments))
-        return api.posts, out.getvalue()
-
-    def test_only_certify_writes_and_only_a_certification(self):
-        self.assertEqual(self.run_main()[0], [])
-        self.assertEqual(json.loads(self.run_main('--json')[1])['macos']['candidate']['build'], 9)
-        self.assertEqual(self.run_main('--certify')[0],
-                         [(DISPATCH, {'ref': 'main', 'inputs': {'certification_source': A}})])
-        self.assertEqual(self.run_main('--certify', shell={A: 'success'})[0], [])
+        self.assertEqual([beta['build'] for beta in candidates.betas(store, 'windows')[0]], [9, 6])
 
 
 class Workflow(unittest.TestCase):
-    def test_night_schedule_dispatches_certification_only(self):
+    def test_one_tick_that_ends_inside_the_night_window(self):
         text = (ROOT / '.forgejo/workflows/stable-night-certification.yml').read_text()
         workflow = yaml.load(text, Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['on']), {'schedule', 'workflow_dispatch'})
-        for entry in workflow['on']['schedule']:
-            minute, hour = map(int, entry['cron'].split()[:2])
-            for offset in (2, 3):  # Israel, winter and summer
-                self.assertTrue(3 * 60 <= (hour + offset) * 60 + minute < 5 * 60, entry)
+        self.assertEqual(workflow['on']['schedule'], [{'cron': '20 1 * * *'}])
+        for offset in (2, 3):  # Israel, winter and summer
+            start = (1 + offset) * 60 + 20
+            self.assertGreaterEqual(start, 3 * 60)
+            # The longest green certification of 14-24.12 took 38.3 min (run 42254).
+            self.assertLessEqual(start + 39, 5 * 60)
         job, = workflow['jobs'].values()
         self.assertEqual(job['if'], "github.ref == 'refs/heads/main'")
         self.assertEqual(job['permissions'], {'actions': 'write', 'contents': 'read'})
@@ -171,9 +208,6 @@ class Workflow(unittest.TestCase):
         # The Actions token only: no publishing, signing or mirror credential.
         self.assertEqual(text.count('secrets.'), 1)
         self.assertIn('secrets.GITHUB_TOKEN', text)
-        self.assertIn('certification_source', yaml.load(
-            (ROOT / '.forgejo/workflows/fast.yml').read_text(), Loader=yaml.BaseLoader)
-            ['on']['workflow_dispatch']['inputs'])
 
 
 if __name__ == '__main__':
