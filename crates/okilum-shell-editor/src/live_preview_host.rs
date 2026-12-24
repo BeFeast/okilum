@@ -1285,7 +1285,7 @@ pub enum SourceHit {
 }
 
 /// Typewriter mode in Live Preview (#1643, #4007).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Typewriter {
     on: bool,
     /// A wheel or requested scroll owns the view until the caret or the
@@ -1429,6 +1429,9 @@ struct HostCanvas {
     view_anchor: Rc<Cell<Option<ViewAnchor>>>,
     anchor_row: Option<AnchorRow>,
     child: AnyElement,
+    /// The height of a flow laid out again in prepaint. The scroll container
+    /// still has the extent of the flow it replaced.
+    relaid: Option<Pixels>,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     geometry: Geometries,
     block_geometry: BlockGeometries,
@@ -1569,11 +1572,20 @@ impl HostCanvas {
         })
     }
 
+    /// How far this frame's flow scrolls.
+    fn max_scroll(&self) -> Pixels {
+        match self.relaid {
+            Some(height) => height - self.scroll.bounds().size.height,
+            None => self.scroll.max_offset().y,
+        }
+        .max(px(0.))
+    }
+
     /// Scroll the content down by `delta` within the extent; the applied
     /// change, zero under half a pixel.
     fn scroll_by(&self, delta: Pixels) -> Pixels {
         let offset = self.scroll.offset();
-        let max_y = self.scroll.max_offset().y.max(px(0.));
+        let max_y = self.max_scroll();
         let new_y = (offset.y + delta).min(px(0.)).max(-max_y);
         if (new_y - offset.y).abs() <= px(0.5) {
             return px(0.);
@@ -1596,8 +1608,13 @@ fn paint_checkmark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 }
 
 impl HostCanvas {
-    fn prepaint_flow(&mut self, window: &mut Window, cx: &mut App) {
-        self.flow.skipped.borrow_mut().clear();
+    /// Prepaints the flow and settles the scroll. `false` when a row in view
+    /// no longer has its kept height: nothing of this attempt is kept, and
+    /// the flow must be laid out again.
+    fn prepaint_flow(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let scrolled = self.scroll.offset();
+        let typewriter = self.typewriter.borrow().clone();
+        self.flow.begin_prepaint();
         let follow = self.typewriter_follows();
         // Typewriter: move the view before the rows are prepainted, so the
         // frame that shows an edit or a caret move already has it centred.
@@ -1612,13 +1629,29 @@ impl HostCanvas {
         };
         if let Some((_, by)) = held {
             extra = by;
+        } else if follow.is_none() && self.relaid.is_some() {
+            // The container clamped the scroll to the extent it had.
+            extra = self.scroll_by(px(0.));
         }
         self.block_geometry.borrow_mut().clear();
-        let ((), collected) = collect_leaf_geometry(self.decorations.clone(), || {
-            window.with_element_offset(point(px(0.), extra), |window| {
-                self.child.prepaint(window, cx);
-            });
+        let flow = self.flow.clone();
+        let (drawn, collected) = collect_leaf_geometry(self.decorations.clone(), || {
+            window.transact(|window| {
+                window.with_element_offset(point(px(0.), extra), |window| {
+                    self.child.prepaint(window, cx);
+                });
+                if flow.misplaced.get() {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
         });
+        if drawn.is_err() {
+            self.scroll.set_offset(scrolled);
+            *self.typewriter.borrow_mut() = typewriter;
+            return false;
+        }
         *self.geometry.borrow_mut() = collected;
         let drawn_at = self.scroll.offset().y;
         if let (Some(row), Some(row_top)) = (&follow, row_top) {
@@ -1652,7 +1685,7 @@ impl HostCanvas {
                 .and_then(|(key, idx)| Some(geom.get(&key)?.position_for_index(idx)));
             if let Some(origin) = origin {
                 let offset = self.scroll.offset();
-                let max_y = self.scroll.max_offset().y.max(px(0.));
+                let max_y = self.max_scroll();
                 let top = self.scroll.bounds().top();
                 // The first rows sit inside the top padding: keep it visible.
                 let new_y = if origin.y - offset.y - top <= VERTICAL_PADDING {
@@ -1685,7 +1718,7 @@ impl HostCanvas {
                         };
                         if delta_y != px(0.) {
                             let offset = self.scroll.offset();
-                            let max_y = self.scroll.max_offset().y.max(px(0.));
+                            let max_y = self.max_scroll();
                             let new_y = (offset.y + delta_y).min(px(0.)).max(-max_y);
                             if (new_y - offset.y).abs() > px(0.5) {
                                 self.scroll.set_offset(point(offset.x, new_y));
@@ -1698,6 +1731,7 @@ impl HostCanvas {
         }
         drop(geom);
         self.view_anchor.set(self.first_visible(drawn_at, cx));
+        true
     }
 }
 
@@ -1738,12 +1772,13 @@ impl Element for HostCanvas {
     ) {
         drop(layout_time.take());
         let _time = phase("live_prepaint");
-        if !rows::width_changed(&self.flow, bounds.size.width) {
-            return self.prepaint_flow(window, cx);
+        if !rows::width_changed(&self.flow, bounds.size.width) && self.prepaint_flow(window, cx) {
+            return;
         }
-        // The rows were given heights of another width (a side panel opened):
-        // lay all of them out again at this one. The scroll extent follows
-        // with the next frame.
+        // The rows were given heights of another width (a side panel opened)
+        // or font: lay all of them out again before anything is painted. The
+        // container learns the new extent with the next frame; until then the
+        // scroll follows the flow's own height, so the view keeps its anchor.
         let flow = self.flow.build(false, window, cx);
         self.child = flow.element;
         self.caret_row = flow.caret_row;
@@ -1753,7 +1788,7 @@ impl Element for HostCanvas {
                 gpui::AvailableSpace::Definite(bounds.size.width),
                 gpui::AvailableSpace::MinContent,
             );
-            self.child.layout_as_root(space, window, cx);
+            self.relaid = Some(self.child.layout_as_root(space, window, cx).height);
             self.prepaint_flow(window, cx);
         });
         let host = self.entity.downgrade();
@@ -2249,6 +2284,7 @@ impl Render for LivePreviewHost {
             paints: RefCell::default(),
             skipped: self.skipped_rows.clone(),
             anchored: Cell::new(false),
+            misplaced: Cell::new(false),
             reused: Cell::new(false),
         });
         let content = flow.build(true, window, cx);
@@ -2262,6 +2298,7 @@ impl Render for LivePreviewHost {
             view_anchor: self.view_anchor.clone(),
             anchor_row: content.anchor_row,
             child: content.element,
+            relaid: None,
             decorations,
             geometry: self.geometry.clone(),
             block_geometry: self.block_geometry.clone(),

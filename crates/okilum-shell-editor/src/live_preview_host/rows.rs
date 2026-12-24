@@ -635,6 +635,8 @@ pub(super) struct Flow {
     pub skipped: SkippedRows,
     /// A text row ending below the viewport top was built: the view anchor.
     pub anchored: Cell<bool>,
+    /// A built row does not have the height the flow gave it.
+    pub misplaced: Cell<bool>,
     /// Some row is drawn from its kept height.
     pub reused: Cell<bool>,
 }
@@ -651,6 +653,14 @@ pub(super) fn line_of(key: u64) -> usize {
 }
 
 impl Flow {
+    /// Forgets what an earlier prepaint of this frame collected.
+    pub fn begin_prepaint(&self) {
+        self.skipped.borrow_mut().clear();
+        self.paints.take();
+        self.anchored.set(false);
+        self.misplaced.set(false);
+    }
+
     /// Rows needed wherever they are: the caret's and its neighbours, the
     /// one the view is anchored to and the one asked to the top.
     fn needed_rows(&self) -> impl Fn(usize) -> bool {
@@ -984,10 +994,7 @@ impl Element for TextRow {
             let alone = element.layout_as_root(space, window, cx).height;
             if (alone - height).abs() > px(0.01) {
                 flow.heights.borrow_mut().wrong(self.shape);
-                let host = flow.host.downgrade();
-                window.on_next_frame(move |_, cx| {
-                    _ = host.update(cx, |_, cx| cx.notify());
-                });
+                flow.misplaced.set(true);
             }
             element.prepaint_at(bounds.origin, window, cx);
         } else if let Some((element, _)) = &mut self.built {

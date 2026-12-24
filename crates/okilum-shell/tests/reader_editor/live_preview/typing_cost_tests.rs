@@ -5,6 +5,7 @@ use gpui::*;
 use gpui_component::input::EditorState;
 use okilum_core::open_diagnostics::{capture, Report};
 use okilum_shell::reader_editor_live_preview_fixture::{self as harness, LivePreviewReader, Opts};
+use okilum_shell_editor::live_preview_host::{LivePreviewHost, SourceHit};
 use std::time::Instant;
 
 /// One line of each kind Live Preview decorates, about 110 bytes each.
@@ -452,14 +453,123 @@ fn a_new_width_lays_out_every_row(cx: &mut TestAppContext) {
     note.assert_drawn_as_anew("resized");
 }
 
-/// The host alone in a column whose width its own view sets.
+/// The host alone in a column whose width and text wrapping its own view
+/// sets: the host learns of neither before the frame is laid out.
 struct Column {
-    host: Entity<okilum_shell_editor::live_preview_host::LivePreviewHost>,
+    host: Entity<LivePreviewHost>,
     width: Pixels,
+    nowrap: bool,
 }
 impl Render for Column {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().w(self.width).h(px(600.)).child(self.host.clone())
+        let column = div().w(self.width).h(px(600.));
+        let column = if self.nowrap {
+            column.whitespace_nowrap()
+        } else {
+            column
+        };
+        column.child(self.host.clone())
+    }
+}
+
+struct InColumn<'a> {
+    column: Entity<Column>,
+    visual: &'a mut VisualTestContext,
+    text: String,
+}
+
+const WIDE: f32 = 900.;
+const LINES_IN_COLUMN: usize = 120;
+
+/// 120 paragraphs that wrap, more in a narrower column, drawn at [`WIDE`].
+fn in_column(cx: &mut TestAppContext) -> InColumn<'_> {
+    cx.update(harness::test_init);
+    let words = "words that wrap in a column of any width, more in a narrow one, ".repeat(4);
+    let text: String = (0..LINES_IN_COLUMN)
+        .map(|line| format!("{line} {words}\n"))
+        .collect();
+    let (column, visual) = cx.add_window_view(|window, cx| {
+        let input = cx.new(|cx| EditorState::new(window, cx).default_value(text.clone()));
+        let host = cx.new(|cx| LivePreviewHost::new(input.clone(), cx));
+        Column {
+            host,
+            width: px(WIDE),
+            nowrap: false,
+        }
+    });
+    let mut note = InColumn {
+        column,
+        visual,
+        text,
+    };
+    note.settle();
+    let ((), again) = capture(|| note.draw());
+    let built = again.phases["live_row"].calls;
+    assert!(
+        built < 60,
+        "positive control: heights are kept, {built} rows"
+    );
+    note
+}
+
+impl InColumn<'_> {
+    fn draw(&mut self) {
+        self.visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.visual
+                .update(|window, cx| window.simulate_next_frame(cx));
+            self.draw();
+        }
+    }
+    fn host<R>(
+        &mut self,
+        f: impl FnOnce(&mut LivePreviewHost, &mut Context<LivePreviewHost>) -> R,
+    ) -> R {
+        let host = self
+            .column
+            .read_with(self.visual, |column, _| column.host.clone());
+        host.update(self.visual, f)
+    }
+    fn bounds(&mut self, at: usize) -> Option<Bounds<Pixels>> {
+        self.host(|host, _| host.range_to_bounds(&(at..at)))
+    }
+    fn start_of(&self, line: usize) -> usize {
+        self.text.match_indices('\n').nth(line - 1).unwrap().0 + 1
+    }
+    fn view(&mut self) -> Vec<(usize, Bounds<Pixels>)> {
+        let at = (0..self.text.len()).step_by(7);
+        self.host(|host, _| {
+            at.filter_map(|at| host.range_to_bounds(&(at..at)).map(|bounds| (at, bounds)))
+                .collect()
+        })
+    }
+    /// Rows in view follow each other, and a press on any of them lands on
+    /// the byte drawn there.
+    fn assert_rows_are_apart_and_take_presses(&mut self) {
+        let view = self.view();
+        assert!(view.len() > 20, "{} places", view.len());
+        let mut last = view[0].1;
+        for (at, bounds) in view {
+            assert!(
+                bounds.top() == last.top() || bounds.top() >= last.bottom() - px(0.5),
+                "{at}: {bounds:?} over {last:?}"
+            );
+            last = bounds;
+            let press = point(bounds.left() + px(1.), bounds.center().y);
+            if self.host(|host, _| host.input_bounds().contains(&press)) {
+                let hit = self.host(|host, cx| host.drop_target(press, cx));
+                let Some(SourceHit::Text(hit)) = hit else {
+                    panic!("{at}: no text under {press:?}")
+                };
+                // A narrow glyph's right half belongs to the next byte.
+                assert!(hit.abs_diff(at) <= 1, "{at}: the press landed on {hit}");
+            }
+        }
     }
 }
 
@@ -467,54 +577,114 @@ impl Render for Column {
 /// frame must already draw no row over another.
 #[gpui::test]
 fn the_first_frame_of_a_new_width_draws_every_row_at_its_height(cx: &mut TestAppContext) {
-    cx.update(harness::test_init);
-    let text = "Words that wrap in a narrow column but not in a wide one. ".repeat(3) + "\n";
-    let text = text.repeat(120);
-    let (column, visual) = cx.add_window_view(|window, cx| {
-        let input = cx.new(|cx| EditorState::new(window, cx).default_value(text.clone()));
-        let host = cx.new(|cx| {
-            okilum_shell_editor::live_preview_host::LivePreviewHost::new(input.clone(), cx)
-        });
-        Column {
-            host,
-            width: px(900.),
-        }
-    });
-    let draw = |visual: &mut VisualTestContext| {
-        visual.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-    };
-    let view = |visual: &mut VisualTestContext| -> Vec<_> {
-        column.read_with(visual, |column, cx| {
-            let host = column.host.read(cx);
-            (0..text.len())
-                .step_by(7)
-                .filter_map(|at| host.range_to_bounds(&(at..at)).map(|bounds| (at, bounds)))
-                .collect()
-        })
-    };
-    for _ in 0..3 {
-        draw(visual);
+    let mut note = in_column(cx);
+    let wide = note.view();
+    for width in [300., WIDE] {
+        note.column
+            .update(note.visual, |column, _| column.width = px(width));
+        note.draw();
+        note.assert_rows_are_apart_and_take_presses();
+        let first = note.view();
+        note.settle();
+        assert_eq!(first, note.view(), "{width}");
     }
-    let wide = view(visual);
-    let ((), again) = capture(|| draw(visual));
-    let built = again.phases["live_row"].calls;
+    assert_eq!(wide, note.view());
+}
+
+/// A side panel opened and closed twice: the paragraph at the top of the
+/// view stays there, in the first frame and after, wherever the note is
+/// scrolled. Near its end the narrow column needs more scroll than the wide
+/// one had.
+#[gpui::test]
+fn a_new_width_keeps_the_reading_position(cx: &mut TestAppContext) {
+    let mut note = in_column(cx);
+    for line in [10, 60, 95, 108] {
+        note.host(|host, cx| host.scroll_line_to_top(line, cx));
+        note.settle();
+        let at = note.start_of(line);
+        let top = note.bounds(at).expect("the line is at the top").top();
+        for width in [400., WIDE, 300., WIDE] {
+            note.column
+                .update(note.visual, |column, _| column.width = px(width));
+            note.draw();
+            let first = note.bounds(at).map(|bounds| bounds.top());
+            assert_eq!(first, Some(top), "line {line}, {width}: first frame");
+            note.settle();
+            let settled = note.bounds(at).map(|bounds| bounds.top());
+            assert_eq!(settled, Some(top), "line {line}, {width}: settled");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_narrower_column_keeps_the_first_line_at_the_very_end(cx: &mut TestAppContext) {
+    let mut note = in_column(cx);
+    note.host(|host, cx| host.set_scroll_offset(point(px(0.), px(-1e6)), cx));
+    note.settle();
+    let top_line = |note: &mut InColumn| note.host(|host, cx| host.top_visible_line(cx));
+    let line = top_line(&mut note);
     assert!(
-        built < 60,
-        "positive control: heights are kept, {built} rows"
+        line > Some(100),
+        "positive control: {line:?} is near the end"
     );
-    for width in [300., 900.] {
-        column.update(visual, |column, _| column.width = px(width));
-        draw(visual);
-        let first = view(visual);
-        assert_ne!(first.len(), 0);
-        for _ in 0..3 {
-            visual.update(|window, cx| window.simulate_next_frame(cx));
-            draw(visual);
-        }
-        assert_eq!(first, view(visual), "{width}");
+    for width in [700., 500., 300.] {
+        note.column
+            .update(note.visual, |column, _| column.width = px(width));
+        note.draw();
+        assert_eq!(top_line(&mut note), line, "{width}: first frame");
+        note.settle();
+        assert_eq!(top_line(&mut note), line, "{width}: settled");
     }
-    assert_eq!(wide, view(visual));
+}
+
+/// Text that measures otherwise under the same font settings, as when a font
+/// file arrives: the frame that finds out lays the rows out again.
+#[gpui::test]
+fn rows_that_measure_otherwise_are_never_drawn_over_each_other(cx: &mut TestAppContext) {
+    let mut note = in_column(cx);
+    note.host(|host, cx| host.scroll_line_to_top(50, cx));
+    note.settle();
+    let at = note.start_of(50);
+    let top = note.bounds(at).unwrap().top();
+    let wrapped = note.bounds(note.start_of(51)).unwrap().top();
+    for nowrap in [true, false, true, false] {
+        note.column
+            .update(note.visual, |column, _| column.nowrap = nowrap);
+        note.draw();
+        note.assert_rows_are_apart_and_take_presses();
+        let first = note.view();
+        let next = note.bounds(note.start_of(51)).unwrap().top();
+        assert_eq!(next == wrapped, !nowrap, "positive control: heights change");
+        note.settle();
+        assert_eq!(first, note.view(), "nowrap {nowrap}");
+        assert_eq!(note.bounds(at).unwrap().top(), top, "nowrap {nowrap}");
+        // Heights are kept again: the recovery ends.
+        let ((), again) = capture(|| note.draw());
+        let built = again.phases["live_row"].calls;
+        assert!(built < 120, "nowrap {nowrap}: {built} rows");
+        assert_eq!(again.phases["live_paint"].calls, 1);
+    }
+}
+
+/// The app's own side panel beside a note read near its end.
+#[gpui::test]
+fn a_side_panel_keeps_the_reading_position(cx: &mut TestAppContext) {
+    let mut note = open_note(&mixed_note(), true, cx);
+    note.visual.simulate_resize(size(px(1000.), VIEW.height));
+    note.draw();
+    for y in [-900., -1_000_000.] {
+        viewport::set_scroll_offset(&note.reader, note.visual, point(px(0.), px(y)));
+        note.draw();
+        let line = viewport::visible_row_range(&note.reader, note.visual).map(|rows| rows.start);
+        for _ in 0..2 {
+            note.reader
+                .update(note.visual, |reader| reader.set_notes_panel(true));
+            note.draw();
+            let opened = viewport::visible_row_range(&note.reader, note.visual);
+            assert_eq!(opened.map(|rows| rows.start), line, "{y}: opened");
+            note.reader
+                .update(note.visual, |reader| reader.set_notes_panel(false));
+            note.draw();
+        }
+    }
 }
