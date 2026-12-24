@@ -2785,7 +2785,16 @@ trace_stage shell-start
             .stderr(log);
         let (mut helper, _) = start_helper(command, lock.as_raw_fd(), false).unwrap();
         let status = helper.wait().unwrap();
-        let log = fs::read_to_string(&log_path).unwrap();
+        // The journal mirror's tee writes apply.log and may outlive the helper
+        // by a moment, so the last line can land after it exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let log = loop {
+            let log = fs::read_to_string(&log_path).unwrap();
+            if log.contains("transaction committed") || std::time::Instant::now() >= deadline {
+                break log;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         assert!(status.success(), "{status}: {log}");
         assert!(log.contains("transaction committed"), "{log}");
         let new_fds = fs::read_to_string(stage.join("new-fds")).unwrap();
