@@ -13,7 +13,7 @@ use okilum_t3::{
     NetworkAccess, ServerIdentity,
 };
 
-const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+pub(super) const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_DISCOVERY_BACKOFF: Duration = Duration::from_secs(60);
 
 // Keep the persisted local IDs intact and scope peer rows by environment.
@@ -407,7 +407,7 @@ pub(super) fn start_linked_picker<H: Host>(
     host.navigation_mut().t3.linked_worker = Some(worker);
 }
 
-fn discovery_retry(backoff: Duration) -> (Duration, Duration) {
+pub(super) fn discovery_retry(backoff: Duration) -> (Duration, Duration) {
     (backoff, (backoff * 2).min(MAX_DISCOVERY_BACKOFF))
 }
 

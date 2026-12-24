@@ -29,9 +29,12 @@ pub(super) mod template;
 #[cfg(test)]
 mod test_host;
 mod topic;
+mod vault_retry;
 use chat::Chat;
 pub(super) use chat::ManagerDrafts;
 pub(super) use replies::topic::TopicReplies;
+pub(super) use vault_retry::retry_vault;
+use vault_retry::Reread;
 
 /// «Done today»: how many settled one-off T3 sessions are listed and the label
 /// of the toggle that shows or hides them. They start collapsed (#3993): topic
@@ -135,6 +138,9 @@ pub(super) struct Dashboard {
     vault_sources: Option<Sources>,
     vault_blocks: Blocks,
     vault_load: Option<Task<()>>,
+    /// The last read did not reach the vault's folder.
+    vault_lost: bool,
+    vault_retry: Option<Task<()>>,
     rollup: Option<okilum_core::control_plane::RollupOutcome>,
     rollup_load: Option<Task<()>>,
     /// Launch's queue state (`launch-queue-state/v1`) for Grove's «В работе»;
@@ -168,6 +174,8 @@ impl Dashboard {
             vault_sources: self.vault_sources,
             vault_blocks: self.vault_blocks,
             vault_load: self.vault_load,
+            vault_lost: self.vault_lost,
+            vault_retry: self.vault_retry,
             rollup: self.rollup,
             rollup_load: self.rollup_load,
             launch_queue: self.launch_queue,
@@ -427,8 +435,19 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     changes: Option<&okilum_core::Changes>,
     cx: &mut Context<H>,
 ) {
-    folder::sync_folder(host, changes.is_some(), cx);
-    template::sync(host, changes.is_some(), cx);
+    read_vault(host, changes, Reread::default(), cx);
+}
+
+/// Reads the vault sources that `changes` or `reread` name, or all of them for
+/// another project, on the background executor.
+fn read_vault<H: Host>(
+    host: &mut H,
+    changes: Option<&okilum_core::Changes>,
+    reread: Reread,
+    cx: &mut Context<H>,
+) {
+    folder::sync_folder(host, changes.is_some() || reread.feeds, cx);
+    template::sync(host, changes.is_some() || reread.feeds, cx);
     let root = host.vault_root().to_path_buf();
     let directory = &mut host.navigation_mut().t3;
     let sources = directory
@@ -480,23 +499,26 @@ pub fn sync_t3_dashboard_vault<H: Host>(
         .map(|_| root.as_path());
     dashboard.ai_news.sync(
         grove_root,
-        changes.is_some_and(okilum_core::ai_news::changed),
+        reread.feeds || changes.is_some_and(okilum_core::ai_news::changed),
         okilum_core::ai_news::load,
         |host| &mut host.navigation_mut().t3.dashboard.ai_news,
         cx,
     );
     dashboard.life_today.sync(
         grove_root,
-        changes.is_some_and(okilum_core::life_today::changed),
+        reread.feeds || changes.is_some_and(okilum_core::life_today::changed),
         okilum_core::life_today::load,
         |host| &mut host.navigation_mut().t3.dashboard.life_today,
         cx,
     );
-    ideas::sync(&mut dashboard.ideas, grove_root, changes, cx);
+    let ideas_changed = reread.feeds || changes.is_some_and(okilum_core::ideas::changed);
+    ideas::sync(&mut dashboard.ideas, grove_root, ideas_changed, cx);
     if scope_changed {
         dashboard.life_today_clock = grove_root.map(|_| life_today::watch_date(cx));
         dashboard.vault_sources = sources.clone();
         dashboard.vault_load.take();
+        dashboard.vault_retry.take();
+        dashboard.vault_lost = false;
         dashboard.vault_blocks = Blocks::default();
         dashboard.rollup_load.take();
         dashboard.rollup = None;
@@ -506,6 +528,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
         && (scope_changed
+            || reread.queue
             || changes.is_some_and(okilum_core::project_template::queue_state_changed))
     {
         let queue_root = root.clone();
@@ -520,6 +543,7 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let dashboard = &mut this.navigation_mut().t3.dashboard;
+                dashboard.launch_queue_load = None;
                 match outcome {
                     Ok(items) => {
                         dashboard.launch_queue = Some(items);
@@ -527,12 +551,15 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                     }
                     Err(error) => dashboard.launch_queue_error = Some(error),
                 }
+                vault_retry::after_read(this, false, cx);
                 cx.notify();
             });
         }));
     }
     if sources.as_ref().is_some_and(Sources::is_vault_root)
-        && (scope_changed || changes.is_some_and(okilum_core::control_plane::rollup_changed))
+        && (scope_changed
+            || reread.rollup
+            || changes.is_some_and(okilum_core::control_plane::rollup_changed))
     {
         let rollup_root = root.clone();
         dashboard.rollup_load = Some(cx.spawn(async move |this, cx| {
@@ -541,12 +568,16 @@ pub fn sync_t3_dashboard_vault<H: Host>(
                 .spawn(async move { okilum_core::control_plane::load_rollup(&rollup_root) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.navigation_mut().t3.dashboard.rollup = Some(outcome);
+                let dashboard = &mut this.navigation_mut().t3.dashboard;
+                dashboard.rollup_load = None;
+                dashboard.rollup = Some(outcome);
+                vault_retry::after_read(this, false, cx);
                 cx.notify();
             });
         }));
     }
     if !scope_changed
+        && !reread.blocks
         && !changes.is_some_and(|changes| {
             sources
                 .as_ref()
@@ -565,11 +596,17 @@ pub fn sync_t3_dashboard_vault<H: Host>(
             .await;
         let _ = this.update(cx, |this, cx| {
             let dashboard = &mut this.navigation_mut().t3.dashboard;
+            dashboard.vault_load = None;
+            // `rules` is set by every load that reached the vault.
+            dashboard.vault_lost = result.rules.is_none();
+            let failed = dashboard.blocks_failed();
             let previous = std::mem::take(&mut dashboard.vault_blocks);
             dashboard.vault_blocks = result.after(previous);
+            let recovered = failed && !dashboard.blocks_failed();
             if matches!(dashboard.rules_reread_status, Some(RulesRereadStatus::Sent)) {
                 dashboard.rules_reread_status = None;
             }
+            vault_retry::after_read(this, recovered, cx);
             cx.notify();
         });
     }));

@@ -259,6 +259,7 @@ fn restart_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
 
 pub(super) fn retry_t3_picker<H: Host>(host: &mut H, cx: &mut Context<H>) {
     host.navigation_mut().t3.stop_for_reconnect();
+    dashboard::retry_vault(host, cx);
     ensure_t3_picker(host, cx);
 }
 
