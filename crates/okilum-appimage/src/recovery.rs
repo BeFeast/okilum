@@ -1177,7 +1177,7 @@ pub(crate) fn referenced_stage(target: &Path) -> Result<Option<PathBuf>> {
         .transpose()
 }
 
-fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
+pub(crate) fn acquire_lock_wait(target: &Path, timeout: Duration) -> Result<Option<File>> {
     let deadline = Instant::now() + timeout;
     loop {
         match crate::update_lock(target) {

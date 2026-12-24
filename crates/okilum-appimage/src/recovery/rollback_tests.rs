@@ -1800,10 +1800,25 @@ fn refuse_new_files() -> std::io::Result<()> {
     let filter = [
         // seccomp_data: the system call, then the low half of its third argument.
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
-        op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 3, libc::SYS_openat as u32),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            3,
+            libc::SYS_openat as u32,
+        ),
         op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 32),
-        op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 0, 1, libc::O_CREAT as u32),
-        op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSPC as u32),
+        op(
+            libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+            0,
+            1,
+            libc::O_CREAT as u32,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | libc::ENOSPC as u32,
+        ),
         op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
     ];
     let program = libc::sock_fprog {
@@ -1818,7 +1833,9 @@ fn refuse_new_files() -> std::io::Result<()> {
                 &raw const program,
             ) == 0
     };
-    installed.then_some(()).ok_or_else(std::io::Error::last_os_error)
+    installed
+        .then_some(())
+        .ok_or_else(std::io::Error::last_os_error)
 }
 
 const CONFIRMING: &str = "OKILUM_TEST_CONFIRMING";
@@ -1851,68 +1868,71 @@ fn a_receipt_that_cannot_be_written_at_first_does_not_undo_the_update() {
     // With the download's signature in the stage, as `Staged::prepare` leaves
     // it, the disk may stay full, even without a free inode. Without it the
     // write is repeated, and so is a failed sync of the folder.
-    each(&["signature", "no inode", "no signature", "sync"], |&case| {
-        let signature = case != "no signature";
-        let install = Install::new(RECORDED);
-        let stage = install.swapped(OLD);
-        if signature {
-            fs::write(stage.join("payload.sig"), "signature").unwrap();
-        }
-        let release = serde_json::json!({
-            "schema": 1, "platform": "linux-appimage", "channel": "beta",
-            "build": NEW, "version": "0.1.124", "source": "a".repeat(40),
-            "filename": crate::IMAGE, "sha256": crate::sha(&install.image).unwrap(),
-            "size": 100, "key": format!("okilum/linux/builds/124/{}", crate::IMAGE),
-            "fingerprint": crate::FINGERPRINT, "provenance_sha256": "c".repeat(64),
-        });
-        fs::write(stage.join("expected.json"), release.to_string()).unwrap();
-        let delayed = install.dir.path().join("delayed");
-        // A soft limit, so that this test can lift it: `Fault` lowers both.
-        let limit = |soft: Option<u64>, pid: i32| unsafe {
-            let mut limit = std::mem::zeroed();
-            libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit);
-            limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
-            libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut())
-        };
-        let mut command = install.command(&std::env::current_exe().unwrap(), "bin", &NONE);
-        unsafe {
-            command.pre_exec(move || match limit(Some(0), 0) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            });
-        }
-        command
-            .args(["--exact", NAME, "--nocapture"])
-            .env(CONFIRMING, &delayed)
-            .env("APPIMAGE", &install.image)
-            .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage);
-        match case {
-            "no inode" => command.env("OKILUM_TEST_NO_NEW_FILES", "1"),
-            "sync" => command.env(CHECKPOINT, "fail:receipt-sync"),
-            _ => &mut command,
-        };
-        let mut app = retry_text_busy(|| command.spawn()).unwrap();
-        let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !done() {
-                assert!(Instant::now() < deadline, "{what}, {case}");
-                std::thread::sleep(Duration::from_millis(10));
+    each(
+        &["signature", "no inode", "no signature", "sync"],
+        |&case| {
+            let signature = case != "no signature";
+            let install = Install::new(RECORDED);
+            let stage = install.swapped(OLD);
+            if signature {
+                fs::write(stage.join("payload.sig"), "signature").unwrap();
             }
-        };
-        if !signature {
-            wait("no failure", &mut || delayed.exists());
-            assert!(!stage.join("started").exists());
-            assert_eq!(limit(None, app.id() as i32), 0);
-        }
-        wait("no receipt", &mut || app.try_wait().unwrap().is_some());
-        assert!(app.wait().unwrap().success(), "{case}");
-        assert_eq!(
-            delayed.exists(),
-            ["no signature", "sync"].contains(&case),
-            "{case}"
-        );
-        assert!(stage.join("started").is_file());
-        install.assert_starts(NEW, &NONE, "after the late receipt");
-        assert!(!install.state().exists());
-    });
+            let release = serde_json::json!({
+                "schema": 1, "platform": "linux-appimage", "channel": "beta",
+                "build": NEW, "version": "0.1.124", "source": "a".repeat(40),
+                "filename": crate::IMAGE, "sha256": crate::sha(&install.image).unwrap(),
+                "size": 100, "key": format!("okilum/linux/builds/124/{}", crate::IMAGE),
+                "fingerprint": crate::FINGERPRINT, "provenance_sha256": "c".repeat(64),
+            });
+            fs::write(stage.join("expected.json"), release.to_string()).unwrap();
+            let delayed = install.dir.path().join("delayed");
+            // A soft limit, so that this test can lift it: `Fault` lowers both.
+            let limit = |soft: Option<u64>, pid: i32| unsafe {
+                let mut limit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit);
+                limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+                libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut())
+            };
+            let mut command = install.command(&std::env::current_exe().unwrap(), "bin", &NONE);
+            unsafe {
+                command.pre_exec(move || match limit(Some(0), 0) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                });
+            }
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CONFIRMING, &delayed)
+                .env("APPIMAGE", &install.image)
+                .env("OKILUM_APPIMAGE_UPDATE_RECEIPT", &stage);
+            match case {
+                "no inode" => command.env("OKILUM_TEST_NO_NEW_FILES", "1"),
+                "sync" => command.env(CHECKPOINT, "fail:receipt-sync"),
+                _ => &mut command,
+            };
+            let mut app = retry_text_busy(|| command.spawn()).unwrap();
+            let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done() {
+                    assert!(Instant::now() < deadline, "{what}, {case}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            if !signature {
+                wait("no failure", &mut || delayed.exists());
+                assert!(!stage.join("started").exists());
+                assert_eq!(limit(None, app.id() as i32), 0);
+            }
+            wait("no receipt", &mut || app.try_wait().unwrap().is_some());
+            assert!(app.wait().unwrap().success(), "{case}");
+            assert_eq!(
+                delayed.exists(),
+                ["no signature", "sync"].contains(&case),
+                "{case}"
+            );
+            assert!(stage.join("started").is_file());
+            install.assert_starts(NEW, &NONE, "after the late receipt");
+            assert!(!install.state().exists());
+        },
+    );
 }

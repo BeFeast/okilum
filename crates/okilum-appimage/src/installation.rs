@@ -1894,7 +1894,10 @@ if [ "${2-}" = "$UPDATE_TARGET" ]; then kill -KILL "$PPID"; fi
         );
 
         // Holding the update lock prevents record_running from promoting incoming metadata.
-        let lock = crate::update_lock(&image).unwrap();
+        // Another test's fork can hold the lock for a moment after its release.
+        let lock = crate::recovery::acquire_lock_wait(&image, std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
         let staged = home.path().join(".local/share/okilum/tmp-incoming");
         executable(&staged, b"v3-7800");
         note_incoming(&image, &staged, 7800).unwrap();
