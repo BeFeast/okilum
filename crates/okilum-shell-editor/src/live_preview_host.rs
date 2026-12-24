@@ -1695,7 +1695,11 @@ impl HostCanvas {
                 };
                 if (new_y - offset.y).abs() > px(0.5) {
                     self.scroll.set_offset(point(offset.x, new_y));
-                    window.refresh();
+                    // These rows were placed at the old offset. A refresh is
+                    // ignored while the window draws, so ask for the frame
+                    // that shows the jump once this one is done (#4250).
+                    let host = self.entity.entity_id();
+                    cx.defer(move |cx| cx.notify(host));
                 }
             }
         }
