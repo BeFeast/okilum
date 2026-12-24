@@ -450,18 +450,14 @@ impl Reader {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let module = match feature {
-            Feature::Agents if self.show_agents_offer(cx) => "Agents",
-            Feature::Logs if self.show_logs_offer(cx) => "Logs",
+        match feature {
+            Feature::Agents if self.show_agents_offer(cx) => {}
+            Feature::Logs if self.show_logs_offer(cx) => {}
             _ => return,
-        };
+        }
         reader_features::set_enabled(feature, true, cx);
         if !reader_features::enabled(feature, cx) {
-            reader_toast::error(
-                format!("Could not enable {module}. Check Settings → Modules."),
-                window,
-                cx,
-            );
+            reader_toast::error(reader_features::enable_failed(feature), window, cx);
             return;
         }
         self.answer_contextual_offer(feature, cx);
@@ -518,11 +514,7 @@ impl Reader {
         }
         reader_features::set_enabled(Feature::Logs, true, cx);
         if !reader_features::enabled(Feature::Logs, cx) {
-            reader_toast::error(
-                "Could not enable Logs. Check Settings \u{2192} Features.",
-                window,
-                cx,
-            );
+            reader_toast::error(reader_features::enable_failed(Feature::Logs), window, cx);
             return;
         }
         let Some(offer) = self.logs_link_offer.take() else {

@@ -4,7 +4,7 @@ use okilum_t3::NetworkAccess;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Settings → Features names the route to Now (#3513). Now is remembered per
+/// Settings → Modules names the route to Now (#3513). Now is remembered per
 /// vault in sidebar state and is independent of the Second brain module.
 pub const NOW_GUIDANCE: &str = "Select Now beside Tree in a vault's sidebar. \
      Okilum remembers that choice for each vault. The Second brain switch above \
@@ -170,6 +170,16 @@ pub fn install(directory: &Path, cx: &mut App) {
     install_prepared(Prepared::load(directory), cx);
 }
 
+/// The error when turning `feature` on did not work. It names the page by its
+/// own label, so a renamed page cannot leave an old name here (#4178).
+pub fn enable_failed(feature: Feature) -> String {
+    format!(
+        "Could not enable {}. Check Settings → {}.",
+        feature.label(),
+        crate::reader_settings::Section::Features.label()
+    )
+}
+
 /// Absent or unreadable application preferences never grant module access.
 pub fn enabled(feature: Feature, cx: &App) -> bool {
     cx.try_global::<Features>()
@@ -311,6 +321,48 @@ mod tests {
 
     fn set_enabled(feature: Feature, value: bool, cx: &mut App) {
         set_enabled_with(feature, value, |_, _| {}, |_, _| {}, cx);
+    }
+
+    #[test]
+    fn a_failed_enable_names_the_settings_page_by_its_label() {
+        assert_eq!(
+            enable_failed(Feature::Logs),
+            "Could not enable Logs. Check Settings → Modules."
+        );
+    }
+
+    /// The page was renamed from Features to Modules (#4178): no text may send
+    /// the user to a page that does not exist. Comments are not texts.
+    #[test]
+    fn no_text_names_the_old_features_page() {
+        fn scan(folder: &Path, files: &mut usize, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, files, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    *files += 1;
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for (index, line) in source.lines().enumerate() {
+                        let line = line.trim_start().replace("\\u{2192}", "→");
+                        if !line.starts_with("//") && line.contains(OLD) {
+                            found.push(format!("{}:{}", path.display(), index + 1));
+                        }
+                    }
+                }
+            }
+        }
+        const OLD: &str = concat!("Settings → ", "Features");
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let (mut files, mut found) = (0, Vec::new());
+        for entry in std::fs::read_dir(crates).unwrap() {
+            let sources = entry.unwrap().path().join("src");
+            if sources.is_dir() {
+                scan(&sources, &mut files, &mut found);
+            }
+        }
+        assert!(files > 300, "control: the app's sources were read: {files}");
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     #[gpui::test]

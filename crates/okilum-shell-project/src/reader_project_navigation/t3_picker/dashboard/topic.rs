@@ -59,6 +59,10 @@ pub(super) fn topic_row<H: Host>(
     let topic = topic.to_owned();
     let palette = okilum_shell_kit::brand::palette(cx);
     div()
+        .debug_selector({
+            let id = id.clone();
+            move || id
+        })
         .id(SharedString::from(id))
         .w_full()
         .cursor_pointer()

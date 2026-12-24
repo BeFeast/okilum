@@ -593,6 +593,87 @@ fn file2811_repair_from_read_enters_edit_and_stale_sheet_closes(cx: &mut TestApp
     );
 }
 
+/// A file long enough to have text beneath the whole sheet, with the sheet open.
+fn open_long_repair<'a>(cx: &'a mut TestAppContext) -> Open<'a> {
+    let lines: Vec<_> = (0..200).map(|line| format!("  a{line}: 1")).collect();
+    let source = format!("{{\n{}\n}}", lines.join(",\n"));
+    let (reader, file, input, visual, temp) = open(cx, "broken.json", &source);
+    input.update(visual, |input, cx| input.set_selected_range(0..0, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
+    frame(visual);
+    (reader, file, input, visual, temp)
+}
+
+/// The repair sheet floats over the editor: a press on it must not move the
+/// caret of the file beneath (#4236).
+#[gpui::test]
+fn repair_sheet_keeps_presses_from_the_editor_beneath(cx: &mut TestAppContext) {
+    let (reader, _file, input, visual, _temp) = open_long_repair(cx);
+    let source = text(&input, visual);
+    let caret = |visual: &VisualTestContext| input.read_with(visual, |i, _| i.selected_range());
+    let sheet = measured(visual, "file-repair-sheet");
+    let cancel = measured(visual, "file-repair-cancel").center();
+    let apply = measured(visual, "file-repair-apply").center();
+    let gap = point(sheet.left() + px(120.), sheet.bottom() - px(4.));
+    for (name, at) in [
+        ("the gap below the panes", gap),
+        ("the gap between the panes", sheet.center()),
+        ("the title", point(sheet.left() + px(40.), cancel.y)),
+        ("the original", sheet.center() - point(px(200.), px(0.))),
+    ] {
+        visual.simulate_click(at, Modifiers::default());
+        frame(visual);
+        assert_eq!(caret(visual), 0..0, "{name} moved the caret beneath");
+        measured(visual, "file-repair-sheet");
+    }
+    visual.simulate_mouse_down(cancel, MouseButton::Left, Modifiers::default());
+    frame(visual);
+    assert_eq!(caret(visual), 0..0, "Cancel moved the caret beneath");
+    visual.simulate_mouse_up(cancel, MouseButton::Left, Modifiers::default());
+    frame(visual);
+    assert!(visual.debug_bounds("file-repair-sheet").is_none());
+    assert_eq!(caret(visual), 0..0);
+    assert_eq!(text(&input, visual), source);
+
+    visual.simulate_click(gap, Modifiers::default());
+    frame(visual);
+    assert_ne!(caret(visual), 0..0, "control: the editor lies beneath");
+
+    input.update(visual, |input, cx| input.set_selected_range(0..0, cx));
+    visual.update(|w, cx| reader.code_operation(Action::Repair, w, cx));
+    frame(visual);
+    visual.simulate_mouse_down(apply, MouseButton::Left, Modifiers::default());
+    frame(visual);
+    assert_eq!(caret(visual), 0..0, "Apply moved the caret beneath");
+    visual.simulate_mouse_up(apply, MouseButton::Left, Modifiers::default());
+    frame(visual);
+    assert!(text(&input, visual).starts_with("{\n  \"a0\": 1"));
+}
+
+/// The wheel over the sheet's own gaps still scrolls the file, and a click
+/// above the sheet still reaches it and leaves the sheet open.
+#[gpui::test]
+fn repair_sheet_leaves_the_wheel_and_outside_clicks_alone(cx: &mut TestAppContext) {
+    let (_reader, _file, input, visual, _temp) = open_long_repair(cx);
+    let sheet = measured(visual, "file-repair-sheet");
+    visual.simulate_click(
+        point(sheet.center().x, sheet.top() - px(60.)),
+        Modifiers::default(),
+    );
+    frame(visual);
+    assert_ne!(input.read_with(visual, |i, _| i.selected_range()), 0..0);
+    measured(visual, "file-repair-sheet");
+    let top = |visual: &VisualTestContext| input.read_with(visual, |i, _| i.top_visible_line());
+    let before = top(visual);
+    visual.simulate_event(ScrollEvent {
+        position: point(sheet.left() + px(120.), sheet.bottom() - px(4.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    frame(visual);
+    assert!(top(visual) > before, "the wheel scrolls the file");
+}
+
 /// #2884: the Format split is one control. Its action half and its menu half
 /// share top, height and the header button height, meet at a 1 px seam and
 /// fill the split's bounds exactly, so nothing steps or sticks out. The menu

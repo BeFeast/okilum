@@ -1,0 +1,323 @@
+# State: a topic whose note has two sections named Log and its own Today and All
+# notes, the names of generated sections. Actions: new notes arrive while the
+# second Log is read, while Find is open without and with a match, and while text is
+# selected. Visible: the same lines stay in the window, the count of Find follows
+# its match, and the page with the new note comes as soon as the selection goes (#4192).
+vault: tests/fixtures/lifecycle-vault
+open: state/health/sleep/@index.md
+appearance: light
+preferences:
+  note_open_mode: read
+rig:
+  persistent_pointer: true
+region: [280, 90, 800, 650]
+ready_text: Opening words of the note
+generate:
+  - path: state/health/sleep/@index.md
+    kind: text
+    text: |
+      # Sleep routine
+
+      Opening words of the note.
+
+      ## Today
+
+      Evening line 01 of this section.
+
+      Evening line 02 of this section.
+
+      ## Log
+
+      First log line 01 of this section.
+
+      First log line 02 of this section.
+
+      First log line 03 of this section.
+
+      First log line 04 of this section.
+
+      First log line 05 of this section.
+
+      First log line 06 of this section.
+
+      First log line 07 of this section.
+
+      First log line 08 of this section.
+
+      First log line 09 of this section.
+
+      First log line 10 of this section.
+
+      First log line 11 of this section.
+
+      First log line 12 of this section.
+
+      ## Log
+
+      Second log line 01 of this section.
+
+      Second log line 02 of this section.
+
+      Second log line 03 of this section.
+
+      Second log line 04 of this section.
+
+      Second log line 05 of this section.
+
+      Second log line 06 of this section.
+
+      Second log line 07 of this section.
+
+      Second log line 08 of this section.
+
+      Second log line 09 of this section.
+
+      Second log line 10 of this section.
+
+      Second log line 11 of this section.
+
+      Second log line 12 of this section.
+
+      Second log line 13 of this section.
+
+      Second log line 14 of this section.
+
+      Second log line 15 of this section.
+
+      Second log line 16 of this section.
+
+      The old beacon is mentioned here.
+
+      Closing log line 01 of this section.
+
+      Closing log line 02 of this section.
+
+      Closing log line 03 of this section.
+
+      Closing log line 04 of this section.
+
+      Closing log line 05 of this section.
+
+      Closing log line 06 of this section.
+
+      Closing log line 07 of this section.
+
+      Closing log line 08 of this section.
+
+      Closing log line 09 of this section.
+
+      Closing log line 10 of this section.
+
+      Closing log line 11 of this section.
+
+      Closing log line 12 of this section.
+
+      Closing log line 13 of this section.
+
+      Closing log line 14 of this section.
+
+      Closing log line 15 of this section.
+
+      Closing log line 16 of this section.
+
+      Closing log line 17 of this section.
+
+      Closing log line 18 of this section.
+
+      Closing log line 19 of this section.
+
+      Closing log line 20 of this section.
+
+      Closing log line 21 of this section.
+
+      Closing log line 22 of this section.
+
+      Closing log line 23 of this section.
+
+      Closing log line 24 of this section.
+
+      ## All notes
+
+      Remark line 01 of this section.
+
+      Remark line 02 of this section.
+
+      Remark line 03 of this section.
+steps:
+  - id: page-with-its-lists
+    wait_for_text: 60
+    text_order: [Sleep routine, Changed in 7 days, Opening words of the note]
+  # Selected text at the top of the page, where a new list row is visible.
+  - id: select-text
+    click_word: {word: Opening, count: 2}
+    wait: 1
+    # The highlight of the word; nothing else in the pane has this colour.
+    text: words of the note
+    pixels: &selected
+      region: [280, 90, 800, 650]
+      expression: 'r>0.76 && r<0.82 && g>0.85 && g<0.89 && b>0.96 ? 1 : 0'
+      min: 500
+      max: 3000
+  - id: selection-holds-the-page
+    vault_create:
+      path: state/health/sleep/Meadow.md
+      source: |
+        # Meadow path
+    wait: 8
+    text: words of the note
+    text_absent: Meadow path
+    pixels: *selected
+    changed_from: select-text
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # A plain click clears the selection. Nothing else is done after it. The links
+  # that move under the pointer end to the left of it, so no tooltip hides the text.
+  - id: page-comes-when-the-selection-goes
+    click_word: {word: note, below: Bedside}
+    wait: 1
+    wait_for_text: 5
+    text_order: [Changed in 7 days, Meadow path, Opening words of the note]
+  - id: read-the-second-log
+    scroll: [680, 400, 440]
+    wait: 2
+    text: Second log line
+    text_absent: [First log line, Meadow path]
+  - id: refresh-stays-in-the-second-log
+    vault_create:
+      path: state/health/sleep/Harbor.md
+      source: |
+        # Harbor path
+    wait: 8
+    text: Second log line
+    changed_from: read-the-second-log
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # Find searches as the word is typed and scrolls to what its first letters
+  # match, so the place is chosen after the word is there.
+  - id: open-find
+    keys: [f]
+    mods: [ctrl]
+    wait: 1
+  - id: find-nothing
+    type: lantern
+    type_delay_ms: 60
+    wait: 2
+    # The count in the Find bar. OCR drops the spaces of some counts: 1of1.
+    region: &count [900, 62, 70, 24]
+    text: No matches
+  - id: read-with-find-open
+    scroll: [680, 400, 375]
+    wait: 2
+    text: Second log line
+    text_absent: [First log line, Harbor path]
+  # The new note is a match in the lists of the page, far from the place.
+  - id: new-match-does-not-move-the-reader
+    vault_create:
+      path: state/health/sleep/Lantern.md
+      source: |
+        # Lantern path
+    wait: 8
+    text: Second log line
+    text_absent: Lantern path
+    changed_from: read-with-find-open
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # Back to where the list is in view, but not to the top: the page still waits.
+  - id: the-list-is-still-the-old-one
+    scroll: [680, 400, -375]
+    wait: 2
+    text_order: [Harbor path, Meadow path]
+    text_absent: [Lantern path, Sleep routine]
+  # Escape empties the field first. That is all it takes; nothing is scrolled or
+  # clicked after it.
+  - id: escape-releases-the-page
+    keys: [Escape]
+    wait: 1
+    wait_for_text: 5
+    text_order: [Harbor path, Lantern path, Meadow path]
+    text_absent: Sleep routine
+  - id: the-lists-have-the-new-notes
+    scroll: [680, 400, -20000]
+    wait: 1
+    text: [Harbor path, Lantern path]
+  - id: open-find-again
+    keys: [f]
+    mods: [ctrl]
+    wait: 1
+  - id: find-a-match
+    type: beacon
+    type_delay_ms: 60
+    wait: 2
+    region: *count
+    text: 1of1
+  - id: the-match-is-in-view
+    text: The old beacon
+    text_absent: Second log line
+  - id: match-keeps-its-place-and-gets-a-new-number
+    vault_create:
+      path: state/health/sleep/Beacon.md
+      source: |
+        # Beacon path
+    wait: 8
+    region: *count
+    # "2 of 3" as OCR reads it: the lists above and below the match each have one.
+    text: 20f3
+  - id: the-match-did-not-move
+    text: The old beacon
+    changed_from: the-match-is-in-view
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  # The other way out of the wait, with Find still open: the top of the page.
+  - id: clear-the-field-again
+    keys: [a]
+    mods: [ctrl]
+  - id: find-nothing-again
+    type: zephyr
+    type_delay_ms: 60
+    wait: 2
+    region: *count
+    text: No matches
+  - id: second-new-match-does-not-move-the-reader
+    vault_create:
+      path: state/health/sleep/Zephyr.md
+      source: |
+        # Zephyr path
+    wait: 8
+    text: The old beacon
+    text_absent: Zephyr path
+    changed_from: find-nothing-again
+    min_changed_pixels: 0
+    max_changed_pixels: 1600
+  - id: the-top-releases-the-page
+    scroll: [680, 400, -20000]
+    wait: 1
+    region: *count
+    text: 1 of 2
+  - id: the-new-match-is-shown
+    text: Zephyr path
+  # And the third way out: closing Find with the word still in it.
+  - id: clear-the-field-once-more
+    keys: [a]
+    mods: [ctrl]
+  - id: find-nothing-in-the-lists
+    type: xylem
+    type_delay_ms: 60
+    wait: 2
+    region: *count
+    text: No matches
+  - id: the-list-waits-again
+    vault_create:
+      path: state/health/sleep/Xylem.md
+      source: |
+        # Xylem path
+    wait: 8
+    text: [Zephyr path, Opening words]
+    text_absent: [Xylem path, Sleep routine]
+  - id: closing-find-releases-the-page
+    click: [1053, 74]
+    wait: 1
+    wait_for_text: 5
+    # The column of the text: the same click also opens the menu behind the bar.
+    region: [280, 90, 500, 650]
+    text: [Xylem path, Zephyr path, Opening words]
+    text_absent: Sleep routine

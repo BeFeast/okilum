@@ -424,6 +424,8 @@ pub fn repair_sheet(
         .into_any_element();
     v_flex()
         .debug_selector(|| "file-repair-sheet".into())
+        // No press may reach the editor beneath (#4236); the wheel does.
+        .block_mouse_except_scroll()
         .absolute()
         .left_0()
         .right_0()

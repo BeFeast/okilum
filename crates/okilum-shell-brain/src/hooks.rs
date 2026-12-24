@@ -1,6 +1,6 @@
 //! App-registered callbacks for brain modules that need app-level services
 //! (menu bar contributions, quit/save guards, window-close diagnostics,
-//! Settings → Features navigation, editor text context menu, and SecondBrain
+//! Settings → Modules navigation, editor text context menu, and SecondBrain
 //! module gating) without depending on `Reader` (#3236, epic #3241).
 use gpui::{AnyWindowHandle, App, Global, Menu, MenuItem, Window};
 use gpui_component::native_menu::NativeMenu;
