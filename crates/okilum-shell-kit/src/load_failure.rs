@@ -6,6 +6,9 @@ use okilum_core::log::UnsupportedLogEncoding;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
+pub const LOCATION_UNAVAILABLE: &str =
+    "Vault location is unavailable — showing last loaded content";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
     DiskFull,
@@ -27,6 +30,27 @@ pub enum Action<'a> {
 }
 
 impl<'a> Action<'a> {
+    /// `root` is the prepared folder, once its first document is published;
+    /// what fails after that is the folder, never the file. `requested` is empty
+    /// for the last vault. Looks at the disk; call it off the UI thread.
+    pub fn of(
+        requested: &'a Path,
+        vault: Option<&'a Path>,
+        root: Option<&'a Path>,
+        quick_view: bool,
+    ) -> Self {
+        let folder = root.unwrap_or(requested);
+        let lone_file = vault.is_none() && !folder.is_dir() && folder.extension().is_some();
+        if quick_view && (root.is_some() || folder.is_dir()) {
+            Self::OpenFolder(folder)
+        } else if root.is_none() && (quick_view || lone_file) {
+            Self::OpenFile(Some(requested))
+        } else {
+            let vault = root.or(vault).unwrap_or(requested);
+            Self::PrepareVault(Some(vault).filter(|path| !path.as_os_str().is_empty()))
+        }
+    }
+
     fn path(self) -> Option<&'a Path> {
         match self {
             Self::PrepareVault(path) | Self::OpenFile(path) => path,
@@ -78,6 +102,16 @@ impl LoadFailure {
             details: okilum_core::vault::display_error(&format!("{error:#}")),
             cause,
         }
+    }
+
+    /// The vault is on a network drive and its last content stays on screen.
+    pub fn of_loaded_network_vault(mut self) -> Self {
+        match self.cause {
+            Some(Cause::Missing | Cause::NetworkAway) => self.summary = LOCATION_UNAVAILABLE.into(),
+            None => self.summary = "Cannot refresh vault — showing last loaded content".into(),
+            Some(Cause::DiskFull | Cause::ReadOnly | Cause::NoPermission) => {}
+        }
+        self
     }
 }
 
@@ -193,6 +227,26 @@ mod tests {
         let error = chain(anyhow::anyhow!("No space left on device"));
         let failure = LoadFailure::new(Action::PrepareVault(None), &error);
         assert_eq!(failure.cause, None);
+    }
+
+    #[test]
+    fn what_failed_is_named_by_what_was_opened() {
+        let here = tempfile::tempdir().unwrap();
+        let (dir, note) = (here.path(), here.path().join("note.md"));
+        let of = |requested, vault, root, quick| {
+            let error = chain(io::Error::from(ErrorKind::PermissionDenied));
+            LoadFailure::new(Action::of(requested, vault, root, quick), &error).summary
+        };
+        let file = "Can’t open this file: no permission";
+        let folder = "Can’t open this folder: no permission";
+        let vault = "Can’t prepare this vault: no permission";
+        assert_eq!(of(dir, None, None, true), folder);
+        assert_eq!(of(&note, None, None, true), file);
+        assert_eq!(of(&note, None, None, false), file, "a lone file");
+        assert_eq!(of(&note, None, Some(dir), true), folder, "its siblings");
+        assert_eq!(of(dir, None, None, false), vault);
+        assert_eq!(of(&note, Some(dir), None, false), vault);
+        assert_eq!(of(Path::new(""), None, None, false), vault);
     }
 
     #[test]

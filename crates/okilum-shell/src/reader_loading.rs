@@ -6,12 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) use reader_cache::validate_external_cache;
 
 const MAX_MEMORY_SEARCH_BYTES: usize = 128 * 1024 * 1024;
-const LOCATION_UNAVAILABLE: &str = "Vault location is unavailable — showing last loaded content";
 
 /// How long a history write waits out another window's write before the
 /// failure is shown (#1325); writes take milliseconds.
 const HISTORY_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
-use okilum_shell_kit::load_failure::{Action, Cause, LoadFailure};
+use okilum_shell_kit::load_failure::{Action, LoadFailure, LOCATION_UNAVAILABLE};
 use okilum_shell_text::reader_loading_ui as loading_ui;
 
 /// Fixture entry points of `tests/reader.rs` (`reader_loading`) (epic #3241).
@@ -178,21 +177,11 @@ fn requested_path(opts: &Opts) -> PathBuf {
         })
 }
 
-/// `root` is the prepared folder, once the first document is published; what
-/// fails after that is the folder, never the file. `logged` is the failure this
-/// attempt retries: the log already has it.
+/// `root` is the prepared folder, once the first document is published. `logged`
+/// is the failure this attempt retries: the log already has it.
 fn failed(opts: &Opts, root: Option<&Path>, logged: Option<&str>, error: &anyhow::Error) -> Event {
     let requested = requested_path(opts);
-    let folder = root.unwrap_or(&requested);
-    let lone_file = opts.vault.is_none() && !folder.is_dir() && folder.extension().is_some();
-    let action = if opts.single_file && (root.is_some() || folder.is_dir()) {
-        Action::OpenFolder(folder)
-    } else if root.is_none() && (opts.single_file || lone_file) {
-        Action::OpenFile(Some(&requested))
-    } else {
-        let vault = root.or(opts.vault.as_deref()).unwrap_or(&requested);
-        Action::PrepareVault(Some(vault).filter(|path| !path.as_os_str().is_empty()))
-    };
+    let action = Action::of(&requested, opts.vault.as_deref(), root, opts.single_file);
     let failure = LoadFailure::new(action, error);
     if logged != Some(&failure.details) {
         let root = root.or(opts.vault.as_deref()).unwrap_or(&requested);
@@ -3774,12 +3763,7 @@ impl Reader {
                     failure.summary = "Vault folder changed. Re-attach it to continue.".into();
                 } else if load.network {
                     load.network_waiting = true;
-                    let shown = match failure.cause {
-                        Some(Cause::Missing | Cause::NetworkAway) => Some(LOCATION_UNAVAILABLE),
-                        None => Some("Cannot refresh vault — showing last loaded content"),
-                        Some(Cause::DiskFull | Cause::ReadOnly | Cause::NoPermission) => None,
-                    };
-                    failure.summary = shown.map_or(failure.summary, Into::into);
+                    failure = failure.of_loaded_network_vault();
                 }
                 load.fail(failure);
                 load.opts.cache_lease = None;
