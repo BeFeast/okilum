@@ -20,7 +20,7 @@ steps:
   - id: menu-without-card
     click: [376, 196]
     wait: 1.2
-    text: [Open with default app, Copy absolute path]
+    text: [Reveal hostname, Copy absolute path]
     text_absent: File options
   - id: close-menu
     keys: [Escape]
@@ -35,4 +35,9 @@ steps:
   - id: find-text
     type: Lantern
     wait: 0.8
-    text: 1 of 1
+    # OCR misses the small counter; the mark on the match is what he looks for.
+    pixels:
+      region: [340, 220, 200, 45]
+      expression: r>0.9 && g>0.75 && g<0.92 && b<0.5
+      min: 200
+      max: 5000
