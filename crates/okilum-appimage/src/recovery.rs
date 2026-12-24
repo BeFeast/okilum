@@ -725,7 +725,7 @@ if test "$restore" = 1 || test -e "$state" || test -L "$state"; then
             printf '%s\n' 'Recovered interrupted AppImage update; restored previous AppImage' >> "$stage/apply.log" 2>/dev/null || :
         fi
         release_locks
-        {ROLLED_BACK_ENV}="$stage" runtime_exec "$@"
+        {ROLLED_BACK_ENV}="$stage" verified_exec "$@"
     fi
     if test "$restore" = 0; then
         release_locks
@@ -812,7 +812,7 @@ if test ! -L "$best_stage/apply.log" && test -w "$best_stage"; then
     printf '%s\n' 'Explicitly restored previous AppImage' >> "$best_stage/apply.log" 2>/dev/null || :
 fi
 release_locks
-{ROLLED_BACK_ENV}="$best_stage" runtime_exec "$@"
+{ROLLED_BACK_ENV}="$best_stage" verified_exec "$@"
 "#
     )
 }
@@ -1677,8 +1677,17 @@ fn exec_image(
 /// the updater, startup recovery and managed-install handling key on it
 /// (#3910 F1). Recovery stays loop-free exactly as with the FUSE runtime,
 /// which also exported `APPIMAGE` to the relaunched build.
+///
+/// After a rollback only the AppImage was verified, so its unpacked build is
+/// used only when the build record bound to that file names it (#4088).
 fn image_command(target: &Path, args: &[OsString], rolled_back_stage: Option<&Path>) -> Command {
-    if let Ok(Some((binary, appdir))) = crate::unpacked::runtime_for_image(target) {
+    let trusted = rolled_back_stage.is_none()
+        || crate::unpacked::read_active_build(target)
+            .ok()
+            .flatten()
+            .is_some_and(|active| crate::installation::recorded_build_for(target) == Some(active));
+    let unpacked = trusted.then(|| crate::unpacked::runtime_for_image(target));
+    if let Some(Ok(Some((binary, appdir)))) = unpacked {
         let mut bundled = format!(
             "{}:{}",
             appdir.join("usr/lib").display(),
@@ -2342,6 +2351,7 @@ chmod +x usr/bin/okilum
             &root.join("systemd-cat"),
             br#"#!/bin/sh
 printf '%s\n' "$*" > "$OUT/journal-args"
+case $FAULT in *offline*) touch "$OUT/drained"; exit 1 ;; esac
 cat > "$OUT/journal"
 touch "$OUT/drained"
 "#,
@@ -2350,7 +2360,12 @@ touch "$OUT/drained"
             &root.join("sync"),
             br#"#!/bin/sh
 case "$FAULT:$2" in
-    "state-sync:"*/apply-state.tmp) exit 1 ;;
+    *state-sync*:*/apply-state.tmp)
+        # Like the real tool; the pause lets a mirror with no output left quit.
+        echo "sync: no space left" >&2
+        sleep 0.3
+        exit 1
+        ;;
 esac
 exec /usr/bin/sync "$@"
 "#,
@@ -2371,7 +2386,7 @@ exec /usr/bin/mv "$@"
         mutate(root, &stage);
         let lock = crate::update_lock(&target).unwrap();
         let mut log = File::create(stage.join("apply.log")).unwrap();
-        if fault == "log-full" {
+        if fault.contains("log-full") {
             // Every write fails with ENOSPC; apply.log itself stays empty.
             log = fs::OpenOptions::new()
                 .write(true)
@@ -2420,7 +2435,8 @@ sleep 3
         let launched = fs::read_to_string(dir.join("launched")).unwrap();
         assert_eq!(
             launched,
-            format!("{}|closed|--vault|path with spaces\n", stage.display())
+            // Nothing was restored: the installed file never changed.
+            "|closed|--vault|path with spaces\n"
         );
         assert_eq!(
             fs::read_to_string(dir.join("journal-args")).unwrap().trim(),
@@ -2616,7 +2632,7 @@ sleep 3
         let (dir, stage) = apply_pre_swap_refusal(
             br#"#!/bin/sh
 sleep 1
-flock -n "$OUT/.Okilum.AppImage.update-lock" rm -rf -- "$OKILUM_APPIMAGE_ROLLED_BACK" &&
+flock -n "$OUT/.Okilum.AppImage.update-lock" rm -rf -- "$OUT"/.okilum-update-* &&
     touch "$OUT/next-update"
 exit 0
 "#,
@@ -2649,19 +2665,268 @@ exit 0
         );
     }
 
-    /// Another install replaced the file after the swap: it is as unverified
-    /// as one changed before it.
+    /// A file replaced, removed, linked or made unreadable after the swap is
+    /// as unverified as one changed before it.
     #[test]
     fn apply_failure_external_change_after_swap_advises_a_new_download() {
-        let dir = apply_failure(
-            b"#!/bin/sh\nprintf other > \"$OUT/other\"\nmv \"$OUT/other\" \"$OUT/Okilum.AppImage\"\nexit 42\n",
-            None,
-            "",
+        for change in [
+            "printf other > \"$OUT/other\"; mv \"$OUT/other\" \"$T\"",
+            "rm \"$T\"",
+            "mv \"$T\" \"$OUT/moved\"; ln -s \"$OUT/moved\" \"$T\"",
+            "chmod 000 \"$T\"",
+        ] {
+            if change.starts_with("chmod") && unsafe { libc::geteuid() } == 0 {
+                continue; // root reads it anyway
+            }
+            let payload = format!("#!/bin/sh\nT=$OUT/Okilum.AppImage\n{change}\nexit 42\n");
+            let dir = apply_failure(payload.as_bytes(), None, "");
+            assert!(!dir.path().join("launched").exists(), "{change}");
+            let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+            assert!(
+                dialog.contains("Download Okilum again"),
+                "{change}: {dialog}"
+            );
+            assert!(!dialog.contains("Open Okilum again"), "{change}: {dialog}");
+        }
+    }
+
+    #[test]
+    fn apply_pre_swap_missing_or_linked_target_advises_a_new_download() {
+        for link in [false, true] {
+            let (dir, _stage) =
+                apply_pre_swap_refusal(HEALTHY_CURRENT_IMAGE, "", |root, _stage| {
+                    let target = root.join("Okilum.AppImage");
+                    let moved = root.join("moved");
+                    fs::rename(&target, &moved).unwrap();
+                    if link {
+                        symlink(&moved, &target).unwrap();
+                    }
+                });
+            assert!(!dir.path().join("launched").exists());
+            let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
+            assert!(dialog.contains("Download Okilum again"), "{dialog}");
+        }
+    }
+
+    /// Processes other than this one with a file under `root` open.
+    fn holders_of(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            if process.file_name().to_str() == Some(&std::process::id().to_string()) {
+                continue;
+            }
+            let Ok(fds) = fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if fs::read_link(fd.path()).is_ok_and(|path| path.starts_with(root)) {
+                    found.push(fd.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// Journal disconnected and log disk full at once: the helper still
+    /// relaunches and reports, the app keeps a usable stderr, and the pipe's
+    /// reader leaves with its writers.
+    #[test]
+    fn apply_pre_swap_survives_losing_every_output() {
+        for (fault, reason) in [
+            ("offline log-full", "Staged AppImage checksum mismatch"),
+            ("offline log-full state-sync", "Could not write apply state"),
+        ] {
+            let (dir, _stage) = apply_pre_swap_refusal(
+                br#"#!/bin/sh
+touch "$OUT/launched"
+grep SigIgn /proc/$$/status > "$OUT/signals"
+sleep 1
+echo first >&2
+sleep 0.3
+echo second >&2
+flock -n "$OUT/.Okilum.AppImage.update-lock" touch "$OUT/lock-free"
+exit 23
+"#,
+                fault,
+                |root, stage| {
+                    if !fault.contains("state-sync") {
+                        tamper_staged_image(root, stage);
+                    }
+                },
+            );
+            let root = dir.path();
+            assert!(root.join("launched").exists(), "{fault}: no relaunch");
+            let dialog = fs::read_to_string(root.join("dialog"))
+                .unwrap_or_else(|error| panic!("{fault}: no dialog: {error}"));
+            // 23, not 141: the app survived writing to stderr too.
+            assert!(dialog.contains("(status 23)"), "{fault}: {dialog}");
+            assert!(dialog.contains(reason), "{fault}: {dialog}");
+            assert!(root.join("lock-free").exists(), "{fault}: lock held");
+            let signals = fs::read_to_string(root.join("signals")).unwrap();
+            let ignored =
+                u64::from_str_radix(signals.split_whitespace().nth(1).unwrap(), 16).unwrap();
+            assert_eq!(ignored & (1 << (libc::SIGPIPE - 1)), 0, "{signals}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !holders_of(root).is_empty() {
+                assert!(Instant::now() < deadline, "{:?}", holders_of(root));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Managed install of build 123 whose active unpacked build is `active`.
+    /// `rollback` swaps in a build that fails to start; otherwise the staged
+    /// file is refused. Returns what was launched.
+    fn relaunch_with_unpacked(active: u64, rollback: bool) -> String {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        executable(&target, b"#!/bin/sh\necho image >> \"$OUT/ran\"\n");
+        crate::installation::write_build_record(&root.join(".appimage-build"), 123, &target)
+            .unwrap();
+        let tree = crate::unpacked::version_dir(&target, active).unwrap();
+        executable(
+            &crate::unpacked::runtime_binary(&tree),
+            format!("#!/bin/sh\necho unpacked-{active} >> \"$OUT/ran\"\n").as_bytes(),
         );
-        assert!(!dir.path().join("launched").exists());
-        let dialog = fs::read_to_string(dir.path().join("dialog")).unwrap();
-        assert!(dialog.contains("Download Okilum again"), "{dialog}");
-        assert!(!dialog.contains("Open Okilum again"), "{dialog}");
+        crate::unpacked::write_active_record(&target, active).unwrap();
+        // The stage as `arm` leaves it.
+        let stage = crate::stage_directory(&target).unwrap().keep();
+        let previous = stage.join("previous.AppImage");
+        fs::hard_link(&target, &previous).unwrap();
+        crate::installation::write_build_record(
+            &stage.join("previous-build-record"),
+            123,
+            &previous,
+        )
+        .unwrap();
+        crate::unpacked::record_previous_unpacked_build(&stage, active).unwrap();
+        crate::atomic_receipt(&stage.join("expected-build"), b"789").unwrap();
+        let new = stage.join("new.AppImage");
+        executable(
+            &new,
+            br#"#!/bin/sh
+mkdir -p usr/bin
+printf '#!/bin/sh\nexit 42\n' > usr/bin/okilum
+chmod +x usr/bin/okilum
+"#,
+        );
+        let new_sha = crate::sha(&new).unwrap();
+        if !rollback {
+            fs::write(&new, b"tampered").unwrap();
+        }
+        // Type-2 magic for the shell fixture.
+        executable(
+            &root.join("dd"),
+            br#"#!/bin/sh
+case "$*" in
+    *skip=8*) printf 'AI\002' ;;
+    *) printf '\177ELF' ;;
+esac
+"#,
+        );
+        let lock = crate::update_lock(&target).unwrap();
+        let log = File::create(stage.join("apply.log")).unwrap();
+        let mut command = crate::helper_command(crate::apply_script());
+        command
+            .env("OUT", root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("2147483647")
+            .arg(&target)
+            .arg(&stage)
+            .arg(new_sha)
+            .arg(crate::sha(&target).unwrap())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log);
+        let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+        drop(lock);
+        helper.wait().unwrap();
+        fs::read_to_string(root.join("ran")).unwrap_or_else(|error| {
+            let log = fs::read_to_string(stage.join("apply.log")).unwrap();
+            panic!("nothing launched: {error}: {log}")
+        })
+    }
+
+    #[test]
+    fn apply_relaunch_runs_only_an_unpacked_build_of_the_verified_image() {
+        for rollback in [false, true] {
+            assert_eq!(
+                relaunch_with_unpacked(456, rollback),
+                "image\n",
+                "rollback={rollback}: 456 does not belong to verified build 123"
+            );
+            assert_eq!(
+                relaunch_with_unpacked(123, rollback),
+                "unpacked-123\n",
+                "rollback={rollback}: the matching unpacked build stays in use"
+            );
+        }
+    }
+
+    /// Refusal, then a successful retry, then a real rollback, all armed by an
+    /// app that still has an earlier rollback notice in its environment.
+    #[test]
+    fn apply_reports_a_restoration_only_after_a_real_rollback() {
+        use std::os::fd::AsRawFd;
+        const TEST: &str =
+            "recovery::tests::apply_reports_a_restoration_only_after_a_real_rollback";
+        const CASE: &str = "OKILUM_TEST_ROLLED_BACK_CASE";
+        if std::env::var_os(CASE).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CASE, "1")
+                .env(ROLLED_BACK_ENV, "/earlier/stage")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("Okilum.AppImage");
+        let image = |name: &str, after: &str| {
+            format!(
+                "#!/bin/sh\nprintf '{name}|%s\\n' \"${{{ROLLED_BACK_ENV}:-}}\" > \"$OUT/seen\"\n{after}\n"
+            )
+        };
+        let confirm = "touch \"$OKILUM_APPIMAGE_UPDATE_RECEIPT/started\"";
+        executable(&target, image("v1", "exit 0").as_bytes());
+        let apply = |payload: String, tamper: bool| {
+            let stage = crate::stage_directory(&target).unwrap().keep();
+            fs::hard_link(&target, stage.join("previous.AppImage")).unwrap();
+            let new = stage.join("new.AppImage");
+            executable(&new, payload.as_bytes());
+            let new_sha = crate::sha(&new).unwrap();
+            if tamper {
+                fs::write(&new, b"tampered").unwrap();
+            }
+            let lock = crate::update_lock(&target).unwrap();
+            let log = File::create(stage.join("apply.log")).unwrap();
+            let mut command = crate::helper_command(crate::apply_script());
+            command
+                .env("OUT", root)
+                .arg("2147483647")
+                .arg(&target)
+                .arg(&stage)
+                .arg(new_sha)
+                .arg(crate::sha(&target).unwrap())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log);
+            let (mut helper, _) = crate::start_helper(command, lock.as_raw_fd(), false).unwrap();
+            drop(lock);
+            helper.wait().unwrap();
+            (stage, fs::read_to_string(root.join("seen")).unwrap())
+        };
+        assert_eq!(apply(image("v2", confirm), true).1, "v1|\n");
+        assert_eq!(apply(image("v2", confirm), false).1, "v2|\n");
+        let (stage, seen) = apply(image("v3", "exit 42"), false);
+        assert_eq!(seen, format!("v2|{}\n", stage.display()));
     }
 
     #[test]
@@ -3918,6 +4183,9 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
                     );
                     std::thread::sleep(Duration::from_millis(20));
                 }
+            } else {
+                // Give an unwanted background refresh time to show itself.
+                std::thread::sleep(Duration::from_millis(300));
             }
             return;
         }
@@ -3945,6 +4213,11 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&target, b"#!/bin/sh\nexit 0\n");
         crate::installation::install(&home, &target, 2).unwrap();
 
+        // A desktop session has already indexed the entry. Without a fresh
+        // cache "unchanged" means stale, and the background refresh races exit.
+        let (desktop, _) = crate::desktop::paths(&home).unwrap();
+        fs::write(desktop.with_file_name("mimeinfo.cache"), b"").unwrap();
+
         // 1. Unchanged desktop entry & icon: enter_managed must not run cache refreshers.
         let probe_unchanged = sandbox.path().join("probe-unchanged");
         let out = Command::new(std::env::current_exe().unwrap())
@@ -3969,7 +4242,6 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
         // 2. Changed desktop entry (simulating update): enter_managed must return
         // without blocking and refresh caches on a background thread.
-        let (desktop, _) = crate::desktop::paths(&home).unwrap();
         let mut content = fs::read_to_string(&desktop).unwrap();
         content.push_str("# stale entry before update\n");
         fs::write(&desktop, content).unwrap();
@@ -4082,6 +4354,16 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
 
     #[test]
     fn launcher_rollback_to_unpacked_previous_exports_managed_appimage_path() {
+        launcher_rollback_to_unpacked_previous(7547);
+    }
+
+    /// The restored AppImage is build 7546, so unpacked 7547 is not its own.
+    #[test]
+    fn launcher_rollback_skips_an_unpacked_build_of_another_image() {
+        launcher_rollback_to_unpacked_previous(7546);
+    }
+
+    fn launcher_rollback_to_unpacked_previous(previous_build: u64) {
         let home = tempfile::tempdir().unwrap();
         let receipt = home.path().join("unpacked-env.txt");
         let v1_script = b"#!/bin/sh\nexit 41\n";
@@ -4095,6 +4377,12 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         // unpacked build recorded in the stage, durable state with a dead PID.
         let stage = crate::stage_directory(&image).unwrap().keep();
         executable(&stage.join("previous.AppImage"), v1_script);
+        crate::installation::write_build_record(
+            &stage.join("previous-build-record"),
+            previous_build,
+            &stage.join("previous.AppImage"),
+        )
+        .unwrap();
         crate::unpacked::record_previous_unpacked_build(&stage, 7547).unwrap();
         crate::unpacked::write_active_record(&image, 7548).unwrap();
         executable(&image, b"#!/bin/sh\nexit 42\n");
@@ -4122,6 +4410,12 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
             .args(["--vault", "v"])
             .output()
             .unwrap();
+        if previous_build != 7547 {
+            assert_eq!(output.status.code(), Some(41), "the AppImage itself ran");
+            assert!(!receipt.exists());
+            assert_eq!(fs::read(&image).unwrap(), v1_script);
+            return;
+        }
         assert!(
             output.status.success(),
             "launcher recovery failed: {}",
@@ -4154,6 +4448,18 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&image, b"#!/bin/sh\nexit 42\n");
         let tree = unpacked_env_probe(&image, 9, &home.path().join("unused"));
         let stage = home.path().join("stage");
+        // Unproven after a rollback: only the AppImage itself was verified.
+        let command = image_command(&image, &[], Some(&stage));
+        assert_eq!(command.get_program(), image.as_os_str());
+        assert_eq!(command_env(&command, ROLLED_BACK_ENV), {
+            Some(Some(stage.as_os_str().to_owned()))
+        });
+        crate::installation::write_build_record(
+            &image.with_file_name(".appimage-build"),
+            9,
+            &image,
+        )
+        .unwrap();
         let command = image_command(&image, &["--x".into()], Some(&stage));
         assert_eq!(
             command.get_program(),

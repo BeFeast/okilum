@@ -900,7 +900,9 @@ fn helper_command(script: &str) -> Command {
         .stdin(Stdio::null())
         .env_remove("APPIMAGE")
         .env_remove("APPDIR")
-        .env_remove("LD_LIBRARY_PATH");
+        .env_remove("LD_LIBRARY_PATH")
+        // An earlier rollback's notice must not follow this update (#4088).
+        .env_remove(recovery::ROLLED_BACK_ENV);
     // Synthetic probes exit immediately, including under a real user manager.
     // Only tests with a fake dialog provider should reach a desktop.
     #[cfg(test)]
@@ -1237,6 +1239,9 @@ const APPLY_SUFFIX: &str = r#"
 # file is no longer the one this transaction verified.
 reason=
 target_changed=
+# Set once the previous image has really been put back: only then may the
+# relaunched app report a restored version.
+restored_stage=
 # Half-second polls watching a restarted build. The restored version can fail
 # several seconds in, for example on a full disk (#4088): watch it for 15 s.
 restored_polls=30
@@ -1261,24 +1266,30 @@ remove_state() {
 }
 restore_previous_copy() {
     if ! restore_verified_copy; then
-        echo 'Could not safely restore the previous AppImage' >&2
+        echo 'Could not safely restore the previous AppImage' >&2 || :
         return 1
     fi
 }
 restore_verified_copy() {
-    test ! -L "$target" && test -f "$target" || return 1
+    if test -L "$target" || test ! -f "$target" || ! actual=$(sha256sum < "$target"); then
+        reason='Installed AppImage is missing, linked or unreadable; leaving the backup in place'
+        target_changed=1
+        echo "$reason" || :
+        return 1
+    fi
+    actual=${actual%% *}
     test ! -L "$stage/previous.AppImage" && test -f "$stage/previous.AppImage" || return 1
-    actual=$(sha256sum < "$target") || return 1; actual=${actual%% *}
     if test "$actual" != "$digest"; then
         reason='Installed AppImage changed outside updater; leaving it and the backup in place'
         target_changed=1
-        echo "$reason"
+        echo "$reason" || :
         remove_state
         return 1
     fi
     prev_actual=$(sha256sum < "$stage/previous.AppImage") || return 1; prev_actual=${prev_actual%% *}
     test "$prev_actual" = "$original" || return 1
     mv -f -- "$stage/previous.AppImage" "$target" || return 1
+    restored_stage=$stage
     sync -- "$target" "$parent" || return 1
     restore_previous_build_record_sh "$stage" "$target"
     restore_previous_unpacked_active_sh "$stage"
@@ -1347,7 +1358,13 @@ check_restart() {
 relaunch_previous() {
     exec 9>&-
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN OKILUM_APPIMAGE_UPDATE_RECEIPT
-    OKILUM_APPIMAGE_ROLLED_BACK="$stage" runtime_exec "$@" </dev/null 9>&- &
+    (
+        trap - PIPE
+        if test -n "$restored_stage"; then
+            export OKILUM_APPIMAGE_ROLLED_BACK="$restored_stage"
+        fi
+        verified_exec "$@"
+    ) </dev/null 9>&- &
     restored=$!
     info=$(proc_stat_info "$restored") || info="gone 0"
     check_restart "$restored" "${info#* }" "The restored version of Okilum" "$restored_polls"
@@ -1364,7 +1381,7 @@ commit_transaction() {
     fi
     prune_unpacked_builds_sh
     sync -- "$stage" "$parent"
-    echo 'Startup confirmed; transaction committed and update lock released'
+    echo 'Startup confirmed; transaction committed and update lock released' || :
     check_restart "$child" "$child_start" "The updated version of Okilum" "$updated_polls"
 }
 cleanup_unapplied() {
@@ -1415,10 +1432,19 @@ if test ! -L "$stage" && test -d "$stage" &&
         rm -f -- "$stage/stderr.pipe" "$stage/journal.pipe"
         exec systemd-cat -t okilum-appimage-update
     ) 9>&- <"$stage/journal.pipe" &
-    tee -p "$stage/journal.pipe" 9>&- <"$stage/stderr.pipe" >&2 &
+    # tee quits once the journal and the log are both lost. Keep reading until
+    # the last writer closes, so neither this helper nor the relaunched app is
+    # left with a dead stderr. The drain holds no lock, log or journal.
+    (
+        tee -p "$stage/journal.pipe" || :
+        exec cat >/dev/null 2>&1
+    ) 9>&- <"$stage/stderr.pipe" >&2 &
     exec 2>"$stage/stderr.pipe"
     exec 1>&2
 fi
+# Even without that reader a lost output is an ordinary write error, not a
+# signal. Launched applications get the default disposition back.
+trap '' PIPE
 trap 'refuse_before_swap "Okilum could not apply the update before replacement." "$@"' EXIT
 test ! -L "$target" && test ! -L "$stage" && test ! -L "$stage/previous.AppImage" && test ! -L "$stage/new.AppImage" || refuse_before_swap 'Unsafe link; refusing apply' "$@"
 test "$target" -ef "$stage/previous.AppImage" || refuse_before_swap 'Original changed; refusing apply' "$@"
@@ -1462,7 +1488,7 @@ if test "$target_name" = Okilum.AppImage && is_owned_regular_0600 "$stage/expect
         fi
     fi
 fi
-echo 'Applied; previous.AppImage is the manual rollback copy'
+echo 'Applied; previous.AppImage is the manual rollback copy' || :
 unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
 # The application never inherits the transaction lock. A startup confirmation
 # commits this transaction; a later session exit must never trigger rollback.
@@ -1476,6 +1502,7 @@ helper_start=${helper_info#* }
         child_alive "$helper_pid" "$helper_start" || exit 1
         sleep 0.02
     done
+    trap - PIPE
     OKILUM_APPIMAGE_UPDATE_RECEIPT="$stage" runtime_exec "$@"
 ) 9>&- &
 child=$!
@@ -1487,7 +1514,7 @@ n=0
 while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
     n=$((n+1)); test "$n" -le 60 || {
         write_state timed_out "$child" "$child_start"
-        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery'
+        echo 'Startup confirmation timed out; application remains open, previous copy retained for manual recovery' || :
         exec 9>&-
         if offer_live_recovery_sh "$target" "$stage" "$child"; then
             if test ! -L "$lock" && test -f "$lock" && is_owned_regular_0600 "$lock"; then
@@ -1504,7 +1531,7 @@ while test ! -f "$stage/started" && child_alive "$child" "$child_start"; do
                         exit 0
                     fi
                     if ! child_alive "$child" "$child_start" && restore_previous_copy; then
-                        echo 'User chose rollback after timeout; previous AppImage restored and launched'
+                        echo 'User chose rollback after timeout; previous AppImage restored and launched' || :
                         relaunch_previous "$@"
                         exit 0
                     fi

@@ -416,8 +416,27 @@ runtime_exec() {
             exec "$run" "$@"
         fi
     fi
+    image_exec "$@"
+}
+image_exec() {
     unset APPIMAGE APPDIR LD_LIBRARY_PATH APPIMAGE_EXTRACT_AND_RUN
     APPIMAGE_EXTRACT_AND_RUN=1 exec "$target" "$@"
+}
+# After a refusal or rollback only $target itself was checksummed. Use the
+# active unpacked build only when the build record bound to that very file
+# (size, mtime, inode) names it; otherwise run the AppImage (#4088).
+verified_exec() {
+    if read_active_build_sh && active_build_bound_sh; then
+        runtime_exec "$@"
+    fi
+    image_exec "$@"
+}
+active_build_bound_sh() {
+    is_owned_regular_0600 "$parent/.appimage-build" || return 1
+    test ! -L "$parent/unpacked" && test ! -L "$parent/unpacked/$build" || return 1
+    _abb_identity=$(file_identity_sh "$target") || return 1
+    _abb_record=$(cat -- "$parent/.appimage-build") || return 1
+    test "$_abb_record" = "$build $_abb_identity"
 }
 # APPLY tests these functions in an if condition, so set -e does not
 # propagate errors from individual commands inside them.
