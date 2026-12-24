@@ -140,8 +140,9 @@ mod tests {
     #[gpui::test]
     async fn a_manager_bound_to_another_workspace_gets_no_batch(cx: &mut TestAppContext) {
         let (temp, vault, state) = vault();
+        std::fs::create_dir_all(vault.join("ops")).unwrap();
         std::fs::write(
-            vault.join("project.yaml"),
+            vault.join("ops/project.yaml"),
             "name: Notes\nt3:\n  environment: app\n  manager: {project_id: brain, thread_id: null}\n",
         )
         .unwrap();
