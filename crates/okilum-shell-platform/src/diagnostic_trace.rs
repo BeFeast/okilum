@@ -264,6 +264,36 @@ impl Trace {
         }));
     }
 
+    /// End the process if its teardown hangs after `app_quit` (#4193), with
+    /// the threads' state in the log. Only for the real app: a test that shuts
+    /// its GPUI app down keeps running.
+    #[cfg(target_os = "linux")]
+    pub fn limit_quit(&self, cx: &mut App) {
+        use okilum_shell_kit::quit_watchdog;
+        const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+        let trace = self.clone();
+        cx.on_app_quit(move |_| {
+            let trace = trace.clone();
+            let armed = quit_watchdog::arm(GRACE, move |stall, threads| {
+                trace.event_now(
+                    "quit_stalled",
+                    serde_json::json!({
+                        "during": match stall {
+                            quit_watchdog::Stall::Saving => "saving",
+                            quit_watchdog::Stall::Teardown => "teardown",
+                        },
+                        "threads": threads,
+                    }),
+                );
+            });
+            if let Err(error) = armed {
+                diagnostic_error!("Cannot limit the quit: {error}");
+            }
+            async {}
+        })
+        .detach();
+    }
+
     pub fn record_window_closes(&self, cx: &mut App) {
         let closed_trace = self.clone();
         cx.on_window_closed(move |cx, id| {

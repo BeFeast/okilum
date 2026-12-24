@@ -89,7 +89,9 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         #[cfg(target_os = "macos")]
         restoring: BTreeMap::new(),
     });
-    cx.on_app_quit(|cx| {
+    let mut saving = Some(crate::quit_watchdog::saving());
+    cx.on_app_quit(move |cx| {
+        let _saving = saving.take();
         let windows = cx.global::<State>().windows.clone();
         for (key, handle) in windows {
             let _ = handle.update(cx, |_, window, cx| record(&key, window, cx));
