@@ -26,6 +26,9 @@ pub struct Blocks {
     /// The daily note the builds come from, for the «daily ↗» chip.
     pub daily: Option<NoteRow>,
     pub questions: Option<Questions>,
+    /// The question file exists but could not be read (#4233), so no
+    /// `questions` does not mean that there are none.
+    pub questions_unread: bool,
     pub reviews: Vec<NoteRow>,
     pub notes: Vec<NoteRow>,
     /// The instruction stack an agent of this project loads (#3488): the
@@ -43,6 +46,9 @@ impl Blocks {
     /// be read at all, what was read before stays, next to the new problems
     /// (#4233). A successful read replaces everything, also with nothing.
     pub fn after(mut self, mut previous: Blocks) -> Blocks {
+        if self.questions_unread {
+            self.questions = previous.questions.take();
+        }
         let Some(fold) = self
             .control_plane
             .as_mut()
@@ -169,7 +175,9 @@ impl Sources {
             .as_deref()
             .and_then(stage_goal);
         let question_file = self.state.join(QUESTIONS_PATH);
-        let questions = read_note(&root, &question_file).and_then(|source| {
+        let question_source = try_read_note(&root, &question_file);
+        let questions_unread = question_source.is_err();
+        let questions = question_source.ok().flatten().and_then(|source| {
             let (items, earlier) = open_questions(&source);
             (!items.is_empty() || !earlier.is_empty()).then(|| Questions {
                 path: note_path(&question_file),
@@ -213,6 +221,7 @@ impl Sources {
             builds,
             daily,
             questions,
+            questions_unread,
             reviews,
             notes: self.recent_notes(&root),
             rules: Some(crate::agent_rules::discover(&root, &project)),
@@ -283,8 +292,19 @@ fn is_item_log(path: &str) -> bool {
 }
 
 fn read_note(root: &Path, path: &Path) -> Option<String> {
-    let parent = open_folder(root, path.parent()?).ok()??;
-    read_file(&parent, path.file_name()?.to_str()?).ok()?
+    try_read_note(root, path).ok()?
+}
+
+/// `Ok(None)` when there is no such note, an error when it cannot be read.
+fn try_read_note(root: &Path, path: &Path) -> anyhow::Result<Option<String>> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Ok(None);
+    };
+    match open_folder(root, folder)? {
+        Some(folder) => read_file(&folder, name),
+        None => Ok(None),
+    }
 }
 
 fn local_dir(root: &Path, relative: &Path) -> Option<PathBuf> {
@@ -501,6 +521,34 @@ mod tests {
         assert!(kept.control_plane.unwrap().has_unread_logs());
         let back = read().after(failed());
         assert!(!back.control_plane.unwrap().has_unread_logs());
+    }
+
+    /// #4233: an unreadable question file is not «no questions».
+    #[test]
+    fn an_unreadable_question_file_keeps_the_previous_questions() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("state/dev/demo");
+        let file = folder.join(QUESTIONS_PATH);
+        let sources = Sources::new(root.path(), &folder).unwrap();
+        let read = || sources.load(root.path());
+        assert!(
+            !read().questions_unread,
+            "no folder and no file is no failure"
+        );
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "## Open\n- Choose a colour.\n").unwrap();
+        let first = read();
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        let failed = read();
+        assert!(failed.questions_unread && failed.questions.is_none());
+        let kept = failed.after(first);
+        assert_eq!(kept.questions.as_ref().unwrap().items, ["Choose a colour."]);
+        assert!(kept.questions_unread);
+
+        fs::remove_file(&file).unwrap();
+        let gone = read().after(kept);
+        assert!(gone.questions.is_none() && !gone.questions_unread);
     }
 
     #[test]

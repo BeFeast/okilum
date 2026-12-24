@@ -17,10 +17,13 @@ mod folder;
 mod inbox;
 pub use inbox::inbox_manager_button;
 mod grove;
+use grove::{Reading, Source};
 #[cfg(test)]
 mod grove_loading_tests;
 mod ideas;
 mod life_today;
+#[cfg(test)]
+mod project_loading_tests;
 mod replies;
 pub(super) mod template;
 #[cfg(test)]
@@ -1041,7 +1044,23 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
     let fold = topic::fold(host);
     let topic_done_empty =
         fold.is_none_or(|fold| view::done_today(fold, now.date_naive(), &chrono::Local).is_empty());
-    let topic_waiting = fold.map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    // Also without a topic, so an unreadable log is named (#4233).
+    let topic_waiting = blocks
+        .control_plane
+        .as_ref()
+        .map_or_else(Vec::new, |fold| topic::waiting_rows::<H>(fold, cx));
+    let items_read = vault_reading(host, entry);
+    let threads_read = Reading::threads(directory.project_threads_complete(entry));
+    let questions_read = if blocks.questions_unread {
+        Reading::Failed(Source::Questions)
+    } else {
+        Reading::Done
+    };
+    let waiting_read = match items_read {
+        Reading::Loading => Reading::Loading,
+        // Its first row already names an unreadable log.
+        _ => questions_read.and(threads_read),
+    };
     let topic_done = fold.map_or_else(Vec::new, |fold| topic::done_rows::<H>(fold, cx));
     let has_waiting = blocks
         .questions
@@ -1088,13 +1107,16 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
                 .enumerate()
                 .map(|(index, note)| review_row(host, index, &note.title, &note.path, cx)),
         )
-        .when(!has_waiting, |card| {
-            card.child(empty(
+        .children(read_state(
+            "Waiting for you",
+            waiting_read,
+            has_waiting,
+            (
                 "Nothing is waiting for you.",
                 "Open questions from ops/oleg-questions.md and T3 threads that ask for your input appear here.",
-                cx,
-            ))
-        })
+            ),
+            cx,
+        ))
         // Lines the manager already marked answered or closed stay out
         // of the first screen (#3582), one click away.
         .when_some(
@@ -1237,13 +1259,16 @@ fn project_cards<H: Host>(host: &H, entry: &T3Entry, cx: &mut Context<H>) -> Vec
             .take(visible)
             .map(|thread| t3_thread_row::<H>(thread, RowKind::Done, now, cx)),
     )
-    .when(done_empty, |card| {
-        card.child(empty(
+    .children(read_state(
+        "Done today",
+        items_read.and(threads_read),
+        !done_empty,
+        (
             "Nothing finished today yet.",
             "Threads settled today and their merged PRs appear here.",
-            cx,
-        ))
-    });
+        ),
+        cx,
+    ));
 
     let notes_card = if let Some(fold) = fold {
         topic::topics_card::<H>(fold, &directory.dashboard.expanded_details, cx)
@@ -1292,13 +1317,21 @@ fn recent_notes_card<H: Host>(
                     cx,
                 )
             }))
-            .when(blocks.notes.is_empty(), |card| {
-                card.child(empty(
+            .children(read_state(
+                "Notes",
+                match vault_reading(host, entry) {
+                    // `rules` is set by every load that reached the vault.
+                    Reading::Failed(_) if blocks.rules.is_none() => Reading::Failed(Source::Folder),
+                    Reading::Failed(_) => Reading::Done,
+                    reading => reading,
+                },
+                !blocks.notes.is_empty(),
+                (
                     "No notes yet.",
                     "Notes from the project's vault folder and its log appear here, newest first.",
-                    cx,
-                ))
-            })
+                ),
+                cx,
+            ))
             .child(h_flex().child(t3_dashboard_files(
                 host,
                 "t3-project-all-notes",
@@ -1667,6 +1700,59 @@ fn card<H: Host>(
                         .child(source.into()),
                 ),
         )
+}
+
+/// The vault read behind the dashboard of `entry`. A project without a folder
+/// in this vault has nothing to read there.
+fn vault_reading<H: Host>(host: &H, entry: &T3Entry) -> Reading {
+    let in_vault = entry
+        .vault_folder
+        .as_deref()
+        .is_some_and(|folder| Sources::new(host.vault_root(), folder).is_some());
+    let blocks = &host.navigation().t3.dashboard.vault_blocks;
+    if in_vault {
+        Reading::items(blocks.control_plane.as_ref())
+    } else {
+        Reading::Done
+    }
+}
+
+/// What `card` says next to its rows (#4233): that they are being read, that a
+/// read failed or, only after a completed read without rows, `nothing`.
+fn read_state<H: Host>(
+    card: &'static str,
+    reading: Reading,
+    has_rows: bool,
+    nothing: (&'static str, &'static str),
+    cx: &mut Context<H>,
+) -> Option<gpui::Div> {
+    let (state, (title, detail)) = match reading {
+        Reading::Done if has_rows => return None,
+        Reading::Done => ("empty", nothing),
+        Reading::Loading => ("loading", ("Loading…", "")),
+        Reading::Failed(source) => (
+            "failed",
+            match source {
+                Source::Items => (
+                    "The item logs could not be read.",
+                    "Results may be missing here. «Waiting for you» names the log.",
+                ),
+                Source::Threads => (
+                    "T3 activity unavailable.",
+                    "See the Manager panel for details.",
+                ),
+                Source::Questions => (
+                    "The questions could not be read.",
+                    "Check ops/oleg-questions.md in the project's folder.",
+                ),
+                Source::Folder => (
+                    "The project's folder could not be read.",
+                    "Check that the vault is available.",
+                ),
+            },
+        ),
+    };
+    Some(empty(title, detail, cx).debug_selector(move || format!("{card}: {state}")))
 }
 
 /// A designed empty state: what is missing, then where it comes from.
