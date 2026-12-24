@@ -1302,12 +1302,27 @@ recover_interrupted_swap() {
         clear_swap_state || return 1
     fi
 }
+# The New draft shortcut works after Quit only if the bundle carries both files
+# (#3473): without the plist the app reports the agent as unavailable. A branch
+# from before the helper crate has neither.
+draft_shortcut_is_staged() {
+    local file
+    [[ -f ${root:-}/src/crates/okilum-draft-shortcut/Cargo.toml ]] || return 0
+    for file in Contents/MacOS/okilum-draft-shortcut \
+            Contents/Library/LaunchAgents/com.befeast.okilum.draft-shortcut.plist; do
+        if [[ ! -f $1/$file ]]; then
+            printf 'Staged Sprint bundle has no %s: %s\n' "$file" "$1" >&2
+            return 1
+        fi
+    done
+}
 stage_next_bundle() {
     mkdir -p "$app_work_dir"
     staged_next_owned=1
     rm -rf "$staged_next"
     record_sprint_bundle "$staged_next"
     ditto "$bundle_stage" "$staged_next"
+    draft_shortcut_is_staged "$staged_next" || return 1
     plutil -lint "$staged_next/Contents/Info.plist"
     codesign --verify --deep --strict -v "$staged_next"
     unregister "$staged_next"
@@ -2063,6 +2078,13 @@ if ! cargo build --locked --profile sprint --target aarch64-apple-darwin -p okil
 fi
 # Same warm incremental sprint profile as the app: no release rebuilds.
 cargo build --locked --profile sprint --target aarch64-apple-darwin -p okilum-sync-supervisor
+# A branch from before the New draft shortcut helper has neither crate nor script.
+draft_shortcut=0
+if [[ -f crates/okilum-draft-shortcut/Cargo.toml ]]; then
+    draft_shortcut=1
+    source scripts/ci/draft-shortcut-bundle.sh
+    cargo build --locked --profile sprint --target aarch64-apple-darwin -p okilum-draft-shortcut
+fi
 set_stage assemble-sign
 # Copies from before 05.11 sat outside a .noindex directory and stayed registered.
 for legacy_copy in "$root/Okilum Sprint.app" "$root/previous-Okilum-Sprint.app"; do
@@ -2077,6 +2099,9 @@ install -m 755 "$CARGO_TARGET_DIR/aarch64-apple-darwin/sprint/$SUPERVISOR_NAME" 
 mkdir -p "$bundle_stage/Contents/Library/LaunchAgents"
 tool_command=(); while IFS= read -r word; do tool_command+=("$word"); done < <(sprint_bundle_tool okilum-launch-agent-plist)
 "${tool_command[@]}" "$SUPERVISOR_RELATIVE" "$bundle_stage/Contents/Library/LaunchAgents"
+if ((draft_shortcut)); then
+    draft_shortcut_stage "$bundle_stage" "$CARGO_TARGET_DIR/aarch64-apple-darwin/sprint/okilum-draft-shortcut"
+fi
 # The Mac has no gpg (#2589): the pinned archive SHA256 still gates the bytes;
 # only the upstream signature check is skipped on a host without gpg.
 python3 - "$bundle_stage" <<'PY'
@@ -2138,6 +2163,9 @@ for component in \
     codesign --force --preserve-metadata=identifier,entitlements --options runtime --sign "$SPRINT_IDENTITY" "$component"
 done
 supervisor_sign "$bundle_stage" "$SPRINT_IDENTITY" "$SPRINT_BUNDLE_ID"
+if ((draft_shortcut)); then
+    draft_shortcut_sign "$bundle_stage/Contents/MacOS/okilum-draft-shortcut" "$SPRINT_IDENTITY" "$SPRINT_BUNDLE_ID"
+fi
 codesign --force --options runtime --sign "$SPRINT_IDENTITY" "$bundle_stage"
 codesign --verify --deep --strict "$bundle_stage"
 # Cargo is finished and every executable is staged. Keep the completed build
@@ -2153,6 +2181,7 @@ check_target_writable "$app" || exit 1
 if bundle_is_valid "$staged_next" &&
         [[ $last_build != 0 && ${OKILUM_SPRINT_BUILD:-$last_build} == "$last_build" ]] &&
         python3 "$reporter" --verify-staged-build "$staged_next" "$last_build" "$sha" &&
+        draft_shortcut_is_staged "$staged_next" &&
         codesign --verify --deep --strict "$staged_next"; then
     build=$last_build
     printf 'Reusing verified staged Sprint build %s (source %s).\n' "$build" "$sha"
