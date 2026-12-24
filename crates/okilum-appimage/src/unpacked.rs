@@ -350,14 +350,16 @@ pub(crate) fn activate_staging(
             fs::rename(&final_dir, &retired)?;
         }
         let staged = staging.keep();
-        let renamed = fs::rename(&staged, &final_dir);
-        if replaced {
-            let _ = fs::remove_dir_all(&retired);
-        }
-        if let Err(error) = renamed {
+        if let Err(error) = fs::rename(&staged, &final_dir) {
+            if replaced {
+                let _ = fs::rename(&retired, &final_dir);
+            }
             let _ = fs::remove_dir_all(&staged);
             return Err(error)
                 .with_context(|| format!("Activate unpacked tree at {}", final_dir.display()));
+        }
+        if replaced {
+            let _ = fs::remove_dir_all(&retired);
         }
     }
     write_active_record(appimage, build)?;

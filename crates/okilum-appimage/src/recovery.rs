@@ -222,7 +222,7 @@ file_identity_sh() {
 }
 verify_expected_json_sh() {
     command -v python3 >/dev/null 2>&1 || return 1
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$1" "$2" "${3:-}" <<'PY'
 import json, sys
 def no_dups(pairs):
     d = {}
@@ -249,6 +249,8 @@ for k in ("schema", "build", "size"):
         sys.exit(1)
 if data["sha256"] != sys.argv[2]:
     sys.exit(1)
+if sys.argv[3] and str(data["build"]) != sys.argv[3]:
+    sys.exit(3)
 PY
 }
 clear_incoming_build_record_sh() {
@@ -758,13 +760,34 @@ if ! is_hex64 "$_exp_sha" || test "${{_cur_sha%% *}}" != "$_exp_sha"; then
     printf '%s\n' "Installed AppImage changed outside the updater; leaving it and the backup in place" >&2
     exit 1
 fi
+refuse_restore() {{
+    release_locks
+    printf '%s\n' "$1" >&2
+    exit 1
+}}
+# Everything that names a build has to agree before anything is written: a wrong
+# number bound to a file would decide every later start (#4238).
+read_stage_build_sh "$best_stage"
+_known_build=$stage_build
+_cur_id=$(file_identity_sh "$target") || refuse_restore "Could not read the installed AppImage"
+for _record in "$parent/.appimage-build-incoming" "$parent/.appimage-build"; do
+    test "$target_name" = Okilum.AppImage && test -f "$_record" || continue
+    _record_build=""; _record_id=""
+    IFS=' ' read -r _record_build _record_id < "$_record" || :
+    test "$_record_id" = "$_cur_id" || continue
+    test -n "$_known_build" || _known_build=$_record_build
+    test "$_record_build" = "$_known_build" ||
+        refuse_restore "Build receipts of the installed AppImage disagree; nothing was changed"
+done
 if test -e "$best_stage/expected.json" || test -L "$best_stage/expected.json"; then
-    if ! is_owned_regular_file "$best_stage/expected.json" ||
-        ! verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha"; then
-        release_locks
-        printf '%s\n' "Completed update metadata receipt is unsafe or conflicts with checksum receipt" >&2
-        exit 1
-    fi
+    _json_rc=0
+    is_owned_regular_file "$best_stage/expected.json" &&
+        verify_expected_json_sh "$best_stage/expected.json" "$_exp_sha" "$_known_build" || _json_rc=$?
+    case $_json_rc in
+        0) ;;
+        3) refuse_restore "Build receipts of the installed AppImage disagree; nothing was changed" ;;
+        *) refuse_restore "Completed update metadata receipt is unsafe or conflicts with checksum receipt" ;;
+    esac
 fi
 _prev_exp=$(cat -- "$best_stage/previous-sha256")
 _prev_sha=$(sha256sum < "$best_stage/previous.AppImage")
@@ -773,33 +796,31 @@ if ! is_hex64 "$_prev_exp" || test "${{_prev_sha%% *}}" != "$_prev_exp"; then
     printf '%s\n' "Previous AppImage checksum mismatch" >&2
     exit 1
 fi
-refuse_restore() {{
-    release_locks
-    printf '%s\n' "$1" >&2
-    exit 1
-}}
 # The rename below is the whole restore. Before it both files get a bound build
 # record, the installed one too: a copy from a backup has lost its own (#4238).
 # Then no start reads the selection, and it changes only after the rename.
-read_stage_build_sh "$best_stage"
 _cur_bound=""
 _prev_build=""
 if test "$target_name" = Okilum.AppImage && is_owned_regular_file "$parent/.appimage-owner"; then
+    _pbr=""
+    if is_owned_regular_0600 "$best_stage/previous-build-record"; then
+        _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
+        _pbr=${{_pbr%% *}}
+    fi
+    if is_owned_regular_0600 "$best_stage/previous-build"; then
+        _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
+    fi
+    test -n "$_prev_build" || _prev_build=$_pbr
+    test -z "$_pbr" || test "$_pbr" = "$_prev_build" ||
+        refuse_restore "Build receipts of the previous AppImage disagree; nothing was changed"
     if test -n "$stage_build"; then
-        _cur_id=$(file_identity_sh "$target") &&
-            {{ test "$(cat -- "$parent/.appimage-build" 2>/dev/null)" = "$stage_build $_cur_id" ||
-                write_build_record_value_sh "$stage_build $_cur_id" "$parent/.appimage-build"; }} ||
+        test "$(cat -- "$parent/.appimage-build" 2>/dev/null)" = "$stage_build $_cur_id" ||
+            write_build_record_value_sh "$stage_build $_cur_id" "$parent/.appimage-build" ||
             refuse_restore "Could not record the installed build before restore"
         _cur_bound=1
     else
         commit_incoming_build_record_sh "$target"
         if bound_build_sh; then _cur_bound=1; fi
-    fi
-    if is_owned_regular_0600 "$best_stage/previous-build"; then
-        _prev_build=$(cat -- "$best_stage/previous-build" 2>/dev/null) || _prev_build=""
-    elif is_owned_regular_0600 "$best_stage/previous-build-record"; then
-        _pbr=$(cat -- "$best_stage/previous-build-record" 2>/dev/null) || _pbr=""
-        _prev_build=${{_pbr%% *}}
     fi
     if test -z "$_prev_build" && is_owned_regular_0600 "$best_stage/previous-unpacked-build"; then
         read -r _prev_build < "$best_stage/previous-unpacked-build" || :
@@ -1405,13 +1426,13 @@ pub(crate) fn recover_interrupted_at_path(target: &Path) -> Result<()> {
 }
 
 fn read_previous_build_number(stage: &Path) -> Option<u64> {
-    if let Ok(build_text) = fs::read_to_string(stage.join("previous-build")) {
-        if let Ok(build) = build_text.trim().parse::<u64>() {
-            return Some(build);
-        }
-    }
-    let record_text = fs::read_to_string(stage.join("previous-build-record")).ok()?;
-    record_text.trim().split_once(' ')?.0.parse::<u64>().ok()
+    read_receipt(stage, "previous-build").or_else(|| read_receipt(stage, "previous-build-record"))
+}
+
+/// The build that a receipt of `stage` starts with.
+fn read_receipt(stage: &Path, name: &str) -> Option<u64> {
+    let text = fs::read_to_string(stage.join(name)).ok()?;
+    text.split_whitespace().next()?.parse().ok()
 }
 
 fn read_sha256_file(path: &Path) -> Result<Option<String>> {
@@ -1498,6 +1519,7 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
     let previous_sha = read_sha256_file(&stage.join("previous-sha256"))?
         .context("Cannot verify completed update backup: missing previous-sha256 receipt")?;
     let expected_json = stage.join("expected.json");
+    let mut release_build = None;
     match fs::symlink_metadata(&expected_json) {
         Ok(meta) => {
             ensure!(
@@ -1510,6 +1532,7 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
                 expected.sha256 == expected_sha,
                 "completed update checksum receipt mismatch"
             );
+            release_build = Some(expected.build);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1522,11 +1545,33 @@ fn restore_completed_previous(target: &Path, wait_for_lock: Duration) -> Result<
         crate::sha(&previous)? == previous_sha,
         "previous AppImage checksum mismatch"
     );
+    // Everything that names a build has to agree before anything is written: a
+    // wrong number bound to a file would decide every later start (#4238).
+    let stage_build = crate::unpacked::stage_build(&stage);
+    let agree = |builds: &[Option<u64>]| {
+        let mut known = builds.iter().flatten();
+        known
+            .next()
+            .is_none_or(|first| known.all(|build| build == first))
+    };
+    ensure!(
+        agree(&[
+            stage_build,
+            release_build,
+            crate::installation::recorded_build_for(target),
+            crate::installation::committed_build(target),
+        ]),
+        "Build receipts of the installed AppImage disagree; nothing was changed"
+    );
+    ensure!(
+        agree(&["previous-build", "previous-build-record"].map(|name| read_receipt(&stage, name))),
+        "Build receipts of the previous AppImage disagree; nothing was changed"
+    );
     // The rename below is the whole restore. Before it both files get a bound
     // build record, the installed one too: a copy from a backup has lost its own
     // (#4238). Then no start reads the selection, and it changes only after the
     // rename. A crash in between never leaves the build unknown.
-    let bound = crate::installation::bind_installed(target, crate::unpacked::stage_build(&stage))
+    let bound = crate::installation::bind_installed(target, stage_build)
         .context("Could not record the installed build before restore")?;
     checkpoint("bound")?;
     let old_build = read_previous_build_number(&stage)
@@ -3900,7 +3945,8 @@ assert gio.g_app_info_launch(app, None, None, ctypes.byref(err)), 'GIO launch fa
         executable(&staged_v2, v2_bytes);
         let v2_sha = crate::sha(&staged_v2).unwrap();
         let v1_sha = crate::sha(&previous).unwrap();
-        let expected = test_release(&v2_sha);
+        let mut expected = test_release(&v2_sha);
+        expected.build = 7700;
         fs::write(
             stage.join("expected.json"),
             serde_json::to_vec(&expected).unwrap(),

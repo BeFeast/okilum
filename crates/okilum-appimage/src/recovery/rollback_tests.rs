@@ -41,6 +41,7 @@ if [ "$n" = "${RACE_AT:-}" ]; then
     /usr/bin/rm -f "$OUT"/ran-*
 fi
 [ "$n" != "${FAIL_AT:-}" ] || exit 1
+case "${FAIL_RESTORE:-}:$name:$*" in 1:mv:*/previous.AppImage*) : > "$OUT/fired"; exit 1 ;; esac
 case " ${FAILING:-} " in *" $name "*)
     if [ -e "$OUT/armed" ]; then : > "$OUT/fired"; exit 1; fi ;;
 esac
@@ -168,7 +169,7 @@ impl Fault {
     /// A fault at one place has to happen there; otherwise the case is empty.
     fn must_fire(&self) -> bool {
         self.env.iter().any(|(key, value)| {
-            matches!(*key, "CRASH_AT" | "FAIL_AT" | "RACE_AT")
+            matches!(*key, "CRASH_AT" | "FAIL_AT" | "RACE_AT" | "FAIL_RESTORE")
                 || *key == CHECKPOINT && !value.is_empty()
         })
     }
@@ -941,6 +942,140 @@ fn a_manual_rust_restore_interrupted_at_any_step_starts_the_installed_build() {
         assert_eq!(install.installed(), installed, "{context}");
         install.assert_starts(installed, &NONE, &context);
     });
+}
+
+/// Receipts that name different builds: with the final rename failing as well,
+/// the wrong one would stay bound to the installed file. The restore is refused
+/// before it changes anything; receipts that agree still restore.
+#[test]
+fn a_manual_launcher_restore_with_contradictory_receipts_changes_nothing() {
+    contradictory_receipts(How::Launcher);
+}
+
+#[test]
+fn a_manual_rust_restore_with_contradictory_receipts_changes_nothing() {
+    contradictory_receipts(How::Rust);
+}
+
+fn contradictory_receipts(how: How) {
+    let write = |path: PathBuf, text: &str| fs::write(path, text).unwrap();
+    let release = |install: &Install, stage: &Path, build: u64| {
+        let json = serde_json::json!({
+            "schema": 1, "platform": "linux-appimage", "channel": "beta",
+            "build": build, "version": "0.1.124", "source": "a".repeat(40),
+            "filename": crate::IMAGE, "sha256": crate::sha(&install.image).unwrap(),
+            "size": 100, "key": format!("okilum/linux/builds/124/{}", crate::IMAGE),
+            "fingerprint": crate::FINGERPRINT, "provenance_sha256": "c".repeat(64),
+        });
+        write(stage.join("expected.json"), &json.to_string());
+    };
+    let cases = [
+        "expected-build",
+        "expected.json",
+        "record",
+        "previous-build",
+        "none",
+    ];
+    for origin in [RECORDED, COPIED] {
+        for case in cases {
+            let context = format!("{case}, {origin:?}, {how:?}");
+            let install = Install::new(origin);
+            let stage = install.updated();
+            release(
+                &install,
+                &stage,
+                if case == "expected.json" { OLD } else { NEW },
+            );
+            match case {
+                "expected-build" => write(stage.join(case), "123"),
+                "previous-build" => write(stage.join(case), "122"),
+                "record" => crate::installation::write_build_record(
+                    &install.data(".appimage-build"),
+                    OLD,
+                    &install.image,
+                )
+                .unwrap(),
+                _ => {}
+            }
+            let records = || {
+                [
+                    ".appimage-build",
+                    ".appimage-build-incoming",
+                    ".unpacked-active",
+                ]
+                .map(|name| fs::read(install.data(name)).ok())
+            };
+            let before = records();
+            let consistent = case == "none";
+            // The control restores; the others would reach a failing rename.
+            let mut fault = Fault::default();
+            let mut command = match how {
+                How::Launcher => {
+                    if !consistent {
+                        fault.env.push(("FAIL_RESTORE", "1".into()));
+                    }
+                    let launcher = launcher_path(&install.image);
+                    let mut command = install.command(&launcher, "bin", &fault);
+                    command.arg(RESTORE_FLAG);
+                    command
+                }
+                How::Rust => {
+                    fault.env.push(("OKILUM_TEST_ENTRY", "restore".into()));
+                    fault.env.push(("OKILUM_TEST_BUILD", NEW.to_string()));
+                    fault
+                        .env
+                        .push((CHILD, install.home().display().to_string()));
+                    if !consistent {
+                        fault.env.push((CHECKPOINT, "fail:restore".into()));
+                    }
+                    let exe = std::env::current_exe().unwrap();
+                    let mut command = install.command(&exe, "bin", &fault);
+                    command.args(CHILD_ARGS).env("APPIMAGE", &install.image);
+                    command
+                }
+            };
+            install.reset();
+            command.stderr(Stdio::piped());
+            let output = retry_text_busy(|| command.output()).unwrap();
+            if consistent {
+                assert_eq!(install.installed(), OLD, "{context}");
+                install.assert_starts(OLD, &NONE, &context);
+                continue;
+            }
+            assert_eq!(install.installed(), NEW, "{context}");
+            assert_eq!(records(), before, "{context}");
+            assert!(!install.fired(), "{context}: refused before the rename");
+            let said = format!(
+                "{}{:?}",
+                String::from_utf8_lossy(&output.stderr),
+                install.ran()
+            );
+            assert!(
+                said.contains("disagree; nothing was changed"),
+                "{context}: {said}"
+            );
+            if case != "record" {
+                install.assert_starts(NEW, &NONE, &context);
+            }
+        }
+    }
+}
+
+/// A tree that cannot be replaced stays where it was.
+#[test]
+fn a_failed_replacement_puts_the_old_tree_back() {
+    let _env = crate::unpacked::test_support::unpack_env_lock();
+    let install = Install::new(RECORDED);
+    fs::remove_file(install.tree(OLD).join("usr/lib/okilum/helper")).unwrap();
+    let data = install.image.parent().unwrap();
+    let staging = tempfile::tempdir_in(data).unwrap();
+    copy(&format!("tree-{OLD}/."), staging.path());
+    // Nothing can be renamed out of this directory; `unpacked` stays writable.
+    fs::set_permissions(data, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = crate::unpacked::activate_staging(&install.image, staging, OLD);
+    fs::set_permissions(data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err());
+    assert!(install.tree(OLD).join("usr/bin/okilum").is_file());
 }
 
 /// A tree runs only with proof that it is complete; otherwise the AppImage does,

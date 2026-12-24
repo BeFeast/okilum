@@ -1896,7 +1896,14 @@ mod tests {
             "partial stage removed"
         );
         assert_eq!(fs::read(&original).unwrap(), b"original executable");
-        drop(update_lock(&original).expect("cancel releases the installation lock"));
+        // Another test's fork can hold the lock for a moment after its release.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while update_lock(&original).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "cancel releases the installation lock"
+            );
+        }
         token.store(false, Ordering::Release);
         let mut output = Vec::new();
         copy_download(

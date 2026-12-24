@@ -172,8 +172,9 @@ A start decides from what is on disk and writes nothing for it:
 
 The proof is `.okilum-tree` inside the tree, written last, after the files are on
 disk: the build, then number and total size of the files, once for `usr/bin` and
-`usr/lib` and once for everything. The launcher compares only the first part, the
-background unpack both. Trees of older builds have no such file; there the proof
+`usr/lib` and once for everything. An ordinary shell start compares only the file
+count and total size of those start-up folders, so it does not notice a file
+replaced by another of the same size; Rust also compares the whole tree. Trees of older builds have no such file; there the proof
 is a `.unpacked-active` that names the build, as it was for them, or, during a
 restore, the stage that recorded the build as usable.
 
@@ -223,7 +224,8 @@ without a usable previous build only a selection of the replaced build is remove
 
 A manual restore is also one rename. Before it, both files get a bound build
 record: the installed one too, because a copy from a backup has lost its own, and
-its checksum has just been verified. `.unpacked-active` changes only after the
+its checksum has just been verified. If the receipts or a bound record name
+different builds, the restore is refused before anything changes. `.unpacked-active` changes only after the
 rename. If a file cannot get a record (an install without the owner marker, or no
 known build), the selection is removed first; the AppImage itself is then right on
 either side of the rename.
