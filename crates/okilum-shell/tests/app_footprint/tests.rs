@@ -955,8 +955,11 @@ const BASE_DIRECTORY_SITES: &[(&str, usize)] = &[
     ("crates/okilum-shell/src/linux_sprint.rs", 5),
     // KDE's marked launcher is removed through the same backend that
     // writes it. Linux also looks up the installed AppImage launcher.
-    ("crates/okilum-shell/src/draft_shortcut/kde.rs", 1),
-    ("crates/okilum-shell/src/draft_shortcut/linux.rs", 1),
+    ("crates/okilum-shell-platform/src/draft_shortcut_kde.rs", 1),
+    (
+        "crates/okilum-shell-platform/src/draft_shortcut_launcher.rs",
+        1,
+    ),
     // Hyprland's config folder: uninstall removes Okilum's binding file
     // and include block there (docs/uninstall.md, New draft shortcut).
     (

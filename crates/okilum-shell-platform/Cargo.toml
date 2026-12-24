@@ -79,6 +79,9 @@ async-io = "2"
 # pipelines into Mesa's shader cache before the first window (#3563).
 gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
 libc = "0.2"
+# draft_shortcut_*: the AppImage launcher path and its quoted command (#3473).
+okilum-appimage = { path = "../okilum-appimage" }
+shell-words = "1.1"
 rustix = { version = "=1.1.6", features = ["event", "net", "pipe", "fs", "process"] }
 wayland-client = "=0.31.15"
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }

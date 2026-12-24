@@ -1,12 +1,17 @@
-use super::*;
+//! KDE global shortcut service binding for the New draft shortcut (#3473,
+//! moved from the app crate's `draft_shortcut::kde`, #3241).
+use crate::draft_shortcut_keys::Shortcut;
+use crate::draft_shortcut_launcher::executable;
 use anyhow::{ensure, Context as _};
 use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 const DESKTOP_ID: &str = "com.befeast.Okilum.NewDraft.desktop";
 const OWNED: &str = "X-Okilum-Managed-Draft-Shortcut=true";
 const ACTION: &str = "_launch";
 
-pub(super) fn desktop_path() -> anyhow::Result<PathBuf> {
+pub fn desktop_path() -> anyhow::Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("User data folder is unavailable")?;
@@ -29,15 +34,15 @@ fn read_desktop(path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-pub(super) fn refresh() -> anyhow::Result<()> {
+pub fn refresh() -> anyhow::Result<()> {
     let path = desktop_path()?;
     if let Some(entry) = read_desktop(&path)? {
-        write_desktop(&path, Some(&entry), &super::linux::executable()?)?;
+        write_desktop(&path, Some(&entry), &executable()?)?;
     }
     Ok(())
 }
 
-pub(super) async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
+pub async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
     let path = desktop_path()?;
     let existing = read_desktop(&path)?.is_some();
     if !existing && shortcut.is_none() {
@@ -76,7 +81,7 @@ pub(super) async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
     ensure!(available, "Another KDE shortcut uses this combination");
 
     let entry = read_desktop(&path)?;
-    write_desktop(&path, entry.as_deref(), &super::linux::executable()?)?;
+    write_desktop(&path, entry.as_deref(), &executable()?)?;
 
     let result = bind(&proxy, key, sequence).await;
     if result.is_err() && entry.is_none() {
@@ -87,7 +92,7 @@ pub(super) async fn set(shortcut: Option<Shortcut>) -> anyhow::Result<()> {
 }
 
 /// Removes the owned binding; the file it removed, if there was one.
-pub(super) async fn remove() -> anyhow::Result<Option<PathBuf>> {
+pub async fn remove() -> anyhow::Result<Option<PathBuf>> {
     let path = desktop_path()?;
     let owned = read_desktop(&path)?.is_some();
     set(None).await?; // A no-op without the owned file.
@@ -149,7 +154,6 @@ async fn bind(proxy: &zbus::Proxy<'_>, key: i32, sequence: (Vec<i32>,)) -> anyho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::prelude::v1::test;
 
     #[test]
     fn draft_shortcut_updates_kde_desktop_exec_on_edit() {
