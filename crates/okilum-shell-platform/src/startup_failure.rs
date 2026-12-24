@@ -9,7 +9,7 @@ use gpui_component::{
 };
 use okilum_shell_kit::{
     brand,
-    storage_failure::{self, Reason},
+    storage_failure::{self, Outage, Reason},
 };
 use std::time::Duration;
 
@@ -18,22 +18,25 @@ use std::time::Duration;
 /// moves to the main window (#4244). Nothing is polled before that.
 pub fn install_unsaved_notice(cx: &mut App) {
     let (send, failed) = async_channel::bounded(1);
-    storage_failure::listen(move |reason| {
-        let _ = send.try_send(reason);
+    storage_failure::listen(move || {
+        let _ = send.try_send(());
     });
     cx.on_window_closed(|cx, id| {
-        let open = cx.try_global::<Open>().filter(|open| open.window == id);
-        if let Some(reason) = open.map(|open| open.reason) {
-            if !storage_failure::tell_again(reason, !cx.windows().is_empty()) {
+        let open = cx.try_global::<Open>();
+        if let Some(open) = open.filter(|open| open.window.window_id() == id) {
+            if !storage_failure::tell_again(open.outage, !cx.windows().is_empty()) {
                 cx.remove_global::<Open>();
             }
         }
     })
     .detach();
     cx.spawn(async move |cx| {
-        while let Ok(reason) = failed.recv().await {
-            // The endpoint and markers fail before any window exists.
-            while !cx.update(|cx| show_unsaved_notice(reason, cx)) {
+        while failed.recv().await.is_ok() {
+            // The endpoint and markers fail before any window exists. An outage
+            // that ended meanwhile is not shown.
+            while !cx.update(|cx| {
+                storage_failure::outage().is_none_or(|outage| show_unsaved_notice(outage, cx))
+            }) {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
@@ -47,21 +50,25 @@ pub fn install_unsaved_notice(cx: &mut App) {
 struct Unsaved;
 
 /// Where the notice is, until the user closes it.
+#[derive(Clone, Copy)]
 struct Open {
-    reason: Reason,
-    window: WindowId,
+    outage: Outage,
+    window: AnyWindowHandle,
     /// The window itself, or the one a tool such as Settings belongs to.
     main: AnyWindowHandle,
 }
 impl Global for Open {}
 
-fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
+fn show_unsaved_notice(outage: Outage, cx: &mut App) -> bool {
     let all = cx.windows();
-    let open = cx.try_global::<Open>().and_then(|open| {
-        let at = |id| all.iter().copied().find(|w| w.window_id() == id);
-        at(open.window).or_else(|| at(open.main.window_id()))
+    let previous = cx.try_global::<Open>().copied();
+    // Only the same outage keeps its window; a new one goes to the front.
+    let kept = previous.filter(|open| open.outage == outage);
+    let kept = kept.and_then(|open| {
+        let mut places = [open.window, open.main].into_iter();
+        places.find(|window| all.contains(window))
     });
-    let windows = open.into_iter().chain(cx.active_window()).chain(all);
+    let windows = kept.into_iter().chain(cx.active_window()).chain(all);
     let Some(window) = windows.into_iter().find_map(|w| w.downcast::<Root>()) else {
         return false;
     };
@@ -72,12 +79,13 @@ fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
             window.defer(cx, move |window, cx| {
                 let notice = Notification::new()
                     .id::<Unsaved>()
-                    .message(reason.message())
+                    .message(outage.reason.message())
                     .placement(Anchor::BottomRight)
                     .py_2()
                     .autohide(false)
-                    .on_close(|_, cx| {
-                        if cx.has_global::<Open>() {
+                    .on_close(move |_, cx| {
+                        let open = cx.try_global::<Open>();
+                        if open.is_some_and(|open| open.outage == outage) {
                             cx.remove_global::<Open>();
                         }
                     });
@@ -86,11 +94,18 @@ fn show_unsaved_notice(reason: Reason, cx: &mut App) -> bool {
         })
         .is_ok();
     if shown {
+        let window = window.into();
         cx.set_global(Open {
-            reason,
-            window: window.window_id(),
+            outage,
+            window,
             main,
         });
+        // The notice of an earlier outage may still be open elsewhere.
+        if let Some(old) = previous.map(|open| open.window).filter(|w| *w != window) {
+            let _ = old.update(cx, |_, window, cx| {
+                window.defer(cx, |window, cx| window.remove_notification::<Unsaved>(cx));
+            });
+        }
     }
     shown
 }
@@ -364,6 +379,59 @@ mod tests {
         disk.free();
     }
 
+    // The notice tests' windows (#4244).
+    fn open_window(cx: &mut TestAppContext) -> WindowHandle<Root> {
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|_| Refused {
+                message: "",
+                details: String::new(),
+            });
+            Root::new(view, window, cx)
+        });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        window
+    }
+    fn settings(main: WindowHandle<Root>, cx: &mut TestAppContext) -> WindowHandle<Root> {
+        let tool = open_window(cx);
+        let close = std::rc::Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
+        cx.update(|cx| reader_owned_windows::register(Some(main.into()), tool.into(), close, cx));
+        tool
+    }
+    fn close(window: WindowHandle<Root>, cx: &mut TestAppContext) {
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+    fn shown(windows: &[WindowHandle<Root>], cx: &mut TestAppContext) -> Vec<usize> {
+        for _ in 0..20 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(100));
+        }
+        cx.run_until_parked();
+        windows
+            .iter()
+            .map(|window| {
+                window
+                    .update(cx, |_, window, cx| window.notifications(cx).len())
+                    .unwrap()
+            })
+            .collect()
+    }
+    fn refuse() {
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        assert!(storage_failure::report("settings", &full.into()));
+    }
+    fn two_windows(cx: &mut TestAppContext) -> [WindowHandle<Root>; 2] {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install_unsaved_notice(cx);
+        });
+        [open_window(cx), open_window(cx)]
+    }
+
     /// #4244: the notice belongs to the outage, not to the window it opened in.
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -374,60 +442,9 @@ mod tests {
         ) {
             return;
         }
-        fn open(cx: &mut TestAppContext) -> WindowHandle<Root> {
-            let window = cx.add_window(|window, cx| {
-                let view = cx.new(|_| Refused {
-                    message: "",
-                    details: String::new(),
-                });
-                Root::new(view, window, cx)
-            });
-            window
-                .update(cx, |_, window, _| window.activate_window())
-                .unwrap();
-            cx.run_until_parked();
-            window
-        }
-        fn settings(main: WindowHandle<Root>, cx: &mut TestAppContext) -> WindowHandle<Root> {
-            let tool = open(cx);
-            let close = std::rc::Rc::new(|window: &mut Window, _: &mut App| window.remove_window());
-            cx.update(|cx| {
-                reader_owned_windows::register(Some(main.into()), tool.into(), close, cx)
-            });
-            tool
-        }
-        fn close(window: WindowHandle<Root>, cx: &mut TestAppContext) {
-            window
-                .update(cx, |_, window, _| window.remove_window())
-                .unwrap();
-        }
-        fn shown(windows: &[WindowHandle<Root>], cx: &mut TestAppContext) -> Vec<usize> {
-            for _ in 0..20 {
-                cx.run_until_parked();
-                cx.executor().advance_clock(Duration::from_millis(100));
-            }
-            cx.run_until_parked();
-            windows
-                .iter()
-                .map(|window| {
-                    window
-                        .update(cx, |_, window, cx| window.notifications(cx).len())
-                        .unwrap()
-                })
-                .collect()
-        }
-        let refused = || {
-            let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
-            assert!(storage_failure::report("settings", &full.into()));
-        };
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            install_unsaved_notice(cx);
-        });
-        let main = open(cx);
-        let other = open(cx);
+        let [main, other] = two_windows(cx);
         let tool = settings(main, cx);
-        refused();
+        refuse();
         assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "in front");
 
         close(tool, cx);
@@ -436,7 +453,7 @@ mod tests {
             [1, 0],
             "moved to its main window"
         );
-        refused();
+        refuse();
         assert_eq!(shown(&[main, other], cx), [1, 0], "once");
 
         // Dismissed: neither a failure nor a closing window brings it back.
@@ -444,7 +461,7 @@ mod tests {
             .unwrap();
         assert_eq!(shown(&[main, other], cx), [0, 0]);
         let tool = settings(main, cx);
-        refused();
+        refuse();
         assert_eq!(shown(&[main, other, tool], cx), [0, 0, 0]);
         close(tool, cx);
         assert_eq!(shown(&[main, other], cx), [0, 0], "the same outage");
@@ -452,11 +469,64 @@ mod tests {
         // A new outage is news, but one that ended does not follow its window.
         storage_failure::saved("settings");
         let tool = settings(main, cx);
-        refused();
+        refuse();
         assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "a new outage");
         storage_failure::saved("settings");
         close(tool, cx);
         assert_eq!(shown(&[main, other], cx), [0, 0], "the outage is over");
+    }
+
+    /// The disk recovers after Settings closed and before the move is shown.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_queued_notice_is_dropped_when_the_disk_recovers_first(cx: &mut TestAppContext) {
+        if !crate::full_disk::in_child(
+            "startup_failure::tests::a_queued_notice_is_dropped_when_the_disk_recovers_first",
+        ) {
+            return;
+        }
+        let [main, other] = two_windows(cx);
+        let tool = settings(main, cx);
+        refuse();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "control");
+        close(tool, cx);
+        storage_failure::saved("settings");
+        assert_eq!(shown(&[main, other], cx), [0, 0], "the outage is over");
+
+        // Another outage begins before the move is shown: it goes to the front.
+        let tool = settings(main, cx);
+        refuse();
+        assert_eq!(shown(&[main, other, tool], cx), [0, 0, 1], "control");
+        close(tool, cx);
+        storage_failure::saved("settings");
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        refuse();
+        assert_eq!(shown(&[main, other], cx), [0, 1], "a new outage");
+    }
+
+    /// The first notice was never dismissed and its window is behind.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_new_outage_is_shown_in_the_active_window(cx: &mut TestAppContext) {
+        if !crate::full_disk::in_child(
+            "startup_failure::tests::a_new_outage_is_shown_in_the_active_window",
+        ) {
+            return;
+        }
+        let [other, main] = two_windows(cx);
+        refuse();
+        assert_eq!(shown(&[main, other], cx), [1, 0], "control");
+        storage_failure::saved("settings");
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        refuse();
+        assert_eq!(shown(&[main, other], cx), [0, 1], "only in front");
+        // The first notice took nothing of the second with it.
+        close(other, cx);
+        assert_eq!(shown(&[main], cx), [1], "still the same outage");
     }
 
     #[test]

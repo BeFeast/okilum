@@ -167,20 +167,38 @@ pub enum Event {
     Failed(LoadFailure, Option<PathBuf>),
 }
 
-/// `root` is the vault folder, once the preparation has resolved it.
-fn failed(opts: &Opts, root: Option<&Path>, error: &anyhow::Error) -> Event {
-    let requested = opts.open_path.as_deref();
-    let lone_file = opts.vault.is_none()
-        && requested.is_some_and(|path| !path.is_dir() && path.extension().is_some());
-    let action = if opts.single_file || (root.is_none() && lone_file) {
-        Action::OpenFile(requested)
+/// What the options ask for; an empty path for the last vault.
+fn requested_path(opts: &Opts) -> PathBuf {
+    opts.open_path
+        .clone()
+        .unwrap_or_else(|| match (&opts.vault, &opts.note) {
+            (Some(root), Some(note)) => root.join(note),
+            (Some(root), None) => root.clone(),
+            _ => PathBuf::new(),
+        })
+}
+
+/// `root` is the prepared folder, once the first document is published; what
+/// fails after that is the folder, never the file. `logged` is the failure this
+/// attempt retries: the log already has it.
+fn failed(opts: &Opts, root: Option<&Path>, logged: Option<&str>, error: &anyhow::Error) -> Event {
+    let requested = requested_path(opts);
+    let folder = root.unwrap_or(&requested);
+    let lone_file = opts.vault.is_none() && !folder.is_dir() && folder.extension().is_some();
+    let action = if opts.single_file && (root.is_some() || folder.is_dir()) {
+        Action::OpenFolder(folder)
+    } else if root.is_none() && (opts.single_file || lone_file) {
+        Action::OpenFile(Some(&requested))
     } else {
-        Action::PrepareVault(root.or(opts.vault.as_deref()).or(requested))
+        let vault = root.or(opts.vault.as_deref()).unwrap_or(&requested);
+        Action::PrepareVault(Some(vault).filter(|path| !path.as_os_str().is_empty()))
     };
-    Event::Failed(
-        LoadFailure::new(action, error),
-        okilum_write_authority::replaced_root(error),
-    )
+    let failure = LoadFailure::new(action, error);
+    if logged != Some(&failure.details) {
+        let root = root.or(opts.vault.as_deref()).unwrap_or(&requested);
+        reader_diagnostics::record_failure(root, opts.session_directory.as_deref(), error);
+    }
+    Event::Failed(failure, okilum_write_authority::replaced_root(error))
 }
 
 #[cfg(all(feature = "reader-test-support", not(test)))]
@@ -422,14 +440,7 @@ fn prepare_first_existing_document(
 ) -> Result<Event> {
     cancel.check()?;
     let root = opts.vault.as_deref();
-    let path = opts
-        .open_path
-        .clone()
-        .unwrap_or_else(|| match (&opts.vault, &opts.note) {
-            (Some(root), Some(note)) => root.join(note),
-            (Some(root), None) => root.clone(),
-            _ => PathBuf::new(),
-        });
+    let path = requested_path(opts);
     let resolve_phase = opts
         .diagnostics
         .as_ref()
@@ -3117,6 +3128,9 @@ impl Reader {
         } else {
             None
         };
+        let logged = (self.loading.as_mut())
+            .and_then(|load| load.failure.take())
+            .map(|failure| failure.details);
         self.loading = Some(Loading {
             #[cfg(any(target_os = "macos", test))]
             cloud_download,
@@ -3206,13 +3220,7 @@ impl Reader {
                                 }),
                             )?;
                         }
-                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)
-                            .inspect_err(|error| if cancel.check().is_ok() {
-                                let requested = opts.vault.as_deref().or(opts.open_path.as_deref());
-                                super::reader_diagnostics::record_failure(
-                                    requested.unwrap_or(Path::new("")), opts.session_directory.as_deref(), error,
-                                );
-                            })?;
+                        let mut first = prepare_first_with_ui_notes(&opts, &cancel, &ui_notes, &saved_navigation)?;
                         if let Event::First { document, intent, .. } = &first {
                             opts.note = document.as_ref().map(|(path, _)| path.clone())
                                 .filter(|path| !path.is_empty()).or_else(|| intent.note.clone());
@@ -3318,15 +3326,6 @@ impl Reader {
                     let mut ready = prepare_rest_with_snapshot(&root, &opts, &cancel, &send, previous)
                         .with_context(|| {
                             format!("Prepare vault {}", okilum_core::vault::display_path(&root))
-                        })
-                        .inspect_err(|error| {
-                            if cancel.check().is_ok() {
-                                super::reader_diagnostics::record_failure(
-                                    &root,
-                                    opts.session_directory.as_deref(),
-                                    error,
-                                );
-                            }
                         })?;
                     if let (Some(paths), Event::Ready { vault, path_moves, .. }) = (live_navigation, &mut ready) {
                         *path_moves = reader_path_moves::live_plan(
@@ -3362,7 +3361,7 @@ impl Reader {
                 .await;
                 if let Err(error) = result {
                     if cancel.check().is_ok() {
-                        let _ = send.send_blocking(failed(&opts, prepared_root.as_deref(), &error));
+                        let _ = send.send_blocking(failed(&opts, prepared_root.as_deref(), logged.as_deref(), &error));
                     }
                 }
             })

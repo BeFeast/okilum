@@ -135,3 +135,78 @@ fn issue4244_a_lost_network_folder_is_named_in_the_visible_line(cx: &mut TestApp
     let (line, _) = failed_line(cx, |_| {}, Some(away));
     assert_eq!(line, "Can’t prepare this vault: network folder offline");
 }
+
+/// A folder in the quick viewer that exists but may not be listed.
+#[cfg(unix)]
+fn open_unreadable_folder(
+    cx: &mut TestAppContext,
+) -> (tempfile::TempDir, Reader, &mut VisualTestContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    cx.update(|cx| {
+        test_init(cx);
+        okilum_shell::reader_startup_fixture::bind_keys(cx);
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let error = std::fs::read_dir(&folder).expect_err("control: not run as root");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let (reader, visual) = open_reader(
+        cx,
+        Opts {
+            open_path: Some(folder),
+            single_file: true,
+            session_directory: Some(temp.path().join("state")),
+            ..Default::default()
+        },
+    );
+    visual.run_until_parked();
+    (temp, reader, visual)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn issue4244_an_unreadable_quick_view_folder_is_called_a_folder(cx: &mut TestAppContext) {
+    let (_temp, reader, visual) = open_unreadable_folder(cx);
+    let (line, tooltip) = reader
+        .read_with(visual, |reader, _| reader.loading_line())
+        .expect("a failed load has a line");
+    assert_eq!(line, "Can’t open this folder: no permission");
+    assert!(
+        tooltip.contains("The requested directory cannot be read"),
+        "{tooltip}"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn issue4244_an_unchanged_failure_is_logged_once_across_retries(cx: &mut TestAppContext) {
+    let (temp, reader, visual) = open_unreadable_folder(cx);
+    let log = temp
+        .path()
+        .join("state")
+        .join(okilum_shell_platform::diagnostic_trace::LOG_FILE);
+    let logged = || {
+        let log = std::fs::read_to_string(&log).unwrap_or_default();
+        log.matches("The requested directory cannot be read")
+            .count()
+    };
+    assert_eq!(logged(), 1, "control: the failure is logged");
+    for _ in 0..2 {
+        let before = reader.read_with(visual, |reader, _| *reader.loading().generation());
+        reader.update_in(visual, |reader, window, cx| {
+            reader.retry_loading(window, cx)
+        });
+        visual.run_until_parked();
+        reader.read_with(visual, |reader, _| {
+            assert_ne!(
+                *reader.loading().generation(),
+                before,
+                "control: it retried"
+            );
+            assert!(reader.loading_line().is_some(), "control: it failed again");
+        });
+    }
+    assert_eq!(logged(), 1);
+}

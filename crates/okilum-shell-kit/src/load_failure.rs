@@ -2,6 +2,7 @@
 //! first, in plain words, because the line is cut at the header's width. The
 //! whole technical chain stays one hover away.
 use crate::storage_failure::{self, Reason};
+use okilum_core::log::UnsupportedLogEncoding;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -21,13 +22,15 @@ pub enum Action<'a> {
     PrepareVault(Option<&'a Path>),
     ReattachVault(&'a Path),
     OpenFile(Option<&'a Path>),
+    /// A folder in the quick viewer.
+    OpenFolder(&'a Path),
 }
 
 impl<'a> Action<'a> {
     fn path(self) -> Option<&'a Path> {
         match self {
             Self::PrepareVault(path) | Self::OpenFile(path) => path,
-            Self::ReattachVault(path) => Some(path),
+            Self::ReattachVault(path) | Self::OpenFolder(path) => Some(path),
         }
     }
 
@@ -36,6 +39,7 @@ impl<'a> Action<'a> {
             Self::PrepareVault(_) => "Can’t prepare this vault",
             Self::ReattachVault(_) => "Can’t re-attach this vault",
             Self::OpenFile(_) => "Can’t open this file",
+            Self::OpenFolder(_) => "Can’t open this folder",
         }
     }
 }
@@ -63,7 +67,11 @@ impl LoadFailure {
                 _ => format!("{what}: the folder is missing"),
             },
             Some(Cause::NetworkAway) => format!("{what}: network folder offline"),
-            None => innermost(error).unwrap_or_else(|| what.into()),
+            None => match error.downcast_ref::<UnsupportedLogEncoding>() {
+                Some(encoding) => encoding.to_string(),
+                // Any other text may hold a path: it stays in the details.
+                None => format!("{what}: unexpected error"),
+            },
         };
         Self {
             summary,
@@ -111,39 +119,6 @@ fn network_away(code: i32) -> bool {
         // EHOSTDOWN.
         code == if cfg!(target_os = "macos") { 64 } else { 112 }
     }
-}
-
-/// The deepest message, up to the first path and without the error number.
-fn innermost(error: &anyhow::Error) -> Option<String> {
-    let message = okilum_core::vault::display_error(&error.root_cause().to_string());
-    let message = message.lines().next().unwrap_or_default();
-    let message = message
-        .find(" (os error ")
-        .map_or(message, |number| &message[..number]);
-    let message = path_start(message).map_or(message, |path| &message[..path]);
-    let message = message.trim_end_matches(|c: char| c.is_whitespace() || ":\"'`(“‘".contains(c));
-    (!message.is_empty()).then(|| message.to_owned())
-}
-
-/// Where an absolute path begins: `/x`, `\\server` or `C:\`.
-fn path_start(message: &str) -> Option<usize> {
-    let mut previous = ' ';
-    for (at, c) in message.char_indices() {
-        if previous.is_whitespace() || "\"'`(“‘".contains(previous) {
-            let rest = &message.as_bytes()[at..];
-            let absolute = match rest {
-                [b'/', next, ..] => !next.is_ascii_whitespace(),
-                [b'\\', b'\\', ..] => true,
-                [letter, b':', b'/' | b'\\', ..] => letter.is_ascii_alphabetic(),
-                _ => false,
-            };
-            if absolute {
-                return Some(at);
-            }
-        }
-        previous = c;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -210,7 +185,10 @@ mod tests {
         let error = chain(io::Error::from(ErrorKind::NotFound));
         let failure = LoadFailure::new(Action::PrepareVault(Some(here.path())), &error);
         assert_eq!(failure.cause, None);
-        assert_eq!(failure.summary, "entity not found");
+        assert_eq!(
+            failure.summary,
+            "Can’t prepare this vault: unexpected error"
+        );
         // Words that only look like a known cause decide nothing.
         let error = chain(anyhow::anyhow!("No space left on device"));
         let failure = LoadFailure::new(Action::PrepareVault(None), &error);
@@ -218,31 +196,19 @@ mod tests {
     }
 
     #[test]
-    fn any_other_failure_starts_with_the_innermost_message_and_shows_no_path() {
-        let line = |error: anyhow::Error| {
-            LoadFailure::new(Action::PrepareVault(None), &chain(error)).summary
-        };
-        assert_eq!(
-            line(anyhow::anyhow!("Unsupported local writer authority")),
-            "Unsupported local writer authority"
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            line(io::Error::from_raw_os_error(5).into()),
-            "Input/output error"
-        );
-        for (message, expected) in [
-            (
-                "This vault is a read-only archive: /home/someone/My Notes",
-                "This vault is a read-only archive",
-            ),
-            ("cannot list \"/srv/notes\"", "cannot list"),
-            (r"cannot list C:\Users\someone", "cannot list"),
-            (r"cannot list \\server\share", "cannot list"),
-            ("/srv/notes: gone", "Can’t prepare this vault"),
-            ("read/write or 1 / 2", "read/write or 1 / 2"),
+    fn any_other_failure_shows_no_inner_text() {
+        for message in [
+            "This vault is a read-only archive: /home/someone/My Notes",
+            "path=/srv/notes is broken",
+            "cannot list Private/diary.md",
         ] {
-            assert_eq!(line(anyhow::anyhow!(message)), expected);
+            let error = chain(anyhow::anyhow!(message));
+            let failure = LoadFailure::new(Action::PrepareVault(None), &error);
+            assert_eq!(
+                failure.summary,
+                "Can’t prepare this vault: unexpected error"
+            );
+            assert!(failure.details.ends_with(message), "{}", failure.details);
         }
     }
 }
