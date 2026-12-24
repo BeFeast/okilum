@@ -98,6 +98,125 @@ pub fn map_place<T: Default>(
         })
 }
 
+/// The origins of a rendered page by the reader's list items: one item per
+/// top-level block. One origin can cover several blocks (an expanded embed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageMap {
+    origins: Origins,
+    /// Where each top-level block starts, in page order.
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl PageMap {
+    /// `origins` must belong to `rendered`.
+    pub fn new(rendered: &str, origins: Origins) -> Self {
+        let lines = render::markdown_line_offsets(rendered);
+        let arena = Arena::new();
+        let root = parse_document(&arena, rendered, &render::comrak_options());
+        let starts = root
+            .children()
+            .map(|node| {
+                let line = node.data.borrow().sourcepos.start.line;
+                let start = lines.get(line.saturating_sub(1)).copied();
+                start.unwrap_or(rendered.len())
+            })
+            .collect();
+        Self {
+            origins,
+            starts,
+            len: rendered.len(),
+        }
+    }
+
+    /// The source range of each block, up to the start of the next one.
+    pub fn block_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let ends = self.starts.iter().skip(1).copied().chain([self.len]);
+        self.starts
+            .iter()
+            .copied()
+            .zip(ends)
+            .map(|(at, end)| at..end)
+    }
+
+    fn origin_of(&self, block: usize) -> Option<&(Range<usize>, Origin)> {
+        let start = *self.starts.get(block)?;
+        let at = self
+            .origins
+            .partition_point(|(range, _)| range.end <= start);
+        self.origins
+            .get(at)
+            .filter(|(range, _)| range.start <= start)
+    }
+
+    fn blocks_of(&self, range: &Range<usize>) -> Range<usize> {
+        let before = |offset| self.starts.partition_point(|start| *start < offset);
+        before(range.start)..before(range.end)
+    }
+
+    /// Whether the content of `block` is on the page `new` too.
+    pub fn survives(&self, new: &Self, block: usize) -> bool {
+        self.origin_of(block)
+            .is_some_and(|(_, origin)| new.origins.iter().any(|(_, found)| found == origin))
+    }
+
+    /// Carry a place, `offset` into `block`, to another rendering of the same
+    /// source text. `None` means that the place is unknown there: the caller
+    /// keeps the view where it is and never goes to the top.
+    pub fn carry<T: Default>(&self, new: &Self, block: usize, offset: T) -> Option<(usize, T)> {
+        let Some((range, origin)) = self.origin_of(block) else {
+            // Only the footnotes at the end of a page have no origin.
+            let from_end = self.starts.len().checked_sub(block).filter(|at| *at > 0)?;
+            let block = new.starts.len().checked_sub(from_end)?;
+            return new.origin_of(block).is_none().then_some((block, offset));
+        };
+        let place = Place::Block {
+            origin: origin.clone(),
+            offset: (block - self.blocks_of(range).start, offset),
+        };
+        let Place::Block {
+            origin,
+            offset: (nth, offset),
+        } = map_place(&self.origins, &new.origins, place)?
+        else {
+            return None;
+        };
+        let (range, _) = new.origins.iter().find(|(_, found)| *found == origin)?;
+        let blocks = new.blocks_of(range);
+        let block = blocks.start + nth;
+        if block < blocks.end {
+            return Some((block, offset));
+        }
+        // Fewer blocks than before, or text that joined the block above it.
+        Some((blocks.end.checked_sub(1)?, T::default()))
+    }
+
+    /// Carry the current search match. `old` and `new_hits` count the matches
+    /// in each block of the two pages. Returns the block of the match here and
+    /// its number there: matches in generated text above it shift the number.
+    pub fn carry_match(
+        &self,
+        new: &Self,
+        old: &[usize],
+        new_hits: &[usize],
+        current: usize,
+    ) -> Option<(usize, usize)> {
+        let mut nth = current;
+        let block = old.iter().position(|hits| {
+            let here = nth < *hits;
+            if !here {
+                nth -= hits;
+            }
+            here
+        })?;
+        let (target, nth) = self.carry(new, block, nth)?;
+        let nth = nth.min(new_hits.get(target)?.saturating_sub(1));
+        let number = new_hits[..target].iter().sum::<usize>() + nth;
+        let total: usize = new_hits.iter().sum();
+        Some((block, number.min(total.saturating_sub(1))))
+    }
+}
+
 /// Origins of a note rendered as it is, without generated sections. `source` is
 /// the whole note and `rendered` its [`ReaderDocument::rendered`].
 pub fn note_origins(vault: &Vault, rel: &str, source: &str, rendered: &str) -> Option<Origins> {
