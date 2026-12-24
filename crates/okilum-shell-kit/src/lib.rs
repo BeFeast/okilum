@@ -47,6 +47,7 @@ pub mod quick_open;
 pub mod quick_open_agent_files_ui;
 pub mod quick_open_palette_rows_ui;
 pub mod quick_open_results_ui;
+pub mod quit_watchdog;
 pub mod reader_actions;
 pub mod reader_agent_search;
 pub mod reader_archive_vault;

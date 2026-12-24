@@ -1312,6 +1312,8 @@ pub fn run() {
         reader_reminder_notify::install(cx);
         cx.set_global(reader_diagnostics::LaunchTrace(diagnostics.clone()));
         diagnostics.record_exits(cx);
+        #[cfg(target_os = "linux")]
+        diagnostics.limit_quit(cx);
         reader_features::install_defaults(cx);
         #[cfg(target_os = "linux")]
         if publish_unpacked {

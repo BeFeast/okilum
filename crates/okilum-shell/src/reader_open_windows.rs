@@ -36,6 +36,7 @@ pub(crate) fn install(directory: PathBuf, cx: &mut App) {
     });
     cx.on_window_closed(|cx, _| record(cx)).detach();
     cx.on_app_quit(|cx| {
+        let _saving = okilum_shell_kit::quit_watchdog::saving();
         quit(cx);
         async {}
     })

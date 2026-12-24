@@ -163,6 +163,7 @@ fn install_shutdown(cx: &mut App) {
     }
     cx.set_global(Writers::default());
     cx.on_app_quit(|cx| {
+        let _saving = okilum_shell_kit::quit_watchdog::saving();
         let views = cx.global::<Writers>().views.clone();
         for view in views {
             let _ = view.update(cx, |view, cx| view.draft_capture(cx));

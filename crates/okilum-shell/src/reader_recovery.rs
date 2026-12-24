@@ -88,6 +88,7 @@ pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
     cx.set_global(RecoveryStartup(prepared.recovering));
     let runs = Arc::new(prepared.runs);
     cx.on_app_quit(move |cx| {
+        let _saving = okilum_shell_kit::quit_watchdog::saving();
         let protected = super::reader_editor::protect_all_for_quit(cx);
         let runs = runs.clone();
         async move {
@@ -96,6 +97,7 @@ pub(crate) fn install_prepared(prepared: Prepared, cx: &mut App) {
             if !protected {
                 return;
             }
+            let _saving = okilum_shell_kit::quit_watchdog::saving();
             for run in runs.iter() {
                 if let Err(error) = run.clean() {
                     diagnostic_error!("Cannot finish Reader launch marker: {error}");

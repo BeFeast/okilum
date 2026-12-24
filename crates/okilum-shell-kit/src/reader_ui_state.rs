@@ -666,6 +666,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         pending: None,
     });
     cx.on_app_quit(|cx| {
+        let _saving = crate::quit_watchdog::saving();
         record_open_windows(cx);
         flush(cx);
         async {}

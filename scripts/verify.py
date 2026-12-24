@@ -215,6 +215,11 @@ def trace_events(root):
     return events
 
 
+def quit_stalls(events):
+    """Quits the app's own watchdog had to report; it still exits with 0 (#4193)."""
+    return [event for event in events if event.get('phase') == 'quit_stalled']
+
+
 def pixels(path, region, expression):
     x, y, width, height = region
     # ImageMagick 7.1.1 also emits "list" before the numeric -fx readout.
@@ -2542,6 +2547,10 @@ def run_app(args, scenario, output, result):
                                 rig.keys('q', mods=['ctrl'])
                                 require(proc.wait(timeout=15) == 0, 'App did not exit cleanly')
                                 proc = None
+                                stalls = quit_stalls(trace_events(root))
+                                if stalls:
+                                    check['quit_stalled'] = stalls
+                                    print(f'verify: quit stalled: {json.dumps(stalls)}', flush=True)
                             if 'reopen' in step:
                                 proc.terminate()
                                 proc.wait(timeout=15)

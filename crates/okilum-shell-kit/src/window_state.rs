@@ -90,6 +90,7 @@ pub fn install_prepared(prepared: Prepared, cx: &mut App) {
         restoring: BTreeMap::new(),
     });
     cx.on_app_quit(|cx| {
+        let _saving = crate::quit_watchdog::saving();
         let windows = cx.global::<State>().windows.clone();
         for (key, handle) in windows {
             let _ = handle.update(cx, |_, window, cx| record(&key, window, cx));

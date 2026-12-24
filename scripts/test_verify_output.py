@@ -71,6 +71,11 @@ class VerifyOutputTests(unittest.TestCase):
             self.assertIn('cargo build line 1 ', log_text)
             self.assertIn('cargo build line 2999 ', log_text)
 
+    def test_quit_stall_is_found_among_the_apps_events(self):
+        stall = {'phase': 'quit_stalled', 'details': {'during': 'teardown', 'threads': []}}
+        self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}, stall, {}]), [stall])
+        self.assertEqual(verify_mod.quit_stalls([{'phase': 'app_quit'}]), [])
+
     def test_pass_summary_is_compact(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp)

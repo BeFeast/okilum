@@ -873,6 +873,7 @@ impl Reader {
                 }
             }));
         self._subs.push(cx.on_app_quit(|this, cx| {
+            let _saving = okilum_shell_kit::quit_watchdog::saving();
             this.save_source(cx);
             async {}
         }));
